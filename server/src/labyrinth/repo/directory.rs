@@ -189,7 +189,7 @@ async fn lock_principal_and_siblings(
         "SELECT last_active_at > $3 FROM chat.devices \
           WHERE user_did = $1 AND device_id <> $2 \
             AND status = 'active' AND revoked_at IS NULL \
-            AND NOT (dpop_jkt IS NULL AND device_name = 'federated-group-device') \
+            AND device_origin = 'local' \
           FOR SHARE NOWAIT",
     )
     .bind(did)

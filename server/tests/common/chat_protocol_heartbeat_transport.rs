@@ -91,6 +91,12 @@ async fn owned_database() -> (PgPool, DisposableDatabase) {
             20261124000001,
             20261124000002,
             20261125000001,
+            20261201000001,
+            20261202000001,
+            20261202000003,
+            20261203000001,
+            20261203000002,
+            20261203000003,
         ],
         "reviewed migrations following the deployed stage"
     );

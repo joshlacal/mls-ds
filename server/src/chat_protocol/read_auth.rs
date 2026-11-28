@@ -25,7 +25,7 @@ pub const CHAT_READ_SIG_HEADER: &str = "catbird-chat-read-signature";
 pub const CHAT_READ_DOMAIN: &[u8] = b"CATBIRD-CHAT-READ\0";
 pub(crate) const INTERNAL_CANONICAL_QUERY_HEADER: &str = "x-catbird-internal-canonical-query";
 
-const MAX_READ_CLAIM_SKEW_MS: i64 = 300_000;
+const MAX_READ_CLAIM_SKEW_MS: u64 = 300_000;
 const MAX_READ_CLAIM_BYTES: usize = 4_096;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -110,20 +110,19 @@ pub(crate) async fn verify_chat_read_headers(
         ));
     }
 
-    if let Some(expected_query) = headers
+    let expected_query = headers
         .get(INTERNAL_CANONICAL_QUERY_HEADER)
         .and_then(|v| v.to_str().ok())
-    {
-        if claim.query != expected_query {
-            return Err(ChatFailure::protocol(
-                endpoint,
-                ChatProtocolErrorCode::InvalidRequest,
-            ));
-        }
+        .ok_or_else(|| ChatFailure::invariant(endpoint))?;
+    if claim.query != expected_query {
+        return Err(ChatFailure::protocol(
+            endpoint,
+            ChatProtocolErrorCode::InvalidRequest,
+        ));
     }
 
     let now_ms = crate::sim_hooks::current_utc().timestamp_millis();
-    if (now_ms - claim.issued_at).abs() > MAX_READ_CLAIM_SKEW_MS {
+    if now_ms.abs_diff(claim.issued_at) > MAX_READ_CLAIM_SKEW_MS {
         return Err(ChatFailure::protocol(
             endpoint,
             ChatProtocolErrorCode::NotAuthorized,

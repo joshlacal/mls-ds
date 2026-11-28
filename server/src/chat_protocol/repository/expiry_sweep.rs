@@ -583,7 +583,7 @@ pub async fn mark_inactive_devices(
                WHERE cand.status = 'active' \
                  AND cand.dormant_at IS NULL \
                  AND cand.last_active_at <= $2 \
-                 AND NOT (cand.dpop_jkt IS NULL AND cand.device_name = 'federated-group-device') \
+                 AND cand.device_origin = 'local' \
                ORDER BY cand.last_active_at ASC, cand.user_did ASC, cand.device_id ASC \
                LIMIT 500 \
                  FOR UPDATE SKIP LOCKED \

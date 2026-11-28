@@ -22,6 +22,7 @@ Catbird Chat is cutting over from the interim OpenMLS 0.9 post-quantum cipher su
 | `03-nest-push-clean-slate-wipe.sql` | `catbird_push_prod` | Deletes **only** `public.push_gateway_keys WHERE allowed_mls_service_did = 'did:web:chat.catbird.blue'` (**Gap 4**) with `DO $$ ASSERT ... $$` guards refusing if any FK/trigger exists on `push_gateway_keys` or if any other table changes count. |
 | `04-assert-pq0010-post-cutover.sql` | `catbird_mls` | Read-only post-cutover verification gate checking 159 clean migrations, `0x0010` `cipherSuite`, zeroed singletons, 0 rows across all 100 semantic `chat`/`labyrinth` tables, reset sequences, and 0 UUIDv4 rows in `public` federation tables. |
 | `05-apply-invite-link-migrations.sql` | `catbird_mls` | Run by hand after the runner, not by it. Applies `20261202000001_invite_links_and_join_requests.sql` and `20261202000003_preserve_invite_delivery_receipts.sql` in one transaction and records their sqlx SHA-384 checksums, taking the database from 159 to 161 migrations so `catbird-deploy`'s `migration_gate` accepts an image built from main. Read-only preflight by default. |
+| `06-apply-security-hardening-migrations.sql` | `catbird_mls` | Run by hand after step 05, and only before deploying an image that contains the authorization and transport hardening. Applies `20261203000001_space_grants.sql`, `20261203000002_chat_device_origin.sql` and `20261203000003_push_recipient_settlement.sql` in one transaction and records their sqlx SHA-384 checksums, taking the database from 161 to 164 migrations. Read-only preflight by default. |
 | `run_pq0010_cutover.py` / `run-pq0010-cutover.sh` | All 3 DBs + Valkey DB 1 | Orchestrates `--dry-run` (`ROLLBACK`) or `--execute-pq0010-cutover` (`BGSAVE`, `pg_dump -Fc` + `pg_restore --list`, systemd quiesce check, `COMMIT`, post-cutover gate, and pre/post `nest` Valkey + Postgres session assertions). |
 | `purge_test_pds_spaces.py` | Swan / PDSes | **Gap 5** allowlist-gated read-only inventory (`--dry-run`) and authenticated XRPC cleanup (`--execute`) of test `blue.catbird.circle*` / `blue.catbird.labyrinth.*` Spaces and `blue.catbird.labyrinth.mailboxKeys` records (never touching non-Catbird Spaces or logging out `nest` sessions). |
 
@@ -70,6 +71,19 @@ sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -v pq0010_commi
 `04-assert-pq0010-post-cutover.sql` pins exactly 159 migrations and 100 `chat` tables, and the runner ends with it. The two invite-link migrations landed on main afterwards and add four tables, so they are applied by `05-apply-invite-link-migrations.sql` once the runner has passed. After step 05 commits, do not run `04` or the runner again: both refuse the 161-migration schema. Step 05 is idempotent and accepts only two states, 159 migrations at `20261201000001` or 161 at `20261202000003`, each with verified checksums. A deploy of the earlier `a71b2d3a` image does not need it.
 
 The pre-cutover `catbird_mls.dump` in the backup directory is still the rollback point for this step: restoring it (see below) returns the database to the 158-migration state.
+
+### 5. Step 06: the security-hardening migrations
+
+`06-apply-security-hardening-migrations.sql` is not part of the cutover itself. Run it only when an image that contains the authorization and transport hardening is about to be deployed, after step 05 has committed and with `catbird-mls-server.service` stopped. It applies `20261203000001_space_grants.sql`, `20261203000002_chat_device_origin.sql` and `20261203000003_push_recipient_settlement.sql` in one transaction and records their sqlx SHA-384 checksums, taking the database from 161 to 164 migrations. It accepts only those two states. Preflight first, then commit:
+
+```bash
+sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -d catbird_mls \
+  -f ./scripts/pq0010-cutover/06-apply-security-hardening-migrations.sql
+sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -v pq0010_commit=1 -d catbird_mls \
+  -f ./scripts/pq0010-cutover/06-apply-security-hardening-migrations.sql
+```
+
+The same image also stops trusting forwarded client addresses by default. Before deploying it, set `TRUSTED_PROXY_CIDRS=127.0.0.0/8,::1/128` for the mls-ds container (add the key to `pass_keys` in `/usr/local/lib/catbird-deploy/apply.py` and the value to Doppler `catbird-mls` `prd`), or every client shares one rate-limit bucket: the container uses host networking and Caddy connects from loopback. See `server/RATE_LIMITING.md`.
 
 ## Partial Cutover Recovery
 

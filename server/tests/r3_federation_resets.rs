@@ -201,7 +201,7 @@ async fn relay_lifecycle_and_deliver(
     sequencer: &sqlx::PgPool,
     home: &sqlx::PgPool,
     conversation_id: Uuid,
-    home_endpoint: &str,
+    home_destination: &ValidatedRemoteDestination,
     secret: &[u8],
 ) -> (Vec<u8>, Value) {
     let home_before: (i64, i64, i64) = sqlx::query_as(
@@ -300,7 +300,7 @@ async fn relay_lifecycle_and_deliver(
         delivery.entry, entry,
         "{endpoint}: delivery carries sequencer entry"
     );
-    deliver_group_entry_to_remote_home(home_endpoint, SEQUENCER, REMOTE_HOME, secret, &delivery)
+    deliver_group_entry_to_remote_home(home_destination, SEQUENCER, REMOTE_HOME, secret, &delivery)
         .await
         .expect("normal delivery reaches the mirror");
     let sequencer_material: (Vec<u8>, Vec<u8>) = sqlx::query_as(
@@ -758,6 +758,11 @@ async fn group_reset_request_and_activation_queue_receipted_remote_home_entries_
     let secret = b"r3-reset-two-home-s2s-secret!!";
     let home_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let home_addr = home_listener.local_addr().unwrap();
+    let home_destination = ValidatedRemoteDestination {
+        url: format!("http://{home_addr}").parse().unwrap(),
+        host: home_addr.ip().to_string(),
+        addrs: vec![home_addr],
+    };
     let home_state =
         GroupRelayState::for_test(home_pool.clone(), REMOTE_HOME.to_owned(), secret, None);
     tokio::spawn(async move {
@@ -785,7 +790,7 @@ async fn group_reset_request_and_activation_queue_receipted_remote_home_entries_
         .unwrap();
     for delivery in &deliveries {
         deliver_group_entry_to_remote_home(
-            &format!("http://{home_addr}"),
+            &home_destination,
             SEQUENCER,
             REMOTE_HOME,
             secret,
@@ -796,7 +801,7 @@ async fn group_reset_request_and_activation_queue_receipted_remote_home_entries_
     }
     for delivery in &deliveries {
         deliver_group_entry_to_remote_home(
-            &format!("http://{home_addr}"),
+            &home_destination,
             SEQUENCER,
             REMOTE_HOME,
             secret,
@@ -822,8 +827,9 @@ async fn group_reset_request_and_activation_queue_receipted_remote_home_entries_
     let home_chat = http::router_for_authenticated_acceptance(home_pool.clone()).await;
     let (status, page) = http::send(
         home_chat,
-        http::unsigned_get_request(
+        http::signed_get_request(
             &recipient,
+            &ed25519_dalek::SigningKey::from_bytes(&fixture.recipient_ed25519_seed),
             "blue.catbird.chat.getEntries",
             &format!(
                 "actorDeviceId={}&conversationId={}&afterSeq=0&limit=50",
@@ -1002,6 +1008,11 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
     drop(unavailable_listener);
     let home_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let home_addr = home_listener.local_addr().unwrap();
+    let home_destination = ValidatedRemoteDestination {
+        url: format!("http://{home_addr}").parse().unwrap(),
+        host: home_addr.ip().to_string(),
+        addrs: vec![home_addr],
+    };
     let home_state =
         GroupRelayState::for_test(home_pool.clone(), REMOTE_HOME.to_owned(), secret, None);
     tokio::spawn(async move {
@@ -1386,6 +1397,7 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
         host: "127.0.0.1".to_owned(),
         addrs: vec![sequencer_addr],
     };
+    let sequencer_destination = live_destination.clone();
     let live_resolver = DsResolver::new(
         home_pool.clone(),
         build_resolver_http_client(),
@@ -1406,7 +1418,6 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
             runtime.with_resolver(Arc::new(live_resolver))
         })
         .await;
-    let sequencer_endpoint = format!("http://{sequencer_addr}");
     let sequencer_entries_before_security: i64 =
         sqlx::query_scalar("SELECT count(*) FROM chat.entries WHERE conversation_id=$1")
             .bind(fixture.conversation_id)
@@ -1424,7 +1435,7 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
     invalid_signature["signature"] = json!(STANDARD.encode(signature));
     let invalid_bytes = serde_json::to_vec(&invalid_signature).unwrap();
     let invalid_error = relay_group_mutation_to_sequencer(
-        &sequencer_endpoint,
+        &sequencer_destination,
         REMOTE_HOME,
         SEQUENCER,
         secret,
@@ -1459,7 +1470,7 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
         .unwrap();
     let outsider_bytes = serde_json::to_vec(&outsider).unwrap();
     let outsider_error = relay_group_mutation_to_sequencer(
-        &sequencer_endpoint,
+        &sequencer_destination,
         REMOTE_HOME,
         SEQUENCER,
         secret,
@@ -1483,7 +1494,7 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
     let mut mismatched_envelope = leave.clone();
     mismatched_envelope["body"]["leaveRequestId"] = json!(Uuid::new_v4());
     let mismatch_error = relay_group_mutation_to_sequencer(
-        &sequencer_endpoint,
+        &sequencer_destination,
         REMOTE_HOME,
         SEQUENCER,
         secret,
@@ -1516,7 +1527,7 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
     .await
     .unwrap();
     let wrong_home_error = relay_group_mutation_to_sequencer(
-        &sequencer_endpoint,
+        &sequencer_destination,
         &wrong_home,
         SEQUENCER,
         secret,
@@ -1546,7 +1557,6 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
         "sequencer refusals have no effect"
     );
 
-    let home_endpoint = format!("http://{home_addr}");
     match operation {
         RemoteLifecycleControl::LeaveRequest => {
             relay_lifecycle_and_deliver(
@@ -1557,7 +1567,7 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
                 &pool,
                 &home_pool,
                 fixture.conversation_id,
-                &home_endpoint,
+                &home_destination,
                 secret,
             )
             .await;
@@ -1571,7 +1581,7 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
                 &pool,
                 &home_pool,
                 fixture.conversation_id,
-                &home_endpoint,
+                &home_destination,
                 secret,
             )
             .await;
@@ -1583,7 +1593,7 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
                 &pool,
                 &home_pool,
                 fixture.conversation_id,
-                &home_endpoint,
+                &home_destination,
                 secret,
             )
             .await;
@@ -1727,7 +1737,7 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
                 &pool,
                 &home_pool,
                 fixture.conversation_id,
-                &home_endpoint,
+                &home_destination,
                 secret,
             )
             .await;
@@ -1741,7 +1751,7 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
                 &pool,
                 &home_pool,
                 fixture.conversation_id,
-                &home_endpoint,
+                &home_destination,
                 secret,
             )
             .await;
@@ -1771,7 +1781,7 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
                 &pool,
                 &home_pool,
                 fixture.conversation_id,
-                &home_endpoint,
+                &home_destination,
                 secret,
             )
             .await;
@@ -1852,8 +1862,9 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
             );
             let (state_status, state) = http::send(
                 live_home_chat.clone(),
-                http::unsigned_get_request(
+                http::signed_get_request(
                     &admin,
+                    &ed25519_dalek::SigningKey::from_bytes(&fixture.sender_ed25519_seed),
                     "blue.catbird.chat.getConversationState",
                     &format!(
                         "actorDeviceId={}&conversationId={}",
@@ -1930,8 +1941,9 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
                 assert_eq!(binding_count, 0, "cancellation deletes the routing binding");
                 let (state_status, state) = http::send(
                     live_home_chat,
-                    http::unsigned_get_request(
+                    http::signed_get_request(
                         &admin,
+                        &ed25519_dalek::SigningKey::from_bytes(&fixture.sender_ed25519_seed),
                         "blue.catbird.chat.getConversationState",
                         &format!(
                             "actorDeviceId={}&conversationId={}",
@@ -2014,7 +2026,7 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
                 &pool,
                 &home_pool,
                 genuine.conversation_id,
-                &home_endpoint,
+                &home_destination,
                 secret,
             )
             .await;

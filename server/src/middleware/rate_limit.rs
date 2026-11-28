@@ -396,20 +396,6 @@ pub static IP_LIMITER: Lazy<RateLimiter> = Lazy::new(RateLimiter::default);
 static RECOVERY_SHARE_INGRESS_FAILURE_LIMITER: Lazy<RateLimiter> =
     Lazy::new(|| RateLimiter::new(300, 300.0 / 60.0));
 
-fn default_trusted_proxy_cidrs() -> Vec<IpNet> {
-    [
-        "127.0.0.0/8",
-        "10.0.0.0/8",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-        "::1/128",
-        "fc00::/7",
-    ]
-    .into_iter()
-    .map(|cidr| cidr.parse::<IpNet>().expect("static trusted proxy CIDR"))
-    .collect()
-}
-
 static TRUSTED_PROXY_CIDRS: Lazy<Vec<IpNet>> = Lazy::new(|| {
     std::env::var("TRUSTED_PROXY_CIDRS")
         .ok()
@@ -430,7 +416,7 @@ static TRUSTED_PROXY_CIDRS: Lazy<Vec<IpNet>> = Lazy::new(|| {
                 })
                 .collect()
         })
-        .unwrap_or_else(default_trusted_proxy_cidrs)
+        .unwrap_or_default()
 });
 
 /// Middleware for pre-auth throttling.
@@ -726,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn mf10_xff_extracts_rightmost_untrusted_ip_and_defaults_trust_local_proxies() {
+    fn forwarded_addresses_require_explicit_proxy_trust() {
         let mut request = HttpRequest::builder()
             .uri("/xrpc/blue.catbird.chat.getEntries")
             .header("x-forwarded-for", "1.2.3.4, 198.51.100.7, 10.0.0.2")
@@ -747,23 +733,19 @@ mod tests {
             "must select rightmost non-trusted XFF hop, ignoring spoofed leftmost entry"
         );
 
-        // Default TRUSTED_PROXY_CIDRS (when env var is unset) trusts loopback/private proxies
-        // while still ignoring headers from public untrusted peers.
-        if std::env::var("TRUSTED_PROXY_CIDRS").is_err() {
-            assert_eq!(extract_client_ip(&request), "198.51.100.7");
-
-            let mut direct_public = HttpRequest::builder()
-                .uri("/xrpc/blue.catbird.chat.getEntries")
-                .header("x-forwarded-for", "1.2.3.4")
-                .body(Body::empty())
-                .expect("request");
-            direct_public
-                .extensions_mut()
-                .insert(ConnectInfo(SocketAddr::new(
-                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
-                    443,
-                )));
-            assert_eq!(extract_client_ip(&direct_public), "198.51.100.20");
+        // Even loopback and private-network callers are ordinary clients by default.
+        assert_eq!(extract_client_ip_with_trusted(&request, &[]), "127.0.0.1");
+        assert_eq!(
+            client_ip_with_trusted(
+                request.headers(),
+                Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))),
+                &[],
+            ),
+            "10.0.0.5",
+        );
+        if std::env::var_os("TRUSTED_PROXY_CIDRS").is_none() {
+            assert!(TRUSTED_PROXY_CIDRS.is_empty());
+            assert_eq!(extract_client_ip(&request), "127.0.0.1");
         }
     }
 }

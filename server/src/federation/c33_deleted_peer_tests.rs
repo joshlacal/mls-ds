@@ -811,7 +811,12 @@ async fn a_c33_senders_transport_only_home_relays_its_state_read_to_the_coordina
         scope_sim_ds(Arc::clone(&p.home_hooks), async move {
             let response = tower_util::ServiceExt::oneshot(
                 home,
-                http::unsigned_get_request(device, STATE, query),
+                http::signed_get_request(
+                    device,
+                    &ed25519_dalek::SigningKey::from_bytes(&f.sender_ed25519_seed),
+                    STATE,
+                    query,
+                ),
             )
             .await
             .unwrap();
@@ -1061,7 +1066,12 @@ impl Routed {
         let (status, page) = scope_sim_ds(Arc::clone(&self.p.seq_hooks), async {
             http::send(
                 self.seq_router.clone(),
-                http::unsigned_get_request(&self.device, "blue.catbird.chat.getEntries", &query),
+                http::signed_get_request(
+                    &self.device,
+                    &ed25519_dalek::SigningKey::from_bytes(&self.p.fixture.recipient_ed25519_seed),
+                    "blue.catbird.chat.getEntries",
+                    &query,
+                ),
             )
             .await
         })

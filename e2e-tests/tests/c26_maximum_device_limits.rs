@@ -171,6 +171,7 @@ async fn enroll_device(
     let (package, package_ref) = engine.create_key_package(&identity)?;
     let public = engine.identity_public_key(&identity)?;
     seed_service_device(&enrollment, &public)?;
+    service.bind_read_signer(&engine, &identity)?;
     let key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(&public));
     let grant_id = Uuid::new_v4();
     let grant = signed_mls_request(
@@ -515,6 +516,7 @@ async fn c26_maximum_device_bundle_through_ds_and_nest() -> Result<()> {
     alice_engine.create_key_package(&alice_identity)?;
     let alice_public = alice_engine.identity_public_key(&alice_identity)?;
     seed_service_device(&alice, &alice_public)?;
+    alice.bind_read_signer(&alice_engine, &alice_identity)?;
     for _ in 0..19 {
         enroll_device(&alice, &client, &ds_server.base_url).await?;
     }

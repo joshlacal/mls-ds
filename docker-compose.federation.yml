@@ -55,7 +55,6 @@ x-ds-environment: &ds-environment
   RUST_LOG: "${RUST_LOG:-info}"
   CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: handlers-and-legacy-apis-sealed
   CHAT_CUTOVER_ENABLED: "true"
-  CHAT_REQUIRE_SIGNED_READS: "true"
   CHAT_CURSOR_KEY_ID: ERERERERERERERERERERERERERERERERERERERERERE
   CHAT_CURSOR_SEALING_SECRET: IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI
   LABYRINTH_ENABLED: "true"
@@ -152,6 +151,8 @@ services:
       POSTGRES_DB: catbird
     ports:
       - "127.0.0.1:5433:5432"
+    volumes:
+      - ds1_pgsocket:/var/run/postgresql
     healthcheck: *postgres-healthcheck
 
   postgres-ds2:
@@ -163,6 +164,8 @@ services:
       POSTGRES_DB: catbird
     ports:
       - "127.0.0.1:5434:5432"
+    volumes:
+      - ds2_pgsocket:/var/run/postgresql
     healthcheck: *postgres-healthcheck
 
   ds1:
@@ -174,10 +177,11 @@ services:
       did-fixture-init:
         condition: service_completed_successfully
     volumes:
+      - ds1_pgsocket:/var/run/postgresql:ro
       - did-fixture:/did-fixture:ro
     environment:
       <<: *ds-environment
-      DATABASE_URL: postgresql://catbird:catbird_dev_password@postgres-ds1:5432/catbird
+      DATABASE_URL: postgresql://catbird:catbird_dev_password@%2Fvar%2Frun%2Fpostgresql/catbird
       SERVICE_DID: did:web:ds1.catbird.blue
       SELF_ENDPOINT: http://ds1:3001
       DEFAULT_DS_DID: did:plc:dsbfederationlocal24char
@@ -201,10 +205,11 @@ services:
       did-fixture-init:
         condition: service_completed_successfully
     volumes:
+      - ds2_pgsocket:/var/run/postgresql:ro
       - did-fixture:/did-fixture:ro
     environment:
       <<: *ds-environment
-      DATABASE_URL: postgresql://catbird:catbird_dev_password@postgres-ds2:5432/catbird
+      DATABASE_URL: postgresql://catbird:catbird_dev_password@%2Fvar%2Frun%2Fpostgresql/catbird
       SERVICE_DID: did:plc:dsbfederationlocal24char
       SELF_ENDPOINT: http://ds2:3001
       DEFAULT_DS_DID: did:web:ds1.catbird.blue
@@ -250,4 +255,6 @@ services:
     restart: "no"
 
 volumes:
+  ds1_pgsocket:
+  ds2_pgsocket:
   did-fixture:

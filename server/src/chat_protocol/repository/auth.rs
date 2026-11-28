@@ -2715,12 +2715,12 @@ async fn enrollment_requires_pending_hold(
         "SELECT EXISTS ( \
                  SELECT 1 FROM chat.devices \
                   WHERE user_did = $1 \
-                    AND NOT (dpop_jkt IS NULL AND device_name = 'federated-group-device') \
+                    AND device_origin = 'local' \
              ) AND ( \
                  EXISTS ( \
                      SELECT 1 FROM chat.devices \
                       WHERE user_did = $1 AND status = 'active' AND revoked_at IS NULL \
-                        AND NOT (dpop_jkt IS NULL AND device_name = 'federated-group-device') \
+                        AND device_origin = 'local' \
                  ) \
                  OR EXISTS (SELECT 1 FROM labyrinth.epoch_heads WHERE did = $1) \
                  OR EXISTS (SELECT 1 FROM labyrinth.epoch_head_floors WHERE did = $1) \
@@ -2819,9 +2819,9 @@ pub(super) async fn persist_enrollment_bootstrap_effects(
     let inserted_device = sqlx::query(
         r#"
         INSERT INTO chat.devices (
-            user_did, device_id, device_name, status, dpop_jkt,
+            user_did, device_id, device_name, status, dpop_jkt, device_origin,
             auth_generation, capabilities, last_active_at, created_at, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,1,chat.protocol_capabilities(),$6,$7,$7)
+        ) VALUES ($1,$2,$3,$4,$5,'local',1,chat.protocol_capabilities(),$6,$7,$7)
         "#,
     )
     .bind(scope.subject())

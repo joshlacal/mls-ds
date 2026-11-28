@@ -592,7 +592,7 @@ struct ErrorResponseBody {
     reason_code: Option<String>,
 }
 
-async fn parse_error_response(
+pub(super) async fn parse_error_response(
     resp: reqwest::Response,
     deadline: Instant,
 ) -> (String, Option<String>, Option<String>) {

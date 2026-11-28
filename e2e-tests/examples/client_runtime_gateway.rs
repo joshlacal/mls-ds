@@ -6,7 +6,7 @@ use anyhow::{ensure, Context, Result};
 use axum::{
     body::{to_bytes, Body},
     extract::{Request, State},
-    http::{Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     Router,
 };
@@ -15,7 +15,8 @@ use base64::{
     Engine as _,
 };
 use mls_e2e_tests::local_runtime_fixture::{
-    connect_guarded_request_database, seed_service_device, HttpsDidFixture, ServiceIdentity,
+    connect_guarded_request_database, dedicated_request_database_name,
+    install_reviewed_dedicated_baseline, seed_service_device, HttpsDidFixture, ServiceIdentity,
     ShippingServerFixture,
 };
 use p256::ecdsa::SigningKey;
@@ -37,6 +38,9 @@ use std::{
     time::Duration,
 };
 use uuid::Uuid;
+const READ_HEADERS: [&str; 2] = ["catbird-chat-read", "catbird-chat-read-signature"];
+const CORS_ALLOWED_HEADERS: &str =
+    "authorization, content-type, atproto-proxy, catbird-chat-read, catbird-chat-read-signature";
 const INPUT_MAX: usize = 16 * 1024 * 1024;
 const OUTPUT_MAX: usize = 32 * 1024 * 1024;
 const COLLECTION: &str = "blue.catbird.chat.device";
@@ -200,6 +204,11 @@ fn psql_value(db_url: &str, sql: &str) -> Result<String> {
 }
 
 fn create_database_clone(source: &str, target: &str) -> Result<DedicatedDatabase> {
+    let url = format!("postgresql://127.0.0.1:5432/{target}");
+    anyhow::ensure!(
+        dedicated_request_database_name(&url) == Some(target),
+        "federation fixture requires a dedicated clone name"
+    );
     psql_maintenance(&format!("CREATE DATABASE {target} TEMPLATE {source}"))?;
     Ok(DedicatedDatabase(target.to_string()))
 }
@@ -233,38 +242,7 @@ fn bootstrap_federation_tables(db_url: &str) -> Result<()> {
 }
 
 fn prepare_dedicated_federation_database(db_url: &str) -> Result<()> {
-    if psql_value(
-        db_url,
-        "SELECT to_regclass('chat.direct_request_remote_leases') IS NULL",
-    )? == "t"
-    {
-        psql_on(
-            db_url,
-            include_str!("../../server/migrations/20260919000022_federated_transport_inbox.sql"),
-        )?;
-    }
-    if psql_value(
-        db_url,
-        "SELECT to_regclass('chat.direct_request_outbound_routes_actor_recent') IS NULL",
-    )? == "t"
-    {
-        psql_on(
-            db_url,
-            include_str!(
-                "../../server/migrations/20260919000023_expired_federated_lease_release.sql"
-            ),
-        )?;
-    }
-    psql_on(
-        db_url,
-        include_str!("../../server/migrations/20260919000024_c33_coordinator_hardening.sql"),
-    )?;
-    psql_on(
-        db_url,
-        include_str!(
-            "../../server/migrations/20260919000025_federated_inventory_conversation_items.sql"
-        ),
-    )?;
+    install_reviewed_dedicated_baseline(db_url)?;
     bootstrap_federation_tables(db_url)?;
     psql_on(db_url, "TRUNCATE chat.direct_request_receipt_keys")?;
     let cursor_key_id = psql_value(
@@ -617,6 +595,19 @@ fn params(query: &str) -> Result<BTreeMap<String, String>> {
     }
     Ok(result)
 }
+fn read_admission_headers(headers: &HeaderMap) -> Result<Vec<(String, String)>> {
+    let mut forwarded = Vec::new();
+    for name in READ_HEADERS {
+        let values = headers.get_all(name);
+        let mut values = values.iter();
+        if let Some(value) = values.next() {
+            ensure!(values.next().is_none(), "duplicate read admission header");
+            forwarded.push((name.to_owned(), value.to_str()?.to_owned()));
+        }
+    }
+    Ok(forwarded)
+}
+
 fn actor_for_session(proxy: &Proxy, request: &Request) -> Option<Arc<Actor>> {
     let bearer = request
         .headers()
@@ -715,8 +706,7 @@ async fn serve(State(proxy): State<Arc<Proxy>>, request: Request) -> Response {
                 .split(',')
                 .map(|v| v.trim().to_ascii_lowercase())
                 .any(|h| {
-                    !h.is_empty()
-                        && !["authorization", "content-type", "atproto-proxy"].contains(&h.as_str())
+                    !h.is_empty() && !CORS_ALLOWED_HEADERS.split(", ").any(|allowed| allowed == h)
                 })
         {
             error(StatusCode::FORBIDDEN, "InvalidPreflight")
@@ -737,9 +727,7 @@ async fn serve(State(proxy): State<Arc<Proxy>>, request: Request) -> Response {
         );
         h.insert(
             "access-control-allow-headers",
-            "authorization, content-type, atproto-proxy"
-                .parse()
-                .unwrap(),
+            CORS_ALLOWED_HEADERS.parse().unwrap(),
         );
     }
     result
@@ -977,7 +965,8 @@ async fn serve_inner(proxy: &Proxy, request: Request) -> Response {
     if !matches!(method, Method::GET | Method::POST) {
         return error(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed");
     }
-    let bytes = match to_bytes(request.into_body(), INPUT_MAX).await {
+    let (parts, body) = request.into_parts();
+    let bytes = match to_bytes(body, INPUT_MAX).await {
         Ok(b) => b,
         Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "TooLarge"),
     };
@@ -1187,9 +1176,13 @@ async fn serve_inner(proxy: &Proxy, request: Request) -> Response {
     let Some(service) = service else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "Starting");
     };
+    let read_headers = match read_admission_headers(&parts.headers) {
+        Ok(headers) => headers,
+        Err(_) => return error(StatusCode::BAD_REQUEST, "InvalidReadHeaders"),
+    };
     match actor
         .identity
-        .forward_exact_service_request(
+        .forward_exact_service_request_with_headers(
             &proxy.http,
             &service,
             reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap(),
@@ -1200,6 +1193,7 @@ async fn serve_inner(proxy: &Proxy, request: Request) -> Response {
             } else {
                 Some(&bytes)
             },
+            &read_headers,
         )
         .await
     {
@@ -1247,6 +1241,13 @@ async fn bounded_forward(
         .request(parts.method, format!("{upstream}{}", parts.uri))
         .header("authorization", auth)
         .header("content-type", "application/json");
+    let read_headers = match read_admission_headers(&parts.headers) {
+        Ok(headers) => headers,
+        Err(_) => return error(StatusCode::BAD_REQUEST, "InvalidReadHeaders"),
+    };
+    for (name, value) in read_headers {
+        call = call.header(name, value);
+    }
     if !raw.is_empty() {
         call = call.body(raw);
     }
@@ -2064,6 +2065,59 @@ mod tests {
         .is_err());
     }
     #[test]
+    fn read_admission_forwards_only_client_supplied_claim_and_signature() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer fixture-session".parse().unwrap());
+        assert!(read_admission_headers(&headers).unwrap().is_empty());
+        headers.insert("catbird-chat-read", "aBc9_-".parse().unwrap());
+        headers.insert("catbird-chat-read-signature", "Z21_-".parse().unwrap());
+        let admission = read_admission_headers(&headers).unwrap();
+        assert_eq!(
+            admission,
+            [
+                ("catbird-chat-read".to_string(), "aBc9_-".to_string()),
+                (
+                    "catbird-chat-read-signature".to_string(),
+                    "Z21_-".to_string()
+                ),
+            ]
+        );
+        headers.append("catbird-chat-read", "second".parse().unwrap());
+        assert!(read_admission_headers(&headers).is_err());
+    }
+
+    #[tokio::test]
+    async fn bounded_forward_preserves_read_admission_and_repeated_query_fields() {
+        const QUERY: &str = "supportedProtocolVersions=1&supportedProtocolVersions=2";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new().fallback(|request: Request| async move {
+            let headers = read_admission_headers(request.headers()).unwrap();
+            axum::Json(json!({"query": request.uri().query(), "headers": headers}))
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let request = Request::builder()
+            .uri(format!("/xrpc/blue.catbird.chat.getConversations?{QUERY}"))
+            .header("authorization", "Bearer service-fixture")
+            .header(READ_HEADERS[0], "original-claim")
+            .header(READ_HEADERS[1], "original-signature")
+            .body(Body::empty())
+            .unwrap();
+        let result = bounded_forward(State((reqwest::Client::new(), upstream)), request).await;
+        assert_eq!(result.status(), StatusCode::OK);
+        let bytes = to_bytes(result.into_body(), 2048).await.unwrap();
+        let echoed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            echoed,
+            json!({
+                "query": QUERY,
+                "headers": [[READ_HEADERS[0], "original-claim"], [READ_HEADERS[1], "original-signature"]]
+            })
+        );
+        server.abort();
+    }
+
+    #[test]
     fn key_and_query_guards() {
         assert!(decode_key(&json!(STANDARD.encode([7; 32]))).is_ok());
         assert!(decode_key(&json!({"$bytes":STANDARD.encode([7;32]),"extra":true})).is_err());
@@ -2138,6 +2192,22 @@ mod tests {
             serve(State(proxy.clone()), wrong).await.status(),
             StatusCode::FORBIDDEN
         );
+        let preflight = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/xrpc/blue.catbird.chat.getConversations")
+            .header("origin", &proxy.origin)
+            .header("access-control-request-method", "GET")
+            .header("access-control-request-headers", READ_HEADERS.join(", "))
+            .body(Body::empty())
+            .unwrap();
+        let allowed = serve(State(proxy.clone()), preflight).await;
+        assert_eq!(allowed.status(), StatusCode::NO_CONTENT);
+        let advertised = allowed.headers()["access-control-allow-headers"]
+            .to_str()
+            .unwrap();
+        assert!(READ_HEADERS
+            .iter()
+            .all(|name| advertised.split(", ").any(|h| h == *name)));
         let arrays=Request::builder().uri("/xrpc/blue.catbird.chat.getConversations?supportedProtocolVersions=1&supportedProtocolVersions=2").header("host",&host).header("authorization","Bearer opaque").body(Body::empty()).unwrap();
         assert_eq!(
             serve(State(proxy), arrays).await.status(),

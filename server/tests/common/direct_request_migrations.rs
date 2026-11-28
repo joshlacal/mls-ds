@@ -46,7 +46,7 @@ pub fn reviewed_baseline() -> [BaselineMigration; 14] {
     ]
 }
 
-pub fn reviewed_request_migrations() -> [BaselineMigration; 61] {
+pub fn reviewed_request_migrations() -> [BaselineMigration; 75] {
     [
         baseline!(20260919000001, "direct request preparation", "20260919000001_direct_request_preparation.sql", "d4d3527aa77b8fe91d8d754f72290b682571cc6731866d72c059f10d4b2f7cf8ef629069737addeedaabd6f6eee682ca"),
         baseline!(20260919000002, "direct request publication", "20260919000002_direct_request_publication.sql", "7fda0b09fcdef20e4da2e1701f6a56c12f636f7881b46e2f6e249cb0d5fc2aa63c734dc07cbb543169398253e29cec9e"),
@@ -109,6 +109,20 @@ pub fn reviewed_request_migrations() -> [BaselineMigration; 61] {
         baseline!(20261113000001, "remote lifecycle recovery bindings", "20261113000001_remote_lifecycle_recovery_bindings.sql", "78975bab32bfaa527ee1233ad49b36956d91fb4c9fef47533365cabd6c98778b50709a57fda8fa5c5933fab388e9e596"),
         baseline!(20261114000001, "wave2 multidevice and spaces nov12", "20261114000001_wave2_multidevice_and_spaces_nov12.sql", "f32c9403bbcd7ed6bde26a463912c83f0d95aecffcf7040d5622d4db9e1eb6263db4e0d6edaf7062217098eaa13fe133"),
         baseline!(20261115000001, "wave2 r2 archive watermark", "20261115000001_wave2_r2_archive_watermark.sql", "a9e60f360a413ff8bcc8a2a1cc083de17c569a0f293cc9c52ac21bd9aacaee6ce3e1762894cb54ef259c7d2d3911cb92"),
+        baseline!(20261116000003, "pending device promotion audit", "20261116000003_pending_device_promotion_audit.sql", "6000aad2cb12b296fac5b4ec6e11c66df8bdbfdff2c209ae52dc4aa174b50ca52854ff373ad3a4258922504f1beb3c0d"),
+        baseline!(20261116000004, "recovery shares", "20261116000004_recovery_shares.sql", "d6e2970a0a7fb34a1fe1bccef389d3d487957f0a8a49f82a020b29248a4fa8dd716e2a81b37227b0be540a77a260b6ea"),
+        baseline!(20261116000005, "account deletion retry binding", "20261116000005_account_deletion_retry_binding.sql", "d794a02be9e84436d320ebd91a3c534f2683447085bb92647bfe1746c9dbf02464f5f09d1aa5e74e68d9672a7251137c"),
+        baseline!(20261117000001, "account deletion operation bounds", "20261117000001_account_deletion_operation_bounds.sql", "cb5453f212f7a736268eb93bea2e7c5dc6bd76ece844eb2c436ed4d7ec618a686e122501362f4ce37dc92a58b083a904"),
+        baseline!(20261117000002, "transport retention time", "20261117000002_transport_retention_time.sql", "10063fa29142ba09f069c75ffb79c14d6cfe4a5a361e3dbf80b5aa052a09dc1bc8c96350723529448db338ba1fe4746b"),
+        baseline!(20261117000003, "account deletion relay receipts", "20261117000003_account_deletion_relay_receipts.sql", "80854c0776dbaae4903e09266c840b5d22ba64e555b66257e5608a7905694377bd6b5c6bf674c2fe19fbc81299f71fc0"),
+        baseline!(20261117000004, "hosted erasure obligations", "20261117000004_hosted_erasure_obligations.sql", "152e0de5c9c1b963eb247ccbe34b84e7f60bb0f6e578591942cbce5b4a6a3e7d6db5f03fedb63bbf74d97026e7c4edf3"),
+        baseline!(20261117000005, "remote recovery package transfers", "20261117000005_remote_recovery_package_transfers.sql", "adf2dd561f16f4d7ae83ee3c158c0dbe098a9d1badc83f2632c790f1a43c9fcf22e4f581c96a96b2c43cb56c6765cc15"),
+        baseline!(20261124000001, "pin search path for extension calls", "20261124000001_pin_search_path_for_extension_calls.sql", "1e99dfd1a6a20377121be2484184e90ff603f50c05128d674a359398dfd37b7309f33f672ab0fe9537f13b2f67b2fd22"),
+        baseline!(20261124000002, "moderation account labels", "20261124000002_moderation_account_labels.sql", "6bbf1b0980d6e6734ec35adbbfe963e452b8a886c03ffba3aa4501ed28e955b4f989de93b82df291d0e62e45c846bf69"),
+        baseline!(20261125000001, "space uri at space", "20261125000001_space_uri_at_space.sql", "897c4b1ed3f5bda25a9291e8c95e9da82965e717f80a9f1a7d2afd279507e25a43c30d578365b2ee387fee73cebbeb90"),
+        baseline!(20261203000001, "space grants", "20261203000001_space_grants.sql", "3272d43077e1074a8fecd073112e8d60c122edad42746c757d8d15539330f4a343808b8691f925c56379a90dcd135f53"),
+        baseline!(20261203000002, "chat device origin", "20261203000002_chat_device_origin.sql", "0cf55e68f6c390451ec1197e42991faf95255e453c6cf34d3c23fafb333c9a6efec823ae004cf36b63012fffd9d7ea5c"),
+        baseline!(20261203000003, "push recipient settlement", "20261203000003_push_recipient_settlement.sql", "39a81a1629cd30c231bf715addfa0e27261ab9d8f7e0d116e13e1f2d107eec2bda2efd2333d8239364fecd914c016725"),
     ]
 }
 pub fn reviewed_auth_replay_prerequisite() -> BaselineMigration {

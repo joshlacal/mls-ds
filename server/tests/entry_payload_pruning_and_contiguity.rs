@@ -425,8 +425,9 @@ async fn i13_receipt_survives_all_device_ack_payload_pruning_and_preserves_seq_c
     // 4. getEntries still returns contiguous seqs with payloadPruned: true + verifiable sequencerReceipt!
     let (entries_status, entries_body) = http::send(
         router.clone(),
-        http::unsigned_get_request(
+        http::signed_get_request(
             &recipient_dev,
+            &EdSigningKey::from_bytes(&fixture.recipient_ed25519_seed),
             "blue.catbird.chat.getEntries",
             &format!(
                 "actorDeviceId={}&conversationId={}&afterSeq=0&limit=50",
@@ -625,8 +626,9 @@ async fn delete_account_data_sequences_account_deleted_entry_in_active_conversat
     let chat_router = http::router_for_authenticated_acceptance(pool.clone()).await;
     let (status, body) = http::send(
         chat_router,
-        http::unsigned_get_request(
+        http::signed_get_request(
             &recipient_dev,
+            &EdSigningKey::from_bytes(&fixture.recipient_ed25519_seed),
             "blue.catbird.chat.getEntries",
             &format!(
                 "actorDeviceId={}&conversationId={}&afterSeq=0&limit=50",
@@ -869,8 +871,9 @@ async fn assert_c33_transport_only_home_retains_application_until_ceiling(
     assert!(projection.get("signedRequest").is_none());
     let (status, page) = http::send(
         router.clone(),
-        http::unsigned_get_request(
+        http::signed_get_request(
             sender,
+            &EdSigningKey::from_bytes(&fixture.sender_ed25519_seed),
             "blue.catbird.chat.getEntries",
             &format!(
                 "actorDeviceId={}&conversationId={}&afterSeq={}&limit=50",

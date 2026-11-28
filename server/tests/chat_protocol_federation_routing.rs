@@ -764,7 +764,8 @@ fn build_authenticated_request_to(
 
 fn build_authenticated_get_request(
     user_did: &str,
-    _device_id: Uuid,
+    device_id: Uuid,
+    device_signing: &Ed25519SigningKey,
     dpop_signing_key: &P256SigningKey,
     dpop_jwk: &Value,
     dpop_jkt: &str,
@@ -799,13 +800,15 @@ fn build_authenticated_get_request(
         Uuid::new_v4().as_bytes(),
     );
 
-    Request::builder()
+    let mut request = Request::builder()
         .method("GET")
         .uri(format!("/xrpc/{endpoint}?{query}"))
         .header("authorization", format!("Bearer {access_token}"))
         .header("dpop", proof)
         .body(Body::empty())
-        .expect("build request")
+        .expect("build request");
+    common::http_acceptance::sign_read_request(&mut request, user_did, device_id, device_signing);
+    request
 }
 
 // =============================================================================
@@ -1813,6 +1816,7 @@ async fn test_allowlisted_remote_ds_did_persisted_end_to_end() {
     let get_convos_req = build_authenticated_get_request(
         &fixture.actor_did,
         fixture.actor_device_id,
+        &fixture.actor_ed25519_signing_key,
         &home.dpop_key,
         &home.dpop_jwk,
         &home.dpop_jkt,
@@ -2075,6 +2079,13 @@ async fn a_relayed_add_is_retryable_while_the_new_members_home_cannot_answer() {
     let pool = database.connect(4).await;
     ensure_verifier_env(&pool).await;
     std::env::set_var("CHAT_CUTOVER_ENABLED", "1");
+    fn sequencer_destination() -> ValidatedRemoteDestination {
+        ValidatedRemoteDestination {
+            url: SEQ_ENDPOINT.parse().unwrap(),
+            host: "seq.example.net".to_owned(),
+            addrs: vec!["93.184.216.35:443".parse().unwrap()],
+        }
+    }
     let resolver = DsResolver::new(
         pool.clone(),
         reqwest::Client::new(),
@@ -2087,13 +2098,7 @@ async fn a_relayed_add_is_retryable_while_the_new_members_home_cannot_answer() {
         if target != SEQ_DS_DID && target != SEQ_ENDPOINT {
             return None;
         }
-        Some(Box::pin(async {
-            Ok(ValidatedRemoteDestination {
-                url: SEQ_ENDPOINT.parse().unwrap(),
-                host: "seq.example.net".to_owned(),
-                addrs: vec!["93.184.216.35:443".parse().unwrap()],
-            })
-        }))
+        Some(Box::pin(async { Ok(sequencer_destination()) }))
     }));
     let rt = ChatRuntime::from_env(Arc::new(catbird_server::realtime::SseState::new(8)))
         .expect("build clean-chat runtime")
@@ -2357,7 +2362,7 @@ async fn a_relayed_add_is_retryable_while_the_new_members_home_cannot_answer() {
     let creation = scope_sim_ds(
         hooks.clone(),
         relay_group_mutation_to_sequencer(
-            SEQ_ENDPOINT,
+            &sequencer_destination(),
             SELF_DS_DID,
             SEQ_DS_DID,
             SECRET.as_bytes(),

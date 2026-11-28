@@ -313,6 +313,14 @@ async fn d1_cross_server_group_relay_sequences_on_authority_and_fans_out_with_i1
     );
     let seq_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let seq_addr = seq_listener.local_addr().unwrap();
+    // These fixture names resolve only through the validated socket pins.
+    let seq_destination = ValidatedRemoteDestination {
+        url: format!("http://seq-relay.invalid:{}", seq_addr.port())
+            .parse()
+            .unwrap(),
+        host: "seq-relay.invalid".to_owned(),
+        addrs: vec![seq_addr],
+    };
     tokio::spawn(async move {
         axum::serve(seq_listener, group_relay_router(seq_state))
             .await
@@ -327,6 +335,13 @@ async fn d1_cross_server_group_relay_sequences_on_authority_and_fans_out_with_i1
     );
     let home_b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let home_b_addr = home_b_listener.local_addr().unwrap();
+    let home_b_destination = ValidatedRemoteDestination {
+        url: format!("http://delivery-relay.invalid:{}", home_b_addr.port())
+            .parse()
+            .unwrap(),
+        host: "delivery-relay.invalid".to_owned(),
+        addrs: vec![home_b_addr],
+    };
     tokio::spawn(async move {
         axum::serve(home_b_listener, group_relay_router(home_b_state))
             .await
@@ -335,7 +350,7 @@ async fn d1_cross_server_group_relay_sequences_on_authority_and_fans_out_with_i1
 
     // Sender on remote home_a relays real OpenMLS PrivateMessage sendMessage via home_a -> sequencer!
     let relay_out = relay_group_mutation_to_sequencer(
-        &format!("http://{seq_addr}"),
+        &seq_destination,
         home_a_did,
         seq_did,
         s2s_secret,
@@ -370,7 +385,7 @@ async fn d1_cross_server_group_relay_sequences_on_authority_and_fans_out_with_i1
         close_authority: None,
     };
     let gap = deliver_group_entry_to_remote_home(
-        &format!("http://{home_b_addr}"),
+        &home_b_destination,
         seq_did,
         home_b_did,
         s2s_secret,
@@ -392,16 +407,12 @@ async fn d1_cross_server_group_relay_sequences_on_authority_and_fans_out_with_i1
         &fixture,
         seq_did,
         (Some(home_a_did), None),
-        ValidatedRemoteDestination {
-            url: format!("http://{seq_addr}").parse().unwrap(),
-            host: "127.0.0.1".to_owned(),
-            addrs: vec![seq_addr],
-        },
+        seq_destination,
     )
     .await;
     // Sequencer fans out to the registered member on Bob's home DS.
     deliver_group_entry_to_remote_home(
-        &format!("http://{home_b_addr}"),
+        &home_b_destination,
         seq_did,
         home_b_did,
         s2s_secret,
@@ -679,6 +690,10 @@ async fn a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_hom
         signing: auth,
     };
     http::cache_device_did(&sender).await;
+    http::register_read_key(
+        sender.device_id,
+        &ed25519_dalek::SigningKey::from_bytes(&fixture.sender_ed25519_seed),
+    );
     // Authenticated requests record the sender's UTC activity day even when
     // the sequencer declines the send. Seed an already-active sender so the
     // snapshots below still compare every device column and all chat state.
@@ -779,7 +794,7 @@ async fn a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_hom
     let forged = scope_sim_ds(
         forger_hooks,
         relay_group_mutation_to_sequencer(
-            &format!("https://{}", host(SEQ)),
+            &destination(SEQ),
             FORGER,
             SEQ,
             SECRET.as_bytes(),
@@ -1141,14 +1156,14 @@ async fn send_at(
 }
 
 /// The invitee's scoped `getConversations` session identity at its home.
-async fn scoped_inventory_session(router: &axum::Router, device: &http::Device) -> String {
+async fn scoped_inventory_session(router: &axum::Router, device: &http::ReadDevice) -> String {
     let query = format!(
         "actorDeviceId={}&limit=100&supportedProtocolVersions=1&supportedProtocolVersions=2",
         device.device_id
     );
     let (status, page) = http::send(
         router.clone(),
-        http::unsigned_get_request(device, "blue.catbird.chat.getConversations", &query),
+        device.get("blue.catbird.chat.getConversations", &query),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "getConversations: {page}");
@@ -1175,7 +1190,7 @@ async fn a_remote_group_index_change_rotates_the_invitees_scoped_inventory_sessi
     let pool = db.connect(2).await;
     http::ensure_fence(&pool).await;
     let router = http::router_for_authenticated_acceptance(pool.clone()).await;
-    let invitee = http::seed_device(&pool).await;
+    let invitee = http::seed_read_device(&pool).await;
     let (group_a, group_b, welcome) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     // Exactly the rows `apply_membership_evidence` writes for a verified entry.
     let index = |conversation_id: Uuid, status: &'static str, evidence_seq: i64| {

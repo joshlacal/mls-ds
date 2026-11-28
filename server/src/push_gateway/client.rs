@@ -25,7 +25,7 @@ use sha2::{Digest as _, Sha256};
 use sqlx::FromRow;
 use uuid::Uuid;
 
-use super::ssrf::{validate_push_gateway_url, PushGatewaySsrfError};
+use super::ssrf::{validate_push_gateway_url, PushGatewaySsrfError, ValidatedGatewayTarget};
 use crate::storage::DbPool;
 
 /// Why a wake dispatch stopped, by what a retry could change.
@@ -52,6 +52,29 @@ fn hex_lower(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+/// Covers database reads, DNS, transport, and binding cleanup for one recipient.
+pub(crate) const PUSH_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
+
+async fn resolve_gateway_target(url: String) -> Result<ValidatedGatewayTarget, PushDispatchError> {
+    #[cfg(feature = "sim")]
+    let sim = crate::sim_hooks::active_sim_ds();
+    let answer = tokio::task::spawn_blocking(move || {
+        #[cfg(feature = "sim")]
+        if let Some(sim) = sim {
+            return crate::sim_hooks::with_sim_ds(sim, || validate_push_gateway_url(&url));
+        }
+        validate_push_gateway_url(&url)
+    })
+    .await
+    .map_err(|_| PushDispatchError::Unavailable("gateway DNS worker stopped".into()))?;
+    answer.map_err(|error| match error {
+        PushGatewaySsrfError::DnsResolutionFailed(_) => {
+            PushDispatchError::Unavailable(format!("push gateway DNS: {error}"))
+        }
+        error => PushDispatchError::Rejected(format!("push gateway SSRF check: {error}")),
+    })
 }
 
 /// Maximum MLS `PrivateMessage` ciphertext size (`2,200` bytes) eligible for inline embedding (`I12`).
@@ -88,6 +111,25 @@ pub struct PushWakeDispatch {
     pub seq: i64,
     pub epoch: i64,
     pub ciphertext: Option<Vec<u8>>,
+}
+
+impl PushWakeDispatch {
+    fn payload(&self) -> WakePayload {
+        WakePayload {
+            wake_kind: self.wake_kind.to_generated(),
+            conversation_id: self.conversation_id.to_string().into(),
+            generation: self.generation,
+            seq: self.seq,
+            epoch: self.epoch,
+            ciphertext: self
+                .ciphertext
+                .as_ref()
+                .filter(|bytes| bytes.len() <= INLINE_CIPHERTEXT_MAX_BYTES)
+                .cloned()
+                .map(Bytes),
+            extra_data: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -164,144 +206,194 @@ impl PushGatewayClient {
         candidates: &[(String, Uuid)],
         wake: PushWakeDispatch,
     ) -> Result<usize, PushDispatchError> {
-        if candidates.is_empty() {
-            return Ok(0);
-        }
-
-        let inline_ct = wake
-            .ciphertext
-            .filter(|bytes| bytes.len() <= INLINE_CIPHERTEXT_MAX_BYTES)
-            .map(Bytes);
-
-        let payload = WakePayload {
-            wake_kind: wake.wake_kind.to_generated(),
-            conversation_id: wake.conversation_id.to_string().into(),
-            generation: wake.generation,
-            seq: wake.seq,
-            epoch: wake.epoch,
-            ciphertext: inline_ct,
-            extra_data: None,
-        };
-
-        let mut delivered = 0_usize;
-        for (user_did, device_id) in candidates {
-            // D2 home-DS-only check: if `public.did_ds_mappings` explicitly maps `user_did` to a
-            // different DS DID, this DS is NOT the user's home DS and MUST NOT send push wakes!
-            let mapped_ds: Option<String> = sqlx::query_scalar(
-                "SELECT ds_did FROM public.did_ds_mappings WHERE actor_did = $1 AND expires_at > $2",
-            )
-            .bind(user_did)
-            .bind(crate::sim_hooks::current_utc())
-            .fetch_optional(pool)
-            .await?;
-
-            if let Some(ds_did) = mapped_ds {
-                if crate::identity::canonical_did(&ds_did) != self.service_did {
-                    continue;
+        use futures::{stream, StreamExt};
+        let mut pending = candidates.to_vec();
+        let mut delivered = 0;
+        let mut permanent_failures = 0;
+        let mut refusal = None;
+        let mut exhausted = None;
+        // Live chat wakes are best effort. Complete each round across all remaining
+        // devices before retrying. The direct-request outbox owns its own retry deadline.
+        const BACKOFF: [Duration; 3] = [
+            Duration::ZERO,
+            Duration::from_millis(250),
+            Duration::from_secs(1),
+        ];
+        let wake = &wake;
+        for (round, delay) in BACKOFF.into_iter().enumerate() {
+            if pending.is_empty() {
+                break;
+            }
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let mut attempts = stream::iter(std::mem::take(&mut pending))
+                .map(|(did, device)| async move {
+                    let result = self
+                        .dispatch_for_local_recipient(pool, &did, device, wake)
+                        .await;
+                    ((did, device), result)
+                })
+                .buffer_unordered(8);
+            while let Some((target, result)) = attempts.next().await {
+                match result {
+                    Ok(count) => delivered += count,
+                    Err(error @ PushDispatchError::Rejected(_)) => {
+                        permanent_failures += 1;
+                        refusal = Some(error);
+                    }
+                    Err(error) => {
+                        pending.push(target);
+                        if round + 1 == BACKOFF.len() {
+                            exhausted = Some(error);
+                        }
+                    }
                 }
             }
+        }
+        if let Some(error) = exhausted.or(refusal) {
+            tracing::warn!(
+                delivered,
+                permanent_failures,
+                transient_failures = pending.len(),
+                "Push wake delivery ended with unsuccessful recipients"
+            );
+            return Err(error);
+        }
+        Ok(delivered)
+    }
 
-            let binding: Option<LocalGatewayBindingRow> = sqlx::query_as(
-                "SELECT b.user_did, b.device_id, b.gateway_url, b.app_id, b.push_key \
-                   FROM chat.push_gateway_bindings b \
-                   JOIN chat.devices d ON d.user_did = b.user_did AND d.device_id = b.device_id \
-                  WHERE b.user_did = $1 AND b.device_id = $2 AND d.status = 'active'",
-            )
-            .bind(user_did)
-            .bind(device_id)
-            .fetch_optional(pool)
-            .await?;
+    /// Make one attempt, checking the current device, binding, and home even on retries.
+    pub(crate) async fn dispatch_for_local_recipient(
+        &self,
+        pool: &DbPool,
+        user_did: &str,
+        device_id: Uuid,
+        wake: &PushWakeDispatch,
+    ) -> Result<usize, PushDispatchError> {
+        tokio::time::timeout(
+            PUSH_ATTEMPT_TIMEOUT,
+            self.send_if_bound(pool, user_did, device_id, wake),
+        )
+        .await
+        .map_err(|_| PushDispatchError::Unavailable("recipient attempt timed out".into()))?
+    }
 
-            let Some(binding) = binding else {
-                continue;
-            };
+    async fn send_if_bound(
+        &self,
+        pool: &DbPool,
+        user_did: &str,
+        device_id: Uuid,
+        wake: &PushWakeDispatch,
+    ) -> Result<usize, PushDispatchError> {
+        // D2 home-DS-only check: if `public.did_ds_mappings` explicitly maps `user_did` to a
+        // different DS DID, this DS is NOT the user's home DS and MUST NOT send push wakes!
+        let mapped_ds: Option<String> = sqlx::query_scalar(
+            "SELECT ds_did FROM public.did_ds_mappings WHERE actor_did = $1 AND expires_at > $2",
+        )
+        .bind(user_did)
+        .bind(crate::sim_hooks::current_utc())
+        .fetch_optional(pool)
+        .await?;
 
-            // ponytail: the SSRF resolver reports every DNS failure alike, so
-            // a gone host retries with a temporary one, bounded by the wake's
-            // own expiry; type its DNS kinds if that ever matters.
-            let validated =
-                validate_push_gateway_url(&binding.gateway_url).map_err(|error| match error {
-                    PushGatewaySsrfError::DnsResolutionFailed(_) => {
-                        PushDispatchError::Unavailable(format!("push gateway DNS: {error}"))
-                    }
-                    error => {
-                        PushDispatchError::Rejected(format!("push gateway SSRF check: {error}"))
-                    }
-                })?;
-
-            let http_client = if validated.is_test_override || validated.pinned_addrs.is_empty() {
-                static UNPINNED_PUSH_GATEWAY_CLIENT: std::sync::OnceLock<reqwest::Client> =
-                    std::sync::OnceLock::new();
-                UNPINNED_PUSH_GATEWAY_CLIENT
-                    .get_or_init(|| {
-                        reqwest::Client::builder()
-                            .redirect(reqwest::redirect::Policy::none())
-                            .timeout(Duration::from_secs(10))
-                            .build()
-                            .expect("build unpinned push gateway HTTP client")
-                    })
-                    .clone()
-            } else {
-                reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(Duration::from_secs(10))
-                    .resolve_to_addrs(&validated.host, &validated.pinned_addrs)
-                    .build()
-                    .map_err(|e| PushDispatchError::Unavailable(e.to_string()))?
-            };
-
-            let req_body = Deliver {
-                app_id: binding.app_id.clone().into(),
-                push_key: binding.push_key.clone().into(),
-                payload: payload.clone(),
-            };
-            let body_bytes = catbird_server::atproto_conv::wire_json_bytes(&req_body)
-                .map_err(|e| PushDispatchError::Rejected(e.to_string()))?;
-            let body_sha256 = hex_lower(&Sha256::digest(&body_bytes));
-
-            let aud_did = format!("did:web:{}", validated.host);
-            let jwt = self
-                .mint_deliver_jwt(&aud_did, &binding.gateway_url, &body_sha256)
-                .map_err(PushDispatchError::Rejected)?;
-
-            let resp = crate::sim_hooks::send_reqwest(
-                http_client
-                    .post(&validated.effective_url)
-                    .header(reqwest::header::AUTHORIZATION, format!("Bearer {jwt}"))
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(body_bytes),
-            )
-            .await
-            .map_err(|e| {
-                PushDispatchError::Unavailable(format!("push gateway POST failed: {e}"))
-            })?;
-
-            let status = resp.status();
-            if status == reqwest::StatusCode::GONE {
-                sqlx::query(
-                    "DELETE FROM chat.push_gateway_bindings WHERE user_did = $1 AND device_id = $2 AND push_key = $3",
-                )
-                .bind(&binding.user_did)
-                .bind(binding.device_id)
-                .bind(&binding.push_key)
-                .execute(pool)
-                .await?;
-            } else if status.is_success() {
-                delivered += 1;
-            } else if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                return Err(PushDispatchError::Unavailable(format!(
-                    "push gateway returned status {}",
-                    status.as_u16()
-                )));
-            } else {
-                return Err(PushDispatchError::Rejected(format!(
-                    "push gateway returned unexpected status {}",
-                    status.as_u16()
-                )));
+        if let Some(ds_did) = mapped_ds {
+            if crate::identity::canonical_did(&ds_did) != self.service_did {
+                return Ok(0);
             }
         }
 
-        Ok(delivered)
+        let binding: Option<LocalGatewayBindingRow> = sqlx::query_as(
+            "SELECT b.user_did, b.device_id, b.gateway_url, b.app_id, b.push_key \
+               FROM chat.push_gateway_bindings b \
+               JOIN chat.devices d ON d.user_did = b.user_did AND d.device_id = b.device_id \
+              WHERE b.user_did = $1 AND b.device_id = $2 AND d.status = 'active'",
+        )
+        .bind(user_did)
+        .bind(device_id)
+        .fetch_optional(pool)
+        .await?;
+
+        let Some(binding) = binding else {
+            return Ok(0);
+        };
+
+        // ponytail: the SSRF resolver reports every DNS failure alike, so
+        // a gone host retries with a temporary one, bounded by the wake's
+        // own expiry; type its DNS kinds if that ever matters.
+        let validated = resolve_gateway_target(binding.gateway_url.clone()).await?;
+
+        let http_client = if validated.is_test_override || validated.pinned_addrs.is_empty() {
+            static UNPINNED_PUSH_GATEWAY_CLIENT: std::sync::OnceLock<reqwest::Client> =
+                std::sync::OnceLock::new();
+            UNPINNED_PUSH_GATEWAY_CLIENT
+                .get_or_init(|| {
+                    reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .timeout(Duration::from_secs(10))
+                        .build()
+                        .expect("build unpinned push gateway HTTP client")
+                })
+                .clone()
+        } else {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(10))
+                .no_proxy()
+                .resolve_to_addrs(&validated.host, &validated.pinned_addrs)
+                .build()
+                .map_err(|e| PushDispatchError::Unavailable(e.to_string()))?
+        };
+
+        let req_body = Deliver {
+            app_id: binding.app_id.clone().into(),
+            push_key: binding.push_key.clone().into(),
+            payload: wake.payload(),
+        };
+        let body_bytes = catbird_server::atproto_conv::wire_json_bytes(&req_body)
+            .map_err(|e| PushDispatchError::Rejected(e.to_string()))?;
+        let body_sha256 = hex_lower(&Sha256::digest(&body_bytes));
+
+        let aud_did = format!("did:web:{}", validated.host);
+        let jwt = self
+            .mint_deliver_jwt(&aud_did, &binding.gateway_url, &body_sha256)
+            .map_err(PushDispatchError::Rejected)?;
+
+        let resp = crate::sim_hooks::send_reqwest(
+            http_client
+                .post(&validated.effective_url)
+                .header(reqwest::header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body_bytes),
+        )
+        .await
+        .map_err(|e| PushDispatchError::Unavailable(format!("push gateway POST failed: {e}")))?;
+
+        let status = resp.status();
+        if status == reqwest::StatusCode::GONE {
+            sqlx::query(
+                "DELETE FROM chat.push_gateway_bindings WHERE user_did = $1 AND device_id = $2 AND push_key = $3 AND gateway_url = $4 AND app_id = $5",
+            )
+            .bind(&binding.user_did)
+            .bind(binding.device_id)
+            .bind(&binding.push_key)
+            .bind(&binding.gateway_url)
+            .bind(&binding.app_id)
+            .execute(pool)
+            .await?;
+        } else if status.is_success() {
+            return Ok(1);
+        } else if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(PushDispatchError::Unavailable(format!(
+                "push gateway returned status {}",
+                status.as_u16()
+            )));
+        } else {
+            return Err(PushDispatchError::Rejected(format!(
+                "push gateway returned unexpected status {}",
+                status.as_u16()
+            )));
+        }
+        Ok(0)
     }
 }
 

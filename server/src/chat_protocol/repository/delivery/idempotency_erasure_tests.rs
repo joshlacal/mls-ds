@@ -143,7 +143,12 @@ async fn served(ds: &Ds, sent: &Sent) -> Value {
     );
     let (status, page) = http::send(
         ds.router.clone(),
-        http::unsigned_get_request(&reader, "blue.catbird.chat.getEntries", &query),
+        http::signed_get_request(
+            &reader,
+            &ed25519_dalek::SigningKey::from_bytes(&f.recipient_ed25519_seed),
+            "blue.catbird.chat.getEntries",
+            &query,
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "getEntries: {page}");

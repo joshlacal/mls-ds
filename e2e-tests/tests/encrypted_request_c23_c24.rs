@@ -185,6 +185,7 @@ async fn fixture() -> anyhow::Result<Fixture> {
         engine.create_key_package(&identity)?;
         let public = engine.identity_public_key(&identity)?;
         seed_service_device(&id, &public)?;
+        id.bind_read_signer(&engine, &identity)?;
         let key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(&public));
         Ok(Party {
             id,

@@ -168,7 +168,7 @@ async fn mf06_and_mf07_retired_push_route_is_404_and_signed_reads_enforce_ed2551
     };
     http::cache_device_did(&sender_dev).await;
 
-    let router = http::router_for_authenticated_acceptance_strict_reads(pool.clone()).await;
+    let router = http::router_for_authenticated_acceptance(pool.clone()).await;
 
     // M-F06: legacy unsigned updatePushToken is completely unrouted (404)
     let (push_status, _) = http::send(
@@ -188,13 +188,27 @@ async fn mf06_and_mf07_retired_push_route_is_404_and_signed_reads_enforce_ed2551
         fixture.sender_device_id, fixture.conversation_id
     );
 
-    // M-F07 (1): Unsigned read rejected when require_signed_reads is active
+    // M-F07: The standard router requires the enrolled device key even for a valid account token.
     let (unsigned_status, _) = http::send(
         router.clone(),
         http::unsigned_get_request(&sender_dev, "blue.catbird.chat.getEntries", &raw_query),
     )
     .await;
     assert_eq!(unsigned_status, StatusCode::UNAUTHORIZED);
+
+    // The account's valid token cannot claim the enrolled device with a different signing key.
+    let other_key = EdSigningKey::from_bytes(&rand::random());
+    let (other_status, _) = http::send(
+        router.clone(),
+        http::signed_get_request(
+            &sender_dev,
+            &other_key,
+            "blue.catbird.chat.getEntries",
+            &raw_query,
+        ),
+    )
+    .await;
+    assert_eq!(other_status, StatusCode::UNAUTHORIZED);
 
     // M-F07 (2): Tampered query string in signed read claim rejected
     let sender_ed = EdSigningKey::from_bytes(&fixture.sender_ed25519_seed);
@@ -435,8 +449,9 @@ async fn f03_non_admin_group_request_reset_rejected_while_admin_succeeds_and_mf0
 
     let (post_revoke_read_status, _) = http::send(
         router,
-        http::unsigned_get_request(
+        http::signed_get_request(
             &recipient_dev,
+            &non_admin_ed,
             "blue.catbird.chat.getEntries",
             &format!(
                 "actorDeviceId={}&conversationId={}&afterSeq=0&limit=10",
@@ -523,12 +538,11 @@ fn assert_exact_signed_request(
 /// inventory session its own getConversations opens.
 async fn leaf_recovery_inbox(
     router: axum::Router,
-    device: &http::Device,
+    device: &http::ReadDevice,
 ) -> Vec<serde_json::Value> {
     let (status, conversations) = http::send(
         router.clone(),
-        http::unsigned_get_request(
-            device,
+        device.get(
             "blue.catbird.chat.getConversations",
             &format!("actorDeviceId={}&limit=50", device.device_id),
         ),
@@ -538,8 +552,7 @@ async fn leaf_recovery_inbox(
     let session = conversations["inventorySessionId"].as_str().unwrap();
     let (status, inbox) = http::send(
         router,
-        http::unsigned_get_request(
-            device,
+        device.get(
             "blue.catbird.chat.getLeafRecoveryInbox",
             &format!(
                 "actorDeviceId={}&inventorySessionId={session}&limit=50",
@@ -568,8 +581,14 @@ async fn r4_leaf_recovery_views_carry_exactly_the_requesters_signed_request() {
         seed_clean_slate_application_fixture(&pool, false, "did:web:chat.catbird.blue", None)
             .await
             .expect("group fixture (sender holds a leaf and an available KeyPackage)");
-    let requester_dev = fixture_device(&fixture.sender_did, fixture.sender_device_id);
-    let fulfiller_dev = fixture_device(&fixture.recipient_did, fixture.recipient_device_id);
+    let requester_dev = http::ReadDevice {
+        account: fixture_device(&fixture.sender_did, fixture.sender_device_id),
+        key: EdSigningKey::from_bytes(&fixture.sender_ed25519_seed),
+    };
+    let fulfiller_dev = http::ReadDevice {
+        account: fixture_device(&fixture.recipient_did, fixture.recipient_device_id),
+        key: EdSigningKey::from_bytes(&fixture.recipient_ed25519_seed),
+    };
     http::cache_device_did(&requester_dev).await;
     http::cache_device_did(&fulfiller_dev).await;
     let router = http::router_for_authenticated_acceptance(pool.clone()).await;
@@ -615,8 +634,7 @@ async fn r4_leaf_recovery_views_carry_exactly_the_requesters_signed_request() {
     // Another current leaf discovers it, with the requester's signed request.
     let (status, state) = http::send(
         router.clone(),
-        http::unsigned_get_request(
-            &fulfiller_dev,
+        fulfiller_dev.get(
             "blue.catbird.chat.getConversationState",
             &format!(
                 "actorDeviceId={}&conversationId={}",

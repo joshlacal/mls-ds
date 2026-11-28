@@ -134,6 +134,7 @@ impl Identity {
             jkt,
         };
         http::cache_device_did(&device).await;
+        http::register_read_key(device.device_id, &ed25519);
         Self {
             device,
             ed25519,
@@ -216,6 +217,10 @@ impl Identity {
             jkt,
         };
         http::cache_device_did(&device).await;
+        http::register_read_key(
+            device.device_id,
+            &Ed25519SigningKey::from_bytes(ed25519_seed),
+        );
         Self {
             device,
             ed25519: Ed25519SigningKey::from_bytes(ed25519_seed),

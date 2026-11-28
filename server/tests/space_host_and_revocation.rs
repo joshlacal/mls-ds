@@ -1311,3 +1311,277 @@ async fn archive_inventory_pages_over_one_hundred_writers_with_one_snapshot_comm
     .unwrap();
     assert_eq!(changed["error"], "SnapshotChanged");
 }
+
+fn reader_subscription(
+    app: Router,
+    space: &str,
+    reader: &str,
+    did_keypair: &P256SigningKey,
+    pop: &P256SigningKey,
+    endpoint: &str,
+    token: &str,
+) -> impl std::future::Future<Output = Response> {
+    let kid = did_key(&P256PublicKey::from(pop.verifying_key()));
+    let delegation = mint_delegation(
+        reader,
+        did_keypair,
+        space,
+        &kid,
+        &Uuid::new_v4().to_string(),
+        Utc::now().timestamp() as u64,
+    );
+    let request = Request::builder()
+        .method("POST")
+        .uri("/xrpc/com.atproto.space.authorizeSpaceSync")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "space": space, "credentialKey": kid, "delegationToken": delegation,
+                "notify": {"endpoint": endpoint, "token": token},
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    async move { app.oneshot(request).await.unwrap() }
+}
+
+#[tokio::test]
+async fn grant_removed_during_callback_confirmation_cannot_issue_a_credential() {
+    let _env = SPACE_HOST_ENV.lock().await;
+    let authority = "did:web:ds-space.example.com";
+    std::env::set_var("SERVICE_DID", authority);
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
+    let pool = db.connect(4).await;
+    common::http_acceptance::ensure_fence(&pool).await;
+    let fixture = seed_clean_slate_application_fixture(&pool, false, authority, None)
+        .await
+        .unwrap();
+    let space: String = sqlx::query_scalar(
+        "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0"
+    ).bind(fixture.conversation_id).fetch_one(&pool).await.unwrap();
+    let reader = "did:web:managed-reader.example.com";
+    sqlx::query("INSERT INTO chat.managed_space_members
+                 (space_uri, member_did, can_read, can_write, updated_at) VALUES ($1,$2,true,false,now())")
+        .bind(&space).bind(reader).execute(&pool).await.unwrap();
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let callback = Router::new().route(
+        "/xrpc/com.atproto.space.confirmRegistration",
+        post({
+            let entered = entered.clone();
+            let resume = resume.clone();
+            move |Json(body): Json<Value>| async move {
+                entered.notify_one();
+                resume.notified().await;
+                Json(json!({"challenge": body["challenge"]}))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, callback).await.unwrap() });
+    let authority_key = P256SigningKey::random(&mut OsRng);
+    let reader_key = P256SigningKey::random(&mut OsRng);
+    let pop = P256SigningKey::random(&mut OsRng);
+    let host = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority.to_owned(), authority_key.clone()),
+    ));
+    host.register_test_did_endpoint(reader, reader_key.verifying_key(), &endpoint);
+    let pending = tokio::spawn(reader_subscription(
+        space_host_router(host),
+        &space,
+        reader,
+        &reader_key,
+        &pop,
+        &endpoint,
+        "security-registration-race",
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM chat.managed_space_members WHERE space_uri=$1 AND member_did=$2")
+        .bind(&space)
+        .bind(reader)
+        .execute(&pool)
+        .await
+        .unwrap();
+    resume.notify_one();
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), 65_536)
+        .await
+        .unwrap();
+    verified_denial(&bytes, &authority_key);
+    let (credentials, callbacks): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM chat.space_credential_jtis WHERE writer_did = $1),
+                (SELECT count(*) FROM chat.conversation_space_subscribers WHERE grantee_did = $1)",
+    )
+    .bind(reader)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((credentials, callbacks), (0, 0));
+    server.abort();
+}
+
+#[tokio::test]
+async fn shared_callback_retains_only_independently_authorized_readers() {
+    let _env = SPACE_HOST_ENV.lock().await;
+    let authority = "did:web:ds-space.example.com";
+    std::env::set_var("SERVICE_DID", authority);
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
+    let pool = db.connect(4).await;
+    common::http_acceptance::ensure_fence(&pool).await;
+    let fixture = seed_clean_slate_application_fixture(&pool, false, authority, None)
+        .await
+        .unwrap();
+    let space: String = sqlx::query_scalar(
+        "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0"
+    ).bind(fixture.conversation_id).fetch_one(&pool).await.unwrap();
+    let (endpoint, notices) = start_mock_pds_and_syncer().await;
+    let authority_key = P256SigningKey::random(&mut OsRng);
+    let key = P256SigningKey::random(&mut OsRng);
+    let pop = P256SigningKey::random(&mut OsRng);
+    let host = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority.to_owned(), authority_key),
+    ));
+    let app = space_host_router(host.clone());
+    let guest = "did:web:managed-reader.example.com";
+    let managed = "INSERT INTO chat.managed_space_members
+            (space_uri, member_did, can_read, can_write, updated_at) VALUES ($1,$2,true,false,now())";
+    let mut credentials = std::collections::HashMap::new();
+    for reader in [guest, fixture.sender_did.as_str()] {
+        sqlx::query(managed)
+            .bind(&space)
+            .bind(reader)
+            .execute(&pool)
+            .await
+            .unwrap();
+        host.register_test_did_endpoint(reader, key.verifying_key(), &endpoint);
+        let response = reader_subscription(
+            app.clone(),
+            &space,
+            reader,
+            &key,
+            &pop,
+            &endpoint,
+            "shared-confirmed-registration",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 65_536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        credentials.insert(reader, body["credential"].as_str().unwrap().to_owned());
+    }
+    revoke_inactive_space_credentials_for_conversation(&host, fixture.conversation_id, 0)
+        .await
+        .unwrap();
+    // Neither deleting a second grant nor an unrelated membership sweep may revoke
+    // the sender's continuous participant grant. The guest loses their only grant.
+    sqlx::query("DELETE FROM chat.managed_space_members WHERE space_uri=$1")
+        .bind(&space)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(managed)
+        .bind(&space)
+        .bind(guest)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Check the HTTP read before post-commit fanout. Rejoining must not undo withdrawal.
+    for (reader, expected) in [
+        (guest, StatusCode::UNAUTHORIZED),
+        (fixture.sender_did.as_str(), StatusCode::OK),
+    ] {
+        let mut req = Request::builder()
+            .uri(format!(
+                "/xrpc/com.atproto.space.getSpace?space={}",
+                urlencoding::encode(&space)
+            ))
+            .body(Body::empty())
+            .unwrap();
+        *req.headers_mut() = build_signed_space_headers(
+            &pop,
+            &credentials[reader],
+            authority,
+            Utc::now().timestamp() as u64,
+            &Uuid::new_v4().to_string(),
+        );
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), expected);
+    }
+    revoke_inactive_space_credentials_for_conversation(&host, fixture.conversation_id, 0)
+        .await
+        .unwrap();
+    // A fresh grant never resurrects the guest's earlier credential or callback.
+    let readers: Vec<String> = sqlx::query_scalar(
+        "SELECT grantee_did FROM chat.authorized_space_subscribers WHERE space_uri=$1",
+    )
+    .bind(&space)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(readers, vec![fixture.sender_did.clone()]);
+    let (withdrawn, revoked): (bool, bool) = sqlx::query_as(
+        "SELECT grant_withdrawn, revoked_at IS NOT NULL FROM chat.space_credential_jtis
+         WHERE space_uri=$1 AND writer_did=$2",
+    )
+    .bind(&space)
+    .bind(guest)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((withdrawn, revoked), (true, true));
+
+    // A renewed guest subscription shares the receiving endpoint. Ordinary
+    // expiration disqualifies the sender's separate token from terminal dispatch.
+    for (reader, token) in [
+        (guest, "shared-confirmed-registration"),
+        (
+            fixture.sender_did.as_str(),
+            "expired-confirmed-registration",
+        ),
+    ] {
+        assert_eq!(
+            reader_subscription(app.clone(), &space, reader, &key, &pop, &endpoint, token)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+    sqlx::query(
+        "UPDATE chat.conversation_space_subscribers SET expires_at=now()-interval '1 second'
+                 WHERE token='expired-confirmed-registration'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO chat.conversation_space_subscribers
+                    (space_uri, endpoint_url, token, updated_at, expires_at)
+                 VALUES ($1,$2,'legacy-ownerless-registration',now(),now()+interval '10 minutes')",
+    )
+    .bind(&space)
+    .bind(&endpoint)
+    .execute(&pool)
+    .await
+    .unwrap();
+    fan_out_space_deleted_for_conversation(&host, fixture.conversation_id, 0)
+        .await
+        .unwrap();
+    let updates: Vec<Value> = notices
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|n| n.body["update"]["$type"] == "com.atproto.space.notifySpaceUpdate#spaceDeleted")
+        .map(|n| n.body["token"].clone())
+        .collect();
+    assert_eq!(updates, vec![json!("shared-confirmed-registration")]);
+}

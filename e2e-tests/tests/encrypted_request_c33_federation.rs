@@ -173,6 +173,11 @@ fn psql_count(db_url: &str, sql: &str) -> anyhow::Result<i64> {
 }
 
 fn create_database_clone(source: &str, target: &str) -> anyhow::Result<DedicatedDatabase> {
+    let url = format!("postgresql://127.0.0.1:5432/{target}");
+    anyhow::ensure!(
+        encrypted_requests::dedicated_request_database_name(&url) == Some(target),
+        "federation fixture requires a dedicated clone name"
+    );
     psql_maintenance(&format!("CREATE DATABASE {target} TEMPLATE {source}"))?;
     Ok(DedicatedDatabase(target.to_string()))
 }
@@ -357,40 +362,7 @@ impl FederatedAuthorityServer {
     ) -> anyhow::Result<Self> {
         let db_url = format!("postgresql://127.0.0.1:5432/{db_name}");
         let db = create_database_clone("catbird_direct_requests_test_20260919", db_name)?;
-        if psql_value(
-            &db_url,
-            "SELECT to_regclass('chat.direct_request_remote_leases') IS NULL",
-        )? == "t"
-        {
-            psql_on(
-                &db_url,
-                include_str!(
-                    "../../server/migrations/20260919000022_federated_transport_inbox.sql"
-                ),
-            )?;
-        }
-        if psql_value(
-            &db_url,
-            "SELECT to_regclass('chat.direct_request_outbound_routes_actor_recent') IS NULL",
-        )? == "t"
-        {
-            psql_on(
-                &db_url,
-                include_str!(
-                    "../../server/migrations/20260919000023_expired_federated_lease_release.sql"
-                ),
-            )?;
-        }
-        psql_on(
-            &db_url,
-            include_str!("../../server/migrations/20260919000024_c33_coordinator_hardening.sql"),
-        )?;
-        psql_on(
-            &db_url,
-            include_str!(
-                "../../server/migrations/20260919000025_federated_inventory_conversation_items.sql"
-            ),
-        )?;
+        encrypted_requests::install_reviewed_dedicated_baseline(&db_url)?;
         bootstrap_federation_tables(&db_url)?;
         // Each private clone is a new authority; discard the base fixture's unrelated receipt history.
         psql_on(&db_url, "TRUNCATE chat.direct_request_receipt_keys")?;
@@ -657,7 +629,7 @@ impl FederatedParty {
                 key_id = self.key_id,
             ),
         )?;
-        Ok(())
+        self.svc.bind_read_signer(&self.engine, &self.identity)
     }
 
     fn key_entry(&self) -> anyhow::Result<Value> {

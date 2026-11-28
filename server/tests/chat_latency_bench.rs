@@ -246,6 +246,10 @@ async fn bench_mls_ds_http_send_message_and_get_entries_e2e() {
         jwk: sender_jwk,
     };
     http::cache_device_did(&sender_dev).await;
+    http::register_read_key(
+        sender_dev.device_id,
+        &ed25519_dalek::SigningKey::from_bytes(&fixture.sender_ed25519_seed),
+    );
 
     let router = http::router_for_authenticated_acceptance_without_i13(pool.clone()).await;
     let sender_ed = EdSigningKey::from_bytes(&fixture.sender_ed25519_seed);
@@ -388,6 +392,10 @@ async fn bench_mls_ds_http_send_message_and_get_entries_e2e() {
         jwk: recip_jwk,
     };
     http::cache_device_did(&recip_dev).await;
+    http::register_read_key(
+        recip_dev.device_id,
+        &ed25519_dalek::SigningKey::from_bytes(&fixture.recipient_ed25519_seed),
+    );
     let recip_ed = EdSigningKey::from_bytes(&fixture.recipient_ed25519_seed);
 
     let sign_ack =
