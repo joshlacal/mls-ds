@@ -626,8 +626,6 @@ impl AuthMiddleware {
         );
 
         // Expiration & lifetime bounds
-        const MAX_SERVICE_JWT_LIFETIME_SECS: i64 = 300;
-        const MAX_SERVICE_JWT_FUTURE_SKEW_SECS: i64 = 60;
         let now = crate::sim_hooks::current_utc().timestamp();
         if claims.exp < now {
             return Err(AuthError::TokenExpired);
@@ -1289,7 +1287,16 @@ pub fn extract_p256_key(did_doc: &DidDocument) -> Option<p256::ecdsa::VerifyingK
 // lxm/jti enforcement helpers
 // -----------------------------------------------------------------------------
 
-const DEFAULT_JTI_TTL_SECS: u64 = 360;
+const MAX_SERVICE_JWT_LIFETIME_SECS: i64 = 300;
+const MAX_SERVICE_JWT_FUTURE_SKEW_SECS: i64 = 60;
+const DEFAULT_JTI_TTL_SECS: u64 =
+    (MAX_SERVICE_JWT_LIFETIME_SECS + MAX_SERVICE_JWT_FUTURE_SKEW_SECS) as u64;
+
+// The verifier accepts the entire second numbered by exp.
+fn nonce_retention_seconds(configured: u64, exp: i64, now: i64) -> u64 {
+    let remaining = exp.saturating_sub(now).max(0) as u64;
+    configured.max(remaining + 1)
+}
 
 static JTI_CACHE: Lazy<moka::sync::Cache<String, ()>> = Lazy::new(|| {
     use std::time::Duration;
@@ -1298,7 +1305,8 @@ static JTI_CACHE: Lazy<moka::sync::Cache<String, ()>> = Lazy::new(|| {
             std::env::var("JTI_TTL_SECONDS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(DEFAULT_JTI_TTL_SECS),
+                .unwrap_or(DEFAULT_JTI_TTL_SECS)
+                .max(DEFAULT_JTI_TTL_SECS + 1),
         ))
         .max_capacity(100_000)
         .build()
@@ -1830,7 +1838,11 @@ async fn enforce_standard_with_store(
         return Ok(());
     }
 
-    let ttl_seconds = policy.jti_ttl_seconds;
+    let ttl_seconds = nonce_retention_seconds(
+        policy.jti_ttl_seconds,
+        claims.exp,
+        crate::sim_hooks::current_utc().timestamp(),
+    );
 
     let jti = claims.jti.as_ref().ok_or(AuthError::MissingJti)?;
     let canonical_issuer = canonical_did(&claims.iss);
@@ -1907,7 +1919,11 @@ pub(crate) async fn bind_account_deletion_service_nonce(
     }
     let token_sha256 = Sha256::digest(principal.token.as_bytes());
     let now = crate::sim_hooks::current_utc();
-    let ttl = AuthEnforcementPolicy::from_env().jti_ttl_seconds;
+    let ttl = nonce_retention_seconds(
+        AuthEnforcementPolicy::from_env().jti_ttl_seconds,
+        principal.exp(),
+        now.timestamp(),
+    );
     // The conflict update is a no-op. Its WHERE clause atomically rejects a
     // reused JTI with a changed token, signed intent, or endpoint, including
     // concurrent requests handled by different server processes.
@@ -2821,6 +2837,14 @@ mod tests {
                 "expected {disabled:?} to disable enforcement"
             );
         }
+    }
+
+    #[test]
+    fn nonce_retention_covers_the_entire_validity_window() {
+        let now = 1_800_000_000;
+        assert_eq!(nonce_retention_seconds(120, now + 360, now), 361);
+        assert_eq!(nonce_retention_seconds(0, now, now), 1);
+        assert_eq!(nonce_retention_seconds(600, now + 60, now), 600);
     }
 
     #[test]

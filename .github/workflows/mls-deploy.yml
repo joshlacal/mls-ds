@@ -239,26 +239,9 @@ jobs:
         # Ignored advisories (transitive deps, no direct fix path).
         # See PR opening this audit fix for the full before/after table.
         #
-        # ── Group 1: awaits sqlx 0.8 upgrade (tracked separately) ────────
-        # sqlx 0.7.4 transitively pulls vulnerable rustls 0.21 / rustls-webpki
-        # 0.101.7 / rustls-pemfile 1.0.4 / paste. Upgrade to sqlx 0.8 is a
-        # dedicated PR (breaking changes: GAT trait redesign, Encode->Result,
-        # Migration struct fields, integer overflow behavior).
-        # - RUSTSEC-2024-0363: sqlx Binary Protocol Misinterpretation
-        # - RUSTSEC-2024-0436: paste unmaintained (via sqlx-macros)
-        # - RUSTSEC-2026-0459: libsqlite3-sys bundled SQLite CVE (0.27 via
-        #   sqlx 0.7.4 optional sqlx-sqlite; locked but never compiled since
-        #   the sqlite feature is off; fixed in 0.39, which needs sqlx 0.8)
-        #
-        # ── Group 2: awaits a2 release dropping rustls 0.22 ──────────────
-        # a2 0.10.0 (latest) pulls rustls 0.22.4 / rustls-webpki 0.102.8 /
-        # rustls-pemfile 2.2.0. RUSTSEC IDs below also overlap with sqlx
-        # path; cargo-audit dedupes by ID so one ignore covers both sources.
-        # - RUSTSEC-2025-0134: rustls-pemfile unmaintained (a2 + sqlx paths)
-        # - RUSTSEC-2026-0049: rustls-webpki CRL Distribution Point logic
-        # - RUSTSEC-2026-0098: rustls-webpki URI name constraints
-        # - RUSTSEC-2026-0099: rustls-webpki wildcard name constraints
-        # - RUSTSEC-2026-0104: rustls-webpki CRL parsing panic
+        # SQLx 0.8.6 locks optional SQLite bindings; the server enables only
+        # PostgreSQL. The bundled SQLite advisory only applies if SQLite is built.
+        # - RUSTSEC-2026-0459: libsqlite3-sys 0.30.1 in the optional driver
         #
         # ── Group 3: awaits openmls_libcrux_crypto 0.3.x patch ───────────
         # openmls_libcrux_crypto 0.3.1 (latest) internally pins old libcrux
@@ -287,14 +270,7 @@ jobs:
         run: |
           cargo audit \
             --deny warnings \
-            --ignore RUSTSEC-2024-0363 \
-            --ignore RUSTSEC-2024-0436 \
             --ignore RUSTSEC-2026-0459 \
-            --ignore RUSTSEC-2025-0134 \
-            --ignore RUSTSEC-2026-0049 \
-            --ignore RUSTSEC-2026-0098 \
-            --ignore RUSTSEC-2026-0099 \
-            --ignore RUSTSEC-2026-0104 \
             --ignore RUSTSEC-2026-0073 \
             --ignore RUSTSEC-2026-0075 \
             --ignore RUSTSEC-2026-0124 \

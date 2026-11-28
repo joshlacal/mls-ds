@@ -505,12 +505,16 @@ async fn receipted_relay_refuses_an_archive_less_group_send_before_any_effect() 
         signed_request: fixture.signed_request.clone(),
         signed_request_bytes: None,
     };
+    let sequencer = resolver(&seq_pool, HOME)
+        .resolve_ds_destination_uncached(SEQ)
+        .await
+        .unwrap();
     scope_ds_clock(
         clock,
         scope_sim_ds(home_hooks, async {
             let before = relayed_send_state(&seq_pool, missing.conversation_id).await;
             let rejected = relay_group_mutation_to_sequencer(
-                &format!("https://{}", host(SEQ)),
+                &sequencer,
                 HOME,
                 SEQ,
                 HMAC.as_bytes(),
@@ -534,7 +538,7 @@ async fn receipted_relay_refuses_an_archive_less_group_send_before_any_effect() 
             let valid_before = relayed_send_state(&seq_pool, valid.conversation_id).await;
             let request = relay(&valid);
             let accepted = relay_group_mutation_to_sequencer(
-                &format!("https://{}", host(SEQ)),
+                &sequencer,
                 HOME,
                 SEQ,
                 HMAC.as_bytes(),
@@ -546,7 +550,7 @@ async fn receipted_relay_refuses_an_archive_less_group_send_before_any_effect() 
             assert!(accepted.entry["sequencerReceipt"].is_object());
             let accepted_state = relayed_send_state(&seq_pool, valid.conversation_id).await;
             let replay = relay_group_mutation_to_sequencer(
-                &format!("https://{}", host(SEQ)),
+                &sequencer,
                 HOME,
                 SEQ,
                 HMAC.as_bytes(),

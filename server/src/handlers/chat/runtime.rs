@@ -92,7 +92,6 @@ pub struct ChatRuntime {
         Arc<crate::chat_protocol::repository::direct_request_receipts::DirectRequestReceiptSigner>,
     >,
     i13_receipt_signer: Option<Arc<crate::federation::receipt::I13ReceiptSigner>>,
-    require_signed_reads: bool,
     ws_registry: Arc<std::sync::Mutex<WsRegistryState>>,
     events_notify: Arc<tokio::sync::Notify>,
     request_push_enabled: bool,
@@ -124,7 +123,6 @@ impl fmt::Debug for ChatRuntime {
                 "i13_receipt_signer_configured",
                 &self.i13_receipt_signer.is_some(),
             )
-            .field("require_signed_reads", &self.require_signed_reads)
             .field("sse_state", &"conversation-filtered")
             .field("cursor_sealer_configured", &self.cursor_sealer.is_some())
             .field(
@@ -230,7 +228,6 @@ impl ChatRuntime {
         if request_push_enabled && !cutover_enabled {
             return Err("request push requires chat cutover".into());
         }
-        let require_signed_reads = env_flag("CHAT_REQUIRE_SIGNED_READS");
         let space_host_config = crate::space_host::SpaceHostConfig::from_env();
         let push_gateway_client = space_host_config.as_ref().map(|cfg| {
             Arc::new(crate::push_gateway::client::PushGatewayClient::new_es256(
@@ -250,7 +247,6 @@ impl ChatRuntime {
             request_receipt_signer,
             // Only startup's validated signer issues receipts (`from_env_with_federation`).
             i13_receipt_signer: None,
-            require_signed_reads,
             ws_registry: Arc::new(std::sync::Mutex::new(WsRegistryState::default())),
             events_notify: Arc::new(tokio::sync::Notify::new()),
             request_push_enabled,
@@ -618,15 +614,6 @@ impl ChatRuntime {
         self.i13_receipt_signer.as_deref()
     }
 
-    pub fn with_require_signed_reads(mut self, required: bool) -> Self {
-        self.require_signed_reads = required;
-        self
-    }
-
-    pub fn require_signed_reads(&self) -> bool {
-        self.require_signed_reads
-    }
-
     /// Acquire a bounded WebSocket slot (`<= 4` per device, `<= 16` per DID,
     /// `<= 8192` global) or fail closed for `RateLimited` (`M-F05`).
     pub fn acquire_ws_slot(&self, did: &str, device_id: uuid::Uuid) -> Result<WsSlotGuard, ()> {
@@ -904,7 +891,16 @@ impl ChatRuntime {
             "chat.post_commit.local_push",
             Box::pin(async move {
                 let fut = crate::sim_hooks::scope_ds_clock(clock, async move {
-                    let _ = prepared.dispatch(&pool, &client).await;
+                    let candidate_count = prepared.candidates().len();
+                    if let Err(error) = prepared.dispatch(&pool, &client).await {
+                        use crate::push_gateway::client::PushDispatchError;
+                        let failure = match error {
+                            PushDispatchError::Database(_) => "database",
+                            PushDispatchError::Unavailable(_) => "unavailable",
+                            PushDispatchError::Rejected(_) => "rejected",
+                        };
+                        tracing::warn!(candidate_count, failure, "local push dispatch failed");
+                    }
                 });
                 #[cfg(feature = "sim")]
                 {

@@ -33,7 +33,7 @@ use sha2::{Digest as _, Sha256};
 use sqlx::Row as _;
 use uuid::Uuid;
 
-use super::receipt::I13ReceiptSigner;
+use super::{receipt::I13ReceiptSigner, resolver::ValidatedRemoteDestination};
 use crate::chat_protocol::relationship_policy::ProductionRelationshipAuthority;
 use crate::{
     push_gateway::client::{PushGatewayClient, PushWakeDispatch, PushWakeKind},
@@ -627,36 +627,36 @@ fn remote_protocol_code(body: &[u8]) -> Option<crate::chat_protocol::error::Chat
 /// rest (one base64 Welcome of at most 1 MiB, coordinates, receipt) fits 2 MiB.
 const RELAY_GROUP_MUTATION_RESPONSE_MAX_BYTES: usize =
     SINGLE_MLS_ARTIFACT_BODY_LIMIT_BYTES + 2 * 1024 * 1024;
-const RELAY_GROUP_MUTATION_TIMEOUT: Duration = Duration::from_secs(15);
+const GROUP_RELAY_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn group_s2s_post(client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
-    #[cfg(feature = "test-support")]
-    let fixture_client = url::Url::parse(url)
-        .ok()
-        .filter(|uri| {
-            uri.scheme() == "https"
-                && uri
-                    .host_str()
-                    .is_some_and(crate::auth::is_test_fixture_host)
-        })
-        .and_then(|_| crate::auth::test_fixture_http_client());
-    #[cfg(feature = "test-support")]
-    let client = fixture_client.as_ref().unwrap_or(client);
-    client
-        .post(url)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
+async fn group_s2s_client(
+    destination: &ValidatedRemoteDestination,
+) -> Result<reqwest::Client, super::FederationError> {
+    if destination.addrs.is_empty() || destination.url.host_str() != Some(destination.host.as_str())
+    {
+        return Err(super::FederationError::ConfigError {
+            reason: "group relay destination is missing its validated host or addresses".to_owned(),
+        });
+    }
+    super::resolver::get_or_build_pinned_client(
+        &destination.host,
+        &destination.addrs,
+        Duration::from_secs(5),
+        GROUP_RELAY_TIMEOUT,
+    )
+    .await
 }
 
 /// Outbound S2S client helper: relay a group mutation from the member's home `mls-ds` to `sequencer_ds`.
 pub async fn relay_group_mutation_to_sequencer(
-    sequencer_endpoint: &str,
+    destination: &ValidatedRemoteDestination,
     caller_home_did: &str,
     sequencer_did: &str,
     s2s_secret: &[u8],
     request: &RelayGroupMutationRequest,
 ) -> Result<RelayGroupMutationOutput, GroupRelayError> {
     let bytes = relay_group_mutation_bytes_to_sequencer(
-        sequencer_endpoint,
+        destination,
         caller_home_did,
         sequencer_did,
         s2s_secret,
@@ -667,7 +667,7 @@ pub async fn relay_group_mutation_to_sequencer(
 }
 
 async fn relay_group_mutation_bytes_to_sequencer(
-    sequencer_endpoint: &str,
+    destination: &ValidatedRemoteDestination,
     caller_home_did: &str,
     sequencer_did: &str,
     s2s_secret: &[u8],
@@ -680,18 +680,15 @@ async fn relay_group_mutation_bytes_to_sequencer(
     let target_norm = crate::identity::canonical_did(sequencer_did);
     let url = format!(
         "{}/xrpc/blue.catbird.mlsDS.relayGroupMutation",
-        sequencer_endpoint.trim_end_matches('/')
+        destination.url.as_str().trim_end_matches('/')
     );
-    static MUTATION_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    let client = MUTATION_HTTP_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(RELAY_GROUP_MUTATION_TIMEOUT)
-            .build()
-            .expect("build group mutation HTTP client")
-    });
-    let mut req = group_s2s_post(client, &url);
-    req = attach_group_s2s_auth(
+    let client = group_s2s_client(destination)
+        .await
+        .map_err(GroupRelayError::from_local)?;
+    let req = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    let req = attach_group_s2s_auth(
         req,
         caller_norm,
         target_norm,
@@ -700,7 +697,7 @@ async fn relay_group_mutation_bytes_to_sequencer(
         &body_bytes,
     )
     .map_err(GroupRelayError::from_local)?;
-    let deadline = tokio::time::Instant::now() + RELAY_GROUP_MUTATION_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + GROUP_RELAY_TIMEOUT;
     let resp = crate::sim_hooks::send_reqwest(req.body(body_bytes))
         .await
         .map_err(|e| unavailable(format!("relayGroupMutation POST failed: {e}")))?;
@@ -1106,7 +1103,7 @@ async fn relay_remote_signed_operation(
     };
     let secret = secret.as_deref().map(str::as_bytes).unwrap_or(&[]);
     relay_group_mutation_bytes_to_sequencer(
-        destination.url.as_str(),
+        &destination,
         &crate::identity::service_did(),
         sequencer,
         secret,
@@ -1226,7 +1223,7 @@ fn signed_conversation_id(signed_req: &Value) -> Option<Uuid> {
 /// `reasonCode` identifiers (`RemoteError`); this DS failing to build the
 /// request is `InvalidResponse`.
 pub async fn deliver_group_entry_to_remote_home(
-    remote_home_endpoint: &str,
+    destination: &ValidatedRemoteDestination,
     sequencer_did: &str,
     remote_home_did: &str,
     s2s_secret: &[u8],
@@ -1240,18 +1237,15 @@ pub async fn deliver_group_entry_to_remote_home(
     let target_norm = crate::identity::canonical_did(remote_home_did);
     let url = format!(
         "{}/xrpc/{METHOD}",
-        remote_home_endpoint.trim_end_matches('/')
+        destination.url.as_str().trim_end_matches('/')
     );
-    static DELIVERY_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    let client = DELIVERY_HTTP_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .build()
-            .expect("build group delivery HTTP client")
-    });
-    let mut req = group_s2s_post(client, &url);
-    req = attach_group_s2s_auth(
+    let client = group_s2s_client(destination)
+        .await
+        .map_err(|err| local(err.to_string()))?;
+    let req = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    let req = attach_group_s2s_auth(
         req,
         caller_norm,
         target_norm,
@@ -1265,6 +1259,7 @@ pub async fn deliver_group_entry_to_remote_home(
         }
         error => local(error.to_string()),
     })?;
+    let deadline = tokio::time::Instant::now() + GROUP_RELAY_TIMEOUT;
     let resp = crate::sim_hooks::send_reqwest(req.body(body_bytes))
         .await
         .map_err(|reason| OutboundError::RequestFailed {
@@ -1275,20 +1270,12 @@ pub async fn deliver_group_entry_to_remote_home(
     if status.is_success() {
         return Ok(());
     }
-    let body = resp.text().await.unwrap_or_default();
-    let parsed = serde_json::from_str::<Value>(&body).ok();
-    let identifier = |field: &str, underscore: bool| -> Option<String> {
-        let value = parsed.as_ref()?.get(field)?.as_str()?;
-        ((1..=64).contains(&value.len())
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || (underscore && byte == b'_')))
-        .then(|| value.to_owned())
-    };
+    let (body, reason_code, error_name) =
+        super::outbound::parse_error_response(resp, deadline).await;
     Err(OutboundError::RemoteError {
         status: status.as_u16(),
-        error_name: identifier("error", false),
-        reason_code: identifier("reasonCode", true),
+        error_name,
+        reason_code,
         body,
         endpoint: url,
         method: METHOD.to_owned(),
@@ -3884,7 +3871,8 @@ mod tests {
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://relay-mutation.invalid:{}", addr.port());
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let request = RelayGroupMutationRequest {
             conversation_id: Uuid::new_v4(),
@@ -3895,10 +3883,15 @@ mod tests {
             signed_request_bytes: None,
         };
         let relay = |path: &str| {
-            let (endpoint, request) = (format!("{base}/{path}"), request.clone());
+            let destination = ValidatedRemoteDestination {
+                url: format!("{base}/{path}").parse().unwrap(),
+                host: "relay-mutation.invalid".to_owned(),
+                addrs: vec![addr],
+            };
+            let request = request.clone();
             async move {
                 relay_group_mutation_to_sequencer(
-                    &endpoint,
+                    &destination,
                     "did:web:relay-home.example.com",
                     "did:web:relay-sequencer.example.com",
                     b"relay-budget-secret",

@@ -958,7 +958,7 @@ fn signed_request_with_token_jkt(
         .expect("signed request")
 }
 
-/// An unsigned (DPoP-only) query request authenticated by the enrolled device.
+/// A query authorized by the account credential and signed by the enrolled device.
 fn query_request(scenario: &EnrollScenario, nsid: &str, query_suffix: &str) -> Request<Body> {
     query_request_parts(scenario, nsid, query_suffix).0
 }
@@ -998,13 +998,19 @@ fn query_request_parts(
     } else {
         format!("?actorDeviceId={}&{extra_query}", scenario.device_id)
     };
-    let request = Request::builder()
+    let mut request = Request::builder()
         .method("GET")
         .uri(format!("{}{}", xrpc(nsid), query))
         .header("authorization", format!("Bearer {token}"))
         .header("dpop", proof.clone())
         .body(Body::empty())
         .expect("query request");
+    common::http_acceptance::sign_read_request(
+        &mut request,
+        &scenario.did,
+        scenario.device_id,
+        &scenario.device_signing,
+    );
     (request, token, proof)
 }
 
@@ -2280,7 +2286,7 @@ async fn existing_device_read_handlers_expose_no_raw_admission_or_receipt_detail
         claims,
         &auth_probe.proof_signing,
     );
-    let reached_repository_request = Request::builder()
+    let mut reached_repository_request = Request::builder()
         .method("GET")
         .uri(format!(
             "{}?actorDeviceId={}",
@@ -2290,6 +2296,12 @@ async fn existing_device_read_handlers_expose_no_raw_admission_or_receipt_detail
         .header("authorization", format!("Bearer {trusted_token}"))
         .body(Body::empty())
         .expect("repository-reaching service-auth request");
+    common::http_acceptance::sign_read_request(
+        &mut reached_repository_request,
+        &auth_probe.did,
+        auth_probe.device_id,
+        &auth_probe.device_signing,
+    );
     let (reached_status, reached_body) =
         send(stateless_router(true), reached_repository_request).await;
     assert_eq!(

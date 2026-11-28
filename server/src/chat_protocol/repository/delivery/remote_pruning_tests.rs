@@ -728,6 +728,7 @@ async fn remote_group_transport_waits_for_local_acks_as_home() {
         deliver_group_entry_to_remote_home, group_relay_router, DeliverGroupEntryRequest,
         GroupRelayState,
     };
+    use crate::federation::resolver::ValidatedRemoteDestination;
     let secret = b"remote-pruning-delivery-regression";
     let state = GroupRelayState::for_test(pool.clone(), home.clone(), secret, None);
     let mut delivery = DeliverGroupEntryRequest {
@@ -753,7 +754,9 @@ async fn remote_group_transport_waits_for_local_acks_as_home() {
     .unwrap();
     let sequencer = "did:web:pruning-sequencer.example.com";
     let deliver_late_then_altered =
-        |endpoint: String, home: String, mut delivery: DeliverGroupEntryRequest| async move {
+        |endpoint: ValidatedRemoteDestination,
+         home: String,
+         mut delivery: DeliverGroupEntryRequest| async move {
             let late =
                 deliver_group_entry_to_remote_home(&endpoint, sequencer, &home, secret, &delivery)
                     .await;
@@ -773,7 +776,11 @@ async fn remote_group_transport_waits_for_local_acks_as_home() {
             in_process_deliveries(group_relay_router(state)),
         ),
         deliver_late_then_altered(
-            "https://pruning-home.example.com".into(),
+            ValidatedRemoteDestination {
+                url: "https://pruning-home.example.com".parse().unwrap(),
+                host: "pruning-home.example.com".to_owned(),
+                addrs: vec!["93.184.216.34:443".parse().unwrap()],
+            },
             home.clone(),
             delivery,
         ),
@@ -784,7 +791,12 @@ async fn remote_group_transport_waits_for_local_acks_as_home() {
     #[cfg(not(feature = "sim"))]
     let (late, altered) = {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
+        let endpoint = ValidatedRemoteDestination {
+            url: format!("http://{address}").parse().unwrap(),
+            host: address.ip().to_string(),
+            addrs: vec![address],
+        };
         let server = tokio::spawn(async move {
             axum::serve(listener, group_relay_router(state))
                 .await

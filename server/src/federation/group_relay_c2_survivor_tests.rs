@@ -369,6 +369,12 @@ async fn c2_remote_home_refusal_keeps_only_declared_identifier_shapes() {
             None,
         ),
         ("not json".to_owned(), None, None),
+        (
+            json!({"error":"NotAuthorized", "message":"private peer text"}).to_string(),
+            Some("NotAuthorized"),
+            None,
+        ),
+        ("x".repeat(ERROR_RESPONSE_MAX_BYTES + 1), None, None),
     ];
     let mut router = Router::new().route(
         &format!("/ok{METHOD}"),
@@ -385,7 +391,14 @@ async fn c2_remote_home_refusal_keeps_only_declared_identifier_shapes() {
         );
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
+    let addr = listener.local_addr().unwrap();
+    let destination = |path: &str| ValidatedRemoteDestination {
+        url: format!("http://relay-delivery.invalid:{}/{path}", addr.port())
+            .parse()
+            .unwrap(),
+        host: "relay-delivery.invalid".to_owned(),
+        addrs: vec![addr],
+    };
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let request = DeliverGroupEntryRequest {
         conversation_id: Uuid::new_v4(),
@@ -396,12 +409,12 @@ async fn c2_remote_home_refusal_keeps_only_declared_identifier_shapes() {
         entry: json!({}),
         close_authority: None,
     };
-    deliver_group_entry_to_remote_home(&format!("{base}/ok"), SOURCE, HOME, SECRET, &request)
+    deliver_group_entry_to_remote_home(&destination("ok"), SOURCE, HOME, SECRET, &request)
         .await
         .expect("a 2xx home answer is delivered");
-    for (index, (_, error, reason)) in cases.iter().enumerate() {
+    for (index, (peer_body, error, reason)) in cases.iter().enumerate() {
         match deliver_group_entry_to_remote_home(
-            &format!("{base}/c{index}"),
+            &destination(&format!("c{index}")),
             SOURCE,
             HOME,
             SECRET,
@@ -413,9 +426,19 @@ async fn c2_remote_home_refusal_keeps_only_declared_identifier_shapes() {
                 status,
                 error_name,
                 reason_code,
+                body,
                 ..
             }) => {
                 assert_eq!(status, 400, "case {index}");
+                assert!(
+                    !body.contains(peer_body.as_str()),
+                    "raw error stored for case {index}"
+                );
+                assert_eq!(
+                    body.contains("truncated=true"),
+                    peer_body.len() > ERROR_RESPONSE_MAX_BYTES,
+                    "case {index}"
+                );
                 assert_eq!(error_name.as_deref(), *error, "case {index}");
                 assert_eq!(reason_code.as_deref(), *reason, "case {index}");
             }

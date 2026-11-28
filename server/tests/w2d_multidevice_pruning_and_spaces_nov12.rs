@@ -496,13 +496,15 @@ impl DeviceIdentity {
         } else {
             format!("?actorDeviceId={}&{suffix}", self.device_id)
         };
-        Request::builder()
+        let mut request = Request::builder()
             .method("GET")
             .uri(format!("/xrpc/{nsid}{query}"))
             .header("authorization", format!("Bearer {token}"))
             .header("dpop", proof)
             .body(Body::empty())
-            .expect("dpop GET request")
+            .expect("dpop GET request");
+        http::sign_read_request(&mut request, &self.did, self.device_id, &self.device_signing);
+        request
     }
 
     fn dpop_signed_post_request(&self, nsid: &str, signed_wrapper: &[u8]) -> Request<Body> {
@@ -558,12 +560,14 @@ impl DeviceIdentity {
             }),
             &self.account_signing,
         );
-        Request::builder()
+        let mut request = Request::builder()
             .method("GET")
             .uri(format!("/xrpc/{nsid}?{raw_query}"))
             .header("authorization", format!("Bearer {token}"))
             .body(Body::empty())
-            .expect("bearer GET request")
+            .expect("bearer GET request");
+        http::sign_read_request(&mut request, &self.did, self.device_id, &self.device_signing);
+        request
     }
 
     fn bearer_post_request(&self, nsid: &str, payload: &Value) -> Request<Body> {
@@ -890,6 +894,79 @@ async fn age_entry_past_prune_floor(pool: &sqlx::PgPool, conversation_id: Uuid, 
 // =============================================================================
 
 #[tokio::test]
+async fn historical_device_origin_preserves_local_enrollment_after_revocation() {
+    let _env_guard = W2D_ENV_LOCK.lock().await;
+    std::env::set_var("SERVICE_DID", "did:web:chat.catbird.blue");
+    std::env::set_var("SELF_ENDPOINT", "https://chat.catbird.blue");
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_w2d_").await;
+    let pool = db.connect(4).await;
+    let router = build_unified_router(pool.clone(), None).await;
+    let account = AccountIdentity::create().await;
+    let local = DeviceIdentity::build(&account, "federated-group-device", 1);
+    let (status, body) = http::send(router.clone(), local.enroll_request()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let revoke = local.revocation_wrapper(local.device_id, 1);
+    let (status, body) = http::send(
+        router.clone(),
+        local.dpop_signed_post_request("blue.catbird.chat.revokeDevice", &revoke),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Recreate the pre-migration device table in this disposable database.
+    // An older row with the importer display name and no enrollment receipt
+    // must still count as local when affirmative remote import evidence is gone.
+    let ambiguous = Uuid::new_v4();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("ALTER TABLE chat.devices DROP COLUMN device_origin")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO chat.devices(user_did,device_id,device_name,status,dpop_jkt,auth_generation,capabilities,created_at,updated_at) \
+         VALUES($1,$2,'federated-group-device','active',NULL,1,chat.protocol_capabilities(),now(),now())",
+    )
+    .bind(&account.did)
+    .bind(ambiguous)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::raw_sql(include_str!(
+        "../migrations/20261127000006_chat_device_origin.sql"
+    ))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let origins: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT device_id, device_origin FROM chat.devices WHERE user_did=$1 AND dpop_jkt IS NULL",
+    )
+    .bind(&account.did)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert!(origins.contains(&(local.device_id, "local".to_owned())));
+    assert!(origins.contains(&(ambiguous, "local".to_owned())));
+    tx.commit().await.unwrap();
+    let edit = sqlx::query("UPDATE chat.devices SET device_origin='federated' WHERE device_id=$1")
+        .bind(ambiguous)
+        .execute(&pool)
+        .await;
+    assert_eq!(
+        edit.unwrap_err().as_database_error().unwrap().code().as_deref(),
+        Some("23514"),
+        "device provenance must stay immutable"
+    );
+
+    let replacement = DeviceIdentity::build(&account, "Replacement", 1);
+    let (status, body) = http::send(router, replacement.enroll_request()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["device"]["status"], "pending_approval");
+}
+
+#[tokio::test]
 async fn d2_multidevice_enrollment_approval_and_device_view_end_to_end() {
     let _env_guard = W2D_ENV_LOCK.lock().await;
     std::env::set_var("SERVICE_DID", "did:web:chat.catbird.blue");
@@ -902,7 +979,8 @@ async fn d2_multidevice_enrollment_approval_and_device_view_end_to_end() {
     let alice_acct = AccountIdentity::create().await;
     let bob_acct = AccountIdentity::create().await;
 
-    let alice_d1 = DeviceIdentity::build(&alice_acct, "Alice iPhone", 2);
+    // A display name used by federated imports is also a valid local name.
+    let alice_d1 = DeviceIdentity::build(&alice_acct, "federated-group-device", 2);
     let alice_d2 = DeviceIdentity::build(&alice_acct, "Alice MacBook", 2);
     let alice_d3 = DeviceIdentity::build(&alice_acct, "Alice iPad", 1);
     let bob_d1 = DeviceIdentity::build(&bob_acct, "Bob Pixel", 2);
@@ -911,7 +989,7 @@ async fn d2_multidevice_enrollment_approval_and_device_view_end_to_end() {
     let (s_a1, b_a1) = http::send(router.clone(), alice_d1.enroll_request()).await;
     assert_eq!(s_a1, StatusCode::OK, "Alice d1 enroll failed: {b_a1}");
     assert_eq!(b_a1["device"]["status"], "active");
-    assert_eq!(b_a1["device"]["deviceName"], "Alice iPhone");
+    assert_eq!(b_a1["device"]["deviceName"], "federated-group-device");
     assert!(
         b_a1["device"]["lastActiveAt"]
             .as_str()
@@ -5379,7 +5457,7 @@ async fn b1_b10_a6_r2_remediation_end_to_end() {
 
     // -------------------------------------------------------------------------
     // Part D (`B10`):
-    // 1) `federated-group-device` (`dpop_jkt IS NULL`) aged 90d is NOT marked dormant by `mark_inactive_devices`.
+    // 1) A federated device aged 90d is NOT marked dormant by `mark_inactive_devices`.
     // 2) Aging a pending sibling never auto-promotes it on auth or sweep. Its
     //    active sibling can see and deny it even after the old 72h boundary.
     // -------------------------------------------------------------------------
@@ -5391,8 +5469,8 @@ async fn b1_b10_a6_r2_remediation_end_to_end() {
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO chat.devices (user_did, device_id, device_name, status, dpop_jkt, auth_generation, capabilities, created_at, updated_at, last_active_at, dormant_at) \
-         VALUES ('did:web:r2-fed-peer.catbird.blue', $1, 'federated-group-device', 'active', NULL, 1, chat.protocol_capabilities(), $2, $2, $2, NULL)",
+        "INSERT INTO chat.devices (user_did, device_id, device_name, status, dpop_jkt, device_origin, auth_generation, capabilities, created_at, updated_at, last_active_at, dormant_at) \
+         VALUES ('did:web:r2-fed-peer.catbird.blue', $1, 'remote phone', 'active', NULL, 'federated', 1, chat.protocol_capabilities(), $2, $2, $2, NULL)",
     )
     .bind(fed_dev_id)
     .bind(aged_90d)
@@ -5409,7 +5487,7 @@ async fn b1_b10_a6_r2_remediation_end_to_end() {
     .unwrap();
     assert!(
         fed_dormant.is_none(),
-        "B10: federated-group-device (dpop_jkt IS NULL) must never be marked dormant by local inactivity sweep"
+        "B10: an imported federated device must never be marked dormant by local inactivity sweep"
     );
 
     let alice_acct = AccountIdentity::create().await;

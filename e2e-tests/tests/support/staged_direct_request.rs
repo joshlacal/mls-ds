@@ -198,7 +198,9 @@ async fn stage_request_configured(
         .map_err(|error| anyhow::anyhow!("sender public key: {error}"))?;
     let bob_public = bob_engine.identity_public_key(&bob_identity)?;
     seed_service_device(&alice, &alice_public)?;
+    alice.bind_read_context(&sender, &alice_identity)?;
     seed_service_device(&bob, &bob_public)?;
+    bob.bind_read_signer(&bob_engine, &bob_identity)?;
     let server = if issue_sequencer_receipts {
         ShippingServerFixture::start(&https)?
     } else {

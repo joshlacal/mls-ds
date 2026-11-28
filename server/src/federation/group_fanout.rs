@@ -628,7 +628,7 @@ async fn drain_stream(
             Ok(request) => match resolver.resolve_ds_destination_uncached(home).await {
                 Ok(dest) => {
                     deliver_group_entry_to_remote_home(
-                        dest.url.as_str(),
+                        &dest,
                         sequencer_did,
                         home,
                         secret.as_bytes(),

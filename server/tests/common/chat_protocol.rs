@@ -38,6 +38,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("auth jti nonce"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260214000002_auth_jti_nonce.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -48,6 +49,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("chat protocol core"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260722000001_chat_protocol_core.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -58,6 +60,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("chat protocol delivery"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260722000002_chat_protocol_delivery.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -68,6 +71,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("chat protocol blobs"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260722000003_chat_protocol_blobs.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -78,6 +82,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("prepare welcome provenance backfill"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260725000001_prepare_welcome_provenance_backfill.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -88,6 +93,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("refine welcome provenance quarantine"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260725000002_refine_welcome_provenance_quarantine.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -98,6 +104,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("welcome supersession provenance"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260726000001_welcome_supersession_provenance.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -108,6 +115,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("restore welcome provenance deferred triggers"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260726000002_restore_welcome_provenance_deferred_triggers.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -118,6 +126,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("finalize welcome provenance triggers"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260726000003_finalize_welcome_provenance_triggers.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -128,6 +137,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("chat operation claims"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260728000001_chat_operation_claims.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -138,6 +148,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("exact operation claim mutation kind"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260728000002_exact_operation_claim_mutation_kind.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -148,6 +159,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("defer operation claim principal fk"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260728000003_defer_operation_claim_principal_fk.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -158,6 +170,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("activate operation claim completeness"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260728000004_activate_operation_claim_completeness.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -168,6 +181,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("chat g7 inventory entitlement"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260729000001_chat_g7_inventory_entitlement.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -178,6 +192,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("reset request revocation terminal"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260730000001_reset_request_revocation_terminal.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -188,6 +203,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("enable send message operation claims"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260816000001_enable_send_message_operation_claims.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -198,6 +214,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("chat service auth admissions"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260820000001_chat_service_auth_admissions.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -208,6 +225,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("chat nullable legacy dpop jkt"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260820000002_chat_nullable_legacy_dpop_jkt.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -218,6 +236,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("fix expired inventory session gc"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260821000001_fix_expired_inventory_session_gc.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -228,6 +247,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("chat performance indices"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260824000001_chat_performance_indices.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -238,6 +258,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("chat federation routing"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260824000003_chat_federation_routing.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -248,6 +269,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("chat federation delivery receipts"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260824000004_chat_federation_delivery_receipts.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -258,6 +280,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("chat federation outbox retry"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260824000005_chat_federation_outbox_retry.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -268,6 +291,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("chat historical bootstrap quota"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260828000001_chat_historical_bootstrap_quota.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -278,6 +302,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("chat historical bootstrap application"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260828000002_chat_historical_bootstrap_application.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -288,6 +313,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("chat historical bootstrap cutoff validate"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260828000003_chat_historical_bootstrap_cutoff_validate.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -298,6 +324,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("chat device push tokens"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260828000004_chat_device_push_tokens.sql")),
+                    false,
                 ),
             },
             CleanProtocol13ManifestEntry {
@@ -308,6 +335,7 @@ pub static CLEAN_PROTOCOL_13_MANIFEST: LazyLock<[CleanProtocol13ManifestEntry; 2
                     Cow::Borrowed("fix inventory session gc scoping"),
                     MigrationType::Simple,
                     Cow::Borrowed(include_str!("../../migrations/20260828000005_fix_inventory_session_gc_scoping.sql")),
+                    false,
                 ),
             },
         ]

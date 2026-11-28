@@ -30,16 +30,15 @@ use crate::{
         repository::relationship::RelationshipRepositoryError,
     },
     handlers::chat::ChatRuntime,
-    push_gateway::client::{PushDispatchError, PushGatewayClient, PushWakeDispatch, PushWakeKind},
+    push_gateway::client::{
+        PushDispatchError, PushGatewayClient, PushWakeDispatch, PushWakeKind, PUSH_ATTEMPT_TIMEOUT,
+    },
 };
 
-// A claim lease only has to cover the eligibility read; dispatch renews it for
-// its bounded gateway attempts (10-second HTTP timeout each, see
-// `PushGatewayClient`).
+// Renew before each outstanding recipient. The additional lease time covers
+// committing its result after the bounded DNS/database/HTTP attempt.
 const LEASE_SECONDS: i64 = 15;
-const GATEWAY_ATTEMPT_SECONDS: i64 = 11;
-// One gateway attempt is bounded by `PushGatewayClient`'s 10-second timeout.
-const _: () = assert!(GATEWAY_ATTEMPT_SECONDS > 10);
+const DISPATCH_LEASE_SECONDS: i64 = PUSH_ATTEMPT_TIMEOUT.as_secs() as i64 + LEASE_SECONDS;
 /// A wake still undelivered a day after its row was created is moot and the
 /// row ends `failed`: the wake's own lifetime, not a retry budget. Within it a
 /// failure that decided nothing is retried however many attempts it takes.
@@ -176,26 +175,85 @@ async fn run_once(
         run.suppressed = 1;
         return Ok(run);
     };
-    let seconds = GATEWAY_ATTEMPT_SECONDS.saturating_mul(targets.len() as i64) + LEASE_SECONDS;
-    if !renew_lease(pool, row.queue, row.id, row.lease_owner, seconds)
+    let mut retry = None;
+    let mut refusal = None;
+    for target in targets {
+        if let Some(previously_rejected) = target.settled {
+            if previously_rejected {
+                refusal.get_or_insert_with(|| {
+                    WakeFailure::Permanent("push gateway refused a recipient".into())
+                });
+            }
+            continue;
+        }
+        if !renew_lease(
+            pool,
+            row.queue,
+            row.id,
+            row.lease_owner,
+            DISPATCH_LEASE_SECONDS,
+        )
         .await
         .map_err(|_| "direct-request wake lease preparation failed".to_owned())?
-    {
-        return Ok(run);
-    }
-    match client
-        .dispatch_for_local_recipients(pool, &targets, wake)
-        .await
-    {
-        Ok(woken) => {
-            mark_delivered(pool, &row)
-                .await
-                .map_err(|_| "direct-request wake completion failed".to_owned())?;
-            run.woken = woken;
-            Ok(run)
+        {
+            return Ok(run);
         }
-        Err(error) => settle_failure(pool, &row, error.into()).await,
+        let result = client
+            .dispatch_for_local_recipient(pool, &target.did, target.device_id, &wake)
+            .await;
+        let refused = match result {
+            Ok(woken) => {
+                run.woken += woken;
+                false
+            }
+            Err(error @ PushDispatchError::Rejected(_)) => {
+                refusal = Some(WakeFailure::from(error));
+                true
+            }
+            Err(error) => {
+                retry = Some(WakeFailure::from(error));
+                continue;
+            }
+        };
+        // A transport row is already a single-device job. A publication has one
+        // lease for several devices; a later retry must skip every settled one.
+        if row.queue == Queue::Publication {
+            record_recipient_result(pool, &row, target.device_id, refused)
+                .await
+                .map_err(|_| "direct-request wake recipient settlement failed".to_owned())?;
+        }
     }
+    if let Some(failure) = retry {
+        return settle_failure(pool, &row, failure).await;
+    }
+    if let Some(failure) = refusal {
+        return settle_failure(pool, &row, failure).await;
+    }
+    mark_delivered(pool, &row)
+        .await
+        .map_err(|_| "direct-request wake completion failed".to_owned())?;
+    Ok(run)
+}
+
+async fn record_recipient_result(
+    pool: &PgPool,
+    row: &ClaimedWake,
+    device: Uuid,
+    rejected: bool,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    lock_live_lease(&mut tx, row).await?;
+    sqlx::query(
+        "INSERT INTO chat.direct_request_push_recipient_results(event_id, recipient_device_id, rejected) \
+         SELECT event_id, $2, $3 FROM chat.direct_request_push_events WHERE outbox_id=$1 \
+         ON CONFLICT (event_id, recipient_device_id) DO NOTHING",
+    )
+    .bind(row.id)
+    .bind(device)
+    .bind(rejected)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 /// Record `row`'s failed attempt by its class and report it.
@@ -348,11 +406,17 @@ async fn claim(
 /// The devices to wake and the wake itself, or `None` when the request is no
 /// longer canonically eligible here. Binding and home checks happen per device
 /// in [`PushGatewayClient::dispatch_for_local_recipients`].
+struct WakeTarget {
+    did: String,
+    device_id: Uuid,
+    settled: Option<bool>,
+}
+
 async fn eligible_wake(
     pool: &PgPool,
     row: &ClaimedWake,
     authority: &ProductionRelationshipAuthority,
-) -> Result<Option<(Vec<(String, Uuid)>, PushWakeDispatch)>, WakeFailure> {
+) -> Result<Option<(Vec<WakeTarget>, PushWakeDispatch)>, WakeFailure> {
     // ponytail: unlocked READ COMMITTED snapshot; an acceptance committing
     // mid-dispatch can still be woken once (the client refetches and finds it
     // accepted). Lock the conversation row if that ever matters.
@@ -361,7 +425,7 @@ async fn eligible_wake(
         Queue::Publication => {
             sqlx::query(
                 "SELECT e.conversation_id,e.sender_did,p.generation,t.entry_seq AS seq,s.epoch,\
-                        r.recipient_did,r.recipient_device_id \
+                        r.recipient_did,r.recipient_device_id,settled.rejected AS settled \
                    FROM chat.direct_request_push_events e \
                    JOIN chat.direct_request_publications p ON p.request_id=e.request_id \
                    JOIN chat.conversations c ON c.conversation_id=e.conversation_id \
@@ -369,6 +433,8 @@ async fn eligible_wake(
                    JOIN chat.generation_states s ON (s.conversation_id,s.generation,s.state_version) \
                         =(p.conversation_id,p.generation,p.state_version) \
                    JOIN chat.direct_request_push_event_recipients r ON r.event_id=e.event_id \
+                   LEFT JOIN chat.direct_request_push_recipient_results settled \
+                     ON (settled.event_id,settled.recipient_device_id)=(r.event_id,r.recipient_device_id) \
                    JOIN chat.direct_request_device_deliveries d \
                      ON (d.request_id,d.owner_did,d.owner_device_id) \
                        =(r.request_id,r.recipient_did,r.recipient_device_id) \
@@ -395,7 +461,7 @@ async fn eligible_wake(
         Queue::Transport => {
             sqlx::query(
                 "SELECT i.conversation_id,i.sender_did,i.recipient_did,i.recipient_device_id,\
-                        COALESCE(i.request_entry,i.redacted_request_entry) AS entry \
+                        COALESCE(i.request_entry,i.redacted_request_entry) AS entry,NULL::boolean AS settled \
                    FROM chat.direct_request_transport_inbox i \
                    JOIN chat.devices device \
                      ON (device.user_did,device.device_id)=(i.recipient_did,i.recipient_device_id) \
@@ -471,11 +537,10 @@ async fn eligible_wake(
     };
     let targets = rows
         .iter()
-        .map(|device| {
-            (
-                device.get::<String, _>("recipient_did"),
-                device.get::<Uuid, _>("recipient_device_id"),
-            )
+        .map(|device| WakeTarget {
+            did: device.get("recipient_did"),
+            device_id: device.get("recipient_device_id"),
+            settled: device.get("settled"),
         })
         .collect();
     Ok(Some((targets, wake)))
@@ -1125,6 +1190,35 @@ mod tests {
                     woken: 1,
                     suppressed: 0
                 })
+            );
+            pool.close().await;
+        }
+
+        #[tokio::test]
+        async fn a_reclaimed_publication_skips_its_already_settled_device() {
+            let (_database, pool) = database().await;
+            let fixture = pending(&pool).await;
+            let gateway = gateway(&[]).await;
+            register(&pool, &fixture, &gateway.url, true).await;
+            let (event, outbox) = push_event(&pool, fixture.request_id).await;
+            let lease = claim(&pool, Uuid::new_v4(), Queue::Publication, Some(event))
+                .await
+                .unwrap()
+                .unwrap();
+            record_recipient_result(&pool, &lease, fixture.recipient_device_id, false)
+                .await
+                .unwrap();
+            mark_retry_or_failed(&pool, &lease, false).await.unwrap();
+            due_at_attempt(&pool, outbox, 1).await;
+            let result = run_request_push_event_once_for_test(&pool, &wake_runtime(), event)
+                .await
+                .unwrap();
+            assert_eq!(result.woken, 0);
+            assert_eq!(result.claimed, 1);
+            assert!(gateway.wakes.lock().unwrap().is_empty());
+            assert_eq!(
+                queue_state(&pool, OUTBOX_STATE, outbox).await.0,
+                "delivered"
             );
             pool.close().await;
         }

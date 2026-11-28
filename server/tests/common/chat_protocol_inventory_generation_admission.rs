@@ -4,7 +4,7 @@
 use super::*;
 
 fn ticket_request(
-    device: &http::Device,
+    device: &http::ReadDevice,
     inventory: &Inventory,
 ) -> axum::http::Request<axum::body::Body> {
     http::unsigned_json_request(
@@ -19,12 +19,12 @@ fn ticket_request(
 async fn raw_inventory_without_publication_wait(
     pool: &PgPool,
     router: &axum::Router,
-    device: &http::Device,
+    device: &http::ReadDevice,
 ) -> Inventory {
     let query = format!("?actorDeviceId={}&limit=100", device.device_id);
     let (status, response) = http::send(
         router.clone(),
-        http::unsigned_request(device, "blue.catbird.chat.getConversations", "GET", &query),
+        device.get("blue.catbird.chat.getConversations", &query),
     )
     .await;
     assert_eq!(
@@ -54,11 +54,7 @@ async fn raw_inventory_without_publication_wait(
             "?actorDeviceId={}&inventorySessionId={capability}&limit=100",
             device.device_id
         );
-        let (status, page) = http::send(
-            router.clone(),
-            http::unsigned_request(device, nsid, "GET", &query),
-        )
-        .await;
+        let (status, page) = http::send(router.clone(), device.get(nsid, &query)).await;
         assert_eq!(
             status,
             axum::http::StatusCode::OK,
@@ -76,7 +72,7 @@ async fn raw_inventory_without_publication_wait(
     }
 }
 
-async fn singleton_setup(pool: &PgPool) -> (axum::Router, http::Device) {
+async fn singleton_setup(pool: &PgPool) -> (axum::Router, http::ReadDevice) {
     let fixture = build_test_creation_fixture(clock_now(pool).await);
     let device = seed_group_device(pool, &fixture).await;
     let router = http::router_for_authenticated_acceptance(pool.clone()).await;

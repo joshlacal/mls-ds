@@ -336,12 +336,7 @@ async fn binary_stream_at_mixed_capacity_keeps_old_pages_and_advertises_original
     let own_query = format!("?actorDeviceId={}", device_a.device_id);
     let (status, _) = http::send(
         router.clone(),
-        http::unsigned_request(
-            &device_a,
-            "blue.catbird.chat.getOwnDevices",
-            "GET",
-            &own_query,
-        ),
+        device_a.get("blue.catbird.chat.getOwnDevices", &own_query),
     )
     .await;
     assert_eq!(
@@ -375,10 +370,8 @@ async fn binary_stream_at_mixed_capacity_keeps_old_pages_and_advertises_original
     let before_request = clock_now(&pool).await;
     let (status, headers, body) = send_with_headers(
         router.clone(),
-        http::unsigned_request(
-            &device_a,
+        device_a.get(
             "blue.catbird.chat.getConversations",
-            "GET",
             &format!("?actorDeviceId={}&limit=100", device_a.device_id),
         ),
     )
@@ -435,12 +428,7 @@ async fn binary_stream_at_mixed_capacity_keeps_old_pages_and_advertises_original
     assert_eq!(sessions.len(), 7);
     let (own_status, _, own_body) = send_with_headers(
         router.clone(),
-        http::unsigned_request(
-            &device_a,
-            "blue.catbird.chat.getOwnDevices",
-            "GET",
-            &own_query,
-        ),
+        device_a.get("blue.catbird.chat.getOwnDevices", &own_query),
     )
     .await;
     assert_eq!(
@@ -498,11 +486,7 @@ async fn binary_stream_at_mixed_capacity_keeps_old_pages_and_advertises_original
             "?actorDeviceId={}&inventorySessionId={}&limit=100",
             device_a.device_id, initial.capability
         );
-        let (status, page) = http::send(
-            router.clone(),
-            http::unsigned_request(&device_a, nsid, "GET", &query),
-        )
-        .await;
+        let (status, page) = http::send(router.clone(), device_a.get(nsid, &query)).await;
         assert_eq!(
             status,
             axum::http::StatusCode::OK,
@@ -693,10 +677,8 @@ async fn eight_shared_sessions_reject_fresh_own_snapshot_with_original_expiry_re
     let before_request = clock_now(&pool).await;
     let (status, headers, body) = send_with_headers(
         router.clone(),
-        http::unsigned_request(
-            &device,
+        device.get(
             "blue.catbird.chat.getOwnDevices",
-            "GET",
             &format!("?actorDeviceId={}", device.device_id),
         ),
     )

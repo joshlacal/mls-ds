@@ -129,27 +129,25 @@ async fn now(pool: &sqlx::PgPool) -> DateTime<Utc> {
 }
 
 /// `reader`'s authenticated GET of `nsid` for conversation `cid`.
-async fn read(s: &Sequencer, reader: &http::Device, nsid: &str, cid: Uuid) -> (StatusCode, Value) {
+async fn read(
+    s: &Sequencer,
+    reader: &http::ReadDevice,
+    nsid: &str,
+    cid: Uuid,
+) -> (StatusCode, Value) {
     http::cache_device_did(reader).await;
     let mut query = format!("actorDeviceId={}&conversationId={cid}", reader.device_id);
     if nsid == "blue.catbird.chat.getEntries" {
         query.push_str("&afterSeq=0&limit=50");
     }
-    http::send(
-        s.router.clone(),
-        http::unsigned_get_request(reader, nsid, &query),
-    )
-    .await
+    http::send(s.router.clone(), reader.get(nsid, &query)).await
 }
 
 /// A fresh chat device of `did`: enrolled, but in no MLS group and entitled to no entry.
-async fn fresh_device(pool: &sqlx::PgPool, did: &str) -> http::Device {
+async fn fresh_device(pool: &sqlx::PgPool, did: &str) -> http::ReadDevice {
     let fresh = device(did, Uuid::new_v4()).await;
-    let key = [
-        Uuid::new_v4().as_bytes().to_vec(),
-        Uuid::new_v4().as_bytes().to_vec(),
-    ]
-    .concat();
+    let read_key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
+    let key = read_key.verifying_key().to_bytes().to_vec();
     let key_id: String = sqlx::query_scalar("SELECT chat.ed25519_key_id($1)")
         .bind(&key)
         .fetch_one(pool)
@@ -179,7 +177,10 @@ async fn fresh_device(pool: &sqlx::PgPool, did: &str) -> http::Device {
     .execute(pool)
     .await
     .unwrap();
-    fresh
+    http::ReadDevice {
+        account: fresh,
+        key: read_key,
+    }
 }
 
 /// The `getConversationState` ref form of a `getEntries` union entry: no `$type`.
@@ -190,7 +191,7 @@ fn evidence(entry: &Value) -> Value {
 }
 
 /// The `accountDeletions` every reader of `cid` gets, asserting each is a member's.
-async fn account_deletions(s: &Sequencer, readers: &[&http::Device], cid: Uuid) -> Value {
+async fn account_deletions(s: &Sequencer, readers: &[&http::ReadDevice], cid: Uuid) -> Value {
     let mut served = Vec::new();
     for reader in readers {
         let (status, state) = read(s, reader, "blue.catbird.chat.getConversationState", cid).await;
@@ -234,11 +235,13 @@ async fn deleting_an_account_prunes_only_its_application_ciphertext() {
     assert_eq!(held(&s.pool, kept.conversation_id, kept_seq).await, HELD);
 
     // The member that never fetched the message gets its skeleton, then the deletion.
-    let recipient = device(&deleted.recipient_did, deleted.recipient_device_id).await;
+    let recipient = http::ReadDevice {
+        account: device(&deleted.recipient_did, deleted.recipient_device_id).await,
+        key: ed25519_dalek::SigningKey::from_bytes(&deleted.recipient_ed25519_seed),
+    };
     let (status, page) = http::send(
         s.router.clone(),
-        http::unsigned_get_request(
-            &recipient,
+        recipient.get(
             "blue.catbird.chat.getEntries",
             &format!(
                 "actorDeviceId={}&conversationId={}&afterSeq=0&limit=50",
@@ -426,7 +429,10 @@ async fn an_account_deletion_is_signed_evidence_every_member_device_reads_and_no
     );
 
     // The member's leaf device reads the signed entry in getEntries.
-    let member = device(&fixture.recipient_did, fixture.recipient_device_id).await;
+    let member = http::ReadDevice {
+        account: device(&fixture.recipient_did, fixture.recipient_device_id).await,
+        key: ed25519_dalek::SigningKey::from_bytes(&fixture.recipient_ed25519_seed),
+    };
     let (status, page) = read(&s, &member, "blue.catbird.chat.getEntries", cid).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     let entry = page["entries"]
@@ -462,7 +468,7 @@ async fn an_account_deletion_is_signed_evidence_every_member_device_reads_and_no
     assert_ne!(status, StatusCode::OK, "{page}");
 
     // A DID that is no member of the conversation reads nothing.
-    let stranger = http::seed_device(&s.pool).await;
+    let stranger = http::seed_read_device(&s.pool).await;
     let (status, body) = read(&s, &stranger, "blue.catbird.chat.getConversationState", cid).await;
     assert_ne!(status, StatusCode::OK, "{body}");
     assert!(body.get("accountDeletions").is_none(), "{body}");
@@ -478,7 +484,10 @@ async fn a_group_mirror_serves_its_stored_deletion_evidence_to_every_member_devi
         .await
         .unwrap();
     let cid = mirror.conversation_id;
-    let member = device(&mirror.recipient_did, mirror.recipient_device_id).await;
+    let member = http::ReadDevice {
+        account: device(&mirror.recipient_did, mirror.recipient_device_id).await,
+        key: ed25519_dalek::SigningKey::from_bytes(&mirror.recipient_ed25519_seed),
+    };
     assert_eq!(account_deletions(&s, &[&member], cid).await, json!([]));
 
     // The entry SEQ signed, stored verbatim once deliverGroupEntry verified it.
@@ -813,7 +822,10 @@ async fn a_signed_deletion_carries_the_devices_exact_write_and_key_proof_and_rep
     assert_eq!(deletion_rows(&s.pool, cid).await, 1);
 
     // Every member read serves the exact bytes the device signed and sent.
-    let member = device(&fixture.recipient_did, fixture.recipient_device_id).await;
+    let member = http::ReadDevice {
+        account: device(&fixture.recipient_did, fixture.recipient_device_id).await,
+        key: ed25519_dalek::SigningKey::from_bytes(&fixture.recipient_ed25519_seed),
+    };
     let (status, page) = read(&s, &member, "blue.catbird.chat.getEntries", cid).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     let entry = page["entries"]
@@ -1071,7 +1083,10 @@ async fn deletion_fetches_a_missing_device_proof_before_purge_and_replays_withou
     let (status, body) = http::send(lab.clone(), signed.request(&sender)).await;
     assert_eq!((status, &body), (StatusCode::OK, &json!({})));
     assert_eq!(hits.load(Ordering::SeqCst), 2);
-    let member = device(&fixture.recipient_did, fixture.recipient_device_id).await;
+    let member = http::ReadDevice {
+        account: device(&fixture.recipient_did, fixture.recipient_device_id).await,
+        key: ed25519_dalek::SigningKey::from_bytes(&fixture.recipient_ed25519_seed),
+    };
     let (read_status, page) = read(
         &s,
         &member,
@@ -1747,7 +1762,10 @@ async fn second_device_with_a_distinct_deletion_sequences_a_new_cutoff() {
         "a second device-authorized erasure advances the deletion boundary"
     );
 
-    let member = device(&fixture.recipient_did, fixture.recipient_device_id).await;
+    let member = http::ReadDevice {
+        account: device(&fixture.recipient_did, fixture.recipient_device_id).await,
+        key: ed25519_dalek::SigningKey::from_bytes(&fixture.recipient_ed25519_seed),
+    };
     let (status, page) = read(&s, &member, "blue.catbird.chat.getEntries", cid).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(
@@ -1791,7 +1809,10 @@ async fn deletion_inventory_pages_past_one_hundred_entries_without_omission() {
         .await
         .unwrap();
     }
-    let reader = device(&fixture.recipient_did, fixture.recipient_device_id).await;
+    let reader = http::ReadDevice {
+        account: device(&fixture.recipient_did, fixture.recipient_device_id).await,
+        key: ed25519_dalek::SigningKey::from_bytes(&fixture.recipient_ed25519_seed),
+    };
     let nsid = "blue.catbird.chat.getConversationState";
     let (_, legacy) = read(&s, &reader, nsid, cid).await;
     assert_eq!(legacy["error"], "ProtocolUpgradeRequired", "{legacy}");
@@ -1802,11 +1823,7 @@ async fn deletion_inventory_pages_past_one_hundred_entries_without_omission() {
             "actorDeviceId={}&conversationId={cid}&deletionsAfter={after}",
             reader.device_id
         );
-        let (status, page) = http::send(
-            s.router.clone(),
-            http::unsigned_get_request(&reader, nsid, &query),
-        )
-        .await;
+        let (status, page) = http::send(s.router.clone(), reader.get(nsid, &query)).await;
         assert_eq!(status, StatusCode::OK, "{page}");
         let entries = page["accountDeletions"].as_array().unwrap();
         assert_eq!(entries.len(), count);

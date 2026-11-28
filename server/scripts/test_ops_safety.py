@@ -392,8 +392,12 @@ class FederationComposeTests(unittest.TestCase):
                 self.assertIn(f"      POSTGRES_DB: {database}\n", service.group(1))
                 self.assertIn(f'      - "127.0.0.1:{port}:5432"\n', service.group(1))
                 self.assertIn(f'"cluster_name=catbird-federation-{home}"', service.group(1))
-                self.assertIn(f"      DATABASE_URL: postgresql://catbird:catbird_dev_password@postgres-{home}:5432/"
-                              f"{database}\n", self.compose)
+                self.assertIn(f"      - {home}_pgsocket:/var/run/postgresql\n", service.group(1))
+                app = re.search(rf"^  {home}:\n((?:    .*\n)+)", self.compose, re.M)
+                self.assertIsNotNone(app)
+                self.assertIn(f"      - {home}_pgsocket:/var/run/postgresql:ro\n", app.group(1))
+                self.assertIn("      DATABASE_URL: postgresql://catbird:catbird_dev_password@%2Fvar%2Frun%2Fpostgresql/"
+                              f"{database}\n", app.group(1))
                 self.assertIn(f"    {port}) cluster=catbird-federation-{home} ;;\n", reset)
 
     def test_each_home_uses_its_fixture_identity_and_is_the_others_peer(self):

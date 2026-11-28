@@ -270,67 +270,27 @@ async fn recompute_space_archived_through_seq(
 }
 
 /// Active member check with ZERO `NOT c.is_remote` local-only guard (`atproto#5187` / Spec §6.2).
-async fn is_active_space_member(
-    pool: &DbPool,
-    conversation_id: Uuid,
-    user_did: &str,
-) -> Result<bool, Response> {
-    let active: bool = sqlx::query_scalar(
-        "SELECT EXISTS( \
-             SELECT 1 FROM chat.participants p \
-              WHERE p.conversation_id = $1 \
-                AND p.user_did = $2 \
-                AND p.current_membership = TRUE \
-                AND p.status = 'active' \
-         )",
-    )
-    .bind(conversation_id)
-    .bind(user_did)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| {
-        xrpc_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        )
-    })?;
-    Ok(active)
-}
-
 async fn has_space_read_access(
     pool: &DbPool,
     conversation_id: Uuid,
     space_uri: &str,
     user_did: &str,
 ) -> Result<bool, Response> {
-    let allowed: bool = sqlx::query_scalar(
-        "SELECT EXISTS( \
-             SELECT 1 FROM chat.participants p \
-              WHERE p.conversation_id = $1 \
-                AND p.user_did = $2 \
-                AND p.current_membership = TRUE \
-                AND p.status = 'active' \
-         ) OR EXISTS( \
-             SELECT 1 FROM chat.managed_space_members m \
-              WHERE m.space_uri = $3 \
-                AND m.member_did = $2 \
-                AND m.can_read = TRUE \
-         )",
+    sqlx::query_scalar("SELECT chat.space_has_read_grant($1, $2, $3)")
+        .bind(conversation_id)
+        .bind(space_uri)
+        .bind(user_did)
+        .fetch_one(pool)
+        .await
+        .map_err(space_storage_error)
+}
+
+fn space_storage_error(error: sqlx::Error) -> Response {
+    xrpc_err(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "InternalServerError",
+        error.to_string(),
     )
-    .bind(conversation_id)
-    .bind(user_did)
-    .bind(space_uri)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| {
-        xrpc_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        )
-    })?;
-    Ok(allowed)
 }
 
 async fn has_space_write_access(
@@ -456,23 +416,19 @@ async fn authenticate_credential_request_allowing_repo_audience(
         ));
     }
 
-    let jti_row: Option<(Option<DateTime<Utc>>, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT revoked_at, expires_at FROM chat.space_credential_jtis WHERE jti = $1 AND space_uri = $2",
+    let live: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM chat.space_credential_jtis
+            WHERE jti = $1 AND space_uri = $2 AND revoked_at IS NULL AND NOT grant_withdrawn
+              AND expires_at > $3 AND chat.space_has_read_grant($4, space_uri, writer_did))",
     )
     .bind(&claims.jti)
     .bind(space_uri)
-    .fetch_optional(runtime.pool())
+    .bind(now)
+    .bind(status.conversation_id)
+    .fetch_one(runtime.pool())
     .await
-    .map_err(|e| xrpc_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string()))?;
-
-    let Some((revoked_at, expires_at)) = jti_row else {
-        return Err(xrpc_err(
-            StatusCode::UNAUTHORIZED,
-            "CredentialRevoked",
-            "unknown or pruned credential jti",
-        ));
-    };
-    if revoked_at.is_some() || expires_at <= now {
+    .map_err(space_storage_error)?;
+    if !live {
         return Err(xrpc_err(
             StatusCode::UNAUTHORIZED,
             "CredentialRevoked",
@@ -641,13 +597,12 @@ struct AuthorizeSpaceSyncInput {
     notify: Option<NotifyRegistrationInput>,
 }
 
-async fn confirm_and_upsert_subscriber(
+async fn confirm_subscriber(
     runtime: &SpaceHostRuntime,
     space_uri: &str,
     notify: &NotifyRegistrationInput,
-    expires_at: DateTime<Utc>,
-    now: DateTime<Utc>,
-) -> Result<(), Response> {
+    grantee: &str,
+) -> Result<String, Response> {
     let endpoint_base = notify.endpoint.trim().trim_end_matches('/').to_string();
     let token = notify.token.as_str();
     if endpoint_base.is_empty()
@@ -662,24 +617,21 @@ async fn confirm_and_upsert_subscriber(
         ));
     }
 
-    let already_confirmed: Option<bool> = sqlx::query_scalar(
-        "SELECT confirmed FROM chat.conversation_space_subscribers \
-          WHERE space_uri = $1 AND endpoint_url = $2 AND token = $3",
+    let already_confirmed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM chat.authorized_space_subscribers
+            WHERE space_uri = $1 AND endpoint_url = $2 AND token = $3 AND grantee_did = $4
+              AND expires_at > $5)",
     )
     .bind(space_uri)
     .bind(&endpoint_base)
     .bind(token)
-    .fetch_optional(runtime.pool())
+    .bind(grantee)
+    .bind(crate::sim_hooks::current_utc())
+    .fetch_one(runtime.pool())
     .await
-    .map_err(|e| {
-        xrpc_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        )
-    })?;
+    .map_err(space_storage_error)?;
 
-    if already_confirmed != Some(true) {
+    if !already_confirmed {
         let confirm_url = format!("{endpoint_base}/xrpc/com.atproto.space.confirmRegistration");
         let is_override = allow_loopback_space_endpoint(&confirm_url);
         let (effective_url, client) = build_space_webhook_client(&confirm_url, is_override)
@@ -737,32 +689,7 @@ async fn confirm_and_upsert_subscriber(
         }
     }
 
-    sqlx::query(
-        "INSERT INTO chat.conversation_space_subscribers ( \
-             space_uri, endpoint_url, token, expires_at, confirmed, notified_expired, updated_at \
-         ) VALUES ($1, $2, $3, $4, TRUE, FALSE, $5) \
-         ON CONFLICT (space_uri, endpoint_url, token) DO UPDATE SET \
-             expires_at = EXCLUDED.expires_at, \
-             confirmed = TRUE, \
-             notified_expired = FALSE, \
-             updated_at = EXCLUDED.updated_at",
-    )
-    .bind(space_uri)
-    .bind(&endpoint_base)
-    .bind(token)
-    .bind(expires_at)
-    .bind(now)
-    .execute(runtime.pool())
-    .await
-    .map_err(|e| {
-        xrpc_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        )
-    })?;
-
-    Ok(())
+    Ok(endpoint_base)
 }
 
 async fn authorize_space_sync(
@@ -875,9 +802,31 @@ async fn authorize_space_sync(
         );
     }
 
-    // Active read-access check (excludes pending C33 direct-request targets, left, and removed members,
-    // while honoring `com.atproto.memberspace` read grants).
-    // If unauthorized, withdraw any carried notify registration and return the authority's signed denial.
+    let denied = || {
+        let coordinates = (
+            status.conversation_id,
+            status.generation,
+            status.group_id.as_slice(),
+        );
+        match runtime.mint_space_denial(
+            space_uri,
+            &del_claims.iss,
+            credential_key,
+            coordinates,
+            now_sec,
+        ) {
+            Ok(denial) => (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "NotAuthorized",
+                    "message": "requester is not an active member of this conversation Space",
+                    "denial": denial,
+                })),
+            )
+                .into_response(),
+            Err(e) => xrpc_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e),
+        }
+    };
     match has_space_read_access(
         runtime.pool(),
         status.conversation_id,
@@ -887,43 +836,7 @@ async fn authorize_space_sync(
     .await
     {
         Ok(true) => {}
-        Ok(false) => {
-            if let Some(ref notify) = input.notify {
-                let endpoint_base = notify.endpoint.trim().trim_end_matches('/');
-                let _ = sqlx::query(
-                    "DELETE FROM chat.conversation_space_subscribers \
-                      WHERE space_uri = $1 AND endpoint_url = $2 AND token = $3",
-                )
-                .bind(space_uri)
-                .bind(endpoint_base)
-                .bind(&notify.token)
-                .execute(runtime.pool())
-                .await;
-            }
-            let coordinates = (
-                status.conversation_id,
-                status.generation,
-                status.group_id.as_slice(),
-            );
-            return match runtime.mint_space_denial(
-                space_uri,
-                &del_claims.iss,
-                credential_key,
-                coordinates,
-                now_sec,
-            ) {
-                Ok(denial) => (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({
-                        "error": "NotAuthorized",
-                        "message": "requester is not an active member of this conversation Space",
-                        "denial": denial,
-                    })),
-                )
-                    .into_response(),
-                Err(e) => xrpc_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e),
-            };
-        }
+        Ok(false) => return denied(),
         Err(resp) => return resp,
     }
 
@@ -971,13 +884,14 @@ async fn authorize_space_sync(
         .single()
         .unwrap_or_else(|| now + chrono::Duration::seconds(600));
 
-    if let Some(ref notify) = input.notify {
-        if let Err(resp) =
-            confirm_and_upsert_subscriber(&runtime, space_uri, notify, exp_dt, now).await
-        {
-            return resp;
+    let subscription = if let Some(notify) = &input.notify {
+        match confirm_subscriber(&runtime, space_uri, notify, &del_claims.iss).await {
+            Ok(endpoint) => Some((endpoint, &notify.token)),
+            Err(resp) => return resp,
         }
-    }
+    } else {
+        None
+    };
 
     let cred_jti = runtime.mint_credential_jti(space_uri, &del_claims.iss);
     let cred_claims = SpaceTokenClaims {
@@ -1002,23 +916,80 @@ async fn authorize_space_sync(
         }
     };
 
-    if let Err(e) = sqlx::query(
-        "INSERT INTO chat.space_credential_jtis (jti, space_uri, writer_did, expires_at, created_at) \
-         VALUES ($1, $2, $3, $4, $5)",
-    )
-    .bind(&cred_jti)
-    .bind(space_uri)
-    .bind(&del_claims.iss)
-    .bind(exp_dt)
-    .bind(now)
-    .execute(runtime.pool())
-    .await
-    {
-        return xrpc_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        );
+    let issued = async {
+        let mut tx = runtime.pool().begin().await?;
+        // No network calls while holding these locks. Close, grant withdrawal,
+        // credential insertion and callback registration have one commit order.
+        let open: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM chat.conversations c
+             JOIN chat.generations g USING (conversation_id)
+             JOIN chat.conversation_spaces s USING (conversation_id, generation)
+             WHERE s.space_uri = $1 AND s.deleted_at IS NULL
+               AND c.lifecycle = 'active' AND g.lifecycle = 'active'
+             FOR SHARE OF c, g, s",
+        )
+        .bind(space_uri)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if open.is_none() {
+            return Ok::<_, sqlx::Error>(false);
+        }
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(chat.space_grant_lock_key($1))")
+            .bind(status.conversation_id)
+            .execute(&mut *tx)
+            .await?;
+        let allowed: bool = sqlx::query_scalar("SELECT chat.space_has_read_grant($1, $2, $3)")
+            .bind(status.conversation_id)
+            .bind(space_uri)
+            .bind(&del_claims.iss)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !allowed {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO chat.space_credential_jtis (jti, space_uri, writer_did, expires_at, created_at)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(&cred_jti)
+        .bind(space_uri)
+        .bind(&del_claims.iss)
+        .bind(exp_dt)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        if let Some((endpoint, token)) = subscription {
+            sqlx::query(
+                "INSERT INTO chat.conversation_space_subscribers
+                     (space_uri, endpoint_url, token, grantee_did, credential_jti, expires_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 ON CONFLICT (space_uri, endpoint_url, token, grantee_did) DO UPDATE SET
+                     credential_jti = EXCLUDED.credential_jti, expires_at = EXCLUDED.expires_at,
+                     confirmed = TRUE, notified_expired = FALSE, updated_at = EXCLUDED.updated_at",
+            )
+            .bind(space_uri)
+            .bind(endpoint)
+            .bind(token)
+            .bind(&del_claims.iss)
+            .bind(&cred_jti)
+            .bind(exp_dt)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }.await;
+    match issued {
+        Ok(true) => {}
+        Ok(false) => {
+            // Preserve the terminal Space status if a close won the race.
+            if let Err(resp) = load_active_space_status(runtime.pool(), space_uri).await {
+                return resp;
+            }
+            return denied();
+        }
+        Err(e) => return space_storage_error(e),
     }
 
     let mut out = json!({
@@ -2231,17 +2202,13 @@ async fn put_members(
 
     for (did, can_read, _) in &normalized {
         if !*can_read {
-            if let Ok(false) =
-                is_active_space_member(runtime.pool(), status.conversation_id, did).await
-            {
-                let _ = super::revocation_fanout::revoke_member_space_credentials_and_fan_out(
-                    &runtime,
-                    status.conversation_id,
-                    status.generation,
-                    did,
-                )
-                .await;
-            }
+            let _ = super::revocation_fanout::notify_withdrawn_space_credentials(
+                &runtime,
+                status.conversation_id,
+                status.generation,
+                did,
+            )
+            .await;
         }
     }
 
@@ -2329,16 +2296,13 @@ async fn remove_members(
     }
 
     for did in &bare_dids {
-        if let Ok(false) = is_active_space_member(runtime.pool(), status.conversation_id, did).await
-        {
-            let _ = super::revocation_fanout::revoke_member_space_credentials_and_fan_out(
-                &runtime,
-                status.conversation_id,
-                status.generation,
-                did,
-            )
-            .await;
-        }
+        let _ = super::revocation_fanout::notify_withdrawn_space_credentials(
+            &runtime,
+            status.conversation_id,
+            status.generation,
+            did,
+        )
+        .await;
     }
 
     StatusCode::OK.into_response()

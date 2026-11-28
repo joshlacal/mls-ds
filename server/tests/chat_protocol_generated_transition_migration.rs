@@ -83,8 +83,7 @@ async fn apply_catalog(pool: &PgPool, include_successor: bool) {
                 .cloned()
                 .collect(),
         ),
-        ignore_missing: false,
-        locking: true,
+        ..Migrator::DEFAULT
     };
     let mut connection = pool.acquire().await.unwrap();
     sqlx::query("SET chat.operation_claim_activation_approved='handlers-and-legacy-apis-sealed'")
