@@ -36,6 +36,8 @@ use super::{context, errors::ChatFailure, runtime::ChatRuntime};
 const ENDPOINT: ChatEndpoint = ChatEndpoint::SubscribeEvents;
 const BATCH_SIZE: i64 = 128;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const RECONCILE_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_INBOUND_FRAMES_PER_SECOND: u32 = 32;
 
 /// ATProto subscriptions carry two consecutive DAG-CBOR maps in one binary
 /// WebSocket message. Serialize the generated inner DTO directly: this moves
@@ -261,6 +263,9 @@ async fn stream(
     );
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut frame_window = tokio::time::Instant::now();
+    let mut frames_in_window = 0;
+
     loop {
         // Reconcile the replay/live race before waiting. Subsequent passes use
         // the same monotonic predicate, so durable events are neither missed
@@ -327,28 +332,80 @@ async fn stream(
             }
         }
 
-        tokio::select! {
-            _ = ws_guard.cancelled() => {
-                let _ = socket.send(Message::Close(None)).await;
-                return;
-            },
-            _ = heartbeat.tick() => {
-                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+        // Register once so transport traffic cannot restart the timeout or
+        // trigger another database reconciliation. Notify and expiry win over
+        // incoming frames when both are ready.
+        let reconcile = runtime.wait_for_events_or_timeout(RECONCILE_INTERVAL);
+        tokio::pin!(reconcile);
+        loop {
+            tokio::select! {
+                biased;
+                _ = ws_guard.cancelled() => {
+                    let _ = socket.send(Message::Close(None)).await;
                     return;
                 }
-            },
-            incoming = socket.next() => match incoming {
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
-                Some(Ok(Message::Ping(payload))) => {
-                    if socket.send(Message::Pong(payload)).await.is_err() { return; }
+                _ = &mut reconcile => break,
+                _ = heartbeat.tick() => {
+                    if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        return;
+                    }
                 }
-                _ => {}
-            },
-            // Notifications accelerate delivery, but cannot replace the idle
-            // authority check: expiry and revocation on another DS do not notify
-            // this runtime. Keep the exact-device lock/expiry fence prompt.
-            _ = runtime.wait_for_events_or_timeout(Duration::from_millis(250)) => {}
+                incoming = socket.next() => {
+                    let Some(Ok(frame)) = incoming else { return };
+                    if !admit_inbound_frame(&mut frame_window, &mut frames_in_window, tokio::time::Instant::now()) {
+                        return;
+                    }
+                    match frame {
+                        Message::Close(_) => return,
+                        Message::Ping(payload) => {
+                            if socket.send(Message::Pong(payload)).await.is_err() { return; }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
+    }
+}
+
+fn admit_inbound_frame(
+    window: &mut tokio::time::Instant,
+    frames: &mut u32,
+    now: tokio::time::Instant,
+) -> bool {
+    if now.duration_since(*window) >= Duration::from_secs(1) {
+        *window = now;
+        *frames = 0;
+    }
+    if *frames >= MAX_INBOUND_FRAMES_PER_SECOND {
+        return false;
+    }
+    *frames += 1;
+    true
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn inbound_frame_budget_reopens_at_the_window_boundary() {
+        let start = tokio::time::Instant::now();
+        let mut window = start;
+        let mut frames = 0;
+        for _ in 0..MAX_INBOUND_FRAMES_PER_SECOND {
+            assert!(admit_inbound_frame(&mut window, &mut frames, start));
+        }
+        assert!(!admit_inbound_frame(
+            &mut window,
+            &mut frames,
+            start + Duration::from_millis(999)
+        ));
+        assert!(admit_inbound_frame(
+            &mut window,
+            &mut frames,
+            start + Duration::from_secs(1)
+        ));
     }
 }
 

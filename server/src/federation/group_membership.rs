@@ -381,23 +381,23 @@ pub(crate) async fn stage_verified_remote_device(
         .bind(format!("{user_did}#{device_id}"))
         .execute(&mut **tx)
         .await?;
-    let current: Option<(String, i64, Option<String>)> = sqlx::query_as(
-        "SELECT status,auth_generation,dpop_jkt FROM chat.devices \
+    let current: Option<(String, i64, bool)> = sqlx::query_as(
+        "SELECT status,auth_generation,device_origin = 'local' FROM chat.devices \
          WHERE user_did=$1 AND device_id=$2 FOR UPDATE",
     )
     .bind(user_did)
     .bind(device_id)
     .fetch_optional(&mut **tx)
     .await?;
-    if let Some((status, generation, jkt)) = current {
+    if let Some((status, generation, local)) = current {
         if status != "active" || generation > auth_generation {
             return Err(refused(
                 "remote group device is revoked or its generation regressed",
             ));
         }
-        if jkt.is_some() && generation != auth_generation {
+        if local && generation != auth_generation {
             return Err(refused(
-                "remote directory cannot rebind a local DPoP device",
+                "remote directory cannot rebind a locally enrolled device",
             ));
         }
         let key: Option<(String, Vec<u8>, i64, Option<DateTime<Utc>>)> = sqlx::query_as(
@@ -421,6 +421,11 @@ pub(crate) async fn stage_verified_remote_device(
             if key != signing_public_key {
                 return Err(refused("conflicting remote group device key"));
             }
+            if local {
+                // An exact match permits use of the existing key. Only the local
+                // device may refresh its activity or wake itself from dormancy.
+                return Ok(());
+            }
         } else {
             let reused: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM chat.device_keys WHERE user_did=$1 AND device_id=$2 AND key_id=$3)",
@@ -441,14 +446,14 @@ pub(crate) async fn stage_verified_remote_device(
     .await?;
     let coarse_active_at = crate::chat_protocol::device_activity::coarse_activity_day(at);
     sqlx::query(
-        "INSERT INTO chat.devices(user_did,device_id,device_name,status,dpop_jkt,auth_generation,capabilities,last_active_at,dormant_at,created_at,updated_at) \
-         VALUES($1,$2,'federated-group-device','active',NULL,$3,chat.protocol_capabilities(),$5,NULL,$4,$4) \
+        "INSERT INTO chat.devices(user_did,device_id,device_name,status,dpop_jkt,device_origin,auth_generation,capabilities,last_active_at,dormant_at,created_at,updated_at) \
+         VALUES($1,$2,'federated-group-device','active',NULL,'federated',$3,chat.protocol_capabilities(),$5,NULL,$4,$4) \
          ON CONFLICT(user_did,device_id) DO UPDATE SET \
            auth_generation=GREATEST(chat.devices.auth_generation,EXCLUDED.auth_generation), \
            last_active_at=GREATEST(chat.devices.last_active_at,EXCLUDED.last_active_at), \
            dormant_at=NULL, \
            updated_at=GREATEST(chat.devices.updated_at,EXCLUDED.updated_at) \
-         WHERE chat.devices.status='active'",
+         WHERE chat.devices.status='active' AND chat.devices.device_origin='federated'",
     )
     .bind(user_did)
     .bind(device_id)
@@ -2521,12 +2526,22 @@ mod reenrollment_tests {
         // Revocation application appends events under the server's protocol
         // instance, which startup seeds in production.
         crate::common::http_acceptance::ensure_fence(&pool).await;
+        // This isolated fixture seeds historical group entries directly. Its
+        // devices must have remote provenance from insertion, just as they
+        // would if staged from their home directory.
+        sqlx::query("ALTER TABLE chat.devices ALTER COLUMN device_origin SET DEFAULT 'federated'")
+            .execute(&pool)
+            .await
+            .unwrap();
         let fixture =
             seed_clean_slate_application_fixture(&pool, false, "did:web:remote.example.com", None)
                 .await
                 .unwrap();
-        // Standard service auth has no JKT; the nullable lifecycle deliberately
-        // permits this conversion without rewriting the initial key or proofs.
+        sqlx::query("ALTER TABLE chat.devices ALTER COLUMN device_origin SET DEFAULT 'local'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // The historical remote sender uses standard service auth without DPoP.
         sqlx::query("UPDATE chat.devices SET dpop_jkt=NULL WHERE user_did=$1 AND device_id=$2")
             .bind(&fixture.sender_did)
             .bind(fixture.sender_device_id)

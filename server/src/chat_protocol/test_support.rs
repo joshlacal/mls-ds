@@ -2352,6 +2352,18 @@ pub async fn seed_clean_slate_active_zero_leaf_member_for_test(
     admin_did: &str,
     member_did: &str,
 ) -> Result<(), String> {
+    seed_clean_slate_zero_leaf_member_at_home(pool, conversation_id, admin_did, member_did, None)
+        .await
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub async fn seed_clean_slate_zero_leaf_member_at_home(
+    pool: &sqlx::PgPool,
+    conversation_id: uuid::Uuid,
+    admin_did: &str,
+    member_did: &str,
+    member_home: Option<&str>,
+) -> Result<(), String> {
     use chrono::SecondsFormat;
     use sha2::{Digest as _, Sha256};
     use uuid::Uuid;
@@ -2578,8 +2590,8 @@ pub async fn seed_clean_slate_active_zero_leaf_member_for_test(
              participant_period_id, conversation_id, user_did, status, role, role_transition_id, \
              role_changed_at, created_by_did, created_by_device_id, invitation_transition_id, \
              invitation_entry_id, invited_at, acceptance_transition_id, acceptance_entry_id, \
-             accepted_at, current_membership, created_at \
-         ) VALUES ($1,$2,$3,'active','member',$4,$5,$6,$7,$4,$8,$5,$9,$10,$11,true,$5)",
+             accepted_at, current_membership, created_at, ds_did \
+         ) VALUES ($1,$2,$3,'active','member',$4,$5,$6,$7,$4,$8,$5,$9,$10,$11,true,$5,$12)",
     )
     .bind(Uuid::new_v4())
     .bind(conversation_id)
@@ -2592,6 +2604,7 @@ pub async fn seed_clean_slate_active_zero_leaf_member_for_test(
     .bind(acc_tid)
     .bind(acc_eid)
     .bind(acc_at)
+    .bind(member_home)
     .execute(&mut *tx)
     .await
     .map_err(|e| format!("insert zero-leaf participant: {e}"))?;

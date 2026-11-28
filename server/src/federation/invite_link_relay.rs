@@ -31,7 +31,7 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{
-    attach_group_s2s_auth, configured_group_relay_hmac_secret, group_s2s_post, membership,
+    attach_group_s2s_auth, configured_group_relay_hmac_secret, membership,
     remote_group_index, s2s_err, verify_s2s_caller, ClockScoped, GroupRelayError, GroupRelayState,
 };
 use crate::{
@@ -323,8 +323,10 @@ async fn post_s2s_json<T: Serialize>(
     )
     .await
     .map_err(GroupRelayError::from_local)?;
-    let mut req = group_s2s_post(&client, &url);
-    req = attach_group_s2s_auth(
+    let req = client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    let req = attach_group_s2s_auth(
         req,
         caller_norm,
         target_norm,

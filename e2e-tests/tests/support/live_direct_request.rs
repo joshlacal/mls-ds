@@ -238,7 +238,9 @@ async fn publish_request_variant_configured(
     let alice_public = alice_engine.identity_public_key(&alice_identity)?;
     let bob_public = bob_engine.identity_public_key(&bob_identity)?;
     seed_service_device(&alice, &alice_public)?;
+    alice.bind_read_signer(&alice_engine, &alice_identity)?;
     seed_service_device(&bob, &bob_public)?;
+    bob.bind_read_signer(&bob_engine, &bob_identity)?;
 
     let server = ShippingServerFixture::start(&https)?;
     let client = reqwest::Client::builder().build()?;

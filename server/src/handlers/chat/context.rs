@@ -172,7 +172,7 @@ pub(crate) async fn admit_unsigned_read_for_subject(
 ) -> Result<(VerifiedReadAdmission, String), ChatFailure> {
     require_cutover(runtime, endpoint)?;
     let principal = verify_service_principal(pool, endpoint, headers).await?;
-    if (method.as_str() == "GET" && runtime.require_signed_reads())
+    if method.as_str() == "GET"
         || crate::chat_protocol::read_auth::has_any_read_auth_header(headers)
     {
         crate::chat_protocol::read_auth::verify_chat_read_headers(

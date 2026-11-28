@@ -219,7 +219,7 @@ async fn send(
                             GroupRelayError::from_local(error).into_failure(ENDPOINT)
                         })?;
                     let out = crate::federation::group_relay::relay_group_mutation_to_sequencer(
-                        dest.url.as_str(),
+                        &dest,
                         &crate::identity::service_did(),
                         seq_ds,
                         secret_bytes,

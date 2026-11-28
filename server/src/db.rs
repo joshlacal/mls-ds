@@ -1,5 +1,9 @@
-use anyhow::{Context, Result};
-use sqlx::{postgres::PgPoolOptions, PgPool};
+use anyhow::{anyhow, ensure, Context, Result};
+use sqlx::{
+    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
+    ConnectOptions, PgPool,
+};
+use std::net::IpAddr;
 use std::time::Duration;
 
 pub type DbPool = PgPool;
@@ -30,14 +34,62 @@ impl Default for DbConfig {
     }
 }
 
+fn database_connect_options(
+    database_url: &str,
+    env_ssl_mode: Option<&str>,
+) -> Result<PgConnectOptions> {
+    // Use the same decoded host, hostaddr, and Unix socket options as the driver.
+    // Connection strings can contain credentials, so omit their contents from errors.
+    let url = url::Url::parse(database_url).map_err(|_| anyhow!("Invalid DATABASE_URL"))?;
+    ensure!(
+        matches!(url.scheme(), "postgres" | "postgresql"),
+        "DATABASE_URL must use PostgreSQL"
+    );
+    let options = PgConnectOptions::from_url(&url)
+        .map_err(|_| anyhow!("Invalid PostgreSQL connection options"))?;
+    let host = options.get_host();
+    let ip_literal = host
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .unwrap_or(host);
+    if options.get_socket().is_some()
+        || host.starts_with('/')
+        || host.eq_ignore_ascii_case("localhost")
+        || ip_literal
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    {
+        return Ok(options);
+    }
+
+    // PostgreSQL URL parameters override PGSSLMODE. When neither specifies a
+    // mode, replace SQLx's permissive default with full certificate verification.
+    let url_mode = url
+        .query_pairs()
+        .filter(|(key, _)| key == "sslmode" || key == "ssl-mode")
+        .map(|(_, mode)| mode)
+        .last();
+    if let Some(mode) = url_mode.as_deref().or(env_ssl_mode) {
+        ensure!(
+            matches!(mode.parse::<PgSslMode>(), Ok(PgSslMode::VerifyFull)),
+            "Remote PostgreSQL connections require sslmode=verify-full"
+        );
+    }
+    Ok(options.ssl_mode(PgSslMode::VerifyFull))
+}
+
 /// Initialize database connection pool with configuration
 pub async fn init_db(config: DbConfig) -> Result<DbPool> {
+    let options = database_connect_options(
+        &config.database_url,
+        std::env::var("PGSSLMODE").ok().as_deref(),
+    )?;
     let pool = PgPoolOptions::new()
         .max_connections(config.max_connections)
         .min_connections(config.min_connections)
         .acquire_timeout(config.acquire_timeout)
         .idle_timeout(config.idle_timeout)
-        .connect(&config.database_url)
+        .connect_with(options)
         .await
         .context("Failed to connect to database")?;
 
@@ -191,4 +243,48 @@ pub async fn health_check(pool: &DbPool) -> Result<bool> {
         .await
         .context("health check SELECT 1")?;
     Ok(one == 1)
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn remote_database_requires_full_identity_verification() {
+        for url in [
+            "postgresql://postgres.example/catbird",
+            "postgresql://127.0.0.1/catbird?host=postgres.example",
+            "postgresql://localhost/catbird?hostaddr=192.0.2.10",
+        ] {
+            let options = database_connect_options(url, None).unwrap();
+            assert!(matches!(options.get_ssl_mode(), PgSslMode::VerifyFull));
+        }
+        for mode in ["disable", "allow", "prefer", "require", "verify-ca"] {
+            let url = format!("postgresql://postgres.example/catbird?ssl-mode={mode}");
+            assert!(database_connect_options(&url, None).is_err());
+            assert!(database_connect_options("postgresql://postgres.example", Some(mode)).is_err());
+        }
+        let explicit =
+            "postgresql://postgres.example/catbird?sslrootcert=/run/pg-ca.pem&sslmode=verify-full";
+        assert!(matches!(
+            database_connect_options(explicit, Some("prefer"))
+                .unwrap()
+                .get_ssl_mode(),
+            PgSslMode::VerifyFull
+        ));
+    }
+
+    #[test]
+    fn local_database_connections_support_disposable_fixtures() {
+        for url in [
+            "postgresql://127.0.0.1/catbird?sslmode=disable",
+            "postgresql://[::1]/catbird?sslmode=disable",
+            "postgresql://localhost/catbird?sslmode=disable",
+            "postgresql://catbird@%2Fvar%2Frun%2Fpostgresql/catbird?sslmode=disable",
+            "postgresql:///catbird?host=/var/run/postgresql&sslmode=disable",
+        ] {
+            let options = database_connect_options(url, None).unwrap();
+            assert!(matches!(options.get_ssl_mode(), PgSslMode::Disable));
+        }
+    }
 }

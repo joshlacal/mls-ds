@@ -161,7 +161,9 @@ async fn prepare_field_mutations_fail_before_graph_effects() -> anyhow::Result<(
     let alice_public = alice_engine.identity_public_key(&alice_identity)?;
     let bob_public = bob_engine.identity_public_key(&bob_identity)?;
     seed_service_device(&alice, &alice_public)?;
+    alice.bind_read_signer(&alice_engine, &alice_identity)?;
     seed_service_device(&bob, &bob_public)?;
+    bob.bind_read_signer(&bob_engine, &bob_identity)?;
 
     let server = ShippingServerFixture::start(&https)?;
     let client = reqwest::Client::builder().build()?;
@@ -367,6 +369,7 @@ async fn cancel_field_mutations_fail_before_graph_effects() -> anyhow::Result<()
     let alice_public = alice_engine.identity_public_key(&alice_identity)?;
     let alice_key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(&alice_public));
     seed_service_device(&alice, &alice_public)?;
+    alice.bind_read_signer(&alice_engine, &alice_identity)?;
 
     let server = ShippingServerFixture::start(&https)?;
     let client = reqwest::Client::builder().build()?;
@@ -604,6 +607,7 @@ async fn grant_field_mutations_fail_before_keys_publication() -> anyhow::Result<
     let bob_public = bob_engine.identity_public_key(&bob_identity)?;
     let bob_key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(&bob_public));
     seed_service_device(&bob, &bob_public)?;
+    bob.bind_read_signer(&bob_engine, &bob_identity)?;
 
     let server = ShippingServerFixture::start(&https)?;
     let client = reqwest::Client::builder().build()?;

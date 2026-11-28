@@ -169,35 +169,29 @@ pub(crate) async fn publish_key_packages(
     Ok(packages.len() as u64)
 }
 
-/// Reserve one recovery KeyPackage of `owner_did` for an authorized remote DS
-/// (GET `blue.catbird.mlsDS.fetchKeyPackage`) inside the caller's transaction.
-/// Locks follow the canonical principal -> device -> package order of
-/// enrollment, replenishment, recovery and direct requests, so the deferred
-/// mapping's principal lock at commit is already held. Only a device whose
-/// current key is in `authorized_signing_keys` qualifies; a package under a live
-/// group export lease is left to its pending acceptance. The final reservation
-/// samples `trusted_now` again and rechecks both lifetime and export lease in a
-/// fresh CAS statement after locking the candidate. Returns the wrapper and its
-/// SHA-256, or `None` when nothing is available.
-pub(crate) async fn reserve_federated_key_package(
+// These allocation-only wrappers exercise the repository CAS and lock behavior.
+// The production route also locks conversation authority between the identity
+// locks and the available package.
+#[cfg(test)]
+pub(super) async fn reserve_federated_key_package(
     transaction: &mut Transaction<'_, Postgres>,
     owner_did: &str,
     requester_ds_did: &str,
     authorized_signing_keys: &[Vec<u8>],
     selected_at: DateTime<Utc>,
 ) -> Result<Option<(Vec<u8>, Vec<u8>)>, sqlx::Error> {
-    let trusted_now = crate::sim_hooks::current_utc;
     reserve_federated_key_package_with_clock(
         transaction,
         owner_did,
         requester_ds_did,
         authorized_signing_keys,
         selected_at,
-        trusted_now,
+        crate::sim_hooks::current_utc,
     )
     .await
 }
 
+#[cfg(test)]
 pub(super) async fn reserve_federated_key_package_with_clock(
     transaction: &mut Transaction<'_, Postgres>,
     owner_did: &str,
@@ -206,13 +200,39 @@ pub(super) async fn reserve_federated_key_package_with_clock(
     selected_at: DateTime<Utc>,
     trusted_now: impl Fn() -> DateTime<Utc>,
 ) -> Result<Option<(Vec<u8>, Vec<u8>)>, sqlx::Error> {
+    let owner =
+        lock_federated_package_owner(transaction, owner_did, authorized_signing_keys).await?;
+    reserve_for_locked_owner(
+        transaction,
+        &owner,
+        requester_ds_did,
+        selected_at,
+        trusted_now,
+    )
+    .await
+}
+
+pub(crate) struct FederatedPackageOwner<'a> {
+    did: &'a str,
+    devices: Vec<(Uuid, String, i64)>,
+}
+
+/// Hold the identity prefix before the caller locks the conversation and membership.
+pub(crate) async fn lock_federated_package_owner<'a>(
+    transaction: &mut Transaction<'_, Postgres>,
+    owner_did: &'a str,
+    authorized_signing_keys: &[Vec<u8>],
+) -> Result<FederatedPackageOwner<'a>, sqlx::Error> {
     let principal: Option<String> =
         sqlx::query_scalar("SELECT user_did FROM chat.principals WHERE user_did = $1 FOR UPDATE")
             .bind(owner_did)
             .fetch_optional(&mut **transaction)
             .await?;
     if principal.is_none() {
-        return Ok(None);
+        return Ok(FederatedPackageOwner {
+            did: owner_did,
+            devices: Vec::new(),
+        });
     }
     let devices: Vec<(Uuid, String, i64)> = sqlx::query_as(
         r#"
@@ -234,9 +254,31 @@ pub(super) async fn reserve_federated_key_package_with_clock(
     .bind(authorized_signing_keys)
     .fetch_all(&mut **transaction)
     .await?;
-    let device_ids: Vec<Uuid> = devices.iter().map(|device| device.0).collect();
-    let key_ids: Vec<&str> = devices.iter().map(|device| device.1.as_str()).collect();
-    let generations: Vec<i64> = devices.iter().map(|device| device.2).collect();
+    Ok(FederatedPackageOwner {
+        did: owner_did,
+        devices,
+    })
+}
+
+/// Reserve a current recovery package after the caller has locked its authority.
+/// The CAS rechecks lifetime and export leases after candidate selection.
+pub(crate) async fn reserve_for_locked_owner(
+    transaction: &mut Transaction<'_, Postgres>,
+    owner: &FederatedPackageOwner<'_>,
+    requester_ds_did: &str,
+    selected_at: DateTime<Utc>,
+    trusted_now: impl Fn() -> DateTime<Utc>,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>, sqlx::Error> {
+    if owner.devices.is_empty() {
+        return Ok(None);
+    }
+    let device_ids: Vec<Uuid> = owner.devices.iter().map(|device| device.0).collect();
+    let key_ids: Vec<&str> = owner
+        .devices
+        .iter()
+        .map(|device| device.1.as_str())
+        .collect();
+    let generations: Vec<i64> = owner.devices.iter().map(|device| device.2).collect();
     let candidate: Option<Vec<u8>> = sqlx::query_scalar(
         r#"
         SELECT p.key_package_ref
@@ -253,7 +295,7 @@ pub(super) async fn reserve_federated_key_package_with_clock(
         FOR UPDATE OF p SKIP LOCKED
         "#,
     )
-    .bind(owner_did)
+    .bind(owner.did)
     .bind(&device_ids)
     .bind(&key_ids)
     .bind(&generations)
@@ -272,7 +314,7 @@ pub(super) async fn reserve_federated_key_package_with_clock(
     .await
 }
 
-/// CAS a candidate already locked by `reserve_federated_key_package`. The
+/// CAS a candidate already locked by `reserve_for_locked_owner`. The
 /// separate statement gets a fresh READ COMMITTED snapshot after any exporter
 /// that won the package lock committed its lease.
 pub(super) async fn reserve_locked_federated_key_package(

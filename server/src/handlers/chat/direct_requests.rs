@@ -771,6 +771,14 @@ pub(super) async fn outcome(
         let request = request.ok_or_else(|| {
             ChatFailure::protocol(endpoint, ChatProtocolErrorCode::InvalidRequest)
         })?;
+        crate::chat_protocol::read_auth::verify_chat_read_headers(
+            pool,
+            endpoint,
+            principal.did(),
+            &device.to_string(),
+            headers,
+        )
+        .await?;
         let now = crate::chat_protocol::validation::TrustedRequestInstant::capture()
             .map_err(|_| ChatFailure::invariant(endpoint))?
             .datetime();

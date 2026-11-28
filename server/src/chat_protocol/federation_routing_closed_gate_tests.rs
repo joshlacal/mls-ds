@@ -71,8 +71,10 @@ async fn device(pool: &PgPool, user_did: &str, name: &str, status: &str) {
     // enrollment, and `pending_approval` exercises the non-active branch.
     sqlx::query(
         "INSERT INTO chat.devices(user_did, device_id, device_name, status, dpop_jkt, \
-             auth_generation, capabilities, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, NULL, 1, chat.protocol_capabilities(), NOW(), NOW())",
+             device_origin, auth_generation, capabilities, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, NULL, \
+             CASE WHEN $3 = 'federated-group-device' THEN 'federated' ELSE 'local' END, \
+             1, chat.protocol_capabilities(), NOW(), NOW())",
     )
     .bind(user_did)
     .bind(Uuid::new_v4())

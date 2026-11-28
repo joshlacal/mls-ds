@@ -51,6 +51,24 @@ pub struct Device {
     pub jkt: String,
 }
 
+pub struct ReadDevice {
+    pub account: Device,
+    pub key: ed25519_dalek::SigningKey,
+}
+
+impl std::ops::Deref for ReadDevice {
+    type Target = Device;
+    fn deref(&self) -> &Device {
+        &self.account
+    }
+}
+
+impl ReadDevice {
+    pub fn get(&self, nsid: &str, query: &str) -> Request<Body> {
+        signed_get_request(&self.account, &self.key, nsid, query)
+    }
+}
+
 pub fn random_did() -> String {
     let bytes = [
         Uuid::new_v4().as_bytes().to_vec(),
@@ -123,18 +141,19 @@ fn htu(nsid: &str) -> String {
     format!("{EXTERNAL_BASE}/xrpc/{nsid}")
 }
 
-pub fn seed_device(pool: &DbPool) -> impl Future<Output = Device> + '_ {
+pub async fn seed_device(pool: &DbPool) -> Device {
+    seed_read_device(pool).await.account
+}
+
+pub fn seed_read_device(pool: &DbPool) -> impl Future<Output = ReadDevice> + '_ {
     async move {
         let signing = random_p256();
         let jwk = public_jwk(&signing);
         let jkt = jwk_thumbprint(&jwk);
         let did = random_did();
         let device_id = Uuid::new_v4();
-        let key = [
-            Uuid::new_v4().as_bytes().to_vec(),
-            Uuid::new_v4().as_bytes().to_vec(),
-        ]
-        .concat();
+        let read_key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
+        let key = read_key.verifying_key().to_bytes().to_vec();
         let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(pool)
             .await
@@ -161,7 +180,10 @@ pub fn seed_device(pool: &DbPool) -> impl Future<Output = Device> + '_ {
             jkt,
         };
         cache_device_did(&device).await;
-        device
+        ReadDevice {
+            account: device,
+            key: read_key,
+        }
     }
 }
 
@@ -257,13 +279,6 @@ pub async fn router_and_runtime_for_authenticated_acceptance_with(
     let state = acceptance_state(pool, true, true, customize).await;
     let runtime = Arc::clone(&state.runtime);
     (chat_router::<TestState>().with_state(state), runtime)
-}
-
-pub async fn router_for_authenticated_acceptance_strict_reads(pool: DbPool) -> Router {
-    build_router_with_options(pool, true, true, |runtime| {
-        runtime.with_require_signed_reads(true)
-    })
-    .await
 }
 
 /// [`router_for_authenticated_acceptance`] serving the runtime `customize` returns.
@@ -428,6 +443,49 @@ pub fn unsigned_get_request(device: &Device, nsid: &str, raw_query: &str) -> Req
         format!("?{raw_query}")
     };
     unsigned_request(device, nsid, "GET", &suffix)
+}
+
+pub fn signed_get_request(
+    device: &Device,
+    key: &ed25519_dalek::SigningKey,
+    nsid: &str,
+    query: &str,
+) -> Request<Body> {
+    let mut request = unsigned_get_request(device, nsid, query);
+    sign_read_request(&mut request, &device.did, device.device_id, key);
+    request
+}
+
+pub fn sign_read_request(
+    request: &mut Request<Body>,
+    did: &str,
+    device_id: Uuid,
+    key: &ed25519_dalek::SigningKey,
+) {
+    use catbird_server::chat_protocol::read_auth::{
+        canonical_query, ReadClaim, CHAT_READ_DOMAIN, CHAT_READ_HEADER, CHAT_READ_SIG_HEADER,
+    };
+    let claim = ReadClaim {
+        v: 1,
+        nsid: request.uri().path().strip_prefix("/xrpc/").unwrap().into(),
+        query: canonical_query(request.uri().query()),
+        did: did.to_owned(),
+        device_id: device_id.to_string(),
+        issued_at: chrono::Utc::now().timestamp_millis(),
+    };
+    let bytes = serde_json::to_vec(&claim).unwrap();
+    let signature = key.sign(&[CHAT_READ_DOMAIN, &bytes].concat());
+    request.headers_mut().insert(
+        CHAT_READ_HEADER,
+        URL_SAFE_NO_PAD.encode(bytes).parse().unwrap(),
+    );
+    request.headers_mut().insert(
+        CHAT_READ_SIG_HEADER,
+        URL_SAFE_NO_PAD
+            .encode(signature.to_bytes())
+            .parse()
+            .unwrap(),
+    );
 }
 
 pub fn unsigned_json_request(device: &Device, nsid: &str, body: Vec<u8>) -> Request<Body> {

@@ -144,14 +144,14 @@ enum ClosedGateParticipant {
 /// the one enrollment, device approval and dormancy use for "local device"
 /// (`repository/auth.rs` `enrollment_requires_pending_hold`,
 /// `labyrinth/repo/directory.rs`, `expiry_sweep.rs`): `chat.devices` also
-/// holds `federated-group-device` shadow rows for remote members, which never
-/// count. `pending_approval` devices do not count either.
+/// holds `device_origin = 'federated'` shadow rows for remote members, which
+/// never count. `pending_approval` devices do not count either.
 async fn has_active_local_device(pool: &PgPool, did: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS ( \
              SELECT 1 FROM chat.devices \
               WHERE user_did = $1 AND status = 'active' AND revoked_at IS NULL \
-                AND NOT (dpop_jkt IS NULL AND device_name = 'federated-group-device') \
+                AND device_origin = 'local' \
          )",
     )
     .bind(crate::identity::canonical_did(did))

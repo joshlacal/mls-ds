@@ -45,6 +45,7 @@ pub async fn setup() -> PgPool {
                 Cow::Borrowed(entry.description),
                 MigrationType::Simple,
                 Cow::Borrowed(entry.sql),
+                false,
             )
         })
         .collect();
@@ -53,8 +54,7 @@ pub async fn setup() -> PgPool {
         .all(|pair| pair[0].version < pair[1].version));
     let migrator = Migrator {
         migrations: Cow::Owned(migrations),
-        ignore_missing: false,
-        locking: true,
+        ..Migrator::DEFAULT
     };
     let mut connection = pool.acquire().await.unwrap();
     sqlx::query("SELECT pg_advisory_lock(hashtext('direct_request_database_setup'))")

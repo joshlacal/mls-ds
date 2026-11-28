@@ -717,7 +717,8 @@ fn build_authenticated_post_for_endpoint(
 }
 fn build_authenticated_get_request(
     user_did: &str,
-    _device_id: Uuid,
+    device_id: Uuid,
+    device_signing: &Ed25519SigningKey,
     dpop_signing_key: &P256SigningKey,
     dpop_jwk: &Value,
     dpop_jkt: &str,
@@ -752,13 +753,15 @@ fn build_authenticated_get_request(
         Uuid::new_v4().as_bytes(),
     );
 
-    Request::builder()
+    let mut request = Request::builder()
         .method("GET")
         .uri(format!("/xrpc/{endpoint}?{query}"))
         .header("authorization", format!("Bearer {access_token}"))
         .header("dpop", proof)
         .body(Body::empty())
-        .expect("build request")
+        .expect("build request");
+    common::http_acceptance::sign_read_request(&mut request, user_did, device_id, device_signing);
+    request
 }
 
 // =============================================================================
@@ -864,6 +867,7 @@ async fn create_conversation_happy_path_with_did_typed_participants_accepts_and_
     let get_convos_req = build_authenticated_get_request(
         &fixture.actor_did,
         fixture.actor_device_id,
+        &fixture.actor_ed25519_signing_key,
         &dpop_key,
         &dpop_jwk,
         &dpop_jkt,
@@ -1366,6 +1370,7 @@ async fn exercise_generated_transition_handler(origin: GeneratedTransitionOrigin
         build_authenticated_get_request(
             &fixture.actor_did,
             fixture.actor_device_id,
+            &fixture.actor_ed25519_signing_key,
             &dpop_key,
             &dpop_jwk,
             &dpop_jkt,
@@ -1424,6 +1429,7 @@ async fn exercise_generated_transition_handler(origin: GeneratedTransitionOrigin
         build_authenticated_get_request(
             &fixture.actor_did,
             fixture.actor_device_id,
+            &fixture.actor_ed25519_signing_key,
             &dpop_key,
             &dpop_jwk,
             &dpop_jkt,
@@ -1800,6 +1806,7 @@ async fn create_then_list_returns_conversation_for_both_creator_and_invitee() {
     let creator_list_req = build_authenticated_get_request(
         &fixture.actor_did,
         fixture.actor_device_id,
+        &fixture.actor_ed25519_signing_key,
         &dpop_key,
         &dpop_jwk,
         &dpop_jkt,
@@ -1836,6 +1843,7 @@ async fn create_then_list_returns_conversation_for_both_creator_and_invitee() {
     let invitee_list_req = build_authenticated_get_request(
         &invitee_did,
         invitee_device_id,
+        &invitee_ed_signing,
         &invitee_dpop_key,
         &invitee_dpop_jwk,
         &invitee_dpop_jkt,

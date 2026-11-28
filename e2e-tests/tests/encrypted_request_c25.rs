@@ -80,6 +80,7 @@ impl Party {
         let public = engine.identity_public_key(&identity)?;
         let key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(&public));
         seed_service_device(&svc, &public)?;
+        svc.bind_read_signer(&engine, &identity)?;
         Ok(Self {
             svc,
             engine,

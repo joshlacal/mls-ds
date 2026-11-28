@@ -171,8 +171,15 @@ async fn drive_push_event(
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    // Debug builds retain large stack frames while validating signed MLS transitions.
+    #[cfg(debug_assertions)]
+    builder.thread_stack_size(16 * 1024 * 1024);
+    builder.enable_all().build()?.block_on(run())
+}
+
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)

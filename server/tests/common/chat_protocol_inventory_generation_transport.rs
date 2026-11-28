@@ -415,7 +415,7 @@ fn build_test_creation_fixture_with_invitee(
     }
 }
 
-async fn seed_group_device(pool: &PgPool, fixture: &CreationTestFixture) -> http::Device {
+async fn seed_group_device(pool: &PgPool, fixture: &CreationTestFixture) -> http::ReadDevice {
     let signing = http::random_p256();
     let jwk = http::public_jwk(&signing);
     let jkt = http::jwk_thumbprint(&jwk);
@@ -440,14 +440,17 @@ async fn seed_group_device(pool: &PgPool, fixture: &CreationTestFixture) -> http
     sqlx::query("INSERT INTO chat.device_keys(user_did,device_id,key_id,signing_public_key,enrollment_auth_generation,created_at) VALUES($1,$2,$3,$4,1,$5)")
         .bind(&device.did).bind(device.device_id).bind(&fixture.actor_key_id).bind(&fixture.actor_ed25519_public_key).bind(created_at).execute(pool).await.unwrap();
     http::cache_device_did(&device).await;
-    device
+    http::ReadDevice {
+        account: device,
+        key: fixture.actor_ed25519_signing_key.clone(),
+    }
 }
 
 /// Seed a coherent initial history through the pre-existing cryptographic
 /// fixture. This is initial-state setup, not a claim to exercise group admission
 /// over HTTP. The fixture keeps every relational guard enabled and verifies its
 /// real creation, acceptance and Add artifacts before commit.
-async fn ready_group(pool: &PgPool) -> (DurableRecoveryFulfillmentFixture, http::Device) {
+async fn ready_group(pool: &PgPool) -> (DurableRecoveryFulfillmentFixture, http::ReadDevice) {
     let trusted = crate::chat_protocol::validation::TrustedRequestInstant::from_datetime(
         clock_now(pool).await - Duration::seconds(2),
     )
@@ -483,6 +486,10 @@ async fn ready_group(pool: &PgPool) -> (DurableRecoveryFulfillmentFixture, http:
     // Service auth uses the cached public DID key. It does not replace the
     // fixture's separately registered MLS Ed25519 or DPoP device keys.
     http::cache_device_did(&device).await;
+    let device = http::ReadDevice {
+        account: device,
+        key: fixture.requester.signing_key.clone(),
+    };
     (fixture, device)
 }
 
@@ -559,7 +566,7 @@ fn bind_application_archive_attestation(
 async fn send_ready_application(
     pool: &PgPool,
     router: &axum::Router,
-    device: &http::Device,
+    device: &http::ReadDevice,
     fixture: &mut DurableRecoveryFulfillmentFixture,
 ) -> (Uuid, u64) {
     seed_traffic_projection(pool, fixture).await;
@@ -608,7 +615,7 @@ async fn send_ready_application(
 
 async fn signed_post(
     router: &axum::Router,
-    device: &http::Device,
+    device: &http::ReadDevice,
     nsid: &str,
     wrapper: Value,
 ) -> Value {
@@ -630,7 +637,11 @@ async fn signed_post(
     body
 }
 
-async fn create_group(router: &axum::Router, device: &http::Device, fixture: &CreationTestFixture) {
+async fn create_group(
+    router: &axum::Router,
+    device: &http::ReadDevice,
+    fixture: &CreationTestFixture,
+) {
     let created = signed_post(
         router,
         device,
@@ -663,12 +674,12 @@ fn capability_hash(capability: &str) -> Vec<u8> {
 async fn inventory_roundtrip(
     pool: &PgPool,
     router: &axum::Router,
-    device: &http::Device,
+    device: &http::ReadDevice,
 ) -> Inventory {
     let query = format!("?actorDeviceId={}&limit=100", device.device_id);
     let (status, conversations) = http::send(
         router.clone(),
-        http::unsigned_request(device, "blue.catbird.chat.getConversations", "GET", &query),
+        device.get("blue.catbird.chat.getConversations", &query),
     )
     .await;
     assert_eq!(
@@ -698,11 +709,7 @@ async fn inventory_roundtrip(
             "?actorDeviceId={}&inventorySessionId={capability}&limit=100",
             device.device_id
         );
-        let (status, page) = http::send(
-            router.clone(),
-            http::unsigned_request(device, nsid, "GET", &query),
-        )
-        .await;
+        let (status, page) = http::send(router.clone(), device.get(nsid, &query)).await;
         assert_eq!(
             status,
             axum::http::StatusCode::OK,
@@ -772,7 +779,7 @@ async fn serve_router(router: axum::Router) -> (std::net::SocketAddr, RunningSer
 
 async fn mint_existing_ticket(
     router: &axum::Router,
-    device: &http::Device,
+    device: &http::ReadDevice,
     inventory: &Inventory,
 ) -> String {
     let (status, response) = http::send(router.clone(), http::unsigned_json_request(device,
@@ -790,7 +797,7 @@ async fn mint_existing_ticket(
 
 async fn upgrade(
     router: &axum::Router,
-    device: &http::Device,
+    device: &http::ReadDevice,
     inventory: &Inventory,
     address: std::net::SocketAddr,
 ) -> ClientSocket {
@@ -842,7 +849,7 @@ async fn next_envelope(socket: &mut ClientSocket, anchor_retained: bool) -> Stri
 
 async fn send_application(
     router: &axum::Router,
-    device: &http::Device,
+    device: &http::ReadDevice,
     fixture: &mut CreationTestFixture,
 ) -> (Uuid, u64) {
     let message_id = Uuid::new_v4();
@@ -1079,7 +1086,7 @@ async fn inventory_rows(pool: &PgPool) -> BTreeMap<&'static str, Value> {
     rows
 }
 
-async fn active_session_count(pool: &PgPool, device: &http::Device) -> i64 {
+async fn active_session_count(pool: &PgPool, device: &http::ReadDevice) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM (SELECT 1 FROM chat.inventory_sessions WHERE user_did=$1 AND device_id=$2 AND expires_at>clock_timestamp() UNION ALL SELECT 1 FROM chat.device_inventory_sessions WHERE user_did=$1 AND device_id=$2 AND expires_at>clock_timestamp()) active")
         .bind(&device.did).bind(device.device_id).fetch_one(pool).await.unwrap()
 }
@@ -1095,12 +1102,7 @@ async fn ninth_inventory_fence_is_rate_limited_without_mutating_retained_session
     let own_query = format!("?actorDeviceId={}", device_a.device_id);
     let (status, _) = http::send(
         router.clone(),
-        http::unsigned_request(
-            &device_a,
-            "blue.catbird.chat.getOwnDevices",
-            "GET",
-            &own_query,
-        ),
+        device_a.get("blue.catbird.chat.getOwnDevices", &own_query),
     )
     .await;
     assert_eq!(
@@ -1130,10 +1132,8 @@ async fn ninth_inventory_fence_is_rate_limited_without_mutating_retained_session
     let before = inventory_rows(&pool).await;
     let (status, body) = http::send(
         router.clone(),
-        http::unsigned_request(
-            &device_a,
+        device_a.get(
             "blue.catbird.chat.getConversations",
-            "GET",
             &format!("?actorDeviceId={}&limit=100", device_a.device_id),
         ),
     )
@@ -1160,11 +1160,7 @@ async fn ninth_inventory_fence_is_rate_limited_without_mutating_retained_session
             "?actorDeviceId={}&inventorySessionId={}&limit=100",
             device_a.device_id, initial.capability
         );
-        let (status, page) = http::send(
-            router.clone(),
-            http::unsigned_request(&device_a, nsid, "GET", &query),
-        )
-        .await;
+        let (status, page) = http::send(router.clone(), device_a.get(nsid, &query)).await;
         assert_eq!(
             status,
             axum::http::StatusCode::OK,

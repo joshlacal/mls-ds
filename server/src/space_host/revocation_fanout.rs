@@ -167,6 +167,26 @@ pub async fn revoke_member_space_credentials_and_fan_out(
     generation: i64,
     target_did: &str,
 ) -> Result<usize, String> {
+    revoke_and_notify(runtime, conversation_id, generation, target_did, false).await
+}
+
+/// Notify writers about exactly the credentials invalidated by a committed grant loss.
+pub(crate) async fn notify_withdrawn_space_credentials(
+    runtime: &SpaceHostRuntime,
+    conversation_id: Uuid,
+    generation: i64,
+    target_did: &str,
+) -> Result<usize, String> {
+    revoke_and_notify(runtime, conversation_id, generation, target_did, true).await
+}
+
+async fn revoke_and_notify(
+    runtime: &SpaceHostRuntime,
+    conversation_id: Uuid,
+    generation: i64,
+    target_did: &str,
+    withdrawn_only: bool,
+) -> Result<usize, String> {
     let space_uri: Option<String> = sqlx::query_scalar(
         "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = $2",
     )
@@ -186,13 +206,14 @@ pub async fn revoke_member_space_credentials_and_fan_out(
             SET revoked_at = $3 \
           WHERE space_uri = $1 \
             AND writer_did = $2 \
-            AND revoked_at IS NULL \
+            AND revoked_at IS NULL AND (NOT $4 OR grant_withdrawn) \
             AND expires_at > $3 \
       RETURNING jti",
     )
     .bind(&space_uri)
     .bind(target_did)
     .bind(now)
+    .bind(withdrawn_only)
     .fetch_all(runtime.pool())
     .await
     .map_err(|e| e.to_string())?;
@@ -267,14 +288,7 @@ pub async fn revoke_inactive_space_credentials_for_conversation(
             AND cs.generation = $2 \
             AND j.revoked_at IS NULL \
             AND j.expires_at > $3 \
-            AND NOT EXISTS ( \
-                SELECT 1 \
-                  FROM chat.participants p \
-                 WHERE p.conversation_id = $1 \
-                   AND p.user_did = j.writer_did \
-                   AND p.current_membership = TRUE \
-                   AND p.status = 'active' \
-            )",
+            AND j.grant_withdrawn",
     )
     .bind(conversation_id)
     .bind(generation)
@@ -285,13 +299,9 @@ pub async fn revoke_inactive_space_credentials_for_conversation(
 
     let mut total = 0_usize;
     for writer_did in &inactive_writers {
-        total += revoke_member_space_credentials_and_fan_out(
-            runtime,
-            conversation_id,
-            generation,
-            writer_did,
-        )
-        .await?;
+        total +=
+            notify_withdrawn_space_credentials(runtime, conversation_id, generation, writer_did)
+                .await?;
     }
     Ok(total)
 }
@@ -324,13 +334,20 @@ pub async fn prepare_space_deleted_fanout_in_tx(
     let Some(space_uri) = space_uri else {
         return Ok(None);
     };
+    // Closing the conversation can end its participant periods in this same
+    // transaction. The withdrawal marker records earlier committed removals;
+    // snapshot the entitled pre-close audience before wiping the grants.
     let subscribers: Vec<(String, String)> = sqlx::query_as(
-        "SELECT endpoint_url, token \
-           FROM chat.conversation_space_subscribers \
-          WHERE space_uri = $1 AND confirmed = TRUE \
-          ORDER BY endpoint_url ASC, token ASC",
+        "SELECT DISTINCT sub.endpoint_url, sub.token
+           FROM chat.conversation_space_subscribers sub
+           JOIN chat.space_credential_jtis j ON j.jti = sub.credential_jti
+            AND j.writer_did = sub.grantee_did AND j.space_uri = sub.space_uri
+          WHERE sub.space_uri = $1 AND sub.confirmed AND sub.expires_at > $2
+            AND NOT j.grant_withdrawn AND j.revoked_at IS NULL AND j.expires_at > $2
+          ORDER BY sub.endpoint_url, sub.token",
     )
     .bind(&space_uri)
+    .bind(now)
     .fetch_all(&mut **tx)
     .await
     .map_err(|e| e.to_string())?;
@@ -401,67 +418,35 @@ pub async fn fan_out_space_deleted_for_conversation(
     generation: i64,
 ) -> Result<usize, String> {
     let now = crate::sim_hooks::current_utc();
+    let mut tx = runtime.pool().begin().await.map_err(|e| e.to_string())?;
     let space_uri: Option<String> = sqlx::query_scalar(
-        "UPDATE chat.conversation_spaces \
-            SET deleted_at = COALESCE(deleted_at, $3) \
-          WHERE conversation_id = $1 AND generation = $2 \
-      RETURNING space_uri",
+        "UPDATE chat.conversation_spaces SET deleted_at = COALESCE(deleted_at, $3)
+         WHERE conversation_id = $1 AND generation = $2 RETURNING space_uri",
     )
     .bind(conversation_id)
     .bind(generation)
     .bind(now)
-    .fetch_optional(runtime.pool())
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
-
     let Some(space_uri) = space_uri else {
         return Ok(0);
     };
-
-    let mut revoked_jtis: Vec<String> = sqlx::query_scalar(
-        "UPDATE chat.space_credential_jtis \
-            SET revoked_at = $2 \
-          WHERE space_uri = $1 AND revoked_at IS NULL AND expires_at > $2 \
-      RETURNING jti",
+    let prepared = prepare_space_deleted_fanout_in_tx(&mut tx, conversation_id, generation).await?;
+    sqlx::query(
+        "UPDATE chat.space_credential_jtis SET revoked_at = $2
+         WHERE space_uri = $1 AND revoked_at IS NULL AND expires_at > $2",
     )
     .bind(&space_uri)
     .bind(now)
-    .fetch_all(runtime.pool())
+    .execute(&mut *tx)
     .await
     .map_err(|e| e.to_string())?;
-    revoked_jtis.sort_unstable();
-
-    let subscribers: Vec<(String, String)> = sqlx::query_as(
-        "SELECT endpoint_url, token \
-           FROM chat.conversation_space_subscribers \
-          WHERE space_uri = $1 AND confirmed = TRUE \
-          ORDER BY endpoint_url ASC, token ASC",
-    )
-    .bind(&space_uri)
-    .fetch_all(runtime.pool())
-    .await
-    .map_err(|e| e.to_string())?;
-
-    let writer_dids: BTreeSet<String> = sqlx::query_scalar(
-        "SELECT writer_did FROM chat.conversation_space_writers WHERE space_uri = $1",
-    )
-    .bind(&space_uri)
-    .fetch_all(runtime.pool())
-    .await
-    .map_err(|e| e.to_string())?
-    .into_iter()
-    .collect();
-
-    deliver_prepared_space_deleted(
-        runtime,
-        PreparedSpaceDeletedFanout {
-            space_uri,
-            subscribers,
-            revoked_jtis,
-            writer_dids: writer_dids.into_iter().collect(),
-        },
-    )
-    .await
+    tx.commit().await.map_err(|e| e.to_string())?;
+    match prepared {
+        Some(notice) => deliver_prepared_space_deleted(runtime, notice).await,
+        None => Ok(0),
+    }
 }
 
 pub(crate) async fn fan_out_space_update_to_subscribers(
@@ -472,10 +457,8 @@ pub(crate) async fn fan_out_space_update_to_subscribers(
 ) -> Result<usize, String> {
     let now = crate::sim_hooks::current_utc();
     let active_subscribers: Vec<(String, String)> = sqlx::query_as(
-        "SELECT endpoint_url, token \
-           FROM chat.conversation_space_subscribers \
-          WHERE space_uri = $1 AND confirmed = TRUE AND expires_at > $2 \
-          ORDER BY endpoint_url ASC, token ASC",
+        "SELECT DISTINCT endpoint_url, token FROM chat.authorized_space_subscribers
+         WHERE space_uri = $1 AND expires_at > $2 ORDER BY endpoint_url, token",
     )
     .bind(space_uri)
     .bind(now)
@@ -484,13 +467,20 @@ pub(crate) async fn fan_out_space_update_to_subscribers(
     .map_err(|e| e.to_string())?;
 
     let expired_subscribers: Vec<(String, String)> = sqlx::query_as(
-        "UPDATE chat.conversation_space_subscribers \
-            SET notified_expired = TRUE, updated_at = $2 \
-          WHERE space_uri = $1 \
-            AND confirmed = TRUE \
-            AND expires_at <= $2 \
-            AND notified_expired = FALSE \
-      RETURNING endpoint_url, token",
+        "WITH expired AS (
+            UPDATE chat.conversation_space_subscribers s
+               SET notified_expired = TRUE, updated_at = $2
+              FROM chat.authorized_space_subscribers a
+             WHERE a.space_uri = $1 AND a.expires_at <= $2 AND NOT s.notified_expired
+               AND (s.space_uri, s.endpoint_url, s.token, s.grantee_did) =
+                   (a.space_uri, a.endpoint_url, a.token, a.grantee_did)
+             RETURNING s.endpoint_url, s.token)
+         SELECT DISTINCT e.endpoint_url, e.token FROM expired e
+         WHERE NOT EXISTS (
+             SELECT 1 FROM chat.authorized_space_subscribers active
+             WHERE active.space_uri = $1 AND active.expires_at > $2
+               AND (active.endpoint_url, active.token) = (e.endpoint_url, e.token))
+         ORDER BY e.endpoint_url, e.token",
     )
     .bind(space_uri)
     .bind(now)
@@ -498,27 +488,33 @@ pub(crate) async fn fan_out_space_update_to_subscribers(
     .await
     .map_err(|e| e.to_string())?;
 
+    let expired_update = json!({
+        "$type": "com.atproto.space.notifySpaceUpdate#registrationExpired",
+        "spaceRev": space_rev,
+    });
     let mut delivered = 0_usize;
-    for (endpoint_url, token) in &active_subscribers {
-        if post_syncer_space_update(endpoint_url, space_uri, token, active_update.clone())
+    for (endpoints, expected_active, update) in [
+        (active_subscribers, true, &active_update),
+        (expired_subscribers, false, &expired_update),
+    ] {
+        for (endpoint, token) in endpoints {
+            // Earlier callbacks may have taken seconds. A withdrawal removes the
+            // reader from this view even when a previous selection was authorized.
+            let active: Option<bool> = sqlx::query_scalar(
+                "SELECT max(expires_at) > $4 FROM chat.authorized_space_subscribers
+                  WHERE space_uri = $1 AND endpoint_url = $2 AND token = $3",
+            )
+            .bind(space_uri)
+            .bind(&endpoint)
+            .bind(&token)
+            .bind(crate::sim_hooks::current_utc())
+            .fetch_one(runtime.pool())
             .await
-            .is_ok()
-        {
-            delivered += 1;
-        }
-    }
-
-    if !expired_subscribers.is_empty() {
-        let mut sorted_expired = expired_subscribers;
-        sorted_expired.sort_unstable();
-        let expired_update = json!({
-            "$type": "com.atproto.space.notifySpaceUpdate#registrationExpired",
-            "spaceRev": space_rev,
-        });
-        for (endpoint_url, token) in &sorted_expired {
-            if post_syncer_space_update(endpoint_url, space_uri, token, expired_update.clone())
-                .await
-                .is_ok()
+            .map_err(|e| e.to_string())?;
+            if active == Some(expected_active)
+                && post_syncer_space_update(&endpoint, space_uri, &token, update.clone())
+                    .await
+                    .is_ok()
             {
                 delivered += 1;
             }
