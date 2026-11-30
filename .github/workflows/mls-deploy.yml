@@ -37,8 +37,8 @@ env:
   IMAGE_NAME: ${{ github.repository }}/mls-server
   # Single source for every sibling checkout below. Repin these together when
   # the candidate sibling commits are final.
-  PETREL_REV: "76bf7c8beb83fbb861183d04948fa5a061698772"
-  PETREL_CATBIRD_REV: "7658265cdc4eebd6cbb37b30fc1f385892168b19"
+  PETREL_REV: "0e6e0af40d13d0e5961434b94b120fba45bb3251"
+  PETREL_CATBIRD_REV: "447e5e0a099a5eff32f0007ae743ead14a0d3638"
   # The client uses the Petrel-backed atproto-spaces compatibility crate.
   CATBIRD_ATPROTO_REV: "aed64f2c6decd58696f482b9d024dafc407d3aa2"
   CATBIRD_MLS_REV: "ae1f1a1605912e0d4c8287aaac299f167ef0ee45"
