@@ -54,6 +54,33 @@ async fn is_transport_participant(
     .map_err(|_| ChatFailure::storage(ENDPOINT))
 }
 
+/// The coordinator or a previous attempt already committed this message. ACK
+/// processing is a separate transaction. Only its successful commit authorizes
+/// returning a watermark; failure leaves the client free to acknowledge later.
+async fn try_ack_after_accepted_send(
+    pool: &DbPool,
+    runtime: &ChatRuntime,
+    actor_did: &str,
+    ack: Option<&super::acknowledge_entries::VerifiedPiggybackedAck>,
+) -> Option<(i64, usize)> {
+    let ack = ack?;
+    match super::acknowledge_entries::execute_piggybacked_ack_standalone(
+        pool,
+        actor_did,
+        ack,
+        runtime.resolver().map(Arc::as_ref),
+        ENDPOINT,
+    )
+    .await
+    {
+        Ok(outcome) => Some(outcome),
+        Err(error) => {
+            tracing::debug!(code = ?error.code(), "optional acknowledgement not confirmed for accepted send");
+            None
+        }
+    }
+}
+
 async fn send(
     pool: &DbPool,
     runtime: &ChatRuntime,
@@ -215,16 +242,14 @@ async fn send(
                         obj.remove("$type");
                     }
                     let mut outcome = entry_read::accepted_send_outcome(entry);
-                    if let Some(ref ack) = piggybacked_ack {
-                        let (acked_seq, pruned_count) =
-                            super::acknowledge_entries::execute_piggybacked_ack_standalone(
-                                pool,
-                                actor_did,
-                                ack,
-                                runtime.resolver().map(Arc::as_ref),
-                                ENDPOINT,
-                            )
-                            .await?;
+                    if let Some((acked_seq, pruned_count)) = try_ack_after_accepted_send(
+                        pool,
+                        runtime,
+                        actor_did,
+                        piggybacked_ack.as_ref(),
+                    )
+                    .await
+                    {
                         outcome["acknowledgedSeq"] = serde_json::json!(acked_seq);
                         outcome["prunedCount"] = serde_json::json!(pruned_count);
                     }
@@ -386,16 +411,10 @@ async fn send(
                     .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?
                     .remove("$type");
                 let mut outcome = entry_read::accepted_send_outcome(entry);
-                if let Some(ref ack) = piggybacked_ack {
-                    let (acked_seq, pruned_count) =
-                        super::acknowledge_entries::execute_piggybacked_ack_standalone(
-                            pool,
-                            actor_did,
-                            ack,
-                            runtime.resolver().map(Arc::as_ref),
-                            ENDPOINT,
-                        )
-                        .await?;
+                if let Some((acked_seq, pruned_count)) =
+                    try_ack_after_accepted_send(pool, runtime, actor_did, piggybacked_ack.as_ref())
+                        .await
+                {
                     outcome["acknowledgedSeq"] = serde_json::json!(acked_seq);
                     outcome["prunedCount"] = serde_json::json!(pruned_count);
                 }
@@ -447,16 +466,10 @@ async fn send(
                 .as_object_mut()
                 .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?
                 .remove("$type");
-            if let Some(ref ack) = piggybacked_ack {
-                let (acked_seq, pruned_count) =
-                    super::acknowledge_entries::execute_piggybacked_ack_standalone(
-                        pool,
-                        actor_did,
-                        ack,
-                        runtime.resolver().map(Arc::as_ref),
-                        ENDPOINT,
-                    )
-                    .await?;
+            if let Some((acked_seq, pruned_count)) =
+                try_ack_after_accepted_send(pool, runtime, actor_did, piggybacked_ack.as_ref())
+                    .await
+            {
                 result["acknowledgedSeq"] = serde_json::json!(acked_seq);
                 result["prunedCount"] = serde_json::json!(pruned_count);
             }
@@ -517,16 +530,10 @@ async fn send(
                 )
                 .await?;
             }
-            if let Some(ref ack) = piggybacked_ack {
-                let (acked_seq, pruned_count) =
-                    super::acknowledge_entries::execute_piggybacked_ack_standalone(
-                        pool,
-                        actor_did,
-                        ack,
-                        runtime.resolver().map(Arc::as_ref),
-                        ENDPOINT,
-                    )
-                    .await?;
+            if let Some((acked_seq, pruned_count)) =
+                try_ack_after_accepted_send(pool, runtime, actor_did, piggybacked_ack.as_ref())
+                    .await
+            {
                 let mut replay_val = replayed.ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
                 replay_val["acknowledgedSeq"] = serde_json::json!(acked_seq);
                 replay_val["prunedCount"] = serde_json::json!(pruned_count);
