@@ -860,8 +860,88 @@ async fn a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_hom
     );
     assert_eq!(entries().await, sequenced_entries);
 
+    // HOME still has only the membership prefix. The sender has SEQ's
+    // receipt for the first message and signs an ACK for it on its next send.
+    *relationships.lock().unwrap() = None;
+    let home_head: i64 = sqlx::query_scalar(
+        "SELECT next_entry_seq - 1 FROM chat.conversations WHERE conversation_id = $1",
+    )
+    .bind(fixture.conversation_id)
+    .fetch_one(&home_pool)
+    .await
+    .unwrap();
+    assert_eq!(home_head, seq - 1);
+    let next = fixture.next_sender_signed_request();
+    let with_ack = serde_json::to_vec(&json!({
+        "signedRequest": next,
+        "acknowledge": signed_sender_ack(&fixture, seq),
+    }))
+    .unwrap();
+    let submit = || {
+        scope_sim_ds(
+            home_hooks.clone(),
+            http::send(
+                home.clone(),
+                http::unsigned_json_request(&sender, SEND, with_ack.clone()),
+            ),
+        )
+    };
+    let (status, accepted) = submit().await;
+    assert_eq!(status, StatusCode::OK, "send with pending ACK: {accepted}");
+    assert_eq!(accepted["entry"]["seq"], seq + 1);
+    assert_eq!(accepted["sequencerReceipt"]["sequencerDid"], SEQ);
+    assert!(accepted.get("acknowledgedSeq").is_none());
+    assert!(accepted.get("prunedCount").is_none());
+    assert_eq!(submit().await, (StatusCode::OK, accepted));
+    assert_eq!(entries().await, sequenced_entries + 1);
+
+    let acks: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat.device_entry_acks
+          WHERE conversation_id = $1 AND user_did = $2 AND device_id = $3",
+    )
+    .bind(fixture.conversation_id)
+    .bind(&sender.did)
+    .bind(sender.device_id)
+    .fetch_one(&home_pool)
+    .await
+    .unwrap();
+    assert_eq!(acks, 0, "HOME could not confirm the ACK");
+    let retained: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat.entries WHERE conversation_id = $1 AND seq >= $2
+           AND payload_pruned_at IS NULL AND signed_request_bytes IS NOT NULL",
+    )
+    .bind(fixture.conversation_id)
+    .bind(seq)
+    .fetch_one(&seq_pool)
+    .await
+    .unwrap();
+    assert_eq!(retained, 2, "both accepted messages remain available");
+
     seq_pool.close().await;
     home_pool.close().await;
+}
+
+/// Sign the sender's public acknowledgement with the same device key as the send.
+#[cfg(feature = "sim")]
+fn signed_sender_ack(fixture: &CleanSlateApplicationFixture, through: i64) -> serde_json::Value {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    let mut ack = json!({
+        "keyId": fixture.sender_key_id,
+        "upToSeq": through,
+        "signedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "generation": 0,
+        "actorDeviceId": fixture.sender_device_id,
+        "authGeneration": 1,
+        "conversationId": fixture.conversation_id,
+    });
+    let mut transcript = b"CATBIRD-CHAT-ACK-ENTRIES\0".to_vec();
+    transcript.extend(serde_ipld_dagcbor::to_vec(&ack).unwrap());
+    let signature = SigningKey::from_bytes(&fixture.sender_ed25519_seed).sign(&transcript);
+    ack["signature"] = json!({ "$bytes": STANDARD.encode(signature.to_bytes()) });
+    ack["$type"] = json!("blue.catbird.chat.defs#piggybackedEntryAck");
+    ack
 }
 
 /// `device`'s `sendMessage` of `signed` at `home`, under its DS's `hooks`:
