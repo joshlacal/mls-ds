@@ -578,6 +578,30 @@ async fn bench_mls_ds_http_send_message_and_get_entries_e2e() {
     assert_eq!(replay_resp["entry"]["seq"], wp3_resp["entry"]["seq"]);
     assert_eq!(replay_resp["acknowledgedSeq"], 10);
 
+    // The accepted message remains replayable when the separately signed ACK
+    // names a sequence this server has not yet recorded.
+    let future_ack = sign_ack(
+        fixture.sender_device_id,
+        &fixture.sender_key_id,
+        &sender_ed,
+        wp3_resp["entry"]["seq"].as_i64().unwrap() + 1,
+    );
+    let (status, replay) = http::send(
+        router.clone(),
+        http::unsigned_json_request(
+            &sender_dev,
+            "blue.catbird.chat.sendMessage",
+            serde_json::to_vec(&json!({ "signedRequest": signed_wp3, "acknowledge": future_ack }))
+                .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(replay["entry"], wp3_resp["entry"]);
+    assert_eq!(replay["sequencerReceipt"], wp3_resp["sequencerReceipt"]);
+    assert!(replay.get("acknowledgedSeq").is_none());
+    assert!(replay.get("prunedCount").is_none());
+
     // WP-1 Verification: `chat.events` holds zero ciphertext while `subscribeEvents`
     // hydrates inline `entry` on unpruned `<= 32 KiB` messages and omits `entry` on pruned seqs!
     let (inv_status, inv_resp) = http::send(

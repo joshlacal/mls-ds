@@ -504,11 +504,7 @@ async fn send(
                 }
                 None => None,
             };
-            let response = if piggybacked_ack.is_none() {
-                Some(context::replay_response(ENDPOINT, &replay)?)
-            } else {
-                None
-            };
+            let response = context::replay_response(ENDPOINT, &replay)?;
             let replay_status = replay.status();
             tx.commit()
                 .await
@@ -541,7 +537,7 @@ async fn send(
                     .map_err(|_| ChatFailure::invariant(ENDPOINT))?;
                 return context::canonical_json_response(ENDPOINT, replay_status, out_bytes);
             }
-            Ok(response.expect("replay response built when piggybacked_ack is None"))
+            Ok(response)
         }
         PreparedChatAdmission::First(first) => {
             let (authority, scope, completion) = first.into_execution_parts();
