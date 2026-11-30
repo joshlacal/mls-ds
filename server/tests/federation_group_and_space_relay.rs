@@ -679,6 +679,18 @@ async fn a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_hom
         signing: auth,
     };
     http::cache_device_did(&sender).await;
+    // Authenticated requests record the sender's UTC activity day even when
+    // the sequencer declines the send. Seed an already-active sender so the
+    // snapshots below still compare every device column and all chat state.
+    sqlx::query(
+        "UPDATE chat.devices SET last_active_at = $3 WHERE user_did = $1 AND device_id = $2",
+    )
+    .bind(&sender.did)
+    .bind(sender.device_id)
+    .bind(catbird_server::chat_protocol::device_activity::coarse_activity_day(Utc::now()))
+    .execute(&home_pool)
+    .await
+    .unwrap();
     let impostor = http::seed_device(&home_pool).await;
     let answer = |reply: &(StatusCode, Option<String>, Value)| {
         (
@@ -878,13 +890,13 @@ async fn a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_hom
     }))
     .unwrap();
     let submit = || {
-        scope_sim_ds(
-            home_hooks.clone(),
+        scope_sim_ds(home_hooks.clone(), async {
             http::send(
                 home.clone(),
                 http::unsigned_json_request(&sender, SEND, with_ack.clone()),
-            ),
-        )
+            )
+            .await
+        })
     };
     let (status, accepted) = submit().await;
     assert_eq!(status, StatusCode::OK, "send with pending ACK: {accepted}");
