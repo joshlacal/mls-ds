@@ -253,6 +253,7 @@ async fn stream(
         return;
     }
     let mut typing_receivers = HashMap::new();
+    let mut last_typing_refresh: Option<(i64, tokio::time::Instant)> = None;
     // Keep one transport timer across polling and incoming control frames.
     let mut heartbeat = tokio::time::interval_at(
         tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
@@ -289,11 +290,20 @@ async fn stream(
             return;
         }
 
-        if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_receivers)
-            .await
-            .is_err()
-        {
-            return;
+        let should_refresh_typing = match last_typing_refresh {
+            Some((last_through, refreshed_at)) => {
+                through != last_through || refreshed_at.elapsed() >= Duration::from_secs(2)
+            }
+            None => true,
+        };
+        if should_refresh_typing {
+            if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_receivers)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            last_typing_refresh = Some((through, tokio::time::Instant::now()));
         }
         for receiver in typing_receivers.values_mut() {
             loop {

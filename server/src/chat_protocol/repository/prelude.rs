@@ -2364,12 +2364,7 @@ pub(crate) async fn prepare_enrollment_operation(
         Some(admission.operation_id()),
     )
     .await?;
-    let transaction_id: String = sqlx::query_scalar("SELECT txid_current()::text")
-        .fetch_one(&mut **transaction)
-        .await?;
-    if operation_lock.transaction_id() != transaction_id
-        || operation_lock.operation_id() != binding.operation_id
-    {
+    if operation_lock.operation_id() != binding.operation_id {
         return Err(PreludeError::ForeignTransaction);
     }
     let existing: Option<OperationClaimRow> = sqlx::query_as(
@@ -2447,12 +2442,7 @@ pub(crate) async fn prepare_signed_operation(
 ) -> Result<PreparedSignedOperation, PreludeError> {
     let binding = OperationClaimBinding::from_signed_admission(&admission)?;
     let operation_lock = auth::reserve_canonical_signed_operation(transaction, &admission).await?;
-    let transaction_id: String = sqlx::query_scalar("SELECT txid_current()::text")
-        .fetch_one(&mut **transaction)
-        .await?;
-    if operation_lock.transaction_id() != transaction_id
-        || operation_lock.operation_id() != binding.operation_id
-    {
+    if operation_lock.operation_id() != binding.operation_id {
         return Err(PreludeError::ForeignTransaction);
     }
     let existing: Option<OperationClaimRow> = sqlx::query_as(

@@ -467,11 +467,60 @@ fn verify_actor_only_group_info(
     })
 }
 
+static VERIFIED_SNAPSHOT_BINDING_CACHE: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashSet<([u8; 32], [u8; 32])>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashSet::new()));
+
+fn compute_snapshot_binding_digest(
+    binding: &PublicGroupSnapshotBinding,
+) -> Result<[u8; 32], PublicStateError> {
+    let encoded_tree = encode_public_tree_summary(binding.tree_summary())?;
+    let coord = binding.coordinate();
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"CATBIRD-VERIFIED-SNAPSHOT-BINDING-V1\0");
+    hasher.update(coord.conversation_id());
+    hasher.update(coord.generation().to_be_bytes());
+    hasher.update(coord.state_version().to_be_bytes());
+    hasher.update(coord.group_id());
+    hasher.update(coord.epoch().to_be_bytes());
+    hasher.update(coord.group_context_hash());
+    hasher.update(coord.confirmation_tag());
+    hasher.update([match coord.lifecycle() {
+        PublicGroupSnapshotLifecycle::Active => 1u8,
+        PublicGroupSnapshotLifecycle::Superseded => 2u8,
+    }]);
+    hasher.update(binding.snapshot_sha256());
+    hasher.update(encoded_tree.sha256());
+    Ok(hasher.finalize().into())
+}
+
 fn load_active_snapshot_from_verified_binding(
     snapshot: &[u8],
     binding: &PublicGroupSnapshotBinding,
 ) -> Result<ActivePublicState, PublicStateError> {
-    decode_public_group_snapshot(snapshot, binding).map_err(map_snapshot_error)?;
+    if snapshot.is_empty() || snapshot.len() > super::snapshot::MAX_PUBLIC_GROUP_SNAPSHOT_BYTES {
+        return Err(PublicStateError::InvalidSnapshot);
+    }
+    let actual_snapshot_sha256: [u8; 32] = sha2::Sha256::digest(snapshot).into();
+    if &actual_snapshot_sha256 != binding.snapshot_sha256() {
+        return Err(PublicStateError::SnapshotDigestMismatch);
+    }
+    let binding_digest = compute_snapshot_binding_digest(binding)?;
+    let cache_key = (actual_snapshot_sha256, binding_digest);
+    let already_verified = VERIFIED_SNAPSHOT_BINDING_CACHE
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&cache_key);
+    if !already_verified {
+        decode_public_group_snapshot(snapshot, binding).map_err(map_snapshot_error)?;
+        let mut guard = VERIFIED_SNAPSHOT_BINDING_CACHE
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.len() >= 16_384 {
+            guard.clear();
+        }
+        guard.insert(cache_key);
+    }
     Ok(ActivePublicState {
         snapshot: snapshot.to_vec(),
         binding: binding.clone(),

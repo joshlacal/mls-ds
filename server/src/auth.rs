@@ -285,12 +285,44 @@ pub struct Service {
     pub service_endpoint: String,
 }
 
-/// Cached DID document with expiration
+/// Cached DID document with expiration and pre-parsed `#atproto` verifying keys.
 #[derive(Debug, Clone)]
 pub struct CachedDidDoc {
-    doc: DidDocument,
+    doc: Arc<DidDocument>,
     /// Insertion time used for simulation-clock TTL checks.
     cached_at: DateTime<Utc>,
+    atproto_p256: Option<p256::ecdsa::VerifyingKey>,
+    atproto_k256: Option<k256::ecdsa::VerifyingKey>,
+}
+
+impl CachedDidDoc {
+    pub(crate) fn new(doc: DidDocument, cached_at: DateTime<Utc>) -> Self {
+        let (atproto_p256, atproto_k256) = if let Ok(vm) = select_verification_method(&doc, None) {
+            if vm.controller == doc.id
+                && (vm.id == "#atproto" || vm.id.strip_prefix(&doc.id) == Some("#atproto"))
+            {
+                let p256_vk = extract_p256_key_from_vm(vm).ok();
+                let k256_vk = if p256_vk.is_none() {
+                    AuthMiddleware::extract_secp256k1_key(vm)
+                        .ok()
+                        .and_then(|sec1| k256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).ok())
+                } else {
+                    None
+                };
+                (p256_vk, k256_vk)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        Self {
+            doc: Arc::new(doc),
+            cached_at,
+            atproto_p256,
+            atproto_k256,
+        }
+    }
 }
 
 /// Authenticated user extracted from request
@@ -674,31 +706,41 @@ impl AuthMiddleware {
             // ES256: P-256 ECDSA (JOSE signature R||S)
             "ES256" => {
                 use p256::ecdsa::{signature::Verifier, Signature};
-                let did_doc = self.resolve_did(issuer_did).await?;
-                let absolute_atproto = format!("{issuer_did}#atproto");
-                // Resolve only the issuer's exact absolute method id to its
-                // equivalent relative form, including legacy DID documents.
-                let kid = header.kid.as_deref().map(|kid| {
-                    if kid == absolute_atproto {
-                        "#atproto"
-                    } else {
-                        kid
-                    }
+                let cached = self.resolve_cached_did(issuer_did).await?;
+                let did_doc = cached.doc.as_ref();
+                let is_default_atproto_kid = header.kid.as_deref().is_none_or(|kid| {
+                    kid == "#atproto" || kid.strip_prefix(issuer_did) == Some("#atproto")
                 });
-                let vm = select_verification_method(&did_doc, kid)?;
-                if did_doc.id != issuer_did
-                    || vm.controller != issuer_did
-                    || (vm.id != "#atproto" && vm.id != absolute_atproto)
+                let vk = if did_doc.id == issuer_did
+                    && is_default_atproto_kid
+                    && cached.atproto_p256.is_some()
                 {
-                    return Err(AuthError::InvalidToken(
-                        "ES256 verification method does not belong to the issuer".into(),
-                    ));
-                }
-                let vk = extract_p256_key_from_vm(vm)?;
-                let sig_bytes = URL_SAFE_NO_PAD
-                    .decode(parts[2])
+                    cached.atproto_p256.unwrap()
+                } else {
+                    let absolute_atproto = format!("{issuer_did}#atproto");
+                    let kid = header.kid.as_deref().map(|kid| {
+                        if kid == absolute_atproto {
+                            "#atproto"
+                        } else {
+                            kid
+                        }
+                    });
+                    let vm = select_verification_method(did_doc, kid)?;
+                    if did_doc.id != issuer_did
+                        || vm.controller != issuer_did
+                        || (vm.id != "#atproto" && vm.id != absolute_atproto)
+                    {
+                        return Err(AuthError::InvalidToken(
+                            "ES256 verification method does not belong to the issuer".into(),
+                        ));
+                    }
+                    extract_p256_key_from_vm(vm)?
+                };
+                let mut sig_buf = [0u8; 96];
+                let sig_len = URL_SAFE_NO_PAD
+                    .decode_slice(parts[2], &mut sig_buf)
                     .map_err(|e| AuthError::InvalidToken(format!("Invalid b64 sig: {}", e)))?;
-                let sig = Signature::from_slice(&sig_bytes)
+                let sig = Signature::from_slice(&sig_buf[..sig_len])
                     .map_err(|_| AuthError::InvalidToken("invalid ES256 signature".into()))?;
                 vk.verify(signing_input.as_bytes(), &sig)
                     .map_err(|_| AuthError::InvalidSignature)?;
@@ -707,41 +749,45 @@ impl AuthMiddleware {
             // ES256K: secp256k1 ECDSA (R||S)
             "ES256K" => {
                 use k256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
-                let did_doc = self.resolve_did(issuer_did).await?;
-                let absolute_atproto = format!("{issuer_did}#atproto");
-                // A legacy document can use a relative method id even when
-                // the JWT names that same method with its absolute issuer id.
-                // Normalize only this exact identity, never a foreign DID.
-                let kid = header.kid.as_deref().map(|kid| {
-                    if kid == absolute_atproto {
-                        "#atproto"
-                    } else {
-                        kid
-                    }
+                let cached = self.resolve_cached_did(issuer_did).await?;
+                let did_doc = cached.doc.as_ref();
+                let is_default_atproto_kid = header.kid.as_deref().is_none_or(|kid| {
+                    kid == "#atproto" || kid.strip_prefix(issuer_did) == Some("#atproto")
                 });
-                let vm = select_verification_method(&did_doc, kid)?;
-                if did_doc.id != issuer_did
-                    || vm.controller != issuer_did
-                    || (vm.id != "#atproto" && vm.id != absolute_atproto)
+                let vk = if did_doc.id == issuer_did
+                    && is_default_atproto_kid
+                    && cached.atproto_k256.is_some()
                 {
-                    return Err(AuthError::InvalidToken(
-                        "ES256K verification method does not belong to the issuer".into(),
-                    ));
-                }
+                    cached.atproto_k256.unwrap()
+                } else {
+                    let absolute_atproto = format!("{issuer_did}#atproto");
+                    let kid = header.kid.as_deref().map(|kid| {
+                        if kid == absolute_atproto {
+                            "#atproto"
+                        } else {
+                            kid
+                        }
+                    });
+                    let vm = select_verification_method(did_doc, kid)?;
+                    if did_doc.id != issuer_did
+                        || vm.controller != issuer_did
+                        || (vm.id != "#atproto" && vm.id != absolute_atproto)
+                    {
+                        return Err(AuthError::InvalidToken(
+                            "ES256K verification method does not belong to the issuer".into(),
+                        ));
+                    }
+                    let key_bytes = Self::extract_secp256k1_key(vm)?;
+                    VerifyingKey::from_sec1_bytes(&key_bytes).map_err(|e| {
+                        AuthError::InvalidToken(format!("invalid secp256k1 key: {}", e))
+                    })?
+                };
 
-                // The declared verification-method type determines its encoding.
-                let key_bytes = Self::extract_secp256k1_key(vm)?;
-
-                // Create verifying key from the public key bytes
-                let vk = VerifyingKey::from_sec1_bytes(&key_bytes).map_err(|e| {
-                    AuthError::InvalidToken(format!("invalid secp256k1 key: {}", e))
-                })?;
-
-                // Decode and verify signature
-                let sig_bytes = URL_SAFE_NO_PAD
-                    .decode(parts[2])
+                let mut sig_buf = [0u8; 96];
+                let sig_len = URL_SAFE_NO_PAD
+                    .decode_slice(parts[2], &mut sig_buf)
                     .map_err(|e| AuthError::InvalidToken(format!("Invalid b64 sig: {}", e)))?;
-                let sig = Signature::from_slice(&sig_bytes)
+                let sig = Signature::from_slice(&sig_buf[..sig_len])
                     .map_err(|_| AuthError::InvalidToken("invalid ES256K signature".into()))?;
 
                 vk.verify(signing_input.as_bytes(), &sig)
@@ -855,6 +901,11 @@ impl AuthMiddleware {
 
     /// Resolve DID document with caching
     pub async fn resolve_did(&self, did: &str) -> Result<DidDocument, AuthError> {
+        let cached = self.resolve_cached_did(did).await?;
+        Ok((*cached.doc).clone())
+    }
+
+    async fn resolve_cached_did(&self, did: &str) -> Result<CachedDidDoc, AuthError> {
         // Validate DID format
         if !did.starts_with("did:") {
             return Err(AuthError::InvalidDid(format!(
@@ -869,7 +920,7 @@ impl AuthMiddleware {
                 did = %crate::crypto::redact_for_log(did),
                 "DID document cache hit"
             );
-            return Ok(cached.doc);
+            return Ok(cached);
         }
 
         debug!(
@@ -896,17 +947,15 @@ impl AuthMiddleware {
         &self,
         did: &str,
         resolution: Result<DidDocument, AuthError>,
-    ) -> Result<DidDocument, AuthError> {
+    ) -> Result<CachedDidDoc, AuthError> {
         let doc = resolution?;
-        self.insert_did_document(did.to_string(), doc.clone()).await;
-
-        Ok(doc)
+        Ok(self.insert_did_document(did.to_string(), doc).await)
     }
 
     /// Trust `doc` without resolving it. Absent from production builds.
     #[cfg(any(test, feature = "test-support", feature = "sim"))]
     pub async fn cache_did_document(&self, doc: DidDocument) {
-        self.insert_did_document(doc.id.clone(), doc).await;
+        let _ = self.insert_did_document(doc.id.clone(), doc).await;
     }
 
     async fn cached_did_document(&self, did: &str) -> Option<CachedDidDoc> {
@@ -930,11 +979,8 @@ impl AuthMiddleware {
         self.did_cache.get(did).await
     }
 
-    async fn insert_did_document(&self, did: String, doc: DidDocument) {
-        let cached = CachedDidDoc {
-            doc,
-            cached_at: crate::sim_hooks::current_utc(),
-        };
+    async fn insert_did_document(&self, did: String, doc: DidDocument) -> CachedDidDoc {
+        let cached = CachedDidDoc::new(doc, crate::sim_hooks::current_utc());
         if let Some(clock) =
             crate::sim_hooks::active_scoped_clock().filter(|clock| clock.is_deterministic())
         {
@@ -944,10 +990,11 @@ impl AuthMiddleware {
                 .auth_did_cache
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(did, cached);
+                .insert(did, cached.clone());
         } else {
-            self.did_cache.insert(did, cached).await;
+            self.did_cache.insert(did, cached.clone()).await;
         }
+        cached
     }
 
     fn build_pinned_did_http_client(
@@ -1162,10 +1209,13 @@ impl AuthMiddleware {
         if crate::sim_hooks::is_deterministic_clock_active() {
             return Ok(());
         }
-        let quota = self.rate_limit_quota;
-        let limiter = self
-            .rate_limiters
-            .get_with(did.to_string(), || Arc::new(RateLimiter::direct(quota)));
+        let limiter = if let Some(existing) = self.rate_limiters.get(did) {
+            existing
+        } else {
+            let quota = self.rate_limit_quota;
+            self.rate_limiters
+                .get_with(did.to_string(), || Arc::new(RateLimiter::direct(quota)))
+        };
 
         limiter.check().map_err(|_| AuthError::RateLimitExceeded {
             retry_after_secs: 1,
@@ -1954,7 +2004,8 @@ async fn verify_mls_service_principal_inner(
         .verify_jwt_for_audience(token, Some(&expected_service_ref))
         .await?;
     let now = crate::sim_hooks::current_utc().timestamp();
-    let (issuer, iat) = validate_mls_service_claims(&claims, endpoint_nsid, now)?;
+    let (issuer, iat) =
+        validate_mls_service_claims_with_aud(&claims, endpoint_nsid, &expected_service_ref, now)?;
     if consume_nonce {
         enforce_standard_with_replay_store(&claims, endpoint_nsid, pool).await?;
     }
@@ -2000,7 +2051,16 @@ fn validate_mls_service_claims<'a>(
     now: i64,
 ) -> Result<(&'a str, i64), AuthError> {
     let expected_aud = expected_mls_service_ref();
-    if !audience_matches_expected(&claims.aud, &expected_aud) {
+    validate_mls_service_claims_with_aud(claims, endpoint_nsid, &expected_aud, now)
+}
+
+fn validate_mls_service_claims_with_aud<'a>(
+    claims: &'a AtProtoClaims,
+    endpoint_nsid: &str,
+    expected_aud: &str,
+    now: i64,
+) -> Result<(&'a str, i64), AuthError> {
+    if !audience_matches_expected(&claims.aud, expected_aud) {
         return Err(AuthError::InvalidToken(
             "aud does not match the MLS AppView service reference".into(),
         ));
@@ -2275,7 +2335,7 @@ mod tests {
                 barrier.wait().await;
                 assert!(was_cold);
                 assert_eq!(
-                    cached.unwrap().doc.service.unwrap()[0].service_endpoint,
+                    cached.unwrap().doc.service.as_ref().unwrap()[0].service_endpoint,
                     endpoint
                 );
                 assert!(production_cached);
@@ -2947,13 +3007,7 @@ mod tests {
             .with_test_service_did("did:web:mls.example.com");
         middleware
             .did_cache
-            .insert(
-                issuer.to_string(),
-                CachedDidDoc {
-                    doc: document,
-                    cached_at: Utc::now(),
-                },
-            )
+            .insert(issuer.to_string(), CachedDidDoc::new(document, Utc::now()))
             .await;
         let claims = claims(issuer, None);
         let header = URL_SAFE_NO_PAD.encode(
@@ -3041,10 +3095,7 @@ mod tests {
             .did_cache
             .insert(
                 ES256K_FIXTURE_ISSUER.into(),
-                CachedDidDoc {
-                    doc: document,
-                    cached_at: Utc::now(),
-                },
+                CachedDidDoc::new(document, Utc::now()),
             )
             .await;
         middleware
@@ -3334,10 +3385,7 @@ mod tests {
             .did_cache
             .insert(
                 ES256_FIXTURE_ISSUER.into(),
-                CachedDidDoc {
-                    doc: document,
-                    cached_at: Utc::now(),
-                },
+                CachedDidDoc::new(document, Utc::now()),
             )
             .await;
         middleware
@@ -4116,13 +4164,7 @@ pub(crate) mod federation_fixture_tests {
             .with_test_service_did("did:web:mls.example.com");
         middleware
             .did_cache
-            .insert(
-                issuer.to_string(),
-                CachedDidDoc {
-                    doc,
-                    cached_at: Utc::now(),
-                },
-            )
+            .insert(issuer.to_string(), CachedDidDoc::new(doc, Utc::now()))
             .await;
 
         let sign_claims = |claims_val: serde_json::Value| -> String {

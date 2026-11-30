@@ -817,12 +817,9 @@ pub(crate) async fn authorize_conversation_state(
 ) -> Result<ConversationStateReadAuthority, ReadAuthorityError> {
     assert_same_transaction(tx, device.txid()).await?;
 
-    let locked_at: DateTime<Utc> =
-        sqlx::query_scalar("SELECT date_trunc('milliseconds', $1::timestamptz)")
-            .bind(crate::sim_hooks::current_utc())
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(|_| ReadAuthorityError::Storage)?;
+    let now = crate::sim_hooks::current_utc();
+    let locked_at =
+        now - chrono::Duration::nanoseconds(i64::from(now.timestamp_subsec_nanos() % 1_000_000));
     let locked = match hydrate_locked_conversation_state(tx, conversation_id, locked_at).await {
         Ok(l) => l,
         Err(e) => {
@@ -1407,12 +1404,9 @@ pub(crate) async fn authorize_entries(
     conversation_id: Uuid,
 ) -> Result<EntryReadAuthority, ReadAuthorityError> {
     assert_same_transaction(tx, device.txid()).await?;
-    let locked_at: DateTime<Utc> =
-        sqlx::query_scalar("SELECT date_trunc('milliseconds', $1::timestamptz)")
-            .bind(crate::sim_hooks::current_utc())
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(|_| ReadAuthorityError::Storage)?;
+    let now = crate::sim_hooks::current_utc();
+    let locked_at =
+        now - chrono::Duration::nanoseconds(i64::from(now.timestamp_subsec_nanos() % 1_000_000));
     let locked = hydrate_locked_conversation_state(tx, conversation_id, locked_at)
         .await
         .map_err(map_hydration_error)?;
@@ -2053,12 +2047,9 @@ pub(crate) async fn inventory_authorities(
     let mut authorities: Vec<ConversationInventoryAuthority> = Vec::new();
     for conversation_id in candidates {
         // Conversation head lock, ascending UUID byte order.
-        let locked_at: DateTime<Utc> =
-            sqlx::query_scalar("SELECT date_trunc('milliseconds', $1::timestamptz)")
-                .bind(crate::sim_hooks::current_utc())
-                .fetch_one(&mut **tx)
-                .await
-                .map_err(|_| ReadAuthorityError::Storage)?;
+        let now = crate::sim_hooks::current_utc();
+        let locked_at = now
+            - chrono::Duration::nanoseconds(i64::from(now.timestamp_subsec_nanos() % 1_000_000));
         let locked = hydrate_locked_conversation_state(tx, conversation_id, locked_at)
             .await
             .map_err(map_hydration_error)?;

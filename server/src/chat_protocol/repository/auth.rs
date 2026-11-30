@@ -1370,13 +1370,12 @@ pub(super) async fn reserve_canonical_operation(
 ) -> Result<CanonicalOperationReservationGuard, AuthRepositoryError> {
     let material = request_material_for_authority(authority)?;
     let lock_key = format!("chat-operation-id:{}", material.operation_id);
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(lock_key)
-        .execute(&mut **transaction)
-        .await?;
-    let transaction_id: String = sqlx::query_scalar("SELECT txid_current()::text")
-        .fetch_one(&mut **transaction)
-        .await?;
+    let transaction_id: String = sqlx::query_scalar(
+        "SELECT txid_current()::text FROM (SELECT pg_advisory_xact_lock(hashtextextended($1, 0))) AS _lock",
+    )
+    .bind(lock_key)
+    .fetch_one(&mut **transaction)
+    .await?;
     Ok(CanonicalOperationReservationGuard {
         transaction_id,
         operation_id: material.operation_id,
@@ -1401,13 +1400,12 @@ pub(super) async fn reserve_canonical_operation_id(
         return Err(AuthRepositoryError::RequestBindingMismatch);
     }
     let lock_key = format!("chat-operation-id:{operation_id}");
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(lock_key)
-        .execute(&mut **transaction)
-        .await?;
-    let transaction_id: String = sqlx::query_scalar("SELECT txid_current()::text")
-        .fetch_one(&mut **transaction)
-        .await?;
+    let transaction_id: String = sqlx::query_scalar(
+        "SELECT txid_current()::text FROM (SELECT pg_advisory_xact_lock(hashtextextended($1, 0))) AS _lock",
+    )
+    .bind(lock_key)
+    .fetch_one(&mut **transaction)
+    .await?;
     Ok(CanonicalOperationReservationGuard {
         transaction_id,
         operation_id,

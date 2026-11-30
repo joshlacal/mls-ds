@@ -99,6 +99,14 @@ pub(crate) async fn remote_group_standing(
     if !indexed {
         return Ok(RemoteGroupStanding::Untracked);
     }
+    remote_group_standing_indexed(executor, conversation_id, user_did).await
+}
+
+async fn remote_group_standing_indexed(
+    executor: &mut sqlx::PgConnection,
+    conversation_id: Uuid,
+    user_did: &str,
+) -> Result<RemoteGroupStanding, sqlx::Error> {
     let row: Option<(String, bool)> = sqlx::query_as(
         "SELECT m.status, EXISTS(SELECT 1 FROM chat.participants p \
                  WHERE p.conversation_id = m.conversation_id AND p.user_did = m.user_did \
@@ -193,20 +201,29 @@ async fn read_entries_in_transaction(
             tracing::error!("lock_read_device_authority_once failed: {:?}", e);
             map_authority_error(e)
         })?;
-    let (is_local_convo, has_group_grants, has_transport_inbox): (bool, bool, bool) =
-        sqlx::query_as(
-            "SELECT EXISTS(SELECT 1 FROM chat.conversations WHERE conversation_id = $1), \
+    let (convo_is_remote, has_group_grants, has_transport_inbox, has_remote_memberships): (
+        Option<bool>,
+        bool,
+        bool,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT (SELECT is_remote FROM chat.conversations WHERE conversation_id = $1), \
                 to_regclass('chat.group_transport_entry_recipients') IS NOT NULL, \
-                to_regclass('chat.direct_request_transport_inbox') IS NOT NULL",
-        )
-        .bind(conversation_id)
-        .fetch_one(&mut **transaction)
-        .await
-        .map_err(|_| EntryReadFacadeError::Storage)?;
+                to_regclass('chat.direct_request_transport_inbox') IS NOT NULL, \
+                to_regclass('chat.remote_group_memberships') IS NOT NULL",
+    )
+    .bind(conversation_id)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(|_| EntryReadFacadeError::Storage)?;
+    let is_local_convo = convo_is_remote.is_some();
+    let is_remote_convo = convo_is_remote.unwrap_or(false);
     // A remote group member only the home's index knows reads exactly its
     // per-entry transport grants; a removed index member reads nothing.
-    let standing = if is_local_convo {
-        remote_group_standing(&mut **transaction, conversation_id, device.user_did())
+    // Note `remote_group_standing` inner-joins `chat.conversations` on `c.is_remote`,
+    // so non-remote local conversations are guaranteed `Untracked` with zero query.
+    let standing = if is_remote_convo && has_remote_memberships {
+        remote_group_standing_indexed(&mut **transaction, conversation_id, device.user_did())
             .await
             .map_err(|_| EntryReadFacadeError::Storage)?
     } else {
@@ -403,6 +420,29 @@ async fn read_entries_in_transaction(
     .await
     .map_err(map_delivery_error)?;
 
+    if !is_remote_convo || !has_group_grants {
+        #[derive(serde::Serialize)]
+        struct RawEntriesEnvelope {
+            entries: Vec<Box<serde_json::value::RawValue>>,
+            #[serde(rename = "nextAfterSeq")]
+            next_after_seq: u64,
+            #[serde(rename = "hasMore")]
+            has_more: bool,
+        }
+        let raw_entries = page
+            .entries
+            .iter()
+            .map(entry_raw_json)
+            .collect::<Result<Vec<_>, _>>()?;
+        let response_bytes = serde_json::to_vec(&RawEntriesEnvelope {
+            entries: raw_entries,
+            next_after_seq: page.next_after_seq,
+            has_more: page.has_more,
+        })
+        .map_err(|_| EntryReadFacadeError::Invariant)?;
+        return Ok(CanonicalEntriesResponse { response_bytes });
+    }
+
     let mut entries = page
         .entries
         .iter()
@@ -411,13 +451,6 @@ async fn read_entries_in_transaction(
     let mut next_after_seq = page.next_after_seq;
     let mut has_more = page.has_more;
 
-    let is_remote_convo: bool = sqlx::query_scalar(
-        "SELECT COALESCE((SELECT is_remote FROM chat.conversations WHERE conversation_id = $1), FALSE)",
-    )
-    .bind(conversation_id)
-    .fetch_one(&mut **transaction)
-    .await
-    .map_err(|_| EntryReadFacadeError::Storage)?;
     if is_remote_convo && has_group_grants {
         let replicated_rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
             "SELECT e.seq, e.entry_bytes FROM chat.direct_request_transport_entries e \
@@ -887,6 +920,111 @@ fn entry_json(row: &DeliveredEntryRow) -> Result<Value, EntryReadFacadeError> {
             serde_json::from_slice(receipt.bytes()).map_err(|_| EntryReadFacadeError::Invariant)?;
     }
     Ok(presented)
+}
+
+fn entry_raw_json(
+    row: &DeliveredEntryRow,
+) -> Result<Box<serde_json::value::RawValue>, EntryReadFacadeError> {
+    let is_direct_request_entry = matches!(
+        row.entry_kind.as_str(),
+        "blue.catbird.chat.defs#directRequestEntry"
+            | "blue.catbird.chat.defs#directRequestAcceptanceEntry"
+    );
+    if !is_direct_request_entry && row.sequencer_receipt_bytes.is_none() {
+        static CANONICAL_ENTRY_RAW_CACHE: std::sync::LazyLock<
+            std::sync::RwLock<std::collections::HashMap<[u8; 32], std::sync::Arc<str>>>,
+        > = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+
+        let cache_key: [u8; 32] = {
+            use sha2::Digest as _;
+            let mut h = sha2::Sha256::new();
+            h.update(b"CATBIRD-CANONICAL-ENTRY-RAW-V1\0");
+            h.update((row.entry_kind.len() as u32).to_be_bytes());
+            h.update(row.entry_kind.as_bytes());
+            h.update(row.conversation_id.as_bytes());
+            h.update(row.seq.to_be_bytes());
+            h.update(row.entry_id.as_bytes());
+            h.update(row.received_at.timestamp_millis().to_be_bytes());
+            match row.payload_pruned_at {
+                Some(ts) => {
+                    h.update([1u8]);
+                    h.update(ts.timestamp_millis().to_be_bytes());
+                }
+                None => h.update([0u8]),
+            }
+            match &row.signed_request_bytes {
+                Some(bytes) => {
+                    h.update([1u8]);
+                    h.update((bytes.len() as u64).to_be_bytes());
+                    h.update(bytes);
+                }
+                None => h.update([0u8]),
+            }
+            h.update((row.server_fields_bytes.len() as u64).to_be_bytes());
+            h.update(&row.server_fields_bytes);
+            h.update(&row.outer_entry_fingerprint);
+            h.finalize().into()
+        };
+
+        if let Some(cached) = CANONICAL_ENTRY_RAW_CACHE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+            .cloned()
+        {
+            return serde_json::value::RawValue::from_string(cached.to_string())
+                .map_err(|_| EntryReadFacadeError::Invariant);
+        }
+
+        let raw_str = if row.entry_kind == delivery::APPLICATION_ENTRY_KIND
+            && row.payload_pruned_at.is_none()
+            && row.signed_request_bytes.is_some()
+        {
+            let signed_bytes = row
+                .signed_request_bytes
+                .as_deref()
+                .ok_or(EntryReadFacadeError::Invariant)?;
+            let signed_request: Value = serde_json::from_slice(signed_bytes)
+                .map_err(|_| EntryReadFacadeError::Invariant)?;
+            let entry = json!({
+                "$type": row.entry_kind,
+                "conversationId": row.conversation_id.hyphenated().to_string(),
+                "entryId": row.entry_id.hyphenated().to_string(),
+                "receivedAt": row.received_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+                "seq": row.seq,
+                "signedRequest": signed_request,
+            });
+            let canonical = encode_canonical_generated_chat_json_v1(
+                &entry,
+                "blue.catbird.chat.defs#conversationEntry",
+            )
+            .map_err(|error| {
+                tracing::error!("entry response canonicalization failed: {error}");
+                EntryReadFacadeError::Invariant
+            })?;
+            String::from_utf8(canonical.bytes().to_vec())
+                .map_err(|_| EntryReadFacadeError::Invariant)?
+        } else {
+            let val = entry_json(row)?;
+            serde_json::to_string(&val).map_err(|_| EntryReadFacadeError::Invariant)?
+        };
+
+        {
+            let mut guard = CANONICAL_ENTRY_RAW_CACHE
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= 16_384 {
+                guard.clear();
+            }
+            guard.insert(cache_key, std::sync::Arc::<str>::from(raw_str.as_str()));
+        }
+        return serde_json::value::RawValue::from_string(raw_str)
+            .map_err(|_| EntryReadFacadeError::Invariant);
+    }
+
+    let val = entry_json(row)?;
+    let raw_str = serde_json::to_string(&val).map_err(|_| EntryReadFacadeError::Invariant)?;
+    serde_json::value::RawValue::from_string(raw_str).map_err(|_| EntryReadFacadeError::Invariant)
 }
 
 fn map_authority_error(error: ReadAuthorityError) -> EntryReadFacadeError {

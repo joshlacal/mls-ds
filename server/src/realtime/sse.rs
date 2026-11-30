@@ -92,6 +92,9 @@ impl SseState {
     }
 
     pub async fn get_channel(&self, convo_id: &str) -> broadcast::Sender<StreamEvent> {
+        if let Some(existing) = self.channels.read().await.get(convo_id) {
+            return existing.clone();
+        }
         let mut channels = self.channels.write().await;
         channels
             .entry(convo_id.to_string())
@@ -108,6 +111,20 @@ impl SseState {
 
     fn enqueue_job(&self, convo_id: &str, job: EmitJob) {
         use dashmap::mapref::entry::Entry;
+
+        if let Some(existing) = self.emit_queue.get(convo_id) {
+            let sender = existing.value().clone();
+            drop(existing);
+            if sender.send(job).is_ok() {
+                return;
+            }
+            warn!(
+                convo = %crate::crypto::redact_for_log(convo_id),
+                "Per-convo emit queue consumer dropped; resetting slot"
+            );
+            self.emit_queue.remove(convo_id);
+            return;
+        }
 
         let sender = match self.emit_queue.entry(convo_id.to_string()) {
             Entry::Occupied(o) => o.get().clone(),
@@ -178,6 +195,28 @@ impl SseState {
     }
 }
 
+async fn get_or_create_channel_sender(
+    channels: &RwLock<HashMap<String, broadcast::Sender<StreamEvent>>>,
+    buffer_size: usize,
+    convo_id: &str,
+) -> broadcast::Sender<StreamEvent> {
+    if let Some(existing) = channels.read().await.get(convo_id) {
+        return existing.clone();
+    }
+    let mut chans = channels.write().await;
+    chans
+        .entry(convo_id.to_string())
+        .or_insert_with(|| {
+            let (tx, _rx) = broadcast::channel(buffer_size);
+            info!(
+                convo = %crate::crypto::redact_for_log(convo_id),
+                "Created new broadcast channel (via emit queue)"
+            );
+            tx
+        })
+        .clone()
+}
+
 async fn consume_emit_queue(
     channels: Arc<RwLock<HashMap<String, broadcast::Sender<StreamEvent>>>>,
     buffer_size: usize,
@@ -185,20 +224,15 @@ async fn consume_emit_queue(
     convo_id: String,
     mut rx: mpsc::UnboundedReceiver<EmitJob>,
 ) {
+    let mut cached_tx: Option<broadcast::Sender<StreamEvent>> = None;
     while let Some(job) = rx.recv().await {
-        let tx = {
-            let mut chans = channels.write().await;
-            chans
-                .entry(convo_id.clone())
-                .or_insert_with(|| {
-                    let (tx, _rx) = broadcast::channel(buffer_size);
-                    info!(
-                        convo = %crate::crypto::redact_for_log(&convo_id),
-                        "Created new broadcast channel (via emit queue)"
-                    );
-                    tx
-                })
-                .clone()
+        let tx = match &cached_tx {
+            Some(tx) => tx,
+            None => {
+                let resolved =
+                    get_or_create_channel_sender(&channels, buffer_size, &convo_id).await;
+                cached_tx.insert(resolved)
+            }
         };
 
         let _ = tx.send(job.event);
@@ -219,13 +253,15 @@ async fn flush_emit_queue_batch(
     mut rx: mpsc::UnboundedReceiver<EmitJob>,
 ) {
     queue_ref.remove(&convo_id);
+    let mut cached_tx: Option<broadcast::Sender<StreamEvent>> = None;
     while let Some(job) = rx.recv().await {
-        let tx = {
-            let mut chans = channels.write().await;
-            chans
-                .entry(convo_id.clone())
-                .or_insert_with(|| broadcast::channel(buffer_size).0)
-                .clone()
+        let tx = match &cached_tx {
+            Some(tx) => tx,
+            None => {
+                let resolved =
+                    get_or_create_channel_sender(&channels, buffer_size, &convo_id).await;
+                cached_tx.insert(resolved)
+            }
         };
         let _ = tx.send(job.event);
     }

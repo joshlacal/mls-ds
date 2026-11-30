@@ -82,10 +82,18 @@ pub(crate) async fn visible_events(
               AND (session.supported_protocol_versions IS NULL
                    OR event.event_kind IN ('watermark', 'conversationClosed')
                    OR EXISTS (SELECT 1 FROM chat.conversations c
-                       WHERE c.conversation_id::text = COALESCE(
-                           convert_from(event.payload_bytes, 'UTF8')::jsonb->>'conversationId',
-                           (SELECT w.conversation_id::text FROM chat.welcome_bundles w
-                            WHERE w.welcome_id = (convert_from(event.payload_bytes, 'UTF8')::jsonb->>'welcomeId')::uuid))
+                       WHERE c.conversation_id = COALESCE(
+                           CASE
+                               WHEN (convert_from(event.payload_bytes, 'UTF8')::jsonb->>'conversationId')
+                                    ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                               THEN (convert_from(event.payload_bytes, 'UTF8')::jsonb->>'conversationId')::uuid
+                           END,
+                           (SELECT w.conversation_id FROM chat.welcome_bundles w
+                            WHERE w.welcome_id = CASE
+                                WHEN (convert_from(event.payload_bytes, 'UTF8')::jsonb->>'welcomeId')
+                                     ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                                THEN (convert_from(event.payload_bytes, 'UTF8')::jsonb->>'welcomeId')::uuid
+                            END))
                          AND c.protocol_version = ANY(session.supported_protocol_versions)))
             ORDER BY event.event_position
             LIMIT $6"#,

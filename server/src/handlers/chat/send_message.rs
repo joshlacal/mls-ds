@@ -124,6 +124,7 @@ async fn send(
                 })
         });
 
+    let mut known_convo_routing: Option<(String, bool)> = None;
     if let Some(convo_id) = convo_id_from_body {
         let local_convo: Option<(String, bool, Option<String>)> = sqlx::query_as(
             "SELECT kind, is_remote, sequencer_ds FROM chat.conversations WHERE conversation_id = $1"
@@ -132,6 +133,7 @@ async fn send(
         .fetch_optional(pool)
         .await
         .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+        known_convo_routing = local_convo.as_ref().map(|(k, r, _)| (k.clone(), *r));
         let is_local_convo = local_convo.is_some();
 
         if let Some((kind, true, Some(seq_ds))) = &local_convo {
@@ -445,7 +447,14 @@ async fn send(
                     .pointer("/body/actorDid")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                deliver_message_entry_to_remote_peers(pool, actor_did, &replay_bytes).await?;
+                deliver_message_entry_to_remote_peers(
+                    pool,
+                    actor_did,
+                    &replay_bytes,
+                    replayed.as_ref(),
+                    known_convo_routing.as_ref().map(|(k, r)| (k.as_str(), *r)),
+                )
+                .await?;
             }
             Ok(response)
         }
@@ -509,6 +518,8 @@ async fn send(
                 pool,
                 authority.subject().as_str(),
                 &response_bytes,
+                response_value.as_ref(),
+                known_convo_routing.as_ref().map(|(k, r)| (k.as_str(), *r)),
             )
             .await?;
 
@@ -521,9 +532,21 @@ async fn deliver_message_entry_to_remote_peers(
     pool: &DbPool,
     actor_did: &str,
     response_bytes: &[u8],
+    parsed_response: Option<&serde_json::Value>,
+    known_routing: Option<(&str, bool)>,
 ) -> Result<(), ChatFailure> {
-    let response: serde_json::Value =
-        serde_json::from_slice(response_bytes).map_err(|_| ChatFailure::invariant(ENDPOINT))?;
+    if matches!(known_routing, Some(("group", false))) {
+        return Ok(());
+    }
+    let owned_response;
+    let response = match parsed_response {
+        Some(val) => val,
+        None => {
+            owned_response = serde_json::from_slice::<serde_json::Value>(response_bytes)
+                .map_err(|_| ChatFailure::invariant(ENDPOINT))?;
+            &owned_response
+        }
+    };
     let entry = response
         .get("entry")
         .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
@@ -535,16 +558,21 @@ async fn deliver_message_entry_to_remote_peers(
         .as_str()
         .and_then(|value| uuid::Uuid::parse_str(value).ok())
         .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
-    let conversation_routing: Option<(String, bool)> =
-        sqlx::query_as("SELECT kind, is_remote FROM chat.conversations WHERE conversation_id = $1")
+    let owned_routing: Option<(String, bool)>;
+    let routing = match known_routing {
+        Some(r) => Some(r),
+        None => {
+            owned_routing = sqlx::query_as(
+                "SELECT kind, is_remote FROM chat.conversations WHERE conversation_id = $1",
+            )
             .bind(convo_id)
             .fetch_optional(pool)
             .await
             .map_err(|_| ChatFailure::storage(ENDPOINT))?;
-    match conversation_routing
-        .as_ref()
-        .map(|(kind, remote)| (kind.as_str(), *remote))
-    {
+            owned_routing.as_ref().map(|(k, r)| (k.as_str(), *r))
+        }
+    };
+    match routing {
         // Only the local sequencer enqueues ordinary group delivery. Apply the
         // same authority rule to completed replay before reporting success.
         Some(("group", false)) => return Ok(()),

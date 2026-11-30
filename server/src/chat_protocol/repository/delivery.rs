@@ -123,23 +123,25 @@ pub async fn append_entry(
     transaction: &mut Transaction<'_, Postgres>,
     entry: &AppendEntry,
 ) -> Result<u64, DeliveryRepositoryError> {
-    // 1. Lock the conversation head. This is the serialization point: a
-    //    concurrent appender blocks here until we commit or roll back, so it can
-    //    never observe the same `next_entry_seq`.
-    let locked_seq: Option<i64> = sqlx::query_scalar(
+    // 1. Lock the conversation head and atomically allocate `next_entry_seq` in a
+    //    single roundtrip. A concurrent appender blocks on the row lock until we
+    //    commit or roll back, so two appenders can never observe the same `seq`,
+    //    and the deferred append-contiguity constraint reconciles `chat.entries`
+    //    at COMMIT.
+    let allocated_seq: Option<i64> = sqlx::query_scalar(
         r#"
-        SELECT next_entry_seq
-          FROM chat.conversations
+        UPDATE chat.conversations
+           SET next_entry_seq = next_entry_seq + 1
          WHERE conversation_id = $1
-         FOR UPDATE
+        RETURNING next_entry_seq - 1
         "#,
     )
     .bind(entry.conversation_id)
     .fetch_optional(&mut **transaction)
     .await?;
-    let seq = locked_seq.ok_or(DeliveryRepositoryError::ConversationMissing)?;
+    let seq = allocated_seq.ok_or(DeliveryRepositoryError::ConversationMissing)?;
 
-    // 2 + 3. Use the locked value as this entry's seq and insert the row.
+    // 2. Insert the entry row at the allocated `seq`.
     sqlx::query(
         r#"
         INSERT INTO chat.entries(
@@ -175,19 +177,6 @@ pub async fn append_entry(
     .bind(entry.transition_id)
     .bind(entry.message_id)
     .bind(entry.received_at)
-    .execute(&mut **transaction)
-    .await?;
-
-    // 4. Advance the append counter under the still-held head lock. The counter
-    //    is conversation-global and monotonic, so it never resets by generation.
-    sqlx::query(
-        r#"
-        UPDATE chat.conversations
-           SET next_entry_seq = next_entry_seq + 1
-         WHERE conversation_id = $1
-        "#,
-    )
-    .bind(entry.conversation_id)
     .execute(&mut **transaction)
     .await?;
 
@@ -884,22 +873,32 @@ pub(crate) async fn insert_entry_recipients(
     }
     let seq = i64::try_from(seq).map_err(|_| DeliveryRepositoryError::SequenceOverflow)?;
 
+    let mut user_dids = Vec::with_capacity(recipients.len());
+    let mut device_ids = Vec::with_capacity(recipients.len());
+    let mut entitlement_kinds = Vec::with_capacity(recipients.len());
     for recipient in recipients {
-        sqlx::query(
-            r#"
-            INSERT INTO chat.entry_recipients(
-                conversation_id, seq, user_did, device_id, entitlement_kind
-            ) VALUES ($1, $2, $3, $4, $5)
-            "#,
-        )
-        .bind(conversation_id)
-        .bind(seq)
-        .bind(&recipient.user_did)
-        .bind(recipient.device_id)
-        .bind(recipient.entitlement_kind.as_str())
-        .execute(&mut **transaction)
-        .await?;
+        user_dids.push(recipient.user_did.as_str());
+        device_ids.push(recipient.device_id);
+        entitlement_kinds.push(recipient.entitlement_kind.as_str());
     }
+    sqlx::query(
+        r#"
+        INSERT INTO chat.entry_recipients(
+            conversation_id, seq, user_did, device_id, entitlement_kind
+        )
+        SELECT $1, $2, u.user_did, u.device_id, u.entitlement_kind
+          FROM unnest($3::text[], $4::uuid[], $5::text[])
+               WITH ORDINALITY AS u(user_did, device_id, entitlement_kind, ord)
+         ORDER BY u.ord
+        "#,
+    )
+    .bind(conversation_id)
+    .bind(seq)
+    .bind(&user_dids)
+    .bind(&device_ids)
+    .bind(&entitlement_kinds)
+    .execute(&mut **transaction)
+    .await?;
     Ok(())
 }
 
@@ -963,23 +962,35 @@ pub(crate) async fn insert_event_recipients(
         return Err(DeliveryRepositoryError::NonCanonicalRecipients);
     }
 
+    let mut user_dids = Vec::with_capacity(recipients.len());
+    let mut device_ids = Vec::with_capacity(recipients.len());
+    let mut entitlement_kinds = Vec::with_capacity(recipients.len());
+    let mut predecessors = Vec::with_capacity(recipients.len());
     for recipient in recipients {
-        sqlx::query(
-            r#"
-            INSERT INTO chat.event_recipients(
-                event_position, user_did, device_id,
-                entitlement_kind, audience_predecessor_position
-            ) VALUES ($1, $2, $3, $4, $5)
-            "#,
-        )
-        .bind(event_position)
-        .bind(&recipient.user_did)
-        .bind(recipient.device_id)
-        .bind(recipient.entitlement_kind.as_str())
-        .bind(recipient.audience_predecessor_position)
-        .execute(&mut **transaction)
-        .await?;
+        user_dids.push(recipient.user_did.as_str());
+        device_ids.push(recipient.device_id);
+        entitlement_kinds.push(recipient.entitlement_kind.as_str());
+        predecessors.push(recipient.audience_predecessor_position);
     }
+    sqlx::query(
+        r#"
+        INSERT INTO chat.event_recipients(
+            event_position, user_did, device_id,
+            entitlement_kind, audience_predecessor_position
+        )
+        SELECT $1, u.user_did, u.device_id, u.entitlement_kind, u.predecessor
+          FROM unnest($2::text[], $3::uuid[], $4::text[], $5::bigint[])
+               WITH ORDINALITY AS u(user_did, device_id, entitlement_kind, predecessor, ord)
+         ORDER BY u.ord
+        "#,
+    )
+    .bind(event_position)
+    .bind(&user_dids)
+    .bind(&device_ids)
+    .bind(&entitlement_kinds)
+    .bind(&predecessors)
+    .execute(&mut **transaction)
+    .await?;
     Ok(())
 }
 
@@ -1057,28 +1068,56 @@ pub(crate) async fn append_message_available_event(
         return Err(DeliveryRepositoryError::NonCanonicalRecipients);
     }
 
-    let mut recipients = Vec::with_capacity(audience.len());
-    for (user_did, device_id) in audience {
-        sqlx::query("SELECT 1 FROM chat.devices WHERE user_did=$1 AND device_id=$2 FOR UPDATE")
-            .bind(&user_did)
-            .bind(device_id)
-            .fetch_one(&mut **transaction)
-            .await?;
-        let predecessor = sqlx::query_scalar(
-            "SELECT max(event_position) FROM chat.event_recipients \
-             WHERE user_did=$1 AND device_id=$2",
+    let audience_len = audience.len();
+    let mut audience_dids = Vec::with_capacity(audience_len);
+    let mut audience_devices = Vec::with_capacity(audience_len);
+    for (user_did, device_id) in &audience {
+        audience_dids.push(user_did.as_str());
+        audience_devices.push(*device_id);
+    }
+
+    // Lock all recipient devices in canonical `(user_did, device_id)` order and
+    // read each device's predecessor event position in one batched roundtrip.
+    let locked_rows: Vec<(String, Uuid, Option<i64>)> = sqlx::query_as(
+        r#"
+        WITH input AS (
+            SELECT u.ord, u.user_did, u.device_id
+              FROM unnest($1::text[], $2::uuid[]) WITH ORDINALITY AS u(user_did, device_id, ord)
+        ),
+        locked_devices AS (
+            SELECT i.ord, d.user_did, d.device_id
+              FROM input i
+              JOIN chat.devices d
+                ON d.user_did = i.user_did AND d.device_id = i.device_id
+             ORDER BY i.ord
+               FOR UPDATE OF d
         )
-        .bind(&user_did)
-        .bind(device_id)
-        .fetch_one(&mut **transaction)
-        .await?;
-        recipients.push(EventRecipient {
+        SELECT ld.user_did,
+               ld.device_id,
+               (SELECT max(er.event_position)
+                  FROM chat.event_recipients er
+                 WHERE er.user_did = ld.user_did AND er.device_id = ld.device_id) AS predecessor
+          FROM locked_devices ld
+         ORDER BY ld.ord
+        "#,
+    )
+    .bind(&audience_dids)
+    .bind(&audience_devices)
+    .fetch_all(&mut **transaction)
+    .await?;
+    if locked_rows.len() != audience_len {
+        return Err(sqlx::Error::RowNotFound.into());
+    }
+
+    let recipients: Vec<EventRecipient> = locked_rows
+        .into_iter()
+        .map(|(user_did, device_id, predecessor)| EventRecipient {
             user_did,
             device_id,
             entitlement_kind: EventEntitlementKind::Leaf,
             audience_predecessor_position: predecessor,
-        });
-    }
+        })
+        .collect();
 
     let payload_bytes = format!(
         r#"{{"$type":"blue.catbird.chat.defs#messageAvailableEvent","conversationId":"{}","seq":{seq}}}"#,
