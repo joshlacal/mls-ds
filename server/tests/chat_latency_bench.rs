@@ -658,8 +658,8 @@ async fn bench_mls_ds_http_send_message_and_get_entries_e2e() {
         let ticket_str = t_resp["ticket"].as_str().unwrap();
 
         let ws_url = format!(
-        "ws://{ws_addr}/xrpc/blue.catbird.chat.subscribeEvents?ticket={ticket_str}&cursor={event_cursor}"
-    );
+            "ws://{ws_addr}/xrpc/blue.catbird.chat.subscribeEvents?ticket={ticket_str}&cursor={event_cursor}"
+        );
         let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
             .await
             .expect("connect subscribeEvents WS");

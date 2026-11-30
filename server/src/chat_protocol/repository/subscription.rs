@@ -145,12 +145,17 @@ pub(super) async fn current_inline_rooms(
     user_did: &str,
     device_id: uuid::Uuid,
     conversations: &[uuid::Uuid],
-) -> Vec<uuid::Uuid> {
-    // Acquire conversation locks once per room in a stable order. Keep delivering
-    // the notification if the optional current-membership proof is unavailable.
-    let mut current_rooms = conversations.to_vec();
-    current_rooms.sort_unstable();
-    current_rooms.dedup();
+) -> Result<Vec<uuid::Uuid>, sqlx::Error> {
+    // A sender may already hold the room lock and need our device lock to fan
+    // out its event. Deliver lean notices for contended rooms without waiting.
+    let current_rooms: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT conversation_id FROM chat.conversations
+          WHERE conversation_id = ANY($1::uuid[])
+          ORDER BY conversation_id FOR UPDATE SKIP LOCKED",
+    )
+    .bind(conversations)
+    .fetch_all(&mut **transaction)
+    .await?;
     let mut open_rooms = Vec::new();
     for room in current_rooms {
         if let Ok((_, None)) = crate::chat_protocol::read_authority::lock_entry_membership_scope(
@@ -165,7 +170,7 @@ pub(super) async fn current_inline_rooms(
         }
     }
 
-    open_rooms
+    Ok(open_rooms)
 }
 
 async fn hydrate_inline_message_entries(
@@ -177,8 +182,11 @@ async fn hydrate_inline_message_entries(
     let mut seqs = Vec::new();
     let mut positions = Vec::new();
     let mut indices = Vec::new();
-    for (idx, ev) in events.iter().enumerate() {
-        if let ProtocolEventPayload::MessageAvailableEvent(msg) = &ev.payload {
+    for (idx, ev) in events.iter_mut().enumerate() {
+        if let ProtocolEventPayload::MessageAvailableEvent(msg) = &mut ev.payload {
+            // Only this projection may populate optional attachments.
+            msg.entry = None;
+            msg.sequencer_receipt = None;
             if let Ok(conv_uuid) = uuid::Uuid::parse_str(msg.conversation_id.as_ref()) {
                 conv_ids.push(conv_uuid);
                 seqs.push(msg.seq);
@@ -192,7 +200,7 @@ async fn hydrate_inline_message_entries(
     }
 
     let open_rooms =
-        current_inline_rooms(transaction, &ticket.user_did, ticket.device_id, &conv_ids).await;
+        current_inline_rooms(transaction, &ticket.user_did, ticket.device_id, &conv_ids).await?;
     type InlineEntryRow = (
         i64,
         uuid::Uuid,

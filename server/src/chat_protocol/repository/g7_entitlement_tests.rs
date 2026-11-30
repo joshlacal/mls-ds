@@ -6615,7 +6615,8 @@ async fn subscription_inline_rooms_require_a_current_exact_leaf_after_reset() {
         fixture.old.device_id,
         &rooms,
     )
-    .await;
+    .await
+    .unwrap();
     assert!(old_rooms.is_empty());
     let current_rooms = subscription::current_inline_rooms(
         &mut tx,
@@ -6623,8 +6624,24 @@ async fn subscription_inline_rooms_require_a_current_exact_leaf_after_reset() {
         fixture.graph.creator_device_id,
         &rooms,
     )
-    .await;
+    .await
+    .unwrap();
     assert_eq!(current_rooms, rooms);
+    let mut contended = fixture.pool.begin().await.unwrap();
+    let skipped = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        subscription::current_inline_rooms(
+            &mut contended,
+            &fixture.graph.creator_did,
+            fixture.graph.creator_device_id,
+            &rooms,
+        ),
+    )
+    .await
+    .expect("a busy room must not stall a subscription")
+    .unwrap();
+    assert!(skipped.is_empty());
+    contended.rollback().await.unwrap();
     tx.rollback().await.unwrap();
 }
 
