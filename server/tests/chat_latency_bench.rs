@@ -637,18 +637,6 @@ async fn bench_mls_ds_http_send_message_and_get_entries_e2e() {
         "eventCursor": event_cursor,
     }))
     .unwrap();
-    let (t_st, t_resp) = http::send(
-        router.clone(),
-        http::unsigned_json_request(
-            &recip_dev,
-            "blue.catbird.chat.getSubscriptionTicket",
-            ticket_body,
-        ),
-    )
-    .await;
-    assert_eq!(t_st, axum::http::StatusCode::OK, "ticket: {t_resp}");
-    let ticket_str = t_resp["ticket"].as_str().unwrap();
-
     let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws_addr = ws_listener.local_addr().unwrap();
     let ws_router = router.clone();
@@ -656,12 +644,29 @@ async fn bench_mls_ds_http_send_message_and_get_entries_e2e() {
         axum::serve(ws_listener, ws_router).await.unwrap();
     });
 
-    let ws_url = format!(
-        "ws://{ws_addr}/xrpc/blue.catbird.chat.subscribeEvents?ticket={ticket_str}&cursor={event_cursor}"
-    );
-    let (mut ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
-        .await
-        .expect("connect subscribeEvents WS");
+    let connect = || async {
+        let (t_st, t_resp) = http::send(
+            router.clone(),
+            http::unsigned_json_request(
+                &recip_dev,
+                "blue.catbird.chat.getSubscriptionTicket",
+                ticket_body.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(t_st, axum::http::StatusCode::OK, "ticket: {t_resp}");
+        let ticket_str = t_resp["ticket"].as_str().unwrap();
+
+        let ws_url = format!(
+            "ws://{ws_addr}/xrpc/blue.catbird.chat.subscribeEvents?ticket={ticket_str}&cursor={event_cursor}"
+        );
+        let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("connect subscribeEvents WS");
+
+        ws_stream
+    };
+    let mut ws_stream = connect().await;
 
     let msg_id_wp1 = Uuid::new_v4();
     let mut body_wp1 = template_body.clone();
@@ -682,8 +687,47 @@ async fn bench_mls_ds_http_send_message_and_get_entries_e2e() {
     assert_eq!(wp1_st, axum::http::StatusCode::OK);
     let expected_wp1_seq = wp1_send_resp["entry"]["seq"].as_i64().unwrap();
 
+    let (ws_frame, cursor) = next_message_available(&mut ws_stream, expected_wp1_seq).await;
+    let inline_entry = ws_frame
+        .entry
+        .expect("WP-1 messageAvailableEvent <= 32KiB must carry inline ApplicationEntry");
+    assert_eq!(inline_entry.seq, expected_wp1_seq);
+    assert_eq!(
+        inline_entry.conversation_id.as_ref(),
+        fixture.conversation_id.to_string()
+    );
+    ws_stream.close(None).await.unwrap();
+
+    // Replay the same receipt with the current entry-read authority withheld.
+    sqlx::query(
+        "INSERT INTO federation_sync_state
+         (convo_id, sequencer_ds_did, status, quarantined_at, quarantine_reason, first_mismatch_seq)
+         VALUES ($1, $2, 'quarantined', now(), 'prefix_mismatch', 1)",
+    )
+    .bind(fixture.conversation_id.to_string())
+    .bind("did:web:chat.catbird.blue")
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut replay = connect().await;
+    let (notice, replay_cursor) = next_message_available(&mut replay, expected_wp1_seq).await;
+    assert_eq!(replay_cursor, cursor);
+    assert!(notice.entry.is_none());
+    assert!(notice.sequencer_receipt.is_none());
+    ws_server.abort();
+}
+
+async fn next_message_available(
+    ws_stream: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    expected_seq: i64,
+) -> (
+    catbird_server::blue_catbird::chat::MessageAvailableEvent,
+    String,
+) {
     use futures::StreamExt as _;
-    let ws_frame = tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(Ok(msg)) = ws_stream.next().await {
             if let tokio_tungstenite::tungstenite::Message::Binary(bin) = msg {
                 let decoded = petrel_core::subscription::decode_subscription_frame::<
@@ -699,8 +743,8 @@ async fn bench_mls_ds_http_send_message_and_get_entries_e2e() {
                         ev,
                     ) = env.payload
                     {
-                        if ev.seq == expected_wp1_seq {
-                            return ev;
+                        if ev.seq == expected_seq {
+                            return (*ev, env.cursor.to_string());
                         }
                     }
                 }
@@ -709,17 +753,7 @@ async fn bench_mls_ds_http_send_message_and_get_entries_e2e() {
         panic!("WebSocket closed before delivering WP-1 messageAvailableEvent");
     })
     .await
-    .expect("timed out waiting for WP-1 messageAvailableEvent");
-
-    let inline_entry = ws_frame
-        .entry
-        .expect("WP-1 messageAvailableEvent <= 32KiB must carry inline ApplicationEntry");
-    assert_eq!(inline_entry.seq, expected_wp1_seq);
-    assert_eq!(
-        inline_entry.conversation_id.as_ref(),
-        fixture.conversation_id.to_string()
-    );
-    ws_server.abort();
+    .expect("timed out waiting for WP-1 messageAvailableEvent")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
