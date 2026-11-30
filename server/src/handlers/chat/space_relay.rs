@@ -273,7 +273,7 @@ async fn relay_read(
     .map_err(read_relay_failure)?;
 
     let status = StatusCode::from_u16(relayed.status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let mut resp_headers = HeaderMap::new();
+    let mut resp_headers = HeaderMap::with_capacity(8);
     if let Ok(ct) = HeaderValue::from_str(&relayed.content_type) {
         resp_headers.insert(CONTENT_TYPE, ct);
     } else {

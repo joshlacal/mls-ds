@@ -24,12 +24,14 @@ use crate::{
 };
 
 const MAX_BATCH: i64 = 256;
+const INLINE_MESSAGE_ENTRY_MAX_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct VisibleEvent {
     pub(crate) event_position: i64,
     pub(crate) payload: ProtocolEventPayload,
     pub(crate) created_at: DateTime<Utc>,
+    pub(crate) entry_was_pruned: bool,
 }
 
 /// Freeze the durable replay boundary after the ticket/device/protocol locks
@@ -82,10 +84,18 @@ pub(crate) async fn visible_events(
               AND (session.supported_protocol_versions IS NULL
                    OR event.event_kind IN ('watermark', 'conversationClosed')
                    OR EXISTS (SELECT 1 FROM chat.conversations c
-                       WHERE c.conversation_id::text = COALESCE(
-                           convert_from(event.payload_bytes, 'UTF8')::jsonb->>'conversationId',
-                           (SELECT w.conversation_id::text FROM chat.welcome_bundles w
-                            WHERE w.welcome_id = (convert_from(event.payload_bytes, 'UTF8')::jsonb->>'welcomeId')::uuid))
+                       WHERE c.conversation_id = COALESCE(
+                           CASE
+                               WHEN (convert_from(event.payload_bytes, 'UTF8')::jsonb->>'conversationId')
+                                    ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                               THEN (convert_from(event.payload_bytes, 'UTF8')::jsonb->>'conversationId')::uuid
+                           END,
+                           (SELECT w.conversation_id FROM chat.welcome_bundles w
+                            WHERE w.welcome_id = CASE
+                                WHEN (convert_from(event.payload_bytes, 'UTF8')::jsonb->>'welcomeId')
+                                     ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                                THEN (convert_from(event.payload_bytes, 'UTF8')::jsonb->>'welcomeId')::uuid
+                            END))
                          AND c.protocol_version = ANY(session.supported_protocol_versions)))
             ORDER BY event.event_position
             LIMIT $6"#,
@@ -100,7 +110,8 @@ pub(crate) async fn visible_events(
     .fetch_all(&mut **transaction)
     .await?;
 
-    rows.into_iter()
+    let mut events: Vec<VisibleEvent> = rows
+        .into_iter()
         .map(|row| {
             let bytes: Vec<u8> = row.try_get("payload_bytes")?;
             let stored_hash: Vec<u8> = row.try_get("payload_sha256")?;
@@ -116,9 +127,148 @@ pub(crate) async fn visible_events(
                 event_position: row.try_get("event_position")?,
                 payload,
                 created_at: row.try_get("created_at")?,
+                entry_was_pruned: false,
             })
         })
-        .collect()
+        .collect::<Result<_, TicketRepositoryError>>()?;
+
+    hydrate_inline_message_entries(transaction, &mut events).await?;
+    Ok(events)
+}
+
+async fn hydrate_inline_message_entries(
+    transaction: &mut Transaction<'_, Postgres>,
+    events: &mut [VisibleEvent],
+) -> Result<(), TicketRepositoryError> {
+    let mut conv_ids = Vec::new();
+    let mut seqs = Vec::new();
+    let mut indices = Vec::new();
+    for (idx, ev) in events.iter().enumerate() {
+        if let ProtocolEventPayload::MessageAvailableEvent(msg) = &ev.payload {
+            if let Ok(conv_uuid) = uuid::Uuid::parse_str(msg.conversation_id.as_ref()) {
+                conv_ids.push(conv_uuid);
+                seqs.push(msg.seq);
+                indices.push((idx, conv_uuid, msg.seq));
+            }
+        }
+    }
+    if indices.is_empty() {
+        return Ok(());
+    }
+
+    type InlineEntryRow = (
+        uuid::Uuid,
+        i64,
+        uuid::Uuid,
+        DateTime<Utc>,
+        bool,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+    );
+    let rows: Vec<InlineEntryRow> = sqlx::query_as(
+        r#"SELECT e.conversation_id,
+                  e.seq,
+                  e.entry_id,
+                  e.received_at,
+                  e.payload_pruned_at IS NOT NULL AS is_pruned,
+                  CASE
+                      WHEN e.payload_pruned_at IS NULL
+                       AND e.entry_kind = 'blue.catbird.chat.defs#applicationEntry'
+                       AND e.signed_request_bytes IS NOT NULL
+                       AND octet_length(e.signed_request_bytes) <= 32768
+                      THEN e.signed_request_bytes
+                  END AS signed_request_bytes,
+                  CASE
+                      WHEN e.payload_pruned_at IS NULL
+                      THEN e.sequencer_receipt_bytes
+                  END AS sequencer_receipt_bytes
+             FROM (
+                 SELECT DISTINCT u.conversation_id, u.seq
+                   FROM unnest($1::uuid[], $2::bigint[]) AS u(conversation_id, seq)
+             ) q
+             JOIN chat.entries e
+               ON e.conversation_id = q.conversation_id AND e.seq = q.seq"#,
+    )
+    .bind(&conv_ids)
+    .bind(&seqs)
+    .fetch_all(&mut **transaction)
+    .await?;
+
+    let mut by_key = std::collections::HashMap::with_capacity(rows.len());
+    for row in rows {
+        by_key.insert((row.0, row.1), row);
+    }
+
+    for (idx, conv_uuid, seq) in indices {
+        let Some((
+            _,
+            _,
+            entry_id,
+            received_at,
+            is_pruned,
+            ref signed_request_opt,
+            ref receipt_bytes_opt,
+        )) = by_key.get(&(conv_uuid, seq))
+        else {
+            continue;
+        };
+        if *is_pruned {
+            events[idx].entry_was_pruned = true;
+            continue;
+        }
+        let Some(signed_bytes) = signed_request_opt.as_deref() else {
+            continue;
+        };
+        let Ok(signed_request) = serde_json::from_slice::<serde_json::Value>(signed_bytes) else {
+            continue;
+        };
+        let opt_receipt = receipt_bytes_opt.as_deref().and_then(|rcpt_bytes| {
+            let rcpt_val: serde_json::Value = serde_json::from_slice(rcpt_bytes).ok()?;
+            let canonical_rcpt =
+                crate::chat_protocol::read_projection::encode_canonical_generated_chat_json_v1(
+                    &rcpt_val,
+                    "blue.catbird.chat.defs#sequencerReceipt",
+                )
+                .ok()?;
+            serde_json::from_slice::<catbird_server::blue_catbird::chat::SequencerReceipt>(
+                canonical_rcpt.bytes(),
+            )
+            .ok()
+        });
+        let mut entry_val = serde_json::json!({
+            "entryId": entry_id.hyphenated().to_string(),
+            "conversationId": conv_uuid.hyphenated().to_string(),
+            "seq": seq,
+            "receivedAt": received_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "signedRequest": signed_request,
+        });
+        if let Some(ref rcpt) = opt_receipt {
+            if let Ok(rcpt_json) = serde_json::to_value(rcpt) {
+                entry_val["sequencerReceipt"] = rcpt_json;
+            }
+        }
+        let Ok(canonical_entry) =
+            crate::chat_protocol::read_projection::encode_canonical_generated_chat_json_v1(
+                &entry_val,
+                "blue.catbird.chat.defs#applicationEntry",
+            )
+        else {
+            continue;
+        };
+        if canonical_entry.bytes().len() > INLINE_MESSAGE_ENTRY_MAX_BYTES {
+            continue;
+        }
+        let Ok(app_entry) = serde_json::from_slice::<
+            catbird_server::blue_catbird::chat::ApplicationEntry,
+        >(canonical_entry.bytes()) else {
+            continue;
+        };
+        if let ProtocolEventPayload::MessageAvailableEvent(msg) = &mut events[idx].payload {
+            msg.entry = Some(app_entry);
+            msg.sequencer_receipt = opt_receipt;
+        }
+    }
+    Ok(())
 }
 
 /// Ensure the inventory snapshot cursor is the first durable receipt. Ticket
@@ -287,20 +437,39 @@ pub(crate) async fn materialize_envelope(
 
     if expected_envelope_hash != [0; 32] {
         if expected_envelope_hash != envelope_hash {
-            // Exact read compatibility with the deployed producer: all event,
-            // predecessor, session, expiry and sealed-cursor checks above have
-            // passed. Recompute only its known six-digit UTC outer timestamp
-            // spelling on this same verified envelope. No arbitrary hash or
-            // parsed-wire fallback is accepted, and the receipt is untouched.
-            let mut legacy_message = message.clone();
-            let SubscriptionMessage::EventEnvelope(envelope) = &mut legacy_message else {
-                return Err(TicketRepositoryError::InvalidReceipt);
-            };
-            envelope.created_at = chrono_to_datetime(event_created_at);
-            let legacy_bytes = catbird_server::atproto_conv::wire_json_bytes(&legacy_message)
-                .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
-            let legacy_hash: [u8; 32] = Sha256::digest(&legacy_bytes).into();
-            if expected_envelope_hash != legacy_hash {
+            let matches_known_variant =
+                |candidate: &SubscriptionMessage| -> Result<bool, TicketRepositoryError> {
+                    let bytes = catbird_server::atproto_conv::wire_json_bytes(candidate)
+                        .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
+                    if <[u8; 32]>::from(Sha256::digest(&bytes)) == expected_envelope_hash {
+                        return Ok(true);
+                    }
+                    let mut legacy = candidate.clone();
+                    let SubscriptionMessage::EventEnvelope(env) = &mut legacy else {
+                        return Err(TicketRepositoryError::InvalidReceipt);
+                    };
+                    env.created_at = chrono_to_datetime(event_created_at);
+                    let legacy_bytes = catbird_server::atproto_conv::wire_json_bytes(&legacy)
+                        .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
+                    Ok(<[u8; 32]>::from(Sha256::digest(&legacy_bytes)) == expected_envelope_hash)
+                };
+
+            let mut matched = matches_known_variant(&message)?;
+            if !matched {
+                // Pre-WP-1 receipts were sealed over the lean `{conversationId, seq}`
+                // `messageAvailableEvent` before inline `entry` hydration existed.
+                let mut stripped = message.clone();
+                if let SubscriptionMessage::EventEnvelope(env) = &mut stripped {
+                    if let ProtocolEventPayload::MessageAvailableEvent(msg) = &mut env.payload {
+                        if msg.entry.is_some() || msg.sequencer_receipt.is_some() {
+                            msg.entry = None;
+                            msg.sequencer_receipt = None;
+                            matched = matches_known_variant(&stripped)?;
+                        }
+                    }
+                }
+            }
+            if !matched && !event.entry_was_pruned {
                 return Err(TicketRepositoryError::InvalidReceipt);
             }
         }

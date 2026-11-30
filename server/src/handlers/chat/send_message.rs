@@ -124,6 +124,23 @@ async fn send(
                 })
         });
 
+    let sender_device_from_body: Option<uuid::Uuid> = signed_req
+        .pointer("/body/actorDeviceId")
+        .and_then(|v| v.as_str())
+        .and_then(|s| uuid::Uuid::parse_str(s).ok());
+    let piggybacked_ack = match body_json.as_ref().and_then(|v| v.get("acknowledge")) {
+        Some(ack_val) if !ack_val.is_null() => {
+            Some(super::acknowledge_entries::parse_piggybacked_ack(
+                ack_val,
+                convo_id_from_body,
+                sender_device_from_body,
+                ENDPOINT,
+            )?)
+        }
+        _ => None,
+    };
+
+    let mut known_convo_routing: Option<(String, bool)> = None;
     if let Some(convo_id) = convo_id_from_body {
         let local_convo: Option<(String, bool, Option<String>)> = sqlx::query_as(
             "SELECT kind, is_remote, sequencer_ds FROM chat.conversations WHERE conversation_id = $1"
@@ -132,6 +149,7 @@ async fn send(
         .fetch_optional(pool)
         .await
         .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+        known_convo_routing = local_convo.as_ref().map(|(k, r, _)| (k.clone(), *r));
         let is_local_convo = local_convo.is_some();
 
         if let Some((kind, true, Some(seq_ds))) = &local_convo {
@@ -196,9 +214,22 @@ async fn send(
                     if let Some(obj) = entry.as_object_mut() {
                         obj.remove("$type");
                     }
-                    let response_bytes =
-                        serde_json::to_vec(&entry_read::accepted_send_outcome(entry))
-                            .map_err(|_| ChatFailure::invariant(ENDPOINT))?;
+                    let mut outcome = entry_read::accepted_send_outcome(entry);
+                    if let Some(ref ack) = piggybacked_ack {
+                        let (acked_seq, pruned_count) =
+                            super::acknowledge_entries::execute_piggybacked_ack_standalone(
+                                pool,
+                                actor_did,
+                                ack,
+                                runtime.resolver().map(Arc::as_ref),
+                                ENDPOINT,
+                            )
+                            .await?;
+                        outcome["acknowledgedSeq"] = serde_json::json!(acked_seq);
+                        outcome["prunedCount"] = serde_json::json!(pruned_count);
+                    }
+                    let response_bytes = serde_json::to_vec(&outcome)
+                        .map_err(|_| ChatFailure::invariant(ENDPOINT))?;
                     return context::canonical_json_response(ENDPOINT, 200, response_bytes);
                 }
             }
@@ -354,8 +385,22 @@ async fn send(
                     .as_object_mut()
                     .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?
                     .remove("$type");
-                let response_bytes = serde_json::to_vec(&entry_read::accepted_send_outcome(entry))
-                    .map_err(|_| ChatFailure::invariant(ENDPOINT))?;
+                let mut outcome = entry_read::accepted_send_outcome(entry);
+                if let Some(ref ack) = piggybacked_ack {
+                    let (acked_seq, pruned_count) =
+                        super::acknowledge_entries::execute_piggybacked_ack_standalone(
+                            pool,
+                            actor_did,
+                            ack,
+                            runtime.resolver().map(Arc::as_ref),
+                            ENDPOINT,
+                        )
+                        .await?;
+                    outcome["acknowledgedSeq"] = serde_json::json!(acked_seq);
+                    outcome["prunedCount"] = serde_json::json!(pruned_count);
+                }
+                let response_bytes =
+                    serde_json::to_vec(&outcome).map_err(|_| ChatFailure::invariant(ENDPOINT))?;
                 return context::canonical_json_response(ENDPOINT, 200, response_bytes);
             }
 
@@ -402,6 +447,19 @@ async fn send(
                 .as_object_mut()
                 .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?
                 .remove("$type");
+            if let Some(ref ack) = piggybacked_ack {
+                let (acked_seq, pruned_count) =
+                    super::acknowledge_entries::execute_piggybacked_ack_standalone(
+                        pool,
+                        actor_did,
+                        ack,
+                        runtime.resolver().map(Arc::as_ref),
+                        ENDPOINT,
+                    )
+                    .await?;
+                result["acknowledgedSeq"] = serde_json::json!(acked_seq);
+                result["prunedCount"] = serde_json::json!(pruned_count);
+            }
             let response_bytes =
                 serde_json::to_vec(&result).map_err(|_| ChatFailure::invariant(ENDPOINT))?;
             return context::canonical_json_response(ENDPOINT, 200, response_bytes);
@@ -433,24 +491,58 @@ async fn send(
                 }
                 None => None,
             };
-            let response = context::replay_response(ENDPOINT, &replay)?;
+            let response = if piggybacked_ack.is_none() {
+                Some(context::replay_response(ENDPOINT, &replay)?)
+            } else {
+                None
+            };
+            let replay_status = replay.status();
             tx.commit()
                 .await
                 .map_err(|_| ChatFailure::storage(ENDPOINT))?;
             if let Some(fanout) = group_fanout {
                 runtime.spawn_post_commit_group_entry_fanout(pool, fanout);
             }
+            let actor_did = signed_req
+                .pointer("/body/actorDid")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
             if !pruned {
-                let actor_did = signed_req
-                    .pointer("/body/actorDid")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                deliver_message_entry_to_remote_peers(pool, actor_did, &replay_bytes).await?;
+                deliver_message_entry_to_remote_peers(
+                    pool,
+                    actor_did,
+                    &replay_bytes,
+                    replayed.as_ref(),
+                    known_convo_routing.as_ref().map(|(k, r)| (k.as_str(), *r)),
+                )
+                .await?;
             }
-            Ok(response)
+            if let Some(ref ack) = piggybacked_ack {
+                let (acked_seq, pruned_count) =
+                    super::acknowledge_entries::execute_piggybacked_ack_standalone(
+                        pool,
+                        actor_did,
+                        ack,
+                        runtime.resolver().map(Arc::as_ref),
+                        ENDPOINT,
+                    )
+                    .await?;
+                let mut replay_val = replayed.ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
+                replay_val["acknowledgedSeq"] = serde_json::json!(acked_seq);
+                replay_val["prunedCount"] = serde_json::json!(pruned_count);
+                let out_bytes = serde_json::to_vec(&replay_val)
+                    .map_err(|_| ChatFailure::invariant(ENDPOINT))?;
+                return context::canonical_json_response(ENDPOINT, replay_status, out_bytes);
+            }
+            Ok(response.expect("replay response built when piggybacked_ack is None"))
         }
         PreparedChatAdmission::First(first) => {
             let (authority, scope, completion) = first.into_execution_parts();
+            let scope_actor_did = scope.actor_did().to_owned();
+            let scope_actor_device = scope.actor_device_id();
+            let scope_key_id = scope.actor_key_id().map(str::to_owned);
+            let scope_auth_gen = scope.actor_auth_generation();
+            let scope_pubkey = scope.actor_signing_public_key().map(|k| k.to_vec());
             let (response_bytes, event_position) = message_delivery::send_with_receipt_signer(
                 &mut tx,
                 &authority,
@@ -478,6 +570,39 @@ async fn send(
                 context::operation_prelude_failure(ENDPOINT, e)
             })?;
             let response_value = serde_json::from_slice::<serde_json::Value>(&response_bytes).ok();
+            let piggybacked_outcome = if let Some(ref ack) = piggybacked_ack {
+                let val = response_value
+                    .as_ref()
+                    .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
+                let entry_convo = val["entry"]["conversationId"]
+                    .as_str()
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                    .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
+                let sequenced_seq = val["entry"]["seq"]
+                    .as_i64()
+                    .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
+                if ack.conversation_id != entry_convo || ack.actor_device_id != scope_actor_device {
+                    return Err(ChatFailure::protocol(
+                        ENDPOINT,
+                        ChatProtocolErrorCode::InvalidRequest,
+                    ));
+                }
+                Some(
+                    super::acknowledge_entries::apply_piggybacked_ack_in_local_send_tx(
+                        &mut tx,
+                        &scope_actor_did,
+                        scope_key_id.as_deref(),
+                        scope_auth_gen,
+                        scope_pubkey.as_deref(),
+                        ack,
+                        sequenced_seq,
+                        ENDPOINT,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
             let group_fanout = match &response_value {
                 Some(val) => {
                     crate::federation::group_fanout::prepare_group_entry_fanout(&mut tx, val)
@@ -509,8 +634,19 @@ async fn send(
                 pool,
                 authority.subject().as_str(),
                 &response_bytes,
+                response_value.as_ref(),
+                known_convo_routing.as_ref().map(|(k, r)| (k.as_str(), *r)),
             )
             .await?;
+
+            if let Some((acked_seq, pruned_count)) = piggybacked_outcome {
+                let mut out_val = response_value.ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
+                out_val["acknowledgedSeq"] = serde_json::json!(acked_seq);
+                out_val["prunedCount"] = serde_json::json!(pruned_count);
+                let out_bytes =
+                    serde_json::to_vec(&out_val).map_err(|_| ChatFailure::invariant(ENDPOINT))?;
+                return context::canonical_json_response(ENDPOINT, 200, out_bytes);
+            }
 
             context::canonical_json_response(ENDPOINT, 200, response_bytes)
         }
@@ -521,9 +657,21 @@ async fn deliver_message_entry_to_remote_peers(
     pool: &DbPool,
     actor_did: &str,
     response_bytes: &[u8],
+    parsed_response: Option<&serde_json::Value>,
+    known_routing: Option<(&str, bool)>,
 ) -> Result<(), ChatFailure> {
-    let response: serde_json::Value =
-        serde_json::from_slice(response_bytes).map_err(|_| ChatFailure::invariant(ENDPOINT))?;
+    if matches!(known_routing, Some(("group", false))) {
+        return Ok(());
+    }
+    let owned_response;
+    let response = match parsed_response {
+        Some(val) => val,
+        None => {
+            owned_response = serde_json::from_slice::<serde_json::Value>(response_bytes)
+                .map_err(|_| ChatFailure::invariant(ENDPOINT))?;
+            &owned_response
+        }
+    };
     let entry = response
         .get("entry")
         .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
@@ -535,16 +683,21 @@ async fn deliver_message_entry_to_remote_peers(
         .as_str()
         .and_then(|value| uuid::Uuid::parse_str(value).ok())
         .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
-    let conversation_routing: Option<(String, bool)> =
-        sqlx::query_as("SELECT kind, is_remote FROM chat.conversations WHERE conversation_id = $1")
+    let owned_routing: Option<(String, bool)>;
+    let routing = match known_routing {
+        Some(r) => Some(r),
+        None => {
+            owned_routing = sqlx::query_as(
+                "SELECT kind, is_remote FROM chat.conversations WHERE conversation_id = $1",
+            )
             .bind(convo_id)
             .fetch_optional(pool)
             .await
             .map_err(|_| ChatFailure::storage(ENDPOINT))?;
-    match conversation_routing
-        .as_ref()
-        .map(|(kind, remote)| (kind.as_str(), *remote))
-    {
+            owned_routing.as_ref().map(|(k, r)| (k.as_str(), *r))
+        }
+    };
+    match routing {
         // Only the local sequencer enqueues ordinary group delivery. Apply the
         // same authority rule to completed replay before reporting success.
         Some(("group", false)) => return Ok(()),

@@ -68,13 +68,7 @@ async fn middleware_with_document(did_doc: DidDocument) -> AuthMiddleware {
     let middleware = AuthMiddleware::with_config(300, 100, 60).with_test_service_did(MLS_DID);
     middleware
         .did_cache
-        .insert(
-            did_doc.id.clone(),
-            CachedDidDoc {
-                doc: did_doc,
-                cached_at: Utc::now(),
-            },
-        )
+        .insert(did_doc.id.clone(), CachedDidDoc::new(did_doc, Utc::now()))
         .await;
     middleware
 }
@@ -94,13 +88,7 @@ async fn middleware_with_dynamic_service_did(
     );
     middleware
         .did_cache
-        .insert(
-            did_doc.id.clone(),
-            CachedDidDoc {
-                doc: did_doc,
-                cached_at: Utc::now(),
-            },
-        )
+        .insert(did_doc.id.clone(), CachedDidDoc::new(did_doc, Utc::now()))
         .await;
     middleware
 }

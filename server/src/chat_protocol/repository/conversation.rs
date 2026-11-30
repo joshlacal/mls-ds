@@ -121,64 +121,98 @@ async fn read_conversation_state_in_transaction(
             .await
             .map_err(map_authority_error)?;
 
-        let source = super::inventory::load_conversation_state_source(
+        return read_local_conversation_state_with_authority(
             transaction,
+            authority,
             conversation_id,
-            &requester_did,
+            deletions_after,
         )
-        .await
-        .map_err(map_inventory_error)?;
-        let mut state = conversation_state_view(&source).map_err(|error| {
-            tracing::error!(class = ?error.kind(), "conversation state projection failed");
-            ConversationStateReadError::Invariant
-        })?;
-        attach_labyrinth_heads(transaction, &mut state.participants)
-            .await
-            .map_err(|_| ConversationStateReadError::Storage)?;
-        let established = includes_pending_requests(authority.relationship());
-        let (pending_leave_requests, pending_reset_requests) = if established {
-            load_pending_requests(transaction, conversation_id).await?
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let pending_leaf_recovery_requests =
-            recovery::load_pending_leaf_recoveries(transaction, &authority).await?;
-        // Deletion evidence is current-member material, leaf or not: a fresh device of a
-        // member DID needs it to hide restored history it can never read entries for.
-        let (account_deletions, deletions_cursor) = if established {
-            load_account_deletion_page(transaction, conversation_id, deletions_after).await?
-        } else {
-            (Vec::new(), None)
-        };
-
-        return conversation_state_response(
-            catbird_server::blue_catbird::chat::get_conversation_state::Output {
-                account_deletions,
-                deletions_cursor,
-                pending_leave_requests,
-                pending_leaf_recovery_requests: Some(pending_leaf_recovery_requests),
-                pending_reset_requests,
-                state,
-            },
-        );
+        .await;
     }
 
-    let Some((row_device_id, member)) = transport_home_reader(
+    read_transport_home_conversation_state_in_tx(
+        transaction,
+        &requester_did,
+        requester_device_id,
+        conversation_id,
+        deletions_after,
+    )
+    .await?
+    .ok_or(ConversationStateReadError::ConversationNotFound)
+}
+
+pub(super) async fn read_local_conversation_state_with_authority(
+    transaction: &mut Transaction<'_, Postgres>,
+    authority: super::super::read_authority::ConversationStateReadAuthority,
+    conversation_id: Uuid,
+    deletions_after: Option<i64>,
+) -> Result<CanonicalConversationStateResponse, ConversationStateReadError> {
+    let requester_did = authority.user_did().to_owned();
+    let source = super::inventory::load_conversation_state_source(
         transaction,
         conversation_id,
         &requester_did,
+    )
+    .await
+    .map_err(map_inventory_error)?;
+    let mut state = conversation_state_view(&source).map_err(|error| {
+        tracing::error!(class = ?error.kind(), "conversation state projection failed");
+        ConversationStateReadError::Invariant
+    })?;
+    attach_labyrinth_heads(transaction, &mut state.participants)
+        .await
+        .map_err(|_| ConversationStateReadError::Storage)?;
+    let established = includes_pending_requests(authority.relationship());
+    let (pending_leave_requests, pending_reset_requests) = if established {
+        load_pending_requests(transaction, conversation_id).await?
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let pending_leaf_recovery_requests =
+        recovery::load_pending_leaf_recoveries(transaction, &authority).await?;
+    // Deletion evidence is current-member material, leaf or not: a fresh device of a
+    // member DID needs it to hide restored history it can never read entries for.
+    let (account_deletions, deletions_cursor) = if established {
+        load_account_deletion_page(transaction, conversation_id, deletions_after).await?
+    } else {
+        (Vec::new(), None)
+    };
+
+    conversation_state_response(
+        catbird_server::blue_catbird::chat::get_conversation_state::Output {
+            account_deletions,
+            deletions_cursor,
+            pending_leave_requests,
+            pending_leaf_recovery_requests: Some(pending_leaf_recovery_requests),
+            pending_reset_requests,
+            state,
+        },
+    )
+}
+
+pub(super) async fn read_transport_home_conversation_state_in_tx(
+    transaction: &mut Transaction<'_, Postgres>,
+    requester_did: &str,
+    requester_device_id: Uuid,
+    conversation_id: Uuid,
+    deletions_after: Option<i64>,
+) -> Result<Option<CanonicalConversationStateResponse>, ConversationStateReadError> {
+    let Some((row_device_id, member)) = transport_home_reader(
+        transaction,
+        conversation_id,
+        requester_did,
         requester_device_id,
     )
     .await
     .map_err(|_| ConversationStateReadError::Storage)?
     else {
-        return Err(ConversationStateReadError::ConversationNotFound);
+        return Ok(None);
     };
 
     let (_delivery_id, source) = super::inventory::load_remote_transport_conversation_source(
         transaction,
         conversation_id,
-        &requester_did,
+        requester_did,
         row_device_id,
     )
     .await
@@ -210,6 +244,7 @@ async fn read_conversation_state_in_transaction(
             state,
         },
     )
+    .map(Some)
 }
 
 /// At a C33 transport home, the recipient inbox row whose state `did`'s `device_id` reads,

@@ -1080,6 +1080,16 @@ struct SigningTranscript {
     request_digest: [u8; 32],
 }
 
+impl SigningTranscript {
+    fn clone_for_verified_cache(&self) -> Self {
+        Self {
+            canonical_projection: self.canonical_projection.clone(),
+            bytes: self.bytes.clone(),
+            request_digest: self.request_digest,
+        }
+    }
+}
+
 fn transcript_for(
     kind: SignedMutationKind,
     body: &BTreeMap<String, DagValue>,
@@ -1178,6 +1188,16 @@ pub struct CanonicalSignedMutation {
 }
 
 impl CanonicalSignedMutation {
+    fn clone_for_verified_cache(&self) -> Self {
+        Self {
+            kind: self.kind,
+            body: self.body.clone(),
+            signature: self.signature,
+            transcript: self.transcript.clone_for_verified_cache(),
+            accepted_wrapper_bytes: self.accepted_wrapper_bytes.clone(),
+        }
+    }
+
     pub fn kind(&self) -> SignedMutationKind {
         self.kind
     }
@@ -1706,6 +1726,35 @@ pub fn decode_and_verify_signed_mutation(
     raw_json: &[u8],
     historical_public_key: &[u8],
 ) -> Result<VerifiedSignedMutation, AuthPrimitiveError> {
+    static VERIFIED_MUTATION_CACHE: std::sync::LazyLock<
+        std::sync::RwLock<std::collections::HashMap<([u8; 32], [u8; 32]), VerifiedSignedMutation>>,
+    > = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+
+    if let Ok(pk) = <[u8; 32]>::try_from(historical_public_key) {
+        let raw_hash: [u8; 32] = Sha256::digest(raw_json).into();
+        let key = (raw_hash, pk);
+        if let Some(cached) = VERIFIED_MUTATION_CACHE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .map(VerifiedSignedMutation::clone_for_verified_cache)
+        {
+            return Ok(cached);
+        }
+        let verified = verify_signed_mutation(
+            decode_canonical_signed_mutation(raw_json)?,
+            historical_public_key,
+        )?;
+        let mut guard = VERIFIED_MUTATION_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 4_096 {
+            guard.clear();
+        }
+        guard.insert(key, verified.clone_for_verified_cache());
+        return Ok(verified);
+    }
+
     verify_signed_mutation(
         decode_canonical_signed_mutation(raw_json)?,
         historical_public_key,
@@ -1713,6 +1762,12 @@ pub fn decode_and_verify_signed_mutation(
 }
 
 impl VerifiedSignedMutation {
+    fn clone_for_verified_cache(&self) -> Self {
+        Self {
+            canonical: self.canonical.clone_for_verified_cache(),
+            historical_public_key: self.historical_public_key,
+        }
+    }
     pub(crate) fn historical_public_key(&self) -> &[u8; 32] {
         &self.historical_public_key
     }
@@ -3108,6 +3163,14 @@ pub struct CanonicalControlFingerprint {
 }
 
 impl CanonicalControlFingerprint {
+    fn clone_for_verified_cache(&self) -> Self {
+        Self {
+            kind: self.kind,
+            canonical_projection: self.canonical_projection.clone(),
+            fingerprint: self.fingerprint,
+        }
+    }
+
     pub fn kind(&self) -> ControlEntryKind {
         self.kind
     }
@@ -3267,6 +3330,21 @@ pub struct VerifiedControlEntry {
     server_fields: BTreeMap<String, DagValue>,
     fingerprint: CanonicalControlFingerprint,
     mutation: VerifiedSignedMutation,
+}
+
+impl VerifiedControlEntry {
+    fn clone_for_verified_cache(&self) -> Self {
+        Self {
+            kind: self.kind,
+            entry_id: self.entry_id.clone(),
+            conversation_id: self.conversation_id.clone(),
+            seq: self.seq,
+            received_at: self.received_at.clone(),
+            server_fields: self.server_fields.clone(),
+            fingerprint: self.fingerprint.clone_for_verified_cache(),
+            mutation: self.mutation.clone_for_verified_cache(),
+        }
+    }
 }
 
 /// The two public encodings of one verified control row. Construction is
@@ -3863,6 +3941,24 @@ pub fn decode_and_verify_control_entry(
     raw_json: &[u8],
     historical_public_key: &[u8],
 ) -> Result<VerifiedControlEntry, AuthPrimitiveError> {
+    static VERIFIED_CONTROL_ENTRY_CACHE: std::sync::LazyLock<
+        std::sync::RwLock<std::collections::HashMap<([u8; 32], [u8; 32]), VerifiedControlEntry>>,
+    > = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+
+    let cache_key = <[u8; 32]>::try_from(historical_public_key)
+        .ok()
+        .map(|pk| (<[u8; 32]>::from(Sha256::digest(raw_json)), pk));
+    if let Some(key) = cache_key {
+        if let Some(cached) = VERIFIED_CONTROL_ENTRY_CACHE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .map(VerifiedControlEntry::clone_for_verified_cache)
+        {
+            return Ok(cached);
+        }
+    }
+
     let (kind, mut row, canonical) = decode_control_row(raw_json)?;
     let entry_id = take_uuid(&mut row, "entryId")?;
     let conversation_id = take_uuid(&mut row, "conversationId")?;
@@ -3885,7 +3981,7 @@ pub fn decode_and_verify_control_entry(
     if !row.is_empty() {
         return Err(AuthPrimitiveError::invalid("extra control row fields"));
     }
-    finish_verified_control_entry(
+    let verified = finish_verified_control_entry(
         kind,
         entry_id,
         conversation_id,
@@ -3896,7 +3992,17 @@ pub fn decode_and_verify_control_entry(
             fields: server_fields,
         },
         mutation,
-    )
+    )?;
+    if let Some(key) = cache_key {
+        let mut guard = VERIFIED_CONTROL_ENTRY_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 4_096 {
+            guard.clear();
+        }
+        guard.insert(key, verified.clone_for_verified_cache());
+    }
+    Ok(verified)
 }
 
 /// Re-pair a decoded persisted public control row with the separately retained
@@ -3909,6 +4015,44 @@ pub fn rebind_persisted_control_entry(
     raw_signed_wrapper: &[u8],
     historical_public_key: &[u8],
 ) -> Result<VerifiedControlEntry, AuthPrimitiveError> {
+    static REBOUND_CONTROL_ENTRY_CACHE: std::sync::LazyLock<
+        std::sync::RwLock<std::collections::HashMap<[u8; 32], VerifiedControlEntry>>,
+    > = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+
+    let cache_key = if historical_public_key.len() == 32 {
+        let mut h = Sha256::new();
+        h.update(b"CATBIRD-REBOUND-CONTROL-ENTRY-V1\0");
+        h.update(entry.entry_id.as_bytes());
+        h.update(entry.conversation_id.as_bytes());
+        h.update(entry.seq.to_be_bytes());
+        h.update((entry.received_at.as_str().len() as u32).to_be_bytes());
+        h.update(entry.received_at.as_str().as_bytes());
+        h.update((entry.outer_control_projection().len() as u64).to_be_bytes());
+        h.update(entry.outer_control_projection());
+        h.update(entry.outer_control_fingerprint());
+        h.update((entry.mutation.canonical_projection().len() as u64).to_be_bytes());
+        h.update(entry.mutation.canonical_projection());
+        h.update(entry.mutation.signature());
+        h.update(entry.mutation.historical_public_key());
+        h.update((raw_signed_wrapper.len() as u64).to_be_bytes());
+        h.update(raw_signed_wrapper);
+        h.update(historical_public_key);
+        Some(<[u8; 32]>::from(h.finalize()))
+    } else {
+        None
+    };
+
+    if let Some(key) = cache_key {
+        if let Some(cached) = REBOUND_CONTROL_ENTRY_CACHE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .map(VerifiedControlEntry::clone_for_verified_cache)
+        {
+            return Ok(cached);
+        }
+    }
+
     let canonical = decode_historical_signed_mutation(raw_signed_wrapper)?;
     let mutation = verify_signed_mutation(canonical, historical_public_key)?;
     let original = entry.mutation();
@@ -3954,6 +4098,15 @@ pub fn rebind_persisted_control_entry(
         return Err(AuthPrimitiveError::invalid(
             "persisted control outer-row splice",
         ));
+    }
+    if let Some(key) = cache_key {
+        let mut guard = REBOUND_CONTROL_ENTRY_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 4_096 {
+            guard.clear();
+        }
+        guard.insert(key, rebuilt.clone_for_verified_cache());
     }
     Ok(rebuilt)
 }

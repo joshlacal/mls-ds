@@ -601,34 +601,40 @@ pub(crate) async fn send_with_receipt_signer<T: PublicTransport>(
     i13_signer: Option<&crate::federation::receipt::I13ReceiptSigner>,
 ) -> Result<(Vec<u8>, Option<i64>), MessageDeliveryError> {
     let mutation = verified_mutation(&authority, &scope)?;
-    let projection = match mutation.projection() {
-        transcript::VerifiedMutationProjection::ApplicationSend(p) => p,
-        _ => return Err(MessageDeliveryError::Invariant),
-    };
-    let expected = coordinate(projection.prior())?;
-    let head = lock_head(tx, expected).await?;
-    require_current_leaf(tx, head.coordinate, &scope).await?;
-    // A replica cannot allocate an authoritative group sequence. Its ordinary
-    // federation outbox is intentionally disabled, so fail before any append.
-    if head.kind == "group" && head.is_remote {
-        return Err(MessageDeliveryError::NotAuthorized);
-    }
-    require_locked_application_audience(tx, head.coordinate, head.next_seq, scope).await?;
-    require_recipient_ready(tx, head.coordinate, &scope, &head).await?;
-    require_relationship_policy(tx, scope, head.coordinate, relationship_authority).await?;
-    let message_id = Uuid::from_bytes(*projection.message_id().as_bytes());
-    validate_application_message(&projection)?;
     let actor_signing_public_key = scope
         .actor_signing_public_key()
         .ok_or(MessageDeliveryError::Invariant)?;
-    let archive = validate_artifacts(
-        &projection,
-        expected,
-        message_id,
-        scope.actor_did(),
-        scope.actor_device_id(),
-        actor_signing_public_key,
-    )?;
+    let (expected, message_id, send_counter, archive) = {
+        let projection = match mutation.projection() {
+            transcript::VerifiedMutationProjection::ApplicationSend(p) => p,
+            _ => return Err(MessageDeliveryError::Invariant),
+        };
+        let expected = coordinate(projection.prior())?;
+        let head = lock_head(tx, expected).await?;
+        require_current_leaf(tx, head.coordinate, &scope).await?;
+        // A replica cannot allocate an authoritative group sequence. Its ordinary
+        // federation outbox is intentionally disabled, so fail before any append.
+        if head.kind == "group" && head.is_remote {
+            return Err(MessageDeliveryError::NotAuthorized);
+        }
+        require_locked_application_audience(tx, head.coordinate, head.next_seq, scope).await?;
+        require_recipient_ready(tx, head.coordinate, &scope, &head).await?;
+        require_relationship_policy(tx, scope, head.coordinate, relationship_authority).await?;
+        let message_id = Uuid::from_bytes(*projection.message_id().as_bytes());
+        validate_application_message(&projection)?;
+        let send_counter = i64::try_from(projection.send_counter())
+            .map_err(|_| MessageDeliveryError::Invariant)?;
+        let archive = validate_artifacts(
+            &projection,
+            expected,
+            message_id,
+            scope.actor_did(),
+            scope.actor_device_id(),
+            actor_signing_public_key,
+        )?;
+        (expected, message_id, send_counter, (head, archive))
+    };
+    let (head, archive) = archive;
     let minted_entry_uuid = crate::sim_hooks::mint_entry_uuid_v4(
         b"chat.sendMessage",
         &[
@@ -644,7 +650,7 @@ pub(crate) async fn send_with_receipt_signer<T: PublicTransport>(
     let entry_id_text = entry_id.as_str().to_owned();
     let conversation_id_text = conversation_id.as_str().to_owned();
     let entry = transcript::build_verified_application_entry(
-        verified_mutation(&authority, &scope)?,
+        mutation,
         entry_id,
         conversation_id,
         head.next_seq,
@@ -750,8 +756,7 @@ pub(crate) async fn send_with_receipt_signer<T: PublicTransport>(
             signing_transcript_bytes: entry.mutation().transcript_bytes().to_vec(),
             outcome_bytes: response_bytes.clone(),
             epoch: expected.epoch,
-            send_counter: i64::try_from(projection.send_counter())
-                .map_err(|_| MessageDeliveryError::Invariant)?,
+            send_counter,
         },
         delivery::ApplicationSendDisposition::Accept,
     )
@@ -835,9 +840,12 @@ fn admit_typing(
     let rate_key = (conversation_id, actor_did.to_owned(), actor_device_id);
     let guard = TYPING_LAST.get_or_init(|| Mutex::new(HashMap::new()));
     let mut values = guard.lock().map_err(|_| MessageDeliveryError::Invariant)?;
-    values.retain(|_, (_, sent_at)| now.signed_duration_since(*sent_at) < Duration::minutes(10));
+    if values.len() >= 1024 {
+        values
+            .retain(|_, (_, sent_at)| now.signed_duration_since(*sent_at) < Duration::minutes(10));
+    }
     if let Some((previous, sent_at)) = values.get(&key) {
-        if *previous != state {
+        if *previous != state && now.signed_duration_since(*sent_at) < Duration::minutes(10) {
             return Err(MessageDeliveryError::IdempotencyConflict);
         }
         if *previous == state && now.signed_duration_since(*sent_at) < Duration::seconds(1) {
@@ -848,7 +856,9 @@ fn admit_typing(
     let mut rates = rate_guard
         .lock()
         .map_err(|_| MessageDeliveryError::Invariant)?;
-    rates.retain(|_, sent_at| now.signed_duration_since(*sent_at) < Duration::minutes(10));
+    if rates.len() >= 1024 {
+        rates.retain(|_, sent_at| now.signed_duration_since(*sent_at) < Duration::minutes(10));
+    }
     if let Some(sent_at) = rates.get(&rate_key) {
         if now.signed_duration_since(*sent_at) < Duration::milliseconds(250) {
             return Err(MessageDeliveryError::RateLimited);

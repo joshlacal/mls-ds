@@ -1822,4 +1822,27 @@ async fn deletion_inventory_pages_past_one_hundred_entries_without_omission() {
     }
     assert_eq!(seqs.len(), 101);
     assert!(seqs.windows(2).all(|s| s[0] < s[1]));
+
+    // WP-2 regression: `getEntries?includeState=true` WITHOUT `deletionsAfter` must default
+    // `deletionsAfter` to `0` rather than failing `getEntries` with HTTP 400 when >100
+    // `accountDeletions` exist, returning page 1 (100 items) + `deletionsCursor`.
+    let wp2_query = format!(
+        "actorDeviceId={}&conversationId={cid}&afterSeq=0&limit=50&includeState=true",
+        reader.device_id
+    );
+    let (wp2_status, wp2_page) = http::send(
+        s.router.clone(),
+        http::unsigned_get_request(&reader, "blue.catbird.chat.getEntries", &wp2_query),
+    )
+    .await;
+    assert_eq!(wp2_status, StatusCode::OK, "WP-2 getEntries: {wp2_page}");
+    let inline_deletions = wp2_page["conversationState"]["accountDeletions"]
+        .as_array()
+        .expect("WP-2 inline conversationState.accountDeletions");
+    assert_eq!(inline_deletions.len(), 100);
+    assert_eq!(
+        wp2_page["conversationState"]["deletionsCursor"].as_i64(),
+        Some(seqs[99]),
+        "WP-2 inline conversationState must expose deletionsCursor for >100 deletions"
+    );
 }

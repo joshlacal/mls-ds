@@ -817,12 +817,9 @@ pub(crate) async fn authorize_conversation_state(
 ) -> Result<ConversationStateReadAuthority, ReadAuthorityError> {
     assert_same_transaction(tx, device.txid()).await?;
 
-    let locked_at: DateTime<Utc> =
-        sqlx::query_scalar("SELECT date_trunc('milliseconds', $1::timestamptz)")
-            .bind(crate::sim_hooks::current_utc())
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(|_| ReadAuthorityError::Storage)?;
+    let now = crate::sim_hooks::current_utc();
+    let locked_at =
+        now - chrono::Duration::nanoseconds(i64::from(now.timestamp_subsec_nanos() % 1_000_000));
     let locked = match hydrate_locked_conversation_state(tx, conversation_id, locked_at).await {
         Ok(l) => l,
         Err(e) => {
@@ -834,6 +831,38 @@ pub(crate) async fn authorize_conversation_state(
         }
     };
 
+    authorize_conversation_state_with_locked(tx, device, locked, conversation_id).await
+}
+
+/// Convert an already-verified [`EntryReadAuthority`] into a [`ConversationStateReadAuthority`]
+/// inside the same transaction without re-hydrating the conversation state (`WP-2`).
+/// Returns `Ok(None)` when a historical closed-interval reader is entitled to historical
+/// entries only and not current conversation state.
+pub(in crate::chat_protocol) async fn into_conversation_state_authority_from_entries(
+    tx: &mut Transaction<'_, Postgres>,
+    entry_authority: EntryReadAuthority,
+    conversation_id: Uuid,
+) -> Result<Option<ConversationStateReadAuthority>, ReadAuthorityError> {
+    let EntryConversationReadAuthority {
+        device,
+        _conversation: locked,
+    } = entry_authority.conversation;
+    assert_same_transaction(tx, device.txid()).await?;
+    match authorize_conversation_state_with_locked(tx, device, locked, conversation_id).await {
+        Ok(auth) => Ok(Some(auth)),
+        Err(
+            ReadAuthorityError::NotEntitled | ReadAuthorityError::AccessOutsideMembershipInterval,
+        ) => Ok(None),
+        Err(other) => Err(other),
+    }
+}
+
+async fn authorize_conversation_state_with_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    device: LockedReadDeviceAuthority,
+    locked: LockedConversationStateGuard,
+    conversation_id: Uuid,
+) -> Result<ConversationStateReadAuthority, ReadAuthorityError> {
     let graph_digest = *locked.locked_graph_digest();
     let arm = match classify_current_relationship(
         device.user_did(),
@@ -1407,12 +1436,9 @@ pub(crate) async fn authorize_entries(
     conversation_id: Uuid,
 ) -> Result<EntryReadAuthority, ReadAuthorityError> {
     assert_same_transaction(tx, device.txid()).await?;
-    let locked_at: DateTime<Utc> =
-        sqlx::query_scalar("SELECT date_trunc('milliseconds', $1::timestamptz)")
-            .bind(crate::sim_hooks::current_utc())
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(|_| ReadAuthorityError::Storage)?;
+    let now = crate::sim_hooks::current_utc();
+    let locked_at =
+        now - chrono::Duration::nanoseconds(i64::from(now.timestamp_subsec_nanos() % 1_000_000));
     let locked = hydrate_locked_conversation_state(tx, conversation_id, locked_at)
         .await
         .map_err(map_hydration_error)?;
@@ -2053,12 +2079,9 @@ pub(crate) async fn inventory_authorities(
     let mut authorities: Vec<ConversationInventoryAuthority> = Vec::new();
     for conversation_id in candidates {
         // Conversation head lock, ascending UUID byte order.
-        let locked_at: DateTime<Utc> =
-            sqlx::query_scalar("SELECT date_trunc('milliseconds', $1::timestamptz)")
-                .bind(crate::sim_hooks::current_utc())
-                .fetch_one(&mut **tx)
-                .await
-                .map_err(|_| ReadAuthorityError::Storage)?;
+        let now = crate::sim_hooks::current_utc();
+        let locked_at = now
+            - chrono::Duration::nanoseconds(i64::from(now.timestamp_subsec_nanos() % 1_000_000));
         let locked = hydrate_locked_conversation_state(tx, conversation_id, locked_at)
             .await
             .map_err(map_hydration_error)?;
