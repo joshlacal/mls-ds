@@ -52,6 +52,12 @@ async fn get_entries(
     )
     .await?;
 
+    let effective_deletions_after = if include_state {
+        deletions_after.or(Some(0))
+    } else {
+        deletions_after
+    };
+
     let pre_relayed_state_bytes = if include_state {
         if let Ok(device_id) = Uuid::parse_str(&actor_device_id) {
             crate::federation::group_relay::try_relay_group_state_page(
@@ -59,7 +65,7 @@ async fn get_entries(
                 &subject,
                 device_id,
                 conversation_id,
-                deletions_after,
+                effective_deletions_after,
             )
             .await
             .ok()
@@ -78,7 +84,7 @@ async fn get_entries(
         after_seq,
         limit,
         include_state,
-        deletions_after,
+        effective_deletions_after,
         pre_relayed_state_bytes,
     )
     .await

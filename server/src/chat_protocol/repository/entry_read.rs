@@ -497,16 +497,14 @@ async fn read_entries_in_transaction(
                         transaction,
                         state_auth,
                         conversation_id,
-                        deletions_after,
+                        deletions_after.or(Some(0)),
                     )
                     .await
                     {
                         Ok(resp) => Some(raw_value_from_bytes(resp.into_response_bytes())?),
-                        Err(super::conversation::ConversationStateReadError::PaginationRequired) => {
-                            return Err(EntryReadFacadeError::InvalidRequest);
-                        }
                         Err(
-                            super::conversation::ConversationStateReadError::NotEntitled
+                            super::conversation::ConversationStateReadError::PaginationRequired
+                            | super::conversation::ConversationStateReadError::NotEntitled
                             | super::conversation::ConversationStateReadError::AccessOutsideMembershipInterval,
                         ) => None,
                         Err(_) => return Err(EntryReadFacadeError::Storage),
@@ -655,7 +653,7 @@ async fn read_entries_in_transaction(
                 transaction,
                 state_auth,
                 conversation_id,
-                deletions_after,
+                deletions_after.or(Some(0)),
             )
             .await
             .ok()
