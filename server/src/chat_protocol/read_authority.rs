@@ -1430,23 +1430,23 @@ async fn load_control_recipient_fence(
 /// Reset, through the activation that closed it). Current state, historical
 /// application ciphertext, same-DID sibling participation, and Replace-only
 /// intervals cannot mint this finite capability.
-pub(crate) async fn authorize_entries(
+pub(in crate::chat_protocol) async fn lock_entry_membership_scope(
     tx: &mut Transaction<'_, Postgres>,
-    device: LockedReadDeviceAuthority,
+    user_did: &str,
+    device_id: Uuid,
     conversation_id: Uuid,
-) -> Result<EntryReadAuthority, ReadAuthorityError> {
-    assert_same_transaction(tx, device.txid()).await?;
+) -> Result<(LockedConversationStateGuard, Option<(u64, u64)>), ReadAuthorityError> {
     let now = crate::sim_hooks::current_utc();
     let locked_at =
         now - chrono::Duration::nanoseconds(i64::from(now.timestamp_subsec_nanos() % 1_000_000));
     let locked = hydrate_locked_conversation_state(tx, conversation_id, locked_at)
         .await
         .map_err(map_hydration_error)?;
-    let facts = exact_device_interval_facts(device.user_did(), device.device_id(), locked.state())?;
+    let facts = exact_device_interval_facts(user_did, device_id, locked.state())?;
     let terminal_control_interval = if facts.open.is_some() {
         // Preserve the current-open row witnesses required by the old gate.
-        load_participant_period_id(tx, conversation_id, device.user_did()).await?;
-        load_leaf_period_id(tx, conversation_id, device.user_did(), device.device_id()).await?;
+        load_participant_period_id(tx, conversation_id, user_did).await?;
+        load_leaf_period_id(tx, conversation_id, user_did, device_id).await?;
         locked
             .locked_snapshot_digest()
             .ok_or(ReadAuthorityError::Invariant)?;
@@ -1464,6 +1464,18 @@ pub(crate) async fn authorize_entries(
     } else {
         return Err(ReadAuthorityError::NotEntitled);
     };
+    Ok((locked, terminal_control_interval))
+}
+
+pub(crate) async fn authorize_entries(
+    tx: &mut Transaction<'_, Postgres>,
+    device: LockedReadDeviceAuthority,
+    conversation_id: Uuid,
+) -> Result<EntryReadAuthority, ReadAuthorityError> {
+    assert_same_transaction(tx, device.txid()).await?;
+    let (locked, terminal_control_interval) =
+        lock_entry_membership_scope(tx, device.user_did(), device.device_id(), conversation_id)
+            .await?;
     let state = EntryConversationReadAuthority {
         device,
         _conversation: locked,

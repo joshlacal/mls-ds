@@ -6604,6 +6604,31 @@ async fn post_reset_old_exact_device_reads_zero_leaf_current_state_only() {
 }
 
 #[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn subscription_inline_rooms_require_a_current_exact_leaf_after_reset() {
+    let fixture = executor_seed::private_genuine_reset_graph().await;
+    let rooms = [fixture.graph.conversation_id];
+    let mut tx = fixture.pool.begin().await.unwrap();
+    let old_rooms = subscription::current_inline_rooms(
+        &mut tx,
+        &fixture.old.did,
+        fixture.old.device_id,
+        &rooms,
+    )
+    .await;
+    assert!(old_rooms.is_empty());
+    let current_rooms = subscription::current_inline_rooms(
+        &mut tx,
+        &fixture.graph.creator_did,
+        fixture.graph.creator_device_id,
+        &rooms,
+    )
+    .await;
+    assert_eq!(current_rooms, rooms);
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
 #[ignore = "requires the dedicated gate database seeded with the B-read fixture corpus"]
 async fn unrelated_terminal_requester_is_not_entitled() {
     let fixture = executor_seed::private_genuine_terminal_close_graph().await;

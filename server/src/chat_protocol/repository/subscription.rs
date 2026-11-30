@@ -1,8 +1,8 @@
 // Durable clean-chat subscription reads.
 //
 // `chat.events` is the only durable source. `chat.event_recipients` freezes
-// entitlement for an exact device, so this reader never rediscovers a current
-// conversation membership and cannot accidentally broaden a historical event.
+// entitlement to the lean notification for an exact device. Optional inline
+// entries additionally require current entry-read authority.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use catbird_server::blue_catbird::chat::{
@@ -26,12 +26,15 @@ use crate::{
 const MAX_BATCH: i64 = 256;
 const INLINE_MESSAGE_ENTRY_MAX_BYTES: usize = 32 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct VisibleEvent {
     pub(crate) event_position: i64,
     pub(crate) payload: ProtocolEventPayload,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) entry_was_pruned: bool,
+    // Only used to verify an existing cursor issued while the entry was visible.
+    // This projection must never be part of the outgoing message.
+    previous_inline_projection: Option<Box<ProtocolEventPayload>>,
 }
 
 /// Freeze the durable replay boundary after the ticket/device/protocol locks
@@ -128,26 +131,58 @@ pub(crate) async fn visible_events(
                 payload,
                 created_at: row.try_get("created_at")?,
                 entry_was_pruned: false,
+                previous_inline_projection: None,
             })
         })
         .collect::<Result<_, TicketRepositoryError>>()?;
 
-    hydrate_inline_message_entries(transaction, &mut events).await?;
+    hydrate_inline_message_entries(transaction, ticket, &mut events).await?;
     Ok(events)
+}
+
+pub(super) async fn current_inline_rooms(
+    transaction: &mut Transaction<'_, Postgres>,
+    user_did: &str,
+    device_id: uuid::Uuid,
+    conversations: &[uuid::Uuid],
+) -> Vec<uuid::Uuid> {
+    // Acquire conversation locks once per room in a stable order. Keep delivering
+    // the notification if the optional current-membership proof is unavailable.
+    let mut current_rooms = conversations.to_vec();
+    current_rooms.sort_unstable();
+    current_rooms.dedup();
+    let mut open_rooms = Vec::new();
+    for room in current_rooms {
+        if let Ok((_, None)) = crate::chat_protocol::read_authority::lock_entry_membership_scope(
+            transaction,
+            user_did,
+            device_id,
+            room,
+        )
+        .await
+        {
+            open_rooms.push(room);
+        }
+    }
+
+    open_rooms
 }
 
 async fn hydrate_inline_message_entries(
     transaction: &mut Transaction<'_, Postgres>,
+    ticket: &ConsumedTicket,
     events: &mut [VisibleEvent],
 ) -> Result<(), TicketRepositoryError> {
     let mut conv_ids = Vec::new();
     let mut seqs = Vec::new();
+    let mut positions = Vec::new();
     let mut indices = Vec::new();
     for (idx, ev) in events.iter().enumerate() {
         if let ProtocolEventPayload::MessageAvailableEvent(msg) = &ev.payload {
             if let Ok(conv_uuid) = uuid::Uuid::parse_str(msg.conversation_id.as_ref()) {
                 conv_ids.push(conv_uuid);
                 seqs.push(msg.seq);
+                positions.push(ev.event_position);
                 indices.push((idx, conv_uuid, msg.seq));
             }
         }
@@ -156,23 +191,26 @@ async fn hydrate_inline_message_entries(
         return Ok(());
     }
 
+    let open_rooms =
+        current_inline_rooms(transaction, &ticket.user_did, ticket.device_id, &conv_ids).await;
     type InlineEntryRow = (
-        uuid::Uuid,
         i64,
         uuid::Uuid,
         DateTime<Utc>,
+        bool,
         bool,
         Option<Vec<u8>>,
         Option<Vec<u8>>,
     );
     let rows: Vec<InlineEntryRow> = sqlx::query_as(
-        r#"SELECT e.conversation_id,
-                  e.seq,
+        r#"SELECT q.position,
                   e.entry_id,
                   e.received_at,
                   e.payload_pruned_at IS NOT NULL AS is_pruned,
+                  visibility.can_inline,
                   CASE
                       WHEN e.payload_pruned_at IS NULL
+                       AND (visibility.can_inline OR prior.cursor_hash IS NOT NULL)
                        AND e.entry_kind = 'blue.catbird.chat.defs#applicationEntry'
                        AND e.signed_request_bytes IS NOT NULL
                        AND octet_length(e.signed_request_bytes) <= 32768
@@ -180,35 +218,57 @@ async fn hydrate_inline_message_entries(
                   END AS signed_request_bytes,
                   CASE
                       WHEN e.payload_pruned_at IS NULL
+                       AND (visibility.can_inline OR prior.cursor_hash IS NOT NULL)
                       THEN e.sequencer_receipt_bytes
                   END AS sequencer_receipt_bytes
-             FROM (
-                 SELECT DISTINCT u.conversation_id, u.seq
-                   FROM unnest($1::uuid[], $2::bigint[]) AS u(conversation_id, seq)
-             ) q
+             FROM unnest($1::uuid[], $2::bigint[], $3::bigint[]) AS q(conversation_id, seq, position)
              JOIN chat.entries e
-               ON e.conversation_id = q.conversation_id AND e.seq = q.seq"#,
+               ON e.conversation_id = q.conversation_id AND e.seq = q.seq
+             LEFT JOIN chat.event_cursor_receipts prior
+               ON prior.inventory_session_id = $7 AND prior.device_id = $5
+              AND prior.event_position = q.position
+             CROSS JOIN LATERAL (
+                 SELECT e.conversation_id = ANY($6::uuid[])
+                    AND EXISTS (
+                        SELECT 1 FROM chat.application_intervals i
+                         WHERE i.conversation_id = e.conversation_id
+                           AND i.recipient_did = $4 AND i.recipient_device_id = $5
+                           AND i.start_seq <= e.seq
+                           AND (i.terminal_seq IS NULL OR e.seq <= i.terminal_seq)
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM chat.direct_request_publications p
+                        LEFT JOIN chat.direct_request_lifecycle l USING(request_id)
+                         WHERE p.conversation_id = e.conversation_id
+                           AND COALESCE(l.consent, 'pending') = 'pending'
+                    ) AS can_inline
+             ) visibility"#,
     )
     .bind(&conv_ids)
     .bind(&seqs)
+    .bind(&positions)
+    .bind(&ticket.user_did)
+    .bind(ticket.device_id)
+    .bind(&open_rooms)
+    .bind(ticket.inventory_session_id)
     .fetch_all(&mut **transaction)
     .await?;
 
     let mut by_key = std::collections::HashMap::with_capacity(rows.len());
     for row in rows {
-        by_key.insert((row.0, row.1), row);
+        by_key.insert(row.0, row);
     }
 
     for (idx, conv_uuid, seq) in indices {
         let Some((
             _,
-            _,
             entry_id,
             received_at,
             is_pruned,
+            can_inline,
             ref signed_request_opt,
             ref receipt_bytes_opt,
-        )) = by_key.get(&(conv_uuid, seq))
+        )) = by_key.get(&events[idx].event_position)
         else {
             continue;
         };
@@ -263,7 +323,15 @@ async fn hydrate_inline_message_entries(
         >(canonical_entry.bytes()) else {
             continue;
         };
-        if let ProtocolEventPayload::MessageAvailableEvent(msg) = &mut events[idx].payload {
+        let payload = if *can_inline {
+            &mut events[idx].payload
+        } else {
+            let original = events[idx].payload.clone();
+            events[idx]
+                .previous_inline_projection
+                .insert(Box::new(original))
+        };
+        if let ProtocolEventPayload::MessageAvailableEvent(msg) = payload {
             msg.entry = Some(app_entry);
             msg.sequencer_receipt = opt_receipt;
         }
@@ -466,6 +534,17 @@ pub(crate) async fn materialize_envelope(
                             msg.sequencer_receipt = None;
                             matched = matches_known_variant(&stripped)?;
                         }
+                    }
+                }
+            }
+            if !matched {
+                if let Some(previous_payload) = event.previous_inline_projection {
+                    // A current membership change can narrow this replay. Verify
+                    // the original digest privately, then return the lean message.
+                    let mut previous = message.clone();
+                    if let SubscriptionMessage::EventEnvelope(env) = &mut previous {
+                        env.payload = *previous_payload;
+                        matched = matches_known_variant(&previous)?;
                     }
                 }
             }
