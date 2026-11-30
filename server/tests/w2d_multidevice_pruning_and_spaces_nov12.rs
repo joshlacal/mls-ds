@@ -4438,9 +4438,9 @@ async fn r2_spaces_nov12_client_attestation_notify_null_memberspace_check_access
             "http://{remote_addr}/xrpc/com.atproto.space.getSpace"
         ))
         .query(&[("space", space_uri.as_str())])
-        .header("authorization", out_hdrs.authorization)
-        .header("signature-input", out_hdrs.signature_input)
-        .header("signature", out_hdrs.signature)
+        .header("authorization", out_hdrs.authorization.as_str())
+        .header("signature-input", out_hdrs.signature_input.as_str())
+        .header("signature", out_hdrs.signature.as_str())
         .send()
         .await
         .unwrap();
