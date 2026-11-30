@@ -517,7 +517,7 @@ jobs:
         run: |
           cargo test --locked --features test-support --test labyrinth_directory --test labyrinth_retention --test labyrinth_recovery_shares --test labyrinth_account_deletion -- --test-threads=1
 
-      - name: Run deterministic server clock test
+      - name: Run deterministic clock and federated send regressions
         working-directory: ./server
         env:
           DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -532,6 +532,10 @@ jobs:
         # path, as in the local gate.
         run: |
           cargo test --locked --features sim,test-support --test deterministic_server_clock_test
+          cargo test --locked --features sim,test-support --test federation_group_and_space_relay \
+            a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_homes \
+            -- --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/federated-send-ack.log"
+          grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/federated-send-ack.log"
 
       - name: Preserve generated-transition handler receipts
         if: always()
