@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::chat_protocol::{
     error::{ChatEndpoint, ChatProtocolErrorCode},
-    repository::entry_read::{get_entries_for_admission, EntryReadFacadeError},
+    repository::entry_read::{get_entries_for_admission_with_options, EntryReadFacadeError},
     validation::{CanonicalHttpMethod, CanonicalUuidV4, MAX_SAFE_INTEGER},
 };
 use crate::storage::DbPool;
@@ -39,7 +39,8 @@ async fn get_entries(
     query: Option<&str>,
 ) -> Result<Response, ChatFailure> {
     context::require_cutover(runtime, ENDPOINT)?;
-    let (actor_device_id, conversation_id, after_seq, limit) = parse_query(query)?;
+    let (actor_device_id, conversation_id, after_seq, limit, include_state, deletions_after) =
+        parse_query(query)?;
     let method = CanonicalHttpMethod::parse("GET").map_err(|_| ChatFailure::invariant(ENDPOINT))?;
     let (admission, subject) = context::admit_unsigned_read_for_subject(
         pool,
@@ -50,7 +51,38 @@ async fn get_entries(
         &actor_device_id,
     )
     .await?;
-    match get_entries_for_admission(pool, admission, conversation_id, after_seq, limit).await {
+
+    let pre_relayed_state_bytes = if include_state {
+        if let Ok(device_id) = Uuid::parse_str(&actor_device_id) {
+            crate::federation::group_relay::try_relay_group_state_page(
+                pool,
+                &subject,
+                device_id,
+                conversation_id,
+                deletions_after,
+            )
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    match get_entries_for_admission_with_options(
+        pool,
+        admission,
+        conversation_id,
+        after_seq,
+        limit,
+        include_state,
+        deletions_after,
+        pre_relayed_state_bytes,
+    )
+    .await
+    {
         Ok(response) => Ok(context::json_ok(response.into_response_bytes())),
         Err(EntryReadFacadeError::NotEntitled) => {
             if let Some(resolver) = runtime.resolver() {
@@ -76,11 +108,15 @@ async fn get_entries(
     }
 }
 
-fn parse_query(query: Option<&str>) -> Result<(String, Uuid, u64, i64), ChatFailure> {
+fn parse_query(
+    query: Option<&str>,
+) -> Result<(String, Uuid, u64, i64, bool, Option<i64>), ChatFailure> {
     let mut actor_device_id = None;
     let mut conversation_id = None;
     let mut after_seq = None;
     let mut limit = None;
+    let mut include_state = None;
+    let mut deletions_after = None;
     for pair in query
         .unwrap_or_default()
         .split('&')
@@ -138,6 +174,31 @@ fn parse_query(query: Option<&str>) -> Result<(String, Uuid, u64, i64), ChatFail
                 }
                 limit = Some(parsed);
             }
+            "includeState" if include_state.is_none() => {
+                let parsed = match value.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(ChatFailure::protocol(
+                            ENDPOINT,
+                            ChatProtocolErrorCode::InvalidRequest,
+                        ));
+                    }
+                };
+                include_state = Some(parsed);
+            }
+            "deletionsAfter" if deletions_after.is_none() => {
+                let parsed = value.parse::<i64>().map_err(|_| {
+                    ChatFailure::protocol(ENDPOINT, ChatProtocolErrorCode::InvalidRequest)
+                })?;
+                if !(0..=MAX_SAFE_INTEGER).contains(&parsed) {
+                    return Err(ChatFailure::protocol(
+                        ENDPOINT,
+                        ChatProtocolErrorCode::InvalidRequest,
+                    ));
+                }
+                deletions_after = Some(parsed);
+            }
             _ => {
                 return Err(ChatFailure::protocol(
                     ENDPOINT,
@@ -153,7 +214,15 @@ fn parse_query(query: Option<&str>) -> Result<(String, Uuid, u64, i64), ChatFail
     let after_seq = after_seq
         .ok_or_else(|| ChatFailure::protocol(ENDPOINT, ChatProtocolErrorCode::InvalidRequest))?;
     let limit = limit.unwrap_or(100);
-    Ok((actor_device_id, conversation_id, after_seq, limit))
+    let include_state = include_state.unwrap_or(false);
+    Ok((
+        actor_device_id,
+        conversation_id,
+        after_seq,
+        limit,
+        include_state,
+        deletions_after,
+    ))
 }
 
 fn percent_decode(value: &str) -> Option<String> {
@@ -242,6 +311,16 @@ mod tests {
         assert_eq!(parsed.1, convo);
         assert_eq!(parsed.2, 0);
         assert_eq!(parsed.3, 10);
+        assert!(!parsed.4);
+        assert_eq!(parsed.5, None);
+
+        let with_state = format!("{query}&includeState=true&deletionsAfter=42");
+        let parsed_state = parse_query(Some(&with_state)).expect("valid includeState query");
+        assert!(parsed_state.4);
+        assert_eq!(parsed_state.5, Some(42));
+
+        let bad_bool = format!("{query}&includeState=1");
+        assert!(parse_query(Some(&bad_bool)).is_err());
     }
 
     #[test]

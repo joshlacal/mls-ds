@@ -173,6 +173,39 @@ pub fn register_test_space_relay_target(target_did: &str, loopback_base_url: &st
     }
 }
 
+const SPACE_ENDPOINT_CACHE_TTL: Duration = Duration::from_secs(60);
+const SPACE_ENDPOINT_CACHE_MAX: usize = 16_384;
+const PINNED_SPACE_CLIENTS_MAX: usize = 1_024;
+
+static SPACE_ENDPOINT_CACHE: once_cell::sync::Lazy<
+    dashmap::DashMap<String, (ResolvedRelayEndpoint, std::time::Instant)>,
+> = once_cell::sync::Lazy::new(dashmap::DashMap::new);
+
+static SPACE_CREDENTIAL_KEY_CACHE: once_cell::sync::Lazy<
+    dashmap::DashMap<String, (SpaceVerifyingKey, std::time::Instant)>,
+> = once_cell::sync::Lazy::new(dashmap::DashMap::new);
+
+static PINNED_SPACE_RELAY_CLIENTS: once_cell::sync::Lazy<
+    dashmap::DashMap<(String, Vec<SocketAddr>), reqwest::Client>,
+> = once_cell::sync::Lazy::new(dashmap::DashMap::new);
+
+async fn validate_https_url_nonblocking(
+    url: &str,
+) -> Result<crate::push_gateway::ssrf::ValidatedGatewayTarget, SpaceRelayError> {
+    let owned = url.to_string();
+    tokio::task::spawn_blocking(move || {
+        validate_https_url_with_resolver(&owned, None, false, system_dns_resolve)
+    })
+    .await
+    .map_err(|e| SpaceRelayError::UpstreamUnavailable(e.to_string()))?
+    .map_err(target_endpoint_error)
+}
+
+fn invalidate_cached_space_endpoint(target_did: &str) {
+    let bare = crate::identity::canonical_did(target_did);
+    SPACE_ENDPOINT_CACHE.remove(bare);
+}
+
 async fn resolve_ssrf_safe_space_endpoint(
     target_did: &str,
 ) -> Result<ResolvedRelayEndpoint, SpaceRelayError> {
@@ -192,34 +225,52 @@ async fn resolve_ssrf_safe_space_endpoint(
         });
     }
 
+    let can_cache = !crate::sim_hooks::is_deterministic_clock_active();
+    if can_cache {
+        let now = std::time::Instant::now();
+        if let Some(entry) = SPACE_ENDPOINT_CACHE.get(&bare_did) {
+            let (ref resolved, expires_at) = *entry;
+            if now < expires_at {
+                return Ok(resolved.clone());
+            }
+        }
+    }
+
     if bare_did.starts_with("did:web:") {
         let base_url = crate::identity::did_web_service_endpoint(&bare_did).ok_or_else(|| {
             SpaceRelayError::InvalidTargetEndpoint(format!("bad did:web: {bare_did}"))
         })?;
         let trimmed = base_url.trim_end_matches('/').to_string();
-        let validated = validate_https_url_with_resolver(&trimmed, None, false, system_dns_resolve)
-            .map_err(target_endpoint_error)?;
-        return Ok(ResolvedRelayEndpoint {
+        let validated = validate_https_url_nonblocking(&trimmed).await?;
+        let resolved = ResolvedRelayEndpoint {
             base_url: trimmed,
             host: validated.host,
             pinned_addrs: validated.pinned_addrs,
             is_test_override: false,
-        });
+        };
+        if can_cache {
+            let now = std::time::Instant::now();
+            if SPACE_ENDPOINT_CACHE.len() >= SPACE_ENDPOINT_CACHE_MAX {
+                SPACE_ENDPOINT_CACHE.retain(|_, (_, exp)| *exp > now);
+            }
+            SPACE_ENDPOINT_CACHE
+                .insert(bare_did, (resolved.clone(), now + SPACE_ENDPOINT_CACHE_TTL));
+        }
+        return Ok(resolved);
     }
 
     if bare_did.starts_with("did:plc:") {
         let plc_base = std::env::var("PLC_DIRECTORY_URL")
             .unwrap_or_else(|_| "https://plc.directory".to_string());
         let plc_url = format!("{}/{}", plc_base.trim_end_matches('/'), bare_did);
-        let validated_plc =
-            validate_https_url_with_resolver(&plc_url, None, false, system_dns_resolve)
-                .map_err(target_endpoint_error)?;
-        let plc_client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
-            .resolve_to_addrs(&validated_plc.host, &validated_plc.pinned_addrs)
-            .build()
-            .map_err(|e| SpaceRelayError::UpstreamUnavailable(e.to_string()))?;
+        let validated_plc = validate_https_url_nonblocking(&plc_url).await?;
+        let plc_target = ResolvedRelayEndpoint {
+            base_url: validated_plc.effective_url.clone(),
+            host: validated_plc.host,
+            pinned_addrs: validated_plc.pinned_addrs,
+            is_test_override: false,
+        };
+        let plc_client = build_pinned_client(&plc_target)?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let doc_resp = crate::sim_hooks::send_reqwest(plc_client.get(&validated_plc.effective_url))
             .await
@@ -268,14 +319,22 @@ async fn resolve_ssrf_safe_space_endpoint(
             .trim_end_matches('/')
             .to_string();
 
-        let validated = validate_https_url_with_resolver(&svc_ep, None, false, system_dns_resolve)
-            .map_err(target_endpoint_error)?;
-        return Ok(ResolvedRelayEndpoint {
+        let validated = validate_https_url_nonblocking(&svc_ep).await?;
+        let resolved = ResolvedRelayEndpoint {
             base_url: svc_ep,
             host: validated.host,
             pinned_addrs: validated.pinned_addrs,
             is_test_override: false,
-        });
+        };
+        if can_cache {
+            let now = std::time::Instant::now();
+            if SPACE_ENDPOINT_CACHE.len() >= SPACE_ENDPOINT_CACHE_MAX {
+                SPACE_ENDPOINT_CACHE.retain(|_, (_, exp)| *exp > now);
+            }
+            SPACE_ENDPOINT_CACHE
+                .insert(bare_did, (resolved.clone(), now + SPACE_ENDPOINT_CACHE_TTL));
+        }
+        return Ok(resolved);
     }
 
     Err(SpaceRelayError::InvalidTargetEndpoint(format!(
@@ -291,24 +350,52 @@ fn build_pinned_client(target: &ResolvedRelayEndpoint) -> Result<reqwest::Client
             .get_or_init(|| {
                 reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
+                    .tcp_nodelay(true)
+                    .pool_max_idle_per_host(32)
                     .timeout(Duration::from_secs(15))
                     .build()
                     .expect("build unpinned space relay HTTP client")
             })
             .clone());
     }
-    reqwest::Client::builder()
+    let mut canonical_addrs = target.pinned_addrs.clone();
+    canonical_addrs.sort_unstable();
+    canonical_addrs.dedup();
+    let cache_key = (target.host.clone(), canonical_addrs);
+    if let Some(existing) = PINNED_SPACE_RELAY_CLIENTS.get(&cache_key) {
+        return Ok(existing.clone());
+    }
+    let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(32)
         .timeout(Duration::from_secs(15))
-        .resolve_to_addrs(&target.host, &target.pinned_addrs)
+        .resolve_to_addrs(&cache_key.0, &cache_key.1)
         .build()
-        .map_err(|e| SpaceRelayError::UpstreamUnavailable(e.to_string()))
+        .map_err(|e| SpaceRelayError::UpstreamUnavailable(e.to_string()))?;
+    if PINNED_SPACE_RELAY_CLIENTS.len() >= PINNED_SPACE_CLIENTS_MAX {
+        PINNED_SPACE_RELAY_CLIENTS.clear();
+    }
+    PINNED_SPACE_RELAY_CLIENTS.insert(cache_key, client.clone());
+    Ok(client)
 }
 
 async fn resolve_space_credential_key(
     authority_did: &str,
     target: &ResolvedRelayEndpoint,
+    force_refresh: bool,
 ) -> Result<SpaceVerifyingKey, SpaceRelayError> {
+    let can_cache = !target.is_test_override && !crate::sim_hooks::is_deterministic_clock_active();
+    if can_cache && !force_refresh {
+        let now = std::time::Instant::now();
+        if let Some(entry) = SPACE_CREDENTIAL_KEY_CACHE.get(authority_did) {
+            let (ref key, expires_at) = *entry;
+            if now < expires_at {
+                return Ok(key.clone());
+            }
+        }
+    }
+
     let document_url = if target.is_test_override {
         // The test-only loopback override serves every authority's document here.
         format!(
@@ -327,9 +414,7 @@ async fn resolve_space_credential_key(
     let (document_url, client) = if target.is_test_override {
         (document_url, build_pinned_client(target)?)
     } else {
-        let validated =
-            validate_https_url_with_resolver(&document_url, None, false, system_dns_resolve)
-                .map_err(target_endpoint_error)?;
+        let validated = validate_https_url_nonblocking(&document_url).await?;
         let document_target = ResolvedRelayEndpoint {
             base_url: validated.effective_url,
             host: validated.host,
@@ -373,8 +458,19 @@ async fn resolve_space_credential_key(
             "authority DID document id mismatch".into(),
         ));
     }
-    petrel_spaces::extract_signing_key(&doc, "#atproto")
-        .map_err(|e| SpaceRelayError::UpstreamError(e.to_string()))
+    let key = petrel_spaces::extract_signing_key(&doc, "#atproto")
+        .map_err(|e| SpaceRelayError::UpstreamError(e.to_string()))?;
+    if can_cache {
+        let now = std::time::Instant::now();
+        if SPACE_CREDENTIAL_KEY_CACHE.len() >= SPACE_ENDPOINT_CACHE_MAX {
+            SPACE_CREDENTIAL_KEY_CACHE.retain(|_, (_, exp)| *exp > now);
+        }
+        SPACE_CREDENTIAL_KEY_CACHE.insert(
+            authority_did.to_string(),
+            (key.clone(), now + SPACE_ENDPOINT_CACHE_TTL),
+        );
+    }
+    Ok(key)
 }
 
 /// Optional Nov-12 `authorizeSpaceSync` inputs forwarded through `relaySpaceCredential`.
@@ -490,7 +586,10 @@ pub async fn relay_space_credential_with_options(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let resp = crate::sim_hooks::send_reqwest(client.post(&url).json(&request))
         .await
-        .map_err(SpaceRelayError::UpstreamUnavailable)?;
+        .map_err(|e| {
+            invalidate_cached_space_endpoint(authority_did);
+            SpaceRelayError::UpstreamUnavailable(e)
+        })?;
     let status = resp.status();
     let max_bytes = if status.is_success() {
         PROFILE_OR_DEVICE_MAX_BYTES
@@ -544,12 +643,20 @@ pub async fn relay_space_credential_with_options(
         }
     }
 
-    let key = resolve_space_credential_key(authority_did, &target).await?;
+    let key = resolve_space_credential_key(authority_did, &target, false).await?;
     let now_sec = crate::sim_hooks::current_utc().timestamp().max(0) as u64;
     let parsed = ParsedToken::parse(SpaceTokenKind::Credential, &upstream.credential, now_sec)
         .map_err(|e| SpaceRelayError::UpstreamError(e.to_string()))?;
     let claims = &parsed.claims;
-    if !parsed.verify(&key)
+    let sig_valid = if parsed.verify(&key) {
+        true
+    } else if !target.is_test_override {
+        let refreshed_key = resolve_space_credential_key(authority_did, &target, true).await?;
+        parsed.verify(&refreshed_key)
+    } else {
+        false
+    };
+    if !sig_valid
         || claims.iss != authority_did
         || claims.sub != space_uri
         || claims.cnf_kid() != Some(credential_key)
@@ -2250,9 +2357,10 @@ pub async fn relay_space_read_with_headers(
     }
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    let resp = crate::sim_hooks::send_reqwest(req)
-        .await
-        .map_err(SpaceRelayError::UpstreamUnavailable)?;
+    let resp = crate::sim_hooks::send_reqwest(req).await.map_err(|e| {
+        invalidate_cached_space_endpoint(target_did);
+        SpaceRelayError::UpstreamUnavailable(e)
+    })?;
     let status = resp.status();
     let header_str = |name: &str| {
         resp.headers()

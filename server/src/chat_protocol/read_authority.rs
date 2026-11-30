@@ -831,6 +831,38 @@ pub(crate) async fn authorize_conversation_state(
         }
     };
 
+    authorize_conversation_state_with_locked(tx, device, locked, conversation_id).await
+}
+
+/// Convert an already-verified [`EntryReadAuthority`] into a [`ConversationStateReadAuthority`]
+/// inside the same transaction without re-hydrating the conversation state (`WP-2`).
+/// Returns `Ok(None)` when a historical closed-interval reader is entitled to historical
+/// entries only and not current conversation state.
+pub(in crate::chat_protocol) async fn into_conversation_state_authority_from_entries(
+    tx: &mut Transaction<'_, Postgres>,
+    entry_authority: EntryReadAuthority,
+    conversation_id: Uuid,
+) -> Result<Option<ConversationStateReadAuthority>, ReadAuthorityError> {
+    let EntryConversationReadAuthority {
+        device,
+        _conversation: locked,
+    } = entry_authority.conversation;
+    assert_same_transaction(tx, device.txid()).await?;
+    match authorize_conversation_state_with_locked(tx, device, locked, conversation_id).await {
+        Ok(auth) => Ok(Some(auth)),
+        Err(
+            ReadAuthorityError::NotEntitled | ReadAuthorityError::AccessOutsideMembershipInterval,
+        ) => Ok(None),
+        Err(other) => Err(other),
+    }
+}
+
+async fn authorize_conversation_state_with_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    device: LockedReadDeviceAuthority,
+    locked: LockedConversationStateGuard,
+    conversation_id: Uuid,
+) -> Result<ConversationStateReadAuthority, ReadAuthorityError> {
     let graph_digest = *locked.locked_graph_digest();
     let arm = match classify_current_relationship(
         device.user_did(),

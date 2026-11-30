@@ -59,12 +59,14 @@ pub const SPACE_DENIAL_LIFETIME_SECS: u64 = 60;
 pub struct SpaceHostConfig {
     pub authority_did: String,
     pub signing_key: P256SigningKey,
+    authority_verifying_key: SpaceVerifyingKey,
     kem_key: P256SecretKey,
     inventory_cursor_key: [u8; 32],
 }
 
 impl SpaceHostConfig {
     pub fn new(authority_did: String, signing_key: P256SigningKey) -> Self {
+        let authority_verifying_key = p256_verification_key(signing_key.verifying_key());
         let kem_key = P256SecretKey::from_slice(&signing_key.to_bytes())
             .expect("a valid P-256 signing scalar is a valid P-256 KEM scalar");
         let mut cursor_hasher = Sha256::new();
@@ -74,6 +76,7 @@ impl SpaceHostConfig {
         Self {
             authority_did: crate::identity::canonical_did(&authority_did).to_string(),
             signing_key,
+            authority_verifying_key,
             kem_key,
             inventory_cursor_key,
         }
@@ -164,7 +167,7 @@ impl SpaceHostRuntime {
     }
 
     pub fn authority_verifying_key(&self) -> SpaceVerifyingKey {
-        p256_verification_key(self.config.signing_key.verifying_key())
+        self.config.authority_verifying_key.clone()
     }
 
     #[cfg(any(test, feature = "test-support"))]

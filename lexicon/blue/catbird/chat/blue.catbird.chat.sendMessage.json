@@ -16,6 +16,10 @@
             "signedRequest": {
               "type": "ref",
               "ref": "blue.catbird.chat.defs#signedApplicationSend"
+            },
+            "acknowledge": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#piggybackedEntryAck"
             }
           }
         }
@@ -35,6 +39,16 @@
             "sequencerReceipt": {
               "type": "ref",
               "ref": "blue.catbird.chat.defs#sequencerReceipt"
+            },
+            "acknowledgedSeq": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "prunedCount": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
             }
           }
         }

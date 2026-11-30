@@ -158,6 +158,30 @@ pub(crate) async fn get_entries_for_admission(
     after_seq: u64,
     limit: i64,
 ) -> Result<CanonicalEntriesResponse, EntryReadFacadeError> {
+    get_entries_for_admission_with_options(
+        pool,
+        admission,
+        conversation_id,
+        after_seq,
+        limit,
+        false,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn get_entries_for_admission_with_options(
+    pool: &sqlx::PgPool,
+    admission: VerifiedReadAdmission,
+    conversation_id: Uuid,
+    after_seq: u64,
+    limit: i64,
+    include_state: bool,
+    deletions_after: Option<i64>,
+    pre_relayed_state_bytes: Option<Vec<u8>>,
+) -> Result<CanonicalEntriesResponse, EntryReadFacadeError> {
     let admission = read_authority::into_single_read_admission(
         admission,
         read_authority::OrdinaryReadEndpoint::GetEntries,
@@ -182,18 +206,32 @@ pub(crate) async fn get_entries_for_admission(
         conversation_id,
         after_seq,
         limit,
+        include_state,
+        deletions_after,
+        pre_relayed_state_bytes,
     )
     .await;
     let _ = transaction.rollback().await;
     result
 }
 
+fn raw_value_from_bytes(
+    bytes: Vec<u8>,
+) -> Result<Box<serde_json::value::RawValue>, EntryReadFacadeError> {
+    let text = String::from_utf8(bytes).map_err(|_| EntryReadFacadeError::Invariant)?;
+    serde_json::value::RawValue::from_string(text).map_err(|_| EntryReadFacadeError::Invariant)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn read_entries_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
     attempt: crate::chat_protocol::dpop::ReadAdmissionAttempt,
     conversation_id: Uuid,
     after_seq: u64,
     limit: i64,
+    include_state: bool,
+    deletions_after: Option<i64>,
+    pre_relayed_state_bytes: Option<Vec<u8>>,
 ) -> Result<CanonicalEntriesResponse, EntryReadFacadeError> {
     let device = read_authority::lock_read_device_authority_once(transaction, attempt)
         .await
@@ -379,11 +417,33 @@ async fn read_entries_in_transaction(
             .last()
             .and_then(|e| e.get("seq").and_then(|v| v.as_u64()))
             .unwrap_or(after_seq);
-        let body = json!({
+        let state_raw = if let Some(bytes) = pre_relayed_state_bytes {
+            Some(raw_value_from_bytes(bytes)?)
+        } else if include_state && !index_only {
+            super::conversation::read_transport_home_conversation_state_in_tx(
+                transaction,
+                &actor_did,
+                actor_device_uuid,
+                conversation_id,
+                deletions_after,
+            )
+            .await
+            .ok()
+            .flatten()
+            .map(|r| raw_value_from_bytes(r.into_response_bytes()))
+            .transpose()?
+        } else {
+            None
+        };
+        let mut body = json!({
             "entries": entries,
             "nextAfterSeq": next_after_seq,
             "hasMore": has_more,
         });
+        if let Some(raw) = state_raw {
+            body["conversationState"] =
+                serde_json::to_value(raw).map_err(|_| EntryReadFacadeError::Invariant)?;
+        }
         let response_bytes =
             serde_json::to_vec(&body).map_err(|_| EntryReadFacadeError::Invariant)?;
         return Ok(CanonicalEntriesResponse { response_bytes });
@@ -421,6 +481,42 @@ async fn read_entries_in_transaction(
     .map_err(map_delivery_error)?;
 
     if !is_remote_convo || !has_group_grants {
+        let state_raw = if let Some(bytes) = pre_relayed_state_bytes {
+            Some(raw_value_from_bytes(bytes)?)
+        } else if include_state {
+            match read_authority::into_conversation_state_authority_from_entries(
+                transaction,
+                authority,
+                conversation_id,
+            )
+            .await
+            .map_err(map_authority_error)?
+            {
+                Some(state_auth) => {
+                    match super::conversation::read_local_conversation_state_with_authority(
+                        transaction,
+                        state_auth,
+                        conversation_id,
+                        deletions_after,
+                    )
+                    .await
+                    {
+                        Ok(resp) => Some(raw_value_from_bytes(resp.into_response_bytes())?),
+                        Err(super::conversation::ConversationStateReadError::PaginationRequired) => {
+                            return Err(EntryReadFacadeError::InvalidRequest);
+                        }
+                        Err(
+                            super::conversation::ConversationStateReadError::NotEntitled
+                            | super::conversation::ConversationStateReadError::AccessOutsideMembershipInterval,
+                        ) => None,
+                        Err(_) => return Err(EntryReadFacadeError::Storage),
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         #[derive(serde::Serialize)]
         struct RawEntriesEnvelope {
             entries: Vec<Box<serde_json::value::RawValue>>,
@@ -428,6 +524,8 @@ async fn read_entries_in_transaction(
             next_after_seq: u64,
             #[serde(rename = "hasMore")]
             has_more: bool,
+            #[serde(rename = "conversationState", skip_serializing_if = "Option::is_none")]
+            conversation_state: Option<Box<serde_json::value::RawValue>>,
         }
         let raw_entries = page
             .entries
@@ -438,6 +536,7 @@ async fn read_entries_in_transaction(
             entries: raw_entries,
             next_after_seq: page.next_after_seq,
             has_more: page.has_more,
+            conversation_state: state_raw,
         })
         .map_err(|_| EntryReadFacadeError::Invariant)?;
         return Ok(CanonicalEntriesResponse { response_bytes });
@@ -541,11 +640,42 @@ async fn read_entries_in_transaction(
         }
     }
 
-    let body = json!({
+    let state_raw = if let Some(bytes) = pre_relayed_state_bytes {
+        Some(raw_value_from_bytes(bytes)?)
+    } else if include_state {
+        match read_authority::into_conversation_state_authority_from_entries(
+            transaction,
+            authority,
+            conversation_id,
+        )
+        .await
+        .map_err(map_authority_error)?
+        {
+            Some(state_auth) => super::conversation::read_local_conversation_state_with_authority(
+                transaction,
+                state_auth,
+                conversation_id,
+                deletions_after,
+            )
+            .await
+            .ok()
+            .map(|resp| raw_value_from_bytes(resp.into_response_bytes()))
+            .transpose()?,
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let mut body = json!({
         "entries": entries,
         "nextAfterSeq": next_after_seq,
         "hasMore": has_more,
     });
+    if let Some(raw) = state_raw {
+        body["conversationState"] =
+            serde_json::to_value(raw).map_err(|_| EntryReadFacadeError::Invariant)?;
+    }
     let response_bytes = serde_json::to_vec(&body).map_err(|_| EntryReadFacadeError::Invariant)?;
     Ok(CanonicalEntriesResponse { response_bytes })
 }
