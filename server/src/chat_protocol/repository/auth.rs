@@ -2699,6 +2699,46 @@ pub(crate) async fn test_record_completed_idempotency(
     }
 }
 
+/// Whether a newly enrolling local device must start `pending_approval`.
+///
+/// Called with the principal row locked `FOR UPDATE`, so concurrent
+/// enrollments, revocations and promotions of this account are serialized.
+/// A principal with no earlier local device keeps the first-device rule
+/// (active). Otherwise the hold applies when anything exists that it protects:
+/// a non-revoked active local device, a Labyrinth epoch head or head floor, or
+/// a current local or remote conversation membership.
+async fn enrollment_requires_pending_hold(
+    transaction: &mut Transaction<'_, Postgres>,
+    subject: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS ( \
+                 SELECT 1 FROM chat.devices \
+                  WHERE user_did = $1 \
+                    AND NOT (dpop_jkt IS NULL AND device_name = 'federated-group-device') \
+             ) AND ( \
+                 EXISTS ( \
+                     SELECT 1 FROM chat.devices \
+                      WHERE user_did = $1 AND status = 'active' AND revoked_at IS NULL \
+                        AND NOT (dpop_jkt IS NULL AND device_name = 'federated-group-device') \
+                 ) \
+                 OR EXISTS (SELECT 1 FROM labyrinth.epoch_heads WHERE did = $1) \
+                 OR EXISTS (SELECT 1 FROM labyrinth.epoch_head_floors WHERE did = $1) \
+                 OR EXISTS ( \
+                     SELECT 1 FROM chat.participants \
+                      WHERE user_did = $1 AND current_membership \
+                 ) \
+                 OR EXISTS ( \
+                     SELECT 1 FROM chat.remote_group_memberships \
+                      WHERE user_did = $1 AND status IN ('pending', 'active') \
+                 ) \
+             )",
+    )
+    .bind(subject)
+    .fetch_one(&mut **transaction)
+    .await
+}
+
 /// Apply only the enrollment device-registration effects under the dedicated
 /// bootstrap absence scope. Completion remains exclusively owned by the
 /// consuming prelude guard, so no durable receipt can precede these effects.
@@ -2762,20 +2802,15 @@ pub(super) async fn persist_enrollment_bootstrap_effects(
             .bind(scope.subject())
             .fetch_one(&mut **transaction)
             .await?;
-    // Only the first local device of a new principal is active immediately.
-    // A replacement after every older device has been revoked must still pass
-    // through the visible, vetoable pending hold.
-    let has_prior_local_device: bool = sqlx::query_scalar(
-        "SELECT EXISTS ( \
-             SELECT 1 FROM chat.devices \
-              WHERE user_did = $1 \
-                AND NOT (dpop_jkt IS NULL AND device_name = 'federated-group-device') \
-         )",
-    )
-    .bind(scope.subject())
-    .fetch_one(&mut **transaction)
-    .await?;
-    let enrolled_status = if has_prior_local_device {
+    // The first local device of a new principal is active immediately. A later
+    // device passes through the visible, vetoable pending hold whenever the
+    // account has something that hold protects: an active device that can
+    // approve or deny it, a Labyrinth backup chain (any epoch head, or a floor
+    // left by a purged one), or a conversation membership. An account with none
+    // of those (every earlier device signed out or still pending, no backup
+    // ever made, no conversations) has nothing to restore or protect, so its
+    // new device starts active instead of waiting 72 hours with no way out.
+    let enrolled_status = if enrollment_requires_pending_hold(transaction, scope.subject()).await? {
         "pending_approval"
     } else {
         "active"
