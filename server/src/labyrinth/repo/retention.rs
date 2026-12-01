@@ -26,13 +26,30 @@ const ACCOUNT_DELETED_ENTRY_KIND: &str = "blue.catbird.chat.defs#accountDeletedE
 
 /// `purgeMailbox`: raise `labyrinth.epoch_head_floors` to `MAX(epoch_number)` and delete
 /// `labyrinth.epoch_heads` for `did` so any reset must restart strictly at `floor + 1` (`L-F01`).
-pub async fn purge_mailbox(conn: &mut PgConnection, did: &str) -> LabyrinthResult<()> {
+///
+/// Returns the epoch number the account's next head must use: `floor + 1` once any
+/// chain has ever been purged, else `0`. `getEpochHead` answers `EpochNotFound` both
+/// before the first head and after a purge, so this is how a client learns where a
+/// new chain starts. Purging again is a no-op that repeats the same answer.
+pub async fn purge_mailbox(conn: &mut PgConnection, did: &str) -> LabyrinthResult<u64> {
     super::advisory_lock(conn, &format!("labyrinth.epoch_heads:{did}")).await?;
     sqlx::query("SELECT labyrinth.purge_mailbox($1)")
         .bind(did)
         .execute(&mut *conn)
         .await?;
-    Ok(())
+    let floor: Option<i64> = sqlx::query_scalar(
+        "SELECT max_epoch_number FROM labyrinth.epoch_head_floors WHERE did = $1",
+    )
+    .bind(did)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match floor {
+        None => Ok(0),
+        Some(floor) => u64::try_from(floor)
+            .ok()
+            .and_then(|floor| floor.checked_add(1))
+            .ok_or_else(LabyrinthError::internal),
+    }
 }
 
 /// The home records no bare account identifier in either the erasure ledger or the queue tag.
