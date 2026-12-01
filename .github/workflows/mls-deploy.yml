@@ -37,12 +37,12 @@ env:
   IMAGE_NAME: ${{ github.repository }}/mls-server
   # Single source for every sibling checkout below. Repin these together when
   # the candidate sibling commits are final.
-  PETREL_REV: "0e6e0af40d13d0e5961434b94b120fba45bb3251"
-  PETREL_CATBIRD_REV: "517014dc51bab44dc5e6db959269205ca1bf8612"
+  PETREL_REV: "f91538565ddb99797fd869c0065c8b809372f0e7"
+  PETREL_CATBIRD_REV: "e1e2368f99d160113d915e387a86efbca26e31cf"
   # The client uses the Petrel-backed atproto-spaces compatibility crate.
   CATBIRD_ATPROTO_REV: "8089d162141807a62887bf76c93943dc2de78808"
-  CATBIRD_MLS_REV: "5a30dbef07ee5f75a0642073839c25349757dd4e"
-  LABYRINTH_REV: "c1885b97e26b6309ed33a8de3481c8a88d983c9c"
+  CATBIRD_MLS_REV: "786edfa61e9b9565779301c20bb50d7beedc1e5b"
+  LABYRINTH_REV: "e1feeec7ba04448f0ca50481f585ce1b71ff8250"
   # Bound stalls when fetching Git-pinned dependencies.
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   CARGO_NET_RETRY: "10"
