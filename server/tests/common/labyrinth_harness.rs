@@ -284,7 +284,21 @@ impl Env {
             jwt_key: jwt_key_for(did),
             router: self.router.clone(),
         };
-        self.insert_device(&device).await;
+        self.insert_device(&device, "active").await;
+        device
+    }
+
+    /// A `pending_approval` chat device of `did`, with chat key `seed`. Inserting
+    /// it records its sibling-visible `pending_notice` at the current time.
+    pub async fn pending_device_for(&self, did: &str, seed: [u8; 32]) -> Device {
+        let device = Device {
+            did: did.to_owned(),
+            device_id: Uuid::new_v4(),
+            chat_key: EdKey::from_bytes(&seed),
+            jwt_key: jwt_key_for(did),
+            router: self.router.clone(),
+        };
+        self.insert_device(&device, "pending_approval").await;
         device
     }
 
@@ -294,11 +308,11 @@ impl Env {
     pub async fn replicate(&self, device: &Device) -> Device {
         let mut copy = device.clone();
         copy.router = self.router.clone();
-        self.insert_device(&copy).await;
+        self.insert_device(&copy, "active").await;
         copy
     }
 
-    async fn insert_device(&self, device: &Device) {
+    async fn insert_device(&self, device: &Device, status: &str) {
         let did = device.did.as_str();
         let key = device.chat_pub();
         let now = self.now().await;
@@ -319,12 +333,13 @@ impl Env {
         sqlx::query(
             "INSERT INTO chat.devices(user_did, device_id, device_name, status, dpop_jkt, \
                auth_generation, capabilities, created_at, updated_at) \
-             VALUES ($1, $2, 'labyrinth', 'active', $3, 1, chat.protocol_capabilities(), $4, $4)",
+             VALUES ($1, $2, 'labyrinth', $5, $3, 1, chat.protocol_capabilities(), $4, $4)",
         )
         .bind(did)
         .bind(device.device_id)
         .bind(&key_id)
         .bind(now)
+        .bind(status)
         .execute(&self.pool)
         .await
         .expect("device");

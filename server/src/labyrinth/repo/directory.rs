@@ -116,6 +116,57 @@ async fn promote_pending_device(
     at: DateTime<Utc>,
     chained_proof: bool,
 ) -> LabyrinthResult<()> {
+    let any_awake_sibling = lock_principal_and_siblings(conn, did, device_id, at).await?;
+    // A chained head proves the recovery secret (recovery code or backup
+    // passkey). The owner chose that proof over sibling approval and the hold,
+    // so it promotes at once.
+    if !chained_proof {
+        require_unproven_recovery_allowed(conn, did, device_id, at, any_awake_sibling).await?;
+    }
+    promote_locked_pending_device(conn, did, device_id, at).await
+}
+
+/// Gate a `pending_approval` caller's `purgeMailbox` ("Start fresh").
+///
+/// A pending device holds no recovery secret, so discarding the account's head
+/// chain is allowed only on the same terms as an unproven genesis promotion: the
+/// sibling-visible 72-hour notice hold is complete and no active sibling is
+/// awake. Without this, a device that lost every recovery secret could neither
+/// purge (that needed an active device) nor publish a genesis head while the
+/// old chain exists, so the account could never start a new backup.
+pub async fn require_pending_fresh_start(
+    conn: &mut PgConnection,
+    did: &str,
+    device_id: Uuid,
+    at: DateTime<Utc>,
+) -> LabyrinthResult<()> {
+    let any_awake_sibling = lock_principal_and_siblings(conn, did, device_id, at).await?;
+    require_unproven_recovery_allowed(conn, did, device_id, at, any_awake_sibling).await
+}
+
+async fn require_unproven_recovery_allowed(
+    conn: &mut PgConnection,
+    did: &str,
+    device_id: Uuid,
+    at: DateTime<Utc>,
+    any_awake_sibling: bool,
+) -> LabyrinthResult<()> {
+    if any_awake_sibling {
+        return Err(LabyrinthError::not_authorized(
+            "an active sibling must approve or deny the pending device",
+        ));
+    }
+    require_pending_notice_hold(conn, did, device_id, at).await
+}
+
+/// Lock the principal row and every active local sibling of `device_id`, and
+/// report whether any of those siblings was active in the last 72 hours.
+async fn lock_principal_and_siblings(
+    conn: &mut PgConnection,
+    did: &str,
+    device_id: Uuid,
+    at: DateTime<Utc>,
+) -> LabyrinthResult<bool> {
     // Enrollment and sibling revocation take this principal lock before device
     // rows. Authentication already holds the pending requester row, so NOWAIT
     // lets those earlier operations win without reversing their lock order.
@@ -147,18 +198,15 @@ async fn promote_pending_device(
     .fetch_all(&mut *conn)
     .await
     .map_err(promotion_lock_error)?;
-    // A chained head proves the recovery secret (recovery code or backup
-    // passkey). The owner chose that proof over sibling approval and the hold,
-    // so it promotes at once.
-    if !chained_proof {
-        if siblings.iter().any(|(awake,)| *awake) {
-            return Err(LabyrinthError::not_authorized(
-                "an active sibling must approve or deny the pending device",
-            ));
-        }
-        require_pending_notice_hold(conn, did, device_id, at).await?;
-    }
+    Ok(siblings.iter().any(|(awake,)| *awake))
+}
 
+async fn promote_locked_pending_device(
+    conn: &mut PgConnection,
+    did: &str,
+    device_id: Uuid,
+    at: DateTime<Utc>,
+) -> LabyrinthResult<()> {
     let promoted = sqlx::query(
         "UPDATE chat.devices \
             SET status = 'active', \

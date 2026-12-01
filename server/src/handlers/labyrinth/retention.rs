@@ -12,7 +12,9 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::params::{admit_procedure, begin_write};
+use super::params::{
+    admit_procedure, admit_procedure_allowing_pending, begin_write, begin_write_allowing_pending,
+};
 use super::respond;
 use crate::federation::receipt::{AccountDeletionActorWrite, AccountDeletionEvidence};
 use crate::federation::space_read_relay::{
@@ -23,6 +25,7 @@ use crate::federation::space_read_relay::{
 use crate::handlers::chat::ChatRuntime;
 use crate::labyrinth::auth;
 use crate::labyrinth::error::{LabyrinthError, LabyrinthResult};
+use crate::labyrinth::repo::directory;
 use crate::labyrinth::repo::retention as repo;
 use crate::labyrinth::wire::io::{body, to_bytes};
 use crate::storage::DbPool;
@@ -43,12 +46,28 @@ pub async fn purge_mailbox(
 ) -> Response {
     respond(
         async {
-            let adm = admit_procedure(&pool, &rt, "purgeMailbox", &headers, &bytes).await?;
+            // A pending device may "Start fresh" only after the unproven-recovery gate
+            // (72-hour sibling-visible hold, no awake active sibling).
+            let adm =
+                admit_procedure_allowing_pending(&pool, &rt, "purgeMailbox", &headers, &bytes)
+                    .await?;
             let EmptyIn {} = body(&bytes)?;
-            let mut w = begin_write!(&pool, adm);
+            let mut w = begin_write_allowing_pending!(&pool, adm);
             let caller = w.caller.clone();
-            repo::purge_mailbox(&mut w.tx, &caller.did).await?;
-            w.finish_write(to_bytes(&json!({}))?).await
+            if caller.status == "pending_approval" {
+                directory::require_pending_fresh_start(
+                    &mut w.tx,
+                    &caller.did,
+                    caller.device_id,
+                    w.instant,
+                )
+                .await?;
+            }
+            let restart_epoch_number = repo::purge_mailbox(&mut w.tx, &caller.did).await?;
+            w.finish_write(to_bytes(&json!({
+                "restartEpochNumber": restart_epoch_number,
+            }))?)
+            .await
         }
         .await,
     )
