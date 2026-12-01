@@ -3521,8 +3521,9 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
     .unwrap();
     assert_eq!(d3_promotions, 1);
 
-    // A genesis head proves no recovery secret. Even with every old device
-    // revoked (here by self-revocation), it still waits for the notice hold.
+    // An account whose only earlier device signed out, that never made a
+    // backup and is in no conversation, has nothing the hold protects: its next
+    // device starts active (no 72-hour wait, no pending notice).
     let dave_acct = AccountIdentity::create().await;
     let dave_d1 = DeviceIdentity::build(&dave_acct, "Dave Signed-Out Mac", 2);
     let dave_d2 = DeviceIdentity::build(&dave_acct, "Dave Replacement", 2);
@@ -3537,41 +3538,128 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
     assert_eq!(dv1_rev_status, StatusCode::OK, "{dv1_rev_body}");
     let (dv2_status, dv2_body) = http::send(router.clone(), dave_d2.enroll_request()).await;
     assert_eq!(dv2_status, StatusCode::OK, "{dv2_body}");
-    assert_eq!(dv2_body["device"]["status"], "pending_approval");
-    let (dave_genesis, _) = build_epoch_public_for_device(&dave_d2, 0, [0x55_u8; 32], None, None);
-    let (dv_early_status, dv_early_body) = http::send(
+    assert_eq!(dv2_body["device"]["status"], "active");
+    let dave_notices: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat.device_promotion_audit WHERE user_did = $1 AND device_id = $2",
+    )
+    .bind(&dave_acct.did)
+    .bind(dave_d2.device_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(dave_notices, 0);
+    let (dv2_read, dv2_read_body) = http::send(
         router.clone(),
-        dave_d2.labyrinth_post_request(
-            "publishEpochHead",
-            &json!({ "epoch": dave_genesis.clone() }),
+        dave_d2.dpop_get_request(
+            "blue.catbird.chat.getDevices",
+            &format!("userDids={}", bob_acct.did),
         ),
     )
     .await;
-    assert_eq!(dv_early_status, StatusCode::UNAUTHORIZED, "{dv_early_body}");
-    {
-        let mut tx = pool.begin().await.unwrap();
-        sqlx::query("SET LOCAL session_replication_role = replica")
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        sqlx::query(
-            "UPDATE chat.device_promotion_audit \
-                SET recorded_at = clock_timestamp() - interval '73 hours' \
-              WHERE user_did = $1 AND device_id = $2 AND event_kind = 'pending_notice'",
-        )
-        .bind(&dave_acct.did)
-        .bind(dave_d2.device_id)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-        tx.commit().await.unwrap();
-    }
-    let (dv_aged_status, dv_aged_body) = http::send(
+    assert_eq!(dv2_read, StatusCode::OK, "{dv2_read_body}");
+    // The new active device can publish its genesis head at once.
+    let (dave_genesis, _) = build_epoch_public_for_device(&dave_d2, 0, [0x55_u8; 32], None, None);
+    let (dv_genesis_status, dv_genesis_body) = http::send(
         router.clone(),
         dave_d2.labyrinth_post_request("publishEpochHead", &json!({ "epoch": dave_genesis })),
     )
     .await;
-    assert_eq!(dv_aged_status, StatusCode::OK, "{dv_aged_body}");
+    assert_eq!(dv_genesis_status, StatusCode::OK, "{dv_genesis_body}");
+
+    // An abandoned pending device does not count as something to protect: it
+    // cannot approve anything. The account's next device starts active and can
+    // then deny the abandoned one.
+    let gina_acct = AccountIdentity::create().await;
+    let gina_d1 = DeviceIdentity::build(&gina_acct, "Gina First Browser", 2);
+    let gina_d2 = DeviceIdentity::build(&gina_acct, "Gina Abandoned Browser", 2);
+    let gina_d3 = DeviceIdentity::build(&gina_acct, "Gina Phone", 2);
+    let (g1_status, g1_body) = http::send(router.clone(), gina_d1.enroll_request()).await;
+    assert_eq!(g1_status, StatusCode::OK, "{g1_body}");
+    let (g2_status, g2_body) = http::send(router.clone(), gina_d2.enroll_request()).await;
+    assert_eq!(g2_status, StatusCode::OK, "{g2_body}");
+    assert_eq!(g2_body["device"]["status"], "pending_approval");
+    let gina_self_revoke = gina_d1.revocation_wrapper(gina_d1.device_id, 1);
+    let (g1_rev_status, g1_rev_body) = http::send(
+        router.clone(),
+        gina_d1.dpop_signed_post_request("blue.catbird.chat.revokeDevice", &gina_self_revoke),
+    )
+    .await;
+    assert_eq!(g1_rev_status, StatusCode::OK, "{g1_rev_body}");
+    let (g3_status, g3_body) = http::send(router.clone(), gina_d3.enroll_request()).await;
+    assert_eq!(g3_status, StatusCode::OK, "{g3_body}");
+    assert_eq!(g3_body["device"]["status"], "active");
+
+    // Each thing the hold protects keeps it: a head floor left by a purged
+    // backup, a remote conversation membership, a local one.
+    for (label, protect) in [("floor", 0_u8), ("remote-membership", 1), ("local-membership", 2)] {
+        let acct = AccountIdentity::create().await;
+        let first = DeviceIdentity::build(&acct, "Signed-Out Device", 2);
+        let next = DeviceIdentity::build(&acct, "Replacement Device", 2);
+        let (s1, b1) = http::send(router.clone(), first.enroll_request()).await;
+        assert_eq!(s1, StatusCode::OK, "{label}: {b1}");
+        match protect {
+            0 => {
+                sqlx::query(
+                    "INSERT INTO labyrinth.epoch_head_floors (did, max_epoch_number, updated_at) \
+                     VALUES ($1, 3, clock_timestamp())",
+                )
+                .bind(&acct.did)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            1 => {
+                sqlx::query(
+                    "INSERT INTO chat.remote_group_memberships \
+                     (conversation_id, user_did, sequencer_did, status, evidence_seq, \
+                      evidence_entry_id, updated_at) \
+                     VALUES ($1, $2, 'did:web:remote.example', 'active', 1, $3, clock_timestamp())",
+                )
+                .bind(Uuid::new_v4())
+                .bind(&acct.did)
+                .bind(Uuid::new_v4())
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            _ => {
+                // Foreign keys and lifecycle triggers are bypassed for this
+                // fixture row only; the rule reads nothing but its membership.
+                let mut tx = pool.begin().await.unwrap();
+                sqlx::query("SET LOCAL session_replication_role = replica")
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                sqlx::query(
+                    "INSERT INTO chat.participants \
+                     (participant_period_id, conversation_id, user_did, status, role, \
+                      role_transition_id, role_changed_at, created_by_did, created_by_device_id, \
+                      current_membership, created_at) \
+                     VALUES ($1, $2, $3, 'active', 'admin', $4, clock_timestamp(), $3, $5, \
+                      true, clock_timestamp())",
+                )
+                .bind(Uuid::new_v4())
+                .bind(Uuid::new_v4())
+                .bind(&acct.did)
+                .bind(Uuid::new_v4())
+                .bind(first.device_id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+                tx.commit().await.unwrap();
+            }
+        }
+        let self_revoke = first.revocation_wrapper(first.device_id, 1);
+        let (rs, rb) = http::send(
+            router.clone(),
+            first.dpop_signed_post_request("blue.catbird.chat.revokeDevice", &self_revoke),
+        )
+        .await;
+        assert_eq!(rs, StatusCode::OK, "{label}: {rb}");
+        let (s2, b2) = http::send(router.clone(), next.enroll_request()).await;
+        assert_eq!(s2, StatusCode::OK, "{label}: {b2}");
+        assert_eq!(b2["device"]["status"], "pending_approval", "{label}");
+    }
 
     // A never-initialized Labyrinth account has no prior head to chain. The
     // same full-loss gate admits explicit genesis only after the notice hold.
