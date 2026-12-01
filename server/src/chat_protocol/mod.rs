@@ -102,6 +102,8 @@ pub mod retained_json;
 
 pub mod error;
 pub mod federation_routing;
+#[cfg(test)]
+mod federation_routing_closed_gate_tests;
 pub use federation_routing::{
     resolve_participant_routing, ConversationRoutingIntent, FederationRoutingError,
     ParticipantRoutingIntent,
