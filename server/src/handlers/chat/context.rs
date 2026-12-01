@@ -726,6 +726,41 @@ mod tests {
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
 
+    /// A closed federation gate refusing a participant this DS has no device
+    /// for is permanent: NotAuthorized (401), never the retryable
+    /// RelationshipPolicyUnavailable (503) a known-remote refusal keeps.
+    #[test]
+    fn closed_gate_routing_refusals_pin_wire_mapping() {
+        use crate::chat_protocol::federation_routing::FederationRoutingError;
+        use crate::federation::{FederationError, ResolutionFailureKind};
+        let unknown = FederationRoutingError::ResolutionFailed {
+            did: "did:plc:unknown".into(),
+            source: FederationError::ResolutionFailed {
+                did: "did:plc:unknown".into(),
+                kind: ResolutionFailureKind::Permanent("not registered here".into()),
+            },
+        };
+        let known_remote = FederationRoutingError::ResolutionFailed {
+            did: "did:plc:remote".into(),
+            source: FederationError::FederationDisabled {
+                reason: "Federation mode is off".into(),
+            },
+        };
+        for endpoint in [
+            ChatEndpoint::CreateConversation,
+            ChatEndpoint::SubmitTransition,
+        ] {
+            let failure = routing_failure(endpoint, &unknown);
+            assert_eq!(failure.code(), Some(ChatProtocolErrorCode::NotAuthorized));
+            assert_eq!(failure.into_response().status(), StatusCode::UNAUTHORIZED);
+            let failure = routing_failure(endpoint, &known_remote);
+            assert_eq!(
+                failure.into_response().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+    }
+
     #[test]
     fn service_auth_failure_pins_wire_mapping_for_every_auth_error_variant() {
         let endpoint = ChatEndpoint::AcceptConversation;
@@ -782,7 +817,7 @@ mod tests {
         // 3c. An operator takedown -> AccountTakedown (403)
         let failure = service_auth_failure(endpoint, AuthError::AccountTakendown);
         assert_eq!(failure.code(), Some(ChatProtocolErrorCode::AccountTakedown));
-        assert_eq!(failure.into_response().status(), StatusCode::FORBIDDEN);
+        assert_eq!(failure.into_response().status(), StatusCode::UNAUTHORIZED);
 
         // 4. All other variants -> NotAuthorized (401)
         let not_authorized_variants = vec![

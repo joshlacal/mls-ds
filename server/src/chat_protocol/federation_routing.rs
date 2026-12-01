@@ -119,9 +119,70 @@ impl ParticipantRoutingIntent {
 }
 
 /// Trust/freshness profile for participant route resolution.
-enum RoutingResolution {
+pub(super) enum RoutingResolution {
     Cached,
     Authoritative,
+}
+
+/// How a closed federation gate classifies one participant, from this home's
+/// durable state only (no outbound resolution).
+#[derive(Debug, PartialEq, Eq)]
+enum ClosedGateParticipant {
+    /// A `did_ds_mappings` row (fresh or expired) names another DS.
+    KnownRemote,
+    /// A non-revoked, active device this home enrolled for the account
+    /// (federated shadow rows excluded). Routed local without resolution.
+    LocallyRegistered,
+    /// No local device, but an unexpired mapping to this DS: may still be
+    /// authoritatively refreshed as before.
+    FreshSelfMapping,
+    /// Nothing here says the participant lives on this DS.
+    Unknown,
+}
+
+/// `did` has a device this home enrolled and has not revoked. The predicate is
+/// the one enrollment, device approval and dormancy use for "local device"
+/// (`repository/auth.rs` `enrollment_requires_pending_hold`,
+/// `labyrinth/repo/directory.rs`, `expiry_sweep.rs`): `chat.devices` also
+/// holds `federated-group-device` shadow rows for remote members, which never
+/// count. `pending_approval` devices do not count either.
+async fn has_active_local_device(pool: &PgPool, did: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM chat.devices \
+              WHERE user_did = $1 AND status = 'active' AND revoked_at IS NULL \
+                AND NOT (dpop_jkt IS NULL AND device_name = 'federated-group-device') \
+         )",
+    )
+    .bind(crate::identity::canonical_did(did))
+    .fetch_one(pool)
+    .await
+}
+
+async fn classify_closed_gate_participant(
+    pool: &PgPool,
+    resolver: &DsResolver,
+    did: &str,
+) -> Result<ClosedGateParticipant, crate::federation::FederationError> {
+    // Any mapping to another DS, however stale, is remote knowledge. It wins
+    // over a local device so a closed gate never reroutes a known-remote
+    // participant to this home.
+    let mapped: Option<String> =
+        sqlx::query_scalar("SELECT ds_did FROM did_ds_mappings WHERE actor_did = $1")
+            .bind(crate::identity::canonical_did(did))
+            .fetch_optional(pool)
+            .await?;
+    if matches!(&mapped, Some(ds_did) if !resolver.is_self(ds_did)) {
+        return Ok(ClosedGateParticipant::KnownRemote);
+    }
+    if has_active_local_device(pool, did).await? {
+        return Ok(ClosedGateParticipant::LocallyRegistered);
+    }
+    let cached = resolver.get_cached(did).await?;
+    if matches!(cached, Some(endpoint) if resolver.is_self(&endpoint.did)) {
+        return Ok(ClosedGateParticipant::FreshSelfMapping);
+    }
+    Ok(ClosedGateParticipant::Unknown)
 }
 
 async fn resolve_participant_routing_with<'a, I>(
@@ -129,6 +190,25 @@ async fn resolve_participant_routing_with<'a, I>(
     resolver: Option<&DsResolver>,
     dids: I,
     resolution: RoutingResolution,
+) -> Result<BTreeMap<String, Option<String>>, FederationRoutingError>
+where
+    I: IntoIterator<Item = &'a String> + Clone,
+{
+    // The gate is read once per resolution and injected so the closed-gate
+    // rules are testable without the process-global mode override.
+    let gate = match resolution {
+        RoutingResolution::Authoritative => peer_policy::ensure_federation_open(),
+        RoutingResolution::Cached => Ok(()),
+    };
+    resolve_participant_routing_gated(pool, resolver, dids, resolution, gate).await
+}
+
+pub(super) async fn resolve_participant_routing_gated<'a, I>(
+    pool: &PgPool,
+    resolver: Option<&DsResolver>,
+    dids: I,
+    resolution: RoutingResolution,
+    gate: Result<(), crate::federation::FederationError>,
 ) -> Result<BTreeMap<String, Option<String>>, FederationRoutingError>
 where
     I: IntoIterator<Item = &'a String> + Clone,
@@ -144,29 +224,55 @@ where
     let self_did = resolver.self_did();
     // A closed federation gate must reject a known-remote (or not-yet-known)
     // participant before live declaration resolution can leave this home.
-    // Fresh self mappings may still be authoritatively refreshed for local work.
+    // A participant this home has enrolled a device for is local by durable
+    // state and routes local with no lookup (expired mapping TTLs cannot
+    // strand them). Fresh self mappings may still be authoritatively refreshed.
+    // A participant nothing here places on this DS cannot become routable by
+    // retrying while the gate stays closed, so that refusal is not retryable.
+    let mut locally_registered = std::collections::BTreeSet::new();
     if matches!(resolution, RoutingResolution::Authoritative) {
-        if let Err(source) = peer_policy::ensure_federation_open() {
-            let mut blocked_did = None;
+        if let Err(gate_error) = gate {
             for did in dids.clone() {
-                let cached = resolver.get_cached(did).await.map_err(|source| {
-                    FederationRoutingError::ResolutionFailed {
+                let class = classify_closed_gate_participant(pool, resolver, did)
+                    .await
+                    .map_err(|source| FederationRoutingError::ResolutionFailed {
                         did: did.clone(),
                         source,
+                    })?;
+                match class {
+                    ClosedGateParticipant::LocallyRegistered => {
+                        locally_registered.insert(did.clone());
                     }
-                })?;
-                if !matches!(cached, Some(endpoint) if endpoint.did == self_did) {
-                    blocked_did = Some(did.clone());
-                    break;
+                    ClosedGateParticipant::FreshSelfMapping => {}
+                    ClosedGateParticipant::KnownRemote => {
+                        return Err(FederationRoutingError::ResolutionFailed {
+                            did: did.clone(),
+                            source: gate_error,
+                        });
+                    }
+                    ClosedGateParticipant::Unknown => {
+                        return Err(FederationRoutingError::ResolutionFailed {
+                            did: did.clone(),
+                            source: crate::federation::FederationError::ResolutionFailed {
+                                did: did.clone(),
+                                kind: crate::federation::ResolutionFailureKind::Permanent(
+                                    "federation is closed and the participant has no \
+                                     device registered on this DS"
+                                        .to_string(),
+                                ),
+                            },
+                        });
+                    }
                 }
-            }
-            if let Some(did) = blocked_did {
-                return Err(FederationRoutingError::ResolutionFailed { did, source });
             }
         }
     }
 
     for did in dids {
+        if locally_registered.contains(did) {
+            routes.insert(did.clone(), None);
+            continue;
+        }
         let resolved = match resolution {
             RoutingResolution::Cached => resolver.resolve(did).await,
             RoutingResolution::Authoritative => resolver.resolve_authoritative_ds(did).await,
