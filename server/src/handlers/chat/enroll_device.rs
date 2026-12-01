@@ -193,8 +193,15 @@ fn validate_key_packages(
             now_unix_seconds: now_unix,
             max_bytes: MAX_KEY_PACKAGE_BYTES,
         };
-        let valid = wire::validate_key_package(&package.wrapper, policy)
-            .map_err(|_| ChatFailure::protocol(ENDPOINT, C::InvalidKeyPackage))?;
+        let valid =
+            wire::validate_key_package(&package.wrapper, policy).map_err(|error| match error {
+                wire::WireValidationError::UnsupportedCiphersuite { actual }
+                    if actual == wire::RETIRED_XWING_0X004D_CIPHERSUITE_CODE =>
+                {
+                    ChatFailure::protocol(ENDPOINT, C::ProtocolUpgradeRequired)
+                }
+                _ => ChatFailure::protocol(ENDPOINT, C::InvalidKeyPackage),
+            })?;
         // The declared `keyPackageRef` must equal the reference computed from the
         // validated wire bytes; a mismatch is a forged/duplicate reference.
         if valid.key_package_ref().as_slice() != package.key_package_ref.as_slice() {
@@ -203,4 +210,87 @@ fn validate_key_packages(
         validated.push(valid);
     }
     Ok(validated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat_protocol::error::ChatProtocolErrorCode;
+    use openmls::prelude::{tls_codec::Serialize as TlsSerialize, *};
+    use openmls_basic_credential::SignatureKeyPair;
+    use openmls_traits::OpenMlsProvider;
+
+    fn build_key_package_for_suite(
+        suite: Ciphersuite,
+        credential: &[u8],
+    ) -> (RawKeyPackage, Vec<u8>) {
+        let provider = openmls_libcrux_crypto::Provider::new().expect("libcrux provider");
+        let signer = SignatureKeyPair::new(suite.signature_algorithm()).expect("signer");
+        signer.store(provider.storage()).expect("store signer");
+        let sig_pub = signer.to_public_vec();
+        let capabilities = Capabilities::new(
+            Some(&[ProtocolVersion::Mls10]),
+            Some(&[suite]),
+            Some(&[]),
+            Some(&[]),
+            Some(&[CredentialType::Basic]),
+        );
+        let bundle = KeyPackage::builder()
+            .leaf_node_capabilities(capabilities)
+            .key_package_lifetime(Lifetime::init(100, 10_000))
+            .build(
+                suite,
+                &provider,
+                &signer,
+                CredentialWithKey {
+                    credential: BasicCredential::new(credential.to_vec()).into(),
+                    signature_key: sig_pub.clone().into(),
+                },
+            )
+            .expect("build key package");
+        let key_package_ref = bundle
+            .key_package()
+            .hash_ref(provider.crypto())
+            .expect("hash_ref")
+            .as_slice()
+            .to_vec();
+        let wrapper = MlsMessageOut::from(bundle.key_package().clone())
+            .tls_serialize_detached()
+            .expect("serialize key package");
+        (
+            RawKeyPackage {
+                wrapper,
+                key_package_ref,
+            },
+            sig_pub,
+        )
+    }
+
+    #[test]
+    fn retired_0x004d_key_package_returns_protocol_upgrade_required() {
+        let credential = b"did:plc:alicefixtureaaaaaaaaaaaa#70707070-7070-4070-b070-707070707070";
+        let (retired_pkg, retired_sig_pub) = build_key_package_for_suite(
+            Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519,
+            credential,
+        );
+        let err = validate_key_packages(&[retired_pkg], credential, &retired_sig_pub, 500)
+            .expect_err("retired 0x004D KeyPackage must be rejected");
+        assert_eq!(
+            err.code(),
+            Some(ChatProtocolErrorCode::ProtocolUpgradeRequired)
+        );
+
+        let (other_pkg, other_sig_pub) = build_key_package_for_suite(
+            Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519,
+            credential,
+        );
+        let err = validate_key_packages(&[other_pkg], credential, &other_sig_pub, 500)
+            .expect_err("non-retired unsupported suite must remain InvalidKeyPackage");
+        assert_eq!(err.code(), Some(ChatProtocolErrorCode::InvalidKeyPackage));
+
+        let (active_pkg, active_sig_pub) =
+            build_key_package_for_suite(wire::CLEAN_CIPHERSUITE, credential);
+        validate_key_packages(&[active_pkg], credential, &active_sig_pub, 500)
+            .expect("active 0x0010 KeyPackage must succeed");
+    }
 }

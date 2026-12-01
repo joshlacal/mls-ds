@@ -292,7 +292,16 @@ mod signed_admission {
                     max_bytes: 65536,
                 },
             )
-            .map_err(|_| DirectRequestStoreError::IdentityConflict)?;
+            .map_err(|error| match error {
+                crate::chat_protocol::wire::WireValidationError::UnsupportedCiphersuite {
+                    actual,
+                } if actual
+                    == crate::chat_protocol::wire::RETIRED_XWING_0X004D_CIPHERSUITE_CODE =>
+                {
+                    DirectRequestStoreError::ProtocolUpgradeRequired
+                }
+                _ => DirectRequestStoreError::IdentityConflict,
+            })?;
             let package_ref = bytes_field(grant.body(), "keyPackageRef")?;
             if bytes_field(&key["keyPackage"], "keyPackageRef")? != package_ref
                 || bytes_field(&key["keyPackage"], "sha256")? != Sha256::digest(&wrapper).as_slice()

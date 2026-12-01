@@ -16,7 +16,7 @@ use openmls::{
     ciphersuite::{
         hash_ref::make_key_package_ref, signable::Verifiable, signature::SignaturePublicKey,
     },
-    group::{ProposalStore, PublicGroup},
+    group::{LeafNodeLifetimePolicy, ProposalStore, PublicGroup},
     prelude::{
         Ciphersuite, ContentType, CredentialType, ExternalPubExtension, MlsMessageBodyIn,
         MlsMessageIn, ProcessedMessageContent, Proposal, ProposalOrRefType, ProtocolMessage,
@@ -39,9 +39,20 @@ use super::snapshot::{
 };
 use super::{xwing_kem_output_is_valid, xwing_public_key_is_valid};
 
-/// The only ciphersuite accepted by the clean chat protocol (`0x004D`).
-pub const XWING_CIPHERSUITE: Ciphersuite =
-    Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+/// The only ciphersuite accepted by the clean chat protocol (`0x0010`,
+/// IETF `draft-ietf-mls-pq-ciphersuites` MLKEM768-X25519 + AES-128-GCM + SHA-256 + Ed25519).
+pub const CLEAN_CIPHERSUITE: Ciphersuite =
+    Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519;
+/// Canonical lexicon/wire string for [`CLEAN_CIPHERSUITE`].
+pub const CLEAN_CIPHERSUITE_NAME: &str = "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519";
+/// Retired pre-cutover ciphersuite (`0x004D`) used to surface an explicit
+/// `ProtocolUpgradeRequired` error to un-updated clients (decision D5).
+pub const RETIRED_XWING_0X004D_CIPHERSUITE_CODE: u16 = 0x004D;
+/// Retired pre-cutover ciphersuite wire name (`0x004D`).
+pub const RETIRED_XWING_0X004D_CIPHERSUITE_NAME: &str =
+    "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519";
+/// Alias retained for internal tests migrating to [`CLEAN_CIPHERSUITE`].
+pub const XWING_CIPHERSUITE: Ciphersuite = CLEAN_CIPHERSUITE;
 const MLS_1_0_WIRE_VALUE: u16 = 1;
 const CLEAN_GROUP_ID_BYTES: usize = 32;
 const XWING_HASH_BYTES: usize = 32;
@@ -758,7 +769,7 @@ pub(crate) fn validate_clean_lifetime_with_max(
     now_unix_seconds: u64,
     max_lifetime_seconds: u64,
 ) -> Result<(), WireValidationError> {
-    if !(lifetime.not_before < now_unix_seconds && now_unix_seconds < lifetime.not_after) {
+    if !(lifetime.not_before <= now_unix_seconds && now_unix_seconds < lifetime.not_after) {
         return Err(WireValidationError::InvalidLifetime {
             now: now_unix_seconds,
             not_before: lifetime.not_before,
@@ -1347,14 +1358,28 @@ fn process_public_commit_with_max(
     let path_ciphertext_counts = commit.path_ciphertext_counts.clone();
     let protocol_message = commit.into_protocol_message();
     let processed = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        next_state.public_group().process_message_at(
-            next_state.provider().crypto(),
-            protocol_message,
-            openmls::prelude::UnixSeconds::new(policy.now_unix_seconds),
-        )
+        next_state
+            .public_group()
+            .process_message_with_lifetime_policy(
+                next_state.provider().crypto(),
+                protocol_message,
+                LeafNodeLifetimePolicy::VerifyAt(policy.now_unix_seconds),
+            )
     }))
     .map_err(|_| WireValidationError::InvalidPublicCommit)?
-    .map_err(|_| WireValidationError::InvalidPublicCommit)?;
+    .map_err(|error| match error {
+        openmls::group::PublicProcessMessageError::ValidationError(
+            openmls::group::ValidationError::KeyPackageVerifyError(_),
+        )
+        | openmls::group::PublicProcessMessageError::InvalidCommit(
+            openmls::group::StageCommitError::ProposalValidationError(
+                openmls::group::ProposalValidationError::LeafNodeValidation(
+                    openmls::treesync::errors::LeafNodeValidationError::Lifetime(_),
+                ),
+            ),
+        ) => WireValidationError::InvalidCommitAdd,
+        _ => WireValidationError::InvalidPublicCommit,
+    })?;
     if processed.group_id().as_slice() != prior_binding.group_id()
         || processed.epoch().as_u64() != prior_binding.epoch()
         || processed.sender() != &Sender::Member(sender_member.index)
@@ -1755,13 +1780,13 @@ pub fn validate_group_info(
     .map_err(|_| WireValidationError::WrongGroupInfoSigner)?;
 
     let (public_group, _group_info) = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        PublicGroup::from_external_at(
+        PublicGroup::from_external_with_lifetime_policy(
             provider.crypto(),
             provider.storage(),
             ratchet_tree,
             verifiable_group_info,
             ProposalStore::new(),
-            openmls::prelude::UnixSeconds::new(policy.now_unix_seconds),
+            LeafNodeLifetimePolicy::VerifyAt(policy.now_unix_seconds),
         )
     }))
     .map_err(|_| WireValidationError::InvalidGroupInfo)?

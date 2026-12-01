@@ -377,7 +377,7 @@ DECLARE
     ];
 
     -- BEGIN GENERATED CLEAN-SLATE SEAL
-    -- 71 migrations after 20260828000005 (155 total, max 20261117000005); chat tables: 100; chat views: 1.
+    -- 75 migrations after 20260828000005 (159 total, max 20261201000001); chat tables: 100; chat views: 1.
     v_clean_slate_versions BIGINT[] := ARRAY[
         20260905000001::BIGINT,
         20260907000001::BIGINT,
@@ -449,7 +449,11 @@ DECLARE
         20261117000002::BIGINT,
         20261117000003::BIGINT,
         20261117000004::BIGINT,
-        20261117000005::BIGINT
+        20261117000005::BIGINT,
+        20261124000001::BIGINT,
+        20261124000002::BIGINT,
+        20261125000001::BIGINT,
+        20261201000001::BIGINT
     ];
     v_clean_slate_descriptions TEXT[] := ARRAY[
         'chat historical recovery package mapping',
@@ -522,7 +526,11 @@ DECLARE
         'transport retention time',
         'account deletion relay receipts',
         'hosted erasure obligations',
-        'remote recovery package transfers'
+        'remote recovery package transfers',
+        'pin search path for extension calls',
+        'moderation account labels',
+        'space uri at space',
+        'pq0010 protocol capabilities'
     ];
     v_clean_slate_checksums TEXT[] := ARRAY[
         'a66f9dc9bd5f8f1cb3da0f3ddfcb64c08fc068de39602891e584c86cdbaebd1de2d29b6bb46959155496639ad12f9c5d',
@@ -595,7 +603,11 @@ DECLARE
         '10063fa29142ba09f069c75ffb79c14d6cfe4a5a361e3dbf80b5aa052a09dc1bc8c96350723529448db338ba1fe4746b',
         '80854c0776dbaae4903e09266c840b5d22ba64e555b66257e5608a7905694377bd6b5c6bf674c2fe19fbc81299f71fc0',
         '152e0de5c9c1b963eb247ccbe34b84e7f60bb0f6e578591942cbce5b4a6a3e7d6db5f03fedb63bbf74d97026e7c4edf3',
-        'adf2dd561f16f4d7ae83ee3c158c0dbe098a9d1badc83f2632c790f1a43c9fcf22e4f581c96a96b2c43cb56c6765cc15'
+        'adf2dd561f16f4d7ae83ee3c158c0dbe098a9d1badc83f2632c790f1a43c9fcf22e4f581c96a96b2c43cb56c6765cc15',
+        '1e99dfd1a6a20377121be2484184e90ff603f50c05128d674a359398dfd37b7309f33f672ab0fe9537f13b2f67b2fd22',
+        '6bbf1b0980d6e6734ec35adbbfe963e452b8a886c03ffba3aa4501ed28e955b4f989de93b82df291d0e62e45c846bf69',
+        '897c4b1ed3f5bda25a9291e8c95e9da82965e717f80a9f1a7d2afd279507e25a43c30d578365b2ee387fee73cebbeb90',
+        'faec94be0a67f41cfae4a3840be11180d83d571beca58241367547323d3efdec3661c5adcc70f9c674c724a5e560c377'
     ];
     v_clean_slate_tables TEXT[] := ARRAY[
         'account_deletion_operations',

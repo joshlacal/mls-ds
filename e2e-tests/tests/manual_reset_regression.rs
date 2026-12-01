@@ -37,7 +37,7 @@ fn test_client() -> TestClient {
     TestClient::new(&url, &secret)
 }
 
-const CIPHER_SUITE: &str = "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519";
+const CIPHER_SUITE: &str = "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519";
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires running mls-ds server with bootstrapResetGroup wired (mls-ds da85949+)"]

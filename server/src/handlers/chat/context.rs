@@ -446,6 +446,25 @@ pub(crate) async fn try_relay_remote_lifecycle(
     Ok(response.map(json_ok))
 }
 
+fn is_retired_0x004d_enrollment_capability(signed_bytes: &[u8]) -> bool {
+    if signed_bytes.len() > 16 * 1024 * 1024 {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(signed_bytes)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("body")?
+                .get("capability")?
+                .get("cipherSuite")?
+                .as_str()
+                .map(|suite| {
+                    suite == crate::chat_protocol::wire::RETIRED_XWING_0X004D_CIPHERSUITE_NAME
+                })
+        })
+        .unwrap_or(false)
+}
+
 pub(crate) async fn admit_enrollment_operation_only(
     pool: &DbPool,
     runtime: &ChatRuntime,
@@ -456,8 +475,14 @@ pub(crate) async fn admit_enrollment_operation_only(
     require_cutover(runtime, endpoint)?;
     let principal = verify_service_principal(pool, endpoint, headers).await?;
     let signed_bytes = signed_request_bytes(body, endpoint)?;
-    let enrollment_body = transcript::decode_and_verify_enrollment_body(&signed_bytes)
-        .map_err(|_| ChatFailure::protocol(endpoint, ChatProtocolErrorCode::InvalidRequest))?;
+    let enrollment_body =
+        transcript::decode_and_verify_enrollment_body(&signed_bytes).map_err(|_| {
+            if is_retired_0x004d_enrollment_capability(&signed_bytes) {
+                ChatFailure::protocol(endpoint, ChatProtocolErrorCode::ProtocolUpgradeRequired)
+            } else {
+                ChatFailure::protocol(endpoint, ChatProtocolErrorCode::InvalidRequest)
+            }
+        })?;
     let device_id = enrollment_body.device_id().as_str().to_owned();
     let method =
         CanonicalHttpMethod::parse("POST").map_err(|_| ChatFailure::invariant(endpoint))?;
@@ -917,5 +942,42 @@ mod tests {
                 endpoint.nsid()
             );
         }
+    }
+
+    #[test]
+    fn retired_0x004d_enrollment_capability_triggers_protocol_upgrade_required_detection() {
+        let retired = serde_json::json!({
+            "body": {
+                "capability": {
+                    "cipherSuite": crate::chat_protocol::wire::RETIRED_XWING_0X004D_CIPHERSUITE_NAME
+                }
+            }
+        });
+        assert!(is_retired_0x004d_enrollment_capability(
+            &serde_json::to_vec(&retired).unwrap()
+        ));
+
+        let active = serde_json::json!({
+            "body": {
+                "capability": {
+                    "cipherSuite": crate::chat_protocol::wire::CLEAN_CIPHERSUITE_NAME
+                }
+            }
+        });
+        assert!(!is_retired_0x004d_enrollment_capability(
+            &serde_json::to_vec(&active).unwrap()
+        ));
+
+        let unknown = serde_json::json!({
+            "body": {
+                "capability": {
+                    "cipherSuite": "MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519"
+                }
+            }
+        });
+        assert!(!is_retired_0x004d_enrollment_capability(
+            &serde_json::to_vec(&unknown).unwrap()
+        ));
+        assert!(!is_retired_0x004d_enrollment_capability(b"not-json"));
     }
 }

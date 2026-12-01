@@ -49,8 +49,8 @@ url = { version = "2", optional = true }
 # Only for tests that include catbird-mls/tests/mock_{storage,credentials}.rs
 # (app-metadata storage beside a real orchestrator); pinned exactly as catbird-mls.
 [dev-dependencies]
-openmls_traits = { version = "=0.6.0-rc.3", git = "https://github.com/joshlacal/openmls", rev = "679bdc31ef44dc919f28aee9ce442ec8eb0682c0", features = ["extensions-draft", "draft-ietf-mls-pq-ciphersuites"] }
-openmls_basic_credential = { version = "=0.6.0-rc.3", git = "https://github.com/joshlacal/openmls", rev = "679bdc31ef44dc919f28aee9ce442ec8eb0682c0", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_traits = { version = "=0.7.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["extensions-draft", "draft-ietf-mls-pq-ciphersuites"] }
+openmls_basic_credential = { version = "=0.7.0-rc.1", git = "https://github.com/joshlacal/openmls", rev = "8724162888dc9d9d71d84e997286cadfb1084d83", features = ["draft-ietf-mls-pq-ciphersuites"] }
 petrel-spaces = { path = "../../Petrel/rust/petrel-spaces" }
 petrel-repo = { path = "../../Petrel/rust/petrel-repo" }
 labyrinth = { path = "../../labyrinth" }

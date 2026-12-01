@@ -58,7 +58,7 @@ fn recovery_key_package(device_signing: &SigningKey, credential: &[u8]) -> (Vec<
     use openmls_traits::OpenMlsProvider;
 
     let provider = openmls_libcrux_crypto::Provider::new().unwrap();
-    let ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+    let ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519;
     let signer = SignatureKeyPair::from_raw(
         ciphersuite.signature_algorithm(),
         device_signing.to_bytes().to_vec(),

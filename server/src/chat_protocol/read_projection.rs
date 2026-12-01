@@ -1075,7 +1075,7 @@ fn encode_canonical_chat_json<T: Serialize>(
 // in produced canonical bytes.
 // ============================================================================
 
-const CIPHER_SUITE_V1: &str = "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519";
+const CIPHER_SUITE_V1: &str = "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519";
 const LIFECYCLE_ACTIVE: &str = "active";
 const LIFECYCLE_SUPERSEDED: &str = "superseded";
 const CONVERSATION_KIND_DIRECT: &str = "direct";

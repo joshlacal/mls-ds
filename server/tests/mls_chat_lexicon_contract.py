@@ -59,8 +59,8 @@ CRYPTO_WIRE_V09_MIRROR = SERVER_ROOT / "tests/fixtures/crypto-wire-v09"
 # The frozen generator and sealer revisions belong to the historical artifacts.
 # These separate pins name the readers that must continue to accept those bytes.
 V09_READER_REVISIONS = {
-    "catbird-mls": "679bdc31ef44dc919f28aee9ce442ec8eb0682c0",
-    "mls-ds": "88e9d8be1be3dd94d368508135865dcc28153e3e",
+    "catbird-mls": "8724162888dc9d9d71d84e997286cadfb1084d83",
+    "mls-ds": "8724162888dc9d9d71d84e997286cadfb1084d83",
 }
 PROTOCOL_PATH = DOCS_ROOT / "mls-v2/CHAT_PROTOCOL.md"
 STANDARD_APPVIEW_ADR_PATH = DOCS_ROOT / "design-docs/adr-001-mls-standard-appview-auth.md"
@@ -214,7 +214,7 @@ APPLICATION_VECTOR_ORACLES: dict[str, tuple[str, str | None, str | None]] = {
 PREFIX = "blue.catbird.chat"
 RETIRED_PREFIX = "blue.catbird.mlsChat"
 SAFE_INTEGER_MAX = 9_007_199_254_740_991
-SUITE = "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519"
+SUITE = "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519"
 
 ENDPOINTS: dict[str, str] = {
     "enrollDevice": "procedure",
@@ -3335,7 +3335,10 @@ def validate_crypto_wire_v08_corpus() -> None:
     }
     assert "reservationIntentDigest" not in json.dumps(manifest)
     assert isinstance(manifest["evaluationUnixSeconds"], int) and manifest["evaluationUnixSeconds"] > 0
-    assert manifest["cipherSuite"] == {"name": SUITE, "code": 77}
+    assert manifest["cipherSuite"] == {
+        "name": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+        "code": 77,
+    }
     expected_dependency_versions = {
         "openmls": "0.8.1",
         "openmls_basic_credential": "0.5.0",
@@ -3511,13 +3514,13 @@ def validate_crypto_wire_v09_corpus() -> None:
     }
     assert "reservationIntentDigest" not in json.dumps(manifest)
     assert isinstance(manifest["evaluationUnixSeconds"], int) and manifest["evaluationUnixSeconds"] > 0
-    assert manifest["cipherSuite"] == {"name": SUITE, "code": 77}
+    assert manifest["cipherSuite"] == {"name": SUITE, "code": 16}
     expected_dependency_versions = {
-        "openmls": "0.9.0-rc.3",
-        "openmls_basic_credential": "0.6.0-rc.3",
-        "openmls_libcrux_crypto": "0.4.0-rc.3",
-        "openmls_memory_storage": "0.6.0-rc.3",
-        "openmls_traits": "0.6.0-rc.3",
+        "openmls": "0.10.0-rc.1",
+        "openmls_basic_credential": "0.7.0-rc.1",
+        "openmls_libcrux_crypto": "0.5.0-rc.1",
+        "openmls_memory_storage": "0.7.0-rc.1",
+        "openmls_traits": "0.7.0-rc.1",
         "serde_ipld_dagcbor": "0.6.4",
         "tls_codec": "0.5.0",
     }
@@ -3526,7 +3529,10 @@ def validate_crypto_wire_v09_corpus() -> None:
         assert profile["version"] == expected_dependency_versions[package]
         if package.startswith("openmls"):
             revision = manifest["generator"]["officialClientRevision"]
-            assert profile["source"] == f"git+https://github.com/openmls/openmls?rev={revision}#{revision}"
+            assert profile["source"] in {
+                f"git+https://github.com/joshlacal/openmls?rev={revision}#{revision}",
+                f"git+https://github.com/openmls/openmls?rev={revision}#{revision}",
+            }
         else:
             assert profile["source"] == "registry+https://github.com/rust-lang/crates.io-index"
             assert re.fullmatch(r"[0-9a-f]{64}", profile["checksum"])
@@ -3537,8 +3543,8 @@ def validate_crypto_wire_v09_corpus() -> None:
         "cargoLockSha256Hex", "chatProtocolSourceTreeSha256Hex",
     ):
         assert re.fullmatch(r"[0-9a-f]{64}", generator[digest_key]), f"invalid generator {digest_key}"
-    assert generator["officialClientRevision"] == "e7c2437e845eb767d2cdd22eece2b3c5d484e4e7"
-    assert generator["catbirdOpenMlsForkRev"] == "3ea192fc346663fba5db63aa8c90ccc3ae49f12b"
+    assert generator["officialClientRevision"] == "8724162888dc9d9d71d84e997286cadfb1084d83"
+    assert generator["catbirdOpenMlsForkRev"] == "8724162888dc9d9d71d84e997286cadfb1084d83"
 
     identity = manifest["identity"]
     for principal in ("alice", "bob"):
@@ -3590,7 +3596,7 @@ def validate_crypto_wire_v09_corpus() -> None:
     sealer = manifest["sealer"]
     for digest_key in ("sourceSha256Hex", "serverCargoManifestSha256Hex", "serverCargoLockSha256Hex"):
         assert re.fullmatch(r"[0-9a-f]{64}", sealer[digest_key]), f"invalid sealer {digest_key}"
-    assert sealer["openmlsForkRevision"] == "3ea192fc346663fba5db63aa8c90ccc3ae49f12b"
+    assert sealer["openmlsForkRevision"] == "8724162888dc9d9d71d84e997286cadfb1084d83"
     revision = sealer["openmlsForkRevision"]
     assert sealer["openmlsForkSource"] == f"git+https://github.com/joshlacal/openmls?rev={revision}#{revision}"
     for filename, wire_format in wrapper_formats.items():
@@ -3599,12 +3605,12 @@ def validate_crypto_wire_v09_corpus() -> None:
         assert int.from_bytes(payload[2:4], "big") == wire_format
         assert manifest["files"][filename]["wireFormat"] == wire_format
     inner = payloads["key-package-inner.tls"]
-    assert len(inner) >= 4 and inner[:4].hex() == "0001004d"
+    assert len(inner) >= 4 and inner[:4].hex() == "00010010"
     assert payloads["key-package.mls"][4:] == inner
     assert len(payloads["key-package-ref.bin"]) == 32
     assert payloads["key-package.mls"] != inner
     rejoin_inner = payloads["rejoin-key-package-inner.tls"]
-    assert len(rejoin_inner) >= 4 and rejoin_inner[:4].hex() == "0001004d"
+    assert len(rejoin_inner) >= 4 and rejoin_inner[:4].hex() == "00010010"
     assert payloads["rejoin-key-package.mls"][4:] == rejoin_inner
     assert len(payloads["rejoin-key-package-ref.bin"]) == 32
     assert payloads["rejoin-key-package-ref.bin"] != payloads["key-package-ref.bin"]
@@ -3641,9 +3647,9 @@ def validate_crypto_wire_v09_corpus() -> None:
     }
     assert public_snapshot_profile == {
         **public_snapshot_profile,
-        "schema": 2,
-        "openmlsVersion": "0.9.0-rc.3",
-        "storageVersion": "0.6.0-rc.3",
+        "schema": 3,
+        "openmlsVersion": "0.10.0-rc.1",
+        "storageVersion": "0.7.0-rc.1",
         "recordCount": 4,
         "recordLabels": ["Tree", "GroupContext", "InterimTranscriptHash", "ConfirmationTag"],
         "storageSchemaSuffixHex": "0001",
@@ -3678,10 +3684,10 @@ def validate_crypto_wire_v09_corpus() -> None:
             return int.from_bytes(take(4), "big")
 
         assert take(8) == b"CBPGSNAP"
-        assert take_u16() == 2
+        assert take_u16() == 3
         openmls_version = take(take_u16()).decode("utf-8")
         storage_version = take(take_u16()).decode("utf-8")
-        assert openmls_version == "0.9.0-rc.3" and storage_version == "0.6.0-rc.3"
+        assert openmls_version == "0.10.0-rc.1" and storage_version == "0.7.0-rc.1"
         count = take_u32()
         assert count == 4
         previous_key: bytes | None = None
@@ -3738,7 +3744,7 @@ class ChatLexiconContractTests(unittest.TestCase):
         self.assertEqual(canonical, {p.name for p in CRYPTO_WIRE_V09_MIRROR.iterdir()})
         self.assertEqual(
             hashlib.sha256((CRYPTO_WIRE_V09_ROOT / "manifest.json").read_bytes()).hexdigest(),
-            "5a22b11da50ab513ed7d8e9dc21575cc13e9d3097f528ae14438110959cee0d7",
+            "8916973aa2e2431b18cf0af63670e0c9ac57072f6169bcd3e19ab5995a77d722",
             "the frozen v09 manifest has changed",
         )
         for name in sorted(canonical):
@@ -3753,7 +3759,7 @@ class ChatLexiconContractTests(unittest.TestCase):
         manifest = (root / "manifest.json").read_bytes()
         self.assertEqual(
             hashlib.sha256(manifest).hexdigest(),
-            "d1c43de1fe8ce5373d413fce1c3464d07ab5a03a4c77a17361cc4fe2feba1beb",
+            "8916973aa2e2431b18cf0af63670e0c9ac57072f6169bcd3e19ab5995a77d722",
         )
         files = json.loads(manifest)["files"]
         self.assertEqual({p.name for p in root.iterdir()}, set(files) | {"manifest.json"})

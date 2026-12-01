@@ -162,13 +162,13 @@ pub fn verify_final_group_info(
     .map_err(|_| WireValidationError::WrongGroupInfoSigner)?
     .map_err(|_| WireValidationError::WrongGroupInfoSigner)?;
     let (group, _) = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        PublicGroup::from_external_at(
+        PublicGroup::from_external_with_lifetime_policy(
             provider.crypto(),
             provider.storage(),
             tree,
             info,
             ProposalStore::new(),
-            openmls::prelude::UnixSeconds::new(policy.now_unix_seconds),
+            LeafNodeLifetimePolicy::VerifyAt(policy.now_unix_seconds),
         )
     }))
     .map_err(|_| WireValidationError::InvalidGroupInfo)?

@@ -242,7 +242,7 @@ async fn read_device_view_returns_fields_and_status_only_counts() {
     assert_eq!(capabilities["mlsVersion"], "1.0");
     assert_eq!(
         capabilities["cipherSuite"],
-        "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519"
+        "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519"
     );
     assert!(capabilities.get("protocolVersion").is_some());
 }

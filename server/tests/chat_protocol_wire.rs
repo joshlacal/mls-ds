@@ -263,9 +263,19 @@ fn key_package_fixture_with_profile(
     let mut builder = KeyPackage::builder().key_package_lifetime(lifetime);
     if exact_capabilities {
         builder = builder.leaf_node_capabilities(capabilities);
-    }
-    if last_resort {
-        builder = builder.mark_as_last_resort();
+    } else {
+        // OpenMLS 0.10 (#2205) narrowed builder defaults to the active suite only, so
+        // supply explicit over-broad capabilities to exercise UnsupportedCapabilities.
+        builder = builder.leaf_node_capabilities(Capabilities::new(
+            Some(&[ProtocolVersion::Mls10]),
+            Some(&[
+                XWING_CIPHERSUITE,
+                Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519,
+            ]),
+            Some(&[ExtensionType::ApplicationId]),
+            Some(&[]),
+            Some(&[CredentialType::Basic]),
+        ));
     }
     let bundle = builder
         .build(
@@ -278,19 +288,43 @@ fn key_package_fixture_with_profile(
             },
         )
         .expect("build XWing KeyPackage");
-    let inner = bundle
+    let mut inner = bundle
         .key_package()
         .tls_serialize_detached()
         .expect("serialize inner KeyPackage");
-    let wrapped = MlsMessageOut::from(bundle.key_package().clone())
+    let mut wrapped = MlsMessageOut::from(bundle.key_package().clone())
         .tls_serialize_detached()
         .expect("serialize wire-format 5 MLSMessage");
-    let key_package_ref = bundle
+    let mut key_package_ref = bundle
         .key_package()
         .hash_ref(provider.crypto())
         .expect("OpenMLS hash_ref")
         .as_slice()
         .to_vec();
+    if last_resort {
+        // OpenMLS 0.10 (#2205) requires ExtensionType::LastResort in leaf capabilities to call
+        // `.mark_as_last_resort()`, which would fail capability validation first. Splice a signed
+        // KeyPackage-level LastResort extension directly so the UnsupportedExtensions check runs.
+        let mut wire_kp = TestWireKeyPackage::tls_deserialize_exact(&inner)
+            .expect("parse KeyPackage into RFC wire mirror");
+        wire_kp.payload.extensions.push(TestExtension {
+            extension_type: u16::from(ExtensionType::LastResort),
+            extension_data: Vec::new().into(),
+        });
+        resign_test_key_package(&mut wire_kp, &signer);
+        inner = wire_kp
+            .tls_serialize_detached()
+            .expect("serialize resigned LastResort inner KeyPackage");
+        wrapped = wrap_test_key_package(&wire_kp);
+        key_package_ref = openmls::ciphersuite::hash_ref::make_key_package_ref(
+            &inner,
+            XWING_CIPHERSUITE,
+            provider.crypto(),
+        )
+        .expect("hash_ref for resigned LastResort KeyPackage")
+        .as_slice()
+        .to_vec();
+    }
     KeyPackageFixture {
         wrapped,
         inner,
@@ -579,7 +613,7 @@ fn key_package_rejects_raw_inner_wrong_wrapper_trailing_truncation_and_nonminima
 
     assert!(matches!(
         validate_key_package(&fixture.inner, policy),
-        Err(WireValidationError::WrongWireFormat { actual: 0x004D, .. })
+        Err(WireValidationError::WrongWireFormat { actual: 0x0010, .. })
     ));
 
     let mut wrong_version = fixture.wrapped.clone();
@@ -683,7 +717,7 @@ fn key_package_lifetime_boundaries_are_closed_and_checked() {
     let credential = b"did:plc:alice#lifetime";
     let fixture = key_package_fixture(credential, Lifetime::init(100, 1_000));
 
-    for now in [100, 1_000] {
+    for now in [99, 1_000] {
         assert!(matches!(
             validate_key_package(
                 &fixture.wrapped,
@@ -692,6 +726,11 @@ fn key_package_lifetime_boundaries_are_closed_and_checked() {
             Err(WireValidationError::InvalidLifetime { now: actual, .. }) if actual == now
         ));
     }
+    validate_key_package(
+        &fixture.wrapped,
+        key_package_policy(&fixture, credential, 100),
+    )
+    .expect("inclusive not_before boundary is accepted (not_before <= now < not_after)");
     validate_key_package(
         &fixture.wrapped,
         key_package_policy(
@@ -2440,9 +2479,15 @@ fn public_commit_raw_profile_rejects_every_unsupported_proposal_family() {
         proposal.extend_from_slice(&proposal_type.to_be_bytes());
         proposal.extend_from_slice(&body);
         let mutated = replace_public_commit_proposals(&fixture.public_add_commit, proposal);
+        let expected_err = if name == "GREASE" {
+            // OpenMLS 0.10 rejects GREASE proposal payloads during TLS wire decode (RFC 9420 §13.5).
+            WireValidationError::Malformed
+        } else {
+            WireValidationError::UnsupportedCommitProposal
+        };
         assert_eq!(
             validate_public_commit(&mutated, MAX_PUBLIC_MESSAGE_WIRE_BYTES).expect_err(name),
-            WireValidationError::UnsupportedCommitProposal,
+            expected_err,
             "{name} escaped the closed Add/Remove profile"
         );
     }
@@ -2724,10 +2769,40 @@ fn rightmost_member_commits_round_trip_across_trimmed_non_power_of_two_trees() {
 #[test]
 fn group_info_rejects_openmls_default_creator_capabilities() {
     let now = frozen_now();
-    let fixture = genesis_group_info_fixture(None, Some(Lifetime::init(now - 60, now + 3_600)));
+    // OpenMLS 0.10 (#2205) narrowed builder default capabilities to the single active suite;
+    // explicitly construct broad multi-suite capabilities to verify closed-profile rejection.
+    let broad_capabilities = Capabilities::new(
+        Some(&[ProtocolVersion::Mls10]),
+        Some(&[
+            XWING_CIPHERSUITE,
+            Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519,
+        ]),
+        Some(&[]),
+        Some(&[]),
+        Some(&[CredentialType::Basic]),
+    );
+    let broad_fixture = genesis_group_info_fixture(
+        Some(broad_capabilities),
+        Some(Lifetime::init(now - 60, now + 3_600)),
+    );
+    assert_eq!(
+        validate_group_info(
+            &broad_fixture.bytes,
+            standalone_group_info_policy(&broad_fixture),
+        )
+        .expect_err("multi-suite creator capabilities must not pass the closed profile"),
+        WireValidationError::UnsupportedCapabilities
+    );
+    // And verify OpenMLS 0.10's minimal default matches the closed single-suite profile.
+    let minimal_default =
+        genesis_group_info_fixture(None, Some(Lifetime::init(now - 60, now + 3_600)));
     assert!(
-        validate_group_info(&fixture.bytes, standalone_group_info_policy(&fixture)).is_err(),
-        "OpenMLS defaults advertise four suites and must not pass the closed profile"
+        validate_group_info(
+            &minimal_default.bytes,
+            standalone_group_info_policy(&minimal_default),
+        )
+        .is_ok(),
+        "OpenMLS 0.10 minimal default capabilities must satisfy the closed single-suite profile"
     );
 }
 
@@ -3566,26 +3641,26 @@ fn strict_trusted_time_boundaries_99_100_150_200_201() {
 
     let check_at = |seconds: u64| {
         let provider = openmls_libcrux_crypto::Provider::new().expect("provider");
-        PublicGroup::from_external_at(
+        PublicGroup::from_external_with_lifetime_policy(
             provider.crypto(),
             provider.storage(),
             tree.clone(),
             group_info.clone(),
             ProposalStore::new(),
-            openmls::prelude::UnixSeconds::new(seconds),
+            LeafNodeLifetimePolicy::VerifyAt(seconds),
         )
     };
 
     // 99 is before not_before (100) -> Err
     assert!(check_at(99).is_err(), "99 must be rejected");
 
-    // 100 is equal to not_before (strict inequality: 100 < now) -> Err
-    assert!(check_at(100).is_err(), "100 must be rejected");
+    // 100 is equal to not_before (inclusive lower bound: not_before <= now < not_after) -> Ok
+    assert!(check_at(100).is_ok(), "100 must be accepted");
 
-    // 150 is strictly within (100, 200) -> Ok
+    // 150 is strictly within [100, 200) -> Ok
     assert!(check_at(150).is_ok(), "150 must be accepted");
 
-    // 200 is equal to not_after (strict inequality: now < 200) -> Err
+    // 200 is equal to not_after (exclusive upper bound: now < 200) -> Err
     assert!(check_at(200).is_err(), "200 must be rejected");
 
     // 201 is after not_after (200) -> Err
@@ -3887,13 +3962,13 @@ fn test_current_at_identical_injected_storage_failure_no_write() {
         group_info.clone(),
         ProposalStore::new(),
     );
-    let res_at = PublicGroup::from_external_at(
+    let res_at = PublicGroup::from_external_with_lifetime_policy(
         provider_at.crypto(),
         &storage_at,
         tree,
         group_info.clone(),
         ProposalStore::new(),
-        openmls::prelude::UnixSeconds::new(now + 10),
+        LeafNodeLifetimePolicy::VerifyAt(now + 10),
     );
 
     assert_eq!(
@@ -3926,13 +4001,13 @@ fn test_current_at_identical_injected_storage_failure_no_write() {
         group_info.clone(),
         ProposalStore::new(),
     );
-    let val_res_at = PublicGroup::from_external_at(
+    let val_res_at = PublicGroup::from_external_with_lifetime_policy(
         provider_at.crypto(),
         &val_at_storage,
         empty_tree,
         group_info,
         ProposalStore::new(),
-        openmls::prelude::UnixSeconds::new(150),
+        LeafNodeLifetimePolicy::VerifyAt(150),
     );
     assert!(val_res_current.is_err());
     assert!(val_res_at.is_err());
