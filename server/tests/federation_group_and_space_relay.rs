@@ -595,7 +595,7 @@ async fn a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_hom
             SECRET.as_bytes(),
             Some(Arc::new(common::proof_i13_signer_for(SEQ))),
         )
-        .with_sim_hooks(seq_hooks)
+        .with_sim_hooks(seq_hooks.clone())
         .with_relationship_authority_of(&seq_rt),
     );
 
@@ -679,6 +679,18 @@ async fn a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_hom
         signing: auth,
     };
     http::cache_device_did(&sender).await;
+    // Authenticated requests record the sender's UTC activity day even when
+    // the sequencer declines the send. Seed an already-active sender so the
+    // snapshots below still compare every device column and all chat state.
+    sqlx::query(
+        "UPDATE chat.devices SET last_active_at = $3 WHERE user_did = $1 AND device_id = $2",
+    )
+    .bind(&sender.did)
+    .bind(sender.device_id)
+    .bind(catbird_server::chat_protocol::device_activity::coarse_activity_day(Utc::now()))
+    .execute(&home_pool)
+    .await
+    .unwrap();
     let impostor = http::seed_device(&home_pool).await;
     let answer = |reply: &(StatusCode, Option<String>, Value)| {
         (
@@ -860,8 +872,240 @@ async fn a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_hom
     );
     assert_eq!(entries().await, sequenced_entries);
 
+    // HOME still has only the membership prefix. The sender has SEQ's
+    // receipt for the first message and signs an ACK for it on its next send.
+    *relationships.lock().unwrap() = None;
+    let home_head: i64 = sqlx::query_scalar(
+        "SELECT next_entry_seq - 1 FROM chat.conversations WHERE conversation_id = $1",
+    )
+    .bind(fixture.conversation_id)
+    .fetch_one(&home_pool)
+    .await
+    .unwrap();
+    assert_eq!(home_head, seq - 1);
+    let next = fixture.next_sender_signed_request();
+    let with_ack = serde_json::to_vec(&json!({
+        "signedRequest": next,
+        "acknowledge": signed_sender_ack(&fixture, seq),
+    }))
+    .unwrap();
+    let submit = || {
+        scope_sim_ds(home_hooks.clone(), async {
+            http::send(
+                home.clone(),
+                http::unsigned_json_request(&sender, SEND, with_ack.clone()),
+            )
+            .await
+        })
+    };
+    let (status, accepted) = submit().await;
+    assert_eq!(status, StatusCode::OK, "send with pending ACK: {accepted}");
+    assert_eq!(accepted["entry"]["seq"], seq + 1);
+    assert_eq!(accepted["sequencerReceipt"]["sequencerDid"], SEQ);
+    assert!(accepted.get("acknowledgedSeq").is_none());
+    assert!(accepted.get("prunedCount").is_none());
+    assert_eq!(submit().await, (StatusCode::OK, accepted));
+    assert_eq!(entries().await, sequenced_entries + 1);
+
+    let acks: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat.device_entry_acks
+          WHERE conversation_id = $1 AND user_did = $2 AND device_id = $3",
+    )
+    .bind(fixture.conversation_id)
+    .bind(&sender.did)
+    .bind(sender.device_id)
+    .fetch_one(&home_pool)
+    .await
+    .unwrap();
+    assert_eq!(acks, 0, "HOME could not confirm the ACK");
+    let retained: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat.entries WHERE conversation_id = $1 AND seq >= $2
+           AND payload_pruned_at IS NULL AND signed_request_bytes IS NOT NULL",
+    )
+    .bind(fixture.conversation_id)
+    .bind(seq)
+    .fetch_one(&seq_pool)
+    .await
+    .unwrap();
+    assert_eq!(retained, 2, "both accepted messages remain available");
+
+    let seq_chat = http::router_for_authenticated_acceptance(seq_pool.clone()).await;
+    let actor_query = format!(
+        "actorDeviceId={}&conversationId={}",
+        sender.device_id, fixture.conversation_id
+    );
+    let state_query = format!("{actor_query}&deletionsAfter=0");
+    let sequencer_state = scope_sim_ds(seq_hooks, async {
+        let (status, state) = http::send(
+            seq_chat,
+            http::unsigned_get_request(
+                &sender,
+                "blue.catbird.chat.getConversationState",
+                &state_query,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "sequencer's state page: {state}");
+        state
+    })
+    .await;
+    assert_bundled_remote_state(
+        &home,
+        &home_hooks,
+        SEQ,
+        &sender,
+        &actor_query,
+        &sequencer_state,
+    )
+    .await;
+
     seq_pool.close().await;
     home_pool.close().await;
+}
+
+/// HOME has an authorized prefix but delegates deletion-aware state pages to SEQ.
+#[cfg(feature = "sim")]
+async fn assert_bundled_remote_state(
+    home: &axum::Router,
+    home_hooks: &Arc<catbird_server::sim_hooks::SimDsHooks>,
+    sequencer: &str,
+    sender: &http::Device,
+    actor_query: &str,
+    sequencer_state: &serde_json::Value,
+) {
+    use catbird_server::sim_hooks::{scope_sim_ds, SimDsHooks, SimHttpRequest};
+    use p256::pkcs8::{EncodePrivateKey as _, LineEnding};
+
+    let entry_query = format!("{actor_query}&afterSeq=0&limit=10");
+    let state_query = format!("{actor_query}&deletionsAfter=0");
+    let pem = http::random_p256().to_pkcs8_pem(LineEnding::LF).unwrap();
+    let plain = scope_sim_ds(home_hooks.clone(), async {
+        let (status, page) = http::send(
+            home.clone(),
+            http::unsigned_get_request(sender, "blue.catbird.chat.getEntries", &entry_query),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "authorized mirror entries: {page}");
+        assert!(!page["entries"].as_array().unwrap().is_empty());
+        page
+    })
+    .await;
+    for (reply_status, reply_body) in [
+        (StatusCode::OK, sequencer_state.clone()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "ServiceUnavailable"}),
+        ),
+        (StatusCode::BAD_REQUEST, json!({"error": "NotEntitled"})),
+    ] {
+        let sequencer = sequencer.to_owned();
+        let hooks = Arc::new(SimDsHooks {
+            service_did: home_hooks.service_did.clone(),
+            self_endpoint: home_hooks.self_endpoint.clone(),
+            signing_key_pem: Some(pem.to_string()),
+            group_relay_hmac_secret: None,
+            dns_resolver: Arc::new(|_| Ok(vec!["93.184.216.35".parse().unwrap()])),
+            http_transport: Arc::new(move |request: SimHttpRequest| {
+                let (status, body) = match request.url.path() {
+                    /* did-web-test */
+                    "/.well-known/did.json" => (
+                        StatusCode::OK,
+                        json!({
+                            "id": sequencer,
+                            "service": [{"id": "#atproto_mls", "type": "AtprotoMLSDeliveryService",
+                                "serviceEndpoint": format!("https://{}", sequencer.trim_start_matches("did:web:"))}],
+                        }),
+                    ),
+                    "/xrpc/blue.catbird.mlsDS.getGroupConversationState" => {
+                        let input: serde_json::Value =
+                            serde_json::from_slice(&request.body).unwrap();
+                        assert_eq!(input["deletionsAfter"], 0);
+                        (reply_status, reply_body.clone())
+                    }
+                    path => panic!("unexpected state-page relay route {path}"),
+                };
+                Box::pin(async move {
+                    Ok(::http::Response::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(serde_json::to_vec(&body).unwrap())
+                        .unwrap())
+                })
+            }),
+            retain_application_ciphertext: false,
+        });
+        scope_sim_ds(hooks, async {
+            let (status, mut bundled) = http::send(
+                home.clone(),
+                http::unsigned_get_request(
+                    sender,
+                    "blue.catbird.chat.getEntries",
+                    &format!("{entry_query}&includeState=true"),
+                ),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "bundled with SEQ {reply_status}: {bundled}"
+            );
+            let state = bundled.as_object_mut().unwrap().remove("conversationState");
+            assert_eq!(bundled, plain);
+            let (standalone_status, standalone) = http::send(
+                home.clone(),
+                http::unsigned_get_request(
+                    sender,
+                    "blue.catbird.chat.getConversationState",
+                    &state_query,
+                ),
+            )
+            .await;
+            if reply_status == StatusCode::OK {
+                assert_eq!(state.as_ref(), Some(sequencer_state));
+                assert_eq!(standalone_status, StatusCode::OK);
+                assert_eq!(&standalone, sequencer_state);
+            } else {
+                assert!(
+                    state.is_none(),
+                    "sequencer did not supply the optional state"
+                );
+                if reply_status == StatusCode::SERVICE_UNAVAILABLE {
+                    assert_eq!(
+                        standalone_status,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "{standalone}"
+                    );
+                } else {
+                    assert!(standalone_status.is_client_error(), "{standalone}");
+                    assert_eq!(standalone["error"], "NotEntitled");
+                }
+            }
+        })
+        .await;
+    }
+}
+
+/// Sign the sender's public acknowledgement with the same device key as the send.
+#[cfg(feature = "sim")]
+fn signed_sender_ack(fixture: &CleanSlateApplicationFixture, through: i64) -> serde_json::Value {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    let mut ack = json!({
+        "keyId": fixture.sender_key_id,
+        "upToSeq": through,
+        "signedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "generation": 0,
+        "actorDeviceId": fixture.sender_device_id,
+        "authGeneration": 1,
+        "conversationId": fixture.conversation_id,
+    });
+    let mut transcript = b"CATBIRD-CHAT-ACK-ENTRIES\0".to_vec();
+    transcript.extend(serde_ipld_dagcbor::to_vec(&ack).unwrap());
+    let signature = SigningKey::from_bytes(&fixture.sender_ed25519_seed).sign(&transcript);
+    ack["signature"] = json!({ "$bytes": STANDARD.encode(signature.to_bytes()) });
+    ack["$type"] = json!("blue.catbird.chat.defs#piggybackedEntryAck");
+    ack
 }
 
 /// `device`'s `sendMessage` of `signed` at `home`, under its DS's `hooks`:

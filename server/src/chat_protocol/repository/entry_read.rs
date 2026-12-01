@@ -178,7 +178,7 @@ pub(crate) async fn get_entries_for_admission_with_options(
     conversation_id: Uuid,
     after_seq: u64,
     limit: i64,
-    include_state: bool,
+    read_local_state: bool,
     deletions_after: Option<i64>,
     pre_relayed_state_bytes: Option<Vec<u8>>,
 ) -> Result<CanonicalEntriesResponse, EntryReadFacadeError> {
@@ -206,7 +206,7 @@ pub(crate) async fn get_entries_for_admission_with_options(
         conversation_id,
         after_seq,
         limit,
-        include_state,
+        read_local_state,
         deletions_after,
         pre_relayed_state_bytes,
     )
@@ -229,7 +229,7 @@ async fn read_entries_in_transaction(
     conversation_id: Uuid,
     after_seq: u64,
     limit: i64,
-    include_state: bool,
+    read_local_state: bool,
     deletions_after: Option<i64>,
     pre_relayed_state_bytes: Option<Vec<u8>>,
 ) -> Result<CanonicalEntriesResponse, EntryReadFacadeError> {
@@ -419,7 +419,7 @@ async fn read_entries_in_transaction(
             .unwrap_or(after_seq);
         let state_raw = if let Some(bytes) = pre_relayed_state_bytes {
             Some(raw_value_from_bytes(bytes)?)
-        } else if include_state && !index_only {
+        } else if read_local_state && !index_only {
             super::conversation::read_transport_home_conversation_state_in_tx(
                 transaction,
                 &actor_did,
@@ -483,7 +483,7 @@ async fn read_entries_in_transaction(
     if !is_remote_convo || !has_group_grants {
         let state_raw = if let Some(bytes) = pre_relayed_state_bytes {
             Some(raw_value_from_bytes(bytes)?)
-        } else if include_state {
+        } else if read_local_state {
             match read_authority::into_conversation_state_authority_from_entries(
                 transaction,
                 authority,
@@ -640,7 +640,7 @@ async fn read_entries_in_transaction(
 
     let state_raw = if let Some(bytes) = pre_relayed_state_bytes {
         Some(raw_value_from_bytes(bytes)?)
-    } else if include_state {
+    } else if read_local_state {
         match read_authority::into_conversation_state_authority_from_entries(
             transaction,
             authority,

@@ -58,23 +58,29 @@ async fn get_entries(
         deletions_after
     };
 
-    let pre_relayed_state_bytes = if include_state {
-        if let Ok(device_id) = Uuid::parse_str(&actor_device_id) {
-            crate::federation::group_relay::try_relay_group_state_page(
-                pool,
-                &subject,
-                device_id,
-                conversation_id,
-                effective_deletions_after,
-            )
-            .await
-            .ok()
-            .flatten()
-        } else {
-            None
+    let device_id =
+        Uuid::parse_str(&actor_device_id).map_err(|_| ChatFailure::invariant(ENDPOINT))?;
+    let (read_local_state, relayed_state) = if include_state {
+        match crate::federation::group_relay::try_relay_group_state_page(
+            pool,
+            &subject,
+            device_id,
+            conversation_id,
+            effective_deletions_after,
+        )
+        .await
+        {
+            Ok(None) => (true, None),
+            Ok(Some(state)) => (false, Some(state)),
+            // The sequencer owns this snapshot and its deletion page. A failed
+            // relay leaves the optional field absent; entries keep their own authorization.
+            Err(error) => {
+                tracing::debug!(?error, "omitting conversation state after relay failure");
+                (false, None)
+            }
         }
     } else {
-        None
+        (false, None)
     };
 
     match get_entries_for_admission_with_options(
@@ -83,23 +89,21 @@ async fn get_entries(
         conversation_id,
         after_seq,
         limit,
-        include_state,
+        read_local_state,
         effective_deletions_after,
-        pre_relayed_state_bytes,
+        relayed_state,
     )
     .await
     {
         Ok(response) => Ok(context::json_ok(response.into_response_bytes())),
         Err(EntryReadFacadeError::NotEntitled) => {
             if let Some(resolver) = runtime.resolver() {
-                let device = Uuid::parse_str(&actor_device_id)
-                    .map_err(|_| ChatFailure::invariant(ENDPOINT))?;
                 if let Some(bytes) = crate::federation::group_relay::try_relay_recovery_entries(
                     pool,
                     resolver,
                     conversation_id,
                     &subject,
-                    device,
+                    device_id,
                     after_seq,
                     limit,
                 )
