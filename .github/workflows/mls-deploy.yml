@@ -22,15 +22,6 @@ on:
       - '.github/workflows/mls-deploy.yml'
       - 'docker-compose.federation.yml'
   workflow_dispatch:
-    inputs:
-      environment:
-        description: 'Deployment environment'
-        required: true
-        default: 'staging'
-        type: choice
-        options:
-          - staging
-          - production
 
 env:
   REGISTRY: ghcr.io
@@ -556,7 +547,11 @@ jobs:
     permissions:
       contents: read
       packages: write
-    
+      # Signed build-provenance attestation for the pushed image (Sigstore
+      # via GitHub OIDC). The production host verifies it before a deploy.
+      id-token: write
+      attestations: write
+
     outputs:
       image-tag: ${{ steps.meta.outputs.tags }}
       image-digest: ${{ steps.build.outputs.digest }}
@@ -622,6 +617,63 @@ jobs:
         id: image_ref
         run: echo "ref=${REGISTRY}/${IMAGE_NAME}@${{ steps.build.outputs.digest }}" >> "$GITHUB_OUTPUT"
 
+      - name: Attest image provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      # What a production deploy compares against: the binary SHA-256 is the
+      # value the netcup launcher records as the release manifest, the newest
+      # migration lets the deploy refuse an image whose schema production has
+      # not been migrated to (production runs with SKIP_MIGRATIONS=1), and the
+      # runtime uid must match the owner of /var/lib/catbird-mls (999).
+      - name: Write release manifest
+        env:
+          IMAGE_REF: ${{ steps.image_ref.outputs.ref }}
+        run: |
+          set -eu
+          docker pull --quiet "$IMAGE_REF"
+          cid=$(docker create "$IMAGE_REF")
+          docker cp "$cid:/usr/local/bin/catbird-server" "$RUNNER_TEMP/catbird-server"
+          docker rm "$cid" > /dev/null
+          binary_sha=$(sha256sum "$RUNNER_TEMP/catbird-server" | cut -d' ' -f1)
+          runtime_id=$(docker run --rm --entrypoint id "$IMAGE_REF")
+          newest=$(ls server/migrations | grep -E '^[0-9]+_.*[.]sql$' | sort | tail -n1 | cut -d_ -f1)
+          mkdir -p release
+          jq -n \
+            --arg service mls-ds \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --arg commit "$GITHUB_SHA" \
+            --arg image "$IMAGE_REF" \
+            --arg binary_sha256 "$binary_sha" \
+            --arg runtime_id "$runtime_id" \
+            --arg newest_migration "$newest" \
+            --arg petrel "$PETREL_REV" \
+            --arg petrel_catbird "$PETREL_CATBIRD_REV" \
+            --arg labyrinth "$LABYRINTH_REV" \
+            --arg run "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            '{schema: 1, service: $service, repository: $repository, commit: $commit,
+              image: $image, binary_sha256: $binary_sha256, runtime_id: $runtime_id,
+              newest_migration: $newest_migration,
+              siblings: {petrel: $petrel, petrel_catbird: $petrel_catbird, labyrinth: $labyrinth},
+              run: $run}' > release/release-manifest.json
+          cat release/release-manifest.json
+          {
+            echo "### mls-ds release image"
+            echo
+            echo "\`${IMAGE_REF}\`"
+            echo
+            echo "binary sha256 \`${binary_sha}\`, newest migration \`${newest}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-manifest
+          path: release/release-manifest.json
+
       - name: Generate SBOM
         uses: anchore/sbom-action@f325610c9f50a54015d37c8d16cb3b0e2c8f4de0 # v0.18.0
         with:
@@ -660,180 +712,3 @@ jobs:
         uses: github/codeql-action/upload-sarif@f5c2471be782132e47a6e6f9c725e56730d6e9a3 # v3
         with:
           sarif_file: 'trivy-results.sarif'
-
-  deploy-staging:
-    name: Deploy to Staging
-    needs: [build, security-scan]
-    runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/staging' || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'staging')
-    environment:
-      name: staging
-      url: https://staging-mls.catbird.blue
-    
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-
-      - name: Configure kubectl
-        uses: azure/setup-kubectl@901a10e89ea615cf61f57ac05cecdf23e7de06d8 # v3
-
-      - name: Verify deploy policy (staging)
-        run: |
-          ./server/scripts/check_deploy_policy.sh
-
-      - name: Deploy to staging
-        env:
-          KUBE_CONFIG: ${{ secrets.STAGING_KUBE_CONFIG }}
-          IMAGE_TAG: ${{ needs.build.outputs.image_ref }}
-        run: |
-          echo "$KUBE_CONFIG" | base64 -d > /tmp/kubeconfig
-          export KUBECONFIG=/tmp/kubeconfig
-          
-          # Apply Kubernetes manifests
-          kubectl set image deployment/mls-server \
-            mls-server="${IMAGE_TAG}" \
-            -n staging
-          
-          # Wait for rollout
-          kubectl rollout status deployment/mls-server -n staging --timeout=5m
-          
-          # Verify deployment
-          kubectl get pods -n staging -l app=mls-server
-
-      - name: Run smoke tests
-        env:
-          STAGING_URL: ${{ secrets.STAGING_URL }}
-        run: |
-          ./server/scripts/smoke-test.sh "$STAGING_URL"
-
-      - name: Notify deployment status
-        if: always()
-        uses: 8398a7/action-slack@1750b8ecfe9005e65e0e4aae75c9837b64e693af # v3.18.0
-        with:
-          status: ${{ job.status }}
-          text: 'Staging deployment ${{ job.status }}'
-          webhook_url: ${{ secrets.SLACK_WEBHOOK }}
-
-  deploy-production:
-    name: Deploy to Production
-    needs: [build, security-scan]
-    runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'production'
-    environment:
-      name: production
-      url: https://mls.catbird.blue
-    outputs:
-      deployment-attempted: ${{ steps.production-deploy.outputs.attempted }}
-      rollback-needed: ${{ steps.production-deploy.outcome == 'failure' || steps.production-smoke.outcome == 'failure' || steps.traffic-switch.outcome == 'failure' || steps.scale-blue.outcome == 'failure' }}
-    
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-
-      - name: Configure kubectl
-        uses: azure/setup-kubectl@901a10e89ea615cf61f57ac05cecdf23e7de06d8 # v3
-
-      - name: Verify deploy policy (production)
-        run: |
-          ./server/scripts/check_deploy_policy.sh
-
-      - name: Create database backup
-        env:
-          PROD_DB_HOST: ${{ secrets.PROD_DB_HOST }}
-          PROD_DB_PASSWORD: ${{ secrets.PROD_DB_PASSWORD }}
-        run: |
-          ./server/scripts/backup/backup-db.sh
-
-      - name: Deploy to production (Blue-Green)
-        id: production-deploy
-        env:
-          KUBE_CONFIG: ${{ secrets.PROD_KUBE_CONFIG }}
-          IMAGE_TAG: ${{ needs.build.outputs.image_ref }}
-        run: |
-          echo "$KUBE_CONFIG" | base64 -d > /tmp/kubeconfig
-          export KUBECONFIG=/tmp/kubeconfig
-          
-          # Deploy to green environment
-          echo "attempted=true" >> "$GITHUB_OUTPUT"
-          kubectl set image deployment/mls-server-green \
-            mls-server="${IMAGE_TAG}" \
-            -n production
-          
-          # Wait for rollout
-          kubectl rollout status deployment/mls-server-green -n production --timeout=10m
-
-      - name: Run production smoke tests
-        id: production-smoke
-        env:
-          PROD_GREEN_URL: ${{ secrets.PROD_GREEN_URL }}
-        run: |
-          ./server/scripts/smoke-test.sh "$PROD_GREEN_URL"
-
-      - name: Switch traffic to green
-        id: traffic-switch
-        env:
-          KUBE_CONFIG: ${{ secrets.PROD_KUBE_CONFIG }}
-        run: |
-          export KUBECONFIG=/tmp/kubeconfig
-          kubectl patch service mls-server -n production \
-            -p '{"spec":{"selector":{"version":"green"}}}'
-
-      - name: Monitor for 5 minutes
-        run: |
-          sleep 300
-
-      - name: Scale down blue deployment
-        id: scale-blue
-        env:
-          KUBE_CONFIG: ${{ secrets.PROD_KUBE_CONFIG }}
-        run: |
-          export KUBECONFIG=/tmp/kubeconfig
-          kubectl scale deployment/mls-server-blue -n production --replicas=1
-
-      - name: Notify deployment status
-        if: always()
-        uses: 8398a7/action-slack@1750b8ecfe9005e65e0e4aae75c9837b64e693af # v3.18.0
-        with:
-          status: ${{ job.status }}
-          text: 'Production deployment ${{ job.status }}'
-          webhook_url: ${{ secrets.SLACK_WEBHOOK }}
-
-  rollback-production:
-    name: Rollback Production
-    needs: [deploy-production]
-    runs-on: ubuntu-latest
-    # A failed PR check can never enter production rollback. Only an explicitly
-    # dispatched production deployment that reached a cluster mutation and
-    # failed a deployment step is eligible. Policy, backup, and notification
-    # failures alone must never trigger a cluster write.
-    if: failure() && github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'production' && needs.deploy-production.result == 'failure' && needs.deploy-production.outputs.deployment-attempted == 'true' && needs.deploy-production.outputs.rollback-needed == 'true'
-    environment:
-      name: production
-    
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-
-      - name: Configure kubectl
-        uses: azure/setup-kubectl@901a10e89ea615cf61f57ac05cecdf23e7de06d8 # v3
-
-      - name: Rollback to blue
-        env:
-          KUBE_CONFIG: ${{ secrets.PROD_KUBE_CONFIG }}
-        run: |
-          echo "$KUBE_CONFIG" | base64 -d > /tmp/kubeconfig
-          export KUBECONFIG=/tmp/kubeconfig
-          
-          # Switch traffic back to blue
-          kubectl patch service mls-server -n production \
-            -p '{"spec":{"selector":{"version":"blue"}}}'
-          
-          # Scale blue back up
-          kubectl scale deployment/mls-server-blue -n production --replicas=3
-
-      - name: Notify rollback
-        uses: 8398a7/action-slack@1750b8ecfe9005e65e0e4aae75c9837b64e693af # v3.18.0
-        with:
-          status: 'warning'
-          text: 'Production deployment rolled back'
-          webhook_url: ${{ secrets.SLACK_WEBHOOK }}
