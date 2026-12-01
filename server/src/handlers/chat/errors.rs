@@ -11,7 +11,7 @@
 //! message across the boundary.
 
 use axum::{
-    http::StatusCode,
+    http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -176,12 +176,13 @@ impl IntoResponse for ChatFailure {
                     .into_response()
             }
         };
-        if let Some(retry_after) = self.retry_after_secs {
-            if let Ok(value) = axum::http::HeaderValue::from_str(&retry_after.to_string()) {
-                response
-                    .headers_mut()
-                    .insert(axum::http::header::RETRY_AFTER, value);
-            }
+        if let Some(seconds) = self.retry_after_secs {
+            let headers = response.headers_mut();
+            headers.insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+            headers.append(
+                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                HeaderValue::from_static("Retry-After"),
+            );
         }
         response
     }
@@ -233,6 +234,30 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("42")
         );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                .unwrap(),
+            "Retry-After"
+        );
+        assert!(!response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        assert!(!response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS));
+
+        let without_hint = ChatFailure::protocol(
+            ChatEndpoint::SendMessage,
+            ChatProtocolErrorCode::RateLimited,
+        )
+        .into_response();
+        assert_eq!(without_hint.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(!without_hint.headers().contains_key(RETRY_AFTER));
+        assert!(!without_hint
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_EXPOSE_HEADERS));
     }
 
     /// Every endpoint answers a source that could not answer now with 503,
