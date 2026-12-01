@@ -118,6 +118,9 @@ pub(crate) enum DirectRequestStoreError {
     /// Nothing was decided or recorded; the identical request may retry.
     #[error("request authority source temporarily unavailable")]
     Unavailable,
+    /// Client submitted material using the retired pre-cutover ciphersuite (0x004D).
+    #[error("client must upgrade to the active MLS protocol profile")]
+    ProtocolUpgradeRequired,
     #[error(transparent)]
     Database(#[from] sqlx::Error),
 }

@@ -392,7 +392,8 @@ pub(in crate::chat_protocol::state_machine) fn parse_acceptance_recovery(
     let Some(CanonicalValueRef::Object(reservation)) = recovery.get("reservation") else {
         return Err(StateMachineError::InvalidHydrationAuthority);
     };
-    if closed_text(&reservation, "cipherSuite")? != "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519"
+    if closed_text(&reservation, "cipherSuite")?
+        != crate::chat_protocol::wire::CLEAN_CIPHERSUITE_NAME
         || closed_text(&reservation, "purpose")? != "leafRecovery"
         || closed_text(&reservation, "status")? != "active"
         || closed_uuid(&reservation, "recoveryRequestId")? != request_id

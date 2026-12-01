@@ -832,7 +832,7 @@ fn build_real_acceptance_entry(
             "requesterKeyId": &acceptor.key_id,
             "requesterAuthGeneration": 1,
             "keyPackageRef": STANDARD.encode(key_package_ref),
-            "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+            "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
             "purpose": "leafRecovery",
             "status": "active",
             "expiresAt": &expires_at_text,

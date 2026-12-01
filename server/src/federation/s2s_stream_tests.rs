@@ -1492,7 +1492,7 @@ fn acceptance_entry(invitee: &Actor, cid: Uuid, seq: i64, provenance: Value) -> 
                 "requesterKeyId": invitee.key_id,
                 "requesterAuthGeneration": 1,
                 "keyPackageRef": STANDARD.encode(KEY_PACKAGE_REF),
-                "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+                "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
                 "purpose": "leafRecovery",
                 "status": "active",
                 "expiresAt": at,

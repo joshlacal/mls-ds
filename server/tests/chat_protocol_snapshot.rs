@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use tls_codec::Deserialize as _;
 
 const MAGIC: &[u8; 8] = b"CBPGSNAP";
-const SCHEMA: u16 = 2;
+const SCHEMA: u16 = 3;
 const TEST_ALICE_CREDENTIAL: &[u8] = b"did:web:a.co#00000000-0000-4000-8000-000000000001";
 const TEST_BOB_CREDENTIAL: &[u8] = b"did:web:b.co#00000000-0000-4000-8000-000000000002";
 #[derive(Clone, Debug, tls_codec::TlsSerialize, tls_codec::TlsDeserialize, tls_codec::TlsSize)]
@@ -51,8 +51,8 @@ struct TestExtension {
     extension_type: u16,
     extension_data: tls_codec::VLBytes,
 }
-const OPENMLS_VERSION: &[u8] = b"0.9.0-rc.3";
-const STORAGE_VERSION: &[u8] = b"0.6.0-rc.3";
+const OPENMLS_VERSION: &[u8] = b"0.10.0-rc.1";
+const STORAGE_VERSION: &[u8] = b"0.7.0-rc.1";
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TrustedCorpusIdentifiers {
@@ -100,7 +100,7 @@ fn trusted_group_id() -> [u8; 32] {
 fn exact_test_capabilities() -> Capabilities {
     Capabilities::new(
         Some(&[ProtocolVersion::Mls10]),
-        Some(&[Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519]),
+        Some(&[Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519]),
         Some(&[]),
         Some(&[]),
         Some(&[CredentialType::Basic]),
@@ -116,7 +116,7 @@ struct Schema2Fixture {
 fn create_schema2_fixtures() -> (Schema2Fixture, Schema2Fixture) {
     let provider = openmls_libcrux_crypto::Provider::new().expect("libcrux provider");
     let alice_signer = SignatureKeyPair::new(
-        Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519.signature_algorithm(),
+        Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519.signature_algorithm(),
     )
     .expect("alice signer");
     alice_signer
@@ -125,7 +125,7 @@ fn create_schema2_fixtures() -> (Schema2Fixture, Schema2Fixture) {
     let alice_signature_key = alice_signer.to_public_vec();
     let now = now_unix_seconds();
     let config = MlsGroupCreateConfig::builder()
-        .ciphersuite(Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519)
+        .ciphersuite(Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519)
         .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
         .use_ratchet_tree_extension(true)
         .capabilities(exact_test_capabilities())
@@ -187,7 +187,7 @@ fn create_schema2_fixtures() -> (Schema2Fixture, Schema2Fixture) {
     };
 
     let bob_signer = SignatureKeyPair::new(
-        Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519.signature_algorithm(),
+        Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519.signature_algorithm(),
     )
     .expect("bob signer");
     bob_signer
@@ -197,7 +197,7 @@ fn create_schema2_fixtures() -> (Schema2Fixture, Schema2Fixture) {
         .leaf_node_capabilities(exact_test_capabilities())
         .key_package_lifetime(Lifetime::init(now - 60, now + 3600))
         .build(
-            Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519,
+            Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519,
             &provider,
             &bob_signer,
             CredentialWithKey {
@@ -550,7 +550,7 @@ fn schema2_crypto_wire_v09_snapshots_decode_and_validate() {
             PublicGroupSnapshotLifecycle::Active,
         );
         let raw = parse_valid_snapshot(&snapshot_bytes);
-        assert_eq!(raw.schema, 2);
+        assert_eq!(raw.schema, 3);
         assert_eq!(raw.openmls_version, OPENMLS_VERSION);
         assert_eq!(raw.storage_version, STORAGE_VERSION);
     }
@@ -573,37 +573,44 @@ fn snapshot_rejects_wrong_magic_schema_and_dependency_versions() {
     );
 
     let mut malformed = raw_genesis();
-    malformed.schema = 3;
+    malformed.schema = 2;
     assert_eq!(
-        decode_genesis(&encode_raw_snapshot(&malformed)).expect_err("schema 3 rejected"),
-        PublicGroupSnapshotError::UnsupportedSchema { actual: 3 }
+        decode_genesis(&encode_raw_snapshot(&malformed)).expect_err("schema 2 rejected"),
+        PublicGroupSnapshotError::UnsupportedSchema { actual: 2 }
     );
 
     let mut malformed = raw_genesis();
-    malformed.openmls_version = b"0.8.1".to_vec();
+    malformed.schema = 4;
     assert_eq!(
-        decode_genesis(&encode_raw_snapshot(&malformed)).expect_err("0.8.1 OpenMLS version"),
+        decode_genesis(&encode_raw_snapshot(&malformed)).expect_err("schema 4 rejected"),
+        PublicGroupSnapshotError::UnsupportedSchema { actual: 4 }
+    );
+
+    let mut malformed = raw_genesis();
+    malformed.openmls_version = b"0.9.0-rc.3".to_vec();
+    assert_eq!(
+        decode_genesis(&encode_raw_snapshot(&malformed)).expect_err("0.9.0-rc.3 OpenMLS version"),
         PublicGroupSnapshotError::UnsupportedOpenMlsVersion
     );
 
     let mut malformed = raw_genesis();
-    malformed.openmls_version = b"0.9.0".to_vec();
+    malformed.openmls_version = b"0.10.0".to_vec();
     assert_eq!(
-        decode_genesis(&encode_raw_snapshot(&malformed)).expect_err("0.9.0 OpenMLS version"),
+        decode_genesis(&encode_raw_snapshot(&malformed)).expect_err("0.10.0 OpenMLS version"),
         PublicGroupSnapshotError::UnsupportedOpenMlsVersion
     );
 
     let mut malformed = raw_genesis();
-    malformed.storage_version = b"0.5.0".to_vec();
+    malformed.storage_version = b"0.6.0-rc.3".to_vec();
     assert_eq!(
-        decode_genesis(&encode_raw_snapshot(&malformed)).expect_err("0.5.0 storage version"),
+        decode_genesis(&encode_raw_snapshot(&malformed)).expect_err("0.6.0-rc.3 storage version"),
         PublicGroupSnapshotError::UnsupportedStorageVersion
     );
 
     let mut malformed = raw_genesis();
-    malformed.storage_version = b"0.6.0".to_vec();
+    malformed.storage_version = b"0.7.0".to_vec();
     assert_eq!(
-        decode_genesis(&encode_raw_snapshot(&malformed)).expect_err("0.6.0 storage version"),
+        decode_genesis(&encode_raw_snapshot(&malformed)).expect_err("0.7.0 storage version"),
         PublicGroupSnapshotError::UnsupportedStorageVersion
     );
 }

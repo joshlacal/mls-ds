@@ -42,6 +42,9 @@ fn failure(endpoint: ChatEndpoint, error: DirectRequestStoreError) -> ChatFailur
             ChatProtocolErrorCode::PreparationRevoked
         }
         DirectRequestStoreError::PolicyDenied => ChatProtocolErrorCode::RequestPolicyDenied,
+        DirectRequestStoreError::ProtocolUpgradeRequired => {
+            ChatProtocolErrorCode::ProtocolUpgradeRequired
+        }
     };
     ChatFailure::protocol(endpoint, code)
 }

@@ -522,7 +522,7 @@ async fn acceptance_server_fields(
             "requesterAuthGeneration": i64::try_from(reservation.target_auth_generation())
                 .map_err(|_| AcceptanceFacadeError::InvalidCanonicalMaterial)?,
             "keyPackageRef": key_package_ref,
-            "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+            "cipherSuite": crate::chat_protocol::wire::CLEAN_CIPHERSUITE_NAME,
             "purpose": "leafRecovery",
             "status": "active",
             "expiresAt": expires_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),

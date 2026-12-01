@@ -392,7 +392,7 @@ fn build_key_package(
     use openmls_traits::OpenMlsProvider;
 
     let provider = openmls_libcrux_crypto::Provider::new().expect("libcrux provider");
-    let ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+    let ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519;
     // The leaf signer IS the device's Ed25519 key: private = 32-byte seed, public
     // = 32-byte verifying key.
     let signer = SignatureKeyPair::from_raw(
@@ -555,7 +555,7 @@ fn capability_profile() -> Value {
     serde_json::json!({
         "protocolVersion": "1",
         "mlsVersion": "1.0",
-        "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+        "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
         "credentialType": "basic",
         "addByValue": "supported",
         "updatePath": "supported",
@@ -1185,7 +1185,7 @@ async fn get_devices_returns_addressable_view_for_the_requested_did() {
     // The pinned capability decoded into the DTO, not a hardcoded profile.
     assert_eq!(
         device["capability"]["cipherSuite"],
-        "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519"
+        "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519"
     );
 }
 

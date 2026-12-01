@@ -1,8 +1,8 @@
-//! Sealer helper for the authoritative `blue.catbird.chat` v1 OpenMLS 0.9 wire corpus.
+//! Sealer helper for the authoritative `blue.catbird.chat` v1 OpenMLS 0.10 PQ (`0x0010`) wire corpus.
 //!
 //! Consumes the candidate wire artifacts emitted by `catbird-mls`, verifies them
 //! through production server validation and commit processing paths, encodes the
-//! authoritative schema 2 `PublicGroupSnapshot` files, and finalizes the sealed
+//! authoritative schema 3 `PublicGroupSnapshot` files, and finalizes the sealed
 //! `manifest.json`.
 
 use catbird_server::chat_protocol::snapshot::{
@@ -22,7 +22,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const EXPECTED_FORK_REVISION: &str = "3ea192fc346663fba5db63aa8c90ccc3ae49f12b";
+const EXPECTED_FORK_REVISION: &str = "8724162888dc9d9d71d84e997286cadfb1084d83";
 
 #[derive(Debug)]
 struct SealerError(String);
@@ -555,9 +555,9 @@ fn main() -> Result<()> {
     let expected_keys = expected_public_snapshot_keys(&group_id)?;
 
     let public_snapshots_profile = json!({
-        "schema": 2,
-        "openmlsVersion": "0.9.0-rc.3",
-        "storageVersion": "0.6.0-rc.3",
+        "schema": 3,
+        "openmlsVersion": "0.10.0-rc.1",
+        "storageVersion": "0.7.0-rc.1",
         "recordLabels": ["Tree", "GroupContext", "InterimTranscriptHash", "ConfirmationTag"],
         "recordCount": 4,
         "storageSchemaSuffixHex": "0001",

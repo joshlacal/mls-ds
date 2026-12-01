@@ -90,17 +90,18 @@ const CANONICAL_LEXICON: &[u8] =
 const CANONICAL_LEXICON_PATH: &str = "lexicon/blue/catbird/chat/blue.catbird.chat.defs.json";
 const CANONICAL_SOURCE_LEXICON_PATH: &str =
     "PetrelCatbird/lexicons/blue/catbird/chat/blue.catbird.chat.defs.json";
-// The fixture was regenerated when `deviceApprovalBody` (`CATBIRD-CHAT-DEVICE-APPROVE\0`)
-// and `#deviceView` dormancy/coarse-activity fields landed in Wave-1b
-// (PetrelCatbird 26380cef, catbird-atproto 729503e3).
-const CANONICAL_SOURCE_LEXICON_REVISION: &str = "26380cefa2e4734925efabb178d83052e10a46c7";
-const CANONICAL_SOURCE_CORPUS_REVISION: &str = "729503e36c0684dd74722fc186d9703335eb871b";
+// The fixture was regenerated for the OpenMLS 0.10 / PQ suite 0x0010 cutover
+// (`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`). Source lexicon/corpus
+// revisions will be aligned alongside `mls-deploy.yml` sibling pins once
+// PetrelCatbird and catbird-atproto land.
+const CANONICAL_SOURCE_LEXICON_REVISION: &str = "517014dc51bab44dc5e6db959269205ca1bf8612";
+const CANONICAL_SOURCE_CORPUS_REVISION: &str = "e3356fd4f3349de1d647e3558964d08449c03b13";
 const CANONICAL_SOURCE_LEXICON_SHA256: &str =
-    "992206c3cfba8db1733c5795d75aacb8352d68d187fe4c793dfc8fe73adfc2a4";
+    "835474a7bfe8da271e7d0730108b54929b3c77b687240746105f19218b92a927";
 const CURRENT_SOURCE_LEXICON_REVISION: &str = "517014dc51bab44dc5e6db959269205ca1bf8612";
 const CURRENT_SOURCE_CORPUS_REVISION: &str = "e3356fd4f3349de1d647e3558964d08449c03b13";
 const CURRENT_SOURCE_LEXICON_SHA256: &str =
-    "fa061b47c7591e9b2c36748e30000a995855382bc63e9c2f22e3ac5a0b9fd2c0";
+    "835474a7bfe8da271e7d0730108b54929b3c77b687240746105f19218b92a927";
 
 /// A fixed, test-only Ed25519 seed. It is not the RFC 8032 seed the existing
 /// `signedMutator` vector uses, so a case cross-wired between the two fixtures
@@ -841,7 +842,7 @@ fn participant_acceptance_server_fields_accepts_bytes_envelope() {
                 "requesterKeyId": "IMTxmsDtJ8LfOrIm1Ptfp_KCnOUyTwzVYRpnQwODXeE",
                 "requesterAuthGeneration": 1,
                 "keyPackageRef": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-                "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+                "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
                 "purpose": "leafRecovery",
                 "status": "active",
                 "expiresAt": "2026-08-21T08:30:00.000Z",

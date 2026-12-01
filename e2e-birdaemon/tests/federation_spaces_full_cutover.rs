@@ -635,8 +635,8 @@ async fn federation_spaces_full_cutover_end_to_end() -> Result<()> {
         alice_enroll
             .direct_request_kp_bytes
             .windows(2)
-            .any(|w| w == [0x00, 0x4d]),
-        "I16: enrolled KeyPackage must carry MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519 (0x004D)"
+            .any(|w| w == [0x00, 0x10]),
+        "I16: enrolled KeyPackage must carry MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519 (0x0010)"
     );
     assert!(
         alice_enroll.labyrinth_backup_enabled,

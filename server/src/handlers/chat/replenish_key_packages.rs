@@ -159,9 +159,15 @@ fn validate_key_packages(
             now_unix_seconds: now_unix,
             max_bytes: MAX_KEY_PACKAGE_BYTES,
         };
-        let valid = wire::validate_key_package(&package.wrapper, policy).map_err(|_| {
-            ChatFailure::protocol(ENDPOINT, ChatProtocolErrorCode::InvalidKeyPackage)
-        })?;
+        let valid =
+            wire::validate_key_package(&package.wrapper, policy).map_err(|error| match error {
+                wire::WireValidationError::UnsupportedCiphersuite { actual }
+                    if actual == wire::RETIRED_XWING_0X004D_CIPHERSUITE_CODE =>
+                {
+                    ChatFailure::protocol(ENDPOINT, ChatProtocolErrorCode::ProtocolUpgradeRequired)
+                }
+                _ => ChatFailure::protocol(ENDPOINT, ChatProtocolErrorCode::InvalidKeyPackage),
+            })?;
         if valid.key_package_ref().as_slice() != package.key_package_ref.as_slice() {
             return Err(ChatFailure::protocol(
                 ENDPOINT,
@@ -171,4 +177,60 @@ fn validate_key_packages(
         validated.push(valid);
     }
     Ok(validated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openmls::prelude::{tls_codec::Serialize as TlsSerialize, *};
+    use openmls_basic_credential::SignatureKeyPair;
+    use openmls_traits::OpenMlsProvider;
+
+    #[test]
+    fn retired_0x004d_key_package_returns_protocol_upgrade_required() {
+        let credential = b"did:plc:alicefixtureaaaaaaaaaaaa#70707070-7070-4070-b070-707070707070";
+        let provider = openmls_libcrux_crypto::Provider::new().expect("libcrux provider");
+        let suite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+        let signer = SignatureKeyPair::new(suite.signature_algorithm()).expect("signer");
+        signer.store(provider.storage()).expect("store signer");
+        let sig_pub = signer.to_public_vec();
+        let capabilities = Capabilities::new(
+            Some(&[ProtocolVersion::Mls10]),
+            Some(&[suite]),
+            Some(&[]),
+            Some(&[]),
+            Some(&[CredentialType::Basic]),
+        );
+        let bundle = KeyPackage::builder()
+            .leaf_node_capabilities(capabilities)
+            .key_package_lifetime(Lifetime::init(100, 10_000))
+            .build(
+                suite,
+                &provider,
+                &signer,
+                CredentialWithKey {
+                    credential: BasicCredential::new(credential.to_vec()).into(),
+                    signature_key: sig_pub.clone().into(),
+                },
+            )
+            .expect("build 0x004D key package");
+        let pkg = RawKeyPackage {
+            wrapper: MlsMessageOut::from(bundle.key_package().clone())
+                .tls_serialize_detached()
+                .expect("serialize key package"),
+            key_package_ref: bundle
+                .key_package()
+                .hash_ref(provider.crypto())
+                .expect("hash_ref")
+                .as_slice()
+                .to_vec(),
+        };
+
+        let err = validate_key_packages(&[pkg], credential, &sig_pub, 500)
+            .expect_err("retired 0x004D KeyPackage must be rejected");
+        assert_eq!(
+            err.code(),
+            Some(ChatProtocolErrorCode::ProtocolUpgradeRequired)
+        );
+    }
 }

@@ -217,7 +217,7 @@ pub fn generate_key_package_bytes(identity: &str) -> Vec<u8> {
     use openmls_traits::OpenMlsProvider;
 
     let provider = openmls_libcrux_crypto::Provider::new().expect("libcrux provider");
-    let ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+    let ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519;
 
     let credential = BasicCredential::new(identity.as_bytes().to_vec());
     let signature_keys =

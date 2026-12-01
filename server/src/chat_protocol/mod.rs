@@ -4,6 +4,10 @@ use std::panic::AssertUnwindSafe;
 
 use libcrux_kem::{Algorithm as KemAlgorithm, PublicKey as KemPublicKey};
 
+// MLKEM768-X25519 (HPKE KEM 0x647a, draft-ietf-hpke-pq / suite 0x0010) shares
+// the X-Wing wire layout in `libcrux-kem 0.0.11`: 1,184-byte ML-KEM-768 EK +
+// 32-byte X25519 PK = 1,216 bytes, and 1,088-byte ML-KEM-768 CT + 32-byte
+// X25519 CT = 1,120 bytes.
 pub(crate) const XWING_PUBLIC_KEY_BYTES: usize = 1_216;
 pub(crate) const XWING_KEM_OUTPUT_BYTES: usize = 1_120;
 // Canonical BasicCredential identity is `actorDid + "#" + deviceId`.

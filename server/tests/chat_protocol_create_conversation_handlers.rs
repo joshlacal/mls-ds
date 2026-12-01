@@ -395,7 +395,7 @@ fn build_test_creation_fixture_with_invitee(
     let lifetime = Lifetime::init(now_sec - 60, now_sec + 3600);
 
     let provider = openmls_libcrux_crypto::Provider::new().expect("libcrux provider");
-    let ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
+    let ciphersuite = Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519;
     let signer = SignatureKeyPair::from_raw(
         ciphersuite.signature_algorithm(),
         ed_signing.to_bytes().to_vec(),

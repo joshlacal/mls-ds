@@ -3730,7 +3730,7 @@ fn canonical_datetime(value: DateTime<Utc>) -> String {
 
 /// The checked cipher-suite constant of the sealed protocol (single value).
 
-const INVENTORY_CIPHER_SUITE_V1: &str = "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519";
+const INVENTORY_CIPHER_SUITE_V1: &str = crate::chat_protocol::wire::CLEAN_CIPHERSUITE_NAME;
 /// The generated key-package artifact framing/content-type constants (single
 /// value; no durable columns carry them).
 const INVENTORY_KEY_PACKAGE_FRAMING: &str = "mlsMessage";

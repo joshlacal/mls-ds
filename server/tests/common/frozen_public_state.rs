@@ -23,8 +23,8 @@ use crate::chat_protocol::{
 };
 
 const MANIFEST_SHA256: [u8; 32] = [
-    0xd1, 0xc4, 0x3d, 0xe1, 0xfe, 0x8c, 0xe5, 0x37, 0x3d, 0x41, 0x3f, 0xce, 0x1c, 0x34, 0x64, 0xd0,
-    0x7a, 0xb5, 0xa0, 0x3a, 0x4c, 0x77, 0xa1, 0x73, 0x61, 0xcc, 0x4f, 0xe2, 0xfe, 0xba, 0x1b, 0xeb,
+    0x89, 0x16, 0x97, 0x3a, 0xa2, 0xe2, 0x43, 0x1b, 0x18, 0xcf, 0x0a, 0xf6, 0x36, 0x70, 0xe0, 0xc9,
+    0xac, 0x57, 0x07, 0x2f, 0x61, 0x69, 0xbc, 0xd3, 0xe1, 0x9a, 0xb5, 0x99, 0x5a, 0x77, 0xd7, 0x22,
 ];
 
 #[derive(Deserialize)]
@@ -157,11 +157,11 @@ fn take_u32(bytes: &[u8], offset: &mut usize) -> u32 {
 fn parse_snapshot(bytes: &[u8]) -> RawSnapshot {
     let mut offset = 0;
     assert_eq!(take(bytes, &mut offset, 8), b"CBPGSNAP");
-    assert_eq!(take_u16(bytes, &mut offset), 2);
+    assert_eq!(take_u16(bytes, &mut offset), 3);
     let openmls_len = usize::from(take_u16(bytes, &mut offset));
-    assert_eq!(take(bytes, &mut offset, openmls_len), b"0.9.0-rc.3");
+    assert_eq!(take(bytes, &mut offset, openmls_len), b"0.10.0-rc.1");
     let storage_len = usize::from(take_u16(bytes, &mut offset));
-    assert_eq!(take(bytes, &mut offset, storage_len), b"0.6.0-rc.3");
+    assert_eq!(take(bytes, &mut offset, storage_len), b"0.7.0-rc.1");
     let count = usize::try_from(take_u32(bytes, &mut offset)).expect("snapshot record count");
     let mut records = Vec::with_capacity(count);
     for _ in 0..count {
@@ -413,16 +413,16 @@ pub fn restore_rejoin_commit(
     const BOB_SIGNATURE_KEY_HEX: &str =
         "2bf5a667aa32fc2e05db907f7ff503c3c276ab8adbde93df7c80e9306d704d60";
     const PRIOR_ALICE_ENCRYPTION_KEY_SHA256_HEX: &str =
-        "99c0c52982128c7c9a8506e165aa26f2eb5f61adbf9bb53c696e0d2337fe0f7b";
+        "57141e84f8c1c25ed41357a383949e9697504eeb479f377b33abf013af4aa2f4";
     const NEXT_ALICE_ENCRYPTION_KEY_SHA256_HEX: &str =
-        "69603de1cc196e6e437af00431305b58d6bce99e166c09ac4a5d01d071e12e71";
+        "affd64fa2ee6df883616759db32f8224f95654a86a125500ec512adc011c72c0";
     const NEXT_BOB_ENCRYPTION_KEY_SHA256_HEX: &str =
-        "577a8705fc466722d993af46523a592d3dc6767066214a8a0d3b5a5c990e7662";
+        "cce852efee875d56843695e5f849b02d2b8a95eeb65c554ac71777106c6537fd";
     const COMMIT_SHA256_HEX: &str =
-        "bbe9ba8a9ec658dd0ed597f6d23432825eec8494290904fc877600955115fe23";
-    const AAD_SHA256_HEX: &str = "726f97f842b38065822d5d92a1421198515ac4d4b2e3cf34b564890c6a6b457a";
+        "1d161cac2fcc29bdcce6860d42d91299934965d7dd22ca443b6106899bc86460";
+    const AAD_SHA256_HEX: &str = "0d0a245f4a6782dbff7915751b5cdfbbb573f9646e21a478d88c0beb3fd22674";
     const KEY_PACKAGE_REF_HEX: &str =
-        "1a208d32f60042fcd0b1d6e2547478ff84335a363e3b412a423e1683e6f97a16";
+        "ca0771a02cfc100f6c070e6ffac95039a95cbf640d1b2fabf858688dbfc5b55e";
 
     let manifest = manifest();
     let key_package_ref = artifact_32(&manifest, "rejoin-key-package-ref.bin");

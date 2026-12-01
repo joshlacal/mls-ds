@@ -2292,7 +2292,7 @@ fn leaf_recovery_response_from_rows(
                 "requesterKeyId": reservation.requester_key_id,
                 "requesterAuthGeneration": reservation.requester_auth_generation,
                 "keyPackageRef": STANDARD.encode(&reservation.key_package_ref),
-                "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+                "cipherSuite": crate::chat_protocol::wire::CLEAN_CIPHERSUITE_NAME,
                 "purpose": "leafRecovery",
                 "status": reservation_status,
                 "expiresAt": canonical_datetime(reservation.expires_at),

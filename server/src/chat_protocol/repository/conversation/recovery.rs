@@ -262,7 +262,7 @@ fn project_recovery(
         &row.reservation_requester_key_id,
         row.reservation_requester_auth_generation,
         &row.reservation_key_package_ref,
-        "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+        crate::chat_protocol::wire::CLEAN_CIPHERSUITE_NAME,
         "leafRecovery",
         &row.reservation_status,
         &canonical_datetime(row.reservation_expires_at),

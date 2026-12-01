@@ -922,7 +922,7 @@ async fn seed_corpus_conversation_at_added(
                 "requesterKeyId": bob.key_id,
                 "requesterAuthGeneration": 1,
                 "keyPackageRef": { "$bytes": STANDARD.encode(&key_package_ref) },
-                "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+                "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
                 "purpose": "leafRecovery",
                 "status": "active",
                 "expiresAt": (creation_time + chrono::Duration::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true),

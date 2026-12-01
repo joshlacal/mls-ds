@@ -565,6 +565,9 @@ fn failure(error: PublicationError) -> ChatFailure {
             endpoint,
             ChatProtocolErrorCode::RecipientAuthorityUnsupported,
         ),
+        PublicationError::Store(E::ProtocolUpgradeRequired) => {
+            ChatFailure::protocol(endpoint, ChatProtocolErrorCode::ProtocolUpgradeRequired)
+        }
         // This DS's own receipt, snapshot and transaction invariants.
         PublicationError::Invariant
         | PublicationError::Store(E::ForeignTransaction | E::InvalidReceipt) => {

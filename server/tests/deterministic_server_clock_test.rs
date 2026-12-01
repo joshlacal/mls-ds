@@ -293,7 +293,7 @@ fn capability_profile() -> Value {
     json!({
         "protocolVersion": "1",
         "mlsVersion": "1.0",
-        "cipherSuite": "MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519",
+        "cipherSuite": "MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519",
         "credentialType": "basic",
         "addByValue": "supported",
         "updatePath": "supported",
