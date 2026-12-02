@@ -597,6 +597,7 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
         *args,
         systemd_map=None,
         post_session_drop=False,
+        post_v3_drop=False,
         post_dm_drop=False,
     ):
         systemd_map = systemd_map or {
@@ -617,9 +618,11 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
                     {
                         "committed": False,
                         "valkey_scans": 0,
+                        "valkey_v3_scans": 0,
                         "nest_queries": 0,
                         "systemd": systemd_map,
                         "post_session_drop": post_session_drop,
+                        "post_v3_drop": post_v3_drop,
                         "post_dm_drop": post_dm_drop,
                     }
                 )
@@ -746,8 +749,12 @@ elif cmd == "SCAN":
         n = 31
     elif pat.endswith(":upgrade_retired:*"):
         n = 66
+    elif pat.endswith(":v3:ps:*"):
+        state["valkey_v3_scans"] += 1
+        state_path.write_text(json.dumps(state))
+        n = 0 if (state["post_v3_drop"] and state["valkey_v3_scans"] > 1) else 10
     else:
-        n = 8
+        n = 21
     print("0")
     for i in range(n):
         print(f"k{{i}}")
@@ -851,6 +858,15 @@ sys.exit(0 if st == "active" else 3)
         self.assertNotEqual(cp_sess.returncode, 0)
         self.assertIn("CRITICAL VALKEY SESSION LOSS", cp_sess.stderr)
 
+        cp_v3, _, _ = self._run_cutover_with_stubs(
+            "--execute-pq0010-cutover",
+            "--backup-dir",
+            "{BACKUP_DIR}",
+            post_v3_drop=True,
+        )
+        self.assertNotEqual(cp_v3.returncode, 0)
+        self.assertIn("CRITICAL VALKEY SESSION LOSS on v3_ps", cp_v3.stderr)
+
         cp_dm, _, _ = self._run_cutover_with_stubs(
             "--execute-pq0010-cutover",
             "--backup-dir",
@@ -908,6 +924,180 @@ sys.exit(0 if st == "active" else 3)
             "at-space://did:plc:abc/blue.catbird.other/self",
         ):
             self.assertFalse(mod.is_target_catbird_space_uri(non_target), non_target)
+
+    def test_purge_helper_verifies_bearer_did_and_space_authority(self):
+        import http.server
+        import sys
+        import threading
+        import urllib.parse
+
+        test_did = "did:plc:testuser000001"
+        prod_did = "did:plc:produser999999"
+        server_state = {
+            "session_mode": "nest",
+            "token_to_did": {
+                "tok-test": test_did,
+                "tok-prod": prod_did,
+            },
+            "spaces": [
+                f"at-space://{test_did}/blue.catbird.circle/3ktestcircle",
+                f"at-space://{test_did}/blue.catbird.labyrinth.mailbox/self",
+                "at:space/did:web:chat.catbird.blue/blue.catbird.labyrinth.conversation/conv-1",
+                f"at-space://{prod_did}/blue.catbird.circle/3kprodcircle",
+                f"at:space/{test_did}/app.bulleted.space/self",
+            ],
+            "records": [f"at://{test_did}/blue.catbird.labyrinth.mailboxKeys/self"],
+            "requests": [],
+        }
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                return
+
+            def _auth_did(self):
+                hdr = self.headers.get("Authorization", "")
+                if not hdr.startswith("Bearer "):
+                    return None
+                return server_state["token_to_did"].get(hdr[len("Bearer ") :])
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                server_state["requests"].append(("GET", parsed.path))
+                if parsed.path == "/auth/session":
+                    if server_state["session_mode"] == "pds":
+                        return self._send(404, {"error": "NotFound"})
+                    did = self._auth_did()
+                    return self._send(200, {"did": did}) if did else self._send(401, {"error": "Unauthorized"})
+                if parsed.path == "/xrpc/com.atproto.server.getSession":
+                    did = self._auth_did()
+                    return self._send(200, {"did": did}) if did else self._send(401, {"error": "Unauthorized"})
+                if parsed.path == "/xrpc/com.atproto.space.listSpaces":
+                    if not self._auth_did():
+                        return self._send(401, {"error": "Unauthorized"})
+                    return self._send(200, {"spaces": [{"uri": u} for u in server_state["spaces"]]})
+                if parsed.path == "/xrpc/com.atproto.repo.listRecords":
+                    return self._send(200, {"records": [{"uri": u} for u in server_state["records"]]})
+                return self._send(404, {"error": "NotFound"})
+
+            def do_POST(self):
+                parsed = urllib.parse.urlparse(self.path)
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                server_state["requests"].append(("POST", parsed.path, body))
+                if parsed.path == "/xrpc/com.atproto.space.deleteSpace":
+                    server_state["spaces"] = [u for u in server_state["spaces"] if u != body["space"]]
+                    return self._send(200, {})
+                if parsed.path == "/xrpc/com.atproto.repo.deleteRecord":
+                    target_uri = f"at://{body['repo']}/{body['collection']}/{body['rkey']}"
+                    server_state["records"] = [u for u in server_state["records"] if u != target_uri]
+                    return self._send(200, {})
+                return self._send(404, {"error": "NotFound"})
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base_test_env = {
+                **os.environ,
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "NO_PROXY": "127.0.0.1,localhost",
+                "no_proxy": "127.0.0.1,localhost",
+            }
+            # 1. Mismatched production bearer MUST fail closed before listSpaces or deleteSpace!
+            env_mismatch = {**base_test_env, "TEST_BEARER": "tok-prod"}
+            cp_bad = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(self.purge_py),
+                    "--execute",
+                    "--allow-did",
+                    test_did,
+                    "--did",
+                    test_did,
+                    "--nest-url",
+                    f"http://127.0.0.1:{port}",
+                    "--session-bearer-env",
+                    "TEST_BEARER",
+                ],
+                env=env_mismatch,
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertNotEqual(cp_bad.returncode, 0)
+            self.assertIn("does not match --did", cp_bad.stderr)
+            self.assertEqual(server_state["requests"], [("GET", "/auth/session")])
+
+            # 2. Direct PDS fallback (/auth/session -> 404 -> getSession -> 200) + authority guard:
+            #    Deletes ONLY test_did's Spaces + shared chat.catbird.blue conversation Space + mailboxKeys,
+            #    leaving prod_did's Circle Space and app.bulleted.space untouched!
+            server_state["requests"].clear()
+            server_state["session_mode"] = "pds"
+            env_ok = {**base_test_env, "TEST_BEARER": "tok-test"}
+            cp_ok = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(self.purge_py),
+                    "--execute",
+                    "--allow-did",
+                    test_did,
+                    "--did",
+                    test_did,
+                    "--nest-url",
+                    f"http://127.0.0.1:{port}",
+                    "--session-bearer-env",
+                    "TEST_BEARER",
+                ],
+                env=env_ok,
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(cp_ok.returncode, 0, cp_ok.stdout + cp_ok.stderr)
+            res = json.loads(cp_ok.stdout)["xrpc_result"]
+            self.assertEqual(res["verified_bearer_did"], test_did)
+            self.assertEqual(
+                res["deleted_spaces"],
+                sorted(
+                    [
+                        f"at-space://{test_did}/blue.catbird.circle/3ktestcircle",
+                        f"at-space://{test_did}/blue.catbird.labyrinth.mailbox/self",
+                        "at:space/did:web:chat.catbird.blue/blue.catbird.labyrinth.conversation/conv-1",
+                    ]
+                ),
+            )
+            self.assertEqual(
+                res["skipped_unowned_catbird_spaces"],
+                [f"at-space://{prod_did}/blue.catbird.circle/3kprodcircle"],
+            )
+            self.assertEqual(
+                res["ignored_non_catbird_spaces"],
+                [f"at:space/{test_did}/app.bulleted.space/self"],
+            )
+            self.assertEqual(res["deleted_mailbox_keys_rkeys"], ["self"])
+            self.assertEqual(
+                sorted(server_state["spaces"]),
+                sorted(
+                    [
+                        f"at-space://{prod_did}/blue.catbird.circle/3kprodcircle",
+                        f"at:space/{test_did}/app.bulleted.space/self",
+                    ]
+                ),
+            )
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":

@@ -482,16 +482,19 @@ def assert_session_invariants(
             )
         retired_delta = max(0, post_valkey["upgrade_retired"] - pre_valkey["upgrade_retired"])
         allowed_drop = retired_delta if allow_logout_tombstones else 0
-        for key in ("session", "session_index", "session_fp_index"):
+        for key in ("session", "session_index", "session_fp_index", "v3_ps"):
             if post_valkey[key] < pre_valkey[key] - allowed_drop:
                 raise CutoverError(
                     f"CRITICAL VALKEY SESSION LOSS on {key}: pre={pre_valkey[key]}, post={post_valkey[key]} "
                     f"(retired_delta={retired_delta})"
                 )
-        if allowed_drop == 0 and post_valkey["did_index"] < pre_valkey["did_index"]:
-            raise CutoverError(
-                f"CRITICAL VALKEY DID INDEX LOSS: pre={pre_valkey['did_index']}, post={post_valkey['did_index']}"
-            )
+        if allowed_drop == 0:
+            for key in ("did_index", "push_device_session", "push_session_devices"):
+                if post_valkey[key] < pre_valkey[key]:
+                    raise CutoverError(
+                        f"CRITICAL VALKEY SESSION INDEX LOSS on {key}: "
+                        f"pre={pre_valkey[key]}, post={post_valkey[key]}"
+                    )
 
 
 def stage_world_readable_sql_tree() -> tempfile.TemporaryDirectory[str]:

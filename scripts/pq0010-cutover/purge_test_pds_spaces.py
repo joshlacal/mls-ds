@@ -39,8 +39,8 @@ TARGET_SPACE_PREFIXES = (
 MAILBOX_KEYS_COLLECTION = "blue.catbird.labyrinth.mailboxKeys"
 
 
-def is_target_catbird_space_uri(space_uri: str) -> bool:
-    """Match ONLY blue.catbird.circle(.encrypted) and blue.catbird.labyrinth.{mailbox*,conversation*} Spaces."""
+def parse_space_uri(space_uri: str) -> Optional[tuple[str, str, str]]:
+    """Parse an AT Space URI into (authority_did, nsid, rkey), or return None."""
     normalized = space_uri.strip()
     if normalized.startswith("at-space://"):
         body = normalized[len("at-space://") :]
@@ -52,13 +52,42 @@ def is_target_catbird_space_uri(space_uri: str) -> bool:
         auth, rest = normalized[len("at://") :].split("/space/", 1)
         parts = [auth, *rest.split("/")]
     else:
+        return None
+    if len(parts) != 3 or not parts[0] or not parts[1] or not parts[2]:
+        return None
+    return parts[0], parts[1], parts[2]
+
+
+def is_target_catbird_space_uri(space_uri: str) -> bool:
+    """Match ONLY blue.catbird.circle(.encrypted) and blue.catbird.labyrinth.{mailbox*,conversation*} Spaces."""
+    parsed = parse_space_uri(space_uri)
+    if parsed is None:
         return False
-    if len(parts) != 3 or not parts[0] or not parts[2]:
-        return False
-    nsid = parts[1]
+    _, nsid, _ = parsed
     if nsid in TARGET_SPACE_TYPES:
         return True
     return any(nsid == p or nsid.startswith(f"{p}.") for p in TARGET_SPACE_PREFIXES)
+
+
+def is_authorized_target_space_for_did(
+    space_uri: str,
+    *,
+    expected_did: str,
+    allowed_dids: set[str],
+    mls_service_did: str,
+) -> bool:
+    """Ensure Space deletion never touches a Circle/Mailbox Space owned by another DID."""
+    parsed = parse_space_uri(space_uri)
+    if parsed is None or not is_target_catbird_space_uri(space_uri):
+        return False
+    authority, nsid, _ = parsed
+    if nsid in TARGET_SPACE_TYPES or nsid == "blue.catbird.labyrinth.mailbox" or nsid.startswith(
+        "blue.catbird.labyrinth.mailbox."
+    ):
+        return authority == expected_did and authority in allowed_dids
+    if nsid == "blue.catbird.labyrinth.conversation" or nsid.startswith("blue.catbird.labyrinth.conversation."):
+        return authority == expected_did or authority in allowed_dids or authority == mls_service_did
+    return False
 
 
 def inspect_swan_sqlite_readonly(
@@ -121,6 +150,20 @@ def validate_xrpc_base_url(raw_url: str, *, has_bearer: bool) -> str:
     return raw_url.rstrip("/")
 
 
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse cross-origin or HTTPS->HTTP redirects when an Authorization bearer is attached."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        orig = urllib.parse.urlparse(req.full_url)
+        dest = urllib.parse.urlparse(newurl)
+        if req.has_header("Authorization") or req.has_unredirected_header("Authorization"):
+            if (orig.scheme, orig.hostname, orig.port) != (dest.scheme, dest.hostname, dest.port):
+                raise RuntimeError(
+                    f"Refusing cross-origin redirect on authenticated request ({orig.scheme}://{orig.hostname} -> {dest.scheme}://{dest.hostname})"
+                )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def http_json(
     method: str,
     url: str,
@@ -137,8 +180,9 @@ def http_json(
         headers["Content-Type"] = "application/json"
         body_bytes = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
+    opener = urllib.request.build_opener(_SameOriginRedirectHandler)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", "replace")
             return resp.status, (json.loads(raw) if raw.strip() else {})
     except urllib.error.HTTPError as exc:
@@ -150,8 +194,38 @@ def http_json(
         return exc.code, parsed
 
 
+def verify_authenticated_bearer_did(
+    base_url: str,
+    bearer: str,
+    *,
+    expected_did: str,
+    allowed_dids: set[str],
+) -> str:
+    """Verify via Nest (/auth/session) or direct PDS (getSession) that bearer belongs to expected_did."""
+    base = base_url.rstrip("/")
+    status, data = http_json("GET", f"{base}/auth/session", bearer=bearer)
+    if status in (404, 501):
+        status, data = http_json("GET", f"{base}/xrpc/com.atproto.server.getSession", bearer=bearer)
+    if status != 200:
+        raise RuntimeError(
+            f"Session bearer identity check failed with HTTP {status}: {data.get('error') or 'unauthorized'}"
+        )
+    auth_did = str(data.get("did") or "").strip()
+    if not re.fullmatch(r"did:(plc|web):[a-zA-Z0-9._:%-]+", auth_did):
+        raise RuntimeError("Session identity endpoint returned HTTP 200 without a valid account DID")
+    if auth_did != expected_did:
+        raise RuntimeError(
+            f"Session bearer belongs to {auth_did!r}, which does not match --did {expected_did!r}; "
+            "refusing to inspect or delete Spaces"
+        )
+    if auth_did not in allowed_dids:
+        raise RuntimeError(f"Authenticated bearer DID {auth_did!r} is not in --allow-did allowlist")
+    return auth_did
+
+
 def list_public_mailbox_keys(pds_or_nest_url: str, did: str, bearer: Optional[str]) -> list[str]:
     base = pds_or_nest_url.rstrip("/")
+    expected_prefix = f"at://{did}/{MAILBOX_KEYS_COLLECTION}/"
     rkeys: list[str] = []
     cursor: Optional[str] = None
     while True:
@@ -168,17 +242,31 @@ def list_public_mailbox_keys(pds_or_nest_url: str, did: str, bearer: Optional[st
             raise RuntimeError(f"listRecords({MAILBOX_KEYS_COLLECTION}) failed with HTTP {status}: {data.get('error')}")
         for rec in data.get("records", []):
             uri = str(rec.get("uri", ""))
-            if "/" in uri:
-                rkeys.append(uri.rsplit("/", 1)[-1])
+            if not uri.startswith(expected_prefix):
+                raise RuntimeError(
+                    f"listRecords({MAILBOX_KEYS_COLLECTION}) returned unexpected record URI {uri!r} for {did}"
+                )
+            rkey = uri[len(expected_prefix) :]
+            if not rkey or "/" in rkey:
+                raise RuntimeError(f"Invalid record key in URI {uri!r}")
+            rkeys.append(rkey)
         cursor = data.get("cursor")
         if not cursor:
             break
     return sorted(set(rkeys))
 
 
-def list_authenticated_target_spaces(nest_url: str, bearer: str) -> tuple[list[str], list[str]]:
+def list_authenticated_target_spaces(
+    nest_url: str,
+    bearer: str,
+    *,
+    expected_did: str,
+    allowed_dids: set[str],
+    mls_service_did: str,
+) -> tuple[list[str], list[str], list[str]]:
     base = nest_url.rstrip("/")
     targets: list[str] = []
+    skipped_unowned: list[str] = []
     ignored: list[str] = []
     cursor: Optional[str] = None
     while True:
@@ -190,14 +278,21 @@ def list_authenticated_target_spaces(nest_url: str, bearer: str) -> tuple[list[s
             uri = str(item.get("uri") or item.get("spaceUri") or "")
             if not uri:
                 continue
-            if is_target_catbird_space_uri(uri):
+            if not is_target_catbird_space_uri(uri):
+                ignored.append(uri)
+            elif is_authorized_target_space_for_did(
+                uri,
+                expected_did=expected_did,
+                allowed_dids=allowed_dids,
+                mls_service_did=mls_service_did,
+            ):
                 targets.append(uri)
             else:
-                ignored.append(uri)
+                skipped_unowned.append(uri)
         cursor = data.get("cursor")
         if not cursor:
             break
-    return sorted(set(targets)), sorted(set(ignored))
+    return sorted(set(targets)), sorted(set(skipped_unowned)), sorted(set(ignored))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -216,6 +311,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--nest-url", default="https://api.catbird.blue", help="Nest gateway or PDS base URL for XRPC calls.")
     p.add_argument("--did", help="Target DID for authenticated XRPC --dry-run/--execute (must be in --allow-did).")
     p.add_argument(
+        "--mls-service-did",
+        default="did:web:chat.catbird.blue",
+        help="Expected MLS service DID authority for shared labyrinth.conversation Spaces.",
+    )
+    p.add_argument(
         "--session-bearer-env",
         help="Environment variable name holding the authenticated session bearer (never pass tokens on CLI).",
     )
@@ -231,6 +331,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         if not re.fullmatch(r"did:(plc|web):[a-zA-Z0-9._:%-]+", d):
             parser.error(f"Invalid DID in --allow-did: {d!r}")
         allowed_dids.add(d)
+    if not re.fullmatch(r"did:(plc|web):[a-zA-Z0-9._:%-]+", args.mls_service_did):
+        parser.error(f"Invalid --mls-service-did: {args.mls_service_did!r}")
 
     report: dict[str, Any] = {
         "mode": "EXECUTE" if args.execute else "DRY_RUN",
@@ -256,19 +358,38 @@ def main(argv: Optional[list[str]] = None) -> int:
             parser.error("--execute requires a non-empty token in the env var named by --session-bearer-env")
         base_url = validate_xrpc_base_url(args.nest_url, has_bearer=bool(bearer))
 
+        verified_bearer_did: Optional[str] = None
         target_spaces: list[str] = []
+        skipped_unowned_spaces: list[str] = []
         ignored_spaces: list[str] = []
         if bearer:
-            target_spaces, ignored_spaces = list_authenticated_target_spaces(base_url, bearer)
+            verified_bearer_did = verify_authenticated_bearer_did(
+                base_url,
+                bearer,
+                expected_did=args.did,
+                allowed_dids=allowed_dids,
+            )
+            target_spaces, skipped_unowned_spaces, ignored_spaces = list_authenticated_target_spaces(
+                base_url,
+                bearer,
+                expected_did=args.did,
+                allowed_dids=allowed_dids,
+                mls_service_did=args.mls_service_did,
+            )
         rkeys = list_public_mailbox_keys(base_url, args.did, bearer)
 
         deleted_spaces: list[str] = []
         deleted_rkeys: list[str] = []
         if args.execute:
-            assert bearer is not None
+            assert bearer is not None and verified_bearer_did == args.did
             for s_uri in target_spaces:
-                if not is_target_catbird_space_uri(s_uri):
-                    raise RuntimeError(f"Refusing to delete non-Catbird space {s_uri!r}")
+                if not is_authorized_target_space_for_did(
+                    s_uri,
+                    expected_did=args.did,
+                    allowed_dids=allowed_dids,
+                    mls_service_did=args.mls_service_did,
+                ):
+                    raise RuntimeError(f"Refusing to delete unauthorized or non-Catbird space {s_uri!r}")
                 st, body = http_json(
                     "POST",
                     f"{base_url}/xrpc/com.atproto.space.deleteSpace",
@@ -290,7 +411,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                     raise RuntimeError(f"deleteRecord({MAILBOX_KEYS_COLLECTION}/{rkey}) failed with HTTP {st}: {body.get('error')}")
                 deleted_rkeys.append(rkey)
 
-            rem_spaces, _ = list_authenticated_target_spaces(base_url, bearer)
+            rem_spaces, _, _ = list_authenticated_target_spaces(
+                base_url,
+                bearer,
+                expected_did=args.did,
+                allowed_dids=allowed_dids,
+                mls_service_did=args.mls_service_did,
+            )
             rem_rkeys = list_public_mailbox_keys(base_url, args.did, bearer)
             if rem_spaces or rem_rkeys:
                 raise RuntimeError(
@@ -299,7 +426,9 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         report["xrpc_result"] = {
             "did": args.did,
+            "verified_bearer_did": verified_bearer_did,
             "target_spaces_found": target_spaces,
+            "skipped_unowned_catbird_spaces": skipped_unowned_spaces,
             "ignored_non_catbird_spaces": ignored_spaces,
             "mailbox_keys_rkeys_found": rkeys,
             "deleted_spaces": deleted_spaces,
