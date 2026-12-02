@@ -699,9 +699,10 @@ pub(crate) async fn forget_pending_welcomes(
 /// Atomically install or upgrade a home-DS remote group membership row after a
 /// sequencer-authenticated `redeemInviteLink` (`joinedAwaitingLeaf` /
 /// `alreadyParticipant`) or `#joinRequestEvent(approved)` handoff (`D1`).
-/// The existing row can advance only with newer evidence from its sequencer.
-pub(crate) async fn upsert_direct_active_remote_membership<'e>(
-    executor: impl sqlx::PgExecutor<'e>,
+/// The existing row can advance only with newer sequencer evidence. A retained
+/// terminal close ends membership even after its index row has been wiped.
+pub(crate) async fn upsert_direct_active_remote_membership(
+    transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
     user_did: &str,
     sequencer_did: &str,
@@ -709,6 +710,13 @@ pub(crate) async fn upsert_direct_active_remote_membership<'e>(
     evidence_entry_id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
+    use crate::chat_protocol::repository::close_terminal;
+
+    close_terminal::lock_remote_close(transaction, conversation_id).await?;
+    if close_terminal::has_retained_close(transaction, conversation_id).await? {
+        return Ok(());
+    }
+
     let seq = evidence_seq.max(1);
     sqlx::query(
         "INSERT INTO chat.remote_group_memberships AS m \
@@ -729,7 +737,7 @@ pub(crate) async fn upsert_direct_active_remote_membership<'e>(
     .bind(seq)
     .bind(evidence_entry_id)
     .bind(now)
-    .execute(executor)
+    .execute(&mut **transaction)
     .await?;
     Ok(())
 }
@@ -763,22 +771,31 @@ mod tests {
             )
             .bind(conversation)
             .bind(INVITEE)
-            .fetch_one(&pool)
+            .fetch_optional(&pool)
         };
 
-        upsert_direct_active_remote_membership(
-            &pool,
-            conversation,
-            INVITEE,
-            sequencer,
-            2,
-            first_entry,
-            first_time,
-        )
-        .await
-        .unwrap();
+        let install = |source: &'static str, seq, entry, at| {
+            let pool = pool.clone();
+            async move {
+                let mut tx = pool.begin().await.unwrap();
+                upsert_direct_active_remote_membership(
+                    &mut tx,
+                    conversation,
+                    INVITEE,
+                    source,
+                    seq,
+                    entry,
+                    at,
+                )
+                .await
+                .unwrap();
+                tx.commit().await.unwrap();
+            }
+        };
+
+        install(sequencer, 2, first_entry, first_time).await;
         assert_eq!(
-            membership().await.unwrap(),
+            membership().await.unwrap().unwrap(),
             (
                 sequencer.into(),
                 "active".into(),
@@ -800,19 +817,9 @@ mod tests {
             .unwrap();
         tx.commit().await.unwrap();
         for (source, seq) in [(sequencer, 2), (sequencer, 4), (other_sequencer, 5)] {
-            upsert_direct_active_remote_membership(
-                &pool,
-                conversation,
-                INVITEE,
-                source,
-                seq,
-                first_entry,
-                retry_time,
-            )
-            .await
-            .unwrap();
+            install(source, seq, first_entry, retry_time).await;
             assert_eq!(
-                membership().await.unwrap(),
+                membership().await.unwrap().unwrap(),
                 (
                     sequencer.into(),
                     "removed".into(),
@@ -823,19 +830,9 @@ mod tests {
             );
         }
 
-        upsert_direct_active_remote_membership(
-            &pool,
-            conversation,
-            INVITEE,
-            sequencer,
-            5,
-            fresh_entry,
-            fresh_time,
-        )
-        .await
-        .unwrap();
+        install(sequencer, 5, fresh_entry, fresh_time).await;
         assert_eq!(
-            membership().await.unwrap(),
+            membership().await.unwrap().unwrap(),
             (
                 sequencer.into(),
                 "active".into(),
@@ -844,6 +841,32 @@ mod tests {
                 fresh_time
             )
         );
+
+        let closed_at = fresh_time + chrono::Duration::seconds(1);
+        let mut tx = pool.begin().await.unwrap();
+        crate::chat_protocol::repository::close_terminal::append_remote_close_event(
+            &mut tx,
+            conversation,
+            sequencer,
+            None,
+            "group",
+            6,
+            &[],
+            &serde_json::json!({ "entryId": Uuid::new_v4() }),
+            closed_at,
+        )
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM chat.remote_group_memberships WHERE conversation_id = $1")
+            .bind(conversation)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        // The home may receive a pre-close approval after processing the close.
+        install(sequencer, 5, fresh_entry, closed_at).await;
+        assert!(membership().await.unwrap().is_none());
     }
 
     #[test]

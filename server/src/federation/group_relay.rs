@@ -3117,6 +3117,13 @@ async fn handle_deliver_group_entry(
 
     let persist = async {
         let mut tx = state.pool.begin().await?;
+        // Close and invite approval use the same ordering fence before they
+        // touch conversation or device rows.
+        crate::chat_protocol::repository::close_terminal::lock_remote_close(
+            &mut tx,
+            req.conversation_id,
+        )
+        .await?;
         // Readers lock their device row before any conversation head. The
         // grants and Welcome markers below reference local device rows (their
         // foreign keys take `FOR KEY SHARE`), so take those locks first, in
@@ -3452,12 +3459,10 @@ async fn verify_and_wipe_remote_closed_conversation(
     }
     .await;
     let mut tx = state.pool.begin().await.map_err(storage)?;
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock(hashtextextended( \
-             'conversation-close-terminal:' || $1::uuid::text, 0))",
+    crate::chat_protocol::repository::close_terminal::lock_remote_close(
+        &mut tx,
+        req.conversation_id,
     )
-    .bind(req.conversation_id)
-    .execute(&mut *tx)
     .await
     .map_err(storage)?;
 

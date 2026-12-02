@@ -550,8 +550,12 @@ async fn handle_redeem_invite_link(
                     .and_then(|s| Uuid::parse_str(s).ok())
                     .unwrap_or_else(Uuid::new_v4);
                 if let Some(cid) = cid {
+                    let mut tx = pool
+                        .begin()
+                        .await
+                        .map_err(|_| ChatFailure::storage(ENDPOINT))?;
                     upsert_direct_active_remote_membership(
-                        pool,
+                        &mut tx,
                         cid,
                         admission.subject(),
                         &sequencer_did,
@@ -561,6 +565,9 @@ async fn handle_redeem_invite_link(
                     )
                     .await
                     .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+                    tx.commit()
+                        .await
+                        .map_err(|_| ChatFailure::storage(ENDPOINT))?;
                 }
             }
             Some("alreadyParticipant") => {
@@ -569,8 +576,12 @@ async fn handle_redeem_invite_link(
                     .and_then(Value::as_str)
                     .and_then(|s| Uuid::parse_str(s).ok())
                 {
+                    let mut tx = pool
+                        .begin()
+                        .await
+                        .map_err(|_| ChatFailure::storage(ENDPOINT))?;
                     upsert_direct_active_remote_membership(
-                        pool,
+                        &mut tx,
                         cid,
                         admission.subject(),
                         &sequencer_did,
@@ -580,6 +591,9 @@ async fn handle_redeem_invite_link(
                     )
                     .await
                     .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+                    tx.commit()
+                        .await
+                        .map_err(|_| ChatFailure::storage(ENDPOINT))?;
                 }
             }
             Some("joinRequested") => {

@@ -885,6 +885,16 @@ pub(super) async fn bootstrap_home_group(
         .await
         .map_err(RelayFailure::federation)?;
     let mut tx = pool.begin().await.map_err(RelayFailure::storage)?;
+    use crate::chat_protocol::repository::close_terminal;
+    close_terminal::lock_remote_close(&mut tx, conversation_id)
+        .await
+        .map_err(RelayFailure::storage)?;
+    if close_terminal::has_retained_close(&mut tx, conversation_id)
+        .await
+        .map_err(RelayFailure::storage)?
+    {
+        return Err(RelayFailure::denied("group was closed"));
+    }
     let earliest = admission
         .events()
         .first()

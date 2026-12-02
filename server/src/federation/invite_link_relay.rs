@@ -874,6 +874,16 @@ async fn handle_deliver_join_request_event(
         Ok(tx) => tx,
         Err(error) => return join_request_delivery_storage(error),
     };
+    // Share the lock order of close and ordered group entry delivery before
+    // taking request, membership or device locks.
+    if let Err(error) = crate::chat_protocol::repository::close_terminal::lock_remote_close(
+        &mut tx,
+        request.conversation_id,
+    )
+    .await
+    {
+        return join_request_delivery_storage(error);
+    }
     let (recipient_did, first_delivery) = match request.admin_recipient_did.as_deref() {
         Some(admin_did) => (
             admin_did,
@@ -1055,7 +1065,7 @@ async fn apply_remote_join_request_event(
             ));
         };
         remote_group_index::upsert_direct_active_remote_membership(
-            &mut **tx,
+            tx,
             request.conversation_id,
             &request.requester_did,
             caller_ds,
