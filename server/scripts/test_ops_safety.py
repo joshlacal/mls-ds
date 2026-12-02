@@ -569,6 +569,9 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
 
         # Audit Gaps 1-3 in 01-mlsds-clean-slate-wipe.sql
         mls_sql = (self.cutover_dir / "01-mlsds-clean-slate-wipe.sql").read_text()
+        preflight = mls_sql.split("$pq0010_mls_pre_guards$;", 1)[0]
+        self.assertIn("FROM chat.operation_claim_completeness_cutover WHERE singleton IS TRUE", preflight)
+        self.assertIn("IF v_legacy_receipt_count IS DISTINCT FROM 0 THEN", preflight)
         self.assertIn("RESTART IDENTITY;", mls_sql)
         self.assertIn("ALTER SEQUENCE chat.relationship_projection_revision_seq RESTART WITH 1;", mls_sql)
         self.assertIn("UPDATE chat.direct_request_budget", mls_sql)
@@ -959,6 +962,7 @@ sys.exit(0 if st == "active" else 3)
                 f"at-space://{test_did}/blue.catbird.labyrinth.mailbox/self",
                 "at:space/did:web:chat.catbird.blue/blue.catbird.labyrinth.conversation/conv-1",
                 f"at-space://{prod_did}/blue.catbird.circle/3kprodcircle",
+                f"at-space://{prod_did}/blue.catbird.labyrinth.conversation/3kprodconv",
                 f"at:space/{test_did}/app.bulleted.space/self",
             ],
             "records": [f"at://{test_did}/blue.catbird.labyrinth.mailboxKeys/self"],
@@ -1086,6 +1090,7 @@ sys.exit(0 if st == "active" else 3)
                 res["skipped_unowned_catbird_spaces"],
                 sorted([
                     f"at-space://{prod_did}/blue.catbird.circle/3kprodcircle",
+                    f"at-space://{prod_did}/blue.catbird.labyrinth.conversation/3kprodconv",
                     "at:space/did:web:chat.catbird.blue/blue.catbird.labyrinth.conversation/conv-1",
                 ]),
             )

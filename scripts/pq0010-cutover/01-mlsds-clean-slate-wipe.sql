@@ -59,6 +59,7 @@ DECLARE
   v_updated_at TIMESTAMPTZ;
   v_chat_tables BIGINT;
   v_lab_tables BIGINT;
+  v_legacy_receipt_count BIGINT;
 BEGIN
   ASSERT current_database() = v_expected_db,
     format('Refusing to run 01-mlsds-clean-slate-wipe.sql on database %I (expected %I)', current_database(), v_expected_db);
@@ -85,6 +86,14 @@ BEGIN
 
   ASSERT to_regclass('chat.relationship_projection_revision_seq') IS NOT NULL,
     'Expected standalone sequence chat.relationship_projection_revision_seq';
+
+  -- Activation records this count permanently; wiping request rows cannot change it.
+  SELECT legacy_receipt_count INTO STRICT v_legacy_receipt_count
+    FROM chat.operation_claim_completeness_cutover WHERE singleton IS TRUE;
+  IF v_legacy_receipt_count IS DISTINCT FROM 0 THEN
+    RAISE EXCEPTION 'Pre-check failed: operation-claim activation preserved % legacy receipt-only rows',
+      v_legacy_receipt_count;
+  END IF;
 
   -- Audit Gap 2 pre-check: chat.event_retention has monotonic + immutability triggers;
   -- assert_clean_chat_empty.sql requires retained_floor = 0.

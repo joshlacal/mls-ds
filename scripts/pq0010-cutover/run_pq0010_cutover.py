@@ -480,7 +480,14 @@ def assert_session_invariants(
         raise CutoverError("Circle count changed during the read-only observation")
 
     # 3. Valkey DB 1 Catbird user sessions MUST satisfy post >= pre.
+    if (pre_valkey is None) != (post_valkey is None):
+        raise CutoverError("Valkey preservation gate needs both pre- and post-cutover snapshots")
     if pre_valkey is not None and post_valkey is not None:
+        # v2 retirement markers cannot account for the loss of a v3 session.
+        if post_valkey["v3_ps"] < pre_valkey["v3_ps"]:
+            raise CutoverError(
+                f"CRITICAL VALKEY SESSION LOSS on v3_ps: pre={pre_valkey['v3_ps']}, post={post_valkey['v3_ps']}"
+            )
         if post_valkey["active_plus_retired"] < pre_valkey["active_plus_retired"]:
             raise CutoverError(
                 "CRITICAL VALKEY SESSION LOSS: active_plus_retired decreased "
@@ -488,8 +495,6 @@ def assert_session_invariants(
             )
         retired_delta = max(0, post_valkey["upgrade_retired"] - pre_valkey["upgrade_retired"])
         allowed_drop = retired_delta if allow_logout_tombstones else 0
-        if post_valkey["v3_ps"] < pre_valkey["v3_ps"]:
-            raise CutoverError("CRITICAL VALKEY SESSION LOSS on v3_ps")
         for key in ("session", "session_index", "session_fp_index"):
             if post_valkey[key] < pre_valkey[key] - allowed_drop:
                 raise CutoverError(
