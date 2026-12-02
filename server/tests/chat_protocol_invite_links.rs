@@ -1545,6 +1545,77 @@ async fn approval_required_knocks_outsider_dos_defense_and_resolution() {
     );
 }
 
+#[tokio::test]
+async fn preview_expiry_cancels_pending_join_request_and_releases_key_package() {
+    let (_db, pool, router, _runtime, fixture, admin, _) =
+        seed_group_env("chat_invite_links_").await;
+    let expires_at = Utc::now() + Duration::minutes(10);
+    let link = create_invite_link_ok(
+        &pool,
+        &router,
+        &admin,
+        fixture.conversation_id,
+        DEFAULT_DS_DID,
+        "approvalRequired",
+        None,
+        Some(expires_at),
+        None,
+    )
+    .await;
+    let requester = Identity::enroll(&pool, "active").await;
+    let package = requester.mint_key_package(Utc::now(), 24);
+    let (status, response) = redeem_invite_link_via_http(
+        &router,
+        &requester,
+        fixture.conversation_id,
+        link.invite_link_id,
+        &link.invite_secret,
+        DEFAULT_DS_DID,
+        &package,
+        true,
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["outcome"], "joinRequested");
+
+    let clock = Arc::new(catbird_server::sim_hooks::ManualDsClock::new(
+        expires_at + Duration::seconds(1),
+    ));
+    let (preview_router, _runtime) =
+        http::router_and_runtime_for_authenticated_acceptance_with(pool.clone(), |runtime| {
+            runtime.with_clock(clock)
+        })
+        .await;
+    let (status, preview) = http::send(
+        preview_router,
+        Request::builder()
+            .uri(format!(
+                "/xrpc/blue.catbird.chat.getInviteLinkPreview?inviteLinkId={}",
+                link.invite_link_id
+            ))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["inactiveReason"], "expired");
+
+    let (request_status, reserved, package_status): (String, bool, String) = sqlx::query_as(
+        "SELECT r.status, r.key_package_reserved, p.status \
+         FROM chat.chat_join_requests r \
+         JOIN chat.key_packages p ON p.key_package_ref = r.key_package_ref \
+         WHERE r.invite_link_id = $1",
+    )
+    .bind(link.invite_link_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(request_status, "linkRevoked");
+    assert!(!reserved);
+    assert_eq!(package_status, "available");
+}
+
 // ============================================================================
 // TEST 4: Kicked-member guard (admin kick vs voluntary leave), allowlist,
 //         max 10 active links + replaceInviteLinkId, preview IP rate limit,

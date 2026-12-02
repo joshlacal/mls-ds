@@ -2566,8 +2566,9 @@ struct PublicPreviewRow {
 pub(crate) async fn query_invite_link_preview(
     pool: &PgPool,
     invite_link_id: Uuid,
+    sequencer_did: &str,
     now: DateTime<Utc>,
-) -> Result<Vec<u8>, InviteLinkRepositoryError> {
+) -> Result<(Vec<u8>, Vec<JoinRequestEventNotification>), InviteLinkRepositoryError> {
     let row: Option<PublicPreviewRow> = sqlx::query_as(
         r#"
         SELECT l.conversation_id,
@@ -2591,6 +2592,7 @@ pub(crate) async fn query_invite_link_preview(
     .await?;
 
     let id_str = invite_link_id.hyphenated().to_string();
+    let mut expiry_events = Vec::new();
     let value = match row {
         None => json!({
             "inviteLinkId": id_str,
@@ -2604,24 +2606,9 @@ pub(crate) async fn query_invite_link_preview(
         }),
         Some(row) if row.status == "active" => {
             if row.expires_at.is_some_and(|exp| exp <= now) {
-                // Lazy O7 purge on observed expiry.
-                let _ = sqlx::query(
-                    r#"
-                    UPDATE chat.chat_invite_links
-                       SET status = 'expired',
-                           encrypted_preview = NULL,
-                           preview_nonce = NULL,
-                           terminal_at = GREATEST(expires_at, $2)
-                     WHERE invite_link_id = $1
-                       AND status = 'active'
-                       AND expires_at IS NOT NULL
-                       AND expires_at <= $2
-                    "#,
-                )
-                .bind(invite_link_id)
-                .bind(now)
-                .execute(pool)
-                .await;
+                expiry_events = expire_due_invite_link(pool, invite_link_id, sequencer_did, now)
+                    .await?
+                    .unwrap_or_default();
                 json!({
                     "inviteLinkId": id_str,
                     "active": false,
@@ -2687,7 +2674,8 @@ pub(crate) async fn query_invite_link_preview(
             })
         }
     };
-    finalize_canonical_output("blue.catbird.chat.getInviteLinkPreview", &value)
+    let bytes = finalize_canonical_output("blue.catbird.chat.getInviteLinkPreview", &value)?;
+    Ok((bytes, expiry_events))
 }
 
 // ============================================================================
@@ -4957,9 +4945,9 @@ pub(crate) async fn expire_due_invite_links(
     now: DateTime<Utc>,
     limit: i64,
 ) -> Result<(usize, Vec<JoinRequestEventNotification>), InviteLinkRepositoryError> {
-    let targets: Vec<(Uuid, Uuid)> = sqlx::query_as(
+    let targets: Vec<Uuid> = sqlx::query_scalar(
         r#"
-        SELECT invite_link_id, conversation_id
+        SELECT invite_link_id
           FROM chat.chat_invite_links
          WHERE status = 'active'
            AND expires_at IS NOT NULL
@@ -4975,57 +4963,65 @@ pub(crate) async fn expire_due_invite_links(
 
     let mut expired = 0usize;
     let mut all_notifications = Vec::new();
-    for (link_id, conversation_id) in targets {
-        let mut tx = pool.begin().await?;
-        let locked: Option<DateTime<Utc>> = sqlx::query_scalar(
-            r#"
-            SELECT expires_at
-              FROM chat.chat_invite_links
-             WHERE invite_link_id = $1
-               AND status = 'active'
-               AND expires_at IS NOT NULL
-               AND expires_at <= $2
-             FOR UPDATE SKIP LOCKED
-            "#,
-        )
-        .bind(link_id)
-        .bind(now)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(expires_at) = locked else {
-            tx.rollback().await?;
-            continue;
-        };
-        let terminal_at = expires_at.max(now);
-        sqlx::query(
-            r#"
-            UPDATE chat.chat_invite_links
-               SET status = 'expired',
-                   encrypted_preview = NULL,
-                   preview_nonce = NULL,
-                   terminal_at = $2
-             WHERE invite_link_id = $1
-               AND status = 'active'
-            "#,
-        )
-        .bind(link_id)
-        .bind(terminal_at)
-        .execute(&mut *tx)
-        .await?;
-        let cancelled = cancel_pending_join_requests_for_link(
-            &mut tx,
-            conversation_id,
-            link_id,
-            sequencer_did,
-            None,
-            now,
-        )
-        .await?;
-        tx.commit().await?;
-        expired += 1;
-        all_notifications.extend(cancelled);
+    for link_id in targets {
+        if let Some(cancelled) = expire_due_invite_link(pool, link_id, sequencer_did, now).await? {
+            expired += 1;
+            all_notifications.extend(cancelled);
+        }
     }
     Ok((expired, all_notifications))
+}
+
+async fn expire_due_invite_link(
+    pool: &PgPool,
+    link_id: Uuid,
+    sequencer_did: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<Vec<JoinRequestEventNotification>>, InviteLinkRepositoryError> {
+    let mut tx = pool.begin().await?;
+    let conversation_id: Option<Uuid> = sqlx::query_scalar(
+        r#"
+        SELECT conversation_id
+          FROM chat.chat_invite_links
+         WHERE invite_link_id = $1
+           AND status = 'active'
+           AND expires_at <= $2
+         FOR UPDATE SKIP LOCKED
+        "#,
+    )
+    .bind(link_id)
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(conversation_id) = conversation_id else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
+    sqlx::query(
+        r#"
+        UPDATE chat.chat_invite_links
+           SET status = 'expired',
+               encrypted_preview = NULL,
+               preview_nonce = NULL,
+               terminal_at = $2
+         WHERE invite_link_id = $1
+        "#,
+    )
+    .bind(link_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    let cancelled = cancel_pending_join_requests_for_link(
+        &mut tx,
+        conversation_id,
+        link_id,
+        sequencer_did,
+        None,
+        now,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Some(cancelled))
 }
 
 /// Background expiry sweeper for pending `approvalRequired` join requests past

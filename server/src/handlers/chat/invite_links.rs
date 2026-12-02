@@ -40,6 +40,7 @@ use crate::{
                 query_list_own_join_requests, update_remote_join_request_status,
                 upsert_remote_join_request, InlineKeyPackageInput, InviteLinkMutationOutcome,
                 InviteLinkPushWake, InviteLinkRepositoryError, JoinRequestEventKind,
+                JoinRequestEventNotification,
             },
             prelude,
         },
@@ -266,9 +267,13 @@ async fn handle_get_preview(
     }
 
     let now = crate::sim_hooks::current_utc();
-    let bytes = query_invite_link_preview(pool, invite_link_id, now)
+    let (bytes, expiry_events) = query_invite_link_preview(pool, invite_link_id, &self_did, now)
         .await
         .map_err(|e| invite_link_failure(ENDPOINT, e))?;
+    if !expiry_events.is_empty() {
+        dispatch_join_request_events(pool, runtime, &self_did, expiry_events, None);
+        runtime.notify_events();
+    }
     Ok(context::json_ok(bytes))
 }
 
@@ -1172,38 +1177,52 @@ async fn execute_admitted_invite_link(
             .pointer("/entry/entryId")
             .and_then(Value::as_str)
             .and_then(|s| Uuid::parse_str(s).ok());
-        let mut s2s_deliveries = Vec::new();
-        for notif in &outcome.join_request_events {
-            if let Some(home_ds) = notif.requester_home_ds_did.as_deref() {
-                if !crate::identity::dids_equivalent(home_ds, &self_did) {
-                    s2s_deliveries.push((
-                        home_ds.to_owned(),
-                        DeliverJoinRequestEventRequest {
-                            kind: notif.kind.as_str().to_owned(),
-                            conversation_id: notif.conversation_id,
-                            sequencer_did: notif.sequencer_did.clone(),
-                            invite_link_id: notif.invite_link_id,
-                            join_request_id: notif.join_request_id,
-                            requester_did: notif.requester_did.clone(),
-                            resolved_at: notif.resolved_at,
-                            entry_seq: (notif.kind == JoinRequestEventKind::Approved)
-                                .then_some(entry_seq)
-                                .flatten(),
-                            entry_id: (notif.kind == JoinRequestEventKind::Approved)
-                                .then_some(entry_id)
-                                .flatten(),
-                        },
-                    ));
-                }
-            }
-        }
-        if !s2s_deliveries.is_empty() {
-            runtime.spawn_post_commit_join_request_events(pool, self_did, s2s_deliveries);
-        }
+        dispatch_join_request_events(
+            pool,
+            runtime,
+            &self_did,
+            outcome.join_request_events,
+            entry_seq.zip(entry_id),
+        );
     }
 
     runtime.notify_events();
     context::canonical_json_response(endpoint, outcome.status, outcome.response_bytes)
+}
+
+pub(super) fn dispatch_join_request_events(
+    pool: &DbPool,
+    runtime: &ChatRuntime,
+    self_did: &str,
+    notifications: Vec<JoinRequestEventNotification>,
+    approval_entry: Option<(i64, Uuid)>,
+) {
+    let deliveries = notifications
+        .into_iter()
+        .filter_map(|notification| {
+            let home_ds = notification.requester_home_ds_did?;
+            if crate::identity::dids_equivalent(&home_ds, self_did) {
+                return None;
+            }
+            let entry =
+                approval_entry.filter(|_| notification.kind == JoinRequestEventKind::Approved);
+            Some((
+                home_ds,
+                DeliverJoinRequestEventRequest {
+                    kind: notification.kind.as_str().to_owned(),
+                    conversation_id: notification.conversation_id,
+                    sequencer_did: notification.sequencer_did,
+                    invite_link_id: notification.invite_link_id,
+                    join_request_id: notification.join_request_id,
+                    requester_did: notification.requester_did,
+                    resolved_at: notification.resolved_at,
+                    entry_seq: entry.map(|(seq, _)| seq),
+                    entry_id: entry.map(|(_, id)| id),
+                },
+            ))
+        })
+        .collect();
+    runtime.spawn_post_commit_join_request_events(pool, self_did.to_owned(), deliveries);
 }
 
 // ============================================================================
