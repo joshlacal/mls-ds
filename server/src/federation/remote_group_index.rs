@@ -702,7 +702,7 @@ pub(crate) async fn forget_pending_welcomes(
 /// The existing row can advance only with newer sequencer evidence. A retained
 /// terminal close ends membership even after its index row has been wiped.
 pub(crate) async fn upsert_direct_active_remote_membership(
-    transaction: &mut Transaction<'_, Postgres>,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     conversation_id: Uuid,
     user_did: &str,
     sequencer_did: &str,
