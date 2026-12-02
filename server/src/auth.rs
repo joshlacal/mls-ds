@@ -332,6 +332,24 @@ pub struct AuthUser {
     pub claims: AtProtoClaims,
 }
 
+impl AuthUser {
+    /// Canonical cryptographic issuer DID that signed the verified JWT.
+    pub fn issuer_did(&self) -> &str {
+        canonical_did(&self.claims.iss)
+    }
+
+    /// True when a configured trusted gateway issued a JWT delegating a different `sub`.
+    pub fn is_delegated_gateway(&self) -> bool {
+        let issuer = self.issuer_did();
+        canonical_did(&self.did) != issuer
+            || self
+                .claims
+                .sub
+                .as_deref()
+                .is_some_and(|sub| canonical_did(sub) != issuer)
+    }
+}
+
 /// Opaque account principal admitted for a standard ATProto AppView request.
 ///
 /// The raw bearer is retained only so the chat admission layer can bind its
@@ -500,6 +518,7 @@ impl AuthMiddleware {
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(did_resolution_timeout_seconds))
                 .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new())
         };
@@ -1002,7 +1021,8 @@ impl AuthMiddleware {
     ) -> Result<reqwest::Client, AuthError> {
         let mut builder = reqwest::Client::builder()
             .timeout(self.did_resolution_timeout)
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy();
         if host.parse::<std::net::IpAddr>().is_err() {
             builder = builder.resolve_to_addrs(host, resolved_addrs);
         }
@@ -1339,13 +1359,33 @@ pub fn extract_p256_key(did_doc: &DidDocument) -> Option<p256::ecdsa::VerifyingK
 
 const MAX_SERVICE_JWT_LIFETIME_SECS: i64 = 300;
 const MAX_SERVICE_JWT_FUTURE_SKEW_SECS: i64 = 60;
-const DEFAULT_JTI_TTL_SECS: u64 =
+pub const MIN_JTI_TTL_SECS: u64 =
     (MAX_SERVICE_JWT_LIFETIME_SECS + MAX_SERVICE_JWT_FUTURE_SKEW_SECS) as u64;
+const DEFAULT_JTI_TTL_SECS: u64 = MIN_JTI_TTL_SECS;
 
-// The verifier accepts the entire second numbered by exp.
+/// Ensure JTI nonces are retained across the entire accepted JWT validity window
+/// (including the whole second numbered by `exp`).
 fn nonce_retention_seconds(configured: u64, exp: i64, now: i64) -> u64 {
     let remaining = exp.saturating_sub(now).max(0) as u64;
     configured.max(remaining + 1)
+}
+
+/// Validate `JTI_TTL_SECONDS` at startup so operator configuration cannot set a
+/// nonce retention window shorter than the maximum accepted JWT lifetime + skew.
+pub fn validate_jti_ttl_startup(raw: Option<&str>) -> Result<(), &'static str> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let parsed = raw
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| "JTI_TTL_SECONDS must be a valid integer >= 360")?;
+    if parsed < MIN_JTI_TTL_SECS {
+        return Err(
+            "JTI_TTL_SECONDS must be at least 360 seconds (max JWT lifetime + future skew)",
+        );
+    }
+    Ok(())
 }
 
 static JTI_CACHE: Lazy<moka::sync::Cache<String, ()>> = Lazy::new(|| {
@@ -1578,16 +1618,37 @@ fn host_is_allowlisted(host: &str, allowlist: &[String]) -> bool {
 
 fn ipv4_is_disallowed(v4: &std::net::Ipv4Addr) -> bool {
     let octets = v4.octets();
+    // IANA IPv4 Special-Purpose Address Registry:
+    // - 0.0.0.0/8 ("this host on this network")
+    let is_this_network = octets[0] == 0;
+    // - 100.64.0.0/10 (Shared Address Space / CGNAT)
     let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    // - 192.0.0.0/24 (IETF Protocol Assignments)
+    let is_ietf_protocol = octets[0] == 192 && octets[1] == 0 && octets[2] == 0;
+    // - 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 (TEST-NET-1/2/3)
+    let is_documentation = (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113);
+    // - 192.88.99.0/24 (Deprecated 6to4 Relay Anycast)
+    let is_6to4_relay = octets[0] == 192 && octets[1] == 88 && octets[2] == 99;
+    // - 198.18.0.0/15 (Benchmarking)
     let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
-    v4.is_private()
+    // - 240.0.0.0/4 (Reserved for Future Use + 255.255.255.255 Limited Broadcast)
+    let is_reserved_or_broadcast = (octets[0] & 0b1111_0000) == 240;
+
+    is_this_network
+        || v4.is_private()
         || v4.is_loopback()
         || v4.is_link_local()
         || v4.is_multicast()
         || v4.is_unspecified()
         || v4.is_broadcast()
         || is_cgnat
+        || is_ietf_protocol
+        || is_documentation
+        || is_6to4_relay
         || is_benchmark
+        || is_reserved_or_broadcast
 }
 
 fn ip_is_disallowed(ip: &std::net::IpAddr) -> bool {
@@ -1597,11 +1658,42 @@ fn ip_is_disallowed(ip: &std::net::IpAddr) -> bool {
             if let Some(mapped_v4) = v6.to_ipv4_mapped() {
                 return ipv4_is_disallowed(&mapped_v4);
             }
-            v6.is_unique_local()
+            let segs = v6.segments();
+            // Deprecated IPv4-compatible `::w.x.y.z`
+            if segs[..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+                return true;
+            }
+            // NAT64 `64:ff9b::/96` and local-use NAT64 `64:ff9b:1::/48`
+            let is_nat64 = (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0])
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001);
+            // Discard-only `100::/64`
+            let is_discard = segs[0] == 0x0100 && segs[1..4] == [0, 0, 0];
+            // Teredo `2001:0000::/32`
+            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+            // Benchmarking `2001:0002:0000::/48`
+            let is_benchmark_v6 = segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000;
+            // ORCHIDv2 `2001:20::/28`
+            let is_orchid = segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0020;
+            // Documentation `2001:db8::/32`
+            let is_doc_v6 = segs[0] == 0x2001 && segs[1] == 0x0db8;
+            // 6to4 `2002::/16`
+            let is_6to4 = segs[0] == 0x2002;
+            // Require IANA Global Unicast `2000::/3`
+            let is_global_unicast_range = (segs[0] & 0xe000) == 0x2000;
+
+            !is_global_unicast_range
+                || v6.is_unique_local()
                 || v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || v6.is_unicast_link_local()
+                || is_nat64
+                || is_discard
+                || is_teredo
+                || is_benchmark_v6
+                || is_orchid
+                || is_doc_v6
+                || is_6to4
         }
     }
 }
@@ -2581,6 +2673,7 @@ mod tests {
         let mut middleware = AuthMiddleware::with_config(300, 100, 60);
         middleware.http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
+            .no_proxy()
             .build()
             .expect("test HTTP client");
         middleware.did_resolution_timeout = timeout;
@@ -4085,15 +4178,35 @@ pub(crate) mod federation_fixture_tests {
     #[test]
     fn mf02_ip_is_disallowed_blocks_ipv4_mapped_ipv6_cgnat_benchmark_and_broadcast() {
         for blocked in [
+            "0.0.0.0",
+            "0.0.0.1",
+            "0.255.255.255",
+            "::ffff:0.0.0.1",
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
             "::ffff:10.0.0.1",
             "::ffff:100.64.0.1",
+            "::ffff:240.0.0.1",
             "100.64.0.1",
             "100.127.255.254",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.88.99.1",
             "198.18.0.1",
             "198.19.255.254",
+            "198.51.100.1",
+            "203.0.113.1",
+            "240.0.0.1",
+            "254.255.255.254",
             "255.255.255.255",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "100::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:20::1",
+            "2001:db8::1",
+            "2002:7f00:1::1",
         ] {
             let ip: std::net::IpAddr = blocked.parse().unwrap();
             assert!(
@@ -4109,6 +4222,7 @@ pub(crate) mod federation_fixture_tests {
             "100.128.0.1",
             "198.17.255.255",
             "198.20.0.1",
+            "2606:4700:4700::1111",
         ] {
             let ip: std::net::IpAddr = allowed.parse().unwrap();
             assert!(
@@ -4116,6 +4230,22 @@ pub(crate) mod federation_fixture_tests {
                 "expected public IP {allowed} to remain allowed"
             );
         }
+    }
+
+    #[test]
+    fn nonce_retention_covers_entire_validity_window_and_startup_guard_rejects_short_ttl() {
+        let now = 1_800_000_000;
+        assert_eq!(nonce_retention_seconds(120, now + 360, now), 361);
+        assert_eq!(nonce_retention_seconds(0, now, now), 1);
+        assert_eq!(nonce_retention_seconds(600, now + 60, now), 600);
+
+        assert!(validate_jti_ttl_startup(None).is_ok());
+        assert!(validate_jti_ttl_startup(Some("360")).is_ok());
+        assert!(validate_jti_ttl_startup(Some("600")).is_ok());
+        assert!(validate_jti_ttl_startup(Some("120")).is_err());
+        assert!(validate_jti_ttl_startup(Some("359")).is_err());
+        assert!(validate_jti_ttl_startup(Some("0")).is_err());
+        assert!(validate_jti_ttl_startup(Some("not-an-int")).is_err());
     }
 
     #[tokio::test]

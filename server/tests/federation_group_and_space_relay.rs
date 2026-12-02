@@ -950,11 +950,13 @@ async fn a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_hom
         sender.device_id, fixture.conversation_id
     );
     let state_query = format!("{actor_query}&deletionsAfter=0");
+    let sender_ed = ed25519_dalek::SigningKey::from_bytes(&fixture.sender_ed25519_seed);
     let sequencer_state = scope_sim_ds(seq_hooks, async {
         let (status, state) = http::send(
             seq_chat,
-            http::unsigned_get_request(
+            http::signed_get_request(
                 &sender,
+                &sender_ed,
                 "blue.catbird.chat.getConversationState",
                 &state_query,
             ),
@@ -969,6 +971,7 @@ async fn a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_hom
         &home_hooks,
         SEQ,
         &sender,
+        &sender_ed,
         &actor_query,
         &sequencer_state,
     )
@@ -985,6 +988,7 @@ async fn assert_bundled_remote_state(
     home_hooks: &Arc<catbird_server::sim_hooks::SimDsHooks>,
     sequencer: &str,
     sender: &http::Device,
+    sender_ed: &ed25519_dalek::SigningKey,
     actor_query: &str,
     sequencer_state: &serde_json::Value,
 ) {
@@ -997,7 +1001,12 @@ async fn assert_bundled_remote_state(
     let plain = scope_sim_ds(home_hooks.clone(), async {
         let (status, page) = http::send(
             home.clone(),
-            http::unsigned_get_request(sender, "blue.catbird.chat.getEntries", &entry_query),
+            http::signed_get_request(
+                sender,
+                sender_ed,
+                "blue.catbird.chat.getEntries",
+                &entry_query,
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "authorized mirror entries: {page}");
@@ -1052,8 +1061,9 @@ async fn assert_bundled_remote_state(
         scope_sim_ds(hooks, async {
             let (status, mut bundled) = http::send(
                 home.clone(),
-                http::unsigned_get_request(
+                http::signed_get_request(
                     sender,
+                    sender_ed,
                     "blue.catbird.chat.getEntries",
                     &format!("{entry_query}&includeState=true"),
                 ),
@@ -1068,8 +1078,9 @@ async fn assert_bundled_remote_state(
             assert_eq!(bundled, plain);
             let (standalone_status, standalone) = http::send(
                 home.clone(),
-                http::unsigned_get_request(
+                http::signed_get_request(
                     sender,
+                    sender_ed,
                     "blue.catbird.chat.getConversationState",
                     &state_query,
                 ),

@@ -1,6 +1,8 @@
 use axum::{http::StatusCode, response::IntoResponse};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use sha2::{Digest as _, Sha256};
 use std::time::Duration;
+use subtle::ConstantTimeEq as _;
 
 pub struct MetricsRecorder {
     handle: PrometheusHandle,
@@ -183,55 +185,85 @@ impl MetricsRecorder {
     }
 }
 
-/// Handler for Prometheus metrics endpoint
+/// Validate `/metrics` startup configuration so operator deployments cannot
+/// accidentally expose an unauthenticated Prometheus scrape surface.
+pub fn validate_metrics_startup(
+    metrics_enabled: bool,
+    configured_token: Option<&str>,
+) -> Result<(), &'static str> {
+    if !metrics_enabled {
+        return Ok(());
+    }
+    match configured_token.map(str::trim) {
+        Some(token) if !token.is_empty() => Ok(()),
+        _ => Err("ENABLE_METRICS=true requires a non-empty METRICS_TOKEN"),
+    }
+}
+
+fn verify_metrics_bearer(
+    configured_token: Option<&str>,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), (StatusCode, &'static str)> {
+    let Some(expected_token) = configured_token.map(str::trim).filter(|t| !t.is_empty()) else {
+        tracing::error!(
+            "Metrics endpoint invoked without a non-empty METRICS_TOKEN; failing closed"
+        );
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Metrics authentication is not configured",
+        ));
+    };
+
+    let provided_token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "));
+
+    let Some(token) = provided_token else {
+        tracing::warn!("Metrics endpoint accessed without authentication");
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Missing or malformed Authorization header",
+        ));
+    };
+
+    // Compare SHA-256 digests in constant time so neither token bytes nor
+    // expected token length leak via response timing.
+    let provided_digest = Sha256::digest(token.as_bytes());
+    let expected_digest = Sha256::digest(expected_token.as_bytes());
+    if provided_digest.ct_eq(&expected_digest).into() {
+        Ok(())
+    } else {
+        tracing::warn!("Metrics endpoint accessed with invalid token");
+        Err((StatusCode::UNAUTHORIZED, "Invalid metrics token"))
+    }
+}
+
+/// Handler for Prometheus metrics endpoint.
 ///
 /// # Security
-/// This endpoint is protected by:
-/// 1. ENABLE_METRICS environment variable (must be explicitly enabled)
-/// 2. Optional METRICS_TOKEN bearer token authentication
-/// 3. Should be served on internal-only network or behind auth proxy
-///
-/// If METRICS_TOKEN is set, requests must include: `Authorization: Bearer <token>`
+/// This endpoint fails closed unless BOTH:
+/// 1. `ENABLE_METRICS` is explicitly enabled at startup, AND
+/// 2. `METRICS_TOKEN` is configured to a non-empty secret matched by
+///    `Authorization: Bearer <token>` in constant time.
 pub async fn metrics_handler(
     handle: axum::extract::State<PrometheusHandle>,
     headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
-    // Check if metrics token authentication is required
-    if let Ok(expected_token) = std::env::var("METRICS_TOKEN") {
-        if expected_token.is_empty() {
-            tracing::warn!("METRICS_TOKEN is set but empty - treating as no auth required");
-        } else {
-            // Extract bearer token from Authorization header
-            let auth_header = headers.get(axum::http::header::AUTHORIZATION);
-            let provided_token = auth_header
-                .and_then(|h| h.to_str().ok())
-                .and_then(|s| s.strip_prefix("Bearer "));
+    let configured = std::env::var("METRICS_TOKEN").ok();
+    metrics_response_with_token(&handle, &headers, configured.as_deref())
+}
 
-            match provided_token {
-                Some(token) if token == expected_token => {
-                    // Token matches - proceed
-                }
-                Some(_) => {
-                    tracing::warn!("Metrics endpoint accessed with invalid token");
-                    return (
-                        StatusCode::UNAUTHORIZED,
-                        "Invalid metrics token".to_string(),
-                    )
-                        .into_response();
-                }
-                None => {
-                    tracing::warn!("Metrics endpoint accessed without authentication");
-                    return (
-                        StatusCode::UNAUTHORIZED,
-                        "Missing or malformed Authorization header".to_string(),
-                    )
-                        .into_response();
-                }
-            }
-        }
+fn metrics_response_with_token(
+    handle: &PrometheusHandle,
+    headers: &axum::http::HeaderMap,
+    configured_token: Option<&str>,
+) -> axum::response::Response {
+    if let Err((status, message)) = verify_metrics_bearer(configured_token, headers) {
+        return (status, message.to_string()).into_response();
     }
 
-    let metrics = render_prometheus_metrics(&handle);
+    let metrics = render_prometheus_metrics(handle);
     (StatusCode::OK, metrics).into_response()
 }
 
@@ -645,12 +677,15 @@ pub fn record_device_auth_policy(outcome: DeviceAuthPolicyMetricOutcome) {
 
 #[cfg(test)]
 mod tests {
-    use super::MetricsRecorder;
+    use super::{metrics_response_with_token, validate_metrics_startup, MetricsRecorder};
+    use axum::http::{header::AUTHORIZATION, HeaderMap, HeaderValue, StatusCode};
+    use once_cell::sync::Lazy;
+
+    static TEST_RECORDER: Lazy<MetricsRecorder> = Lazy::new(MetricsRecorder::new);
 
     #[test]
     fn key_package_safety_metrics_are_visible_at_zero_baseline() {
-        let recorder = MetricsRecorder::new();
-        let rendered = super::render_prometheus_metrics(recorder.handle());
+        let rendered = super::render_prometheus_metrics(TEST_RECORDER.handle());
 
         assert!(
             rendered.contains("key_package_claim_total"),
@@ -671,6 +706,67 @@ mod tests {
         assert!(
             rendered.contains("key_package_enumeration_suspected_total"),
             "enumeration counter should be visible before the first detector event:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn metrics_startup_and_handler_fail_closed_without_non_empty_token() {
+        assert!(validate_metrics_startup(false, None).is_ok());
+        assert!(validate_metrics_startup(false, Some("")).is_ok());
+        assert!(validate_metrics_startup(true, None).is_err());
+        assert!(validate_metrics_startup(true, Some("")).is_err());
+        assert!(validate_metrics_startup(true, Some("   ")).is_err());
+        assert!(validate_metrics_startup(true, Some("metrics-secret")).is_ok());
+
+        let empty_headers = HeaderMap::new();
+        assert_eq!(
+            metrics_response_with_token(TEST_RECORDER.handle(), &empty_headers, None).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            metrics_response_with_token(TEST_RECORDER.handle(), &empty_headers, Some("")).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            metrics_response_with_token(TEST_RECORDER.handle(), &empty_headers, Some("   "))
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            metrics_response_with_token(
+                TEST_RECORDER.handle(),
+                &empty_headers,
+                Some("metrics-secret"),
+            )
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let mut wrong_headers = HeaderMap::new();
+        wrong_headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer wrong"));
+        assert_eq!(
+            metrics_response_with_token(
+                TEST_RECORDER.handle(),
+                &wrong_headers,
+                Some("metrics-secret"),
+            )
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let mut valid_headers = HeaderMap::new();
+        valid_headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer metrics-secret"),
+        );
+        assert_eq!(
+            metrics_response_with_token(
+                TEST_RECORDER.handle(),
+                &valid_headers,
+                Some("metrics-secret"),
+            )
+            .status(),
+            StatusCode::OK
         );
     }
 }

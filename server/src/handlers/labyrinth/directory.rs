@@ -41,9 +41,21 @@ pub async fn publish_epoch_head(
                     .await?;
             let input: PublishHeadIn = body(&bytes)?;
             let epoch = Received::<EpochPublic>::parse(&input.epoch, "epoch")?;
+            let promotion_sig = input
+                .promotion_sig
+                .as_ref()
+                .map(|s| s.array())
+                .transpose()?;
             let mut w = begin_write_allowing_pending!(&pool, adm);
             let caller = w.caller.clone();
-            repo::record_head(&mut w.tx, &caller, &epoch.value, w.instant).await?;
+            repo::record_head(
+                &mut w.tx,
+                &caller,
+                &epoch.value,
+                promotion_sig.as_ref(),
+                w.instant,
+            )
+            .await?;
             w.finish_write(to_bytes(&json!({}))?).await
         }
         .await,

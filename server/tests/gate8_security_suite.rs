@@ -188,7 +188,18 @@ async fn mf06_and_mf07_retired_push_route_is_404_and_signed_reads_enforce_ed2551
         fixture.sender_device_id, fixture.conversation_id
     );
 
-    // M-F07: The standard router requires the enrolled device key even for a valid account token.
+    // M-F07 (1): The standard router unconditionally requires the enrolled device key
+    // on GET reads even for a valid account service-auth token (`acf_0f43aaac`).
+    let sentinel_active = Utc::now() - chrono::Duration::days(10);
+    sqlx::query(
+        "UPDATE chat.devices SET last_active_at = $3 WHERE user_did = $1 AND device_id = $2",
+    )
+    .bind(&fixture.sender_did)
+    .bind(fixture.sender_device_id)
+    .bind(sentinel_active)
+    .execute(&pool)
+    .await
+    .unwrap();
     let (unsigned_status, _) = http::send(
         router.clone(),
         http::unsigned_get_request(&sender_dev, "blue.catbird.chat.getEntries", &raw_query),
@@ -210,6 +221,44 @@ async fn mf06_and_mf07_retired_push_route_is_404_and_signed_reads_enforce_ed2551
     .await;
     assert_eq!(other_status, StatusCode::UNAUTHORIZED);
 
+    // Unsigned POST getSubscriptionTicket must NOT refresh `last_active_at` when rejected
+    // or when carrying forged read headers (`acf_0f43aaac`).
+    let dummy_cap = URL_SAFE_NO_PAD.encode([0x11_u8; 32]);
+    let canonical_ticket_q = format!("eventCursor={dummy_cap}&inventorySessionId={dummy_cap}");
+    let mut forged_ticket_req = http::unsigned_json_request(
+        &sender_dev,
+        "blue.catbird.chat.getSubscriptionTicket",
+        serde_json::to_vec(&json!({
+            "actorDeviceId": fixture.sender_device_id,
+            "inventorySessionId": dummy_cap,
+            "eventCursor": dummy_cap,
+        }))
+        .unwrap(),
+    );
+    let wrong_ed = EdSigningKey::from_bytes(&rand::random());
+    http::sign_read_request_with_query(
+        &mut forged_ticket_req,
+        &canonical_ticket_q,
+        &fixture.sender_did,
+        fixture.sender_device_id,
+        &wrong_ed,
+    );
+    let (forged_ticket_status, _) = http::send(router.clone(), forged_ticket_req).await;
+    assert_eq!(forged_ticket_status, StatusCode::UNAUTHORIZED);
+
+    let last_active_after_unsigned: chrono::DateTime<Utc> = sqlx::query_scalar(
+        "SELECT last_active_at FROM chat.devices WHERE user_did = $1 AND device_id = $2",
+    )
+    .bind(&fixture.sender_did)
+    .bind(fixture.sender_device_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        last_active_after_unsigned.timestamp(),
+        sentinel_active.timestamp(),
+        "unsigned/forged requests must never refresh chat.devices.last_active_at"
+    );
     // M-F07 (2): Tampered query string in signed read claim rejected
     let sender_ed = EdSigningKey::from_bytes(&fixture.sender_ed25519_seed);
     let bad_claim = ReadClaim {

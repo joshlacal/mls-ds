@@ -63,6 +63,17 @@ pub(super) async fn handle(
     }
 }
 
+fn require_signed_subscription_ticket() -> bool {
+    std::env::var("CHAT_REQUIRE_SIGNED_SUBSCRIPTION_TICKET")
+        .ok()
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
+}
+
 async fn issue(
     pool: &DbPool,
     runtime: &ChatRuntime,
@@ -76,6 +87,29 @@ async fn issue(
         .map_err(|_| ChatFailure::protocol(ENDPOINT, ChatProtocolErrorCode::InvalidRequest))?;
     parse_canonical_capability(input.event_cursor.as_ref())
         .map_err(|_| ChatFailure::protocol(ENDPOINT, ChatProtocolErrorCode::InvalidRequest))?;
+    let mut verified_headers = headers.clone();
+    verified_headers.remove(crate::chat_protocol::read_auth::INTERNAL_CANONICAL_QUERY_HEADER);
+    let has_read_headers =
+        crate::chat_protocol::read_auth::has_any_read_auth_header(&verified_headers);
+    if require_signed_subscription_ticket() && !has_read_headers {
+        return Err(ChatFailure::protocol(
+            ENDPOINT,
+            ChatProtocolErrorCode::NotAuthorized,
+        ));
+    }
+    if has_read_headers {
+        let canonical_ticket_query = format!(
+            "eventCursor={}&inventorySessionId={}",
+            input.event_cursor.as_str(),
+            input.inventory_session_id.as_str()
+        );
+        let header_value = axum::http::HeaderValue::from_str(&canonical_ticket_query)
+            .map_err(|_| ChatFailure::protocol(ENDPOINT, ChatProtocolErrorCode::InvalidRequest))?;
+        verified_headers.insert(
+            crate::chat_protocol::read_auth::INTERNAL_CANONICAL_QUERY_HEADER,
+            header_value,
+        );
+    }
     let method =
         CanonicalHttpMethod::parse("POST").map_err(|_| ChatFailure::invariant(ENDPOINT))?;
     let admission = context::admit_unsigned_read(
@@ -83,7 +117,7 @@ async fn issue(
         runtime,
         ENDPOINT,
         method,
-        headers,
+        &verified_headers,
         input.actor_device_id.as_ref(),
     )
     .await?;

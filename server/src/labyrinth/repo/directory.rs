@@ -7,7 +7,9 @@ use uuid::Uuid;
 use super::{advisory_lock, PageReq};
 use crate::labyrinth::auth::Caller;
 use crate::labyrinth::error::{LabyrinthError, LabyrinthResult};
-use crate::labyrinth::heads::{check_chain_link, verify_epoch_public, verify_prev_sig};
+use crate::labyrinth::heads::{
+    check_chain_link, verify_epoch_public, verify_prev_sig, verify_promotion_sig,
+};
 use crate::labyrinth::wire::records::EpochPublic;
 
 /// Maximum `chain` length returned by `getEpochHead` (`lexicon/blue.catbird.labyrinth.getEpochHead.json`).
@@ -200,6 +202,12 @@ async fn promote_locked_pending_device(
     .bind(at)
     .execute(&mut *conn)
     .await?;
+    tracing::info!(
+        user_did = %crate::crypto::redact_for_log(did),
+        device_id = %device_id,
+        recorded_at = %at,
+        "pending chat device promoted via verified recovery epoch head"
+    );
     Ok(())
 }
 
@@ -212,14 +220,31 @@ async fn promote_locked_pending_device(
 /// returns `409 EpochHeadConflict`.
 ///
 /// A `pending_approval` device may publish a fresh head only after its
-/// sibling-visible one-hour deny window.
-/// An existing head requires a verified `prevSig` chain; a principal with no
-/// head may begin at genesis (or the next post-purge floor). Neither form
-/// bypasses a live sibling's approval or denial.
+/// sibling-visible one-hour deny window. An existing head requires a verified
+/// `prevSig` chain; a principal with no head may begin at genesis (or the next
+/// post-purge floor). Neither form bypasses a live sibling's approval or denial.
+///
+/// Phase 1 `promotionSig` rollout (`acf_00019fc8`): whenever `promotionSig` is
+/// supplied alongside a chained rotation (`latest.is_some()`), it is always
+/// verified against `(did, device_id, caller.signing_key, head)`. Requiring
+/// `promotionSig` on every `pending_approval` chained promotion is gated behind
+/// `LABYRINTH_REQUIRE_PROMOTION_SIG=true` (default `false`) until live clients
+/// emit it, so existing iOS/Android/web clients keep working during rollout.
+fn require_promotion_sig() -> bool {
+    std::env::var("LABYRINTH_REQUIRE_PROMOTION_SIG")
+        .ok()
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
+}
 pub async fn record_head(
     conn: &mut PgConnection,
     caller: &Caller,
     epoch: &EpochPublic,
+    promotion_sig: Option<&[u8; 64]>,
     at: DateTime<Utc>,
 ) -> LabyrinthResult<()> {
     let did = caller.did.as_str();
@@ -286,6 +311,27 @@ pub async fn record_head(
     check_chain_link(&parts, latest.map(|(n, head, _)| (n, head)), floor)?;
     if let Some((_, _, previous_signing_key)) = latest {
         verify_prev_sig(&parts, &previous_signing_key)?;
+        if let Some(sig) = promotion_sig {
+            verify_promotion_sig(
+                &parts,
+                &previous_signing_key,
+                did,
+                caller.device_id,
+                &caller.signing_key,
+                sig,
+            )?;
+        } else if caller.status == "pending_approval" {
+            if require_promotion_sig() {
+                return Err(LabyrinthError::not_authorized(
+                    "pending device chained promotion requires promotionSig",
+                ));
+            }
+            tracing::warn!(
+                user_did = %crate::crypto::redact_for_log(did),
+                device_id = %caller.device_id,
+                "pending chat device promoting via prevSig without promotionSig (LABYRINTH_REQUIRE_PROMOTION_SIG=false)"
+            );
+        }
     }
     let text = serde_json::to_string(epoch).map_err(|_| LabyrinthError::internal())?;
     sqlx::query(

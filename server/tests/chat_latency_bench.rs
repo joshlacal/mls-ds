@@ -291,13 +291,18 @@ async fn bench_mls_ds_http_send_message_and_get_entries_e2e() {
     );
 
     // Benchmark GET /xrpc/blue.catbird.chat.getEntries (reading 35 entries)
+    let sender_read_ed = EdSigningKey::from_bytes(&fixture.sender_ed25519_seed);
     let get_query = format!(
         "actorDeviceId={}&conversationId={}&afterSeq=0&limit=50",
         fixture.sender_device_id, fixture.conversation_id
     );
     for _ in 0..5 {
-        let req =
-            http::unsigned_get_request(&sender_dev, "blue.catbird.chat.getEntries", &get_query);
+        let req = http::signed_get_request(
+            &sender_dev,
+            &sender_read_ed,
+            "blue.catbird.chat.getEntries",
+            &get_query,
+        );
         let (status, _) = http::send(router.clone(), req).await;
         assert_eq!(status, axum::http::StatusCode::OK);
     }
@@ -305,8 +310,12 @@ async fn bench_mls_ds_http_send_message_and_get_entries_e2e() {
     let get_iters = 40usize;
     let mut get_samples = Vec::with_capacity(get_iters);
     for _ in 0..get_iters {
-        let req =
-            http::unsigned_get_request(&sender_dev, "blue.catbird.chat.getEntries", &get_query);
+        let req = http::signed_get_request(
+            &sender_dev,
+            &sender_read_ed,
+            "blue.catbird.chat.getEntries",
+            &get_query,
+        );
         let t0 = Instant::now();
         let (status, _) = http::send(router.clone(), req).await;
         let elapsed_us = t0.elapsed().as_nanos() as f64 / 1_000.0;
@@ -330,8 +339,9 @@ async fn bench_mls_ds_http_send_message_and_get_entries_e2e() {
         let t0 = Instant::now();
         let (s1, st_val) = http::send(
             router.clone(),
-            http::unsigned_get_request(
+            http::signed_get_request(
                 &sender_dev,
+                &sender_read_ed,
                 "blue.catbird.chat.getConversationState",
                 &state_query,
             ),
@@ -344,7 +354,12 @@ async fn bench_mls_ds_http_send_message_and_get_entries_e2e() {
         );
         let (s2, _) = http::send(
             router.clone(),
-            http::unsigned_get_request(&sender_dev, "blue.catbird.chat.getEntries", &get_query),
+            http::signed_get_request(
+                &sender_dev,
+                &sender_read_ed,
+                "blue.catbird.chat.getEntries",
+                &get_query,
+            ),
         )
         .await;
         assert_eq!(s2, axum::http::StatusCode::OK);
@@ -360,8 +375,9 @@ async fn bench_mls_ds_http_send_message_and_get_entries_e2e() {
         let t0 = Instant::now();
         let (status, page_val) = http::send(
             router.clone(),
-            http::unsigned_get_request(
+            http::signed_get_request(
                 &sender_dev,
+                &sender_read_ed,
                 "blue.catbird.chat.getEntries",
                 &combined_query,
             ),
@@ -612,10 +628,12 @@ async fn bench_mls_ds_http_send_message_and_get_entries_e2e() {
 
     // WP-1 Verification: `chat.events` holds zero ciphertext while `subscribeEvents`
     // hydrates inline `entry` on unpruned `<= 32 KiB` messages and omits `entry` on pruned seqs!
+    let recip_read_ed = EdSigningKey::from_bytes(&fixture.recipient_ed25519_seed);
     let (inv_status, inv_resp) = http::send(
         router.clone(),
-        http::unsigned_get_request(
+        http::signed_get_request(
             &recip_dev,
+            &recip_read_ed,
             "blue.catbird.chat.getConversations",
             &format!("actorDeviceId={}&limit=50", fixture.recipient_device_id),
         ),
@@ -650,8 +668,9 @@ async fn bench_mls_ds_http_send_message_and_get_entries_e2e() {
     ] {
         let (st, resp) = http::send(
             router.clone(),
-            http::unsigned_get_request(
+            http::signed_get_request(
                 &recip_dev,
+                &recip_read_ed,
                 inv_endpoint,
                 &format!(
                     "actorDeviceId={}&inventorySessionId={inv_session_id}&limit=50",

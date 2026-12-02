@@ -126,6 +126,33 @@ pub fn verify_epoch_public(did: &str, epoch: &EpochPublic) -> LabyrinthResult<He
     })
 }
 
+/// Domain prefix for `pending_approval` recovery promotion proof (`acf_00019fc8`).
+pub const EPOCH_PROMOTE_SIG_PREFIX: &[u8] = b"LABYRINTH-PROMOTE-V1:";
+
+/// Canonical byte transcript signed by `previous_signing_key` or `epoch.signing_pubkey`
+/// when a `pending_approval` device promotes itself via `publishEpochHead`.
+///
+/// Binds the private epoch signing secret to `(did, device_id, caller_signing_key, head)`
+/// so a public `EpochPublic` copied from the account's PDS `mailboxKeys` repository
+/// cannot be re-attested by an attacker-controlled pending device.
+pub fn promotion_sig_message(
+    did: &str,
+    device_id: uuid::Uuid,
+    caller_signing_key: &[u8; 32],
+    head: &[u8; 32],
+) -> Vec<u8> {
+    [
+        EPOCH_PROMOTE_SIG_PREFIX,
+        did.as_bytes(),
+        b":",
+        device_id.hyphenated().to_string().as_bytes(),
+        b":",
+        caller_signing_key.as_slice(),
+        head.as_slice(),
+    ]
+    .concat()
+}
+
 /// SPEC §5.3 `prev_sig`: epoch `n`'s head signed by epoch `n - 1`'s signing key.
 pub fn verify_prev_sig(parts: &HeadParts, previous_signing_key: &[u8; 32]) -> LabyrinthResult<()> {
     match &parts.prev_sig {
@@ -140,6 +167,27 @@ pub fn verify_prev_sig(parts: &HeadParts, previous_signing_key: &[u8; 32]) -> La
             Ok(())
         }
         _ => Err(bad_sig("prevSig")),
+    }
+}
+
+/// Verify a `pending_approval` caller's `promotionSig` under either epoch `n - 1`'s
+/// XEdDSA signing key (`previous_signing_key`) or epoch `n`'s XEdDSA signing key
+/// (`parts.signing_key`). Neither private key is disclosed in public `mailboxKeys`.
+pub fn verify_promotion_sig(
+    parts: &HeadParts,
+    previous_signing_key: &[u8; 32],
+    did: &str,
+    device_id: uuid::Uuid,
+    caller_signing_key: &[u8; 32],
+    promotion_sig: &[u8; 64],
+) -> LabyrinthResult<()> {
+    let msg = promotion_sig_message(did, device_id, caller_signing_key, &parts.head);
+    if xeddsa_verify(previous_signing_key, &msg, promotion_sig).is_ok()
+        || xeddsa_verify(&parts.signing_key, &msg, promotion_sig).is_ok()
+    {
+        Ok(())
+    } else {
+        Err(bad_sig("promotionSig"))
     }
 }
 
@@ -198,5 +246,119 @@ mod tests {
         assert!(check_chain_link(&parts(2, Some([1; 32])), None, Some(1)).is_err());
         assert!(check_chain_link(&parts(3, None), None, Some(1)).is_err());
         assert!(check_chain_link(&parts(2, None), None, Some(1)).is_ok());
+    }
+
+    fn xeddsa_pub_for_test(seed: [u8; 32]) -> [u8; 32] {
+        use curve25519_dalek::montgomery::MontgomeryPoint;
+        MontgomeryPoint::mul_base_clamped(seed).to_bytes()
+    }
+
+    fn xeddsa_sign_for_test(seed: [u8; 32], msg: &[u8]) -> [u8; 64] {
+        use curve25519_dalek::edwards::EdwardsPoint;
+        use curve25519_dalek::scalar::{clamp_integer, Scalar};
+        use sha2::{Digest as _, Sha512};
+
+        let mut a = Scalar::from_bytes_mod_order(clamp_integer(seed));
+        let mut a_point = EdwardsPoint::mul_base(&a);
+        if a_point.compress().as_bytes()[31] >> 7 == 1 {
+            a = -a;
+            a_point = -a_point;
+        }
+        let nonce: [u8; 64] = Sha512::digest([&seed[..], msg].concat()).into();
+        let r = Scalar::from_bytes_mod_order_wide(&nonce);
+        let r_bytes = EdwardsPoint::mul_base(&r).compress().to_bytes();
+        let mut h = Sha512::new();
+        h.update(r_bytes);
+        h.update(a_point.compress().as_bytes());
+        h.update(msg);
+        let h = Scalar::from_bytes_mod_order_wide(&h.finalize().into());
+        let mut sig = [0u8; 64];
+        sig[..32].copy_from_slice(&r_bytes);
+        sig[32..].copy_from_slice((r + h * a).as_bytes());
+        sig
+    }
+
+    #[test]
+    fn promotion_sig_binds_epoch_secret_to_did_device_and_attestation_key() {
+        let did = "did:plc:alicepromotiontest000001";
+        let device_id = uuid::Uuid::parse_str("018f3f6a-7b2c-4d91-8a5e-0f123456789a").unwrap();
+        let other_device = uuid::Uuid::parse_str("018f3f6a-7b2c-4d91-8a5e-999999999999").unwrap();
+        let caller_key = [0x44; 32];
+        let other_caller_key = [0x55; 32];
+        let prev_seed = [0x11; 32];
+        let next_seed = [0x22; 32];
+        let wrong_seed = [0x33; 32];
+        let prev_pub = xeddsa_pub_for_test(prev_seed);
+        let next_pub = xeddsa_pub_for_test(next_seed);
+        let head = [0x7a; 32];
+        let prev_sig = xeddsa_sign_for_test(
+            prev_seed,
+            &[EPOCH_PREV_SIG_PREFIX, head.as_slice()].concat(),
+        );
+        let parts = HeadParts {
+            epoch_number: 1,
+            head,
+            members_hash: [0x05; 32],
+            previous_head: Some([0x01; 32]),
+            attestation_key: caller_key,
+            signing_key: next_pub,
+            prev_sig: Some(prev_sig),
+        };
+
+        let msg = promotion_sig_message(did, device_id, &caller_key, &head);
+        let sig_by_prev = xeddsa_sign_for_test(prev_seed, &msg);
+        let sig_by_next = xeddsa_sign_for_test(next_seed, &msg);
+        let sig_by_wrong = xeddsa_sign_for_test(wrong_seed, &msg);
+
+        assert!(
+            verify_promotion_sig(&parts, &prev_pub, did, device_id, &caller_key, &sig_by_prev)
+                .is_ok()
+        );
+        assert!(
+            verify_promotion_sig(&parts, &prev_pub, did, device_id, &caller_key, &sig_by_next)
+                .is_ok()
+        );
+        // Public prevSig cannot be reused as promotionSig.
+        assert!(
+            verify_promotion_sig(&parts, &prev_pub, did, device_id, &caller_key, &prev_sig)
+                .is_err()
+        );
+        // Wrong key, wrong DID, wrong device_id, or wrong caller signing key all fail closed.
+        assert!(verify_promotion_sig(
+            &parts,
+            &prev_pub,
+            did,
+            device_id,
+            &caller_key,
+            &sig_by_wrong
+        )
+        .is_err());
+        assert!(verify_promotion_sig(
+            &parts,
+            &prev_pub,
+            "did:plc:otheruser000000000000000",
+            device_id,
+            &caller_key,
+            &sig_by_prev
+        )
+        .is_err());
+        assert!(verify_promotion_sig(
+            &parts,
+            &prev_pub,
+            did,
+            other_device,
+            &caller_key,
+            &sig_by_prev
+        )
+        .is_err());
+        assert!(verify_promotion_sig(
+            &parts,
+            &prev_pub,
+            did,
+            device_id,
+            &other_caller_key,
+            &sig_by_prev
+        )
+        .is_err());
     }
 }

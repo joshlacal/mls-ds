@@ -2725,6 +2725,10 @@ async fn enrollment_requires_pending_hold(
                  OR EXISTS (SELECT 1 FROM labyrinth.epoch_heads WHERE did = $1) \
                  OR EXISTS (SELECT 1 FROM labyrinth.epoch_head_floors WHERE did = $1) \
                  OR EXISTS ( \
+                     SELECT 1 FROM labyrinth.recovery_shares \
+                      WHERE owner_did = $1 AND deleted_at IS NULL \
+                 ) \
+                 OR EXISTS ( \
                      SELECT 1 FROM chat.participants \
                       WHERE user_did = $1 AND current_membership \
                  ) \

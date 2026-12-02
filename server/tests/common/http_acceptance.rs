@@ -497,13 +497,29 @@ pub fn sign_read_request(
     device_id: Uuid,
     key: &ed25519_dalek::SigningKey,
 ) {
+    sign_read_request_with_query(
+        request,
+        &catbird_server::chat_protocol::read_auth::canonical_query(request.uri().query()),
+        did,
+        device_id,
+        key,
+    );
+}
+
+pub fn sign_read_request_with_query(
+    request: &mut Request<Body>,
+    canonical_query_str: &str,
+    did: &str,
+    device_id: Uuid,
+    key: &ed25519_dalek::SigningKey,
+) {
     use catbird_server::chat_protocol::read_auth::{
-        canonical_query, ReadClaim, CHAT_READ_DOMAIN, CHAT_READ_HEADER, CHAT_READ_SIG_HEADER,
+        ReadClaim, CHAT_READ_DOMAIN, CHAT_READ_HEADER, CHAT_READ_SIG_HEADER,
     };
     let claim = ReadClaim {
         v: 1,
         nsid: request.uri().path().strip_prefix("/xrpc/").unwrap().into(),
-        query: canonical_query(request.uri().query()),
+        query: canonical_query_str.to_owned(),
         did: did.to_owned(),
         device_id: device_id.to_string(),
         issued_at: catbird_server::sim_hooks::current_utc().timestamp_millis(),
@@ -522,7 +538,6 @@ pub fn sign_read_request(
             .unwrap(),
     );
 }
-
 pub fn unsigned_json_request(device: &Device, nsid: &str, body: Vec<u8>) -> Request<Body> {
     // A scoped DS clock is the server's clock: mint the token against it.
     let now = catbird_server::sim_hooks::current_utc().timestamp();
