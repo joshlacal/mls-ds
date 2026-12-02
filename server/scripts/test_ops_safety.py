@@ -1107,5 +1107,125 @@ sys.exit(0 if st == "active" else 3)
             httpd.server_close()
 
 
+    def test_pg_url_parsing_preserves_tls_options_and_enforces_remote_tls(self):
+        import importlib.util
+        import sys
+        from unittest import mock
+
+        runner_py = REPO / "scripts" / "pq0010-cutover" / "run_pq0010_cutover.py"
+        old_dwb = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec = importlib.util.spec_from_file_location("run_pq0010_cutover", runner_py)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        finally:
+            sys.dont_write_bytecode = old_dwb
+
+        # 1. Explicit URL TLS + channel_binding parameters reach both psql and pg_dump subprocesses
+        #    and override weaker inherited environment variables, while display redacts secrets/query.
+        remote_url = (
+            f"postgresql://cutover_role:{SECRET}@pg.internal.catbird.blue:5432/catbird_mls"
+            "?sslmode=verify-full&sslrootcert=/etc/ssl/pg-ca.pem"
+            "&sslcert=/etc/ssl/client.crt&sslkey=/etc/ssl/client.key"
+            f"&sslpassword={SECRET}&channel_binding=require"
+        )
+        with tempfile.TemporaryDirectory(prefix="pq0010-tls-") as tmp:
+            root = Path(tmp)
+            stubs = root / "stubs"
+            stubs.mkdir()
+            env_log = root / "env.jsonl"
+            for tool, out in (("psql", b"ok\t1\n"), ("pg_dump", b"PGDMP-TLS"), ("pg_restore", b"")):
+                script = stubs / tool
+                script.write_text(
+                    f"#!{shutil.which('python3')}\n"
+                    "import json, os, sys\n"
+                    "from pathlib import Path\n"
+                    "if sys.argv[0].endswith('pg_restore'):\n"
+                    "    data = sys.stdin.buffer.read()\n"
+                    "    sys.exit(0 if data.startswith(b'PGDMP-') else 1)\n"
+                    f"with Path({str(env_log)!r}).open('a') as fh:\n"
+                    "    fh.write(json.dumps({\n"
+                    "        'tool': Path(sys.argv[0]).name,\n"
+                    "        'PGHOST': os.environ.get('PGHOST'),\n"
+                    "        'PGSSLMODE': os.environ.get('PGSSLMODE'),\n"
+                    "        'PGSSLROOTCERT': os.environ.get('PGSSLROOTCERT'),\n"
+                    "        'PGSSLCERT': os.environ.get('PGSSLCERT'),\n"
+                    "        'PGSSLKEY': os.environ.get('PGSSLKEY'),\n"
+                    "        'PGSSLPASSWORD': os.environ.get('PGSSLPASSWORD'),\n"
+                    "        'PGCHANNELBINDING': os.environ.get('PGCHANNELBINDING'),\n"
+                    "    }) + '\\n')\n"
+                    f"sys.stdout.buffer.write({out!r})\n"
+                )
+                script.chmod(0o755)
+
+            sql_file = root / "probe.sql"
+            sql_file.write_text("SELECT 1;\n")
+            dump_file = root / "dump.fc"
+            test_path = f"{stubs}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}"
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "PATH": test_path,
+                    "PGSSLMODE": "prefer",
+                    "PGSSLROOTCERT": "/tmp/stale-ca.pem",
+                },
+                clear=True,
+            ):
+                target = mod.PgTarget("mls", "catbird_mls", remote_url)
+                self.assertEqual(target.display, "postgresql://pg.internal.catbird.blue:5432/catbird_mls")
+                self.assertNotIn(SECRET, target.display)
+                self.assertEqual(target.query_tsv("SELECT 'ok', 1"), [["ok", "1"]])
+                target.run_sql_file(sql_file, {"pq0010_commit": "0"})
+                target.pg_dump_custom(dump_file)
+
+            records = [json.loads(line) for line in env_log.read_text().splitlines()]
+            self.assertEqual([r["tool"] for r in records], ["psql", "psql", "pg_dump"])
+            for rec in records:
+                self.assertEqual(rec["PGHOST"], "pg.internal.catbird.blue")
+                self.assertEqual(rec["PGSSLMODE"], "verify-full")
+                self.assertEqual(rec["PGSSLROOTCERT"], "/etc/ssl/pg-ca.pem")
+                self.assertEqual(rec["PGSSLCERT"], "/etc/ssl/client.crt")
+                self.assertEqual(rec["PGSSLKEY"], "/etc/ssl/client.key")
+                self.assertEqual(rec["PGSSLPASSWORD"], SECRET)
+                self.assertEqual(rec["PGCHANNELBINDING"], "require")
+
+        # 2. Inherited PGSSL* settings are preserved when absent from the URL, and bare remote URLs
+        #    default to verify-full rather than libpq's insecure prefer.
+        bare_remote = f"postgresql://cutover_role:{SECRET}@pg.internal.catbird.blue:5432/catbird_mls"
+        with mock.patch.dict(
+            os.environ,
+            {"PGSSLMODE": "verify-ca", "PGSSLROOTCERT": "/etc/ssl/env-ca.pem"},
+            clear=True,
+        ):
+            env_inherited = mod.PgTarget("mls", "catbird_mls", bare_remote)._base_env()
+            self.assertEqual(env_inherited["PGSSLMODE"], "verify-ca")
+            self.assertEqual(env_inherited["PGSSLROOTCERT"], "/etc/ssl/env-ca.pem")
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            env_default = mod.PgTarget("mls", "catbird_mls", bare_remote)._base_env()
+            self.assertEqual(env_default["PGSSLMODE"], "verify-full")
+
+        # 3. Plaintext/downgraded remote sslmode, inherited PGSSLMODE=prefer on remote hosts,
+        #    unknown query parameters, and duplicate query parameters fail closed.
+        for bad_url in (
+            f"{bare_remote}?sslmode=prefer",
+            f"{bare_remote}?sslmode=allow",
+            f"{bare_remote}?sslmode=disable",
+            f"{bare_remote}?sslmode=bogus",
+            f"{bare_remote}?unknown_tls_flag=1",
+            f"{bare_remote}?sslmode=verify-full&sslmode=require",
+            f"{bare_remote}?sslrootcert=",
+            f"{bare_remote}#frag",
+        ):
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(mod.CutoverError):
+                    mod.parse_pg_url_env(bad_url)
+
+        with mock.patch.dict(os.environ, {"PGSSLMODE": "prefer"}, clear=True):
+            with self.assertRaises(mod.CutoverError):
+                mod.PgTarget("mls", "catbird_mls", bare_remote)._base_env()
+
+
 if __name__ == "__main__":
     unittest.main()
