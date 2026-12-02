@@ -27,6 +27,8 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{
@@ -41,7 +43,7 @@ use crate::{
             auth,
             invite_links::{
                 emit_join_request_event_to_devices, update_remote_join_request_status,
-                JoinRequestEventKind,
+                JoinRequestEventKind, JoinRequestEventNotification,
             },
         },
         transcript::{decode_canonical_signed_mutation, verify_ed25519_strict},
@@ -116,11 +118,101 @@ pub(crate) struct DeliverJoinRequestEventRequest {
     pub(crate) join_request_id: Uuid,
     pub(crate) requester_did: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) admin_recipient_did: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) resolved_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) entry_seq: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) entry_id: Option<Uuid>,
+}
+
+impl DeliverJoinRequestEventRequest {
+    pub(crate) fn queue_id(&self) -> String {
+        let recipient = self
+            .admin_recipient_did
+            .as_deref()
+            .unwrap_or(&self.requester_did);
+        let recipient_hash = hex::encode(Sha256::digest(recipient.as_bytes()));
+        format!(
+            "invite-event-{}-{}-{recipient_hash}",
+            self.join_request_id, self.kind
+        )
+    }
+}
+
+async fn enqueue_join_request_delivery(
+    tx: &mut Transaction<'_, Postgres>,
+    target_did: &str,
+    request: &DeliverJoinRequestEventRequest,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    let payload =
+        serde_json::to_vec(request).map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+    sqlx::query(
+        "INSERT INTO outbound_queue \
+             (id, target_ds_did, target_endpoint, method, payload, convo_id, next_retry_at, created_at) \
+         SELECT $1, $2, '', $3, $4, $5, $6, $6 \
+         WHERE NOT EXISTS (SELECT 1 FROM outbound_queue WHERE id = $1) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(request.queue_id())
+    .bind(crate::identity::canonical_did(target_did))
+    .bind(DELIVER_JOIN_REQUEST_EVENT_NSID)
+    .bind(payload)
+    .bind(request.conversation_id.to_string())
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub(crate) fn join_request_event_deliveries(
+    self_did: &str,
+    notifications: &[JoinRequestEventNotification],
+    approval_entry: Option<(i64, Uuid)>,
+) -> Vec<(String, DeliverJoinRequestEventRequest)> {
+    notifications
+        .iter()
+        .filter_map(|notification| {
+            let home_ds = notification.recipient_home_ds_did.as_ref()?;
+            if crate::identity::dids_equivalent(home_ds, self_did) {
+                return None;
+            }
+            let entry =
+                approval_entry.filter(|_| notification.kind == JoinRequestEventKind::Approved);
+            Some((
+                home_ds.clone(),
+                DeliverJoinRequestEventRequest {
+                    kind: notification.kind.as_str().to_owned(),
+                    conversation_id: notification.conversation_id,
+                    sequencer_did: notification.sequencer_did.clone(),
+                    invite_link_id: notification.invite_link_id,
+                    join_request_id: notification.join_request_id,
+                    requester_did: notification.requester_did.clone(),
+                    admin_recipient_did: notification.admin_recipient_did.clone(),
+                    resolved_at: notification.resolved_at,
+                    entry_seq: entry.map(|(seq, _)| seq),
+                    entry_id: entry.map(|(_, id)| id),
+                },
+            ))
+        })
+        .collect()
+}
+
+pub(crate) async fn enqueue_join_request_events(
+    tx: &mut Transaction<'_, Postgres>,
+    self_did: &str,
+    notifications: &[JoinRequestEventNotification],
+    approval_entry: Option<(i64, Uuid)>,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    for (target_did, request) in
+        join_request_event_deliveries(self_did, notifications, approval_entry)
+    {
+        enqueue_join_request_delivery(tx, &target_did, &request, now).await?;
+    }
+    Ok(())
 }
 
 pub(super) fn routes() -> Router<GroupRelayState> {
@@ -366,7 +458,7 @@ pub(crate) async fn deliver_join_request_event_to_remote_home(
     target_home_did: &str,
     request: &DeliverJoinRequestEventRequest,
 ) -> Result<(), GroupRelayError> {
-    let _ = post_s2s_json(
+    let response = post_s2s_json(
         pool,
         route_resolver,
         sequencer_did,
@@ -375,7 +467,15 @@ pub(crate) async fn deliver_join_request_event_to_remote_home(
         request,
     )
     .await?;
-    Ok(())
+    if serde_json::from_slice::<super::super::outbound::DsResponse>(&response)
+        .is_ok_and(|response| response.accepted)
+    {
+        Ok(())
+    } else {
+        Err(GroupRelayError::Unavailable(
+            "home did not acknowledge the join request event".into(),
+        ))
+    }
 }
 
 async fn verify_caller_is_actor_home(
@@ -739,167 +839,236 @@ async fn handle_deliver_join_request_event(
     let caller_ds =
         match verify_s2s_caller(&state, &headers, DELIVER_JOIN_REQUEST_EVENT_NSID, &body).await {
             Ok(did) => did,
-            Err(resp) => return resp,
+            Err(response) => return response,
         };
-    let req: DeliverJoinRequestEventRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", e.to_string()),
+    let request: DeliverJoinRequestEventRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(error) => return s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", error.to_string()),
     };
-    if !crate::identity::dids_equivalent(&caller_ds, &req.sequencer_did) {
+    if !crate::identity::dids_equivalent(&caller_ds, &request.sequencer_did) {
         return s2s_err(
             StatusCode::FORBIDDEN,
             "NotAuthorized",
             "caller does not match sequencerDid",
         );
     }
-    let (event_kind, remote_status) = match req.kind.as_str() {
-        "approved" => (JoinRequestEventKind::Approved, "approved"),
-        "rejected" => (JoinRequestEventKind::Rejected, "rejected"),
-        "withdrawn" => (JoinRequestEventKind::Withdrawn, "withdrawn"),
-        "linkRevoked" => (JoinRequestEventKind::LinkRevoked, "linkRevoked"),
+    let kind = match request.kind.as_str() {
+        "requested" => JoinRequestEventKind::Requested,
+        "approved" => JoinRequestEventKind::Approved,
+        "rejected" => JoinRequestEventKind::Rejected,
+        "withdrawn" => JoinRequestEventKind::Withdrawn,
+        "linkRevoked" => JoinRequestEventKind::LinkRevoked,
         _ => {
             return s2s_err(
                 StatusCode::BAD_REQUEST,
                 "InvalidRequest",
-                format!("unsupported delivered joinRequestEvent kind: {}", req.kind),
+                "unknown join request event",
             )
         }
     };
-    // Verify this home DS actually holds the matching pending/tracked remote join request
-    // for `(join_request_id, conversation_id, sequencer_did, requester_did)` so an untrusted
-    // peer cannot inject unsolicited remote memberships or spoofed events.
-    let existing: Option<(Uuid, String)> = match sqlx::query_as(
-        "SELECT invite_link_id, status FROM chat.remote_join_requests \
-          WHERE join_request_id = $1 AND conversation_id = $2 \
-            AND requester_did = $3 AND sequencer_did = $4",
-    )
-    .bind(req.join_request_id)
-    .bind(req.conversation_id)
-    .bind(&req.requester_did)
-    .bind(&caller_ds)
-    .fetch_optional(&state.pool)
-    .await
-    {
-        Ok(row) => row,
-        Err(e) => {
-            return s2s_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            )
-        }
-    };
-    let Some((stored_link_id, _)) = existing else {
-        return s2s_err(
-            StatusCode::NOT_FOUND,
-            "JoinRequestNotFound",
-            "no matching remote join request tracked on this home DS",
-        );
-    };
-    if stored_link_id != req.invite_link_id {
-        return s2s_err(
-            StatusCode::FORBIDDEN,
-            "NotAuthorized",
-            "inviteLinkId does not match tracked remote join request",
-        );
-    }
     let now = crate::sim_hooks::current_utc();
-    let resolved_at = req.resolved_at.unwrap_or(now);
-
-    if let Err(e) = update_remote_join_request_status(
-        &state.pool,
-        req.join_request_id,
-        remote_status,
-        resolved_at,
-        now,
-    )
-    .await
-    {
-        return s2s_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            format!("{e:?}"),
-        );
-    }
-
-    if event_kind == JoinRequestEventKind::Approved {
-        if let Err(e) = remote_group_index::upsert_direct_active_remote_membership(
-            &state.pool,
-            req.conversation_id,
-            &req.requester_did,
-            &caller_ds,
-            req.entry_seq.unwrap_or(1),
-            req.entry_id.unwrap_or(req.join_request_id),
-            now,
-        )
-        .await
-        {
-            return s2s_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
-        }
-    }
-
     let mut tx = match state.pool.begin().await {
         Ok(tx) => tx,
-        Err(e) => {
-            return s2s_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            )
-        }
+        Err(error) => return join_request_delivery_storage(error),
     };
+    let (recipient_did, first_delivery) = match request.admin_recipient_did.as_deref() {
+        Some(admin_did) => (
+            admin_did,
+            accept_remote_admin_join_request_event(&mut tx, &caller_ds, &request, kind, admin_did)
+                .await,
+        ),
+        None => (
+            request.requester_did.as_str(),
+            apply_remote_join_request_event(&mut tx, &caller_ds, &request, kind, now).await,
+        ),
+    };
+    match first_delivery {
+        Ok(true) => {}
+        Ok(false) => return (StatusCode::OK, Json(json!({ "accepted": true }))).into_response(),
+        Err(response) => return response,
+    }
+
     let devices: Vec<(String, Uuid)> = match sqlx::query_as(
         "SELECT user_did, device_id FROM chat.devices \
           WHERE user_did = $1 AND status = 'active' AND revoked_at IS NULL \
           ORDER BY device_id",
     )
-    .bind(&req.requester_did)
+    .bind(recipient_did)
     .fetch_all(&mut *tx)
     .await
     {
         Ok(rows) => rows,
-        Err(e) => {
-            return s2s_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            )
-        }
+        Err(error) => return join_request_delivery_storage(error),
     };
-    if !devices.is_empty() {
-        if let Err(e) = emit_join_request_event_to_devices(
-            &mut tx,
-            event_kind,
-            req.conversation_id,
-            &caller_ds,
-            req.invite_link_id,
-            req.join_request_id,
-            &req.requester_did,
-            devices,
-            now,
-        )
-        .await
-        {
-            return s2s_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                format!("{e:?}"),
-            );
-        }
+    if let Err(error) = emit_join_request_event_to_devices(
+        &mut tx,
+        kind,
+        request.conversation_id,
+        &caller_ds,
+        request.invite_link_id,
+        request.join_request_id,
+        &request.requester_did,
+        devices,
+        now,
+    )
+    .await
+    {
+        return join_request_delivery_storage(error);
     }
-    if let Err(e) = tx.commit().await {
-        return s2s_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        );
+    if let Err(error) = tx.commit().await {
+        return join_request_delivery_storage(error);
     }
     if let Some(runtime) = state.chat_runtime.as_deref() {
         runtime.notify_events();
     }
     (StatusCode::OK, Json(json!({ "accepted": true }))).into_response()
+}
+
+fn join_request_delivery_storage(error: impl std::fmt::Debug) -> Response {
+    s2s_err(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "InternalServerError",
+        format!("{error:?}"),
+    )
+}
+
+fn join_request_delivery_not_found() -> Response {
+    s2s_err(
+        StatusCode::NOT_FOUND,
+        "JoinRequestNotFound",
+        "no matching invite state on this home",
+    )
+}
+
+async fn accept_remote_admin_join_request_event(
+    tx: &mut Transaction<'_, Postgres>,
+    caller_ds: &str,
+    request: &DeliverJoinRequestEventRequest,
+    kind: JoinRequestEventKind,
+    admin_did: &str,
+) -> Result<bool, Response> {
+    if !matches!(
+        kind,
+        JoinRequestEventKind::Requested | JoinRequestEventKind::Withdrawn
+    ) {
+        return Err(s2s_err(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "invalid admin event kind",
+        ));
+    }
+    // The sequencer is authoritative for the admin role. This home additionally
+    // requires its own active membership for the same conversation and sequencer.
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM chat.remote_group_memberships \
+         WHERE conversation_id = $1 AND user_did = $2 AND sequencer_did = $3 FOR SHARE",
+    )
+    .bind(request.conversation_id)
+    .bind(admin_did)
+    .bind(caller_ds)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(join_request_delivery_storage)?;
+    match status.as_deref() {
+        Some("active") => {}
+        None => return Err(join_request_delivery_not_found()),
+        _ => {
+            return Err(s2s_err(
+                StatusCode::FORBIDDEN,
+                "NotAuthorized",
+                "admin membership is no longer active",
+            ))
+        }
+    }
+    let insert = sqlx::query(
+        "INSERT INTO chat.remote_join_request_admin_receipts \
+         (conversation_id, join_request_id, admin_did, event_kind) \
+         VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (conversation_id, admin_did, join_request_id) DO UPDATE \
+           SET event_kind = EXCLUDED.event_kind \
+         WHERE chat.remote_join_request_admin_receipts.event_kind = 'requested' \
+           AND EXCLUDED.event_kind = 'withdrawn'",
+    )
+    .bind(request.conversation_id)
+    .bind(request.join_request_id)
+    .bind(admin_did)
+    .bind(kind.as_str())
+    .execute(&mut **tx)
+    .await
+    .map_err(join_request_delivery_storage)?;
+    Ok(insert.rows_affected() == 1)
+}
+
+async fn apply_remote_join_request_event(
+    tx: &mut Transaction<'_, Postgres>,
+    caller_ds: &str,
+    request: &DeliverJoinRequestEventRequest,
+    kind: JoinRequestEventKind,
+    now: DateTime<Utc>,
+) -> Result<bool, Response> {
+    if kind == JoinRequestEventKind::Requested {
+        return Err(s2s_err(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "requested event requires admin recipient",
+        ));
+    }
+    let existing: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT invite_link_id, status FROM chat.remote_join_requests \
+         WHERE join_request_id = $1 AND conversation_id = $2 \
+           AND requester_did = $3 AND sequencer_did = $4 FOR UPDATE",
+    )
+    .bind(request.join_request_id)
+    .bind(request.conversation_id)
+    .bind(&request.requester_did)
+    .bind(caller_ds)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(join_request_delivery_storage)?;
+    let Some((stored_link, status)) = existing else {
+        return Err(join_request_delivery_not_found());
+    };
+    if stored_link != request.invite_link_id {
+        return Err(s2s_err(
+            StatusCode::FORBIDDEN,
+            "NotAuthorized",
+            "inviteLinkId does not match tracked request",
+        ));
+    }
+    if status != "pending" {
+        return Ok(false);
+    }
+    if kind == JoinRequestEventKind::Approved {
+        let Some((seq, entry_id)) = request
+            .entry_seq
+            .zip(request.entry_id)
+            .filter(|(seq, _)| *seq > 0)
+        else {
+            return Err(s2s_err(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "approved event requires membership evidence",
+            ));
+        };
+        remote_group_index::upsert_direct_active_remote_membership(
+            &mut **tx,
+            request.conversation_id,
+            &request.requester_did,
+            caller_ds,
+            seq,
+            entry_id,
+            now,
+        )
+        .await
+        .map_err(join_request_delivery_storage)?;
+    }
+    update_remote_join_request_status(
+        &mut **tx,
+        request.join_request_id,
+        kind.as_str(),
+        request.resolved_at.unwrap_or(now),
+        now,
+    )
+    .await
+    .map_err(join_request_delivery_storage)
 }

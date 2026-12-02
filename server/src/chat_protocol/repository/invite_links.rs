@@ -30,7 +30,10 @@ use crate::chat_protocol::{
     validation::CanonicalUuidV4,
     wire::{self, KeyPackageValidationPolicy, CLEAN_CIPHERSUITE_NAME, MAX_KEY_PACKAGE_WIRE_BYTES},
 };
-use crate::federation::receipt::{I13ControlReceiptInput, I13ReceiptSigner};
+use crate::federation::{
+    group_relay::enqueue_join_request_events,
+    receipt::{I13ControlReceiptInput, I13ReceiptSigner},
+};
 
 use super::{
     auth::CompletedIdempotentResponse,
@@ -168,7 +171,8 @@ pub(crate) struct JoinRequestEventNotification {
     pub(crate) invite_link_id: Uuid,
     pub(crate) join_request_id: Uuid,
     pub(crate) requester_did: String,
-    pub(crate) requester_home_ds_did: Option<String>,
+    pub(crate) recipient_home_ds_did: Option<String>,
+    pub(crate) admin_recipient_did: Option<String>,
     pub(crate) resolved_at: Option<DateTime<Utc>>,
 }
 
@@ -697,6 +701,7 @@ async fn current_participant_active_devices(
 async fn active_admin_devices_and_dids(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
+    sequencer_did: &str,
 ) -> Result<(Vec<(String, Uuid)>, Vec<String>), InviteLinkRepositoryError> {
     let mut rows: Vec<(String, Uuid)> = sqlx::query_as(
         r#"
@@ -708,11 +713,13 @@ async fn active_admin_devices_and_dids(
            AND p.current_membership
            AND p.status = 'active'
            AND p.role = 'admin'
+           AND (p.ds_did IS NULL OR split_part(p.ds_did, '#', 1) = $2)
            AND d.status = 'active'
            AND d.revoked_at IS NULL
         "#,
     )
     .bind(conversation_id)
+    .bind(crate::identity::canonical_did(sequencer_did))
     .fetch_all(&mut **transaction)
     .await?;
     canonical_sort_dedup_devices(&mut rows);
@@ -720,6 +727,30 @@ async fn active_admin_devices_and_dids(
     admin_dids.sort_unstable();
     admin_dids.dedup();
     Ok((rows, admin_dids))
+}
+
+async fn remote_admin_join_request_events(
+    transaction: &mut Transaction<'_, Postgres>,
+    notification: JoinRequestEventNotification,
+) -> Result<Vec<JoinRequestEventNotification>, InviteLinkRepositoryError> {
+    let recipients: Vec<(String, String)> = sqlx::query_as(
+        "SELECT user_did, split_part(ds_did, '#', 1) FROM chat.participants \
+         WHERE conversation_id = $1 AND current_membership AND status = 'active' \
+           AND role = 'admin' AND ds_did IS NOT NULL AND split_part(ds_did, '#', 1) <> $2 \
+         ORDER BY user_did",
+    )
+    .bind(notification.conversation_id)
+    .bind(crate::identity::canonical_did(&notification.sequencer_did))
+    .fetch_all(&mut **transaction)
+    .await?;
+    Ok(recipients
+        .into_iter()
+        .map(|(admin_did, home_did)| JoinRequestEventNotification {
+            recipient_home_ds_did: Some(home_did),
+            admin_recipient_did: Some(admin_did),
+            ..notification.clone()
+        })
+        .collect())
 }
 
 /// Active devices for a specific DID (local devices only; foreign-homed users
@@ -1239,7 +1270,8 @@ async fn cancel_pending_join_requests_for_link(
             invite_link_id,
             join_request_id,
             requester_did,
-            requester_home_ds_did,
+            recipient_home_ds_did: requester_home_ds_did,
+            admin_recipient_did: None,
             resolved_at: Some(now),
         });
     }
@@ -3409,7 +3441,22 @@ async fn execute_first_redeem_invite_link<T: PublicTransport>(
         .await?;
 
         let (admin_devices, admin_dids) =
-            active_admin_devices_and_dids(transaction, conversation_id).await?;
+            active_admin_devices_and_dids(transaction, conversation_id, sequencer_did).await?;
+        let join_request_events = remote_admin_join_request_events(
+            transaction,
+            JoinRequestEventNotification {
+                kind: JoinRequestEventKind::Requested,
+                conversation_id,
+                sequencer_did: sequencer_did.to_owned(),
+                invite_link_id,
+                join_request_id,
+                requester_did: actor_did.clone(),
+                recipient_home_ds_did: None,
+                admin_recipient_did: None,
+                resolved_at: None,
+            },
+        )
+        .await?;
         let event_position = emit_join_request_event_to_devices(
             transaction,
             JoinRequestEventKind::Requested,
@@ -3472,7 +3519,7 @@ async fn execute_first_redeem_invite_link<T: PublicTransport>(
             event_position,
             is_replay: false,
             conversation_id: Some(conversation_id),
-            join_request_events: Vec::new(),
+            join_request_events,
             push_wake: Some(InviteLinkPushWake::GroupJoinRequestPending {
                 conversation_id,
                 generation: head.current_generation,
@@ -3773,7 +3820,8 @@ async fn execute_first_resolve_join_request<T: PublicTransport>(
                     invite_link_id: updated.invite_link_id,
                     join_request_id,
                     requester_did: updated.requester_did,
-                    requester_home_ds_did: updated.requester_home_ds_did,
+                    recipient_home_ds_did: updated.requester_home_ds_did,
+                    admin_recipient_did: None,
                     resolved_at: Some(now),
                 }],
                 push_wake: None,
@@ -4306,7 +4354,8 @@ async fn execute_first_resolve_join_request<T: PublicTransport>(
                     invite_link_id: updated.invite_link_id,
                     join_request_id,
                     requester_did: updated.requester_did,
-                    requester_home_ds_did: updated.requester_home_ds_did,
+                    recipient_home_ds_did: updated.requester_home_ds_did,
+                    admin_recipient_did: None,
                     resolved_at: Some(now),
                 }],
                 push_wake,
@@ -4507,7 +4556,8 @@ async fn execute_first_withdraw_join_request(
     }
 
     // Notify active admins + requester's active devices (including siblings).
-    let (mut audience, _) = active_admin_devices_and_dids(transaction, conversation_id).await?;
+    let (mut audience, _) =
+        active_admin_devices_and_dids(transaction, conversation_id, sequencer_did).await?;
     let sibling_devices = active_devices_for_did(transaction, &actor_did).await?;
     audience.extend(sibling_devices);
     let event_position = emit_join_request_event_to_devices(
@@ -4537,6 +4587,21 @@ async fn execute_first_withdraw_join_request(
     let response_bytes =
         finalize_canonical_output("blue.catbird.chat.withdrawJoinRequest", &response_value)?;
 
+    let requester_notification = JoinRequestEventNotification {
+        kind: JoinRequestEventKind::Withdrawn,
+        conversation_id,
+        sequencer_did: sequencer_did.to_owned(),
+        invite_link_id: jr.invite_link_id,
+        join_request_id,
+        requester_did: actor_did,
+        recipient_home_ds_did: jr.requester_home_ds_did,
+        admin_recipient_did: None,
+        resolved_at: Some(now),
+    };
+    let mut join_request_events =
+        remote_admin_join_request_events(transaction, requester_notification.clone()).await?;
+    join_request_events.push(requester_notification);
+
     let (scope_auth, completion) = prelude.into_execution_parts();
     complete_operation(
         transaction,
@@ -4555,7 +4620,7 @@ async fn execute_first_withdraw_join_request(
         event_position,
         is_replay: false,
         conversation_id: Some(conversation_id),
-        join_request_events: Vec::new(),
+        join_request_events,
         push_wake: None,
     })
 }
@@ -4774,14 +4839,14 @@ pub(crate) async fn upsert_remote_join_request(
     Ok(())
 }
 
-pub(crate) async fn update_remote_join_request_status(
-    pool: &PgPool,
+pub(crate) async fn update_remote_join_request_status<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     join_request_id: Uuid,
     status: &str,
     resolved_at: DateTime<Utc>,
     now: DateTime<Utc>,
-) -> Result<(), InviteLinkRepositoryError> {
-    sqlx::query(
+) -> Result<bool, InviteLinkRepositoryError> {
+    let result = sqlx::query(
         r#"
         UPDATE chat.remote_join_requests
            SET status = $2,
@@ -4795,9 +4860,9 @@ pub(crate) async fn update_remote_join_request_status(
     .bind(status)
     .bind(resolved_at)
     .bind(now)
-    .execute(pool)
+    .execute(executor)
     .await?;
-    Ok(())
+    Ok(result.rows_affected() == 1)
 }
 
 pub(crate) async fn lookup_remote_join_request_sequencer(
@@ -5020,6 +5085,7 @@ async fn expire_due_invite_link(
         now,
     )
     .await?;
+    enqueue_join_request_events(&mut tx, sequencer_did, &cancelled, None, now).await?;
     tx.commit().await?;
     Ok(Some(cancelled))
 }

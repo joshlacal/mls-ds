@@ -61,9 +61,11 @@ pub(crate) use remote_group_index::{
 #[path = "invite_link_relay.rs"]
 mod invite_link_relay;
 pub(crate) use invite_link_relay::{
-    deliver_join_request_event_to_remote_home, lookup_remote_group_sequencer,
+    deliver_join_request_event_to_remote_home, enqueue_join_request_events,
+    join_request_event_deliveries, lookup_remote_group_sequencer,
     relay_invite_link_mutation_to_sequencer, try_relay_group_invite_links,
     try_relay_group_join_requests, DeliverJoinRequestEventRequest, RelayInviteLinkMutationRequest,
+    DELIVER_JOIN_REQUEST_EVENT_NSID,
 };
 
 #[path = "entry_ack_relay.rs"]

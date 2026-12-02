@@ -581,6 +581,173 @@ async fn redeem_invite_link_via_http(
     http::send(router.clone(), req).await
 }
 
+async fn reset_group(pool: &DbPool, router: &Router, admin: &Identity, cid: Uuid) {
+    let (_, prior_reset) = load_head_coord(pool, cid).await;
+    let reset_req_id = Uuid::new_v4();
+    let req_reset_body = json!({
+        "$type": "blue.catbird.chat.defs#resetRequestBody",
+        "signatureDomain": "CATBIRD-CHAT-RESET-REQUEST\u{0000}",
+        "resetRequestId": reset_req_id.hyphenated().to_string(),
+        "idempotencyKey": reset_req_id.hyphenated().to_string(),
+        "actorDid": admin.device.did,
+        "actorDeviceId": admin.device.device_id.hyphenated().to_string(),
+        "keyId": admin.key_id,
+        "authGeneration": admin.auth_generation,
+        "prior": prior_reset,
+        "reason": "manualRecovery",
+        "signedAt": ts_ms(Utc::now()),
+    });
+    let signed_rr = sign_mutation_json_for_test(&req_reset_body, &admin.ed25519).unwrap();
+    let (st, rr_resp) = http::send(
+        router.clone(),
+        http::unsigned_json_request(
+            &admin.device,
+            "blue.catbird.chat.requestReset",
+            serde_json::to_vec(&json!({ "signedRequest": signed_rr })).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "requestReset={rr_resp}");
+
+    let (_, prior_act) = load_head_coord(pool, cid).await;
+    let participant_rows: Vec<(
+        String,
+        String,
+        String,
+        Option<Uuid>,
+        Option<String>,
+        Option<Uuid>,
+    )> = sqlx::query_as(
+        "SELECT user_did, status, role, invitation_transition_id, created_by_did, created_by_device_id \
+           FROM chat.participants WHERE conversation_id = $1 AND current_membership \
+          ORDER BY convert_to(user_did, 'UTF8')",
+    )
+    .bind(cid)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let participants: Vec<Value> = participant_rows
+        .into_iter()
+        .map(
+            |(did, status, role, invitation, invited_by, invited_device)| {
+                let mut value = json!({"userDid": did, "status": status, "role": role});
+                if let Some(invitation) = invitation {
+                    value["invitationProvenance"] = json!({
+                        "invitationTransitionId": invitation,
+                        "invitedByDid": invited_by,
+                        "invitedByDeviceId": invited_device,
+                    });
+                }
+                value
+            },
+        )
+        .collect();
+    let origin_seq: i64 = sqlx::query_scalar(
+        "SELECT next_entry_seq FROM chat.conversations WHERE conversation_id = $1",
+    )
+    .bind(cid)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let signed_act = sign_reset_activation_for_test(
+        reset_req_id,
+        &prior_act,
+        json!(participants),
+        origin_seq as u64,
+        &admin.device.did,
+        admin.device.device_id,
+        &admin.key_id,
+        admin.ed25519.to_bytes(),
+    )
+    .expect("sign activateReset");
+    let (st, act_resp) = http::send(
+        router.clone(),
+        http::unsigned_json_request(
+            &admin.device,
+            "blue.catbird.chat.activateReset",
+            serde_json::to_vec(&json!({ "signedRequest": signed_act })).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "activateReset={act_resp}");
+}
+
+async fn close_group(pool: &DbPool, router: &Router, admin: &Identity, cid: Uuid) {
+    let mut others_to_remove: Vec<String> = sqlx::query_scalar(
+        "SELECT user_did FROM chat.participants \
+          WHERE conversation_id = $1 AND current_membership AND user_did <> $2 \
+          ORDER BY convert_to(user_did, 'UTF8')",
+    )
+    .bind(cid)
+    .bind(&admin.device.did)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    others_to_remove.sort();
+    for other_did in others_to_remove {
+        let (_, prior_rm) = load_head_coord(pool, cid).await;
+        let rm_tid = Uuid::new_v4();
+        let rm_body = json!({
+            "$type": "blue.catbird.chat.defs#policyTransitionBody",
+            "signatureDomain": "CATBIRD-CHAT-POLICY\u{0000}",
+            "transitionId": rm_tid.hyphenated().to_string(),
+            "idempotencyKey": rm_tid.hyphenated().to_string(),
+            "actorDid": admin.device.did,
+            "actorDeviceId": admin.device.device_id.hyphenated().to_string(),
+            "keyId": admin.key_id,
+            "authGeneration": admin.auth_generation,
+            "prior": prior_rm,
+            "next": next_state_version_coord(&prior_rm),
+            "participantChanges": [{
+                "$type": "blue.catbird.chat.defs#removeParticipant",
+                "userDid": other_did,
+            }],
+            "signedAt": ts_ms(Utc::now()),
+        });
+        let mut signed_rm = sign_mutation_json_for_test(&rm_body, &admin.ed25519).unwrap();
+        signed_rm["$type"] = json!("blue.catbird.chat.defs#signedPolicyTransition");
+        let (st, rm_resp) = http::send(
+            router.clone(),
+            http::unsigned_json_request(
+                &admin.device,
+                "blue.catbird.chat.submitTransition",
+                serde_json::to_vec(&json!({ "signedRequest": signed_rm })).unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "remove before close={rm_resp}");
+    }
+    let (_, prior_close) = load_head_coord(pool, cid).await;
+    let mut retired = next_state_version_coord(&prior_close);
+    retired["lifecycle"] = json!("superseded");
+    let close_tid = Uuid::new_v4();
+    let close_body = json!({
+        "$type": "blue.catbird.chat.defs#conversationCloseBody",
+        "signatureDomain": "CATBIRD-CHAT-CLOSE\u{0000}",
+        "transitionId": close_tid.hyphenated().to_string(),
+        "conversationKind": "group",
+        "idempotencyKey": close_tid.hyphenated().to_string(),
+        "actorDid": admin.device.did,
+        "actorDeviceId": admin.device.device_id.hyphenated().to_string(),
+        "keyId": admin.key_id,
+        "authGeneration": admin.auth_generation,
+        "prior": prior_close,
+        "retired": retired,
+        "signedAt": ts_ms(Utc::now()),
+    });
+    let signed_close = sign_mutation_json_for_test(&close_body, &admin.ed25519).unwrap();
+    let (st, close_resp) = http::send(
+        router.clone(),
+        http::unsigned_json_request(
+            &admin.device,
+            "blue.catbird.chat.closeConversation",
+            serde_json::to_vec(&json!({ "signedRequest": signed_close })).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "closeConversation={close_resp}");
+}
+
 async fn seed_group_env(
     db_prefix: &str,
 ) -> (
@@ -1974,94 +2141,7 @@ async fn kicked_member_guard_allowlist_limit_rate_limit_and_o7_purges() {
     assert!(exp_nonce.is_none());
 
     // 6. O7 purge on `activateReset`: requestReset + activateReset supersedes ALL active links!
-    let (_, prior_reset) = load_head_coord(&pool, cid).await;
-    let reset_req_id = Uuid::new_v4();
-    let req_reset_body = json!({
-        "$type": "blue.catbird.chat.defs#resetRequestBody",
-        "signatureDomain": "CATBIRD-CHAT-RESET-REQUEST\u{0000}",
-        "resetRequestId": reset_req_id.hyphenated().to_string(),
-        "idempotencyKey": reset_req_id.hyphenated().to_string(),
-        "actorDid": admin.device.did,
-        "actorDeviceId": admin.device.device_id.hyphenated().to_string(),
-        "keyId": admin.key_id,
-        "authGeneration": admin.auth_generation,
-        "prior": prior_reset,
-        "reason": "manualRecovery",
-        "signedAt": ts_ms(Utc::now()),
-    });
-    let signed_rr = sign_mutation_json_for_test(&req_reset_body, &admin.ed25519).unwrap();
-    let (st, rr_resp) = http::send(
-        router.clone(),
-        http::unsigned_json_request(
-            &admin.device,
-            "blue.catbird.chat.requestReset",
-            serde_json::to_vec(&json!({ "signedRequest": signed_rr })).unwrap(),
-        ),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "requestReset={rr_resp}");
-
-    let (_, prior_act) = load_head_coord(&pool, cid).await;
-    let participant_rows: Vec<(
-        String,
-        String,
-        String,
-        Option<Uuid>,
-        Option<String>,
-        Option<Uuid>,
-    )> = sqlx::query_as(
-        "SELECT user_did, status, role, invitation_transition_id, created_by_did, created_by_device_id \
-           FROM chat.participants WHERE conversation_id = $1 AND current_membership \
-          ORDER BY convert_to(user_did, 'UTF8')",
-    )
-    .bind(cid)
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    let participants: Vec<Value> = participant_rows
-        .into_iter()
-        .map(
-            |(did, status, role, invitation, invited_by, invited_device)| {
-                let mut value = json!({"userDid": did, "status": status, "role": role});
-                if let Some(invitation) = invitation {
-                    value["invitationProvenance"] = json!({
-                        "invitationTransitionId": invitation,
-                        "invitedByDid": invited_by,
-                        "invitedByDeviceId": invited_device,
-                    });
-                }
-                value
-            },
-        )
-        .collect();
-    let origin_seq: i64 = sqlx::query_scalar(
-        "SELECT next_entry_seq FROM chat.conversations WHERE conversation_id = $1",
-    )
-    .bind(cid)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    let signed_act = sign_reset_activation_for_test(
-        reset_req_id,
-        &prior_act,
-        json!(participants),
-        origin_seq as u64,
-        &admin.device.did,
-        admin.device.device_id,
-        &admin.key_id,
-        admin.ed25519.to_bytes(),
-    )
-    .expect("sign activateReset");
-    let (st, act_resp) = http::send(
-        router.clone(),
-        http::unsigned_json_request(
-            &admin.device,
-            "blue.catbird.chat.activateReset",
-            serde_json::to_vec(&json!({ "signedRequest": signed_act })).unwrap(),
-        ),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "activateReset={act_resp}");
+    reset_group(&pool, &router, &admin, cid).await;
 
     let remaining_active_after_reset: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM chat.chat_invite_links \
@@ -2092,79 +2172,7 @@ async fn kicked_member_guard_allowlist_limit_rate_limit_and_o7_purges() {
         None,
     )
     .await;
-    let mut others_to_remove: Vec<String> = sqlx::query_scalar(
-        "SELECT user_did FROM chat.participants \
-          WHERE conversation_id = $1 AND current_membership AND user_did <> $2 \
-          ORDER BY convert_to(user_did, 'UTF8')",
-    )
-    .bind(cid)
-    .bind(&admin.device.did)
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    others_to_remove.sort();
-    for other_did in others_to_remove {
-        let (_, prior_rm) = load_head_coord(&pool, cid).await;
-        let rm_tid = Uuid::new_v4();
-        let rm_body = json!({
-            "$type": "blue.catbird.chat.defs#policyTransitionBody",
-            "signatureDomain": "CATBIRD-CHAT-POLICY\u{0000}",
-            "transitionId": rm_tid.hyphenated().to_string(),
-            "idempotencyKey": rm_tid.hyphenated().to_string(),
-            "actorDid": admin.device.did,
-            "actorDeviceId": admin.device.device_id.hyphenated().to_string(),
-            "keyId": admin.key_id,
-            "authGeneration": admin.auth_generation,
-            "prior": prior_rm,
-            "next": next_state_version_coord(&prior_rm),
-            "participantChanges": [{
-                "$type": "blue.catbird.chat.defs#removeParticipant",
-                "userDid": other_did,
-            }],
-            "signedAt": ts_ms(Utc::now()),
-        });
-        let mut signed_rm = sign_mutation_json_for_test(&rm_body, &admin.ed25519).unwrap();
-        signed_rm["$type"] = json!("blue.catbird.chat.defs#signedPolicyTransition");
-        let (st, rm_resp) = http::send(
-            router.clone(),
-            http::unsigned_json_request(
-                &admin.device,
-                "blue.catbird.chat.submitTransition",
-                serde_json::to_vec(&json!({ "signedRequest": signed_rm })).unwrap(),
-            ),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "remove before close={rm_resp}");
-    }
-    let (_, prior_close) = load_head_coord(&pool, cid).await;
-    let mut retired = next_state_version_coord(&prior_close);
-    retired["lifecycle"] = json!("superseded");
-    let close_tid = Uuid::new_v4();
-    let close_body = json!({
-        "$type": "blue.catbird.chat.defs#conversationCloseBody",
-        "signatureDomain": "CATBIRD-CHAT-CLOSE\u{0000}",
-        "transitionId": close_tid.hyphenated().to_string(),
-        "conversationKind": "group",
-        "idempotencyKey": close_tid.hyphenated().to_string(),
-        "actorDid": admin.device.did,
-        "actorDeviceId": admin.device.device_id.hyphenated().to_string(),
-        "keyId": admin.key_id,
-        "authGeneration": admin.auth_generation,
-        "prior": prior_close,
-        "retired": retired,
-        "signedAt": ts_ms(Utc::now()),
-    });
-    let signed_close = sign_mutation_json_for_test(&close_body, &admin.ed25519).unwrap();
-    let (st, close_resp) = http::send(
-        router.clone(),
-        http::unsigned_json_request(
-            &admin.device,
-            "blue.catbird.chat.closeConversation",
-            serde_json::to_vec(&json!({ "signedRequest": signed_close })).unwrap(),
-        ),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "closeConversation={close_resp}");
+    close_group(&pool, &router, &admin, cid).await;
 
     let remaining_links_after_close: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM chat.chat_invite_links WHERE conversation_id = $1",
@@ -2285,6 +2293,46 @@ async fn relationship_authority_fail_closed_on_redeem() {
     assert_eq!(resp2["outcome"], "joinedAwaitingLeaf");
 }
 
+#[cfg(feature = "sim")]
+async fn wait_for_remote_admin_invite_event(
+    pool: &DbPool,
+    request_id: Uuid,
+    admin_did: &str,
+    kind: &str,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let present: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM chat.remote_join_request_admin_receipts \
+                    WHERE join_request_id = $1 AND admin_did = $2 AND event_kind = $3) \
+                 AND EXISTS(SELECT 1 FROM chat.events e JOIN chat.event_recipients r USING (event_position) \
+                    WHERE e.event_kind = 'joinRequest' AND r.user_did = $2 \
+                      AND convert_from(e.payload_bytes, 'UTF8')::jsonb ->> 'joinRequestId' = $1::text \
+                      AND convert_from(e.payload_bytes, 'UTF8')::jsonb ->> 'kind' = $3)",
+            )
+            .bind(request_id).bind(admin_did).bind(kind).fetch_one(pool).await.unwrap();
+            if present {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the remote admin's home persisted and emitted the request event");
+}
+
+#[cfg(feature = "sim")]
+async fn set_remote_admin_fixture(pool: &DbPool, conversation_id: Uuid, did: &str, role: &str) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE chat.participants SET role = $3 WHERE conversation_id = $1 AND user_did = $2 AND current_membership")
+        .bind(conversation_id).bind(did).bind(role).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
 // ============================================================================
 // TEST 6: `D1` Cross-Home S2S Relay End-to-End (two live `mls-ds` servers)
 //         - Open redemption: `ds_b` -> `ds_a` -> installs `remote_group_memberships`
@@ -2296,8 +2344,15 @@ async fn relationship_authority_fail_closed_on_redeem() {
 #[cfg(feature = "sim")]
 #[tokio::test]
 async fn d1_cross_home_s2s_relay_end_to_end() {
-    use catbird_server::sim_hooks::{scope_sim_ds, SimDsHooks, SimHttpRequest};
-    use std::sync::OnceLock;
+    use catbird_server::{
+        auth::AuthMiddleware,
+        federation::{outbound::OutboundClient, queue::OutboundQueue},
+        sim_hooks::{scope_sim_ds, SimDsHooks, SimHttpRequest},
+    };
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        OnceLock,
+    };
 
     let _ = tracing_subscriber::fmt()
         .with_env_filter("warn")
@@ -2408,11 +2463,15 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
     type RoutedTarget = (Router, Arc<SimDsHooks>);
     let router_a_cell: Arc<OnceLock<RoutedTarget>> = Arc::new(OnceLock::new());
     let router_b_cell: Arc<OnceLock<RoutedTarget>> = Arc::new(OnceLock::new());
+    let hold_approval = Arc::new(AtomicBool::new(false));
+    let held_attempts = Arc::new(AtomicUsize::new(0));
 
     let make_hooks = |self_did: &'static str,
                       self_url: String,
                       a_cell: Arc<OnceLock<RoutedTarget>>,
                       b_cell: Arc<OnceLock<RoutedTarget>>| {
+        let hold_approval = Arc::clone(&hold_approval);
+        let held_attempts = Arc::clone(&held_attempts);
         Arc::new(SimDsHooks {
             service_did: self_did.to_owned(),
             self_endpoint: self_url,
@@ -2421,7 +2480,20 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
             http_transport: Arc::new(move |request: SimHttpRequest| {
                 let a_cell = Arc::clone(&a_cell);
                 let b_cell = Arc::clone(&b_cell);
+                let hold_approval = Arc::clone(&hold_approval);
+                let held_attempts = Arc::clone(&held_attempts);
                 Box::pin(async move {
+                    if hold_approval.load(Ordering::SeqCst)
+                        && request.url.path().ends_with("deliverJoinRequestEvent")
+                        && serde_json::from_slice::<Value>(&request.body)
+                            .is_ok_and(|body| body["kind"] == "approved")
+                    {
+                        held_attempts.fetch_add(1, Ordering::SeqCst);
+                        return ::http::Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(br#"{"error":"JoinRequestNotFound"}"#.to_vec())
+                            .map_err(|error| error.to_string());
+                    }
                     let (target_router, target_hooks) = match request.url.host_str() {
                         Some(h) if h == host_a => a_cell.get().cloned().ok_or("router_a unset")?,
                         Some(h) if h == host_b => b_cell.get().cloned().ok_or("router_b unset")?,
@@ -2605,6 +2677,11 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
         Some(("active".to_owned(), Some(ds_b_did.to_owned())))
     );
 
+    // Model an existing admin homed on B. The memberships installed by the
+    // real join above are retained, with the sequencer-side role adjusted only
+    // in this disposable fixture.
+    set_remote_admin_fixture(&pool_a, cid, &bob.device.did, "admin").await;
+
     // 3. Carol (homed on `ds_b`) knocks on the APPROVAL link via `chat_b`!
     let kp_carol = carol.mint_key_package(Utc::now(), 24 * 7);
     let (st, carol_resp) = scope_sim_ds(Arc::clone(&hooks_b), async {
@@ -2626,6 +2703,7 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
     assert_eq!(carol_resp["outcome"], "joinRequested");
     let jr_carol_id =
         Uuid::parse_str(carol_resp["joinRequest"]["joinRequestId"].as_str().unwrap()).unwrap();
+    wait_for_remote_admin_invite_event(&pool_b, jr_carol_id, &bob.device.did, "requested").await;
     let carol_digest_b64 = carol_resp["joinRequest"]["redemptionDigest"]["$bytes"]
         .as_str()
         .unwrap()
@@ -2670,6 +2748,7 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
     });
     let signed_app_carol =
         sign_mutation_json_for_test(&approve_carol_body, &admin_a.ed25519).unwrap();
+    hold_approval.store(true, Ordering::SeqCst);
     let (st, app_carol_resp) = scope_sim_ds(Arc::clone(&hooks_a), async {
         http::send(
             chat_a.clone(),
@@ -2683,6 +2762,61 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
     })
     .await;
     assert_eq!(st, StatusCode::OK, "approve carol={app_carol_resp}");
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while held_attempts.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("immediate approval delivery reached the temporarily unavailable home");
+    let queue = OutboundQueue::new(
+        pool_a.clone(),
+        AuthMiddleware::new(),
+        Arc::clone(&resolver_a),
+    );
+    let outbound = OutboundClient::new(5, 10);
+    let auth_sign = |_: &str, _: &str| Err("only the join request relay should be sent".to_owned());
+    let queue_id_prefix = format!("invite-event-{jr_carol_id}-approved-");
+    let claim_approval = || async {
+        queue
+            .claim_due_batch(256)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|item| item.id.starts_with(&queue_id_prefix))
+            .expect("approval was queued with its local transaction")
+    };
+    let item = scope_sim_ds(Arc::clone(&hooks_a), claim_approval()).await;
+    let queue_id = item.id.clone();
+    scope_sim_ds(
+        Arc::clone(&hooks_a),
+        queue.process_item(&item, &outbound, &auth_sign),
+    )
+    .await;
+    let (status, retries): (String, i32) =
+        sqlx::query_as("SELECT status, retry_count FROM outbound_queue WHERE id = $1")
+            .bind(&queue_id)
+            .fetch_one(&pool_a)
+            .await
+            .unwrap();
+    assert_eq!((status.as_str(), retries), ("pending", 1));
+    assert_eq!(held_attempts.load(Ordering::SeqCst), 2);
+    hold_approval.store(false, Ordering::SeqCst);
+    sqlx::query(
+        "UPDATE outbound_queue SET next_retry_at = $2 WHERE id = $1 AND status = 'pending'",
+    )
+    .bind(&queue_id)
+    .bind(Utc::now())
+    .execute(&pool_a)
+    .await
+    .unwrap();
+    let item = scope_sim_ds(Arc::clone(&hooks_a), claim_approval()).await;
+    scope_sim_ds(
+        Arc::clone(&hooks_a),
+        queue.process_item(&item, &outbound, &auth_sign),
+    )
+    .await;
 
     // Wait briefly for post-commit S2S `deliverJoinRequestEvent` to land on `ds_b`.
     let mut carol_remote_status = String::new();
@@ -2789,6 +2923,83 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
     .await
     .unwrap();
     assert_eq!(dave_on_b_status, "withdrawn");
+    wait_for_remote_admin_invite_event(&pool_b, jr_dave_id, &bob.device.did, "withdrawn").await;
+    set_remote_admin_fixture(&pool_a, cid, &bob.device.did, "member").await;
+
+    // Reset and close both cancel a pending remote knock on the requester's home.
+    for close in [false, true] {
+        let link = scope_sim_ds(Arc::clone(&hooks_a), async {
+            create_invite_link_ok(
+                &pool_a,
+                &chat_a,
+                &admin_a,
+                cid,
+                ds_a_did,
+                "approvalRequired",
+                None,
+                None,
+                None,
+            )
+            .await
+        })
+        .await;
+        let kp = dave.mint_key_package(Utc::now(), 24 * 7);
+        let (status, knock) = scope_sim_ds(Arc::clone(&hooks_b), async {
+            redeem_invite_link_via_http(
+                &chat_b,
+                &dave,
+                cid,
+                link.invite_link_id,
+                &link.invite_secret,
+                ds_a_did,
+                &kp,
+                true,
+                false,
+            )
+            .await
+        })
+        .await;
+        assert_eq!(status, StatusCode::OK, "terminal transition knock={knock}");
+        let request_id = knock["joinRequest"]["joinRequestId"]
+            .as_str()
+            .unwrap()
+            .parse::<Uuid>()
+            .unwrap();
+        let request_status = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT status FROM chat.remote_join_requests WHERE join_request_id = $1",
+            )
+            .bind(request_id)
+            .fetch_one(&pool_b)
+            .await
+            .unwrap()
+        };
+        assert_eq!(request_status().await, "pending");
+
+        scope_sim_ds(Arc::clone(&hooks_a), async {
+            if close {
+                close_group(&pool_a, &chat_a, &admin_a, cid).await;
+            } else {
+                reset_group(&pool_a, &chat_a, &admin_a, cid).await;
+            }
+        })
+        .await;
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while request_status().await != "linkRevoked" {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let transition = if close {
+                "closeConversation"
+            } else {
+                "activateReset"
+            };
+            panic!("{transition} must update the requester's remote ledger to linkRevoked");
+        });
+    }
 
     std::env::remove_var("FEDERATION_MODE");
     std::env::remove_var("FEDERATION_GROUP_RELAY_HMAC_SECRET");

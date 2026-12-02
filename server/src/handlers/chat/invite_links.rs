@@ -47,9 +47,9 @@ use crate::{
         validation::{BareDid, CanonicalHttpMethod, CanonicalUuidV4},
     },
     federation::group_relay::{
-        lookup_remote_group_sequencer, relay_invite_link_mutation_to_sequencer,
-        try_relay_group_invite_links, try_relay_group_join_requests,
-        upsert_direct_active_remote_membership, DeliverJoinRequestEventRequest,
+        enqueue_join_request_events, join_request_event_deliveries, lookup_remote_group_sequencer,
+        relay_invite_link_mutation_to_sequencer, try_relay_group_invite_links,
+        try_relay_group_join_requests, upsert_direct_active_remote_membership,
         RelayInviteLinkMutationRequest,
     },
     federation::resolver::get_or_build_pinned_client,
@@ -777,46 +777,50 @@ async fn handle_withdraw_join_request(
                 .map_err(|e| e.into_failure(ENDPOINT))?;
 
                 let now = crate::sim_hooks::current_utc();
-                update_remote_join_request_status(pool, jr_id, "withdrawn", now, now)
+                let response: Value =
+                    serde_json::from_slice(&bytes).map_err(|_| ChatFailure::invariant(ENDPOINT))?;
+                let link_id = response
+                    .pointer("/joinRequest/inviteLinkId")
+                    .and_then(Value::as_str)
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                    .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
+                let mut tx = pool
+                    .begin()
                     .await
-                    .map_err(|e| invite_link_failure(ENDPOINT, e))?;
-
-                // Emit local `#joinRequestEvent(withdrawn)` to requester's local
-                // devices (including siblings) so multi-device UI clears immediately.
-                if let Ok(resp_val) = serde_json::from_slice::<Value>(&bytes) {
-                    if let Some(link_id) = resp_val
-                        .pointer("/joinRequest/inviteLinkId")
-                        .and_then(Value::as_str)
-                        .and_then(|s| Uuid::parse_str(s).ok())
-                    {
-                        if let Ok(mut tx) = pool.begin().await {
-                            let devices: Vec<(String, Uuid)> = sqlx::query_as(
-                                "SELECT user_did, device_id FROM chat.devices \
-                                  WHERE user_did = $1 AND status = 'active' AND revoked_at IS NULL \
-                                  ORDER BY device_id",
-                            )
-                            .bind(admission.subject())
-                            .fetch_all(&mut *tx)
-                            .await
-                            .unwrap_or_default();
-                            if !devices.is_empty() {
-                                let _ = emit_join_request_event_to_devices(
-                                    &mut tx,
-                                    JoinRequestEventKind::Withdrawn,
-                                    cid,
-                                    &sequencer_did,
-                                    link_id,
-                                    jr_id,
-                                    admission.subject(),
-                                    devices,
-                                    now,
-                                )
-                                .await;
-                                let _ = tx.commit().await;
-                                runtime.notify_events();
-                            }
-                        }
-                    }
+                    .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+                let changed =
+                    update_remote_join_request_status(&mut *tx, jr_id, "withdrawn", now, now)
+                        .await
+                        .map_err(|error| invite_link_failure(ENDPOINT, error))?;
+                if changed {
+                    let devices: Vec<(String, Uuid)> = sqlx::query_as(
+                        "SELECT user_did, device_id FROM chat.devices \
+                         WHERE user_did = $1 AND status = 'active' AND revoked_at IS NULL \
+                         ORDER BY device_id",
+                    )
+                    .bind(admission.subject())
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+                    emit_join_request_event_to_devices(
+                        &mut tx,
+                        JoinRequestEventKind::Withdrawn,
+                        cid,
+                        &sequencer_did,
+                        link_id,
+                        jr_id,
+                        admission.subject(),
+                        devices,
+                        now,
+                    )
+                    .await
+                    .map_err(|error| invite_link_failure(ENDPOINT, error))?;
+                }
+                tx.commit()
+                    .await
+                    .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+                if changed {
+                    runtime.notify_events();
                 }
                 return context::canonical_json_response(ENDPOINT, 200, bytes);
             }
@@ -1155,6 +1159,26 @@ async fn execute_admitted_invite_link(
         None
     };
 
+    let approval_entry = response_value
+        .pointer("/entry/seq")
+        .and_then(Value::as_i64)
+        .zip(
+            response_value
+                .pointer("/entry/entryId")
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok()),
+        );
+    if !outcome.is_replay {
+        enqueue_join_request_events(
+            &mut tx,
+            &self_did,
+            &outcome.join_request_events,
+            approval_entry,
+            crate::sim_hooks::current_utc(),
+        )
+        .await
+        .map_err(|_| ChatFailure::storage(endpoint))?;
+    }
     tx.commit().await.map_err(|err| {
         tracing::error!(
             endpoint = endpoint.nsid(),
@@ -1172,17 +1196,12 @@ async fn execute_admitted_invite_link(
     }
 
     if !outcome.is_replay && !outcome.join_request_events.is_empty() {
-        let entry_seq = response_value.pointer("/entry/seq").and_then(Value::as_i64);
-        let entry_id = response_value
-            .pointer("/entry/entryId")
-            .and_then(Value::as_str)
-            .and_then(|s| Uuid::parse_str(s).ok());
         dispatch_join_request_events(
             pool,
             runtime,
             &self_did,
             outcome.join_request_events,
-            entry_seq.zip(entry_id),
+            approval_entry,
         );
     }
 
@@ -1197,31 +1216,7 @@ pub(super) fn dispatch_join_request_events(
     notifications: Vec<JoinRequestEventNotification>,
     approval_entry: Option<(i64, Uuid)>,
 ) {
-    let deliveries = notifications
-        .into_iter()
-        .filter_map(|notification| {
-            let home_ds = notification.requester_home_ds_did?;
-            if crate::identity::dids_equivalent(&home_ds, self_did) {
-                return None;
-            }
-            let entry =
-                approval_entry.filter(|_| notification.kind == JoinRequestEventKind::Approved);
-            Some((
-                home_ds,
-                DeliverJoinRequestEventRequest {
-                    kind: notification.kind.as_str().to_owned(),
-                    conversation_id: notification.conversation_id,
-                    sequencer_did: notification.sequencer_did,
-                    invite_link_id: notification.invite_link_id,
-                    join_request_id: notification.join_request_id,
-                    requester_did: notification.requester_did,
-                    resolved_at: notification.resolved_at,
-                    entry_seq: entry.map(|(seq, _)| seq),
-                    entry_id: entry.map(|(_, id)| id),
-                },
-            ))
-        })
-        .collect();
+    let deliveries = join_request_event_deliveries(self_did, &notifications, approval_entry);
     runtime.spawn_post_commit_join_request_events(pool, self_did.to_owned(), deliveries);
 }
 

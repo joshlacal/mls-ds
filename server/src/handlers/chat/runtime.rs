@@ -985,7 +985,7 @@ impl ChatRuntime {
             Box::pin(async move {
                 let fut = crate::sim_hooks::scope_ds_clock(clock, async move {
                     for (target_home, req) in deliveries {
-                        if let Err(error) =
+                        match
                             crate::federation::group_relay::deliver_join_request_event_to_remote_home(
                                 &pool,
                                 resolver.as_deref(),
@@ -995,12 +995,19 @@ impl ChatRuntime {
                             )
                             .await
                         {
-                            tracing::warn!(
+                            Ok(()) => {
+                                if let Err(error) = crate::federation::queue::mark_delivered_by_id(
+                                    &pool, &req.queue_id(),
+                                ).await {
+                                    tracing::warn!(%error, "could not settle queued join request event");
+                                }
+                            }
+                            Err(error) => tracing::warn!(
                                 target_home = %target_home,
                                 join_request_id = %req.join_request_id,
                                 ?error,
-                                "post-commit S2S joinRequestEvent delivery failed"
-                            );
+                                "join request event remains queued after immediate delivery failed"
+                            ),
                         }
                     }
                 });

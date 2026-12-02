@@ -25,7 +25,7 @@ use crate::{
     storage::DbPool,
 };
 
-use super::{context, errors::ChatFailure, runtime::ChatRuntime};
+use super::{context, errors::ChatFailure, invite_links, runtime::ChatRuntime};
 
 pub(super) async fn handle_request(
     State(pool): State<DbPool>,
@@ -128,6 +128,7 @@ pub(super) async fn execute_admitted(
             .await
             .map_err(|error| reset_failure(endpoint, error))?;
 
+    let mut invite_link_cancellations = None;
     let (response, response_bytes) = match outcome {
         ResetTransactionOutcome::Replay(completed) => {
             let bytes = completed.response_bytes().to_vec();
@@ -161,7 +162,7 @@ pub(super) async fn execute_admitted(
                         .self_ds_did()
                         .unwrap_or_else(|| "did:web:localhost".to_owned());
                     let now = crate::sim_hooks::current_utc();
-                    crate::chat_protocol::repository::invite_links::purge_invite_links_for_reset(
+                    let notifications = crate::chat_protocol::repository::invite_links::purge_invite_links_for_reset(
                         &mut transaction,
                         cid,
                         &self_did,
@@ -172,6 +173,7 @@ pub(super) async fn execute_admitted(
                         tracing::error!(?error, "activateReset invite-link O7 purge failed");
                         ChatFailure::storage(endpoint)
                     })?;
+                    invite_link_cancellations = Some((self_did, notifications));
                 }
             }
             (
@@ -202,10 +204,24 @@ pub(super) async fn execute_admitted(
     .await
     .map_err(|_| ChatFailure::storage(endpoint))?;
 
+    if let Some((self_did, notifications)) = &invite_link_cancellations {
+        crate::federation::group_relay::enqueue_join_request_events(
+            &mut transaction,
+            self_did,
+            notifications,
+            None,
+            crate::sim_hooks::current_utc(),
+        )
+        .await
+        .map_err(|_| ChatFailure::storage(endpoint))?;
+    }
     transaction
         .commit()
         .await
         .map_err(|_| ChatFailure::storage(endpoint))?;
+    if let Some((self_did, notifications)) = invite_link_cancellations {
+        invite_links::dispatch_join_request_events(pool, runtime, &self_did, notifications, None);
+    }
     if let Some(fanout) = group_fanout {
         runtime.spawn_post_commit_group_entry_fanout(pool, fanout);
     }

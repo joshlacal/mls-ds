@@ -119,3 +119,9 @@ Reversible until: merge and production deployment of the Dec 1 mls-ds lane. Over
 Chose: a successfully device-signed Labyrinth read or write wakes an active chat device using the same coarse UTC-day activity stamp as chat reads (provisional). Because: the full-loss restore gate treats a dormant sibling as lost, but a device using only Labyrinth previously remained dormant and could not veto a pending replacement. An invalid device signature cannot wake it. Rejected: using chat-only activity as the full-loss signal or a fine-grained per-request timestamp.
 
 Reversible until: merge and production deployment of the Dec 1 mls-ds lane. Override by: providing an equivalent authenticated activity signal to the promotion gate and testing Labyrinth-only use. Governing plan: workspace `docs/execution-plans/2026-11-16-dec1-security-plan-question-22.md`, WP-S1.
+
+## 2026-12-02 · mls-ds invite links · Deliver cross-home join request events durably
+
+Record cross-home join request deliveries in the existing federation queue during the source transaction. The home can retry a delivery while its requester ledger or admin membership is still being installed. Requester status, membership evidence, and device events commit together on receipt. An optional admin recipient identifies requested and withdrawn events for a remote admin's home. That home checks its own active membership and the sending sequencer before recording or delivering the notice, and treats withdrawal as terminal.
+
+Reversible before merging PR #85. This changes the internal delivery-service relay only. Both homes need the invite-link server release and its migration for remote admin notifications.

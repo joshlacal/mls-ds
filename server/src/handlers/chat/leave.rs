@@ -23,7 +23,7 @@ use crate::{
     storage::DbPool,
 };
 
-use super::{context, errors::ChatFailure, runtime::ChatRuntime};
+use super::{context, errors::ChatFailure, invite_links, runtime::ChatRuntime};
 
 pub(super) async fn handle_request(
     State(pool): State<DbPool>,
@@ -142,6 +142,7 @@ pub(super) async fn execute_admitted(
         context::canonical_json_response(endpoint, outcome.status, outcome.response_bytes.clone())?;
     let mut prepared_space = None;
     let mut prepared_group_fanout = None;
+    let mut invite_link_cancellations = None;
     if let Some(completion) = outcome.completion {
         let (authority, scope, guard) = completion.into_parts();
         prelude::complete_operation(
@@ -284,21 +285,23 @@ pub(super) async fn execute_admitted(
             let self_did = runtime
                 .self_ds_did()
                 .unwrap_or_else(|| "did:web:localhost".to_owned());
-            crate::chat_protocol::repository::invite_links::purge_invite_links_for_close(
-                &mut tx,
-                cid,
-                &self_did,
-                crate::sim_hooks::current_utc(),
-            )
-            .await
-            .map_err(|error| {
-                tracing::error!(
-                    ?error,
-                    conversation_id = %crate::crypto::redact_for_log(&cid.to_string()),
-                    "close invite-link O7 purge failed"
-                );
-                ChatFailure::storage(endpoint)
-            })?;
+            let notifications =
+                crate::chat_protocol::repository::invite_links::purge_invite_links_for_close(
+                    &mut tx,
+                    cid,
+                    &self_did,
+                    crate::sim_hooks::current_utc(),
+                )
+                .await
+                .map_err(|error| {
+                    tracing::error!(
+                        ?error,
+                        conversation_id = %crate::crypto::redact_for_log(&cid.to_string()),
+                        "close invite-link O7 purge failed"
+                    );
+                    ChatFailure::storage(endpoint)
+                })?;
+            invite_link_cancellations = Some((self_did, notifications));
             let wiped: bool =
                 sqlx::query_scalar("SELECT chat.wipe_closed_conversation_operational_rows($1)")
                     .bind(cid)
@@ -340,6 +343,18 @@ pub(super) async fn execute_admitted(
             }
         }
     }
+    // The close wipe removes old queued work for this conversation.
+    if let Some((self_did, notifications)) = &invite_link_cancellations {
+        crate::federation::group_relay::enqueue_join_request_events(
+            &mut tx,
+            self_did,
+            notifications,
+            None,
+            crate::sim_hooks::current_utc(),
+        )
+        .await
+        .map_err(|_| ChatFailure::storage(endpoint))?;
+    }
     tx.commit().await.map_err(|error| {
         tracing::error!(
             ?error,
@@ -348,6 +363,9 @@ pub(super) async fn execute_admitted(
         );
         ChatFailure::storage(endpoint)
     })?;
+    if let Some((self_did, notifications)) = invite_link_cancellations {
+        invite_links::dispatch_join_request_events(pool, runtime, &self_did, notifications, None);
+    }
     if let Some(fanout) = prepared_group_fanout {
         runtime.spawn_post_commit_group_entry_fanout(pool, fanout);
     }
