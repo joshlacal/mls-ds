@@ -15,12 +15,13 @@
 --   3. NEVER touch _sqlx_migrations or catbird-firehose witness_* tables.
 --   4. Delete STRICTLY rows in public.push_gateway_keys where:
 --        allowed_mls_service_did = 'did:web:chat.catbird.blue'
---   5. Enforces pre- and post-DELETE DO $$ ASSERT ... $$ guards inside a
---      REPEATABLE READ transaction verifying that ZERO inbound FKs/triggers exist on
---      push_gateway_keys and that EVERY other table in the entire database has an
---      identical row count before and after the DELETE.
+--   5. Enforces SET LOCAL plpgsql.check_asserts = on plus pre- and post-DELETE
+--      DO $$ ASSERT ... $$ guards inside a REPEATABLE READ transaction verifying that
+--      ZERO inbound FKs/triggers exist on push_gateway_keys and that EVERY other table
+--      in the entire database has an identical row count before and after the DELETE.
 --
--- SAFETY DEFAULT: Defaults to pq0010_commit=0 (ROLLBACK).
+-- SAFETY DEFAULT: Defaults to pq0010_commit=0 (READ ONLY preflight
+-- check + ROLLBACK — NEVER acquires write locks on live catbird_push_prod!).
 -- =============================================================================
 \set ON_ERROR_STOP on
 \if :{?pq0010_commit}
@@ -40,19 +41,20 @@
 \set allow_custom_mls_did 0
 \endif
 
+\if :pq0010_commit
 BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
 SET LOCAL lock_timeout = '5s';
+\else
+BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL lock_timeout = '2s';
+\endif
+SET LOCAL plpgsql.check_asserts = on;
 
 SELECT set_config('pq0010.expected_db', :'expected_db', true);
 SELECT set_config('pq0010.mls_service_did', :'mls_service_did', true);
 SELECT set_config('pq0010.allow_custom_mls_did', :'allow_custom_mls_did', true);
 
-CREATE TEMP TABLE _pq0010_nest_protected_pre (
-  bucket TEXT PRIMARY KEY,
-  row_count BIGINT NOT NULL
-) ON COMMIT DROP;
-
-DO $pq0010_nest_pre$
+DO $pq0010_nest_pre_guards$
 DECLARE
   v_expected_db TEXT := current_setting('pq0010.expected_db');
   v_mls_did TEXT := current_setting('pq0010.mls_service_did');
@@ -68,7 +70,6 @@ DECLARE
     'chat_mute_sync_generations'
   ];
   v_tbl_name TEXT;
-  v_rec RECORD;
   v_cnt BIGINT;
 BEGIN
   ASSERT current_database() = v_expected_db,
@@ -116,7 +117,21 @@ BEGIN
      AND ev_type <> '1';
   ASSERT v_cnt = 0,
     format('CRITICAL SESSION GUARD: Found %s rewrite rule(s) on public.push_gateway_keys; refusing to run', v_cnt);
+END
+$pq0010_nest_pre_guards$;
 
+\if :pq0010_commit
+CREATE TEMP TABLE _pq0010_nest_protected_pre (
+  bucket TEXT PRIMARY KEY,
+  row_count BIGINT NOT NULL
+) ON COMMIT DROP;
+
+DO $pq0010_nest_snapshot$
+DECLARE
+  v_mls_did TEXT := current_setting('pq0010.mls_service_did');
+  v_rec RECORD;
+  v_cnt BIGINT;
+BEGIN
   -- Guard 4: Snapshot EVERY non-system table in the database outside public.push_gateway_keys
   -- (including any session/oauth/token table if one ever exists) so post-check proves 0 mutations.
   FOR v_rec IN
@@ -150,7 +165,7 @@ BEGIN
    WHERE allowed_mls_service_did = v_mls_did;
   INSERT INTO _pq0010_nest_protected_pre VALUES ('target:push_gateway_keys_mls', v_cnt);
 END
-$pq0010_nest_pre$;
+$pq0010_nest_snapshot$;
 
 -- Scoped cleanup: ONLY MLS push gateway keys bound to the target MLS delivery service.
 DELETE FROM public.push_gateway_keys
@@ -227,8 +242,29 @@ SELECT 'protected_chat_mute_sync_generations', count(*) FROM public.chat_mute_sy
 UNION ALL
 SELECT 'protected_sqlx_migrations', count(*) FROM public._sqlx_migrations;
 
-\if :pq0010_commit
 COMMIT;
 \else
+SELECT 'dry_run_read_only_push_gateway_keys_mls_would_delete' AS check_name, count(*) AS row_count
+  FROM public.push_gateway_keys
+ WHERE allowed_mls_service_did = current_setting('pq0010.mls_service_did')
+UNION ALL
+SELECT 'dry_run_read_only_push_gateway_keys_other_preserved', count(*)
+  FROM public.push_gateway_keys
+ WHERE allowed_mls_service_did IS DISTINCT FROM current_setting('pq0010.mls_service_did')
+UNION ALL
+SELECT 'dry_run_read_only_protected_push_accounts', count(*) FROM public.push_accounts
+UNION ALL
+SELECT 'dry_run_read_only_protected_user_devices', count(*) FROM public.user_devices
+UNION ALL
+SELECT 'dry_run_read_only_protected_chat_muted_convos', count(*) FROM public.chat_muted_convos
+UNION ALL
+SELECT 'dry_run_read_only_protected_chat_notified_watermarks', count(*) FROM public.chat_notified_watermarks
+UNION ALL
+SELECT 'dry_run_read_only_protected_chat_poll_state', count(*) FROM public.chat_poll_state
+UNION ALL
+SELECT 'dry_run_read_only_protected_chat_mute_sync_generations', count(*) FROM public.chat_mute_sync_generations
+UNION ALL
+SELECT 'dry_run_read_only_protected_sqlx_migrations', count(*) FROM public._sqlx_migrations;
+
 ROLLBACK;
 \endif

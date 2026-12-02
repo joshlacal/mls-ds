@@ -5,11 +5,11 @@ Catbird Chat is cutting over from the interim OpenMLS 0.9 post-quantum cipher su
 ## Non-Negotiable Safety Invariants
 
 1. **Zero Catbird `nest` user sessions wiped or invalidated**:
-   - Active Catbird user OAuth sessions, refresh tokens, and DPoP keys live in **Valkey DB `1`** (`valkey-server.service`, `catbird:v2:session:*` and `catbird:v3:ps:*`). `run_pq0010_cutover.py` uses a strict read-only + `BGSAVE` command allowlist (`PING`, `DBSIZE`, `SCAN`, `INFO`, `BGSAVE`, `LASTSAVE`), refuses to run if `valkey-server.service` or `catbird-nest-prod.service` is not `active`, and enforces `post_count >= pre_count` before and after cutover.
+   - Active Catbird user OAuth sessions, refresh tokens, and DPoP keys live in **Valkey DB `1`** (`valkey-server.service`, `catbird:v2:session:*` and `catbird:v3:ps:*`). `run_pq0010_cutover.py` uses a strict read-only + `BGSAVE` command allowlist (`PING`, `DBSIZE`, `SCAN`, `INFO`, `BGSAVE`, `LASTSAVE`), refuses to run if `valkey-server.service` or `catbird-nest-prod.service` is not `active`, and compares pre/post counts and checks that observed session keys still exist. Session key names stay in memory. Nest remains active during the observations, so normal session churn can fail the gate and a passing receipt cannot prove that no intermediate churn occurred.
    - Bluesky DM (`chat.bsky.convo`) notification tables in `catbird_push_prod` (`chat_muted_convos`, `chat_notified_watermarks`, `chat_poll_state`, `chat_mute_sync_generations`) and social push / account tables (`push_accounts`, `user_devices`, `push_preferences`, `notification_preferences`, `activity_subscriptions`, `push_event_*`, `witness_*`, `_sqlx_migrations`) are **never** modified. `03-nest-push-clean-slate-wipe.sql` runs inside `REPEATABLE READ` and `ASSERT`s identical pre/post row counts on every table in `catbird_push_prod` outside `public.push_gateway_keys`.
    - Standalone Circle AppView `oauth_sessions` in `circle_appview` are also preserved (`post_count == pre_count`).
 2. **Dry-run `ROLLBACK` by default**:
-   - Every `.sql` script defaults to `pq0010_commit = 0` (`ROLLBACK`) if invoked standalone without `-v pq0010_commit=1`.
+   - The four change scripts default to read-only preflight (`pq0010_commit = 0`) and roll back. They take ordinary PostgreSQL read locks with a bounded timeout and skip migration DDL and wipe statements. The post-cutover assertion script is always read-only.
    - `run-pq0010-cutover.sh` defaults to `--dry-run` (`ROLLBACK`). Committing requires `--execute-pq0010-cutover --backup-dir <dir>`.
 
 ## Inventory & Five Audit Fixes Included
@@ -26,7 +26,7 @@ Catbird Chat is cutting over from the interim OpenMLS 0.9 post-quantum cipher su
 
 ## Production Usage on `netcup`
 
-### 1. Read-Only / Transactional `ROLLBACK` Dry-Run (Safe Anytime)
+### 1. Read-Only Preflight
 ```bash
 sudo ./scripts/pq0010-cutover/run-pq0010-cutover.sh --dry-run
 ```
@@ -54,6 +54,14 @@ sudo ./scripts/pq0010-cutover/run-pq0010-cutover.sh \
 # 3. Clear test accounts' Swan / PDS Circle & Labyrinth Spaces + mailboxKeys before restarting circle-appview,
 #    then deploy Phase 2 mls-ds (0x0010) via catbird-deploy and start catbird-circle-appview.
 ```
+
+## Partial Cutover Recovery
+
+The runner completes read-only preflight on all three databases before committing any change. The databases commit independently. The backup directory contains an append-only `cutover-progress.jsonl`, which records each step before submission and again after PostgreSQL returns success. If a step has only a `started` record, inspect that database to determine whether it committed. A timeout or interruption can occur after the database commits and before the completion record is written.
+
+Keep MLS and Circle writers stopped if the cutover is interrupted. Preserve the original backup directory and inspect the journal and the read-only verification results before deciding whether to restore. Never use a fresh backup directory to retry blindly. A fresh backup of a partially changed database would not recover its original state. Avoid restoring the live Nest database or Valkey as part of recovering the MLS and Circle databases.
+
+The runner writes `cutover-receipt.json` only after verification succeeds. A dry run can write a separate `dry-run-receipt.json` and leaves the execution receipts untouched. The Space inventory expects the `space` field from `listSpaces` and lists write-only entries separately when `spaceRev` is absent.
 
 ## Emergency Database Rollback Notes
 

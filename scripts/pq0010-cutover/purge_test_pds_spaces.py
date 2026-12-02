@@ -275,12 +275,15 @@ def list_authenticated_target_spaces(
         if status != 200:
             raise RuntimeError(f"com.atproto.space.listSpaces failed with HTTP {status}: {data.get('error')}")
         for item in data.get("spaces", []):
-            uri = str(item.get("uri") or item.get("spaceUri") or "")
-            if not uri:
-                continue
+            uri = item.get("space")
+            if not isinstance(uri, str) or not uri:
+                raise RuntimeError("listSpaces returned a view without its required space field")
+            # Only the authority sees spaceRev. A writer's repoRev grants no right to delete.
+            space_rev = item.get("spaceRev")
+            is_authority = isinstance(space_rev, str) and bool(space_rev)
             if not is_target_catbird_space_uri(uri):
                 ignored.append(uri)
-            elif is_authorized_target_space_for_did(
+            elif is_authority and is_authorized_target_space_for_did(
                 uri,
                 expected_did=expected_did,
                 allowed_dids=allowed_dids,
@@ -396,7 +399,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     bearer=bearer,
                     payload={"space": s_uri},
                 )
-                if st not in (200, 204):
+                if st not in (200, 204) and not (st in (400, 404) and body.get("error") == "SpaceNotFound"):
                     raise RuntimeError(f"deleteSpace({s_uri}) failed with HTTP {st}: {body.get('error')}")
                 deleted_spaces.append(s_uri)
 

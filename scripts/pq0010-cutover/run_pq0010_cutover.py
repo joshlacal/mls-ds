@@ -258,7 +258,7 @@ class ValkeyInspector:
             raise CutoverError(f"Valkey command {args[0]} failed: {(cp.stderr or cp.stdout).strip()}")
         return cp.stdout.strip()
 
-    def scan_count(self, pattern: str) -> int:
+    def scan_keys(self, pattern: str) -> set[str]:
         cursor = "0"
         seen: set[str] = set()
         while True:
@@ -271,9 +271,12 @@ class ValkeyInspector:
                     seen.add(k)
             if cursor == "0":
                 break
-        return len(seen)
+        return seen
 
-    def snapshot_counts(self) -> dict[str, int]:
+    def scan_count(self, pattern: str) -> int:
+        return len(self.scan_keys(pattern))
+
+    def snapshot(self) -> tuple[dict[str, int], dict[str, set[str]]]:
         pong = self._run("PING")
         if pong != "PONG":
             raise CutoverError(f"Unexpected Valkey PING reply: {pong!r}")
@@ -283,14 +286,17 @@ class ValkeyInspector:
             raise CutoverError(f"Could not parse Valkey DBSIZE reply: {dbsize_raw!r}")
         dbsize = int(m.group(1))
         p = self.key_prefix
-        session = self.scan_count(f"{p}session:*")
+        protected_keys = {
+            "session": self.scan_keys(f"{p}session:*"),
+            "v3_ps": self.scan_keys(f"{self.v3_prefix}ps:*"),
+        }
+        session = len(protected_keys["session"])
         session_index = self.scan_count(f"{p}session_index:*")
         session_fp_index = self.scan_count(f"{p}session_fp_index:*")
         did_index = self.scan_count(f"{p}did_index:*")
         upgrade_retired = self.scan_count(f"{p}upgrade_retired:*")
         push_device_session = self.scan_count(f"{p}push_device_session:*")
         push_session_devices = self.scan_count(f"{p}push_session_devices:*")
-        v3_ps = self.scan_count(f"{self.v3_prefix}ps:*")
         return {
             "dbsize": dbsize,
             "session": session,
@@ -301,8 +307,8 @@ class ValkeyInspector:
             "active_plus_retired": session + upgrade_retired,
             "push_device_session": push_device_session,
             "push_session_devices": push_session_devices,
-            "v3_ps": v3_ps,
-        }
+            "v3_ps": len(protected_keys["v3_ps"]),
+        }, protected_keys
 
     def trigger_bgsave_and_wait(self, timeout_secs: int = 30) -> dict[str, Any]:
         before_save = int(re.findall(r"\d+", self._run("LASTSAVE"))[-1])
@@ -456,7 +462,7 @@ def assert_session_invariants(
     else:
         if post_nest["push_gateway_keys_mls"] != pre_nest["push_gateway_keys_mls"]:
             raise CutoverError(
-                f"Dry-run unexpectedly changed push_gateway_keys_mls: "
+                f"MLS push key count changed during the read-only observation: "
                 f"pre={pre_nest['push_gateway_keys_mls']}, post={post_nest['push_gateway_keys_mls']}"
             )
 
@@ -471,7 +477,7 @@ def assert_session_invariants(
     if is_commit and post_circle["circles"] != 0:
         raise CutoverError(f"Expected 0 circles after cutover commit, found {post_circle['circles']}")
     if not is_commit and post_circle["circles"] != pre_circle["circles"]:
-        raise CutoverError("Dry-run unexpectedly changed circle_appview.circles")
+        raise CutoverError("Circle count changed during the read-only observation")
 
     # 3. Valkey DB 1 Catbird user sessions MUST satisfy post >= pre.
     if pre_valkey is not None and post_valkey is not None:
@@ -482,7 +488,9 @@ def assert_session_invariants(
             )
         retired_delta = max(0, post_valkey["upgrade_retired"] - pre_valkey["upgrade_retired"])
         allowed_drop = retired_delta if allow_logout_tombstones else 0
-        for key in ("session", "session_index", "session_fp_index", "v3_ps"):
+        if post_valkey["v3_ps"] < pre_valkey["v3_ps"]:
+            raise CutoverError("CRITICAL VALKEY SESSION LOSS on v3_ps")
+        for key in ("session", "session_index", "session_fp_index"):
             if post_valkey[key] < pre_valkey[key] - allowed_drop:
                 raise CutoverError(
                     f"CRITICAL VALKEY SESSION LOSS on {key}: pre={pre_valkey[key]}, post={post_valkey[key]} "
@@ -495,6 +503,15 @@ def assert_session_invariants(
                         f"CRITICAL VALKEY SESSION INDEX LOSS on {key}: "
                         f"pre={pre_valkey[key]}, post={post_valkey[key]}"
                     )
+
+
+def record_progress(journal: Path, step: str, state: str, *, create: bool = False) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_EXCL if create else os.O_APPEND)
+    fd = os.open(journal, flags, 0o600)
+    with os.fdopen(fd, "a") as file:
+        file.write(json.dumps({"at": utc_iso(), "step": step, "state": state}) + "\n")
+        file.flush()
+        os.fsync(file.fileno())
 
 
 def stage_world_readable_sql_tree() -> tempfile.TemporaryDirectory[str]:
@@ -652,11 +669,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             required_active_units=("valkey-server.service", "catbird-nest-prod.service"),
         )
 
-    backup_Hashes: dict[str, str] = {}
+    backup_hashes: dict[str, str] = {}
     valkey_bgsave: Optional[dict[str, Any]] = None
+    journal: Optional[Path] = None
     if args.backup_dir is not None:
-        args.backup_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(args.backup_dir, 0o700)
+        args.backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not args.backup_dir.is_dir() or args.backup_dir.stat().st_mode & 0o077:
+            raise CutoverError("Receipt directory must be private (mode 0700)")
         if is_commit:
             existing_artifacts = [
                 p.name
@@ -666,6 +685,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                     args.backup_dir / "catbird_push_prod.dump",
                     args.backup_dir / "catbird_push_prod_push_gateway_keys.dump",
                     args.backup_dir / "cutover-receipt.json",
+                    args.backup_dir / "cutover-progress.jsonl",
+                    args.backup_dir / "pre-cutover-inventory.json",
+                    args.backup_dir / "pre-nest-sessions.json",
+                    args.backup_dir / "post-nest-sessions.json",
                 )
                 if p.exists()
             ]
@@ -677,12 +700,17 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if is_commit:
         assert args.backup_dir is not None
+        journal = args.backup_dir / "cutover-progress.jsonl"
+        try:
+            record_progress(journal, "backup", "started", create=True)
+        except FileExistsError as exc:
+            raise CutoverError(f"Cutover already started in {args.backup_dir}") from exc
         if valkey is not None:
             valkey_bgsave = valkey.trigger_bgsave_and_wait()
-        backup_Hashes["catbird_mls.dump"] = mls_pg.pg_dump_custom(args.backup_dir / "catbird_mls.dump")
-        backup_Hashes["circle_appview.dump"] = circle_pg.pg_dump_custom(args.backup_dir / "circle_appview.dump")
-        backup_Hashes["catbird_push_prod.dump"] = nest_pg.pg_dump_custom(args.backup_dir / "catbird_push_prod.dump")
-        backup_Hashes["catbird_push_prod_push_gateway_keys.dump"] = nest_pg.pg_dump_custom(
+        backup_hashes["catbird_mls.dump"] = mls_pg.pg_dump_custom(args.backup_dir / "catbird_mls.dump")
+        backup_hashes["circle_appview.dump"] = circle_pg.pg_dump_custom(args.backup_dir / "circle_appview.dump")
+        backup_hashes["catbird_push_prod.dump"] = nest_pg.pg_dump_custom(args.backup_dir / "catbird_push_prod.dump")
+        backup_hashes["catbird_push_prod_push_gateway_keys.dump"] = nest_pg.pg_dump_custom(
             args.backup_dir / "catbird_push_prod_push_gateway_keys.dump",
             table="public.push_gateway_keys",
         )
@@ -694,12 +722,14 @@ def main(argv: Optional[list[str]] = None) -> int:
             args.backup_dir / "pre-cutover-inventory.json",
         )
 
-    pre_valkey = valkey.snapshot_counts() if valkey is not None else None
+        record_progress(journal, "backup", "completed")
+
     pre_nest = snapshot_nest_postgres(nest_pg, args.mls_service_did)
     pre_circle = snapshot_circle_postgres(circle_pg)
     pre_mls = snapshot_mls_postgres(mls_pg)
+    pre_valkey, pre_session_keys = valkey.snapshot() if valkey is not None else (None, {})
 
-    if args.backup_dir is not None:
+    if journal is not None:
         pre_path = args.backup_dir / "pre-nest-sessions.json"
         pre_path.write_text(
             json.dumps(
@@ -718,40 +748,47 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         os.chmod(pre_path, 0o600)
 
-    commit_flag = "1" if is_commit else "0"
     allow_unboot = "1" if args.allow_unbootstrapped else "0"
     allow_custom_did = "1" if args.allow_custom_mls_did else "0"
+    steps = (
+        ("migration", mls_pg, {}),
+        ("mls_wipe", mls_pg, {"allow_unbootstrapped": allow_unboot}),
+        ("circle_wipe", circle_pg, {}),
+        (
+            "nest_wipe",
+            nest_pg,
+            {"mls_service_did": args.mls_service_did, "allow_custom_mls_did": allow_custom_did},
+        ),
+    )
 
     with stage_world_readable_sql_tree() as tmp_root_str:
         staged_cut_dir = Path(tmp_root_str) / "scripts" / "pq0010-cutover"
-        mls_pg.run_sql_file(staged_cut_dir / "00-apply-pq0010-migration.sql", {"pq0010_commit": commit_flag})
-        mls_pg.run_sql_file(
-            staged_cut_dir / "01-mlsds-clean-slate-wipe.sql",
-            {"pq0010_commit": commit_flag, "allow_unbootstrapped": allow_unboot},
-        )
-        circle_pg.run_sql_file(staged_cut_dir / "02-circle-appview-clean-slate-wipe.sql", {"pq0010_commit": commit_flag})
-        nest_pg.run_sql_file(
-            staged_cut_dir / "03-nest-push-clean-slate-wipe.sql",
-            {
-                "pq0010_commit": commit_flag,
-                "mls_service_did": args.mls_service_did,
-                "allow_custom_mls_did": allow_custom_did,
-            },
-        )
-        if is_commit:
+        # Validate every target before allowing the first commit.
+        for step, db, variables in steps:
+            db.run_sql_file(staged_cut_dir / SQL_FILES[step].name, {"pq0010_commit": "0", **variables})
+        if journal is not None:
+            for step, db, variables in steps:
+                record_progress(journal, step, "started")
+                db.run_sql_file(staged_cut_dir / SQL_FILES[step].name, {"pq0010_commit": "1", **variables})
+                record_progress(journal, step, "completed")
             mls_pg.run_sql_file(
-                staged_cut_dir / "04-assert-pq0010-post-cutover.sql",
-                {"allow_unbootstrapped": allow_unboot},
+                staged_cut_dir / SQL_FILES["post_assert"].name, {"allow_unbootstrapped": allow_unboot}
             )
 
-    post_valkey = valkey.snapshot_counts() if valkey is not None else None
     post_nest = snapshot_nest_postgres(nest_pg, args.mls_service_did)
     post_circle = snapshot_circle_postgres(circle_pg)
     post_mls = snapshot_mls_postgres(mls_pg)
+    post_valkey, post_session_keys = valkey.snapshot() if valkey is not None else (None, {})
+    # Counts alone can hide a missing session behind a newly created session.
+    # Never serialize key names. The legacy v2 tombstone override remains count-based.
+    for scope, previous_keys in pre_session_keys.items():
+        missing_count = len(previous_keys - post_session_keys[scope])
+        if missing_count and (scope == "v3_ps" or not args.allow_explicit_logout_tombstones):
+            raise CutoverError(f"CRITICAL VALKEY SESSION LOSS on {scope}: {missing_count} session key(s) missing")
 
     if not is_commit:
         if post_mls != pre_mls:
-            raise CutoverError(f"Dry-run unexpectedly mutated mls-ds state: pre={pre_mls}, post={post_mls}")
+            raise CutoverError(f"MLS state changed during the read-only observation: pre={pre_mls}, post={post_mls}")
 
     assert_session_invariants(
         pre_valkey,
@@ -776,7 +813,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         },
         "systemd_states": systemd_states,
         "valkey_bgsave": valkey_bgsave,
-        "backup_sha256": backup_Hashes,
+        "backup_sha256": backup_hashes,
         "valkey_pre": pre_valkey,
         "valkey_post": post_valkey,
         "nest_pre": pre_nest,
@@ -787,7 +824,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         "mls_post": post_mls,
     }
 
-    if args.backup_dir is not None:
+    if journal is not None:
+        record_progress(journal, "verification", "completed")
         post_path = args.backup_dir / "post-nest-sessions.json"
         post_path.write_text(
             json.dumps(
@@ -806,8 +844,18 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         os.chmod(post_path, 0o600)
         receipt_path = args.backup_dir / "cutover-receipt.json"
-        receipt_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-        os.chmod(receipt_path, 0o600)
+        fd, temp_path = tempfile.mkstemp(prefix=".cutover-receipt-", dir=args.backup_dir)
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            file.write(json.dumps(summary, indent=2) + "\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp_path, receipt_path)
+    elif args.backup_dir is not None:
+        # Refuse to overwrite even a previous dry-run report.
+        report_path = args.backup_dir / "dry-run-receipt.json"
+        fd = os.open(report_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            file.write(json.dumps(summary, indent=2) + "\n")
 
     print(json.dumps(summary, indent=2))
     return 0

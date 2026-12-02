@@ -30,6 +30,8 @@
 \endif
 
 BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL lock_timeout = '2s';
+SET LOCAL plpgsql.check_asserts = on;
 
 SELECT set_config('pq0010.expected_db', :'expected_db', true);
 SELECT set_config('pq0010.allow_unbootstrapped', :'allow_unbootstrapped', true);

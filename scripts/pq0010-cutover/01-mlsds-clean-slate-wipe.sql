@@ -14,14 +14,15 @@
 --   * chat.service_auth_admissions (JTI replay guard)
 --   * moderation.account_labels
 --
--- Clears:
+-- Clears (ONLY when -v pq0010_commit=1):
 --   * All 94 semantic chat.* tables & all 6 labyrinth.* tables (RESTART IDENTITY)
 --   * Standalone sequence chat.relationship_projection_revision_seq (Audit Gap 2)
 --   * chat.direct_request_budget pending_bytes / retained_bytes -> 0 (Audit Gap 1)
 --   * Lowercase UUIDv4 Clean Chat rows in public.{federation_outbox,outbound_queue,
 --     federation_sync_state} (Audit Gap 3)
 --
--- SAFETY DEFAULT: Defaults to pq0010_commit=0 (ROLLBACK).
+-- SAFETY DEFAULT: Defaults to pq0010_commit=0 (READ ONLY preflight
+-- check + ROLLBACK — NEVER acquires ACCESS EXCLUSIVE TRUNCATE locks on live chat!).
 -- =============================================================================
 \set ON_ERROR_STOP on
 \if :{?pq0010_commit}
@@ -37,27 +38,27 @@
 \set allow_unbootstrapped 0
 \endif
 
+\if :pq0010_commit
 BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
 SET LOCAL lock_timeout = '5s';
+\else
+BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL lock_timeout = '2s';
+\endif
+SET LOCAL plpgsql.check_asserts = on;
 
 SELECT set_config('pq0010.expected_db', :'expected_db', true);
 SELECT set_config('pq0010.allow_unbootstrapped', :'allow_unbootstrapped', true);
 
-CREATE TEMP TABLE _pq0010_mls_kept_pre (
-  bucket TEXT PRIMARY KEY,
-  row_count BIGINT NOT NULL
-) ON COMMIT DROP;
-
-DO $pq0010_mls_pre$
+DO $pq0010_mls_pre_guards$
 DECLARE
   v_expected_db TEXT := current_setting('pq0010.expected_db');
   v_allow_unbootstrapped BOOLEAN := current_setting('pq0010.allow_unbootstrapped') IN ('1', 'true', 'on', 'yes');
-  v_uuid_pattern CONSTANT TEXT := '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$';
   v_retention_rows BIGINT;
   v_retained_floor BIGINT;
   v_updated_at TIMESTAMPTZ;
-  v_tbl RECORD;
-  v_cnt BIGINT;
+  v_chat_tables BIGINT;
+  v_lab_tables BIGINT;
 BEGIN
   ASSERT current_database() = v_expected_db,
     format('Refusing to run 01-mlsds-clean-slate-wipe.sql on database %I (expected %I)', current_database(), v_expected_db);
@@ -69,6 +70,21 @@ BEGIN
      AND to_regclass('public.oauth_sessions') IS NULL
      AND to_regclass('public.circles') IS NULL,
     'CRITICAL GUARD: Refusing to run mls-ds wipe because session/push/circle tables exist in target database';
+
+  SELECT count(*) INTO v_chat_tables
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = 'chat' AND c.relkind IN ('r', 'p') AND NOT c.relispartition;
+  ASSERT v_chat_tables = 100,
+    format('Expected 100 chat tables in catbird_mls, found %s', v_chat_tables);
+
+  SELECT count(*) INTO v_lab_tables
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = 'labyrinth' AND c.relkind IN ('r', 'p') AND NOT c.relispartition;
+  ASSERT v_lab_tables = 6,
+    format('Expected 6 labyrinth tables in catbird_mls, found %s', v_lab_tables);
+
+  ASSERT to_regclass('chat.relationship_projection_revision_seq') IS NOT NULL,
+    'Expected standalone sequence chat.relationship_projection_revision_seq';
 
   -- Audit Gap 2 pre-check: chat.event_retention has monotonic + immutability triggers;
   -- assert_clean_chat_empty.sql requires retained_floor = 0.
@@ -89,7 +105,21 @@ BEGIN
   ELSE
     RAISE EXCEPTION 'Pre-check failed: chat.event_retention has % rows (expected singleton)', v_retention_rows;
   END IF;
+END
+$pq0010_mls_pre_guards$;
 
+\if :pq0010_commit
+CREATE TEMP TABLE _pq0010_mls_kept_pre (
+  bucket TEXT PRIMARY KEY,
+  row_count BIGINT NOT NULL
+) ON COMMIT DROP;
+
+DO $pq0010_mls_snapshot$
+DECLARE
+  v_uuid_pattern CONSTANT TEXT := '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$';
+  v_tbl RECORD;
+  v_cnt BIGINT;
+BEGIN
   -- Snapshot kept tables so post-wipe assertions prove 0 rows lost in kept tables.
   FOR v_tbl IN
     SELECT schemaname, tablename
@@ -125,7 +155,7 @@ BEGIN
   SELECT count(*) INTO v_cnt FROM public.federation_sync_state WHERE convo_id !~ v_uuid_pattern;
   INSERT INTO _pq0010_mls_kept_pre VALUES ('public.federation_sync_state_non_uuidv4', v_cnt);
 END
-$pq0010_mls_pre$;
+$pq0010_mls_snapshot$;
 
 -- Audit Gap 2: TRUNCATE ... RESTART IDENTITY resets owned sequences
 -- (chat.events_event_position_seq and labyrinth.recovery_share_events_id_seq).
@@ -352,8 +382,15 @@ UNION ALL SELECT 'chat.service_auth_admissions_kept', count(*) FROM chat.service
 UNION ALL SELECT 'chat.direct_request_budget_pending_bytes', COALESCE((SELECT pending_bytes FROM chat.direct_request_budget WHERE singleton = TRUE), 0)
 UNION ALL SELECT 'chat.direct_request_budget_retained_bytes', COALESCE((SELECT retained_bytes FROM chat.direct_request_budget WHERE singleton = TRUE), 0);
 
-\if :pq0010_commit
 COMMIT;
 \else
+SELECT 'dry_run_read_only_chat_devices_would_wipe' AS check_name, count(*) AS val FROM chat.devices
+UNION ALL SELECT 'dry_run_read_only_chat_conversations_would_wipe', count(*) FROM chat.conversations
+UNION ALL SELECT 'dry_run_read_only_chat_key_packages_would_wipe', count(*) FROM chat.key_packages
+UNION ALL SELECT 'dry_run_read_only_labyrinth_epoch_heads_would_wipe', count(*) FROM labyrinth.epoch_heads
+UNION ALL SELECT 'dry_run_read_only_direct_request_receipt_keys_kept', count(*) FROM chat.direct_request_receipt_keys
+UNION ALL SELECT 'dry_run_read_only_service_auth_admissions_kept', count(*) FROM chat.service_auth_admissions
+UNION ALL SELECT 'dry_run_read_only_budget_retained_bytes_would_zero', COALESCE((SELECT retained_bytes FROM chat.direct_request_budget WHERE singleton = TRUE), 0);
+
 ROLLBACK;
 \endif

@@ -559,6 +559,8 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             self.assertIn(r"\set ON_ERROR_STOP on", text, sql_file.name)
             self.assertIn("REPEATABLE READ", text, sql_file.name)
             self.assertIn("ROLLBACK;", text, sql_file.name)
+            self.assertIn("SET LOCAL plpgsql.check_asserts = on;", text, sql_file.name)
+            self.assertIn("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;", text, sql_file.name)
             if sql_file.name != "04-assert-pq0010-post-cutover.sql":
                 self.assertIn(r"\set pq0010_commit 0", text, sql_file.name)
             else:
@@ -597,6 +599,7 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
         *args,
         systemd_map=None,
         post_session_drop=False,
+        post_session_replacement=False,
         post_v3_drop=False,
         post_dm_drop=False,
     ):
@@ -622,6 +625,7 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
                         "nest_queries": 0,
                         "systemd": systemd_map,
                         "post_session_drop": post_session_drop,
+                        "post_session_replacement": post_session_replacement,
                         "post_v3_drop": post_v3_drop,
                         "post_dm_drop": post_dm_drop,
                     }
@@ -757,7 +761,11 @@ elif cmd == "SCAN":
         n = 21
     print("0")
     for i in range(n):
-        print(f"k{{i}}")
+        replaced = (
+            pat.endswith(":session:*") and state["post_session_replacement"]
+            and state["valkey_scans"] > 1 and i == 0
+        )
+        print("replacement-session-key" if replaced else f"k{{i}}")
 """
             stub_systemctl = f"""#!{shutil.which('python3')}
 import json, sys
@@ -814,6 +822,13 @@ sys.exit(0 if st == "active" else 3)
         self.assertNotIn("pq0010_commit=1", calls)
         self.assertNotIn("pg_dump", calls)
         self.assertNotIn(SECRET, cp.stdout + cp.stderr + calls)
+
+    def test_dry_run_detects_a_session_replaced_without_a_count_drop(self):
+        cp, calls, _ = self._run_cutover_with_stubs(post_session_replacement=True)
+        self.assertNotEqual(cp.returncode, 0)
+        self.assertIn("CRITICAL VALKEY SESSION LOSS on session", cp.stderr)
+        self.assertNotIn("pq0010_commit=1", calls)
+        self.assertNotIn("replacement-session-key", cp.stdout + cp.stderr)
 
     def test_runner_refuses_execute_without_backup_dir_or_with_active_writers(self):
         cp_no_bak, calls_no_bak, _ = self._run_cutover_with_stubs("--execute-pq0010-cutover")
@@ -982,23 +997,15 @@ sys.exit(0 if st == "active" else 3)
                 if parsed.path == "/xrpc/com.atproto.space.listSpaces":
                     if not self._auth_did():
                         return self._send(401, {"error": "Unauthorized"})
-                    return self._send(200, {"spaces": [{"uri": u} for u in server_state["spaces"]]})
+                    return self._send(200, {"spaces": [
+                        {"space": u, "repoRev": "3lw6wr2k7xk2l", **(
+                            {"spaceRev": "3lw6wr2k7xk2l"}
+                            if "did:web:chat.catbird.blue" not in u else {}
+                        )}
+                        for u in server_state["spaces"]
+                    ]})
                 if parsed.path == "/xrpc/com.atproto.repo.listRecords":
                     return self._send(200, {"records": [{"uri": u} for u in server_state["records"]]})
-                return self._send(404, {"error": "NotFound"})
-
-            def do_POST(self):
-                parsed = urllib.parse.urlparse(self.path)
-                length = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(length).decode("utf-8"))
-                server_state["requests"].append(("POST", parsed.path, body))
-                if parsed.path == "/xrpc/com.atproto.space.deleteSpace":
-                    server_state["spaces"] = [u for u in server_state["spaces"] if u != body["space"]]
-                    return self._send(200, {})
-                if parsed.path == "/xrpc/com.atproto.repo.deleteRecord":
-                    target_uri = f"at://{body['repo']}/{body['collection']}/{body['rkey']}"
-                    server_state["records"] = [u for u in server_state["records"] if u != target_uri]
-                    return self._send(200, {})
                 return self._send(404, {"error": "NotFound"})
 
         httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -1012,14 +1019,14 @@ sys.exit(0 if st == "active" else 3)
                 "NO_PROXY": "127.0.0.1,localhost",
                 "no_proxy": "127.0.0.1,localhost",
             }
-            # 1. Mismatched production bearer MUST fail closed before listSpaces or deleteSpace!
+            # A mismatched bearer must fail before the helper lists any Spaces.
             env_mismatch = {**base_test_env, "TEST_BEARER": "tok-prod"}
             cp_bad = subprocess.run(
                 [
                     sys.executable,
                     "-B",
                     str(self.purge_py),
-                    "--execute",
+                    "--dry-run",
                     "--allow-did",
                     test_did,
                     "--did",
@@ -1039,8 +1046,7 @@ sys.exit(0 if st == "active" else 3)
             self.assertEqual(server_state["requests"], [("GET", "/auth/session")])
 
             # 2. Direct PDS fallback (/auth/session -> 404 -> getSession -> 200) + authority guard:
-            #    Deletes ONLY test_did's Spaces + shared chat.catbird.blue conversation Space + mailboxKeys,
-            #    leaving prod_did's Circle Space and app.bulleted.space untouched!
+            #    Targets only the authenticated account's authority views and mailbox keys.
             server_state["requests"].clear()
             server_state["session_mode"] = "pds"
             env_ok = {**base_test_env, "TEST_BEARER": "tok-test"}
@@ -1049,7 +1055,7 @@ sys.exit(0 if st == "active" else 3)
                     sys.executable,
                     "-B",
                     str(self.purge_py),
-                    "--execute",
+                    "--dry-run",
                     "--allow-did",
                     test_did,
                     "--did",
@@ -1068,33 +1074,29 @@ sys.exit(0 if st == "active" else 3)
             res = json.loads(cp_ok.stdout)["xrpc_result"]
             self.assertEqual(res["verified_bearer_did"], test_did)
             self.assertEqual(
-                res["deleted_spaces"],
+                res["target_spaces_found"],
                 sorted(
                     [
                         f"at-space://{test_did}/blue.catbird.circle/3ktestcircle",
                         f"at-space://{test_did}/blue.catbird.labyrinth.mailbox/self",
-                        "at:space/did:web:chat.catbird.blue/blue.catbird.labyrinth.conversation/conv-1",
                     ]
                 ),
             )
             self.assertEqual(
                 res["skipped_unowned_catbird_spaces"],
-                [f"at-space://{prod_did}/blue.catbird.circle/3kprodcircle"],
+                sorted([
+                    f"at-space://{prod_did}/blue.catbird.circle/3kprodcircle",
+                    "at:space/did:web:chat.catbird.blue/blue.catbird.labyrinth.conversation/conv-1",
+                ]),
             )
             self.assertEqual(
                 res["ignored_non_catbird_spaces"],
                 [f"at:space/{test_did}/app.bulleted.space/self"],
             )
-            self.assertEqual(res["deleted_mailbox_keys_rkeys"], ["self"])
-            self.assertEqual(
-                sorted(server_state["spaces"]),
-                sorted(
-                    [
-                        f"at-space://{prod_did}/blue.catbird.circle/3kprodcircle",
-                        f"at:space/{test_did}/app.bulleted.space/self",
-                    ]
-                ),
-            )
+            self.assertEqual(res["mailbox_keys_rkeys_found"], ["self"])
+            self.assertEqual(res["deleted_spaces"], [])
+            self.assertEqual(res["deleted_mailbox_keys_rkeys"], [])
+            self.assertTrue(all(method == "GET" for method, *_ in server_state["requests"]))
         finally:
             httpd.shutdown()
             httpd.server_close()

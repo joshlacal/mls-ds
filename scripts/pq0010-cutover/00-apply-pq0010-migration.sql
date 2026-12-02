@@ -7,7 +7,8 @@
 -- public._sqlx_migrations so both assert_clean_chat_empty.sql and catbird-deploy's
 -- migration_gate (20261201000001 >= 20261201000001) pass cleanly.
 --
--- SAFETY DEFAULT: Defaults to pq0010_commit=0 (ROLLBACK). Invoke via psql -f:
+-- SAFETY DEFAULT: Defaults to pq0010_commit=0 (READ ONLY preflight
+-- check + ROLLBACK; never acquires DDL locks on live production). Invoke via psql -f:
 --   Dry-run (default): psql -X -v ON_ERROR_STOP=1 -d catbird_mls -f 00-apply-pq0010-migration.sql
 --   Commit (cutover):  psql -X -v ON_ERROR_STOP=1 -v pq0010_commit=1 -d catbird_mls -f 00-apply-pq0010-migration.sql
 -- =============================================================================
@@ -21,8 +22,14 @@
 \set expected_db catbird_mls
 \endif
 
+\if :pq0010_commit
 BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ;
 SET LOCAL lock_timeout = '5s';
+\else
+BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL lock_timeout = '2s';
+\endif
+SET LOCAL plpgsql.check_asserts = on;
 
 SELECT set_config('pq0010.expected_db', :'expected_db', true);
 
@@ -79,7 +86,13 @@ BEGIN
 END
 $pq0010_mig_pre$;
 
+\if :pq0010_commit
+SELECT NOT EXISTS (
+  SELECT 1 FROM public._sqlx_migrations WHERE version = 20261201000001
+) AS pq0010_migration_pending \gset
+\if :pq0010_migration_pending
 \ir ../../server/migrations/20261201000001_pq0010_protocol_capabilities.sql
+\endif
 
 DO $pq0010_mig_post$
 DECLARE
@@ -127,8 +140,15 @@ SELECT 'pq0010_migration_version' AS check_name, max(version)::TEXT AS check_val
 UNION ALL
 SELECT 'pq0010_cipher_suite', chat.protocol_capabilities()->>'cipherSuite';
 
-\if :pq0010_commit
 COMMIT;
 \else
+SELECT 'dry_run_read_only_migration_version' AS check_name, max(version)::TEXT AS check_value
+  FROM public._sqlx_migrations
+UNION ALL
+SELECT 'dry_run_read_only_migration_count', count(*)::TEXT
+  FROM public._sqlx_migrations
+UNION ALL
+SELECT 'dry_run_read_only_current_cipher_suite', chat.protocol_capabilities()->>'cipherSuite';
+
 ROLLBACK;
 \endif
