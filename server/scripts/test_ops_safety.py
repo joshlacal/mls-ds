@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 
 SERVER = Path(__file__).resolve().parents[1]
@@ -538,6 +539,45 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
     runner_py = cutover_dir / "run_pq0010_cutover.py"
     purge_py = cutover_dir / "purge_test_pds_spaces.py"
 
+    def test_remote_postgres_urls_preserve_tls_requirements(self):
+        import importlib.util
+        import sys
+
+        old_dwb = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec = importlib.util.spec_from_file_location("run_pq0010_cutover", self.runner_py)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        finally:
+            sys.dont_write_bytecode = old_dwb
+
+        db_url = (
+            f"postgresql://catbird:{SECRET}@db.example.com:5432/catbird_mls"
+            "?sslmode=verify-full&sslrootcert=%2Fetc%2Fpostgresql%2Froot.crt&application_name=cutover"
+        )
+        target = mod.PgTarget("mls-ds", "unused", db_url)
+        url_env = target._base_env()
+        with mock.patch.dict(
+            os.environ,
+            {"PGSSLMODE": "require", "PGSSLROOTCERT": "/inherited/root.crt"},
+            clear=False,
+        ):
+            inherited_target = mod.PgTarget(
+                "mls-ds",
+                "unused",
+                f"postgresql://catbird:{SECRET}@db.example.com:5432/catbird_mls",
+            )
+            inherited_env = inherited_target._base_env()
+
+        self.assertEqual(target.db_name, "catbird_mls")
+        self.assertEqual(url_env["PGDATABASE"], db_url)
+        self.assertIn("sslmode=verify-full", url_env["PGDATABASE"])
+        self.assertIn("sslrootcert=%2Fetc%2Fpostgresql%2Froot.crt", url_env["PGDATABASE"])
+        self.assertIn("application_name=cutover", url_env["PGDATABASE"])
+        self.assertEqual(inherited_env["PGSSLMODE"], "require")
+        self.assertEqual(inherited_env["PGSSLROOTCERT"], "/inherited/root.crt")
+
     def test_workflow_triggers_on_scripts_directory(self):
         workflow = WORKFLOW.read_text()
         self.assertGreaterEqual(workflow.count("- 'scripts/**'"), 2)
@@ -636,14 +676,16 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             )
 
             stub_psql = f"""#!{shutil.which('python3')}
-import json, sys
+import json, sys, urllib.parse
 from pathlib import Path
 
 log = Path({str(calls_log)!r})
 state_path = Path({str(state_file)!r})
 import os
 state = json.loads(state_path.read_text())
-db = os.environ.get("PGDATABASE", "")
+database = os.environ.get("PGDATABASE", "")
+parsed_database = urllib.parse.urlparse(database)
+db = parsed_database.path.lstrip("/") if parsed_database.scheme in ("postgres", "postgresql") else database
 with log.open("a") as fh:
     fh.write(f"psql db={{db}} args={{sys.argv[1:]}}\\n")
 
@@ -712,10 +754,13 @@ elif db == "catbird_mls":
             print(f"{{k}}\\t{{v}}")
 """
             stub_pg_dump = f"""#!{shutil.which('python3')}
-import os, sys
+import os, sys, urllib.parse
 from pathlib import Path
+database = os.environ.get("PGDATABASE", "")
+parsed_database = urllib.parse.urlparse(database)
+db = parsed_database.path.lstrip("/") if parsed_database.scheme in ("postgres", "postgresql") else database
 with Path({str(calls_log)!r}).open("a") as fh:
-    fh.write(f"pg_dump db={{os.environ.get('PGDATABASE')}} args={{sys.argv[1:]}}\\n")
+    fh.write(f"pg_dump db={{db}} args={{sys.argv[1:]}}\\n")
 sys.stdout.buffer.write(b"PGDMP-MOCK-ARCHIVE")
 """
             stub_pg_restore = f"""#!{shutil.which('python3')}

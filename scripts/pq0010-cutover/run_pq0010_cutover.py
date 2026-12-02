@@ -59,6 +59,8 @@ NEST_PROTECTED_SQL_METRICS = (
     "push_gateway_keys_non_mls",
 )
 
+PG_TLS_ENV_VARS = ("PGSSLMODE", "PGSSLROOTCERT")
+
 
 class CutoverError(RuntimeError):
     """Raised when any preflight, backup, SQL, or session-preservation gate fails."""
@@ -83,27 +85,23 @@ def redact_db_target(db_name: str, db_url: Optional[str]) -> str:
 
 
 def parse_pg_url_env(db_url: str) -> tuple[str, dict[str, str]]:
-    """Convert a PostgreSQL URL into PG* env vars so passwords never appear in argv."""
+    """Validate a PostgreSQL URL and pass it to libpq without placing secrets in argv."""
     parsed = urlparse(db_url)
     if parsed.scheme not in ("postgres", "postgresql") or not parsed.hostname:
         raise CutoverError("Invalid PostgreSQL URL (must use postgres:// or postgresql:// with explicit host)")
+    # Preserve the prior eager validation of malformed and out-of-range ports.
+    _ = parsed.port
     dbname = (parsed.path or "").lstrip("/")
     if not dbname or "/" in dbname:
         raise CutoverError("Invalid PostgreSQL URL database path")
-    env: dict[str, str] = {
-        "PGHOST": parsed.hostname,
-        "PGDATABASE": dbname,
-    }
-    if parsed.port:
-        env["PGPORT"] = str(parsed.port)
-    if parsed.username:
-        from urllib.parse import unquote
-
-        env["PGUSER"] = unquote(parsed.username)
-    if parsed.password:
-        from urllib.parse import unquote
-
-        env["PGPASSWORD"] = unquote(parsed.password)
+    # PGDATABASE accepts a PostgreSQL URI. Keeping it intact preserves every
+    # libpq option in the query string instead of silently reducing the URL to
+    # host/user/password fields. Also retain inherited server-authentication
+    # defaults; libpq URI options remain authoritative when present.
+    env: dict[str, str] = {"PGDATABASE": db_url}
+    for env_name in PG_TLS_ENV_VARS:
+        if env_name in os.environ:
+            env[env_name] = os.environ[env_name]
     return dbname, env
 
 
