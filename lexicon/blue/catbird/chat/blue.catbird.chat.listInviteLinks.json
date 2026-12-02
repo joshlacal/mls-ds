@@ -1,0 +1,110 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.chat.listInviteLinks",
+  "description": "Lists group invite links for an active admin device. Defaults to active links only unless includeRevoked is true. Cross-home calls relay S2S from the caller's home delivery service to sequencerDid (D1).",
+  "defs": {
+    "main": {
+      "type": "query",
+      "parameters": {
+        "type": "params",
+        "required": [
+          "actorDeviceId",
+          "conversationId"
+        ],
+        "properties": {
+          "actorDeviceId": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 36,
+            "description": "Canonical lowercase hyphenated RFC 4122-variant UUIDv4 device ID."
+          },
+          "conversationId": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 36,
+            "description": "Canonical lowercase hyphenated RFC 4122-variant UUIDv4 conversation ID."
+          },
+          "includeRevoked": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true, includes revoked, expired, exhausted, and reset-superseded links in addition to active links."
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "links"
+          ],
+          "properties": {
+            "links": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "blue.catbird.chat.defs#inviteLinkView"
+              },
+              "minLength": 0,
+              "maxLength": 100
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "AdminRequired"
+        },
+        {
+          "name": "ConversationNotFound"
+        },
+        {
+          "name": "CutoverRequired"
+        },
+        {
+          "name": "DeviceNotRegistered"
+        },
+        {
+          "name": "DevicePendingApproval"
+        },
+        {
+          "name": "DeviceRevoked"
+        },
+        {
+          "name": "DirectParticipantMutationForbidden"
+        },
+        {
+          "name": "FederationRelayUnavailable"
+        },
+        {
+          "name": "InvalidRequest"
+        },
+        {
+          "name": "NotEntitled"
+        },
+        {
+          "name": "NotMember"
+        },
+        {
+          "name": "AccountSessionExpired"
+        },
+        {
+          "name": "NotAuthorized"
+        },
+        {
+          "name": "AccountTakedown",
+          "description": "The operator has taken this account down. Only deleting the account's own data is still allowed."
+        },
+        {
+          "name": "DeviceBindingMismatch"
+        },
+        {
+          "name": "ProtocolUpgradeRequired"
+        },
+        {
+          "name": "RateLimited"
+        }
+      ]
+    }
+  }
+}

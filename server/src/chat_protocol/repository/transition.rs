@@ -1052,11 +1052,18 @@ pub(crate) async fn terminalize_leave_request(
 // ===========================================================================
 
 /// Recovery kind, carrying the replaced leaf period for the `replace` arm
+/// and invite-link provenance for the generation-scoped `joinAdd` arm
 /// (`leaf_recovery_requests_kind_shape_check`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum LeafRecoveryKind {
     Add,
-    Replace { replaced_leaf_period_id: Uuid },
+    Replace {
+        replaced_leaf_period_id: Uuid,
+    },
+    JoinAdd {
+        invite_link_id: Uuid,
+        join_request_id: Option<Uuid>,
+    },
 }
 
 impl LeafRecoveryKind {
@@ -1064,15 +1071,32 @@ impl LeafRecoveryKind {
         match self {
             Self::Add => "add",
             Self::Replace { .. } => "replace",
+            Self::JoinAdd { .. } => "joinAdd",
         }
     }
 
     fn replaced_leaf_period_id(&self) -> Option<Uuid> {
         match self {
-            Self::Add => None,
+            Self::Add | Self::JoinAdd { .. } => None,
             Self::Replace {
                 replaced_leaf_period_id,
             } => Some(*replaced_leaf_period_id),
+        }
+    }
+
+    fn invite_link_id(&self) -> Option<Uuid> {
+        match self {
+            Self::JoinAdd { invite_link_id, .. } => Some(*invite_link_id),
+            Self::Add | Self::Replace { .. } => None,
+        }
+    }
+
+    fn join_request_id(&self) -> Option<Uuid> {
+        match self {
+            Self::JoinAdd {
+                join_request_id, ..
+            } => *join_request_id,
+            Self::Add | Self::Replace { .. } => None,
         }
     }
 }
@@ -1082,6 +1106,8 @@ impl LeafRecoveryKind {
 pub(crate) enum LeafRecoverySource {
     RequestLeafRecovery,
     AcceptConversation,
+    RedeemInviteLink,
+    ResolveJoinRequest,
 }
 
 impl LeafRecoverySource {
@@ -1089,6 +1115,8 @@ impl LeafRecoverySource {
         match self {
             Self::RequestLeafRecovery => "requestLeafRecovery",
             Self::AcceptConversation => "acceptConversation",
+            Self::RedeemInviteLink => "redeemInviteLink",
+            Self::ResolveJoinRequest => "resolveJoinRequest",
         }
     }
 }
@@ -1126,6 +1154,61 @@ pub(crate) async fn insert_leaf_recovery_request(
     transaction: &mut Transaction<'_, Postgres>,
     request: &NewLeafRecoveryRequest,
 ) -> Result<(), TransitionRepositoryError> {
+    if let LeafRecoveryKind::JoinAdd {
+        invite_link_id,
+        join_request_id,
+    } = request.recovery_kind
+    {
+        sqlx::query(
+            r#"
+            INSERT INTO chat.leaf_recovery_requests(
+                recovery_request_id, conversation_id, generation, requester_did,
+                requester_device_id, requester_key_id, requester_auth_generation,
+                recovery_kind, source, bound_state_version, bound_group_id,
+                bound_epoch, bound_group_context_hash, bound_confirmation_tag,
+                reservation_request_id, replaced_leaf_period_id, status,
+                signed_request_bytes, signing_transcript_bytes, request_digest,
+                signature, requested_at, expires_at, fulfilling_transition_id,
+                terminal_transition_id, terminal_revocation_id,
+                terminal_signed_request_bytes, terminal_signing_transcript_bytes,
+                terminal_request_digest, terminal_signature, terminal_at,
+                invite_link_id, join_request_id
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+                $16, 'open', $17, $18, $19, $20, $21, $22,
+                NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                $23, $24
+            )
+            "#,
+        )
+        .bind(request.recovery_request_id)
+        .bind(request.conversation_id)
+        .bind(request.generation)
+        .bind(&request.requester_did)
+        .bind(request.requester_device_id)
+        .bind(&request.requester_key_id)
+        .bind(request.requester_auth_generation)
+        .bind(request.recovery_kind.as_str())
+        .bind(request.source.as_str())
+        .bind(request.bound_state_version)
+        .bind(&request.bound_group_id)
+        .bind(request.bound_epoch)
+        .bind(&request.bound_group_context_hash)
+        .bind(&request.bound_confirmation_tag)
+        .bind(request.reservation_request_id)
+        .bind(request.recovery_kind.replaced_leaf_period_id())
+        .bind(&request.signed_request_bytes)
+        .bind(&request.signing_transcript_bytes)
+        .bind(&request.request_digest)
+        .bind(&request.signature)
+        .bind(request.requested_at)
+        .bind(request.expires_at)
+        .bind(invite_link_id)
+        .bind(join_request_id)
+        .execute(&mut **transaction)
+        .await?;
+        return Ok(());
+    }
     sqlx::query(
         r#"
         INSERT INTO chat.leaf_recovery_requests(
@@ -2518,6 +2601,10 @@ pub(crate) enum GenerationStateKind {
     ResetRetirement,
     ResetSuccessor,
     CloseConversation,
+    InviteLinkCreated,
+    InviteLinkRevoked,
+    InviteLinkRedemption,
+    JoinRequestApproved,
 }
 
 impl GenerationStateKind {
@@ -2532,6 +2619,10 @@ impl GenerationStateKind {
             Self::ResetRetirement => "resetRetirement",
             Self::ResetSuccessor => "resetSuccessor",
             Self::CloseConversation => "closeConversation",
+            Self::InviteLinkCreated => "inviteLinkCreate",
+            Self::InviteLinkRevoked => "inviteLinkRevoke",
+            Self::InviteLinkRedemption => "inviteLinkRedeem",
+            Self::JoinRequestApproved => "joinRequestApprove",
         }
     }
 }
@@ -2609,6 +2700,10 @@ pub(crate) enum TransitionKind {
     LeavePolicy,
     CloseConversation,
     ResetActivation,
+    InviteLinkCreated,
+    InviteLinkRevoked,
+    InviteLinkRedemption,
+    JoinRequestApproved,
 }
 
 impl TransitionKind {
@@ -2624,6 +2719,10 @@ impl TransitionKind {
             Self::LeavePolicy => "leavePolicy",
             Self::CloseConversation => "closeConversation",
             Self::ResetActivation => "resetActivation",
+            Self::InviteLinkCreated => "inviteLinkCreate",
+            Self::InviteLinkRevoked => "inviteLinkRevoke",
+            Self::InviteLinkRedemption => "inviteLinkRedeem",
+            Self::JoinRequestApproved => "joinRequestApprove",
         }
     }
 }

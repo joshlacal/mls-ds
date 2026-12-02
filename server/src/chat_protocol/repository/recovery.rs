@@ -367,6 +367,8 @@ pub(crate) fn classify_client_terminal_disposition(
 pub(crate) enum RecoveryPersistedOrigin {
     LeafRecoveryRequest,
     ParticipantAcceptance,
+    InviteLinkRedemption,
+    JoinRequestApproval,
 }
 
 pub(crate) fn persisted_recovery_origin(
@@ -375,6 +377,8 @@ pub(crate) fn persisted_recovery_origin(
     match source {
         "requestLeafRecovery" => Ok(RecoveryPersistedOrigin::LeafRecoveryRequest),
         "acceptConversation" => Ok(RecoveryPersistedOrigin::ParticipantAcceptance),
+        "redeemInviteLink" => Ok(RecoveryPersistedOrigin::InviteLinkRedemption),
+        "resolveJoinRequest" => Ok(RecoveryPersistedOrigin::JoinRequestApproval),
         _ => Err(RecoveryRepositoryError::InvalidDurableRow),
     }
 }
@@ -658,7 +662,9 @@ pub(crate) const LOCK_RECOVERY_REQUEST_SQL: &str = r#"
         rr.terminal_signing_transcript_bytes,
         rr.terminal_request_digest,
         rr.terminal_signature,
-        rr.terminal_at
+        rr.terminal_at,
+        rr.invite_link_id,
+        rr.join_request_id
     FROM chat.leaf_recovery_requests rr
     WHERE rr.recovery_request_id = $1
     FOR UPDATE OF rr
@@ -848,6 +854,10 @@ struct RecoveryRequestRow {
     terminal_request_digest: Option<Vec<u8>>,
     terminal_signature: Option<Vec<u8>>,
     terminal_at: Option<DateTime<Utc>>,
+    #[sqlx(default)]
+    invite_link_id: Option<Uuid>,
+    #[sqlx(default)]
+    join_request_id: Option<Uuid>,
 }
 
 #[derive(FromRow)]
@@ -2208,6 +2218,7 @@ fn recovery_kind_text(kind: &LeafRecoveryKind) -> &'static str {
     match kind {
         LeafRecoveryKind::Add => "add",
         LeafRecoveryKind::Replace { .. } => "replace",
+        LeafRecoveryKind::JoinAdd { .. } => "joinAdd",
     }
 }
 
@@ -2309,8 +2320,21 @@ fn leaf_recovery_response_from_rows(
             "expiresAt": canonical_datetime(request.expires_at),
         },
     });
+    if let LeafRecoveryKind::JoinAdd {
+        invite_link_id,
+        join_request_id,
+    } = request.recovery_kind
+    {
+        response["recovery"]["boundGeneration"] = serde_json::json!(request.generation);
+        response["recovery"]["inviteLinkId"] =
+            serde_json::json!(invite_link_id.hyphenated().to_string());
+        if let Some(join_request_id) = join_request_id {
+            response["recovery"]["joinRequestId"] =
+                serde_json::json!(join_request_id.hyphenated().to_string());
+        }
+    }
     // Exactly a requestLeafRecovery-created recovery carries the requester's
-    // exact verified signed request; an acceptance-created one carries none.
+    // exact verified signed request; acceptance and joinAdd recoveries carry none.
     if request.source == LeafRecoverySource::RequestLeafRecovery {
         let signed = crate::chat_protocol::read_projection::retained_signed_leaf_recovery_request(
             &request.signed_request_bytes,
@@ -5121,16 +5145,25 @@ fn validate_replay_projection_binding(
             VerifiedMutationProjection::LeafRecoveryFulfillment(value),
         ) => {
             let prior = signed_coordinate(value.prior())?;
+            let coordinate_ok = if request.recovery_kind == "joinAdd" {
+                request.conversation_id == prior.conversation_id
+                    && request.generation == prior.generation
+                    && request.bound_group_id.as_slice() == prior.group_id
+                    && request.bound_state_version <= prior.state_version
+                    && request.bound_epoch <= prior.epoch
+            } else {
+                request.conversation_id == prior.conversation_id
+                    && request.generation == prior.generation
+                    && request.bound_state_version == prior.state_version
+                    && request.bound_group_id.as_slice() == prior.group_id
+                    && request.bound_epoch == prior.epoch
+                    && request.bound_group_context_hash.as_slice() == prior.group_context_hash
+                    && request.bound_confirmation_tag.as_slice() == prior.confirmation_tag
+            };
             if request.recovery_request_id != *request_id
                 || request.recovery_request_id
                     != Uuid::from_bytes(*value.recovery_request_id().as_bytes())
-                || request.conversation_id != prior.conversation_id
-                || request.generation != prior.generation
-                || request.bound_state_version != prior.state_version
-                || request.bound_group_id.as_slice() != prior.group_id
-                || request.bound_epoch != prior.epoch
-                || request.bound_group_context_hash.as_slice() != prior.group_context_hash
-                || request.bound_confirmation_tag.as_slice() != prior.confirmation_tag
+                || !coordinate_ok
                 || (request.requester_did == authority.subject().as_str()
                     && request.requester_device_id == actor_device_id)
             {
@@ -6789,6 +6822,21 @@ fn validate_replay_locked_triple(
         && reservation.terminal_at.is_none();
     let shape_valid = match classification {
         RecoveryTerminalClassification::OpenLive | RecoveryTerminalClassification::OpenDue => {
+            let head_coordinate_ok = if request.recovery_kind == "joinAdd" {
+                request.conversation_id == head.conversation_id
+                    && request.generation == head.generation
+                    && request.bound_group_id == head.group_id
+                    && request.bound_state_version <= head.state_version
+                    && request.bound_epoch <= head.epoch
+            } else {
+                request.conversation_id == head.conversation_id
+                    && request.generation == head.generation
+                    && request.bound_state_version == head.state_version
+                    && request.bound_group_id == head.group_id
+                    && request.bound_epoch == head.epoch
+                    && request.bound_group_context_hash == head.group_context_hash
+                    && request.bound_confirmation_tag == head.confirmation_tag
+            };
             request.status == "open"
                 && reservation.status == "active"
                 && package.status == "reserved"
@@ -6797,13 +6845,7 @@ fn validate_replay_locked_triple(
                 && package.terminal_transition_id.is_none()
                 && package.terminal_revocation_id.is_none()
                 && package.terminal_at.is_none()
-                && request.conversation_id == head.conversation_id
-                && request.generation == head.generation
-                && request.bound_state_version == head.state_version
-                && request.bound_group_id == head.group_id
-                && request.bound_epoch == head.epoch
-                && request.bound_group_context_hash == head.group_context_hash
-                && request.bound_confirmation_tag == head.confirmation_tag
+                && head_coordinate_ok
         }
         RecoveryTerminalClassification::RetainedFulfilled => {
             reservation.status == "consumed"
@@ -6984,16 +7026,25 @@ fn validate_locked_triple(
     {
         return Err(RecoveryRepositoryError::ReadSetMismatch);
     }
+    let open_head_matches = if request.recovery_kind == "joinAdd" {
+        request.conversation_id == head.conversation_id
+            && request.generation == head.generation
+            && request.bound_group_id == head.group_id
+            && request.bound_state_version <= head.state_version
+            && request.bound_epoch <= head.epoch
+    } else {
+        request.conversation_id == head.conversation_id
+            && request.generation == head.generation
+            && request.bound_state_version == head.state_version
+            && request.bound_group_id == head.group_id
+            && request.bound_epoch == head.epoch
+            && request.bound_group_context_hash == head.group_context_hash
+            && request.bound_confirmation_tag == head.confirmation_tag
+    };
     if matches!(
         classification,
         RecoveryTerminalClassification::OpenLive | RecoveryTerminalClassification::OpenDue
-    ) && (request.conversation_id != head.conversation_id
-        || request.generation != head.generation
-        || request.bound_state_version != head.state_version
-        || request.bound_group_id != head.group_id
-        || request.bound_epoch != head.epoch
-        || request.bound_group_context_hash != head.group_context_hash
-        || request.bound_confirmation_tag != head.confirmation_tag)
+    ) && !open_head_matches
     {
         return Err(RecoveryRepositoryError::ConversationDrift);
     }
@@ -7023,7 +7074,7 @@ fn reverify_persisted_request(
             }
             (
                 Uuid::from_bytes(*value.recovery_request_id().as_bytes()),
-                signed_coordinate(value.prior())?,
+                Some(signed_coordinate(value.prior())?),
                 Uuid::from_bytes(*value.recovery_request_id().as_bytes()),
             )
         }
@@ -7036,7 +7087,23 @@ fn reverify_persisted_request(
             }
             (
                 Uuid::from_bytes(*value.recovery_request_id().as_bytes()),
-                signed_coordinate(value.next())?,
+                Some(signed_coordinate(value.next())?),
+                Uuid::from_bytes(*value.transition_id().as_bytes()),
+            )
+        }
+        (
+            RecoveryPersistedOrigin::InviteLinkRedemption
+            | RecoveryPersistedOrigin::JoinRequestApproval,
+            VerifiedMutationProjection::InviteLinkRedemption(value),
+        ) => {
+            if row.recovery_kind != "joinAdd"
+                || Uuid::from_bytes(*value.conversation_id().as_bytes()) != row.conversation_id
+            {
+                return Err(RecoveryRepositoryError::InvalidDurableRow);
+            }
+            (
+                Uuid::from_bytes(*value.recovery_request_id().as_bytes()),
+                None,
                 Uuid::from_bytes(*value.transition_id().as_bytes()),
             )
         }
@@ -7052,13 +7119,15 @@ fn reverify_persisted_request(
         || verified.request_digest().as_slice() != row.request_digest
         || verified.signature().as_slice() != row.signature
         || verified.accepted_wrapper_bytes() != Some(row.signed_request_bytes.as_slice())
-        || coordinate.conversation_id != row.conversation_id
-        || coordinate.generation != row.generation
-        || coordinate.state_version != row.bound_state_version
-        || coordinate.group_id.as_slice() != row.bound_group_id
-        || coordinate.epoch != row.bound_epoch
-        || coordinate.group_context_hash.as_slice() != row.bound_group_context_hash
-        || coordinate.confirmation_tag.as_slice() != row.bound_confirmation_tag
+        || coordinate.as_ref().is_some_and(|coordinate| {
+            coordinate.conversation_id != row.conversation_id
+                || coordinate.generation != row.generation
+                || coordinate.state_version != row.bound_state_version
+                || coordinate.group_id.as_slice() != row.bound_group_id
+                || coordinate.epoch != row.bound_epoch
+                || coordinate.group_context_hash.as_slice() != row.bound_group_context_hash
+                || coordinate.confirmation_tag.as_slice() != row.bound_confirmation_tag
+        })
     {
         return Err(RecoveryRepositoryError::InvalidDurableRow);
     };
@@ -7073,6 +7142,7 @@ fn require_persisted_idempotency_key(
         VerifiedMutationProjection::LeafRecoveryRequest(value) => value.body(),
         VerifiedMutationProjection::ParticipantAcceptance(value) => value.body(),
         VerifiedMutationProjection::LeafRecoveryCancellation(value) => value.body(),
+        VerifiedMutationProjection::InviteLinkRedemption(value) => value.body(),
         _ => return Err(RecoveryRepositoryError::InvalidDurableRow),
     };
     if body_uuid(&body, "idempotencyKey").map_err(|_| RecoveryRepositoryError::InvalidDurableRow)?
@@ -7348,16 +7418,20 @@ async fn validate_terminal_linkage(
             let Some(transition_id) = request.fulfilling_transition_id else {
                 return Err(RecoveryRepositoryError::InvalidDurableRow);
             };
+            let is_join_add = request.recovery_kind == "joinAdd";
             sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS(SELECT 1 FROM chat.transitions \
                  WHERE transition_id=$1 AND kind='leafRecovery' AND conversation_id=$2 \
-                   AND prior_generation=$3 AND prior_state_version=$4 AND accepted_at=$5)",
+                   AND prior_generation=$3 \
+                   AND (($6 AND prior_state_version >= $4) OR (NOT $6 AND prior_state_version=$4)) \
+                   AND accepted_at=$5)",
             )
             .bind(transition_id)
             .bind(request.conversation_id)
             .bind(request.generation)
             .bind(request.bound_state_version)
             .bind(request.terminal_at)
+            .bind(is_join_add)
             .fetch_one(&mut **transaction)
             .await?
         }
@@ -7366,16 +7440,20 @@ async fn validate_terminal_linkage(
             request.terminal_revocation_id,
         ) {
             (Some(transition_id), None) => {
+                let is_join_add = request.recovery_kind == "joinAdd";
                 sqlx::query_scalar::<_, bool>(
                     "SELECT EXISTS(SELECT 1 FROM chat.transitions \
                  WHERE transition_id=$1 AND conversation_id=$2 \
-                   AND prior_generation=$3 AND prior_state_version=$4 AND accepted_at=$5)",
+                   AND prior_generation=$3 \
+                   AND (($6 AND prior_state_version >= $4) OR (NOT $6 AND prior_state_version=$4)) \
+                   AND accepted_at=$5)",
                 )
                 .bind(transition_id)
                 .bind(request.conversation_id)
                 .bind(request.generation)
                 .bind(request.bound_state_version)
                 .bind(request.terminal_at)
+                .bind(is_join_add)
                 .fetch_one(&mut **transaction)
                 .await?
             }
@@ -7573,16 +7651,26 @@ pub(crate) fn requester_key_liveness_matches(
 fn new_request_from_row(
     row: &RecoveryRequestRow,
 ) -> Result<NewLeafRecoveryRequest, RecoveryRepositoryError> {
-    let recovery_kind = match (row.recovery_kind.as_str(), row.replaced_leaf_period_id) {
-        ("add", None) => LeafRecoveryKind::Add,
-        ("replace", Some(replaced_leaf_period_id)) => LeafRecoveryKind::Replace {
+    let recovery_kind = match (
+        row.recovery_kind.as_str(),
+        row.replaced_leaf_period_id,
+        row.invite_link_id,
+    ) {
+        ("add", None, None) => LeafRecoveryKind::Add,
+        ("replace", Some(replaced_leaf_period_id), None) => LeafRecoveryKind::Replace {
             replaced_leaf_period_id,
+        },
+        ("joinAdd", None, Some(invite_link_id)) => LeafRecoveryKind::JoinAdd {
+            invite_link_id,
+            join_request_id: row.join_request_id,
         },
         _ => return Err(RecoveryRepositoryError::InvalidDurableRow),
     };
     let source = match row.source.as_str() {
         "requestLeafRecovery" => LeafRecoverySource::RequestLeafRecovery,
         "acceptConversation" => LeafRecoverySource::AcceptConversation,
+        "redeemInviteLink" => LeafRecoverySource::RedeemInviteLink,
+        "resolveJoinRequest" => LeafRecoverySource::ResolveJoinRequest,
         _ => return Err(RecoveryRepositoryError::InvalidDurableRow),
     };
     Ok(NewLeafRecoveryRequest {
@@ -7702,14 +7790,24 @@ fn require_request_coordinate(
     request: &NewLeafRecoveryRequest,
     coordinate: &SignedCoordinate,
 ) -> Result<(), RecoveryRepositoryError> {
-    if request.conversation_id == coordinate.conversation_id
-        && request.generation == coordinate.generation
-        && request.bound_state_version == coordinate.state_version
-        && request.bound_group_id == coordinate.group_id
-        && request.bound_epoch == coordinate.epoch
-        && request.bound_group_context_hash == coordinate.group_context_hash
-        && request.bound_confirmation_tag == coordinate.confirmation_tag
-    {
+    let matches = match request.recovery_kind {
+        LeafRecoveryKind::JoinAdd { .. } => {
+            request.conversation_id == coordinate.conversation_id
+                && request.generation == coordinate.generation
+                && request.bound_group_id == coordinate.group_id
+                && request.bound_state_version <= coordinate.state_version
+        }
+        LeafRecoveryKind::Add | LeafRecoveryKind::Replace { .. } => {
+            request.conversation_id == coordinate.conversation_id
+                && request.generation == coordinate.generation
+                && request.bound_state_version == coordinate.state_version
+                && request.bound_group_id == coordinate.group_id
+                && request.bound_epoch == coordinate.epoch
+                && request.bound_group_context_hash == coordinate.group_context_hash
+                && request.bound_confirmation_tag == coordinate.confirmation_tag
+        }
+    };
+    if matches {
         Ok(())
     } else {
         Err(RecoveryRepositoryError::ConversationDrift)

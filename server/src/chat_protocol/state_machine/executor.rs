@@ -389,6 +389,7 @@ pub(in crate::chat_protocol::state_machine::executor) fn prepared_revocation_eve
         EventKind::LeaveRequest => 8,
         EventKind::AccessEnded => 9,
         EventKind::Watermark => 10,
+        EventKind::JoinRequest => 11,
     }]);
     digest.update((payload_bytes.len() as u64).to_be_bytes());
     digest.update(payload_bytes);
@@ -401,6 +402,7 @@ pub(in crate::chat_protocol::state_machine::executor) fn prepared_revocation_eve
             EventEntitlementKind::Welcome => 3,
             EventEntitlementKind::Recovery => 4,
             EventEntitlementKind::HistoricalSchedule => 5,
+            EventEntitlementKind::JoinRequest => 6,
         }]);
     }
     digest.update((outbox.len() as u64).to_be_bytes());

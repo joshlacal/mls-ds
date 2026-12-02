@@ -389,12 +389,37 @@ pub(in crate::chat_protocol::state_machine) fn transition_follows_origin(
         && evidence.received_at < expires_at
 }
 
+pub(in crate::chat_protocol::state_machine) fn recovery_coordinate_matches_prior(
+    kind: LeafRecoveryKind,
+    bound: &PublicGroupSnapshotCoordinate,
+    prior: &PublicGroupSnapshotCoordinate,
+) -> bool {
+    match kind {
+        LeafRecoveryKind::Add | LeafRecoveryKind::Replace => bound == prior,
+        LeafRecoveryKind::JoinAdd => {
+            bound.conversation_id() == prior.conversation_id()
+                && bound.generation() == prior.generation()
+                && bound.group_id() == prior.group_id()
+                && bound.state_version() <= prior.state_version()
+        }
+    }
+}
+
 /// A terminal transition may retire only work bound to the exact coordinate
-/// consumed by its signed body. Sequence ordering alone is not authority: it
-/// would allow a valid later transition from another branch to be spliced onto
-/// the row during hydration.
+/// consumed by its signed body (or, for generation-scoped `joinAdd`, any
+/// same-generation transition at `prior.state_version >= bound.state_version`).
+/// Sequence ordering alone is not authority: it would allow a valid later
+/// transition from another branch to be spliced onto the row during hydration.
 pub(in crate::chat_protocol::state_machine) fn transition_consumes_coordinate(
     evidence: &TransitionEvidence,
+    bound: &PublicGroupSnapshotCoordinate,
+) -> bool {
+    transition_consumes_recovery_coordinate(evidence, LeafRecoveryKind::Add, bound)
+}
+
+pub(in crate::chat_protocol::state_machine) fn transition_consumes_recovery_coordinate(
+    evidence: &TransitionEvidence,
+    kind: LeafRecoveryKind,
     bound: &PublicGroupSnapshotCoordinate,
 ) -> bool {
     if !validate_transition_evidence(evidence) {
@@ -421,7 +446,26 @@ pub(in crate::chat_protocol::state_machine) fn transition_consumes_coordinate(
         | Some(TransitionBodyBinding::LeafRecoveryFulfillment { prior, .. })
         | Some(TransitionBodyBinding::ConversationClose { prior, .. })
         | Some(TransitionBodyBinding::ZeroLeafLeave { prior, .. })
-        | Some(TransitionBodyBinding::LeaveCommitFulfillment { prior, .. }) => prior == bound,
+        | Some(TransitionBodyBinding::LeaveCommitFulfillment { prior, .. })
+        | Some(TransitionBodyBinding::InviteLinkCreated { prior, .. })
+        | Some(TransitionBodyBinding::InviteLinkRevoked { prior, .. })
+        | Some(TransitionBodyBinding::JoinRequestApproved { prior, .. }) => {
+            recovery_coordinate_matches_prior(kind, bound, prior)
+        }
+        Some(TransitionBodyBinding::InviteLinkRedemption { next, .. }) => {
+            next.conversation_id() == bound.conversation_id()
+                && next.generation() == bound.generation()
+                && next.group_id() == bound.group_id()
+                && match kind {
+                    LeafRecoveryKind::Add | LeafRecoveryKind::Replace => {
+                        bound.state_version().checked_add(1) == Some(next.state_version())
+                            && next.epoch() == bound.epoch()
+                            && next.group_context_hash() == bound.group_context_hash()
+                            && next.confirmation_tag() == bound.confirmation_tag()
+                    }
+                    LeafRecoveryKind::JoinAdd => next.state_version() > bound.state_version(),
+                }
+        }
         _ => false,
     }
 }
@@ -489,8 +533,9 @@ pub(crate) fn recovery_cancellation_terminal_matches(
 }
 
 /// Read-time drift fence for a transition which made Recovery work stale.
-/// The transition must consume the exact bound coordinate and its certified
-/// receipt time must equal the retained terminal time.
+/// The transition must consume the bound coordinate (or same-generation
+/// successor for `joinAdd`) and its certified receipt time must equal the
+/// retained terminal time.
 #[allow(dead_code)]
 pub(crate) fn recovery_supersession_terminal_matches(
     evidence: &TransitionEvidence,
@@ -501,6 +546,17 @@ pub(crate) fn recovery_supersession_terminal_matches(
         && transition_consumes_coordinate(evidence, bound_coordinate)
 }
 
+#[allow(dead_code)]
+pub(crate) fn recovery_supersession_terminal_matches_kind(
+    evidence: &TransitionEvidence,
+    kind: LeafRecoveryKind,
+    bound_coordinate: &PublicGroupSnapshotCoordinate,
+    terminal_at: ServerTimestamp,
+) -> bool {
+    evidence.received_at() == terminal_at
+        && transition_consumes_recovery_coordinate(evidence, kind, bound_coordinate)
+}
+
 pub(in crate::chat_protocol::state_machine) fn recovery_fulfillment_binding_matches(
     evidence: &TransitionEvidence,
     request_id: &[u8; 16],
@@ -509,7 +565,7 @@ pub(in crate::chat_protocol::state_machine) fn recovery_fulfillment_binding_matc
     bound_coordinate: &PublicGroupSnapshotCoordinate,
     expected_key_package_ref: &[u8; 32],
 ) -> bool {
-    if !transition_consumes_coordinate(evidence, bound_coordinate) {
+    if !transition_consumes_recovery_coordinate(evidence, kind, bound_coordinate) {
         return false;
     }
     let Some(authority) = evidence.authority.as_ref() else {
@@ -527,7 +583,7 @@ pub(in crate::chat_protocol::state_machine) fn recovery_fulfillment_binding_matc
             manifest,
             ..
         }) if recovery_request_id == request_id
-            && prior == bound_coordinate
+            && recovery_coordinate_matches_prior(kind, bound_coordinate, prior)
             && commit_coordinate_edge(prior, next)
             && manifest.leaf_recovery_request_id.as_ref() == Some(request_id)
             && manifest.participant_changes.is_empty()
@@ -541,10 +597,12 @@ pub(in crate::chat_protocol::state_machine) fn recovery_fulfillment_binding_matc
                     && key_package_ref == expected_key_package_ref)
             }).count() == 1
             && match kind {
-                LeafRecoveryKind::Add => manifest.leaf_changes.iter().all(|change| {
-                    !matches!(change, ManifestLeafChange::Remove(device)
-                        if device == target)
-                }),
+                LeafRecoveryKind::Add | LeafRecoveryKind::JoinAdd => {
+                    manifest.leaf_changes.iter().all(|change| {
+                        !matches!(change, ManifestLeafChange::Remove(device)
+                            if device == target)
+                    })
+                }
                 LeafRecoveryKind::Replace => manifest.leaf_changes.iter().filter(|change| {
                     matches!(change, ManifestLeafChange::Remove(device)
                         if device == target)
@@ -611,6 +669,108 @@ pub(in crate::chat_protocol::state_machine) fn acceptance_origin_matches_recover
                 == recovery.key_package_wrapper_sha256
             && recovery.canonical_digest != [0; 32]
     )
+}
+
+pub(in crate::chat_protocol::state_machine) fn join_add_origin_matches_recovery(
+    evidence: &TransitionEvidence,
+    request: &RecoveryRequest,
+    reservation: &RecoveryReservation,
+    conversation_id: &[u8; 16],
+) -> bool {
+    if !validate_transition_evidence(evidence)
+        || evidence.received_at != request.received_at
+        || request.kind != LeafRecoveryKind::JoinAdd
+    {
+        return false;
+    }
+    let Some(authority) = evidence.authority.as_ref() else {
+        return true;
+    };
+    if authority.control_conversation_id.as_ref() != Some(conversation_id) {
+        return false;
+    }
+    match (request.source, evidence.body_binding.as_ref()) {
+        (
+            RecoverySource::InviteLinkRedemption,
+            Some(TransitionBodyBinding::InviteLinkRedemption {
+                next,
+                invite_link_id,
+                recovery_request_id,
+                key_package_ref,
+                recovery,
+            }),
+        ) => {
+            authority.kind == SignedMutationKind::InviteLinkRedemption
+                && authority.actor == request.target
+                && next == &request.bound_coordinate
+                && *recovery_request_id == request.request_id
+                && *key_package_ref == request.key_package_ref
+                && recovery.request_id == request.request_id
+                && recovery.conversation_id == *conversation_id
+                && recovery.target == request.target
+                && recovery.kind == LeafRecoveryKind::JoinAdd
+                && recovery.bound_coordinate == request.bound_coordinate
+                && recovery.bound_generation == Some(request.bound_coordinate.generation())
+                && recovery.invite_link_id == Some(*invite_link_id)
+                && recovery.join_request_id.is_none()
+                && recovery.requester_key_id == authority.key_id
+                && recovery.requester_auth_generation == authority.auth_generation
+                && recovery.key_package_ref == request.key_package_ref
+                && recovery.key_package_ref == reservation.key_package_ref
+                && recovery.requested_at == request.received_at
+                && recovery.requested_at == reservation.received_at
+                && recovery.expires_at == request.expires_at
+                && recovery.expires_at == reservation.expires_at
+                && !recovery.key_package_wrapper.is_empty()
+                && <[u8; 32]>::from(Sha256::digest(&recovery.key_package_wrapper))
+                    == recovery.key_package_wrapper_sha256
+                && recovery.canonical_digest != [0; 32]
+        }
+        (
+            RecoverySource::JoinRequestApproval,
+            Some(TransitionBodyBinding::JoinRequestApproved {
+                prior,
+                next,
+                join_request_id,
+                invite_link_id,
+                requester,
+                requester_key_id,
+                requester_auth_generation,
+                recovery_request_id,
+                key_package_ref,
+                recovery: Some(recovery),
+                ..
+            }),
+        ) => {
+            authority.kind == SignedMutationKind::JoinRequestApprove
+                && coordinate_only_successor(prior).is_ok_and(|expected| &expected == next)
+                && next == &request.bound_coordinate
+                && *requester == request.target
+                && *recovery_request_id == request.request_id
+                && *key_package_ref == request.key_package_ref
+                && recovery.request_id == request.request_id
+                && recovery.conversation_id == *conversation_id
+                && recovery.target == request.target
+                && recovery.kind == LeafRecoveryKind::JoinAdd
+                && recovery.bound_coordinate == request.bound_coordinate
+                && recovery.bound_generation == Some(request.bound_coordinate.generation())
+                && recovery.invite_link_id == Some(*invite_link_id)
+                && recovery.join_request_id == Some(*join_request_id)
+                && recovery.requester_key_id == *requester_key_id
+                && recovery.requester_auth_generation == *requester_auth_generation
+                && recovery.key_package_ref == request.key_package_ref
+                && recovery.key_package_ref == reservation.key_package_ref
+                && recovery.requested_at == request.received_at
+                && recovery.requested_at == reservation.received_at
+                && recovery.expires_at == request.expires_at
+                && recovery.expires_at == reservation.expires_at
+                && !recovery.key_package_wrapper.is_empty()
+                && <[u8; 32]>::from(Sha256::digest(&recovery.key_package_wrapper))
+                    == recovery.key_package_wrapper_sha256
+                && recovery.canonical_digest != [0; 32]
+        }
+        _ => false,
+    }
 }
 
 pub(in crate::chat_protocol::state_machine) fn reset_activation_matches_request(

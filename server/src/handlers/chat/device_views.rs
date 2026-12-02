@@ -77,7 +77,7 @@ pub(super) fn addressable_device_from_directory(
         petrel_core::Did::parse(user_did).map_err(|_| ChatFailure::invariant(endpoint))?;
     Ok(chat_dto::AddressableDevice {
         available_package_count: view.available_package_count,
-        capability,
+        capability: Box::new(capability),
         device_id: device_id_string(view),
         key_id: String::from(view.key_id.as_str()),
         user_did,
@@ -89,7 +89,7 @@ pub(super) fn addressable_device_from_directory(
 pub(super) fn own_device_view(device: chat_dto::DeviceView) -> chat_dto::OwnDeviceView {
     chat_dto::OwnDeviceView {
         direct_request_key_pool: None,
-        device,
+        device: Box::new(device),
         extra_data: None,
     }
 }

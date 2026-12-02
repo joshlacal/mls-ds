@@ -12055,6 +12055,7 @@ mod historical_control_loader {
                         EventKind::LeaveRequest => "leaveRequest",
                         EventKind::AccessEnded => "accessEnded",
                         EventKind::Watermark => "watermark",
+                        EventKind::JoinRequest => "joinRequest",
                     }
                 );
                 assert_eq!(row.get::<Vec<u8>, _>("payload_bytes"), event.payload_bytes);

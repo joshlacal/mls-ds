@@ -1,0 +1,85 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.chat.listOwnJoinRequests",
+  "description": "Lists the authenticated account's own approvalRequired join requests from the caller's home delivery service (D1). Defaults to pending requests only; when includeResolved is true, also returns recently resolved (approved, rejected, withdrawn, linkRevoked, expired) outcomes within 7 days. Powers cross-device withdrawal, web reload continuity, and pending-request badges without altering getConversations inventory budgets.",
+  "defs": {
+    "main": {
+      "type": "query",
+      "parameters": {
+        "type": "params",
+        "required": [
+          "actorDeviceId"
+        ],
+        "properties": {
+          "actorDeviceId": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 36,
+            "description": "Canonical lowercase hyphenated RFC 4122-variant UUIDv4 device ID."
+          },
+          "includeResolved": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true, includes recently resolved outcomes (approved, rejected, withdrawn, linkRevoked, expired) within 7 days in addition to pending requests."
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "requests"
+          ],
+          "properties": {
+            "requests": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "blue.catbird.chat.defs#ownJoinRequestView"
+              },
+              "minLength": 0,
+              "maxLength": 100
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "CutoverRequired"
+        },
+        {
+          "name": "DeviceNotRegistered"
+        },
+        {
+          "name": "DevicePendingApproval"
+        },
+        {
+          "name": "DeviceRevoked"
+        },
+        {
+          "name": "InvalidRequest"
+        },
+        {
+          "name": "AccountSessionExpired"
+        },
+        {
+          "name": "NotAuthorized"
+        },
+        {
+          "name": "AccountTakedown",
+          "description": "The operator has taken this account down. Only deleting the account's own data is still allowed."
+        },
+        {
+          "name": "DeviceBindingMismatch"
+        },
+        {
+          "name": "ProtocolUpgradeRequired"
+        },
+        {
+          "name": "RateLimited"
+        }
+      ]
+    }
+  }
+}

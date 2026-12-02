@@ -29,6 +29,7 @@ const PENDING_LEAF_RECOVERIES_SQL: &str = r#"
                request.bound_confirmation_tag, request.status,
                request.requested_at, request.expires_at,
                request.source, request.signed_request_bytes,
+               request.invite_link_id, request.join_request_id,
                conversation.lifecycle AS conversation_lifecycle,
                reservation.conversation_id AS reservation_conversation_id,
                reservation.generation AS reservation_generation,
@@ -76,11 +77,16 @@ const PENDING_LEAF_RECOVERIES_SQL: &str = r#"
            AND request.status = 'open' AND request.expires_at > $4
            AND reservation.status = 'active' AND reservation.expires_at > $4
            AND request.generation = state.generation
-           AND request.bound_state_version = state.state_version
-           AND request.bound_group_id = state.group_id
-           AND request.bound_epoch = state.epoch
-           AND request.bound_group_context_hash = state.group_context_hash
-           AND request.bound_confirmation_tag = state.confirmation_tag
+           AND (
+             request.recovery_kind = 'joinAdd'
+             OR (
+               request.bound_state_version = state.state_version
+               AND request.bound_group_id = state.group_id
+               AND request.bound_epoch = state.epoch
+               AND request.bound_group_context_hash = state.group_context_hash
+               AND request.bound_confirmation_tag = state.confirmation_tag
+             )
+           )
            AND request.reservation_request_id = request.recovery_request_id
            AND reservation.recipient_did = request.requester_did
            AND reservation.recipient_device_id = request.requester_device_id
@@ -283,7 +289,7 @@ fn project_recovery(
         &row.conversation_lifecycle,
     )
     .map_err(|_| ConversationStateReadError::Invariant)?;
-    let source = RetainedLeafRecoveryProjectionSource::new(
+    let mut source = RetainedLeafRecoveryProjectionSource::new(
         &row.recovery_request_id.to_string(),
         &row.conversation_id.to_string(),
         &row.requester_did,
@@ -298,6 +304,17 @@ fn project_recovery(
         &row.signed_request_bytes,
     )
     .map_err(|_| ConversationStateReadError::Invariant)?;
+    if row.recovery_kind == "joinAdd" {
+        let invite_link_id = row
+            .invite_link_id
+            .ok_or(ConversationStateReadError::Invariant)?;
+        source = source
+            .with_join_add_context(
+                Some(invite_link_id.to_string()),
+                row.join_request_id.map(|id| id.to_string()),
+            )
+            .map_err(|_| ConversationStateReadError::Invariant)?;
+    }
     leaf_recovery_view(&source).map_err(|_| ConversationStateReadError::Invariant)
 }
 
@@ -321,6 +338,10 @@ struct LeafRecoverySourceRow {
     expires_at: DateTime<Utc>,
     source: String,
     signed_request_bytes: Vec<u8>,
+    #[sqlx(default)]
+    invite_link_id: Option<Uuid>,
+    #[sqlx(default)]
+    join_request_id: Option<Uuid>,
     conversation_lifecycle: String,
     reservation_conversation_id: Uuid,
     reservation_generation: i64,
@@ -377,6 +398,8 @@ mod tests {
             expires_at: now + Duration::minutes(5),
             source: "acceptConversation".into(),
             signed_request_bytes: Vec::new(),
+            invite_link_id: None,
+            join_request_id: None,
             conversation_lifecycle: "active".into(),
             reservation_conversation_id: cid,
             reservation_generation: 2,

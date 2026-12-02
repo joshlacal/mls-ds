@@ -196,11 +196,11 @@ impl IntoResponse for ChatFailure {
 fn protocol_http_status(code: ChatProtocolErrorCode) -> StatusCode {
     use ChatProtocolErrorCode::{
         AccountSessionExpired, AccountTakedown, CapacityUnavailable, DeviceBindingMismatch,
-        DeviceNotRegistered, DeviceRevoked, InvalidSignature, NotAuthorized, RateLimited,
-        RelationshipPolicyUnavailable,
+        DeviceNotRegistered, DevicePendingApproval, DeviceRevoked, FederationRelayUnavailable,
+        InvalidSignature, NotAuthorized, RateLimited, RelationshipPolicyUnavailable,
     };
     match code {
-        AccountTakedown => StatusCode::FORBIDDEN,
+        AccountTakedown | DevicePendingApproval => StatusCode::FORBIDDEN,
         AccountSessionExpired
         | DeviceBindingMismatch
         | InvalidSignature
@@ -208,7 +208,9 @@ fn protocol_http_status(code: ChatProtocolErrorCode) -> StatusCode {
         | DeviceRevoked
         | DeviceNotRegistered => StatusCode::UNAUTHORIZED,
         RateLimited => StatusCode::TOO_MANY_REQUESTS,
-        RelationshipPolicyUnavailable | CapacityUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+        RelationshipPolicyUnavailable | CapacityUnavailable | FederationRelayUnavailable => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         _ => StatusCode::BAD_REQUEST,
     }
 }

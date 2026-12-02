@@ -153,7 +153,27 @@ pub(super) async fn execute_admitted(
             // B10: Do NOT immediately prune prior-generation un-acked application payloads on
             // `ActivateReset`; retain them under the normal recipient-ACK / Space-archive / TTL
             // retention floor so concurrent or offline sibling devices do not suffer premature wipe.
-            let _ = conversation_id;
+            // O7 / I14: Atomically supersede all active invite links in this conversation, purge
+            // their `encrypted_preview`/`preview_nonce`, cancel pending join requests, and release KPs.
+            if endpoint == ChatEndpoint::ActivateReset {
+                if let Some(cid) = conversation_id {
+                    let self_did = runtime
+                        .self_ds_did()
+                        .unwrap_or_else(|| "did:web:localhost".to_owned());
+                    let now = crate::sim_hooks::current_utc();
+                    crate::chat_protocol::repository::invite_links::purge_invite_links_for_reset(
+                        &mut transaction,
+                        cid,
+                        &self_did,
+                        now,
+                    )
+                    .await
+                    .map_err(|error| {
+                        tracing::error!(?error, "activateReset invite-link O7 purge failed");
+                        ChatFailure::storage(endpoint)
+                    })?;
+                }
+            }
             (
                 context::canonical_json_response(endpoint, status, response_bytes.clone())?,
                 response_bytes,

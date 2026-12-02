@@ -34,7 +34,7 @@ pub(in crate::chat_protocol::state_machine) fn fulfillment_fingerprint_families_
             || before.kind != after.kind
             || before.source != after.source
             || before.bound_coordinate != after.bound_coordinate
-            || before.bound_coordinate != prior
+            || !recovery_coordinate_matches_prior(before.kind, &before.bound_coordinate, &prior)
             || before.key_package_ref != after.key_package_ref
             || before.received_at != after.received_at
             || before.expires_at != after.expires_at
@@ -48,7 +48,7 @@ pub(in crate::chat_protocol::state_machine) fn fulfillment_fingerprint_families_
         if after.request_id == own_request_id {
             if after.status != RecoveryRequestStatus::Fulfilled
                 || !exact_terminal(&after.terminal)
-                || own_request.replace(key).is_some()
+                || own_request.replace((key, after.kind)).is_some()
             {
                 return false;
             }
@@ -73,10 +73,21 @@ pub(in crate::chat_protocol::state_machine) fn fulfillment_fingerprint_families_
         let (Some(before), Some(after)) = (&change.before, &change.after) else {
             return false;
         };
+        let key = (after.request_id, after.key_package_ref);
+        let recovery_kind = if after.request_id == own_request_id {
+            own_request
+                .filter(|(own_key, _)| *own_key == key)
+                .map(|(_, kind)| kind)
+        } else {
+            peer_requests.get(&key).map(|(request, _)| request.kind)
+        };
+        let Some(recovery_kind) = recovery_kind else {
+            return false;
+        };
         if before.request_id != after.request_id
             || before.target != after.target
             || before.bound_coordinate != after.bound_coordinate
-            || before.bound_coordinate != prior
+            || !recovery_coordinate_matches_prior(recovery_kind, &before.bound_coordinate, &prior)
             || before.key_package_ref != after.key_package_ref
             || before.received_at != after.received_at
             || before.expires_at != after.expires_at
@@ -87,7 +98,6 @@ pub(in crate::chat_protocol::state_machine) fn fulfillment_fingerprint_families_
         {
             return false;
         }
-        let key = (after.request_id, after.key_package_ref);
         let successor = if after.request_id == own_request_id {
             if after.status != ReservationStatus::Consumed
                 || !exact_terminal(&after.terminal)
@@ -114,13 +124,18 @@ pub(in crate::chat_protocol::state_machine) fn fulfillment_fingerprint_families_
             {
                 return false;
             }
-            // The executor admits only released peer packages. A package-end
-            // expiry is not this prior-bound family (minimum remaining package
-            // lifetime exceeds the request TTL) and must not enter its seal.
+            // The executor admits only released peer packages for short-TTL
+            // add/replace families. For 7-day joinAdd recoveries, the package
+            // lifetime may clamp expires_at == package_not_after, producing
+            // Reserved -> Expired when due.
             if expired && after.expires_at == after.package_not_after {
-                return false;
+                if request.kind != LeafRecoveryKind::JoinAdd {
+                    return false;
+                }
+                PackageStatus::Expired
+            } else {
+                PackageStatus::Available
             }
-            PackageStatus::Available
         };
         if expected_packages.insert(key, successor).is_some() {
             return false;
@@ -130,7 +145,10 @@ pub(in crate::chat_protocol::state_machine) fn fulfillment_fingerprint_families_
     let mut package_refs = BTreeSet::new();
     for edge in &effects.package_transitions {
         if edge.from != PackageStatus::Reserved
-            || !matches!(edge.to, PackageStatus::Consumed | PackageStatus::Available)
+            || !matches!(
+                edge.to,
+                PackageStatus::Consumed | PackageStatus::Available | PackageStatus::Expired
+            )
             || actual_packages
                 .insert((edge.request_id, edge.key_package_ref), edge.to)
                 .is_some()
@@ -200,8 +218,8 @@ pub(in crate::chat_protocol::state_machine) fn fulfillment_fingerprint_families_
         )
     });
 
-    own_request.is_some()
-        && own_request == own_reservation
+    own_request.map(|(key, _)| key).is_some()
+        && own_request.map(|(key, _)| key) == own_reservation
         && own_welcomes == 1
         && peer_requests.len() == peer_reservations.len()
         && expected_packages == actual_packages
@@ -541,6 +559,66 @@ impl RecoveryPlanEncoder {
                 self.bytes(commit_sha256);
                 self.metadata(metadata);
             }
+            TransitionBodyBinding::InviteLinkCreated {
+                prior,
+                next,
+                invite_link_id,
+            } => {
+                self.u8(13);
+                self.coordinate(prior);
+                self.coordinate(next);
+                self.bytes(invite_link_id);
+            }
+            TransitionBodyBinding::InviteLinkRevoked {
+                prior,
+                next,
+                invite_link_id,
+            } => {
+                self.u8(14);
+                self.coordinate(prior);
+                self.coordinate(next);
+                self.bytes(invite_link_id);
+            }
+            TransitionBodyBinding::InviteLinkRedemption {
+                next,
+                invite_link_id,
+                recovery_request_id,
+                key_package_ref,
+                recovery,
+            } => {
+                self.u8(15);
+                self.coordinate(next);
+                self.bytes(invite_link_id);
+                self.bytes(recovery_request_id);
+                self.bytes(key_package_ref);
+                self.acceptance_recovery(recovery);
+            }
+            TransitionBodyBinding::JoinRequestApproved {
+                prior,
+                next,
+                join_request_id,
+                join_request_digest,
+                invite_link_id,
+                requester,
+                requester_key_id,
+                requester_auth_generation,
+                recovery_request_id,
+                key_package_ref,
+                recovery,
+            } => {
+                self.u8(16);
+                self.coordinate(prior);
+                self.coordinate(next);
+                self.bytes(join_request_id);
+                self.bytes(join_request_digest);
+                self.bytes(invite_link_id);
+                self.device(requester);
+                self.bytes(requester_key_id);
+                self.u64(*requester_auth_generation);
+                self.bytes(recovery_request_id);
+                self.bytes(key_package_ref);
+                self.option(recovery.as_ref(), Self::acceptance_recovery);
+            }
         }
     }
 
@@ -581,6 +659,17 @@ impl RecoveryPlanEncoder {
         self.bytes(&value.key_package_wrapper_sha256);
         self.timestamp(value.requested_at);
         self.timestamp(value.expires_at);
+        if value.kind == LeafRecoveryKind::JoinAdd {
+            self.option(value.bound_generation.as_ref(), |encoder, generation| {
+                encoder.u64(*generation)
+            });
+            self.option(value.invite_link_id.as_ref(), |encoder, id| {
+                encoder.bytes(id)
+            });
+            self.option(value.join_request_id.as_ref(), |encoder, id| {
+                encoder.bytes(id)
+            });
+        }
         self.bytes(&value.canonical_digest);
     }
 

@@ -4045,18 +4045,23 @@ fn endpoint_has_idempotency_record(endpoint: &str) -> bool {
             | "blue.catbird.chat.cancelLeave"
             | "blue.catbird.chat.closeConversation"
             | "blue.catbird.chat.createConversation"
+            | "blue.catbird.chat.createInviteLink"
             | "blue.catbird.chat.deleteBlob"
             | "blue.catbird.chat.enrollDevice"
             | "blue.catbird.chat.prepareBlobUpload"
             | "blue.catbird.chat.rebindDeviceAuthentication"
+            | "blue.catbird.chat.redeemInviteLink"
             | "blue.catbird.chat.rejectWelcome"
             | "blue.catbird.chat.replenishKeyPackages"
             | "blue.catbird.chat.requestLeafRecovery"
             | "blue.catbird.chat.requestLeave"
             | "blue.catbird.chat.requestReset"
+            | "blue.catbird.chat.resolveJoinRequest"
             | "blue.catbird.chat.revokeDevice"
+            | "blue.catbird.chat.revokeInviteLink"
             | "blue.catbird.chat.sendMessage"
             | "blue.catbird.chat.submitTransition"
+            | "blue.catbird.chat.withdrawJoinRequest"
     )
 }
 
@@ -4114,6 +4119,14 @@ fn endpoint_accepts_kind(endpoint: &str, kind: SignedMutationKind) -> bool {
             kind == SignedMutationKind::WelcomeAcknowledgement
         }
         "blue.catbird.chat.rejectWelcome" => kind == SignedMutationKind::WelcomeRejection,
+        "blue.catbird.chat.createInviteLink" => kind == SignedMutationKind::InviteLinkCreate,
+        "blue.catbird.chat.revokeInviteLink" => kind == SignedMutationKind::InviteLinkRevoke,
+        "blue.catbird.chat.redeemInviteLink" => kind == SignedMutationKind::InviteLinkRedemption,
+        "blue.catbird.chat.resolveJoinRequest" => matches!(
+            kind,
+            SignedMutationKind::JoinRequestApprove | SignedMutationKind::JoinRequestReject
+        ),
+        "blue.catbird.chat.withdrawJoinRequest" => kind == SignedMutationKind::JoinRequestWithdraw,
         _ => false,
     }
 }

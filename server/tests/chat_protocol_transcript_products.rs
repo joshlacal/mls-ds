@@ -62,6 +62,10 @@ fn control_endpoint(kind: ControlEntryKind) -> &'static str {
         | ControlEntryKind::Metadata
         | ControlEntryKind::LeafRecoveryFulfillment
         | ControlEntryKind::LeaveCommitFulfillment => "blue.catbird.chat.submitTransition",
+        ControlEntryKind::InviteLinkCreated => "blue.catbird.chat.createInviteLink",
+        ControlEntryKind::InviteLinkRevoked => "blue.catbird.chat.revokeInviteLink",
+        ControlEntryKind::InviteLinkRedemption => "blue.catbird.chat.redeemInviteLink",
+        ControlEntryKind::JoinRequestApproved => "blue.catbird.chat.resolveJoinRequest",
     }
 }
 
@@ -85,6 +89,10 @@ fn all_thirteen_verified_control_variants_mint_one_strict_durable_and_response_p
                 kind,
                 ControlEntryKind::DirectRequestPublication
                     | ControlEntryKind::DirectRequestAcceptance
+                    | ControlEntryKind::InviteLinkCreated
+                    | ControlEntryKind::InviteLinkRevoked
+                    | ControlEntryKind::InviteLinkRedemption
+                    | ControlEntryKind::JoinRequestApproved
             )
         })
         .map(ControlEntryKind::type_id)
@@ -235,7 +243,7 @@ fn all_thirteen_verified_control_variants_mint_one_strict_durable_and_response_p
         );
         assert_eq!(
             products.canonical_response_json(),
-            serde_json::to_vec(products.response_entry())
+            catbird_server::atproto_conv::wire_json_bytes(products.response_entry())
                 .expect("serialize sole response authority")
                 .as_slice(),
             "exposed response bytes must be the exact generated DTO serialization"

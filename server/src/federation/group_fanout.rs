@@ -186,6 +186,7 @@ async fn prepare_fanout(
     let generation = raw_entry
         .get("generation")
         .or_else(|| raw_entry.pointer("/signedRequest/body/prior/generation"))
+        .or_else(|| raw_entry.pointer("/next/generation"))
         .and_then(Value::as_i64)
         .unwrap_or(current_generation);
 

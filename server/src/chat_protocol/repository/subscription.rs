@@ -85,7 +85,7 @@ pub(crate) async fn visible_events(
               AND event.event_position > $4
               AND event.event_position <= $5
               AND (session.supported_protocol_versions IS NULL
-                   OR event.event_kind IN ('watermark', 'conversationClosed')
+                   OR event.event_kind IN ('watermark', 'conversationClosed', 'joinRequest')
                    OR EXISTS (SELECT 1 FROM chat.conversations c
                        WHERE c.conversation_id = COALESCE(
                            CASE
@@ -340,8 +340,8 @@ async fn hydrate_inline_message_entries(
                 .insert(Box::new(original))
         };
         if let ProtocolEventPayload::MessageAvailableEvent(msg) = payload {
-            msg.entry = Some(app_entry);
-            msg.sequencer_receipt = opt_receipt;
+            msg.entry = Some(Box::new(app_entry));
+            msg.sequencer_receipt = opt_receipt.map(Box::new);
         }
     }
     Ok(())

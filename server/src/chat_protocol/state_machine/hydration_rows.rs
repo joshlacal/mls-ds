@@ -125,6 +125,14 @@ impl RecoveryPlanEncoder {
                 self.u8(2);
                 self.request(value);
             }
+            RecoveryOriginHydrationRow::InviteLinkRedemption(value) => {
+                self.u8(3);
+                self.transition(value);
+            }
+            RecoveryOriginHydrationRow::JoinRequestApproval(value) => {
+                self.u8(4);
+                self.transition(value);
+            }
         }
         self.option(value.terminal.as_ref(), Self::work_terminal_hydration);
     }
@@ -320,6 +328,14 @@ impl RecoveryPlanEncoder {
             RecoveryOriginEvidence::Request(value) => {
                 self.u8(2);
                 self.request(value);
+            }
+            RecoveryOriginEvidence::InviteLinkRedemption(value) => {
+                self.u8(3);
+                self.transition(value);
+            }
+            RecoveryOriginEvidence::JoinRequestApproval(value) => {
+                self.u8(4);
+                self.transition(value);
             }
         }
         self.option(value.terminal.as_ref(), Self::work_terminal);
@@ -641,6 +657,8 @@ pub(in crate::chat_protocol::state_machine) fn recovery_source_code(value: Recov
     match value {
         RecoverySource::Request => 1,
         RecoverySource::Acceptance => 2,
+        RecoverySource::InviteLinkRedemption => 3,
+        RecoverySource::JoinRequestApproval => 4,
     }
 }
 
@@ -756,6 +774,7 @@ pub(in crate::chat_protocol::state_machine) fn recovery_kind_code(value: LeafRec
     match value {
         LeafRecoveryKind::Add => 1,
         LeafRecoveryKind::Replace => 2,
+        LeafRecoveryKind::JoinAdd => 3,
     }
 }
 
@@ -802,6 +821,12 @@ pub(in crate::chat_protocol::state_machine) fn signed_mutation_kind_code(
         SignedMutationKind::BlobDeletion => 24,
         SignedMutationKind::Typing => 25,
         SignedMutationKind::DeviceApproval => 26,
+        SignedMutationKind::InviteLinkCreate => 28,
+        SignedMutationKind::InviteLinkRevoke => 29,
+        SignedMutationKind::InviteLinkRedemption => 30,
+        SignedMutationKind::JoinRequestApprove => 31,
+        SignedMutationKind::JoinRequestReject => 32,
+        SignedMutationKind::JoinRequestWithdraw => 33,
     }
 }
 

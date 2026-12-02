@@ -518,12 +518,89 @@ impl HydrationAuthority {
                     metadata: parse_metadata_snapshot(&value.metadata_snapshot())?,
                 },
             ),
+            VerifiedMutationProjection::InviteLinkCreate(value) => (
+                *value.transition_id().as_bytes(),
+                TransitionBodyBinding::InviteLinkCreated {
+                    prior: closed_coordinate(&value.prior())?,
+                    next: closed_coordinate(&value.next())?,
+                    invite_link_id: *value.invite_link_id().as_bytes(),
+                },
+            ),
+            VerifiedMutationProjection::InviteLinkRevoke(value) => (
+                *value.transition_id().as_bytes(),
+                TransitionBodyBinding::InviteLinkRevoked {
+                    prior: closed_coordinate(&value.prior())?,
+                    next: closed_coordinate(&value.next())?,
+                    invite_link_id: *value.invite_link_id().as_bytes(),
+                },
+            ),
+            VerifiedMutationProjection::InviteLinkRedemption(value) => {
+                let next = closed_coordinate_from_field(&entry.server_fields(), "next")?;
+                let recovery = parse_acceptance_recovery(&entry.server_fields())?;
+                if recovery.kind != LeafRecoveryKind::JoinAdd {
+                    return Err(StateMachineError::InvalidHydrationAuthority);
+                }
+                let key_package_ref: [u8; 32] = value
+                    .key_package_ref()
+                    .try_into()
+                    .map_err(|_| StateMachineError::InvalidHydrationAuthority)?;
+                (
+                    *value.transition_id().as_bytes(),
+                    TransitionBodyBinding::InviteLinkRedemption {
+                        next,
+                        invite_link_id: *value.invite_link_id().as_bytes(),
+                        recovery_request_id: *value.recovery_request_id().as_bytes(),
+                        key_package_ref,
+                        recovery,
+                    },
+                )
+            }
+            VerifiedMutationProjection::JoinRequestApprove(value) => {
+                let join_request_digest: [u8; 32] = value
+                    .join_request_digest()
+                    .try_into()
+                    .map_err(|_| StateMachineError::InvalidHydrationAuthority)?;
+                let redemption = parse_join_request_approved_redemption(entry)?;
+                let recovery = if entry.server_fields().get("recovery").is_some() {
+                    let parsed = parse_acceptance_recovery(&entry.server_fields())?;
+                    if parsed.kind != LeafRecoveryKind::JoinAdd {
+                        return Err(StateMachineError::InvalidHydrationAuthority);
+                    }
+                    Some(parsed)
+                } else {
+                    None
+                };
+                (
+                    *value.transition_id().as_bytes(),
+                    TransitionBodyBinding::JoinRequestApproved {
+                        prior: closed_coordinate(&value.prior())?,
+                        next: closed_coordinate(&value.next())?,
+                        join_request_id: *value.join_request_id().as_bytes(),
+                        join_request_digest,
+                        invite_link_id: redemption.invite_link_id,
+                        requester: redemption.requester,
+                        requester_key_id: redemption.requester_key_id,
+                        requester_auth_generation: redemption.requester_auth_generation,
+                        recovery_request_id: redemption.recovery_request_id,
+                        key_package_ref: redemption.key_package_ref,
+                        recovery,
+                    },
+                )
+            }
             _ => return Err(StateMachineError::InvalidHydrationAuthority),
         };
         if !transition_binding_is_route_bound(&body_binding, &self.expected_conversation_id) {
             return Err(StateMachineError::InvalidHydrationAuthority);
         }
-        if transition_body_prior(&body_binding) != locked.expected_prior.as_ref() {
+        if let TransitionBodyBinding::InviteLinkRedemption { next, .. } = &body_binding {
+            if !locked
+                .expected_prior
+                .as_ref()
+                .is_some_and(|prior| coordinate_only_successor(prior).is_ok_and(|exp| &exp == next))
+            {
+                return Err(StateMachineError::InvalidHydrationAuthority);
+            }
+        } else if transition_body_prior(&body_binding) != locked.expected_prior.as_ref() {
             return Err(StateMachineError::InvalidHydrationAuthority);
         }
         validate_special_server_fields(entry, &body_binding)?;

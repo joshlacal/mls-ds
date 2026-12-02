@@ -89,6 +89,11 @@ pub(crate) mod inventory;
 #[cfg(any(test, feature = "test-support"))]
 pub mod inventory;
 
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) mod invite_links;
+#[cfg(any(test, feature = "test-support"))]
+pub mod invite_links;
+
 #[allow(dead_code)]
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod key_packages;
