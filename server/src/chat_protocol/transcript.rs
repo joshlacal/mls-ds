@@ -1797,35 +1797,7 @@ pub fn decode_and_verify_signed_mutation(
     raw_json: &[u8],
     historical_public_key: &[u8],
 ) -> Result<VerifiedSignedMutation, AuthPrimitiveError> {
-    static VERIFIED_MUTATION_CACHE: std::sync::LazyLock<
-        std::sync::RwLock<std::collections::HashMap<([u8; 32], [u8; 32]), VerifiedSignedMutation>>,
-    > = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
-
-    if let Ok(pk) = <[u8; 32]>::try_from(historical_public_key) {
-        let raw_hash: [u8; 32] = Sha256::digest(raw_json).into();
-        let key = (raw_hash, pk);
-        if let Some(cached) = VERIFIED_MUTATION_CACHE
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .map(VerifiedSignedMutation::clone_for_verified_cache)
-        {
-            return Ok(cached);
-        }
-        let verified = verify_signed_mutation(
-            decode_canonical_signed_mutation(raw_json)?,
-            historical_public_key,
-        )?;
-        let mut guard = VERIFIED_MUTATION_CACHE
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= 4_096 {
-            guard.clear();
-        }
-        guard.insert(key, verified.clone_for_verified_cache());
-        return Ok(verified);
-    }
-
+    // Keep decoded mutations request-scoped: bodies can be too large for a count-bounded cache.
     verify_signed_mutation(
         decode_canonical_signed_mutation(raw_json)?,
         historical_public_key,
