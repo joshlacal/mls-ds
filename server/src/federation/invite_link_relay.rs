@@ -9,11 +9,10 @@
 //!   `listInviteLinks` reads to the sequencer DS.
 //! - `POST /xrpc/blue.catbird.mlsDS.getGroupJoinRequests`: relays admin
 //!   `listJoinRequests` reads to the sequencer DS.
-//! - `POST /xrpc/blue.catbird.mlsDS.deliverJoinRequestEvent`: pushes closed
-//!   `#joinRequestEvent` updates (`approved`, `rejected`, `withdrawn`,
-//!   `linkRevoked`) from the sequencer DS back to a remote requester's home DS,
-//!   updating `chat.remote_join_requests`, installing `chat.remote_group_memberships`
-//!   on approval, and emitting local `#joinRequestEvent` notifications.
+//! - `POST /xrpc/blue.catbird.mlsDS.deliverJoinRequestEvent`: delivers
+//!   `#joinRequestEvent` updates from the sequencer to requester and admin homes.
+//!   The requester home updates its ledger and ordered membership evidence, and
+//!   both homes record and emit accepted device events atomically.
 
 use axum::{
     body::Bytes,
@@ -450,7 +449,7 @@ pub(crate) async fn try_relay_group_join_requests(
     Ok(Some(bytes))
 }
 
-/// Outbound sequencer -> requester home-DS S2S delivery for `#joinRequestEvent`.
+/// Outbound S2S delivery of `#joinRequestEvent` to a requester or admin home.
 pub(crate) async fn deliver_join_request_event_to_remote_home(
     pool: &DbPool,
     route_resolver: Option<&super::super::resolver::DsResolver>,
@@ -458,6 +457,10 @@ pub(crate) async fn deliver_join_request_event_to_remote_home(
     target_home_did: &str,
     request: &DeliverJoinRequestEventRequest,
 ) -> Result<(), GroupRelayError> {
+    super::super::peer_policy::ensure_federation_open().map_err(GroupRelayError::from_local)?;
+    super::super::peer_policy::enforce_join_request_event_peer_policy(pool, target_home_did)
+        .await
+        .map_err(GroupRelayError::from_local)?;
     let response = post_s2s_json(
         pool,
         route_resolver,
@@ -925,10 +928,11 @@ async fn handle_deliver_join_request_event(
 }
 
 fn join_request_delivery_storage(error: impl std::fmt::Debug) -> Response {
+    tracing::error!(?error, "could not persist join request event");
     s2s_err(
         StatusCode::INTERNAL_SERVER_ERROR,
         "InternalServerError",
-        format!("{error:?}"),
+        "could not persist join request event",
     )
 }
 

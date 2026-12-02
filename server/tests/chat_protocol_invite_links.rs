@@ -2770,6 +2770,13 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
     })
     .await
     .expect("immediate approval delivery reached the temporarily unavailable home");
+    let peer_status: String =
+        sqlx::query_scalar("SELECT status FROM federation_peers WHERE ds_did = $1")
+            .bind(ds_b_did)
+            .fetch_one(&pool_a)
+            .await
+            .unwrap();
+    assert_eq!(peer_status, "pending", "open-intelligent admitted the peer");
     let queue = OutboundQueue::new(
         pool_a.clone(),
         AuthMiddleware::new(),
@@ -2817,6 +2824,16 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
         queue.process_item(&item, &outbound, &auth_sign),
     )
     .await;
+
+    let delivered: String = sqlx::query_scalar("SELECT status FROM outbound_queue WHERE id = $1")
+        .bind(&queue_id)
+        .fetch_one(&pool_a)
+        .await
+        .unwrap();
+    assert_eq!(
+        delivered, "delivered",
+        "the queue recorded the retry acknowledgement"
+    );
 
     // Wait briefly for post-commit S2S `deliverJoinRequestEvent` to land on `ds_b`.
     let mut carol_remote_status = String::new();

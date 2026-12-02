@@ -784,14 +784,25 @@ async fn handle_withdraw_join_request(
                     .and_then(Value::as_str)
                     .and_then(|id| Uuid::parse_str(id).ok())
                     .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
+                let resolved_at = response
+                    .pointer("/joinRequest/resolvedAt")
+                    .and_then(Value::as_str)
+                    .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                    .map(|value| value.with_timezone(&Utc))
+                    .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
                 let mut tx = pool
                     .begin()
                     .await
                     .map_err(|_| ChatFailure::storage(ENDPOINT))?;
-                let changed =
-                    update_remote_join_request_status(&mut *tx, jr_id, "withdrawn", now, now)
-                        .await
-                        .map_err(|error| invite_link_failure(ENDPOINT, error))?;
+                let changed = update_remote_join_request_status(
+                    &mut *tx,
+                    jr_id,
+                    "withdrawn",
+                    resolved_at,
+                    now,
+                )
+                .await
+                .map_err(|error| invite_link_failure(ENDPOINT, error))?;
                 if changed {
                     let devices: Vec<(String, Uuid)> = sqlx::query_as(
                         "SELECT user_did, device_id FROM chat.devices \

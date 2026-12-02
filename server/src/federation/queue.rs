@@ -769,13 +769,15 @@ impl OutboundQueue {
             self.defer_for_closed_gate(item, &e.to_string()).await;
             return;
         }
-        // 1. Recheck peer policy immediately before send; denial stops/cancels delivery
-        if !self.peer_policy_allows(item).await {
+        // Join request replies recheck their peer policy in their shared
+        // immediate/retry transport, including previously admitted pending peers.
+        if item.method == DELIVER_JOIN_REQUEST_EVENT_NSID {
+            self.process_join_request_event(item).await;
             return;
         }
 
-        if item.method == DELIVER_JOIN_REQUEST_EVENT_NSID {
-            self.process_join_request_event(item).await;
+        // 1. Recheck peer policy immediately before send; denial stops/cancels delivery
+        if !self.peer_policy_allows(item).await {
             return;
         }
 
