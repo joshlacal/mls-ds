@@ -120,6 +120,12 @@ Chose: a successfully device-signed Labyrinth read or write wakes an active chat
 
 Reversible until: merge and production deployment of the Dec 1 mls-ds lane. Override by: providing an equivalent authenticated activity signal to the promotion gate and testing Labyrinth-only use. Governing plan: workspace `docs/execution-plans/2026-11-16-dec1-security-plan-question-22.md`, WP-S1.
 
+## 2026-12-02 · mls-ds cutover · Preserve PostgreSQL transport settings
+
+Use the PostgreSQL client library's supported environment variables for URL connection settings (provisional). PostgreSQL 16 treats a URI in `PGDATABASE` as the database name, so that approach fails for both `psql` and `pg_dump`. Remote URL connections default to certificate and hostname verification, account for an explicit host address, and reject settings that would bypass TLS. Unsupported options, including a TLS private-key passphrase and service profiles, fail validation before a connection is attempted. Local peer authentication retains its existing path.
+
+Reversible before merging PR #84. A future transport can support additional libpq parameters through a protected connection configuration, with tests against the PostgreSQL clients. Governing runbook: [OpenMLS clean-slate cutover](../scripts/pq0010-cutover/README.md).
+
 ## 2026-12-02 · mls-ds invite links · Deliver cross-home join request events durably
 
 Record cross-home join request deliveries in the existing federation queue during the source transaction. The home can retry a delivery while its requester ledger or admin membership is still being installed. Requester status, membership evidence, and device events commit together on receipt. An optional admin recipient identifies requested and withdrawn events for a remote admin's home. That home checks its own active membership and the sending sequencer before recording or delivering the notice, and treats withdrawal as terminal. Conversation close preserves only outstanding terminal invite notices until acknowledgement. Immediate delivery and retries apply the same mode-aware policy for peers already admitted by federation. The receipt ledger and close policy use a new migration for databases that already applied the invite-link schema. A home that has recorded an authenticated close settles delayed approvals as history and leaves the remote membership index closed. Invite handoffs and ordered group delivery share the close transaction lock.
