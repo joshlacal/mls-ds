@@ -844,6 +844,15 @@ mod tests {
 
         let closed_at = fresh_time + chrono::Duration::seconds(1);
         let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO chat.protocol_instances (protocol_instance_id, cursor_key_id) \
+             VALUES ($1, chat.ed25519_key_id($2))",
+        )
+        .bind(Uuid::new_v4())
+        .bind([0x51_u8; 32].as_slice())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
         crate::chat_protocol::repository::close_terminal::append_remote_close_event(
             &mut tx,
             conversation,
