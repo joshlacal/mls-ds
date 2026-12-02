@@ -1,0 +1,68 @@
+# OpenMLS `0.10` (`0x0010`) Clean-Slate Cutover Scripts
+
+Catbird Chat is cutting over from the interim OpenMLS 0.9 post-quantum cipher suite (`0x004D`) to the IETF MLS draft-08 post-quantum cipher suite **`0x0010`** (`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`, OpenMLS `0.10.0-rc.1`). Because `0x004D` and `0x0010` wire bytes and persisted group states are incompatible, this directory provides the reviewed, transactional server-side cutover and clean-slate wipe suite for `catbird_mls` (`mls-ds`), `circle_appview` (`nest/circle-appview`), and `catbird_push_prod` (`nest` D2 MLS push gateway keys only).
+
+## Non-Negotiable Safety Invariants
+
+1. **Zero Catbird `nest` user sessions wiped or invalidated**:
+   - Active Catbird user OAuth sessions, refresh tokens, and DPoP keys live in **Valkey DB `1`** (`valkey-server.service`, `catbird:v2:session:*` and `catbird:v3:ps:*`). `run_pq0010_cutover.py` uses a strict read-only + `BGSAVE` command allowlist (`PING`, `DBSIZE`, `SCAN`, `INFO`, `BGSAVE`, `LASTSAVE`), refuses to run if `valkey-server.service` or `catbird-nest-prod.service` is not `active`, and enforces `post_count >= pre_count` before and after cutover.
+   - Bluesky DM (`chat.bsky.convo`) notification tables in `catbird_push_prod` (`chat_muted_convos`, `chat_notified_watermarks`, `chat_poll_state`, `chat_mute_sync_generations`) and social push / account tables (`push_accounts`, `user_devices`, `push_preferences`, `notification_preferences`, `activity_subscriptions`, `push_event_*`, `witness_*`, `_sqlx_migrations`) are **never** modified. `03-nest-push-clean-slate-wipe.sql` runs inside `REPEATABLE READ` and `ASSERT`s identical pre/post row counts on every table in `catbird_push_prod` outside `public.push_gateway_keys`.
+   - Standalone Circle AppView `oauth_sessions` in `circle_appview` are also preserved (`post_count == pre_count`).
+2. **Dry-run `ROLLBACK` by default**:
+   - Every `.sql` script defaults to `pq0010_commit = 0` (`ROLLBACK`) if invoked standalone without `-v pq0010_commit=1`.
+   - `run-pq0010-cutover.sh` defaults to `--dry-run` (`ROLLBACK`). Committing requires `--execute-pq0010-cutover --backup-dir <dir>`.
+
+## Inventory & Five Audit Fixes Included
+
+| File | Target | Purpose |
+|---|---|---|
+| `00-apply-pq0010-migration.sql` | `catbird_mls` | Applies `server/migrations/20261201000001_pq0010_protocol_capabilities.sql` and records its verified sqlx SHA-384 checksum (`faec94be...`) in `_sqlx_migrations` without requiring `sqlx-cli` on `netcup` (`SKIP_MIGRATIONS=1`). |
+| `01-mlsds-clean-slate-wipe.sql` | `catbird_mls` | Truncates all 94 semantic `chat.*` tables + 6 `labyrinth.*` tables with `RESTART IDENTITY`, restarts standalone `chat.relationship_projection_revision_seq` (**Gap 2**), zeroes `chat.direct_request_budget` `pending_bytes`/`retained_bytes` (**Gap 1**), deletes lowercase UUIDv4 Clean Chat rows in `public.{federation_outbox,outbound_queue,federation_sync_state}` (**Gap 3**), and preserves singletons + `direct_request_receipt_keys` + `service_auth_admissions`. |
+| `02-circle-appview-clean-slate-wipe.sql` | `circle_appview` | Truncates the 15 Circle index/state tables (`RESTART IDENTITY`) while asserting exact preservation of `oauth_sessions`, `_sqlx_migrations`, `circle_account_status`, `circle_identity_cursor`, `auth_jti_nonce`, and `moderation_account_labels`. |
+| `03-nest-push-clean-slate-wipe.sql` | `catbird_push_prod` | Deletes **only** `public.push_gateway_keys WHERE allowed_mls_service_did = 'did:web:chat.catbird.blue'` (**Gap 4**) with `DO $$ ASSERT ... $$` guards refusing if any FK/trigger exists on `push_gateway_keys` or if any other table changes count. |
+| `04-assert-pq0010-post-cutover.sql` | `catbird_mls` | Read-only post-cutover verification gate checking 159 clean migrations, `0x0010` `cipherSuite`, zeroed singletons, 0 rows across all 100 semantic `chat`/`labyrinth` tables, reset sequences, and 0 UUIDv4 rows in `public` federation tables. |
+| `run_pq0010_cutover.py` / `run-pq0010-cutover.sh` | All 3 DBs + Valkey DB 1 | Orchestrates `--dry-run` (`ROLLBACK`) or `--execute-pq0010-cutover` (`BGSAVE`, `pg_dump -Fc` + `pg_restore --list`, systemd quiesce check, `COMMIT`, post-cutover gate, and pre/post `nest` Valkey + Postgres session assertions). |
+| `purge_test_pds_spaces.py` | Swan / PDSes | **Gap 5** allowlist-gated read-only inventory (`--dry-run`) and authenticated XRPC cleanup (`--execute`) of test `blue.catbird.circle*` / `blue.catbird.labyrinth.*` Spaces and `blue.catbird.labyrinth.mailboxKeys` records (never touching non-Catbird Spaces or logging out `nest` sessions). |
+
+## Production Usage on `netcup`
+
+### 1. Read-Only / Transactional `ROLLBACK` Dry-Run (Safe Anytime)
+```bash
+sudo ./scripts/pq0010-cutover/run-pq0010-cutover.sh --dry-run
+```
+
+### 2. Gap 5 Test Space Inventory (Read-Only)
+```bash
+sudo python3 ./scripts/pq0010-cutover/purge_test_pds_spaces.py \
+  --dry-run \
+  --swan-data-dir /srv/swan/data \
+  --allow-did did:plc:6u6rzv6fk3ga37kgs3tybgdk \
+  --allow-did did:plc:6x2t6llidn5hj56zhrtd7qnv \
+  --allow-did did:plc:7wr3tbi7gg5nyuocq64qietz
+```
+
+### 3. Coordinated Stage 2 Cutover Window
+```bash
+# 1. Stop write-accepting MLS & Circle services ONLY (NEVER stop catbird-nest-prod or valkey-server!):
+sudo systemctl stop catbird-mls-server.service catbird-circle-appview.service
+
+# 2. Execute backed-up, session-fenced cutover:
+sudo ./scripts/pq0010-cutover/run-pq0010-cutover.sh \
+  --execute-pq0010-cutover \
+  --backup-dir "/root/catbird-deploy/pq0010-cutover-$(date -u +%Y%m%dT%H%M%SZ)"
+
+# 3. Clear test accounts' Swan / PDS Circle & Labyrinth Spaces + mailboxKeys before restarting circle-appview,
+#    then deploy Phase 2 mls-ds (0x0010) via catbird-deploy and start catbird-circle-appview.
+```
+
+## Emergency Database Rollback Notes
+
+- **`catbird_mls`**: Do **not** use `pg_restore --clean` (PostgreSQL partitioned table `outbound_queue_default` fails under `--clean`). Instead, with `catbird-mls-server.service` stopped, recreate `catbird_mls` and restore from `<backup-dir>/catbird_mls.dump`:
+  ```bash
+  sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -d postgres \
+    -c "DROP DATABASE catbird_mls;" \
+    -c "CREATE DATABASE catbird_mls;"
+  sudo /usr/sbin/runuser -u postgres -- pg_restore --no-password --exit-on-error -d catbird_mls "<backup-dir>/catbird_mls.dump"
+  ```
+- **`circle_appview`**: Restore `<backup-dir>/circle_appview.dump` into a freshly recreated `circle_appview` database while `catbird-circle-appview.service` is stopped.
+- **`catbird_push_prod` (`push_gateway_keys` only)**: Do **not** drop `catbird_push_prod`; if needed, re-import rows from `<backup-dir>/catbird_push_prod_push_gateway_keys.dump` (`pg_restore --data-only --table=push_gateway_keys`).
