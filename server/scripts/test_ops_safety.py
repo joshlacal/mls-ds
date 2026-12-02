@@ -1126,8 +1126,8 @@ sys.exit(0 if st == "active" else 3)
         #    and override weaker inherited environment variables, while display redacts secrets/query.
         remote_url = (
             f"postgresql://cutover_role:{SECRET}@pg.internal.catbird.blue:5432/catbird_mls"
-            "?sslmode=verify-full&sslrootcert=/etc/ssl/pg-ca.pem"
-            "&sslcert=/etc/ssl/client.crt&sslkey=/etc/ssl/client.key"
+            "?sslmode=verify-full&sslrootcert=/etc/ssl/pg+ca.pem"
+            "&sslcert=/etc/ssl/client%2Bcert.crt&sslkey=/etc/ssl/client.key"
             "&channel_binding=require"
         )
         with tempfile.TemporaryDirectory(prefix="pq0010-tls-") as tmp:
@@ -1185,8 +1185,8 @@ sys.exit(0 if st == "active" else 3)
             for rec in records:
                 self.assertEqual(rec["PGHOST"], "pg.internal.catbird.blue")
                 self.assertEqual(rec["PGSSLMODE"], "verify-full")
-                self.assertEqual(rec["PGSSLROOTCERT"], "/etc/ssl/pg-ca.pem")
-                self.assertEqual(rec["PGSSLCERT"], "/etc/ssl/client.crt")
+                self.assertEqual(rec["PGSSLROOTCERT"], "/etc/ssl/pg+ca.pem")
+                self.assertEqual(rec["PGSSLCERT"], "/etc/ssl/client+cert.crt")
                 self.assertEqual(rec["PGSSLKEY"], "/etc/ssl/client.key")
                 self.assertEqual(rec["PGDATABASE"], "catbird_mls")
                 self.assertEqual(rec["PGGSSENCMODE"], "disable")
@@ -1220,6 +1220,7 @@ sys.exit(0 if st == "active" else 3)
             f"{bare_remote}?service=staging",
             f"{bare_remote}?sslmode=verify-full&sslmode=require",
             f"{bare_remote}?sslrootcert=",
+            f"{bare_remote}?sslrootcert=/etc/ssl/pg%bad-path.pem",
             f"{bare_remote}#frag",
         ):
             with self.subTest(bad_url=bad_url):

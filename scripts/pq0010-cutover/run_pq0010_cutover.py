@@ -28,7 +28,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import parse_qsl, unquote, urlparse
+from urllib.parse import unquote, urlparse
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -143,11 +143,6 @@ def parse_pg_url_env(db_url: str) -> tuple[str, dict[str, str]]:
     try:
         parsed = urlparse(db_url)
         port = parsed.port
-        query = (
-            parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True, errors="strict")
-            if parsed.query
-            else []
-        )
     except ValueError as exc:
         raise CutoverError("Malformed PostgreSQL URL") from exc
     if parsed.scheme not in ("postgres", "postgresql") or not parsed.hostname:
@@ -169,7 +164,16 @@ def parse_pg_url_env(db_url: str) -> tuple[str, dict[str, str]]:
         env["PGPASSWORD"] = unquote(parsed.password)
 
     seen_query_keys: set[str] = set()
-    for key, value in query:
+    # libpq URI parameters use percent encoding and preserve literal '+' characters.
+    for pair in parsed.query.split("&") if parsed.query else ():
+        raw_key, separator, raw_value = pair.partition("=")
+        if not separator or re.search(r"%(?![0-9a-fA-F]{2})", pair):
+            raise CutoverError("Malformed PostgreSQL URL query parameter")
+        try:
+            key = unquote(raw_key, errors="strict")
+            value = unquote(raw_value, errors="strict")
+        except UnicodeError as exc:
+            raise CutoverError("Malformed PostgreSQL URL query parameter") from exc
         if key in seen_query_keys:
             raise CutoverError(f"Duplicate PostgreSQL URL query parameter: {key!r}")
         seen_query_keys.add(key)
