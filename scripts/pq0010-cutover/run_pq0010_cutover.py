@@ -28,7 +28,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -59,8 +59,6 @@ NEST_PROTECTED_SQL_METRICS = (
     "push_gateway_keys_non_mls",
 )
 
-PG_TLS_ENV_VARS = ("PGSSLMODE", "PGSSLROOTCERT")
-
 
 class CutoverError(RuntimeError):
     """Raised when any preflight, backup, SQL, or session-preservation gate fails."""
@@ -84,24 +82,111 @@ def redact_db_target(db_name: str, db_url: Optional[str]) -> str:
         return "url:(redacted)"
 
 
+_PG_QUERY_TO_ENV: dict[str, str] = {
+    "sslmode": "PGSSLMODE",
+    "sslrootcert": "PGSSLROOTCERT",
+    "sslcert": "PGSSLCERT",
+    "sslkey": "PGSSLKEY",
+    "sslcrl": "PGSSLCRL",
+    "sslcrldir": "PGSSLCRLDIR",
+    "ssl_min_protocol_version": "PGSSLMINPROTOCOLVERSION",
+    "ssl_max_protocol_version": "PGSSLMAXPROTOCOLVERSION",
+    "sslcompression": "PGSSLCOMPRESSION",
+    "sslsni": "PGSSLSNI",
+    "channel_binding": "PGCHANNELBINDING",
+    "connect_timeout": "PGCONNECT_TIMEOUT",
+    "application_name": "PGAPPNAME",
+    "target_session_attrs": "PGTARGETSESSIONATTRS",
+    "hostaddr": "PGHOSTADDR",
+    "krbsrvname": "PGKRBSRVNAME",
+    "gssencmode": "PGGSSENCMODE",
+    "options": "PGOPTIONS",
+}
+
+_INHERITED_PG_TLS_ENV_KEYS: tuple[str, ...] = (
+    "PGSSLMODE",
+    "PGSSLROOTCERT",
+    "PGSSLCERT",
+    "PGSSLKEY",
+    "PGSSLCRL",
+    "PGSSLCRLDIR",
+    "PGSSLMINPROTOCOLVERSION",
+    "PGSSLMAXPROTOCOLVERSION",
+    "PGSSLCOMPRESSION",
+    "PGSSLSNI",
+    "PGCHANNELBINDING",
+    "PGGSSENCMODE",
+    "PGKRBSRVNAME",
+)
+
+_VALID_SSLMODES = frozenset({"disable", "allow", "prefer", "require", "verify-ca", "verify-full"})
+_REMOTE_ALLOWED_SSLMODES = frozenset({"require", "verify-ca", "verify-full"})
+_VALID_CHANNEL_BINDINGS = frozenset({"disable", "prefer", "require"})
+_LOOPBACK_PG_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _is_loopback_pg_host(host: str) -> bool:
+    normalized = host.strip().lower()
+    return normalized in _LOOPBACK_PG_HOSTS or normalized.startswith("/")
+
+
+def _uses_remote_pg_transport(env: dict[str, str]) -> bool:
+    host = env["PGHOST"]
+    hostaddr = env.get("PGHOSTADDR")
+    return not _is_loopback_pg_host(host) or (
+        hostaddr is not None and hostaddr not in {"127.0.0.1", "::1"}
+    )
+
+
 def parse_pg_url_env(db_url: str) -> tuple[str, dict[str, str]]:
-    """Validate a PostgreSQL URL and pass it to libpq without placing secrets in argv."""
-    parsed = urlparse(db_url)
+    """Use supported libpq defaults and reject options that cannot be preserved."""
+    try:
+        parsed = urlparse(db_url)
+        port = parsed.port
+        query = (
+            parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True, errors="strict")
+            if parsed.query
+            else []
+        )
+    except ValueError as exc:
+        raise CutoverError("Malformed PostgreSQL URL") from exc
     if parsed.scheme not in ("postgres", "postgresql") or not parsed.hostname:
         raise CutoverError("Invalid PostgreSQL URL (must use postgres:// or postgresql:// with explicit host)")
-    # Preserve the prior eager validation of malformed and out-of-range ports.
-    _ = parsed.port
-    dbname = (parsed.path or "").lstrip("/")
+    if parsed.fragment:
+        raise CutoverError("Invalid PostgreSQL URL (fragments are not supported)")
+    dbname = unquote((parsed.path or "").lstrip("/"))
     if not dbname or "/" in dbname:
         raise CutoverError("Invalid PostgreSQL URL database path")
-    # PGDATABASE accepts a PostgreSQL URI. Keeping it intact preserves every
-    # libpq option in the query string instead of silently reducing the URL to
-    # host/user/password fields. Also retain inherited server-authentication
-    # defaults; libpq URI options remain authoritative when present.
-    env: dict[str, str] = {"PGDATABASE": db_url}
-    for env_name in PG_TLS_ENV_VARS:
-        if env_name in os.environ:
-            env[env_name] = os.environ[env_name]
+    env: dict[str, str] = {
+        "PGHOST": parsed.hostname,
+        "PGDATABASE": dbname,
+    }
+    if port is not None:
+        env["PGPORT"] = str(port)
+    if parsed.username:
+        env["PGUSER"] = unquote(parsed.username)
+    if parsed.password:
+        env["PGPASSWORD"] = unquote(parsed.password)
+
+    seen_query_keys: set[str] = set()
+    for key, value in query:
+        if key in seen_query_keys:
+            raise CutoverError(f"Duplicate PostgreSQL URL query parameter: {key!r}")
+        seen_query_keys.add(key)
+        env_name = _PG_QUERY_TO_ENV.get(key)
+        if env_name is None:
+            raise CutoverError(f"Unsupported PostgreSQL URL query parameter: {key!r}")
+        if value == "":
+            raise CutoverError(f"Empty PostgreSQL URL query parameter value for {key!r}")
+        if key == "sslmode" and value not in _VALID_SSLMODES:
+            raise CutoverError("Invalid PostgreSQL sslmode")
+        if key == "channel_binding" and value not in _VALID_CHANNEL_BINDINGS:
+            raise CutoverError(f"Invalid PostgreSQL channel_binding: {value!r}")
+        env[env_name] = value
+
+    if _uses_remote_pg_transport(env) and env.get("PGSSLMODE", "verify-full") not in _REMOTE_ALLOWED_SSLMODES:
+        raise CutoverError("Remote PostgreSQL URL must use sslmode=verify-full, verify-ca, or require")
+
     return dbname, env
 
 
@@ -129,7 +214,18 @@ class PgTarget:
             "PATH": os.environ.get("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
             "LC_ALL": "C",
         }
-        env.update(self.pg_env)
+        if self.db_url:
+            for key in _INHERITED_PG_TLS_ENV_KEYS:
+                inherited = os.environ.get(key)
+                if inherited:
+                    env[key] = inherited
+            env.update(self.pg_env)
+            if _uses_remote_pg_transport(env):
+                if env.setdefault("PGSSLMODE", "verify-full") not in _REMOTE_ALLOWED_SSLMODES:
+                    raise CutoverError(f"Remote PostgreSQL target {self.label} requires TLS")
+                # libpq otherwise prefers GSS encryption over certificate-checked TLS.
+                if env.setdefault("PGGSSENCMODE", "disable") != "disable":
+                    raise CutoverError(f"Remote PostgreSQL target {self.label} requires gssencmode=disable")
         return env
 
     def _peer_prefix(self) -> list[str]:

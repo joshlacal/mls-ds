@@ -119,3 +119,9 @@ Reversible until: merge and production deployment of the Dec 1 mls-ds lane. Over
 Chose: a successfully device-signed Labyrinth read or write wakes an active chat device using the same coarse UTC-day activity stamp as chat reads (provisional). Because: the full-loss restore gate treats a dormant sibling as lost, but a device using only Labyrinth previously remained dormant and could not veto a pending replacement. An invalid device signature cannot wake it. Rejected: using chat-only activity as the full-loss signal or a fine-grained per-request timestamp.
 
 Reversible until: merge and production deployment of the Dec 1 mls-ds lane. Override by: providing an equivalent authenticated activity signal to the promotion gate and testing Labyrinth-only use. Governing plan: workspace `docs/execution-plans/2026-11-16-dec1-security-plan-question-22.md`, WP-S1.
+
+## 2026-12-02 · mls-ds cutover · Preserve PostgreSQL transport settings
+
+Use the PostgreSQL client library's supported environment variables for URL connection settings (provisional). PostgreSQL 16 treats a URI in `PGDATABASE` as the database name, so that approach fails for both `psql` and `pg_dump`. Remote URL connections default to certificate and hostname verification, account for an explicit host address, and reject settings that would bypass TLS. Unsupported options, including a TLS private-key passphrase and service profiles, fail validation before a connection is attempted. Local peer authentication retains its existing path.
+
+Reversible before merging PR #84. A future transport can support additional libpq parameters through a protected connection configuration, with tests against the PostgreSQL clients. Governing runbook: [OpenMLS clean-slate cutover](../scripts/pq0010-cutover/README.md).
