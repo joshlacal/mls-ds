@@ -891,6 +891,21 @@ fn enforce_contract_order(
             prior = Some(key_package_ref);
         }
     }
+    if definition_name == "inviteLinkCreateBody" {
+        if let Some(allowed) = object.get("allowedDids") {
+            let values = value_array(allowed)?;
+            let mut prior: Option<&[u8]> = None;
+            for value in values {
+                let did = value_did(value)?.as_str().as_bytes();
+                if prior.is_some_and(|previous| previous >= did) {
+                    return Err(AuthPrimitiveError::invalid(
+                        "allowedDids are not strictly ordered and unique",
+                    ));
+                }
+                prior = Some(did);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1070,6 +1085,36 @@ signed_mutation_kinds!(
         WelcomeRejection,
         "welcomeRejectionBody",
         "CATBIRD-CHAT-WELCOME-REJECT\0"
+    ),
+    (
+        InviteLinkCreate,
+        "inviteLinkCreateBody",
+        "CATBIRD-CHAT-INVITE-LINK-CREATE\0"
+    ),
+    (
+        InviteLinkRevoke,
+        "inviteLinkRevokeBody",
+        "CATBIRD-CHAT-INVITE-LINK-REVOKE\0"
+    ),
+    (
+        InviteLinkRedemption,
+        "inviteLinkRedemptionBody",
+        "CATBIRD-CHAT-INVITE-LINK-REDEEM\0"
+    ),
+    (
+        JoinRequestApprove,
+        "joinRequestApproveBody",
+        "CATBIRD-CHAT-JOIN-REQUEST-APPROVE\0"
+    ),
+    (
+        JoinRequestReject,
+        "joinRequestRejectBody",
+        "CATBIRD-CHAT-JOIN-REQUEST-REJECT\0"
+    ),
+    (
+        JoinRequestWithdraw,
+        "joinRequestWithdrawBody",
+        "CATBIRD-CHAT-JOIN-REQUEST-WITHDRAW\0"
     ),
 );
 
@@ -1285,6 +1330,7 @@ impl CanonicalSignedMutation {
                 | SignedMutationKind::LeafRecoveryCancellation
                 | SignedMutationKind::ParticipantAcceptance
                 | SignedMutationKind::LeafRecoveryFulfillment
+                | SignedMutationKind::InviteLinkRedemption
         ) {
             return Err(AuthPrimitiveError::invalid("recovery mutation kind"));
         }
@@ -1406,24 +1452,49 @@ fn exact_wrapper_fields(
 // presentation is accepted; all other signed operations retain their existing
 // exact field and representation rules.
 fn generated_transition_body_name(type_id: &str) -> Result<&'static str, AuthPrimitiveError> {
-    let (wrapper_name, body_name) = match type_id.strip_prefix(TYPE_PREFIX) {
-        Some("signedCommitTransition") => ("signedCommitTransition", "commitTransitionBody"),
-        Some("signedPolicyTransition") => ("signedPolicyTransition", "policyTransitionBody"),
+    let (union_name, wrapper_name, body_name) = match type_id.strip_prefix(TYPE_PREFIX) {
+        Some("signedCommitTransition") => (
+            "signedTransition",
+            "signedCommitTransition",
+            "commitTransitionBody",
+        ),
+        Some("signedPolicyTransition") => (
+            "signedTransition",
+            "signedPolicyTransition",
+            "policyTransitionBody",
+        ),
         Some("signedLeafRecoveryFulfillment") => (
+            "signedTransition",
             "signedLeafRecoveryFulfillment",
             "leafRecoveryFulfillmentBody",
         ),
-        Some("signedMetadataTransition") => ("signedMetadataTransition", "metadataTransitionBody"),
-        Some("signedLeaveCommitFulfillment") => {
-            ("signedLeaveCommitFulfillment", "leaveCommitFulfillmentBody")
-        }
+        Some("signedMetadataTransition") => (
+            "signedTransition",
+            "signedMetadataTransition",
+            "metadataTransitionBody",
+        ),
+        Some("signedLeaveCommitFulfillment") => (
+            "signedTransition",
+            "signedLeaveCommitFulfillment",
+            "leaveCommitFulfillmentBody",
+        ),
+        Some("signedJoinRequestApprove") => (
+            "signedJoinRequestResolution",
+            "signedJoinRequestApprove",
+            "joinRequestApproveBody",
+        ),
+        Some("signedJoinRequestReject") => (
+            "signedJoinRequestResolution",
+            "signedJoinRequestReject",
+            "joinRequestRejectBody",
+        ),
         _ => {
             return Err(AuthPrimitiveError::invalid(
                 "unknown generated transition wrapper",
             ))
         }
     };
-    let union = definition("signedTransition")?;
+    let union = definition(union_name)?;
     let wrapper_ref = format!("#{wrapper_name}");
     let body_ref = format!("#{body_name}");
     let allowed_wrapper = union["type"] == "union"
@@ -2080,6 +2151,12 @@ projection_types!(
     (LeaveCommitFulfillment, LeaveCommitFulfillmentProjection),
     (WelcomeAcknowledgement, WelcomeAcknowledgementProjection),
     (WelcomeRejection, WelcomeRejectionProjection),
+    (InviteLinkCreate, InviteLinkCreateProjection),
+    (InviteLinkRevoke, InviteLinkRevokeProjection),
+    (InviteLinkRedemption, InviteLinkRedemptionProjection),
+    (JoinRequestApprove, JoinRequestApproveProjection),
+    (JoinRequestReject, JoinRequestRejectProjection),
+    (JoinRequestWithdraw, JoinRequestWithdrawProjection),
 );
 
 fn projection_for(value: &VerifiedSignedMutation) -> VerifiedMutationProjection<'_> {
@@ -2181,6 +2258,24 @@ fn projection_for(value: &VerifiedSignedMutation) -> VerifiedMutationProjection<
         SignedMutationKind::WelcomeRejection => {
             VerifiedMutationProjection::WelcomeRejection(WelcomeRejectionProjection(value))
         }
+        SignedMutationKind::InviteLinkCreate => {
+            VerifiedMutationProjection::InviteLinkCreate(InviteLinkCreateProjection(value))
+        }
+        SignedMutationKind::InviteLinkRevoke => {
+            VerifiedMutationProjection::InviteLinkRevoke(InviteLinkRevokeProjection(value))
+        }
+        SignedMutationKind::InviteLinkRedemption => {
+            VerifiedMutationProjection::InviteLinkRedemption(InviteLinkRedemptionProjection(value))
+        }
+        SignedMutationKind::JoinRequestApprove => {
+            VerifiedMutationProjection::JoinRequestApprove(JoinRequestApproveProjection(value))
+        }
+        SignedMutationKind::JoinRequestReject => {
+            VerifiedMutationProjection::JoinRequestReject(JoinRequestRejectProjection(value))
+        }
+        SignedMutationKind::JoinRequestWithdraw => {
+            VerifiedMutationProjection::JoinRequestWithdraw(JoinRequestWithdrawProjection(value))
+        }
     }
 }
 
@@ -2216,7 +2311,13 @@ projection_body!(
     LeaveCancellationProjection,
     LeaveCommitFulfillmentProjection,
     WelcomeAcknowledgementProjection,
-    WelcomeRejectionProjection
+    WelcomeRejectionProjection,
+    InviteLinkCreateProjection,
+    InviteLinkRevokeProjection,
+    InviteLinkRedemptionProjection,
+    JoinRequestApproveProjection,
+    JoinRequestRejectProjection,
+    JoinRequestWithdrawProjection
 );
 
 impl<'a> ApplicationSendProjection<'a> {
@@ -2284,6 +2385,9 @@ transition_projection!(MetadataTransitionProjection, "transitionId");
 transition_projection!(LeafRecoveryFulfillmentProjection, "transitionId");
 transition_projection!(ZeroLeafLeaveProjection, "transitionId");
 transition_projection!(LeaveCommitFulfillmentProjection, "transitionId");
+transition_projection!(InviteLinkCreateProjection, "transitionId");
+transition_projection!(InviteLinkRevokeProjection, "transitionId");
+transition_projection!(JoinRequestApproveProjection, "transitionId");
 
 impl<'a> CreationProjection<'a> {
     pub fn conversation_id(&self) -> &'a CanonicalUuidV4 {
@@ -2507,6 +2611,157 @@ impl<'a> LeaveCommitFulfillmentProjection<'a> {
     }
     pub fn metadata_snapshot(&self) -> ClosedObjectRef<'a> {
         body_object(&self.0.canonical.body, "metadataSnapshot")
+    }
+}
+impl<'a> InviteLinkCreateProjection<'a> {
+    pub fn conversation_id(&self) -> &'a CanonicalUuidV4 {
+        body_uuid(&self.0.canonical.body, "conversationId")
+    }
+    pub fn invite_link_id(&self) -> &'a CanonicalUuidV4 {
+        body_uuid(&self.0.canonical.body, "inviteLinkId")
+    }
+    pub fn invite_public_key(&self) -> &'a [u8] {
+        match self.0.canonical.body.get("invitePublicKey") {
+            Some(DagValue::Bytes(value)) => value,
+            _ => unreachable!("verified invitePublicKey"),
+        }
+    }
+    pub fn invite_key_id(&self) -> &'a KeyThumbprint {
+        body_thumbprint(&self.0.canonical.body, "inviteKeyId")
+    }
+    pub fn mode(&self) -> &'a str {
+        body_text(&self.0.canonical.body, "mode")
+    }
+    pub fn allowed_dids(&self) -> Option<Vec<&'a str>> {
+        match self.0.canonical.body.get("allowedDids") {
+            Some(DagValue::Array(items)) => Some(
+                items
+                    .iter()
+                    .map(|item| match item {
+                        DagValue::Did(did) => did.as_str(),
+                        DagValue::Text(did) => did.as_str(),
+                        _ => unreachable!("verified allowedDids element"),
+                    })
+                    .collect(),
+            ),
+            None => None,
+            _ => unreachable!("verified allowedDids"),
+        }
+    }
+    pub fn max_uses(&self) -> Option<u64> {
+        match self.0.canonical.body.get("maxUses") {
+            Some(DagValue::Integer(value)) => Some(*value),
+            None => None,
+            _ => unreachable!("verified maxUses"),
+        }
+    }
+    pub fn expires_at(&self) -> Option<&'a CanonicalTimestamp> {
+        match self.0.canonical.body.get("expiresAt") {
+            Some(DagValue::Timestamp(value)) => Some(value),
+            None => None,
+            _ => unreachable!("verified expiresAt"),
+        }
+    }
+    pub fn replace_invite_link_id(&self) -> Option<&'a CanonicalUuidV4> {
+        match self.0.canonical.body.get("replaceInviteLinkId") {
+            Some(DagValue::Uuid(value)) => Some(value),
+            None => None,
+            _ => unreachable!("verified replaceInviteLinkId"),
+        }
+    }
+    pub fn preview_sha256(&self) -> &'a [u8] {
+        match self.0.canonical.body.get("previewSha256") {
+            Some(DagValue::Bytes(value)) => value,
+            _ => unreachable!("verified previewSha256"),
+        }
+    }
+    pub fn preview_nonce(&self) -> &'a [u8] {
+        match self.0.canonical.body.get("previewNonce") {
+            Some(DagValue::Bytes(value)) => value,
+            _ => unreachable!("verified previewNonce"),
+        }
+    }
+}
+impl<'a> InviteLinkRevokeProjection<'a> {
+    pub fn conversation_id(&self) -> &'a CanonicalUuidV4 {
+        body_uuid(&self.0.canonical.body, "conversationId")
+    }
+    pub fn invite_link_id(&self) -> &'a CanonicalUuidV4 {
+        body_uuid(&self.0.canonical.body, "inviteLinkId")
+    }
+}
+impl<'a> InviteLinkRedemptionProjection<'a> {
+    pub fn conversation_id(&self) -> &'a CanonicalUuidV4 {
+        body_uuid(&self.0.canonical.body, "conversationId")
+    }
+    pub fn sequencer_did(&self) -> &'a BareDid {
+        body_did(&self.0.canonical.body, "sequencerDid")
+    }
+    pub fn invite_link_id(&self) -> &'a CanonicalUuidV4 {
+        body_uuid(&self.0.canonical.body, "inviteLinkId")
+    }
+    pub fn transition_id(&self) -> &'a CanonicalUuidV4 {
+        body_uuid(&self.0.canonical.body, "transitionId")
+    }
+    pub fn recovery_request_id(&self) -> &'a CanonicalUuidV4 {
+        body_uuid(&self.0.canonical.body, "recoveryRequestId")
+    }
+    pub fn key_package_ref(&self) -> &'a [u8] {
+        match self.0.canonical.body.get("keyPackageRef") {
+            Some(DagValue::Bytes(value)) => value,
+            _ => unreachable!("verified keyPackageRef"),
+        }
+    }
+    pub fn link_proof_signature(&self) -> &'a [u8] {
+        match self.0.canonical.body.get("linkProofSignature") {
+            Some(DagValue::Bytes(value)) => value,
+            _ => unreachable!("verified linkProofSignature"),
+        }
+    }
+}
+impl<'a> JoinRequestApproveProjection<'a> {
+    pub fn conversation_id(&self) -> &'a CanonicalUuidV4 {
+        body_uuid(&self.0.canonical.body, "conversationId")
+    }
+    pub fn join_request_id(&self) -> &'a CanonicalUuidV4 {
+        body_uuid(&self.0.canonical.body, "joinRequestId")
+    }
+    pub fn join_request_digest(&self) -> &'a [u8] {
+        match self.0.canonical.body.get("joinRequestDigest") {
+            Some(DagValue::Bytes(value)) => value,
+            _ => unreachable!("verified joinRequestDigest"),
+        }
+    }
+    pub fn decision(&self) -> &'a str {
+        body_text(&self.0.canonical.body, "decision")
+    }
+}
+impl<'a> JoinRequestRejectProjection<'a> {
+    pub fn conversation_id(&self) -> &'a CanonicalUuidV4 {
+        body_uuid(&self.0.canonical.body, "conversationId")
+    }
+    pub fn join_request_id(&self) -> &'a CanonicalUuidV4 {
+        body_uuid(&self.0.canonical.body, "joinRequestId")
+    }
+    pub fn decision(&self) -> &'a str {
+        body_text(&self.0.canonical.body, "decision")
+    }
+    pub fn transition_id(&self) -> &'a CanonicalUuidV4 {
+        body_uuid(&self.0.canonical.body, "transitionId")
+    }
+}
+impl<'a> JoinRequestWithdrawProjection<'a> {
+    pub fn conversation_id(&self) -> &'a CanonicalUuidV4 {
+        body_uuid(&self.0.canonical.body, "conversationId")
+    }
+    pub fn sequencer_did(&self) -> &'a BareDid {
+        body_did(&self.0.canonical.body, "sequencerDid")
+    }
+    pub fn join_request_id(&self) -> &'a CanonicalUuidV4 {
+        body_uuid(&self.0.canonical.body, "joinRequestId")
+    }
+    pub fn transition_id(&self) -> &'a CanonicalUuidV4 {
+        body_uuid(&self.0.canonical.body, "transitionId")
     }
 }
 
@@ -2966,9 +3221,50 @@ control_entry_kinds!(
         LeaveCommitFulfillment,
         &[]
     ),
+    (
+        InviteLinkCreated,
+        "inviteLinkCreatedEntry",
+        InviteLinkCreate,
+        &[]
+    ),
+    (
+        InviteLinkRevoked,
+        "inviteLinkRevokedEntry",
+        InviteLinkRevoke,
+        &[]
+    ),
+    (
+        InviteLinkRedemption,
+        "inviteLinkRedemptionEntry",
+        InviteLinkRedemption,
+        &["next", "recovery"]
+    ),
+    (
+        JoinRequestApproved,
+        "joinRequestApprovedEntry",
+        JoinRequestApprove,
+        &[]
+    ),
 );
 
 impl ControlEntryKind {
+    const fn optional_server_fields(self) -> &'static [&'static str] {
+        match self {
+            Self::JoinRequestApproved => &["recovery"],
+            _ => &[],
+        }
+    }
+
+    const fn required_extra_wire_fields(self) -> &'static [&'static str] {
+        match self {
+            Self::InviteLinkCreated | Self::InviteLinkRevoked | Self::InviteLinkRedemption => {
+                &["sequencerReceipt"]
+            }
+            Self::JoinRequestApproved => &["redemptionRequest", "sequencerReceipt"],
+            _ => &[],
+        }
+    }
+
     fn endpoint(self) -> &'static str {
         match self {
             Self::DirectRequestPublication | Self::DirectRequestAcceptance => "historical-only",
@@ -2979,6 +3275,10 @@ impl ControlEntryKind {
             Self::ResetActivation => "blue.catbird.chat.activateReset",
             Self::LeaveRequest | Self::ZeroLeafLeave => "blue.catbird.chat.requestLeave",
             Self::LeaveCancellation => "blue.catbird.chat.cancelLeave",
+            Self::InviteLinkCreated => "blue.catbird.chat.createInviteLink",
+            Self::InviteLinkRevoked => "blue.catbird.chat.revokeInviteLink",
+            Self::InviteLinkRedemption => "blue.catbird.chat.redeemInviteLink",
+            Self::JoinRequestApproved => "blue.catbird.chat.resolveJoinRequest",
             Self::Commit
             | Self::Policy
             | Self::Metadata
@@ -3007,6 +3307,10 @@ pub(crate) enum CleanEntryKind {
     ZeroLeafLeave,
     LeaveCancellation,
     LeaveCommitFulfillment,
+    InviteLinkCreated,
+    InviteLinkRevoked,
+    InviteLinkRedemption,
+    JoinRequestApproved,
     /// Encrypted first-contact entries (encrypted-requests line).
     DirectRequestPublication,
     DirectRequestAcceptance,
@@ -3014,7 +3318,7 @@ pub(crate) enum CleanEntryKind {
 }
 
 impl CleanEntryKind {
-    pub(crate) const ALL: [Self; 17] = [
+    pub(crate) const ALL: [Self; 21] = [
         Self::Application,
         Self::Commit,
         Self::Policy,
@@ -3029,6 +3333,10 @@ impl CleanEntryKind {
         Self::ZeroLeafLeave,
         Self::LeaveCancellation,
         Self::LeaveCommitFulfillment,
+        Self::InviteLinkCreated,
+        Self::InviteLinkRevoked,
+        Self::InviteLinkRedemption,
+        Self::JoinRequestApproved,
         Self::DirectRequestPublication,
         Self::DirectRequestAcceptance,
         Self::AccountDeletion,
@@ -3050,6 +3358,10 @@ impl CleanEntryKind {
             Self::ZeroLeafLeave => ControlEntryKind::ZeroLeafLeave.type_id(),
             Self::LeaveCancellation => ControlEntryKind::LeaveCancellation.type_id(),
             Self::LeaveCommitFulfillment => ControlEntryKind::LeaveCommitFulfillment.type_id(),
+            Self::InviteLinkCreated => ControlEntryKind::InviteLinkCreated.type_id(),
+            Self::InviteLinkRevoked => ControlEntryKind::InviteLinkRevoked.type_id(),
+            Self::InviteLinkRedemption => ControlEntryKind::InviteLinkRedemption.type_id(),
+            Self::JoinRequestApproved => ControlEntryKind::JoinRequestApproved.type_id(),
             Self::DirectRequestPublication => ControlEntryKind::DirectRequestPublication.type_id(),
             Self::DirectRequestAcceptance => ControlEntryKind::DirectRequestAcceptance.type_id(),
             Self::AccountDeletion => ACCOUNT_DELETED_ENTRY_TYPE_ID,
@@ -3082,6 +3394,10 @@ impl CleanEntryKind {
             ControlEntryKind::ZeroLeafLeave => Self::ZeroLeafLeave,
             ControlEntryKind::LeaveCancellation => Self::LeaveCancellation,
             ControlEntryKind::LeaveCommitFulfillment => Self::LeaveCommitFulfillment,
+            ControlEntryKind::InviteLinkCreated => Self::InviteLinkCreated,
+            ControlEntryKind::InviteLinkRevoked => Self::InviteLinkRevoked,
+            ControlEntryKind::InviteLinkRedemption => Self::InviteLinkRedemption,
+            ControlEntryKind::JoinRequestApproved => Self::JoinRequestApproved,
             ControlEntryKind::DirectRequestPublication => Self::DirectRequestPublication,
             ControlEntryKind::DirectRequestAcceptance => Self::DirectRequestAcceptance,
         }
@@ -3124,6 +3440,40 @@ impl CanonicalControlServerFields {
     pub fn canonical_dag_cbor(&self) -> Vec<u8> {
         serde_ipld_dagcbor::to_vec(&DagMapRef(&self.fields))
             .expect("closed serverFields always encode")
+    }
+}
+
+/// Exact, closed non-fingerprint wire fields required on newer control entries
+/// (such as `sequencerReceipt` and `redemptionRequest` on invite-link entries).
+/// These fields are serialized onto the wire entry and validated against the
+/// embedded schema, but are deliberately excluded from the control-entry
+/// fingerprint `serverFields` map.
+#[derive(Debug)]
+pub struct CanonicalControlExtraWireFields {
+    kind: ControlEntryKind,
+    fields: BTreeMap<String, DagValue>,
+}
+
+impl CanonicalControlExtraWireFields {
+    pub fn empty(kind: ControlEntryKind) -> Result<Self, AuthPrimitiveError> {
+        if !kind.required_extra_wire_fields().is_empty() {
+            return Err(AuthPrimitiveError::invalid(
+                "control entry requires exact extra wire fields",
+            ));
+        }
+        Ok(Self {
+            kind,
+            fields: BTreeMap::new(),
+        })
+    }
+
+    pub fn decode(
+        kind: ControlEntryKind,
+        raw_wire_fields_json: &[u8],
+    ) -> Result<Self, AuthPrimitiveError> {
+        let raw = decode_raw_json(raw_wire_fields_json)?;
+        let fields = project_extra_wire_fields(kind, &raw)?;
+        Ok(Self { kind, fields })
     }
 }
 
@@ -3245,15 +3595,45 @@ fn project_server_fields(
     let RawJson::Object(values) = raw else {
         return Err(AuthPrimitiveError::invalid("serverFields object"));
     };
-    let fields = kind.server_fields();
-    if values.len() != fields.len() || fields.iter().any(|field| !values.contains_key(*field)) {
-        return Err(AuthPrimitiveError::invalid(if fields.is_empty() {
-            "ordinary control serverFields must be empty"
-        } else {
-            "special control serverFields set"
-        }));
+    let required = kind.server_fields();
+    let optional = kind.optional_server_fields();
+    if required.iter().any(|field| !values.contains_key(*field))
+        || values
+            .keys()
+            .any(|key| !required.contains(&key.as_str()) && !optional.contains(&key.as_str()))
+    {
+        return Err(AuthPrimitiveError::invalid(
+            if required.is_empty() && optional.is_empty() {
+                "ordinary control serverFields must be empty"
+            } else {
+                "special control serverFields set"
+            },
+        ));
     }
-    fields
+    values
+        .iter()
+        .map(|(field, value)| {
+            let schema = server_field_schema(kind, field)?;
+            Ok((
+                field.clone(),
+                project_schema(schema, value, Some(field), false)?,
+            ))
+        })
+        .collect()
+}
+
+fn project_extra_wire_fields(
+    kind: ControlEntryKind,
+    raw: &RawJson,
+) -> Result<BTreeMap<String, DagValue>, AuthPrimitiveError> {
+    let RawJson::Object(values) = raw else {
+        return Err(AuthPrimitiveError::invalid("extra wire fields object"));
+    };
+    let required = kind.required_extra_wire_fields();
+    if values.len() != required.len() || required.iter().any(|field| !values.contains_key(*field)) {
+        return Err(AuthPrimitiveError::invalid("control extra wire fields set"));
+    }
+    required
         .iter()
         .map(|field| {
             let schema = server_field_schema(kind, field)?;
@@ -3300,6 +3680,7 @@ pub struct VerifiedControlEntry {
     seq: u64,
     received_at: CanonicalTimestamp,
     server_fields: BTreeMap<String, DagValue>,
+    extra_wire_fields: BTreeMap<String, DagValue>,
     fingerprint: CanonicalControlFingerprint,
     mutation: VerifiedSignedMutation,
 }
@@ -3313,6 +3694,7 @@ impl VerifiedControlEntry {
             seq: self.seq,
             received_at: self.received_at.clone(),
             server_fields: self.server_fields.clone(),
+            extra_wire_fields: self.extra_wire_fields.clone(),
             fingerprint: self.fingerprint.clone_for_verified_cache(),
             mutation: self.mutation.clone_for_verified_cache(),
         }
@@ -3371,6 +3753,9 @@ impl CanonicalControlEntryProjection {
             ("signedRequest".to_owned(), DagValue::Map(signed_request)),
         ]);
         for (name, value) in &entry.server_fields {
+            row.insert(name.clone(), value.clone());
+        }
+        for (name, value) in &entry.extra_wire_fields {
             row.insert(name.clone(), value.clone());
         }
         Self { row }
@@ -3628,12 +4013,19 @@ fn verified_control_entries_match(
         .expect("verified serverFields encode");
     let actual_server_fields = serde_ipld_dagcbor::to_vec(&DagMapRef(&actual.server_fields))
         .expect("verified serverFields encode");
+    let expected_extra_wire_fields =
+        serde_ipld_dagcbor::to_vec(&DagMapRef(&expected.extra_wire_fields))
+            .expect("verified extra wire fields encode");
+    let actual_extra_wire_fields =
+        serde_ipld_dagcbor::to_vec(&DagMapRef(&actual.extra_wire_fields))
+            .expect("verified extra wire fields encode");
     expected.kind == actual.kind
         && expected.entry_id == actual.entry_id
         && expected.conversation_id == actual.conversation_id
         && expected.seq == actual.seq
         && expected.received_at == actual.received_at
         && expected_server_fields == actual_server_fields
+        && expected_extra_wire_fields == actual_extra_wire_fields
         && expected.outer_control_projection() == actual.outer_control_projection()
         && expected.outer_control_fingerprint() == actual.outer_control_fingerprint()
         && expected_mutation.kind() == actual_mutation.kind()
@@ -3740,24 +4132,28 @@ pub(crate) fn persisted_control_entry_response_json(
             "persisted control server fields",
         ));
     };
-    let names = kind.server_fields();
-    if raw_fields.len() != names.len() {
+    let required = kind.server_fields();
+    let optional = kind.optional_server_fields();
+    if required
+        .iter()
+        .any(|field| !raw_fields.contains_key(*field))
+        || raw_fields
+            .keys()
+            .any(|key| !required.contains(&key.as_str()) && !optional.contains(&key.as_str()))
+    {
         return Err(AuthPrimitiveError::invalid(
             "persisted control server fields",
         ));
     }
     let mut server_fields = serde_json::Map::new();
-    for field in names {
-        let field_value = raw_fields
-            .get(*field)
-            .ok_or_else(|| AuthPrimitiveError::invalid("persisted control server field"))?;
+    for (field, field_value) in raw_fields {
         let raw = cbor_schema_to_raw_json(
             server_field_schema(kind, field)?,
             field_value,
             Some(field),
             false,
         )?;
-        server_fields.insert((*field).to_owned(), raw_json_value(&raw));
+        server_fields.insert(field.clone(), raw_json_value(&raw));
     }
     let server_fields = SchemaValue::Object(server_fields);
     let mut signed_request: SchemaValue = serde_json::from_slice(signed_request_bytes)
@@ -3835,6 +4231,35 @@ pub fn build_verified_control_entry(
 ) -> Result<VerifiedControlEntry, AuthPrimitiveError> {
     let kind = ControlEntryKind::from_signed_kind(mutation.kind())
         .ok_or_else(|| AuthPrimitiveError::invalid("mutation is not a control entry kind"))?;
+    let extra_wire_fields = CanonicalControlExtraWireFields::empty(kind)?;
+    build_verified_control_entry_with_wire_fields(
+        mutation,
+        endpoint,
+        entry_id,
+        conversation_id,
+        seq,
+        received_at,
+        server_fields,
+        extra_wire_fields,
+    )
+}
+
+/// Seals a verified mutation for control entry kinds that require closed
+/// non-fingerprint wire fields (such as `sequencerReceipt` and
+/// `redemptionRequest` on invite-link / join-request control entries).
+#[allow(clippy::too_many_arguments)]
+pub fn build_verified_control_entry_with_wire_fields(
+    mutation: VerifiedSignedMutation,
+    endpoint: &ValidatedChatNsid,
+    entry_id: CanonicalUuidV4,
+    conversation_id: CanonicalUuidV4,
+    seq: u64,
+    received_at: &TrustedRequestInstant,
+    server_fields: CanonicalControlServerFields,
+    extra_wire_fields: CanonicalControlExtraWireFields,
+) -> Result<VerifiedControlEntry, AuthPrimitiveError> {
+    let kind = ControlEntryKind::from_signed_kind(mutation.kind())
+        .ok_or_else(|| AuthPrimitiveError::invalid("mutation is not a control entry kind"))?;
     if kind.endpoint() != endpoint.as_str() {
         return Err(AuthPrimitiveError::invalid(
             "control endpoint/signed variant mismatch",
@@ -3847,6 +4272,7 @@ pub fn build_verified_control_entry(
         seq,
         received_at.as_canonical().clone(),
         server_fields,
+        extra_wire_fields,
         mutation,
     )
 }
@@ -3950,6 +4376,18 @@ pub fn decode_and_verify_control_entry(
             .ok_or_else(|| AuthPrimitiveError::invalid("missing special control server field"))?;
         server_fields.insert((*field).to_owned(), value);
     }
+    for field in kind.optional_server_fields() {
+        if let Some(value) = row.remove(*field) {
+            server_fields.insert((*field).to_owned(), value);
+        }
+    }
+    let mut extra_wire_fields = BTreeMap::new();
+    for field in kind.required_extra_wire_fields() {
+        let value = row
+            .remove(*field)
+            .ok_or_else(|| AuthPrimitiveError::invalid("missing control extra wire field"))?;
+        extra_wire_fields.insert((*field).to_owned(), value);
+    }
     if !row.is_empty() {
         return Err(AuthPrimitiveError::invalid("extra control row fields"));
     }
@@ -3962,6 +4400,10 @@ pub fn decode_and_verify_control_entry(
         CanonicalControlServerFields {
             kind,
             fields: server_fields,
+        },
+        CanonicalControlExtraWireFields {
+            kind,
+            fields: extra_wire_fields,
         },
         mutation,
     )?;
@@ -4006,6 +4448,10 @@ pub fn rebind_persisted_control_entry(
         h.update(entry.mutation.canonical_projection());
         h.update(entry.mutation.signature());
         h.update(entry.mutation.historical_public_key());
+        let extra_wire_bytes =
+            serde_ipld_dagcbor::to_vec(&DagMapRef(&entry.extra_wire_fields)).unwrap_or_default();
+        h.update((extra_wire_bytes.len() as u64).to_be_bytes());
+        h.update(&extra_wire_bytes);
         h.update((raw_signed_wrapper.len() as u64).to_be_bytes());
         h.update(raw_signed_wrapper);
         h.update(historical_public_key);
@@ -4060,6 +4506,10 @@ pub fn rebind_persisted_control_entry(
         CanonicalControlServerFields {
             kind: entry.kind,
             fields: entry.server_fields,
+        },
+        CanonicalControlExtraWireFields {
+            kind: entry.kind,
+            fields: entry.extra_wire_fields,
         },
         mutation,
     )?;
@@ -4160,12 +4610,14 @@ pub fn decode_pruned_direct_request_entry(
             kind,
             fields: server_fields,
         },
+        CanonicalControlExtraWireFields::empty(kind)?,
         mutation,
     )?;
     entry.fingerprint.fingerprint = outer_fingerprint;
     Ok(entry)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_verified_control_entry(
     kind: ControlEntryKind,
     entry_id: CanonicalUuidV4,
@@ -4173,6 +4625,7 @@ fn finish_verified_control_entry(
     seq: u64,
     received_at: CanonicalTimestamp,
     server_fields: CanonicalControlServerFields,
+    extra_wire_fields: CanonicalControlExtraWireFields,
     mutation: VerifiedSignedMutation,
 ) -> Result<VerifiedControlEntry, AuthPrimitiveError> {
     if !(1..=MAX_SAFE_INTEGER as u64).contains(&seq) {
@@ -4188,13 +4641,80 @@ fn finish_verified_control_entry(
             "control kind/serverFields mismatch",
         ));
     }
+    if extra_wire_fields.kind != kind {
+        return Err(AuthPrimitiveError::invalid(
+            "control kind/extra wire fields mismatch",
+        ));
+    }
+    let required_extra = kind.required_extra_wire_fields();
+    if extra_wire_fields.fields.len() != required_extra.len()
+        || required_extra
+            .iter()
+            .any(|field| !extra_wire_fields.fields.contains_key(*field))
+    {
+        return Err(AuthPrimitiveError::invalid(
+            "control required extra wire fields set",
+        ));
+    }
     if signed_body_conversation_id(&mutation.canonical)? != &conversation_id {
         return Err(AuthPrimitiveError::invalid(
             "control row/body conversation mismatch",
         ));
     }
+    if kind == ControlEntryKind::JoinRequestApproved {
+        let redemption = match extra_wire_fields.fields.get("redemptionRequest") {
+            Some(DagValue::Map(map)) => map,
+            _ => {
+                return Err(AuthPrimitiveError::invalid(
+                    "joinRequestApprovedEntry missing redemptionRequest",
+                ))
+            }
+        };
+        let redemption_body = match redemption.get("body") {
+            Some(DagValue::Map(map)) => map.clone(),
+            _ => {
+                return Err(AuthPrimitiveError::invalid(
+                    "joinRequestApprovedEntry redemptionRequest body",
+                ))
+            }
+        };
+        let redemption_sig: [u8; 64] = match redemption.get("signature") {
+            Some(DagValue::Bytes(bytes)) => bytes.as_slice().try_into().map_err(|_| {
+                AuthPrimitiveError::invalid(
+                    "joinRequestApprovedEntry redemptionRequest signature length",
+                )
+            })?,
+            _ => {
+                return Err(AuthPrimitiveError::invalid(
+                    "joinRequestApprovedEntry redemptionRequest signature",
+                ))
+            }
+        };
+        let canonical_redemption = canonical_from_projected(redemption_body, redemption_sig, None)?;
+        if canonical_redemption.kind() != SignedMutationKind::InviteLinkRedemption
+            || signed_body_conversation_id(&canonical_redemption)? != &conversation_id
+        {
+            return Err(AuthPrimitiveError::invalid(
+                "joinRequestApprovedEntry redemptionRequest kind or conversation mismatch",
+            ));
+        }
+        let expected_digest = match mutation.canonical.body.get("joinRequestDigest") {
+            Some(DagValue::Bytes(bytes)) => bytes.as_slice(),
+            _ => {
+                return Err(AuthPrimitiveError::invalid(
+                    "joinRequestApprovedEntry joinRequestDigest",
+                ))
+            }
+        };
+        if canonical_redemption.request_digest().as_slice() != expected_digest {
+            return Err(AuthPrimitiveError::invalid(
+                "joinRequestApprovedEntry redemptionRequest digest mismatch",
+            ));
+        }
+    }
 
     let server_fields = server_fields.fields;
+    let extra_wire_fields = extra_wire_fields.fields;
     let mut projection = BTreeMap::new();
     projection.insert(
         "entryKind".into(),
@@ -4279,6 +4799,7 @@ fn finish_verified_control_entry(
         seq,
         received_at,
         server_fields,
+        extra_wire_fields,
         fingerprint,
         mutation,
     })
@@ -4319,6 +4840,12 @@ fn signed_body_conversation_id(
         SignedMutationKind::Creation
             | SignedMutationKind::LeaveCancellation
             | SignedMutationKind::DirectRequestPublication
+            | SignedMutationKind::InviteLinkCreate
+            | SignedMutationKind::InviteLinkRevoke
+            | SignedMutationKind::InviteLinkRedemption
+            | SignedMutationKind::JoinRequestApprove
+            | SignedMutationKind::JoinRequestReject
+            | SignedMutationKind::JoinRequestWithdraw
     ) {
         return Ok(body_uuid(&canonical.body, "conversationId"));
     }
@@ -4354,6 +4881,9 @@ impl VerifiedControlEntry {
     }
     pub fn server_fields(&self) -> ClosedObjectRef<'_> {
         ClosedObjectRef(&self.server_fields)
+    }
+    pub fn extra_wire_fields(&self) -> ClosedObjectRef<'_> {
+        ClosedObjectRef(&self.extra_wire_fields)
     }
     pub fn mutation(&self) -> &VerifiedSignedMutation {
         &self.mutation
@@ -4604,8 +5134,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clean_entry_kind_matches_all_seventeen_definitions() {
-        assert_eq!(CleanEntryKind::ALL.len(), 17);
+    fn clean_entry_kind_matches_all_twenty_one_definitions() {
+        assert_eq!(CleanEntryKind::ALL.len(), 21);
         for kind in CleanEntryKind::ALL {
             let type_id = kind.type_id();
             assert!(type_id.starts_with("blue.catbird.chat.defs#"));

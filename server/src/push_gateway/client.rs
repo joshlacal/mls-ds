@@ -63,6 +63,8 @@ pub enum PushWakeKind {
     ControlTransition,
     DirectRequest,
     Welcome,
+    GroupJoinFulfillmentNeeded,
+    GroupJoinRequestPending,
 }
 
 impl PushWakeKind {
@@ -72,6 +74,8 @@ impl PushWakeKind {
             Self::ControlTransition => WakePayloadWakeKind::ControlTransition,
             Self::DirectRequest => WakePayloadWakeKind::DirectRequest,
             Self::Welcome => WakePayloadWakeKind::Welcome,
+            Self::GroupJoinFulfillmentNeeded => WakePayloadWakeKind::GroupJoinFulfillmentNeeded,
+            Self::GroupJoinRequestPending => WakePayloadWakeKind::GroupJoinRequestPending,
         }
     }
 }
@@ -360,8 +364,13 @@ pub async fn prepare_local_entry_wake(
         == Some("blue.catbird.chat.defs#applicationEntry")
         || field("$type").and_then(Value::as_str)
             == Some("blue.catbird.chat.defs#applicationSendBody");
+    let is_invite_redemption = entry.get("$type").and_then(Value::as_str)
+        == Some("blue.catbird.chat.defs#inviteLinkRedemptionEntry")
+        || field("$type").and_then(Value::as_str)
+            == Some("blue.catbird.chat.defs#inviteLinkRedemptionBody");
     let generation = entry
         .get("generation")
+        .or_else(|| entry.pointer("/next/generation"))
         .or_else(|| body.and_then(|body| body.pointer("/prior/generation")))
         .and_then(Value::as_i64)
         .unwrap_or(current_generation);
@@ -461,17 +470,118 @@ pub async fn prepare_local_entry_wake(
         wake: PushWakeDispatch {
             wake_kind: if is_application {
                 PushWakeKind::ApplicationMessage
+            } else if is_invite_redemption {
+                PushWakeKind::GroupJoinFulfillmentNeeded
             } else {
                 PushWakeKind::ControlTransition
             },
             conversation_id,
             generation,
             seq,
-            epoch: body
-                .and_then(|body| body.pointer("/prior/epoch"))
+            epoch: entry
+                .pointer("/next/epoch")
+                .or_else(|| body.and_then(|body| body.pointer("/prior/epoch")))
                 .and_then(Value::as_i64)
                 .unwrap_or(0),
             ciphertext,
+        },
+    }))
+}
+
+/// Capture local active leaf devices (excluding `exclude_did`, e.g., the redeemer)
+/// to receive a `group_join_fulfillment_needed` wake (`PI-SEALED-WAKE-V2`, Spec §5.6).
+pub async fn prepare_group_join_fulfillment_wake(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    conversation_id: Uuid,
+    generation: i64,
+    seq: i64,
+    epoch: i64,
+    exclude_did: &str,
+) -> Result<Option<PreparedLocalWake>, sqlx::Error> {
+    if seq < 1 {
+        return Ok(None);
+    }
+    let candidates: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT DISTINCT md.user_did, md.device_id \
+           FROM chat.member_devices md \
+           JOIN chat.participants p \
+             ON p.conversation_id = md.conversation_id \
+            AND p.user_did = md.user_did \
+            AND p.current_membership \
+           JOIN chat.push_gateway_bindings b \
+             ON b.user_did = md.user_did AND b.device_id = md.device_id \
+          WHERE md.conversation_id = $1 \
+            AND md.generation = $2 \
+            AND md.active \
+            AND p.ds_did IS NULL \
+            AND md.user_did <> $3 \
+          ORDER BY 1, 2",
+    )
+    .bind(conversation_id)
+    .bind(generation)
+    .bind(exclude_did)
+    .fetch_all(&mut **tx)
+    .await?;
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(PreparedLocalWake {
+        candidates,
+        wake: PushWakeDispatch {
+            wake_kind: PushWakeKind::GroupJoinFulfillmentNeeded,
+            conversation_id,
+            generation,
+            seq,
+            epoch,
+            ciphertext: None,
+        },
+    }))
+}
+
+/// Capture local active admin devices to receive a `group_join_request_pending`
+/// wake on an off-coordinate `approvalRequired` knock (`PI-SEALED-WAKE-V2`, Spec §5.6).
+/// `seq` MUST be the conversation's current head seq (`next_entry_seq - 1 >= 1`).
+pub async fn prepare_group_join_request_pending_wake(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    conversation_id: Uuid,
+    generation: i64,
+    seq: i64,
+    epoch: i64,
+) -> Result<Option<PreparedLocalWake>, sqlx::Error> {
+    if seq < 1 {
+        return Ok(None);
+    }
+    let candidates: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT DISTINCT d.user_did, d.device_id \
+           FROM chat.participants p \
+           JOIN chat.devices d \
+             ON d.user_did = p.user_did \
+           JOIN chat.push_gateway_bindings b \
+             ON b.user_did = d.user_did AND b.device_id = d.device_id \
+          WHERE p.conversation_id = $1 \
+            AND p.current_membership \
+            AND p.status = 'active' \
+            AND p.role = 'admin' \
+            AND p.ds_did IS NULL \
+            AND d.status = 'active' \
+            AND d.revoked_at IS NULL \
+          ORDER BY 1, 2",
+    )
+    .bind(conversation_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(PreparedLocalWake {
+        candidates,
+        wake: PushWakeDispatch {
+            wake_kind: PushWakeKind::GroupJoinRequestPending,
+            conversation_id,
+            generation,
+            seq,
+            epoch,
+            ciphertext: None,
         },
     }))
 }

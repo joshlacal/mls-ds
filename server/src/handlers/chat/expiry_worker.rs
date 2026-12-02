@@ -98,7 +98,10 @@ pub async fn run_chat_expiry_sweeper(pool: DbPool, runtime: Arc<ChatRuntime>) {
     let mut timer = interval(Duration::from_secs(config.interval_secs));
     loop {
         timer.tick().await;
-        let counts = run_sweep_cycle(&pool, config).await;
+        let sequencer_did = runtime
+            .self_ds_did()
+            .unwrap_or_else(|| "did:web:localhost".to_owned());
+        let counts = run_sweep_cycle_with_did(&pool, config, &sequencer_did, Some(&runtime)).await;
         if let Some(signer) = runtime.request_receipt_signer() {
             match crate::chat_protocol::repository::direct_request_preparation::expire_due_preparations(
                 &pool,
@@ -202,6 +205,17 @@ pub(crate) async fn run_sweep_cycle(
     pool: &DbPool,
     config: ChatExpirySweepConfig,
 ) -> SweepCycleCounts {
+    let sequencer_did =
+        crate::identity::service_did_base_opt().unwrap_or_else(|| "did:web:localhost".to_owned());
+    run_sweep_cycle_with_did(pool, config, &sequencer_did, None).await
+}
+
+pub(crate) async fn run_sweep_cycle_with_did(
+    pool: &DbPool,
+    config: ChatExpirySweepConfig,
+    sequencer_did: &str,
+    runtime: Option<&ChatRuntime>,
+) -> SweepCycleCounts {
     let mut counts = SweepCycleCounts::default();
 
     match due_leaf_recovery_targets(pool, config.batch).await {
@@ -301,6 +315,45 @@ pub(crate) async fn run_sweep_cycle(
         }
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "remote lifecycle expiry sweep failed"),
+    }
+
+    match crate::chat_protocol::repository::invite_links::expire_due_invite_links(
+        pool,
+        sequencer_did,
+        now,
+        config.batch,
+    )
+    .await
+    {
+        Ok((expired, notifications)) if expired > 0 => {
+            tracing::info!(expired, "expired overdue invite links and purged previews");
+            if let Some(runtime) = runtime.filter(|_| !notifications.is_empty()) {
+                super::invite_links::dispatch_join_request_events(
+                    pool,
+                    runtime,
+                    sequencer_did,
+                    notifications,
+                    None,
+                );
+                runtime.notify_events();
+            }
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(?error, "invite link expiry sweep failed"),
+    }
+
+    match crate::chat_protocol::repository::invite_links::expire_due_join_requests(
+        pool,
+        now,
+        config.batch,
+    )
+    .await
+    {
+        Ok(expired) if expired > 0 => {
+            tracing::info!(expired, "expired overdue join requests and released KPs")
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(?error, "join request expiry sweep failed"),
     }
 
     counts

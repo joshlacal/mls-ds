@@ -288,9 +288,13 @@ pub(in crate::chat_protocol::state_machine) fn transition_binding_is_route_bound
         | TransitionBodyBinding::Metadata { prior, next, .. }
         | TransitionBodyBinding::LeafRecoveryFulfillment { prior, next, .. }
         | TransitionBodyBinding::ZeroLeafLeave { prior, next }
-        | TransitionBodyBinding::LeaveCommitFulfillment { prior, next, .. } => {
+        | TransitionBodyBinding::LeaveCommitFulfillment { prior, next, .. }
+        | TransitionBodyBinding::InviteLinkCreated { prior, next, .. }
+        | TransitionBodyBinding::InviteLinkRevoked { prior, next, .. }
+        | TransitionBodyBinding::JoinRequestApproved { prior, next, .. } => {
             coordinate_matches(prior) && coordinate_matches(next)
         }
+        TransitionBodyBinding::InviteLinkRedemption { next, .. } => coordinate_matches(next),
         TransitionBodyBinding::ResetActivation {
             prior,
             retired,
@@ -313,7 +317,8 @@ pub(in crate::chat_protocol::state_machine) fn transition_body_prior(
     match binding {
         TransitionBodyBinding::DirectRequestPublication { prior, .. } => prior.as_ref(),
         TransitionBodyBinding::DirectRequestAcceptance { prior, .. } => Some(prior),
-        TransitionBodyBinding::Creation { .. } => None,
+        TransitionBodyBinding::Creation { .. }
+        | TransitionBodyBinding::InviteLinkRedemption { .. } => None,
         TransitionBodyBinding::Commit { prior, .. }
         | TransitionBodyBinding::Policy { prior, .. }
         | TransitionBodyBinding::Acceptance { prior, .. }
@@ -322,7 +327,10 @@ pub(in crate::chat_protocol::state_machine) fn transition_body_prior(
         | TransitionBodyBinding::LeafRecoveryFulfillment { prior, .. }
         | TransitionBodyBinding::ConversationClose { prior, .. }
         | TransitionBodyBinding::ZeroLeafLeave { prior, .. }
-        | TransitionBodyBinding::LeaveCommitFulfillment { prior, .. } => Some(prior),
+        | TransitionBodyBinding::LeaveCommitFulfillment { prior, .. }
+        | TransitionBodyBinding::InviteLinkCreated { prior, .. }
+        | TransitionBodyBinding::InviteLinkRevoked { prior, .. }
+        | TransitionBodyBinding::JoinRequestApproved { prior, .. } => Some(prior),
     }
 }
 
@@ -359,7 +367,16 @@ pub(in crate::chat_protocol::state_machine) fn validate_special_server_fields(
                 return Err(StateMachineError::InvalidHydrationAuthority);
             }
         }
-        TransitionBodyBinding::Acceptance { recovery, .. } => {
+        TransitionBodyBinding::Acceptance { recovery, .. }
+        | TransitionBodyBinding::InviteLinkRedemption { recovery, .. } => {
+            if recovery.canonical_digest == [0; 32] {
+                return Err(StateMachineError::InvalidHydrationAuthority);
+            }
+        }
+        TransitionBodyBinding::JoinRequestApproved {
+            recovery: Some(recovery),
+            ..
+        } => {
             if recovery.canonical_digest == [0; 32] {
                 return Err(StateMachineError::InvalidHydrationAuthority);
             }
@@ -367,6 +384,35 @@ pub(in crate::chat_protocol::state_machine) fn validate_special_server_fields(
         _ => {}
     }
     Ok(())
+}
+
+pub(in crate::chat_protocol::state_machine) struct JoinRequestApprovedRedemption {
+    pub(in crate::chat_protocol::state_machine) invite_link_id: [u8; 16],
+    pub(in crate::chat_protocol::state_machine) requester: DeviceIdentity,
+    pub(in crate::chat_protocol::state_machine) requester_key_id: [u8; 32],
+    pub(in crate::chat_protocol::state_machine) requester_auth_generation: u64,
+    pub(in crate::chat_protocol::state_machine) recovery_request_id: [u8; 16],
+    pub(in crate::chat_protocol::state_machine) key_package_ref: [u8; 32],
+}
+
+pub(in crate::chat_protocol::state_machine) fn parse_join_request_approved_redemption(
+    entry: &VerifiedControlEntry,
+) -> Result<JoinRequestApprovedRedemption, StateMachineError> {
+    let extra = entry.extra_wire_fields();
+    let Some(CanonicalValueRef::Object(redemption)) = extra.get("redemptionRequest") else {
+        return Err(StateMachineError::InvalidHydrationAuthority);
+    };
+    let Some(CanonicalValueRef::Object(body)) = redemption.get("body") else {
+        return Err(StateMachineError::InvalidHydrationAuthority);
+    };
+    Ok(JoinRequestApprovedRedemption {
+        invite_link_id: closed_uuid(&body, "inviteLinkId")?,
+        requester: closed_device(&body, "actorDid", "actorDeviceId")?,
+        requester_key_id: closed_key_id(&body, "keyId")?,
+        requester_auth_generation: closed_integer(&body, "authGeneration")?,
+        recovery_request_id: closed_uuid(&body, "recoveryRequestId")?,
+        key_package_ref: closed_fixed_bytes::<32>(&body, "keyPackageRef")?,
+    })
 }
 
 pub(in crate::chat_protocol::state_machine) fn parse_acceptance_recovery(
@@ -384,9 +430,32 @@ pub(in crate::chat_protocol::state_machine) fn parse_acceptance_recovery(
     let kind = match closed_text(&recovery, "recoveryKind")? {
         "add" => LeafRecoveryKind::Add,
         "replace" => LeafRecoveryKind::Replace,
+        "joinAdd" => LeafRecoveryKind::JoinAdd,
         _ => return Err(StateMachineError::InvalidHydrationAuthority),
     };
     let bound_coordinate = closed_coordinate_from_field(&recovery, "boundCoordinate")?;
+    let bound_generation = match recovery.get("boundGeneration") {
+        Some(CanonicalValueRef::Integer(value)) => Some(value),
+        None => None,
+        _ => return Err(StateMachineError::InvalidHydrationAuthority),
+    };
+    let invite_link_id = match recovery.get("inviteLinkId") {
+        Some(CanonicalValueRef::Uuid(value)) => Some(*value.as_bytes()),
+        None => None,
+        _ => return Err(StateMachineError::InvalidHydrationAuthority),
+    };
+    let join_request_id = match recovery.get("joinRequestId") {
+        Some(CanonicalValueRef::Uuid(value)) => Some(*value.as_bytes()),
+        None => None,
+        _ => return Err(StateMachineError::InvalidHydrationAuthority),
+    };
+    if kind == LeafRecoveryKind::JoinAdd {
+        if bound_generation != Some(bound_coordinate.generation()) || invite_link_id.is_none() {
+            return Err(StateMachineError::InvalidHydrationAuthority);
+        }
+    } else if bound_generation.is_some() || invite_link_id.is_some() || join_request_id.is_some() {
+        return Err(StateMachineError::InvalidHydrationAuthority);
+    }
     let requested_at = closed_timestamp(&recovery, "requestedAt")?;
     let expires_at = closed_timestamp(&recovery, "expiresAt")?;
     let Some(CanonicalValueRef::Object(reservation)) = recovery.get("reservation") else {
@@ -437,6 +506,9 @@ pub(in crate::chat_protocol::state_machine) fn parse_acceptance_recovery(
         key_package_wrapper_sha256,
         requested_at,
         expires_at,
+        bound_generation,
+        invite_link_id,
+        join_request_id,
         canonical_digest: sealed_object_digest(&recovery),
     })
 }

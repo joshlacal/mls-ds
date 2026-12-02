@@ -37,10 +37,20 @@ pub(in crate::chat_protocol::state_machine::executor) async fn write_recovery_op
                 ExecutorError::MissingContext("replace request replaced leaf period id"),
             )?,
         },
+        LeafRecoveryKind::JoinAdd => {
+            return Err(ExecutorError::InconsistentPlan(
+                "joinAdd recovery opens via invite-link repository",
+            ));
+        }
     };
     let source = match recovery.source() {
         RecoverySource::Acceptance => LeafRecoverySource::AcceptConversation,
         RecoverySource::Request => LeafRecoverySource::RequestLeafRecovery,
+        RecoverySource::InviteLinkRedemption | RecoverySource::JoinRequestApproval => {
+            return Err(ExecutorError::InconsistentPlan(
+                "invite-link recovery source opens via invite-link repository",
+            ));
+        }
     };
     transition::insert_leaf_recovery_request(
         transaction,

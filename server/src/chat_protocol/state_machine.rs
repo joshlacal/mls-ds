@@ -81,8 +81,8 @@ use self::creation::{
     ManifestLeafChange, ManifestParticipantChange, ManifestWelcomeBinding,
     MetadataAuthorProofBinding, MetadataCryptoCoordinate, RequestBodyBinding,
     RosterManifestBinding, RosterParticipantBinding, TransitionBodyBinding,
-    TransitionManifestBinding, COMMIT_AAD_DOMAIN, CONSENT_TTL_MILLIS, MAX_LEAVES,
-    MAX_LEAVES_PER_PRINCIPAL, MAX_PARTICIPANTS, RECOVERY_RESERVATION_TTL_MILLIS,
+    TransitionManifestBinding, COMMIT_AAD_DOMAIN, CONSENT_TTL_MILLIS, JOIN_ADD_RECOVERY_TTL_MILLIS,
+    MAX_LEAVES, MAX_LEAVES_PER_PRINCIPAL, MAX_PARTICIPANTS, RECOVERY_RESERVATION_TTL_MILLIS,
 };
 pub(crate) use self::creation::{
     AuthenticatedEntryEvidence, CloseKind, ConversationKind, DeviceIdentity,
@@ -109,7 +109,8 @@ mod metadata;
 mod recovery;
 pub(crate) use self::metadata::{
     acceptance_recovery_package_artifact_matches, classify_acceptance, classify_invitation,
-    classify_role_producer, HistoricalRehydrationAuthority, PersistedControlAuthority,
+    classify_role_producer, join_request_approval_recovery_origin_matches_durable,
+    recovery_origin_requester_binding, HistoricalRehydrationAuthority, PersistedControlAuthority,
     PersistedControlRow, PersistedSignedRequestRow,
 };
 #[path = "state_machine/lifecycle.rs"]
@@ -140,10 +141,11 @@ use self::types::{
     closed_coordinate_from_field, closed_device, closed_fixed_bytes, commit_aad_sha256,
     device_revocation_row_digest, durable_signed_request_row_digest, manifest_change_principal,
     metadata_coordinate_matches, parse_acceptance_recovery, parse_conversation_kind,
-    parse_invitation, parse_metadata_snapshot, parse_participant_changes, parse_participant_role,
-    parse_participant_status, parse_roster_manifest, parse_transition_manifest,
-    sealed_object_digest, transition_binding_is_route_bound, transition_body_prior,
-    validate_device_revocation_evidence, validate_special_server_fields,
+    parse_invitation, parse_join_request_approved_redemption, parse_metadata_snapshot,
+    parse_participant_changes, parse_participant_role, parse_participant_status,
+    parse_roster_manifest, parse_transition_manifest, sealed_object_digest,
+    transition_binding_is_route_bound, transition_body_prior, validate_device_revocation_evidence,
+    validate_special_server_fields,
 };
 #[path = "state_machine/evidence.rs"]
 mod evidence;
@@ -240,9 +242,10 @@ mod recovery_fingerprint;
 use self::recovery_fingerprint::{
     invitation_quota_cas_from_guard, plan_leaf_recovery_cancellation_inner,
     plan_leaf_recovery_expiry_inner, plan_leaf_recovery_request_inner, plan_metadata_inner,
-    plan_welcome_expiry, plan_welcome_response, recovery_expiry, recovery_expiry_plan_authority,
-    sort_leave_requests, sort_recovery_requests, sort_recovery_reservations, sort_reset_requests,
-    welcome_cas_from_guard, welcome_endpoint_matches, welcome_response_reason_matches,
+    plan_welcome_expiry, plan_welcome_response, recovery_expiry, recovery_expiry_for_kind,
+    recovery_expiry_plan_authority, sort_leave_requests, sort_recovery_requests,
+    sort_recovery_reservations, sort_reset_requests, welcome_cas_from_guard,
+    welcome_endpoint_matches, welcome_response_reason_matches,
 };
 pub(crate) use self::recovery_fingerprint::{
     plan_accept_conversation_inner, plan_policy_transition, AcceptConversation,
@@ -339,15 +342,16 @@ use self::invariants::{
 mod membership_rules;
 use self::membership_rules::{
     acceptance_origin_matches_recovery, commit_coordinate_edge, coordinate_after_opening,
-    coordinate_is_in_lineage, end_matches_interval, exact_expiry,
-    leave_fulfillment_matches_request, opening_matches_interval,
+    coordinate_is_in_lineage, end_matches_interval, exact_expiry, join_add_origin_matches_recovery,
+    leave_fulfillment_matches_request, opening_matches_interval, recovery_coordinate_matches_prior,
     recovery_fulfillment_binding_matches, recovery_fulfillment_matches_request,
     reset_activation_matches_request, reset_successor_edge, transition_consumes_coordinate,
-    transition_follows_origin, validate_terminal_proofs, validate_work,
+    transition_consumes_recovery_coordinate, transition_follows_origin, validate_terminal_proofs,
+    validate_work,
 };
 pub(crate) use self::membership_rules::{
     recovery_cancellation_terminal_matches, recovery_fulfillment_terminal_matches,
-    recovery_supersession_terminal_matches,
+    recovery_supersession_terminal_matches, recovery_supersession_terminal_matches_kind,
 };
 #[path = "state_machine/work_validation.rs"]
 mod work_validation;

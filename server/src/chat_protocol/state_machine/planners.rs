@@ -108,36 +108,75 @@ pub(in crate::chat_protocol::state_machine) fn resolve_prior_bound_work(
     fulfilled_recovery: Option<[u8; 16]>,
     consumed_reset: Option<[u8; 16]>,
     fulfilled_leave: Option<[u8; 16]>,
-) {
+) -> Vec<[u8; 16]> {
+    let is_generation_or_terminal = matches!(
+        evidence.body_binding.as_ref(),
+        Some(
+            TransitionBodyBinding::ResetActivation { .. }
+                | TransitionBodyBinding::ConversationClose { .. }
+        )
+    ) || evidence.authority.as_ref().is_some_and(|authority| {
+        matches!(
+            authority.kind,
+            SignedMutationKind::ResetActivation | SignedMutationKind::ConversationClose
+        )
+    });
+    let active_principals: BTreeSet<PrincipalId> = state
+        .participants
+        .iter()
+        .filter(|participant| participant.status == ParticipantStatus::Active)
+        .map(|participant| participant.principal.clone())
+        .collect();
+    let mut terminated_requests: BTreeMap<
+        [u8; 16],
+        (ReservationStatus, Option<WorkTerminalEvidence>),
+    > = BTreeMap::new();
+    let mut superseded_ids = Vec::new();
     for request in &mut state.recovery_requests {
-        if request.status != RecoveryRequestStatus::Open || &request.bound_coordinate != prior {
+        if request.status != RecoveryRequestStatus::Open
+            || !recovery_coordinate_matches_prior(request.kind, &request.bound_coordinate, prior)
+        {
             continue;
         }
         if fulfilled_recovery == Some(request.request_id) {
             request.status = RecoveryRequestStatus::Fulfilled;
-            request.terminal = Some(WorkTerminalEvidence::Transition(evidence.clone()));
+            let terminal = Some(WorkTerminalEvidence::Transition(evidence.clone()));
+            request.terminal = terminal.clone();
+            terminated_requests.insert(request.request_id, (ReservationStatus::Consumed, terminal));
         } else if evidence.received_at >= request.expires_at {
             request.status = RecoveryRequestStatus::Expired;
-            request.terminal = Some(WorkTerminalEvidence::Expiry(request.expires_at));
+            let terminal = Some(WorkTerminalEvidence::Expiry(request.expires_at));
+            request.terminal = terminal.clone();
+            terminated_requests.insert(request.request_id, (ReservationStatus::Expired, terminal));
+            superseded_ids.push(request.request_id);
+        } else if request.kind == LeafRecoveryKind::JoinAdd {
+            // Generation-scoped `joinAdd` survives sibling same-generation
+            // `stateVersion` and `epoch` advances unless the conversation resets,
+            // closes, or the target participant is removed.
+            if is_generation_or_terminal || !active_principals.contains(request.target.principal())
+            {
+                request.status = RecoveryRequestStatus::Superseded;
+                let terminal = Some(WorkTerminalEvidence::Transition(evidence.clone()));
+                request.terminal = terminal.clone();
+                terminated_requests
+                    .insert(request.request_id, (ReservationStatus::Released, terminal));
+                superseded_ids.push(request.request_id);
+            }
         } else {
             request.status = RecoveryRequestStatus::Superseded;
-            request.terminal = Some(WorkTerminalEvidence::Transition(evidence.clone()));
+            let terminal = Some(WorkTerminalEvidence::Transition(evidence.clone()));
+            request.terminal = terminal.clone();
+            terminated_requests.insert(request.request_id, (ReservationStatus::Released, terminal));
+            superseded_ids.push(request.request_id);
         }
     }
     for reservation in &mut state.recovery_reservations {
-        if reservation.status != ReservationStatus::Active || &reservation.bound_coordinate != prior
-        {
+        if reservation.status != ReservationStatus::Active {
             continue;
         }
-        if fulfilled_recovery == Some(reservation.request_id) {
-            reservation.status = ReservationStatus::Consumed;
-            reservation.terminal = Some(WorkTerminalEvidence::Transition(evidence.clone()));
-        } else if evidence.received_at >= reservation.expires_at {
-            reservation.status = ReservationStatus::Expired;
-            reservation.terminal = Some(WorkTerminalEvidence::Expiry(reservation.expires_at));
-        } else {
-            reservation.status = ReservationStatus::Released;
-            reservation.terminal = Some(WorkTerminalEvidence::Transition(evidence.clone()));
+        if let Some((status, terminal)) = terminated_requests.get(&reservation.request_id) {
+            reservation.status = *status;
+            reservation.terminal = terminal.clone();
         }
     }
     for request in &mut state.reset_requests {
@@ -182,6 +221,7 @@ pub(in crate::chat_protocol::state_machine) fn resolve_prior_bound_work(
             welcome.terminal = Some(WorkTerminalEvidence::Transition(evidence.clone()));
         }
     }
+    superseded_ids
 }
 
 /// Expire every past-due `Pending` leave request the incoming request observes
@@ -547,6 +587,11 @@ pub(in crate::chat_protocol::state_machine) fn initial_participant_role(
             {
                 Some(ParticipantRole::Member)
             }
+            Some(TransitionBodyBinding::InviteLinkCreated { .. })
+                if conversation_kind == ConversationKind::Group =>
+            {
+                Some(ParticipantRole::Member)
+            }
             _ => None,
         },
     }
@@ -660,6 +705,10 @@ pub(in crate::chat_protocol::state_machine) fn invitation_matches_participant(
                     .count()
                     == 1
         }
+        Some(TransitionBodyBinding::InviteLinkCreated { .. }) => {
+            authority.kind == SignedMutationKind::InviteLinkCreate
+                && conversation_kind == ConversationKind::Group
+        }
         _ => false,
     }
 }
@@ -693,6 +742,54 @@ pub(in crate::chat_protocol::state_machine) fn acceptance_matches_participant(
                 && i.opening.transition_id == *request_id
                 && matches!(i.opening.body_binding.as_ref(), Some(TransitionBodyBinding::DirectRequestPublication { recipient, next: published, .. })
                     if recipient == &participant.principal && coordinate_after_opening(prior, published)));
+    }
+    if let Some(TransitionBodyBinding::InviteLinkRedemption {
+        next,
+        recovery_request_id,
+        ..
+    }) = acceptance.body_binding.as_ref()
+    {
+        return authority.kind == SignedMutationKind::InviteLinkRedemption
+            && authority.actor.principal() == &participant.principal
+            && coordinate_is_in_lineage(next, &state.coordinate)
+            && state.recovery_requests.iter().any(|request| {
+                request.request_id == *recovery_request_id
+                    && request.kind == LeafRecoveryKind::JoinAdd
+                    && request.source == RecoverySource::InviteLinkRedemption
+                    && request.target == authority.actor
+                    && matches!(
+                        &request.origin,
+                        RecoveryOriginEvidence::InviteLinkRedemption(origin) if origin == acceptance
+                    )
+            });
+    }
+    if let Some(TransitionBodyBinding::JoinRequestApproved {
+        prior,
+        next,
+        requester,
+        recovery_request_id,
+        recovery,
+        ..
+    }) = acceptance.body_binding.as_ref()
+    {
+        let recovery_ok = match recovery {
+            Some(_) => state.recovery_requests.iter().any(|request| {
+                request.request_id == *recovery_request_id
+                    && request.kind == LeafRecoveryKind::JoinAdd
+                    && request.source == RecoverySource::JoinRequestApproval
+                    && request.target == *requester
+                    && matches!(
+                        &request.origin,
+                        RecoveryOriginEvidence::JoinRequestApproval(origin) if origin == acceptance
+                    )
+            }),
+            None => true,
+        };
+        return authority.kind == SignedMutationKind::JoinRequestApprove
+            && requester.principal() == &participant.principal
+            && coordinate_only_successor(prior).is_ok_and(|expected| &expected == next)
+            && coordinate_is_in_lineage(next, &state.coordinate)
+            && recovery_ok;
     }
     if authority.kind != SignedMutationKind::ParticipantAcceptance
         || authority.actor.principal() != &participant.principal
@@ -809,6 +906,22 @@ pub(in crate::chat_protocol::state_machine) fn current_state_producer_matches(
         | (
             SignedMutationKind::LeaveCommitFulfillment,
             Some(TransitionBodyBinding::LeaveCommitFulfillment { next, .. }),
+        )
+        | (
+            SignedMutationKind::InviteLinkCreate,
+            Some(TransitionBodyBinding::InviteLinkCreated { next, .. }),
+        )
+        | (
+            SignedMutationKind::InviteLinkRevoke,
+            Some(TransitionBodyBinding::InviteLinkRevoked { next, .. }),
+        )
+        | (
+            SignedMutationKind::InviteLinkRedemption,
+            Some(TransitionBodyBinding::InviteLinkRedemption { next, .. }),
+        )
+        | (
+            SignedMutationKind::JoinRequestApprove,
+            Some(TransitionBodyBinding::JoinRequestApproved { next, .. }),
         ) => next == &state.coordinate,
         (
             SignedMutationKind::ResetActivation,

@@ -25,6 +25,8 @@ const ADD_PARTICIPANT: &str = "blue.catbird.chat.defs#addParticipant";
 const REMOVE_PARTICIPANT: &str = "blue.catbird.chat.defs#removeParticipant";
 const CREATION_BODY: &str = "blue.catbird.chat.defs#creationBody";
 const ACCEPTANCE_BODY: &str = "blue.catbird.chat.defs#participantAcceptanceBody";
+const INVITE_LINK_REDEMPTION_BODY: &str = "blue.catbird.chat.defs#inviteLinkRedemptionBody";
+const JOIN_REQUEST_APPROVE_BODY: &str = "blue.catbird.chat.defs#joinRequestApproveBody";
 const ACCOUNT_DELETED_ENTRY: &str = "blue.catbird.chat.defs#accountDeletedEntry";
 const CONVERSATION_INVENTORY_STATE: &str = "blue.catbird.chat.defs#conversationInventoryState";
 /// `getConversations` / `getPendingWelcomes` lexicon `items.maxLength`.
@@ -36,6 +38,7 @@ pub(super) struct MembershipEvidence {
     seq: i64,
     entry_id: Uuid,
     invited: Vec<String>,
+    direct_active: Vec<String>,
     active: Vec<String>,
     removed: Vec<String>,
     /// `(recipient DID, recipient device, Welcome ID)` of a recovery fulfilment.
@@ -45,6 +48,7 @@ pub(super) struct MembershipEvidence {
 impl MembershipEvidence {
     fn is_empty(&self) -> bool {
         self.invited.is_empty()
+            && self.direct_active.is_empty()
             && self.active.is_empty()
             && self.removed.is_empty()
             && self.welcomes.is_empty()
@@ -59,7 +63,7 @@ impl MembershipEvidence {
 }
 
 /// The membership effects an entry's signed body claims, before any check.
-fn claimed_evidence(body: &Value, seq: i64, entry_id: Uuid) -> MembershipEvidence {
+fn claimed_evidence(entry: &Value, body: &Value, seq: i64, entry_id: Uuid) -> MembershipEvidence {
     let text = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
     let mut claimed = MembershipEvidence {
         seq,
@@ -80,6 +84,15 @@ fn claimed_evidence(body: &Value, seq: i64, entry_id: Uuid) -> MembershipEvidenc
             }
         }
         Some(ACCEPTANCE_BODY) => claimed.active.extend(text(body, "actorDid")),
+        Some(INVITE_LINK_REDEMPTION_BODY) => claimed.direct_active.extend(text(body, "actorDid")),
+        Some(JOIN_REQUEST_APPROVE_BODY) => {
+            claimed.direct_active.extend(
+                entry
+                    .pointer("/redemptionRequest/body/actorDid")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
         _ => {}
     }
     for change in body
@@ -146,9 +159,19 @@ fn actor_signed_control_entry_bytes(
             "membership evidence is not an object".to_owned(),
         )
     })?;
-    if fields
-        .remove("sequencerReceipt")
-        .is_some_and(|receipt| !receipt.is_object())
+    let keeps_sequencer_receipt = matches!(
+        fields.get("$type").and_then(Value::as_str),
+        Some(
+            "blue.catbird.chat.defs#inviteLinkCreatedEntry"
+                | "blue.catbird.chat.defs#inviteLinkRevokedEntry"
+                | "blue.catbird.chat.defs#inviteLinkRedemptionEntry"
+                | "blue.catbird.chat.defs#joinRequestApprovedEntry"
+        )
+    );
+    if !keeps_sequencer_receipt
+        && fields
+            .remove("sequencerReceipt")
+            .is_some_and(|receipt| !receipt.is_object())
     {
         return Err((
             StatusCode::FORBIDDEN,
@@ -209,13 +232,14 @@ pub(super) async fn verify_membership_evidence(
     let Some(body) = req.entry.pointer("/signedRequest/body") else {
         return Ok(None);
     };
-    let claimed = claimed_evidence(body, seq, entry_id);
+    let claimed = claimed_evidence(&req.entry, body, seq, entry_id);
     if claimed.is_empty() {
         return Ok(None);
     }
 
     // Only accounts homed here enter the index; acceptances, removals and
-    // Welcomes only ever touch rows an earlier invitation created.
+    // Welcomes only ever touch rows an earlier invitation created (while
+    // invite-link redemptions / approved join requests admit homed accounts directly).
     let resolver = super::super::resolver::DsResolver::new(
         state.pool.clone(),
         super::super::resolver::build_resolver_http_client(),
@@ -234,6 +258,16 @@ pub(super) async fn verify_membership_evidence(
             invited.push(did);
         }
     }
+    let mut direct_active = Vec::new();
+    for did in claimed.direct_active {
+        let home = resolver
+            .resolve_authoritative_ds(&did)
+            .await
+            .map_err(lookup_failure)?;
+        if crate::identity::dids_equivalent(&home.did, &state.self_did) {
+            direct_active.push(did);
+        }
+    }
     let known = tracked(
         claimed
             .active
@@ -245,7 +279,8 @@ pub(super) async fn verify_membership_evidence(
     )
     .await
     .map_err(storage)?;
-    let is_known = |did: &String| known.contains(did) || invited.contains(did);
+    let is_known =
+        |did: &String| known.contains(did) || invited.contains(did) || direct_active.contains(did);
     let evidence = MembershipEvidence {
         seq,
         entry_id,
@@ -257,6 +292,7 @@ pub(super) async fn verify_membership_evidence(
             .filter(|(did, _, _)| is_known(did))
             .collect(),
         invited,
+        direct_active,
     };
     if evidence.is_empty() {
         return Ok(None);
@@ -369,6 +405,27 @@ pub(super) async fn apply_membership_evidence(
         )
         .bind(conversation_id)
         .bind(&evidence.invited)
+        .bind(sequencer_did)
+        .bind(evidence.seq)
+        .bind(evidence.entry_id)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    }
+    if !evidence.direct_active.is_empty() {
+        sqlx::query(
+            "INSERT INTO chat.remote_group_memberships AS m \
+                 (conversation_id, user_did, sequencer_did, status, evidence_seq, \
+                  evidence_entry_id, updated_at) \
+             SELECT $1, member, $3, 'active', $4, $5, $6 FROM unnest($2::text[]) AS member \
+             ON CONFLICT (conversation_id, user_did) DO UPDATE \
+                SET status = 'active', evidence_seq = EXCLUDED.evidence_seq, \
+                    evidence_entry_id = EXCLUDED.evidence_entry_id, updated_at = EXCLUDED.updated_at \
+              WHERE m.sequencer_did = EXCLUDED.sequencer_did \
+                AND m.evidence_seq < EXCLUDED.evidence_seq",
+        )
+        .bind(conversation_id)
+        .bind(&evidence.direct_active)
         .bind(sequencer_did)
         .bind(evidence.seq)
         .bind(evidence.entry_id)
@@ -494,10 +551,11 @@ async fn relayed_conversations(
         .collect();
     let groups: Vec<Uuid> = match sqlx::query_scalar(
         "SELECT m.conversation_id FROM chat.remote_group_memberships m \
-           JOIN chat.conversations c \
-             ON c.conversation_id = m.conversation_id AND c.kind = 'group' AND c.is_remote \
-            AND c.sequencer_ds = m.sequencer_did \
+           LEFT JOIN chat.conversations c \
+             ON c.conversation_id = m.conversation_id \
           WHERE m.user_did = $1 AND m.status IN ('pending', 'active') \
+            AND (c.conversation_id IS NULL \
+                 OR (c.kind = 'group' AND c.is_remote AND c.sequencer_ds = m.sequencer_did)) \
             AND NOT EXISTS(SELECT 1 FROM chat.participants p \
                  WHERE p.conversation_id = m.conversation_id AND p.user_did = m.user_did \
                    AND p.current_membership) \
@@ -638,11 +696,188 @@ pub(crate) async fn forget_pending_welcomes(
     .map(|_| ())
 }
 
+/// Atomically install or upgrade a home-DS remote group membership row after a
+/// sequencer-authenticated `redeemInviteLink` (`joinedAwaitingLeaf` /
+/// `alreadyParticipant`) or `#joinRequestEvent(approved)` handoff (`D1`).
+/// The existing row can advance only with newer sequencer evidence. A retained
+/// terminal close ends membership even after its index row has been wiped.
+pub(crate) async fn upsert_direct_active_remote_membership(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    conversation_id: Uuid,
+    user_did: &str,
+    sequencer_did: &str,
+    evidence_seq: i64,
+    evidence_entry_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    use crate::chat_protocol::repository::close_terminal;
+
+    close_terminal::lock_remote_close(transaction, conversation_id).await?;
+    if close_terminal::has_retained_close(transaction, conversation_id).await? {
+        return Ok(());
+    }
+
+    let seq = evidence_seq.max(1);
+    sqlx::query(
+        "INSERT INTO chat.remote_group_memberships AS m \
+             (conversation_id, user_did, sequencer_did, status, evidence_seq, \
+              evidence_entry_id, updated_at) \
+         VALUES ($1, $2, $3, 'active', $4, $5, $6) \
+         ON CONFLICT (conversation_id, user_did) DO UPDATE \
+            SET status = 'active', \
+                evidence_seq = EXCLUDED.evidence_seq, \
+                evidence_entry_id = EXCLUDED.evidence_entry_id, \
+                updated_at = EXCLUDED.updated_at \
+          WHERE m.sequencer_did = EXCLUDED.sequencer_did \
+            AND m.evidence_seq < EXCLUDED.evidence_seq",
+    )
+    .bind(conversation_id)
+    .bind(crate::identity::canonical_did(user_did))
+    .bind(crate::identity::canonical_did(sequencer_did))
+    .bind(seq)
+    .bind(evidence_entry_id)
+    .bind(now)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const INVITEE: &str = "did:plc:inviteeaaaaaaaaaaaaaaaaa";
+
+    #[cfg(feature = "test-support")]
+    #[sqlx::test]
+    #[ignore = "requires a disposable PostgreSQL test instance"]
+    async fn direct_membership_updates_respect_sequencer_order(pool: DbPool) {
+        let conversation = Uuid::new_v4();
+        let sequencer = "did:web:sequencer.example";
+        let other_sequencer = "did:web:other.example";
+        let first_entry = Uuid::new_v4();
+        let removed_entry = Uuid::new_v4();
+        let fresh_entry = Uuid::new_v4();
+        let first_time = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let removed_time = first_time + chrono::Duration::seconds(1);
+        let retry_time = first_time + chrono::Duration::seconds(2);
+        let fresh_time = first_time + chrono::Duration::seconds(3);
+
+        let membership = || {
+            sqlx::query_as::<_, (String, String, i64, Uuid, DateTime<Utc>)>(
+                "SELECT sequencer_did, status, evidence_seq, evidence_entry_id, updated_at \
+                 FROM chat.remote_group_memberships \
+                 WHERE conversation_id = $1 AND user_did = $2",
+            )
+            .bind(conversation)
+            .bind(INVITEE)
+            .fetch_optional(&pool)
+        };
+
+        let install = |source: &'static str, seq, entry, at| {
+            let pool = pool.clone();
+            async move {
+                let mut tx = pool.begin().await.unwrap();
+                upsert_direct_active_remote_membership(
+                    &mut tx,
+                    conversation,
+                    INVITEE,
+                    source,
+                    seq,
+                    entry,
+                    at,
+                )
+                .await
+                .unwrap();
+                tx.commit().await.unwrap();
+            }
+        };
+
+        install(sequencer, 2, first_entry, first_time).await;
+        assert_eq!(
+            membership().await.unwrap().unwrap(),
+            (
+                sequencer.into(),
+                "active".into(),
+                2,
+                first_entry,
+                first_time
+            )
+        );
+
+        let mut tx = pool.begin().await.unwrap();
+        let removal = MembershipEvidence {
+            seq: 4,
+            entry_id: removed_entry,
+            removed: vec![INVITEE.into()],
+            ..MembershipEvidence::default()
+        };
+        apply_membership_evidence(&mut tx, conversation, sequencer, &removal, removed_time)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        for (source, seq) in [(sequencer, 2), (sequencer, 4), (other_sequencer, 5)] {
+            install(source, seq, first_entry, retry_time).await;
+            assert_eq!(
+                membership().await.unwrap().unwrap(),
+                (
+                    sequencer.into(),
+                    "removed".into(),
+                    4,
+                    removed_entry,
+                    removed_time
+                )
+            );
+        }
+
+        install(sequencer, 5, fresh_entry, fresh_time).await;
+        assert_eq!(
+            membership().await.unwrap().unwrap(),
+            (
+                sequencer.into(),
+                "active".into(),
+                5,
+                fresh_entry,
+                fresh_time
+            )
+        );
+
+        let closed_at = fresh_time + chrono::Duration::seconds(1);
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO chat.protocol_instances (protocol_instance_id, cursor_key_id) \
+             VALUES ($1, chat.ed25519_key_id($2))",
+        )
+        .bind(Uuid::new_v4())
+        .bind([0x51_u8; 32].as_slice())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        crate::chat_protocol::repository::close_terminal::append_remote_close_event(
+            &mut tx,
+            conversation,
+            sequencer,
+            None,
+            "group",
+            6,
+            &[],
+            &serde_json::json!({ "entryId": Uuid::new_v4() }),
+            closed_at,
+        )
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM chat.remote_group_memberships WHERE conversation_id = $1")
+            .bind(conversation)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        // The home may receive a pre-close approval after processing the close.
+        install(sequencer, 5, fresh_entry, closed_at).await;
+        assert!(membership().await.unwrap().is_none());
+    }
+
     #[test]
     fn sequencer_receipt_is_not_part_of_the_actor_signed_projection() {
         let entry = json!({
@@ -663,7 +898,9 @@ mod tests {
     #[test]
     fn every_membership_body_claims_exactly_its_accounts() {
         let entry = Uuid::new_v4();
+        let empty = json!({});
         let creation = claimed_evidence(
+            &empty,
             &json!({
                 "$type": CREATION_BODY,
                 "actorDid": MEMBER,
@@ -679,6 +916,7 @@ mod tests {
         assert!(creation.active.is_empty() && creation.removed.is_empty());
 
         let acceptance = claimed_evidence(
+            &empty,
             &json!({"$type": ACCEPTANCE_BODY, "actorDid": INVITEE}),
             2,
             entry,
@@ -686,9 +924,29 @@ mod tests {
         assert_eq!(acceptance.active, [INVITEE]);
         assert!(acceptance.invited.is_empty() && acceptance.welcomes.is_empty());
 
+        let redeem = claimed_evidence(
+            &empty,
+            &json!({"$type": INVITE_LINK_REDEMPTION_BODY, "actorDid": INVITEE}),
+            2,
+            entry,
+        );
+        assert_eq!(redeem.direct_active, [INVITEE]);
+
+        let approved_entry = json!({
+            "redemptionRequest": { "body": { "actorDid": INVITEE } }
+        });
+        let approved = claimed_evidence(
+            &approved_entry,
+            &json!({"$type": JOIN_REQUEST_APPROVE_BODY, "actorDid": MEMBER}),
+            2,
+            entry,
+        );
+        assert_eq!(approved.direct_active, [INVITEE]);
+
         let device = Uuid::new_v4();
         let welcome = Uuid::new_v4();
         let fulfilment = claimed_evidence(
+            &empty,
             &json!({
                 "$type": "blue.catbird.chat.defs#leafRecoveryFulfillmentBody",
                 "actorDid": MEMBER,
@@ -708,6 +966,7 @@ mod tests {
         assert!(fulfilment.invited.is_empty() && fulfilment.active.is_empty());
 
         let policy = claimed_evidence(
+            &empty,
             &json!({
                 "$type": "blue.catbird.chat.defs#policyTransitionBody",
                 "participantChanges": [
@@ -725,6 +984,7 @@ mod tests {
         );
 
         let leave = claimed_evidence(
+            &empty,
             &json!({
                 "$type": "blue.catbird.chat.defs#leaveCommitFulfillmentBody",
                 "manifest": {"participantChanges": [{"$type": REMOVE_PARTICIPANT, "userDid": MEMBER}]},
@@ -739,7 +999,10 @@ mod tests {
             json!({"$type": "blue.catbird.chat.defs#applicationSendBody"}),
             json!({"$type": "blue.catbird.chat.defs#commitTransitionBody", "manifest": {"participantChanges": [], "leafChanges": []}}),
         ] {
-            assert!(claimed_evidence(&body, 6, entry).is_empty(), "{body}");
+            assert!(
+                claimed_evidence(&empty, &body, 6, entry).is_empty(),
+                "{body}"
+            );
         }
     }
 }

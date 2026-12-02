@@ -101,26 +101,44 @@ pub(crate) fn persistence_plan_for_test(
                 // prior-bound classifier rejects with "acceptance has no signing
                 // authority" and, had it got that far, a durable CAS that matches no row.
                 let (origin_key_id, origin_auth_generation) = match &request.origin {
-                    RecoveryOriginEvidence::Acceptance(value) => {
+                    RecoveryOriginEvidence::Acceptance(value)
+                    | RecoveryOriginEvidence::InviteLinkRedemption(value) => {
                         let authority = value.authority.as_ref().expect(
-                            "acceptance-origin recovery request must carry its signing \
+                            "acceptance/redemption-origin recovery request must carry its signing \
                              authority; production mints it unconditionally",
                         );
                         (authority.key_id, authority.auth_generation)
+                    }
+                    RecoveryOriginEvidence::JoinRequestApproval(value) => {
+                        match value.body_binding.as_ref() {
+                            Some(TransitionBodyBinding::JoinRequestApproved {
+                                requester_key_id,
+                                requester_auth_generation,
+                                ..
+                            }) => (*requester_key_id, *requester_auth_generation),
+                            _ => panic!(
+                                "join-request-approval recovery origin must carry requester binding"
+                            ),
+                        }
                     }
                     RecoveryOriginEvidence::Request(value) => (value.key_id, value.auth_generation),
                 };
                 // Production reads this from the LOCKED key-package row
                 // (`*guard.wrapper_sha256()`), which it separately proves equal to the
-                // wrapper the acceptance signed. An acceptance-origin request therefore
-                // carries the digest out of its own signed body; a request-origin one has
-                // no such comparand in the plan and keeps the existing placeholder.
+                // wrapper the acceptance/join entry signed.
                 let key_package_wrapper_sha256 = match &request.origin {
-                    RecoveryOriginEvidence::Acceptance(value) => {
+                    RecoveryOriginEvidence::Acceptance(value)
+                    | RecoveryOriginEvidence::InviteLinkRedemption(value)
+                    | RecoveryOriginEvidence::JoinRequestApproval(value) => {
                         match value.body_binding.as_ref() {
-                            Some(TransitionBodyBinding::Acceptance { recovery, .. }) => {
-                                recovery.key_package_wrapper_sha256
-                            }
+                            Some(
+                                TransitionBodyBinding::Acceptance { recovery, .. }
+                                | TransitionBodyBinding::InviteLinkRedemption { recovery, .. }
+                                | TransitionBodyBinding::JoinRequestApproved {
+                                    recovery: Some(recovery),
+                                    ..
+                                },
+                            ) => recovery.key_package_wrapper_sha256,
                             _ => [0u8; 32],
                         }
                     }

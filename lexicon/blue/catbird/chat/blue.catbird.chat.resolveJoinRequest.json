@@ -1,0 +1,148 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.chat.resolveJoinRequest",
+  "description": "Active-admin resolution of a pending approvalRequired join request. Accepting #signedJoinRequestApprove rechecks every-pair block policy, 100-member cap, and link/request liveness, increments useCount (purging preview if maxUses hit), appends #joinRequestApprovedEntry at prior stateVersion plus one, transitions requester to active, promotes the requester's pre-signed KeyPackage into a live generation-scoped joinAdd recovery if still valid, notifies requester via #joinRequestEvent(approved), and returns coordinates, entry, and optional recovery so the approving admin immediately fulfills with MLS Add + Welcome. Accepting #signedJoinRequestReject marks the request rejected off-coordinate (zero stateVersion increment), releases the reserved KeyPackage, and emits #joinRequestEvent(rejected). Cross-home calls relay S2S (D1).",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "signedRequest"
+          ],
+          "properties": {
+            "signedRequest": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#signedJoinRequestResolution"
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "joinRequest"
+          ],
+          "properties": {
+            "joinRequest": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#joinRequestView"
+            },
+            "coordinates": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#conversationCoordinates",
+              "description": "Present iff decision was approve."
+            },
+            "entry": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#joinRequestApprovedEntry",
+              "description": "Present iff decision was approve."
+            },
+            "recovery": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#leafRecoveryView",
+              "description": "Present iff decision was approve and the requester's pre-signed KeyPackage was still unexpired and their device remained active."
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "AdminRequired"
+        },
+        {
+          "name": "BlockedRelationship"
+        },
+        {
+          "name": "ConversationNotFound"
+        },
+        {
+          "name": "CoordinateOverflow"
+        },
+        {
+          "name": "CutoverRequired"
+        },
+        {
+          "name": "DeviceNotRegistered"
+        },
+        {
+          "name": "DevicePendingApproval"
+        },
+        {
+          "name": "DeviceRevoked"
+        },
+        {
+          "name": "FederationRelayUnavailable"
+        },
+        {
+          "name": "GroupFull"
+        },
+        {
+          "name": "IdempotencyConflict"
+        },
+        {
+          "name": "InvalidRequest"
+        },
+        {
+          "name": "InvalidSignature"
+        },
+        {
+          "name": "InviteLinkExhausted"
+        },
+        {
+          "name": "InviteLinkExpired"
+        },
+        {
+          "name": "InviteLinkRevoked"
+        },
+        {
+          "name": "JoinRequestAlreadyResolved"
+        },
+        {
+          "name": "JoinRequestExpired"
+        },
+        {
+          "name": "JoinRequestNotFound"
+        },
+        {
+          "name": "NotMember"
+        },
+        {
+          "name": "RelationshipPolicyUnavailable"
+        },
+        {
+          "name": "RemovedFromConversation"
+        },
+        {
+          "name": "SignedOperationExpired"
+        },
+        {
+          "name": "StaleCoordinates"
+        },
+        {
+          "name": "AccountSessionExpired"
+        },
+        {
+          "name": "NotAuthorized"
+        },
+        {
+          "name": "AccountTakedown",
+          "description": "The operator has taken this account down. Only deleting the account's own data is still allowed."
+        },
+        {
+          "name": "DeviceBindingMismatch"
+        },
+        {
+          "name": "ProtocolUpgradeRequired"
+        },
+        {
+          "name": "RateLimited"
+        }
+      ]
+    }
+  }
+}

@@ -2747,3 +2747,72 @@ pub(crate) async fn verify_federated_send_policy<T: PublicTransport>(
     let consumed = consume_traffic_projection(&projection, authority, &decision);
     Ok(consumed.is_ok())
 }
+
+/// Evaluate every-pair block policy for an invite-link redemption or
+/// `approvalRequired` join-request approval while the conversation head and
+/// current roster are locked.
+///
+/// Explicitly bypasses Bluesky `allowIncoming` declarations (an invite link
+/// bearer already holds the link capability), while enforcing all four Bluesky
+/// block directions across every pair in `roster` (all current participants
+/// plus the joining account).
+///
+/// Returns `Ok(true)` if no pair is blocked, `Ok(false)` if any pair is
+/// blocked (`BlockedRelationship`), `Err(Unavailable)` if the relationship
+/// authority could not be reached (`RelationshipPolicyUnavailable`), or
+/// `Err(Database(_))` on local storage failure.
+pub(crate) async fn verify_invite_link_block_policy<T: PublicTransport>(
+    transaction: &mut Transaction<'_, Postgres>,
+    mut roster: Vec<String>,
+    actor_digest: [u8; 32],
+    read_set_digest: [u8; 32],
+    authority: &RelationshipAuthority<T>,
+) -> Result<bool, RelationshipRepositoryError> {
+    roster.sort();
+    roster.dedup();
+    if roster.len() < 2 {
+        return Ok(true);
+    }
+    let transaction_id: String = sqlx::query_scalar("SELECT txid_current()::text")
+        .fetch_one(&mut **transaction)
+        .await?;
+    let scope = ProjectionScope::BlockOnly(
+        plan_block_only_graph(&roster)
+            .map_err(|_| RelationshipRepositoryError::InvalidProjection)?
+            .scope,
+    );
+    let make_scope = || {
+        LockedRelationshipFallbackScope::from_locked_read_set(
+            transaction_id.clone(),
+            ProjectionOperationScope::RecoveryReservation,
+            scope.clone(),
+            actor_digest,
+            read_set_digest,
+        )
+    };
+    require_witness_transaction(transaction, &transaction_id).await?;
+    let allocation = allocate_projection_revision(transaction).await?;
+    let clock = anchor_projection_clock(&mut **transaction).await?;
+    let projection = authority
+        .collect_block_projection(
+            &clock,
+            allocation,
+            ProjectionOperationScope::RecoveryReservation,
+            roster,
+        )
+        .await?;
+    let persistence = observe_relationship_persistence(&clock);
+    let sealed = projection
+        .export_persisted(authority, &persistence)
+        .map_err(|_| RelationshipRepositoryError::InvalidProjection)?;
+    persist_relationship_projection(transaction, sealed).await?;
+    let decision = observe_locked_relationship_decision(transaction, make_scope()?).await?;
+    evaluated_decision(consume_resealed_relationship_projection(
+        &projection,
+        &decision,
+        make_scope()?,
+        &scope,
+        authority,
+        false,
+    ))
+}

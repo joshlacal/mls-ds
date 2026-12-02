@@ -80,6 +80,10 @@ fn control_endpoint(kind: ControlEntryKind) -> &'static str {
         | ControlEntryKind::Metadata
         | ControlEntryKind::LeafRecoveryFulfillment
         | ControlEntryKind::LeaveCommitFulfillment => "blue.catbird.chat.submitTransition",
+        ControlEntryKind::InviteLinkCreated => "blue.catbird.chat.createInviteLink",
+        ControlEntryKind::InviteLinkRevoked => "blue.catbird.chat.revokeInviteLink",
+        ControlEntryKind::InviteLinkRedemption => "blue.catbird.chat.redeemInviteLink",
+        ControlEntryKind::JoinRequestApproved => "blue.catbird.chat.resolveJoinRequest",
     }
 }
 

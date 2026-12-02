@@ -607,6 +607,18 @@ async fn read_entries_in_transaction(
                         Some("blue.catbird.chat.defs#leaveCommitFulfillmentBody") => {
                             Some("blue.catbird.chat.defs#leaveCommitFulfillmentEntry")
                         }
+                        Some("blue.catbird.chat.defs#inviteLinkCreateBody") => {
+                            Some("blue.catbird.chat.defs#inviteLinkCreatedEntry")
+                        }
+                        Some("blue.catbird.chat.defs#inviteLinkRevokeBody") => {
+                            Some("blue.catbird.chat.defs#inviteLinkRevokedEntry")
+                        }
+                        Some("blue.catbird.chat.defs#inviteLinkRedemptionBody") => {
+                            Some("blue.catbird.chat.defs#inviteLinkRedemptionEntry")
+                        }
+                        Some("blue.catbird.chat.defs#joinRequestApproveBody") => {
+                            Some("blue.catbird.chat.defs#joinRequestApprovedEntry")
+                        }
                         _ => None,
                     };
                     if let Some(ty) = inferred {
@@ -703,6 +715,18 @@ fn present_transport_entry(bytes: &[u8]) -> Result<Value, EntryReadFacadeError> 
             }
             Some("blue.catbird.chat.defs#leaveCommitFulfillmentBody") => {
                 Some("blue.catbird.chat.defs#leaveCommitFulfillmentEntry")
+            }
+            Some("blue.catbird.chat.defs#inviteLinkCreateBody") => {
+                Some("blue.catbird.chat.defs#inviteLinkCreatedEntry")
+            }
+            Some("blue.catbird.chat.defs#inviteLinkRevokeBody") => {
+                Some("blue.catbird.chat.defs#inviteLinkRevokedEntry")
+            }
+            Some("blue.catbird.chat.defs#inviteLinkRedemptionBody") => {
+                Some("blue.catbird.chat.defs#inviteLinkRedemptionEntry")
+            }
+            Some("blue.catbird.chat.defs#joinRequestApproveBody") => {
+                Some("blue.catbird.chat.defs#joinRequestApprovedEntry")
             }
             _ => None,
         };
@@ -833,9 +857,9 @@ pub async fn entry_json_for_test(
     seq: i64,
 ) -> Result<Value, String> {
     let row: DeliveredEntryRow = sqlx::query_as(
-        "SELECT conversation_id, seq, entry_id, entry_kind, signed_request_bytes, \
-                request_digest, signature, server_fields_bytes, outer_entry_fingerprint, \
-                payload_pruned_at, sequencer_receipt_bytes, received_at \
+        "SELECT conversation_id, seq, entry_id, entry_kind, accepted_payload_bytes, \
+                signed_request_bytes, request_digest, signature, server_fields_bytes, \
+                outer_entry_fingerprint, payload_pruned_at, sequencer_receipt_bytes, received_at \
            FROM chat.entries WHERE conversation_id = $1 AND seq = $2",
     )
     .bind(conversation_id)
@@ -854,9 +878,9 @@ pub(crate) async fn entry_for_fanout(
     entry_id: Uuid,
 ) -> Result<Option<Value>, String> {
     let row: Option<DeliveredEntryRow> = sqlx::query_as(
-        "SELECT conversation_id, seq, entry_id, entry_kind, signed_request_bytes, \
-                request_digest, signature, server_fields_bytes, outer_entry_fingerprint, \
-                payload_pruned_at, sequencer_receipt_bytes, received_at \
+        "SELECT conversation_id, seq, entry_id, entry_kind, accepted_payload_bytes, \
+                signed_request_bytes, request_digest, signature, server_fields_bytes, \
+                outer_entry_fingerprint, payload_pruned_at, sequencer_receipt_bytes, received_at \
            FROM chat.entries WHERE conversation_id=$1 AND entry_id=$2",
     )
     .bind(conversation_id)
@@ -981,6 +1005,35 @@ fn entry_json(row: &DeliveredEntryRow) -> Result<Value, EntryReadFacadeError> {
         serde_ipld_dagcbor::from_slice::<AccountDeletedServerFields>(&row.server_fields_bytes)
             .map_err(|_| EntryReadFacadeError::Invariant)?
             .entry(row.conversation_id, row.seq, row.entry_id, row.received_at)
+    } else if row.entry_kind == "blue.catbird.chat.defs#joinRequestApprovedEntry" {
+        // `joinRequestApprovedEntry` carries the verified `redemptionRequest`
+        // and required `sequencerReceipt` in its immutable durable payload.
+        let retained = row
+            .accepted_payload_bytes
+            .as_deref()
+            .ok_or(EntryReadFacadeError::Invariant)?;
+        let retained: Value =
+            serde_json::from_slice(retained).map_err(|_| EntryReadFacadeError::Invariant)?;
+        if retained.get("$type").and_then(Value::as_str) != Some(row.entry_kind.as_str())
+            || retained
+                .get("entryId")
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok())
+                != Some(row.entry_id)
+            || retained
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok())
+                != Some(row.conversation_id)
+            || retained.get("seq").and_then(Value::as_i64) != Some(row.seq)
+            || retained
+                .get("redemptionRequest")
+                .and_then(Value::as_object)
+                .is_none()
+        {
+            return Err(EntryReadFacadeError::Invariant);
+        }
+        retained
     } else {
         let signed_bytes = row
             .signed_request_bytes
@@ -1028,6 +1081,20 @@ fn entry_json(row: &DeliveredEntryRow) -> Result<Value, EntryReadFacadeError> {
         }
         return Ok(entry);
     }
+    let requires_receipt_before_canonicalize = matches!(
+        row.entry_kind.as_str(),
+        "blue.catbird.chat.defs#inviteLinkCreatedEntry"
+            | "blue.catbird.chat.defs#inviteLinkRevokedEntry"
+            | "blue.catbird.chat.defs#inviteLinkRedemptionEntry"
+            | "blue.catbird.chat.defs#joinRequestApprovedEntry"
+    );
+    if requires_receipt_before_canonicalize && entry.get("sequencerReceipt").is_none() {
+        if let Some(receipt_bytes) = &row.sequencer_receipt_bytes {
+            let receipt: Value = serde_json::from_slice(receipt_bytes)
+                .map_err(|_| EntryReadFacadeError::Invariant)?;
+            entry["sequencerReceipt"] = receipt;
+        }
+    }
     let canonical =
         encode_canonical_generated_chat_json_v1(&entry, "blue.catbird.chat.defs#conversationEntry")
             .map_err(|error| {
@@ -1036,16 +1103,18 @@ fn entry_json(row: &DeliveredEntryRow) -> Result<Value, EntryReadFacadeError> {
             })?;
     let mut presented: Value =
         serde_json::from_slice(canonical.bytes()).map_err(|_| EntryReadFacadeError::Invariant)?;
-    if let Some(receipt_bytes) = &row.sequencer_receipt_bytes {
-        let receipt: Value =
-            serde_json::from_slice(receipt_bytes).map_err(|_| EntryReadFacadeError::Invariant)?;
-        let receipt = encode_canonical_generated_chat_json_v1(
-            &receipt,
-            "blue.catbird.chat.defs#sequencerReceipt",
-        )
-        .map_err(|_| EntryReadFacadeError::Invariant)?;
-        presented["sequencerReceipt"] =
-            serde_json::from_slice(receipt.bytes()).map_err(|_| EntryReadFacadeError::Invariant)?;
+    if presented.get("sequencerReceipt").is_none() {
+        if let Some(receipt_bytes) = &row.sequencer_receipt_bytes {
+            let receipt: Value = serde_json::from_slice(receipt_bytes)
+                .map_err(|_| EntryReadFacadeError::Invariant)?;
+            let receipt = encode_canonical_generated_chat_json_v1(
+                &receipt,
+                "blue.catbird.chat.defs#sequencerReceipt",
+            )
+            .map_err(|_| EntryReadFacadeError::Invariant)?;
+            presented["sequencerReceipt"] = serde_json::from_slice(receipt.bytes())
+                .map_err(|_| EntryReadFacadeError::Invariant)?;
+        }
     }
     Ok(presented)
 }

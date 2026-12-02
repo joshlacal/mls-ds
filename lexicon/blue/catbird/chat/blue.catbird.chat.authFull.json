@@ -22,6 +22,7 @@
             "blue.catbird.chat.cancelLeave",
             "blue.catbird.chat.closeConversation",
             "blue.catbird.chat.createConversation",
+            "blue.catbird.chat.createInviteLink",
             "blue.catbird.chat.enrollDevice",
             "blue.catbird.chat.getConversationState",
             "blue.catbird.chat.getConversations",
@@ -33,10 +34,14 @@
             "blue.catbird.chat.getOwnDevices",
             "blue.catbird.chat.getPendingWelcomes",
             "blue.catbird.chat.getSubscriptionTicket",
+            "blue.catbird.chat.listInviteLinks",
+            "blue.catbird.chat.listJoinRequests",
+            "blue.catbird.chat.listOwnJoinRequests",
             "blue.catbird.chat.prepareDirectRequest",
             "blue.catbird.chat.publishDirectRequest",
             "blue.catbird.chat.publishDirectRequestKeys",
             "blue.catbird.chat.publishTyping",
+            "blue.catbird.chat.redeemInviteLink",
             "blue.catbird.chat.registerPushGateway",
             "blue.catbird.chat.rejectWelcome",
             "blue.catbird.chat.relaySpaceCredential",
@@ -45,9 +50,12 @@
             "blue.catbird.chat.requestLeafRecovery",
             "blue.catbird.chat.requestLeave",
             "blue.catbird.chat.requestReset",
+            "blue.catbird.chat.resolveJoinRequest",
             "blue.catbird.chat.revokeDevice",
+            "blue.catbird.chat.revokeInviteLink",
             "blue.catbird.chat.sendMessage",
-            "blue.catbird.chat.submitTransition"
+            "blue.catbird.chat.submitTransition",
+            "blue.catbird.chat.withdrawJoinRequest"
           ]
         },
         {

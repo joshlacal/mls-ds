@@ -1,0 +1,117 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.chat.revokeInviteLink",
+  "description": "Revokes an active group invite link from an active admin device. Appends #inviteLinkRevokedEntry at prior stateVersion plus one (MLS epoch unchanged), atomically purges encryptedPreview and previewNonce (I14/O7), transitions pending approvalRequired requests created via that link to linkRevoked while releasing their reserved KeyPackages, and emits #joinRequestEvent(linkRevoked) to those requesters. Cross-home calls relay S2S from the caller's home delivery service to sequencerDid (D1).",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "signedRequest"
+          ],
+          "properties": {
+            "signedRequest": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#signedInviteLinkRevoke"
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "coordinates",
+            "entry"
+          ],
+          "properties": {
+            "coordinates": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#conversationCoordinates"
+            },
+            "entry": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#inviteLinkRevokedEntry"
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "AdminRequired"
+        },
+        {
+          "name": "ConversationNotFound"
+        },
+        {
+          "name": "CoordinateOverflow"
+        },
+        {
+          "name": "CutoverRequired"
+        },
+        {
+          "name": "DeviceNotRegistered"
+        },
+        {
+          "name": "DevicePendingApproval"
+        },
+        {
+          "name": "DeviceRevoked"
+        },
+        {
+          "name": "DirectParticipantMutationForbidden"
+        },
+        {
+          "name": "FederationRelayUnavailable"
+        },
+        {
+          "name": "IdempotencyConflict"
+        },
+        {
+          "name": "InvalidRequest"
+        },
+        {
+          "name": "InvalidSignature"
+        },
+        {
+          "name": "InviteLinkAlreadyRevoked"
+        },
+        {
+          "name": "InviteLinkNotFound"
+        },
+        {
+          "name": "NotMember"
+        },
+        {
+          "name": "SignedOperationExpired"
+        },
+        {
+          "name": "StaleCoordinates"
+        },
+        {
+          "name": "AccountSessionExpired"
+        },
+        {
+          "name": "NotAuthorized"
+        },
+        {
+          "name": "AccountTakedown",
+          "description": "The operator has taken this account down. Only deleting the account's own data is still allowed."
+        },
+        {
+          "name": "DeviceBindingMismatch"
+        },
+        {
+          "name": "ProtocolUpgradeRequired"
+        },
+        {
+          "name": "RateLimited"
+        }
+      ]
+    }
+  }
+}

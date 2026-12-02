@@ -805,12 +805,19 @@ impl I13ControlReceiptInput {
             request_digest,
         })
     }
+    pub fn with_archive_commitment(mut self, commitment: [u8; 32]) -> Self {
+        self.request_digest = commitment;
+        self
+    }
 }
 
 /// Select the one authoritative coordinate a control kind's sequencer signs.
 ///
 /// Coordinate-less cancellations retain the immediately preceding
 /// authoritative coordinate; callers must supply that exact predecessor.
+/// `InviteLinkRedemption` omits `next` from the actor-signed body and carries
+/// it as a server-authored field on `#inviteLinkRedemptionEntry`, so callers
+/// supply `entry["next"]` via `predecessor`.
 pub(crate) fn control_receipt_coordinate<'a>(
     kind: crate::chat_protocol::transcript::SignedMutationKind,
     body: &'a serde_json::Map<String, Value>,
@@ -822,7 +829,7 @@ pub(crate) fn control_receipt_coordinate<'a>(
         K::ResetActivation => Some("successor"),
         K::ConversationClose => Some("retired"),
         K::ResetRequest | K::LeafRecoveryRequest | K::LeaveRequest => Some("prior"),
-        K::LeafRecoveryCancellation | K::LeaveCancellation => None,
+        K::LeafRecoveryCancellation | K::LeaveCancellation | K::InviteLinkRedemption => None,
         K::DirectRequestPublication
         | K::DirectRequestAcceptance
         | K::CommitTransition
@@ -832,7 +839,10 @@ pub(crate) fn control_receipt_coordinate<'a>(
         | K::ParticipantAcceptance
         | K::LeafRecoveryFulfillment
         | K::ZeroLeafLeave
-        | K::LeaveCommitFulfillment => Some("next"),
+        | K::LeaveCommitFulfillment
+        | K::InviteLinkCreate
+        | K::InviteLinkRevoke
+        | K::JoinRequestApprove => Some("next"),
         _ => return Err("mutation kind has no control receipt coordinate".to_owned()),
     };
     let coordinate = match field {
@@ -1095,10 +1105,34 @@ impl I13ReceiptSigner {
     }
 
     /// Capture scalar control fields from the server's transcript module.
+    ///
+    /// For `#inviteLinkRedemptionEntry`, automatically derives the frozen I13
+    /// archive commitment `SHA256("CATBIRD-CHAT-INVITE-REDEEM-COMMITMENT\0" ||
+    /// requestDigest || canonical-DAG-CBOR(serverFields.next))`.
     pub fn control_receipt_input(
         &self,
         entry: &crate::chat_protocol::transcript::VerifiedControlEntry,
     ) -> Result<I13ControlReceiptInput, String> {
+        let archive_commitment = if entry.kind()
+            == crate::chat_protocol::transcript::ControlEntryKind::InviteLinkRedemption
+        {
+            let next_cbor = match entry.server_fields().get("next") {
+                Some(crate::chat_protocol::transcript::CanonicalValueRef::Object(obj)) => {
+                    obj.canonical_dag_cbor()
+                }
+                _ => {
+                    return Err(
+                        "inviteLinkRedemptionEntry missing canonical serverFields.next".to_owned(),
+                    )
+                }
+            };
+            crate::chat_protocol::invite_link::invite_redeem_archive_commitment(
+                entry.mutation().request_digest(),
+                &next_cbor,
+            )
+        } else {
+            *entry.mutation().request_digest()
+        };
         I13ControlReceiptInput::from_fields(
             entry.conversation_id().as_str(),
             entry.entry_id().as_str(),
@@ -1106,7 +1140,7 @@ impl I13ReceiptSigner {
             entry.received_at().as_str(),
             entry.mutation().actor_did().as_str(),
             entry.mutation().actor_device_id().as_str(),
-            *entry.mutation().request_digest(),
+            archive_commitment,
         )
     }
 

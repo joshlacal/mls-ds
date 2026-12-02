@@ -178,10 +178,43 @@ pub(super) async fn read_local_conversation_state_with_authority(
         (Vec::new(), None)
     };
 
+    let pending_join_request_count = if state.conversation_kind
+        == petrel_catbird::generated::blue::catbird::chat::defs::ConversationKind::Group
+        && state.participants.iter().any(|participant| {
+            participant.user_did.as_str() == requester_did
+                && participant.status
+                    == petrel_catbird::generated::blue::catbird::chat::defs::ParticipantStatus::Active
+                && participant.role
+                    == petrel_catbird::generated::blue::catbird::chat::defs::MemberRole::Admin
+        }) {
+        let has_table: bool =
+            sqlx::query_scalar("SELECT to_regclass('chat.chat_join_requests') IS NOT NULL")
+                .fetch_one(&mut **transaction)
+                .await
+                .map_err(|_| ConversationStateReadError::Storage)?;
+        if has_table {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM chat.chat_join_requests \
+                  WHERE conversation_id = $1 AND status = 'pending' AND expires_at > $2",
+            )
+            .bind(conversation_id)
+            .bind(crate::sim_hooks::current_utc())
+            .fetch_one(&mut **transaction)
+            .await
+            .map_err(|_| ConversationStateReadError::Storage)?;
+            Some(count.max(0))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     conversation_state_response(
         catbird_server::blue_catbird::chat::get_conversation_state::Output {
             account_deletions,
             deletions_cursor,
+            pending_join_request_count,
             pending_leave_requests,
             pending_leaf_recovery_requests: Some(pending_leaf_recovery_requests),
             pending_reset_requests,
@@ -238,6 +271,7 @@ pub(super) async fn read_transport_home_conversation_state_in_tx(
         catbird_server::blue_catbird::chat::get_conversation_state::Output {
             account_deletions,
             deletions_cursor,
+            pending_join_request_count: None,
             pending_leave_requests: Vec::new(),
             pending_leaf_recovery_requests: Some(Vec::new()),
             pending_reset_requests: Vec::new(),
@@ -393,6 +427,7 @@ fn conversation_state_response(
             bytes: canonical_conversation_state_response_page(
                 &output.account_deletions,
                 output.deletions_cursor,
+                output.pending_join_request_count,
                 &output.state,
                 output
                     .pending_leaf_recovery_requests
@@ -447,6 +482,7 @@ fn canonical_conversation_state_response(
     canonical_conversation_state_response_page(
         account_deletions,
         None,
+        None,
         state,
         pending_leaf_recovery_requests,
         pending_leave_requests,
@@ -457,6 +493,7 @@ fn canonical_conversation_state_response(
 fn canonical_conversation_state_response_page(
     account_deletions: &[catbird_server::blue_catbird::chat::AccountDeletedEntry],
     deletions_cursor: Option<i64>,
+    pending_join_request_count: Option<i64>,
     state: &catbird_server::blue_catbird::chat::ConversationState,
     pending_leaf_recovery_requests: &[catbird_server::blue_catbird::chat::LeafRecoveryView],
     pending_leave_requests: &[catbird_server::blue_catbird::chat::LeaveRequestView],
@@ -476,6 +513,10 @@ fn canonical_conversation_state_response_page(
     if let Some(cursor) = deletions_cursor {
         bytes.extend_from_slice(br#","deletionsCursor":"#);
         bytes.extend_from_slice(cursor.to_string().as_bytes());
+    }
+    if let Some(count) = pending_join_request_count {
+        bytes.extend_from_slice(br#","pendingJoinRequestCount":"#);
+        bytes.extend_from_slice(count.to_string().as_bytes());
     }
     bytes.extend_from_slice(br#","pendingLeafRecoveryRequests":["#);
     append_canonical_array(
@@ -751,12 +792,14 @@ async fn attach_labyrinth_heads(
             .iter()
             .find(|(did, ..)| did == participant.user_did.as_str())
         {
-            participant.labyrinth_head = Some(catbird_server::blue_catbird::chat::LabyrinthHead {
-                attestation_key_id: String::from(key_id.as_str()),
-                epoch_head: petrel_core::Bytes(<[u8]>::to_vec(head)),
-                epoch_number: *epoch_number,
-                extra_data: None,
-            });
+            participant.labyrinth_head = Some(Box::new(
+                catbird_server::blue_catbird::chat::LabyrinthHead {
+                    attestation_key_id: String::from(key_id.as_str()),
+                    epoch_head: petrel_core::Bytes(<[u8]>::to_vec(head)),
+                    epoch_number: *epoch_number,
+                    extra_data: None,
+                },
+            ));
         }
     }
     Ok(())
@@ -926,13 +969,14 @@ mod tests {
         assert!(without
             .pointer("/state/participants/0/labyrinthHead")
             .is_none());
-        state.participants[0].labyrinth_head =
-            Some(catbird_server::blue_catbird::chat::LabyrinthHead {
+        state.participants[0].labyrinth_head = Some(Box::new(
+            catbird_server::blue_catbird::chat::LabyrinthHead {
                 attestation_key_id: String::from("key-id"),
                 epoch_head: petrel_core::Bytes(<[u8]>::to_vec(&[7; 32])),
                 epoch_number: 3,
                 extra_data: None,
-            });
+            },
+        ));
         let with: serde_json::Value = serde_json::from_slice(
             &canonical_conversation_state_response(&[], &state, &[], &[], &[])
                 .expect("encode with head"),

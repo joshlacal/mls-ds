@@ -564,6 +564,7 @@ pub async fn enforce_inbound_peer_policy(
 fn evaluate_peer_record_policy(
     ds_did: &str,
     row: Option<(String, Option<i32>, i32, i64, i64)>,
+    allow_known_pending: bool,
 ) -> Result<PeerPolicy, FederationError> {
     let Some((
         status,
@@ -588,6 +589,7 @@ fn evaluate_peer_record_policy(
 
     match policy.status {
         PeerStatus::Allow => Ok(policy),
+        PeerStatus::Pending if allow_known_pending => Ok(policy),
         PeerStatus::Pending => Err(FederationError::AuthFailed {
             reason: format!("Peer DS '{}' is pending approval", ds_did),
         }),
@@ -604,6 +606,25 @@ pub async fn enforce_outbound_peer_policy(
     pool: &PgPool,
     ds_did: &str,
 ) -> Result<PeerPolicy, FederationError> {
+    enforce_known_outbound_peer_policy(pool, ds_did, false).await
+}
+
+/// A join-request event returns to a peer already admitted through group relay.
+/// Honor open-intelligent's pending-peer policy without provisioning new peers.
+pub(crate) async fn enforce_join_request_event_peer_policy(
+    pool: &PgPool,
+    ds_did: &str,
+) -> Result<PeerPolicy, FederationError> {
+    let allow_known_pending =
+        matches!(FederationMode::effective(), FederationMode::OpenIntelligent);
+    enforce_known_outbound_peer_policy(pool, ds_did, allow_known_pending).await
+}
+
+async fn enforce_known_outbound_peer_policy(
+    pool: &PgPool,
+    ds_did: &str,
+    allow_known_pending: bool,
+) -> Result<PeerPolicy, FederationError> {
     let ds_did = canonical_did(ds_did);
     let row: Option<(String, Option<i32>, i32, i64, i64)> = sqlx::query_as(
         "SELECT status, max_requests_per_minute, trust_score, \
@@ -615,7 +636,7 @@ pub async fn enforce_outbound_peer_policy(
     .await
     .map_err(FederationError::Database)?;
 
-    evaluate_peer_record_policy(ds_did, row)
+    evaluate_peer_record_policy(ds_did, row, allow_known_pending)
 }
 
 pub(crate) async fn enforce_outbound_peer_policy_tx(
@@ -633,7 +654,7 @@ pub(crate) async fn enforce_outbound_peer_policy_tx(
     .await
     .map_err(FederationError::Database)?;
 
-    evaluate_peer_record_policy(ds_did, row)
+    evaluate_peer_record_policy(ds_did, row, false)
 }
 
 pub async fn record_success(pool: &PgPool, ds_did: &str) {

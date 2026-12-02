@@ -106,6 +106,37 @@ pub(crate) async fn attach_local_close_entry(
     insert_attachment(transaction, event_position, None, None, entry).await
 }
 
+/// Serialize acceptance of a remote close with invite membership handoffs.
+pub(crate) async fn lock_remote_close(
+    transaction: &mut Transaction<'_, Postgres>,
+    conversation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended( \
+             'conversation-close-terminal:' || $1::uuid::text, 0))",
+    )
+    .bind(conversation_id)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+/// Check after taking the remote close lock and keep it until commit.
+pub(crate) async fn has_retained_close(
+    transaction: &mut Transaction<'_, Postgres>,
+    conversation_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM chat.conversation_close_terminal_entries terminal \
+           JOIN chat.events event USING (event_position) \
+          WHERE event.event_kind = 'conversationClosed' \
+            AND convert_from(event.payload_bytes, 'UTF8')::jsonb->>'conversationId' = $1)",
+    )
+    .bind(conversation_id.to_string())
+    .fetch_one(&mut **transaction)
+    .await
+}
+
 /// Append this home's `conversationClosed` event for a verified remote close,
 /// addressed only to the caller-authenticated local audience, and retain the
 /// signed entry plus its source sequencer/proof. An empty audience still needs
@@ -124,13 +155,7 @@ pub(crate) async fn append_remote_close_event(
 ) -> Result<Option<i64>, DeliveryRepositoryError> {
     // Transport-only homes have no conversation row to serialize duplicate
     // close deliveries. Keep their frozen terminal audience/event singular too.
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock(hashtextextended( \
-             'conversation-close-terminal:' || $1::uuid::text, 0))",
-    )
-    .bind(conversation_id)
-    .execute(&mut **transaction)
-    .await?;
+    lock_remote_close(transaction, conversation_id).await?;
     let entry_id = entry
         .get("entryId")
         .and_then(Value::as_str)

@@ -6,6 +6,10 @@ use super::envelope::{
     verify_receipt, DELIVER_MESSAGE_NSID, DELIVER_WELCOME_NSID, SUBMIT_COMMIT_NSID,
 };
 use super::errors::{FederationError, PREDECESSOR_MISSING_ERROR, PREDECESSOR_MISSING_REASON};
+use super::group_relay::{
+    deliver_join_request_event_to_remote_home, DeliverJoinRequestEventRequest, GroupRelayError,
+    DELIVER_JOIN_REQUEST_EVENT_NSID,
+};
 use super::outbound::{DsResponse, OutboundClient, OutboundError};
 use super::peer_policy;
 use super::receipt::result_bytes_for_receipt;
@@ -765,6 +769,13 @@ impl OutboundQueue {
             self.defer_for_closed_gate(item, &e.to_string()).await;
             return;
         }
+        // Join request replies recheck their peer policy in their shared
+        // immediate/retry transport, including previously admitted pending peers.
+        if item.method == DELIVER_JOIN_REQUEST_EVENT_NSID {
+            self.process_join_request_event(item).await;
+            return;
+        }
+
         // 1. Recheck peer policy immediately before send; denial stops/cancels delivery
         if !self.peer_policy_allows(item).await {
             return;
@@ -1277,6 +1288,48 @@ impl OutboundQueue {
         ))
     }
 
+    async fn process_join_request_event(&self, item: &QueueItem) {
+        use crate::chat_protocol::error::ChatProtocolErrorCode;
+
+        let Ok(request) = serde_json::from_slice::<DeliverJoinRequestEventRequest>(&item.payload)
+        else {
+            self.handle_failure(item, "Invalid queued join request event", false)
+                .await;
+            return;
+        };
+        let self_did = service_did_base();
+        if !dids_equivalent(&request.sequencer_did, &self_did)
+            || request.conversation_id.to_string() != item.convo_id
+        {
+            self.handle_failure(item, "Queued join request event binding mismatch", false)
+                .await;
+            return;
+        }
+        match deliver_join_request_event_to_remote_home(
+            &self.pool,
+            Some(self.resolver.as_ref()),
+            &self_did,
+            &item.target_ds_did,
+            &request,
+        )
+        .await
+        {
+            Ok(()) => {
+                let _ = self.mark_delivered(&item.id, item.claim_token).await;
+            }
+            Err(error) => {
+                let retry = matches!(
+                    &error,
+                    GroupRelayError::Unavailable(_)
+                        | GroupRelayError::Internal(_)
+                        | GroupRelayError::Rejected(ChatProtocolErrorCode::JoinRequestNotFound)
+                );
+                self.handle_failure(item, &format!("{error:?}"), retry)
+                    .await;
+            }
+        }
+    }
+
     /// Map a resolution failure onto the outbound error the queue classifies.
     pub(crate) fn outbound_error_from_federation_error(
         err: &FederationError,
@@ -1544,8 +1597,10 @@ pub(crate) struct StreamHead<'a> {
 /// pending and due, or a head already in flight is claimed and sent again.
 /// A pending Welcome handoff fences its whole stream. Once handed off, the
 /// Welcome heads controls copied from its source entry.
+/// Join request notices have their own idempotent delivery lane so an offline
+/// requester cannot block sequencing of the conversation's MLS entries.
 pub(crate) const CLAIM_DUE_HEADS_SQL: &str = "WITH heads AS ( \
-         SELECT DISTINCT ON (CASE WHEN convo_id = '' THEN id ELSE convo_id END, target_ds_did) \
+         SELECT DISTINCT ON (CASE WHEN convo_id = '' OR method = 'blue.catbird.mlsDS.deliverJoinRequestEvent' THEN id ELSE convo_id END, target_ds_did) \
              id, status, next_retry_at, method \
          FROM outbound_queue \
          WHERE status IN ('pending', 'in_flight') \
@@ -1557,7 +1612,7 @@ pub(crate) const CLAIM_DUE_HEADS_SQL: &str = "WITH heads AS ( \
                   AND bootstrap.method = 'blue.catbird.mlsDS.deliverWelcome' \
                   AND bootstrap.status IN ('pending', 'in_flight') \
            ) \
-         ORDER BY (CASE WHEN convo_id = '' THEN id ELSE convo_id END), target_ds_did, \
+         ORDER BY (CASE WHEN convo_id = '' OR method = 'blue.catbird.mlsDS.deliverJoinRequestEvent' THEN id ELSE convo_id END), target_ds_did, \
              CASE \
                  WHEN method = 'blue.catbird.mlsDS.deliverDirectRequest' THEN 1 \
                  WHEN method = 'blue.catbird.mlsDS.deliverAcceptanceEntry' THEN 2 \

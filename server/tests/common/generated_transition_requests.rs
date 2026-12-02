@@ -128,15 +128,15 @@ fn metadata(value: &Value) -> dto::MetadataSnapshot {
             signature_public_key: bytes(&author["signaturePublicKey"]),
             extra_data: None,
         },
-        avatar_binding: value
-            .get("avatarBinding")
-            .map(|avatar| dto::MetadataAvatarBinding {
+        avatar_binding: value.get("avatarBinding").map(|avatar| {
+            Box::new(dto::MetadataAvatarBinding {
                 blob_id: text(&avatar["blobId"]),
                 ciphertext_sha256: bytes(&avatar["ciphertextSha256"]),
                 ciphertext_size: integer(&avatar["ciphertextSize"]),
                 purpose: text(&avatar["purpose"]),
                 extra_data: None,
-            }),
+            })
+        }),
         ciphertext: bytes(&value["ciphertext"]),
         ciphertext_sha256: bytes(&value["ciphertextSha256"]),
         ciphertext_size: integer(&value["ciphertextSize"]),
@@ -256,7 +256,7 @@ fn manifest(value: &Value) -> dto::TransitionManifest {
             .iter()
             .map(participant_change)
             .collect(),
-        welcome_bundle: value.get("welcomeBundle").map(welcome),
+        welcome_bundle: value.get("welcomeBundle").map(|w| Box::new(welcome(w))),
         extra_data: None,
     }
 }
@@ -269,7 +269,7 @@ pub fn generated_request(body: &Value, signature: &[u8]) -> Vec<u8> {
             dto::SignedTransition::SignedCommitTransition(Box::new(dto::SignedCommitTransition {
                 body: dto::SignedCommitTransitionBody::CommitTransitionBody(Box::new(
                     dto::CommitTransitionBody {
-                        aad: aad(&body["aad"]),
+                        aad: Box::new(aad(&body["aad"])),
                         actor_device_id: text(&body["actorDeviceId"]),
                         actor_did: did(&body["actorDid"]),
                         auth_generation: integer(&body["authGeneration"]),
@@ -277,7 +277,7 @@ pub fn generated_request(body: &Value, signature: &[u8]) -> Vec<u8> {
                         idempotency_key: text(&body["idempotencyKey"]),
                         key_id: text(&body["keyId"]),
                         manifest: manifest(&body["manifest"]),
-                        metadata_snapshot: metadata(&body["metadataSnapshot"]),
+                        metadata_snapshot: Box::new(metadata(&body["metadataSnapshot"])),
                         next: coordinates(&body["next"]),
                         prior: coordinates(&body["prior"]),
                         signature_domain: text(&body["signatureDomain"]),
@@ -327,7 +327,7 @@ pub fn generated_request(body: &Value, signature: &[u8]) -> Vec<u8> {
                             auth_generation: integer(&body["authGeneration"]),
                             idempotency_key: text(&body["idempotencyKey"]),
                             key_id: text(&body["keyId"]),
-                            metadata_snapshot: metadata(&body["metadataSnapshot"]),
+                            metadata_snapshot: Box::new(metadata(&body["metadataSnapshot"])),
                             next: coordinates(&body["next"]),
                             prior: coordinates(&body["prior"]),
                             signature_domain: text(&body["signatureDomain"]),
@@ -346,7 +346,7 @@ pub fn generated_request(body: &Value, signature: &[u8]) -> Vec<u8> {
                 dto::SignedLeafRecoveryFulfillment {
                     body: dto::SignedLeafRecoveryFulfillmentBody::LeafRecoveryFulfillmentBody(
                         Box::new(dto::LeafRecoveryFulfillmentBody {
-                            aad: aad(&body["aad"]),
+                            aad: Box::new(aad(&body["aad"])),
                             actor_device_id: text(&body["actorDeviceId"]),
                             actor_did: did(&body["actorDid"]),
                             auth_generation: integer(&body["authGeneration"]),
@@ -354,7 +354,7 @@ pub fn generated_request(body: &Value, signature: &[u8]) -> Vec<u8> {
                             idempotency_key: text(&body["idempotencyKey"]),
                             key_id: text(&body["keyId"]),
                             manifest: manifest(&body["manifest"]),
-                            metadata_snapshot: metadata(&body["metadataSnapshot"]),
+                            metadata_snapshot: Box::new(metadata(&body["metadataSnapshot"])),
                             next: coordinates(&body["next"]),
                             prior: coordinates(&body["prior"]),
                             recovery_request_id: text(&body["recoveryRequestId"]),
@@ -374,7 +374,7 @@ pub fn generated_request(body: &Value, signature: &[u8]) -> Vec<u8> {
                 dto::SignedLeaveCommitFulfillment {
                     body: dto::SignedLeaveCommitFulfillmentBody::LeaveCommitFulfillmentBody(
                         Box::new(dto::LeaveCommitFulfillmentBody {
-                            aad: aad(&body["aad"]),
+                            aad: Box::new(aad(&body["aad"])),
                             actor_device_id: text(&body["actorDeviceId"]),
                             actor_did: did(&body["actorDid"]),
                             auth_generation: integer(&body["authGeneration"]),
@@ -383,7 +383,7 @@ pub fn generated_request(body: &Value, signature: &[u8]) -> Vec<u8> {
                             key_id: text(&body["keyId"]),
                             leave_request_id: text(&body["leaveRequestId"]),
                             manifest: manifest(&body["manifest"]),
-                            metadata_snapshot: metadata(&body["metadataSnapshot"]),
+                            metadata_snapshot: Box::new(metadata(&body["metadataSnapshot"])),
                             next: coordinates(&body["next"]),
                             prior: coordinates(&body["prior"]),
                             signature_domain: text(&body["signatureDomain"]),

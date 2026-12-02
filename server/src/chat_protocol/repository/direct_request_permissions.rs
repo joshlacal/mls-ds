@@ -27,6 +27,12 @@ pub(crate) fn allowed_while_pending(kind: SignedMutationKind) -> bool {
         | LeaveRequest
         | ZeroLeafLeave
         | LeaveCancellation
-        | LeaveCommitFulfillment => false,
+        | LeaveCommitFulfillment
+        | InviteLinkCreate
+        | InviteLinkRevoke
+        | InviteLinkRedemption
+        | JoinRequestApprove
+        | JoinRequestReject
+        | JoinRequestWithdraw => false,
     }
 }

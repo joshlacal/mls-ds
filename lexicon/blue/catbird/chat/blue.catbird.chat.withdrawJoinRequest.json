@@ -1,0 +1,97 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.chat.withdrawJoinRequest",
+  "description": "Withdraws a pending approvalRequired join request from the requesting device or an active sibling device of the same DID. Always called on the caller's home delivery service (D1) and relayed S2S to sequencerDid if cross-home. Marks the request withdrawn off-coordinate (zero stateVersion increment), releases the reserved KeyPackage, and emits #joinRequestEvent(withdrawn) to active admins and sibling devices.",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "signedRequest"
+          ],
+          "properties": {
+            "signedRequest": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#signedJoinRequestWithdraw"
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "joinRequest"
+          ],
+          "properties": {
+            "joinRequest": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#ownJoinRequestView"
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "ConversationNotFound"
+        },
+        {
+          "name": "CutoverRequired"
+        },
+        {
+          "name": "DeviceNotRegistered"
+        },
+        {
+          "name": "DevicePendingApproval"
+        },
+        {
+          "name": "DeviceRevoked"
+        },
+        {
+          "name": "FederationRelayUnavailable"
+        },
+        {
+          "name": "IdempotencyConflict"
+        },
+        {
+          "name": "InvalidRequest"
+        },
+        {
+          "name": "InvalidSignature"
+        },
+        {
+          "name": "JoinRequestAlreadyResolved"
+        },
+        {
+          "name": "JoinRequestNotFound"
+        },
+        {
+          "name": "SignedOperationExpired"
+        },
+        {
+          "name": "AccountSessionExpired"
+        },
+        {
+          "name": "NotAuthorized"
+        },
+        {
+          "name": "AccountTakedown",
+          "description": "The operator has taken this account down. Only deleting the account's own data is still allowed."
+        },
+        {
+          "name": "DeviceBindingMismatch"
+        },
+        {
+          "name": "ProtocolUpgradeRequired"
+        },
+        {
+          "name": "RateLimited"
+        }
+      ]
+    }
+  }
+}

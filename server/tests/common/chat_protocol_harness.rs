@@ -62,6 +62,10 @@ pub mod public_state;
 pub mod direct_request_transcript;
 
 #[allow(dead_code)]
+#[path = "../../../server/src/chat_protocol/invite_link.rs"]
+pub mod invite_link;
+
+#[allow(dead_code)]
 #[path = "../../../server/src/chat_protocol/request_push.rs"]
 pub mod request_push;
 pub mod error {
@@ -122,6 +126,8 @@ pub mod repository {
     pub mod expiry_sweep;
     #[path = "../../../server/src/chat_protocol/repository/inventory.rs"]
     pub mod inventory;
+    #[path = "../../../server/src/chat_protocol/repository/invite_links.rs"]
+    pub mod invite_links;
     #[path = "../../../server/src/chat_protocol/repository/key_packages.rs"]
     pub mod key_packages;
     #[path = "../../../server/src/chat_protocol/repository/leave.rs"]

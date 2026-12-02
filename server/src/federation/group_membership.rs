@@ -885,6 +885,16 @@ pub(super) async fn bootstrap_home_group(
         .await
         .map_err(RelayFailure::federation)?;
     let mut tx = pool.begin().await.map_err(RelayFailure::storage)?;
+    use crate::chat_protocol::repository::close_terminal;
+    close_terminal::lock_remote_close(&mut tx, conversation_id)
+        .await
+        .map_err(RelayFailure::storage)?;
+    if close_terminal::has_retained_close(&mut tx, conversation_id)
+        .await
+        .map_err(RelayFailure::storage)?
+    {
+        return Err(RelayFailure::denied("group was closed"));
+    }
     let earliest = admission
         .events()
         .first()
@@ -1241,6 +1251,9 @@ pub(crate) async fn try_relay_group_state_page(
         "SELECT sequencer_ds FROM chat.conversations \
           WHERE conversation_id=$1 AND kind='group' AND is_remote \
          UNION ALL \
+         SELECT sequencer_did FROM chat.remote_group_memberships \
+          WHERE conversation_id=$1 AND user_did=$2 AND status IN ('pending', 'active') \
+         UNION ALL \
          SELECT i.coordinator_did FROM chat.direct_request_transport_inbox i \
            JOIN chat.direct_request_outbound_routes o \
              ON o.request_id = i.request_id AND o.actor_did = i.sender_did \
@@ -1354,9 +1367,14 @@ pub(crate) async fn try_relay_group_pending_welcomes(
     conversation_id: Uuid,
 ) -> Result<Option<Vec<Value>>, GroupRelayError> {
     let sequencer: Option<String> = sqlx::query_scalar(
-        "SELECT sequencer_ds FROM chat.conversations WHERE conversation_id=$1 AND kind='group' AND is_remote",
+        "SELECT sequencer_ds FROM chat.conversations WHERE conversation_id=$1 AND kind='group' AND is_remote \
+         UNION ALL \
+         SELECT sequencer_did FROM chat.remote_group_memberships \
+          WHERE conversation_id=$1 AND user_did=$2 AND status IN ('pending', 'active') \
+         LIMIT 1",
     )
     .bind(conversation_id)
+    .bind(actor_did)
     .fetch_optional(pool)
     .await
     .map_err(|e| GroupRelayError::Internal(e.to_string()))?

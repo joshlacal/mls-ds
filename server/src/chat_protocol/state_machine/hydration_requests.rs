@@ -619,6 +619,12 @@ pub(crate) fn hydrate_conversation_state(
                     RecoveryOriginHydrationRow::Request(value) => {
                         RecoveryOriginEvidence::Request(value)
                     }
+                    RecoveryOriginHydrationRow::InviteLinkRedemption(value) => {
+                        RecoveryOriginEvidence::InviteLinkRedemption(value)
+                    }
+                    RecoveryOriginHydrationRow::JoinRequestApproval(value) => {
+                        RecoveryOriginEvidence::JoinRequestApproval(value)
+                    }
                 },
                 terminal: row.terminal.map(work_terminal_from_hydration),
             })
@@ -787,6 +793,12 @@ impl ConversationStateHydration {
                         }
                         RecoveryOriginEvidence::Request(value) => {
                             RecoveryOriginHydrationRow::Request(value)
+                        }
+                        RecoveryOriginEvidence::InviteLinkRedemption(value) => {
+                            RecoveryOriginHydrationRow::InviteLinkRedemption(value)
+                        }
+                        RecoveryOriginEvidence::JoinRequestApproval(value) => {
+                            RecoveryOriginHydrationRow::JoinRequestApproval(value)
                         }
                     },
                     terminal: row.terminal.map(work_terminal_to_hydration),

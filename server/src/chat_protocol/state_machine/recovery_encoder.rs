@@ -25,10 +25,20 @@ pub(in crate::chat_protocol::state_machine) fn plan_device_revocation_inner(
     for index in &target_request_indices {
         let request = &prior.recovery_requests[*index];
         let target_generation = match &request.origin {
-            RecoveryOriginEvidence::Acceptance(origin) => origin
+            RecoveryOriginEvidence::Acceptance(origin)
+            | RecoveryOriginEvidence::InviteLinkRedemption(origin) => origin
                 .authority
                 .as_ref()
                 .map(|authority| authority.auth_generation),
+            RecoveryOriginEvidence::JoinRequestApproval(origin) => {
+                match origin.body_binding.as_ref() {
+                    Some(TransitionBodyBinding::JoinRequestApproved {
+                        requester_auth_generation,
+                        ..
+                    }) => Some(*requester_auth_generation),
+                    _ => None,
+                }
+            }
             RecoveryOriginEvidence::Request(origin) => Some(origin.auth_generation),
         }
         .ok_or(StateMachineError::InvalidHydrationAuthority)?;
@@ -131,7 +141,11 @@ pub(crate) fn plan_leaf_recovery_fulfillment_inner(
     if request.status != RecoveryRequestStatus::Open {
         return Err(StateMachineError::LeafRecoveryNotFound);
     }
-    if request.bound_coordinate != prior.coordinate {
+    if !recovery_coordinate_matches_prior(
+        request.kind,
+        &request.bound_coordinate,
+        &prior.coordinate,
+    ) {
         return Err(StateMachineError::LeafRecoverySuperseded);
     }
     if command.transition.received_at >= request.expires_at {
@@ -183,7 +197,7 @@ pub(crate) fn plan_leaf_recovery_fulfillment_inner(
         return Err(StateMachineError::InvalidWelcomeMapping);
     }
     match request.kind {
-        LeafRecoveryKind::Add => {
+        LeafRecoveryKind::Add | LeafRecoveryKind::JoinAdd => {
             if prior.leaf(&command.target).is_some() || !command.commit.removes().is_empty() {
                 return Err(StateMachineError::InvalidCommitEffects);
             }
@@ -228,16 +242,7 @@ pub(crate) fn plan_leaf_recovery_fulfillment_inner(
         *command.commit.next().coordinate(),
     )?;
     effects.opened_intervals.push(command.target);
-    effects.superseded_recovery_requests = state
-        .recovery_requests
-        .iter()
-        .filter(|pending| {
-            pending.status == RecoveryRequestStatus::Open
-                && pending.request_id != command.recovery_request_id
-        })
-        .map(|request| request.request_id)
-        .collect();
-    resolve_prior_bound_work(
+    effects.superseded_recovery_requests = resolve_prior_bound_work(
         &mut state,
         &prior.coordinate,
         &command.transition,
@@ -363,16 +368,7 @@ pub(in crate::chat_protocol::state_machine) fn plan_commit_inner(
     }
     let mut effects = TransitionEffects::new(PlanKind::Commit);
     effects.closed_intervals = removed_devices;
-    effects.superseded_recovery_requests = state
-        .recovery_requests
-        .iter()
-        .filter(|request| {
-            request.status == RecoveryRequestStatus::Open
-                && request.bound_coordinate == prior.coordinate
-        })
-        .map(|request| request.request_id)
-        .collect();
-    resolve_prior_bound_work(
+    effects.superseded_recovery_requests = resolve_prior_bound_work(
         &mut state,
         &prior.coordinate,
         &command.transition,
@@ -622,16 +618,7 @@ pub(in crate::chat_protocol::state_machine) fn plan_reset_activation_inner(
         successor,
     )?;
     effects.opened_intervals.push(command.actor);
-    effects.superseded_recovery_requests = state
-        .recovery_requests
-        .iter()
-        .filter(|request| {
-            request.status == RecoveryRequestStatus::Open
-                && request.bound_coordinate == prior.coordinate
-        })
-        .map(|request| request.request_id)
-        .collect();
-    resolve_prior_bound_work(
+    effects.superseded_recovery_requests = resolve_prior_bound_work(
         &mut state,
         &prior.coordinate,
         &command.transition,
@@ -696,6 +683,7 @@ pub(in crate::chat_protocol::state_machine) fn plan_zero_leaf_leave_inner(
     )?;
     let public_state = rebind_active_snapshot(prior.public_state(), next_coordinate)?;
     let mut state = prior.clone();
+    state.participants.remove(participant_index);
     resolve_prior_bound_work(
         &mut state,
         &prior.coordinate,
@@ -704,7 +692,6 @@ pub(in crate::chat_protocol::state_machine) fn plan_zero_leaf_leave_inner(
         None,
         None,
     );
-    state.participants.remove(participant_index);
     state.coordinate = next_coordinate;
     state.producer = command.transition.clone();
     state.public_state = Some(public_state);

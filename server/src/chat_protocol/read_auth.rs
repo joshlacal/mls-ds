@@ -165,6 +165,10 @@ pub(crate) async fn verify_chat_read_headers(
     {
         let code = if status == "revoked" {
             ChatProtocolErrorCode::DeviceRevoked
+        } else if status == "pending_approval"
+            && endpoint.declares(ChatProtocolErrorCode::DevicePendingApproval)
+        {
+            ChatProtocolErrorCode::DevicePendingApproval
         } else {
             ChatProtocolErrorCode::NotAuthorized
         };
