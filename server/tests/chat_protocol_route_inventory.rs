@@ -5,11 +5,14 @@
 //! compositors exercise those handlers rather than the unit-test-only stub
 //! branch in `handlers/chat/mod.rs`.
 
-use std::sync::{Arc, Mutex, Once};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex, Once},
+};
 
 use axum::{
     body::Body,
-    extract::FromRef,
+    extract::{ConnectInfo, FromRef},
     http::{Request, StatusCode},
     Router,
 };
@@ -45,7 +48,7 @@ impl FromRef<TestState> for Arc<ChatRuntime> {
     }
 }
 
-fn runtime() -> Arc<ChatRuntime> {
+fn runtime(cutover_enabled: bool) -> Arc<ChatRuntime> {
     static INIT: Once = Once::new();
     static LOCK: Mutex<()> = Mutex::new(());
     INIT.call_once(|| {
@@ -70,33 +73,24 @@ fn runtime() -> Arc<ChatRuntime> {
         );
     });
     let _guard = LOCK.lock().expect("runtime env lock");
+    std::env::set_var(
+        "CHAT_CUTOVER_ENABLED",
+        if cutover_enabled { "true" } else { "false" },
+    );
+    let runtime = ChatRuntime::from_env(Arc::new(SseState::new(64)));
     std::env::remove_var("CHAT_CUTOVER_ENABLED");
-    Arc::new(ChatRuntime::from_env(Arc::new(SseState::new(64))).expect("clean-chat runtime"))
+    Arc::new(runtime.expect("clean-chat runtime"))
 }
 
-fn router() -> Router {
+fn router(cutover_enabled: bool) -> Router {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
         .connect_lazy("postgres://127.0.0.1/clean_chat_route_inventory")
         .expect("lazy pool");
     chat_router::<TestState>().with_state(TestState {
         pool,
-        runtime: runtime(),
+        runtime: runtime(cutover_enabled),
     })
-}
-
-fn live_router() -> Router {
-    let _ = runtime();
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect_lazy("postgres://127.0.0.1/clean_chat_route_inventory")
-        .expect("lazy pool");
-    std::env::set_var("CHAT_CUTOVER_ENABLED", "true");
-    let runtime = Arc::new(
-        ChatRuntime::from_env(Arc::new(SseState::new(64))).expect("live clean-chat runtime"),
-    );
-    std::env::remove_var("CHAT_CUTOVER_ENABLED");
-    chat_router::<TestState>().with_state(TestState { pool, runtime })
 }
 
 fn is_get(endpoint: ChatEndpoint) -> bool {
@@ -108,9 +102,13 @@ fn is_get(endpoint: ChatEndpoint) -> bool {
             | ChatEndpoint::GetDevices
             | ChatEndpoint::GetDirectRequestOutcome
             | ChatEndpoint::GetEntries
+            | ChatEndpoint::GetInviteLinkPreview
             | ChatEndpoint::GetLeafRecoveryInbox
             | ChatEndpoint::GetOwnDevices
             | ChatEndpoint::GetPendingWelcomes
+            | ChatEndpoint::ListInviteLinks
+            | ChatEndpoint::ListJoinRequests
+            | ChatEndpoint::ListOwnJoinRequests
             | ChatEndpoint::SubscribeEvents
     )
 }
@@ -129,9 +127,13 @@ async fn every_clean_endpoint_is_registered_and_cutover_gated() {
         let request = Request::builder()
             .method(method)
             .uri(format!("/xrpc/{}", endpoint.nsid()))
-            .header("content-type", "application/json");
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(SocketAddr::from(([198, 51, 100, 1], 12345))));
         let request = request.body(body).expect("request");
-        let response = router().oneshot(request).await.expect("route response");
+        let response = router(false)
+            .oneshot(request)
+            .await
+            .expect("route response");
         assert_eq!(
             response.status(),
             StatusCode::BAD_REQUEST,
@@ -169,7 +171,10 @@ async fn clean_endpoint_method_mismatch_is_not_silently_accepted() {
             .uri(format!("/xrpc/{}", endpoint.nsid()))
             .body(Body::empty())
             .expect("request");
-        let response = router().oneshot(request).await.expect("route response");
+        let response = router(false)
+            .oneshot(request)
+            .await
+            .expect("route response");
         assert_eq!(
             response.status(),
             StatusCode::METHOD_NOT_ALLOWED,
@@ -180,20 +185,55 @@ async fn clean_endpoint_method_mismatch_is_not_silently_accepted() {
 }
 
 #[tokio::test]
-async fn leave_routes_reach_production_authentication_before_database_work() {
+async fn invite_preview_validates_query_without_authentication() {
     let request = Request::builder()
-        .method("POST")
-        .uri("/xrpc/blue.catbird.chat.requestLeave")
+        .method("GET")
+        .uri("/xrpc/blue.catbird.chat.getInviteLinkPreview")
+        .extension(ConnectInfo(SocketAddr::from(([198, 51, 100, 1], 12345))))
         .body(Body::empty())
         .expect("request");
-    let response = live_router()
-        .oneshot(request)
-        .await
-        .expect("route response");
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = router(true).oneshot(request).await.expect("route response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("response body");
     let body: Value = serde_json::from_slice(&bytes).expect("XRPC error body");
-    assert_eq!(body["error"], "NotAuthorized");
+    assert_eq!(body["error"], "InvalidRequest");
+}
+
+#[tokio::test]
+async fn leave_and_invite_list_routes_require_authentication_before_database_work() {
+    use ChatEndpoint::{ListInviteLinks, ListJoinRequests, ListOwnJoinRequests, RequestLeave};
+
+    let device_query = "?actorDeviceId=00000000-0000-4000-8000-000000000001";
+    let room_query = format!("{device_query}&conversationId=00000000-0000-4000-8000-000000000002");
+    let router = router(true);
+    for (method, endpoint, query) in [
+        ("POST", RequestLeave, ""),
+        ("GET", ListInviteLinks, &room_query),
+        ("GET", ListJoinRequests, &room_query),
+        ("GET", ListOwnJoinRequests, device_query),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("/xrpc/{}{query}", endpoint.nsid()))
+            .body(Body::empty())
+            .expect("request");
+        let response = router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("route response");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{}",
+            endpoint.nsid()
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        let body: Value = serde_json::from_slice(&bytes).expect("XRPC error body");
+        assert_eq!(body["error"], "NotAuthorized", "{}", endpoint.nsid());
+    }
 }

@@ -67,7 +67,7 @@ async fn classify(pool: &PgPool, bytes: &[u8]) -> Option<String> {
         .expect("run exact wrapper classifier")
 }
 
-async fn apply_catalog(pool: &PgPool, include_successor: bool) {
+async fn apply_catalog(pool: &PgPool, through_version: i64) {
     let full = sqlx::migrate!("./migrations");
     assert_eq!(
         full.iter()
@@ -79,7 +79,7 @@ async fn apply_catalog(pool: &PgPool, include_successor: bool) {
     let migrator = Migrator {
         migrations: Cow::Owned(
             full.iter()
-                .filter(|migration| include_successor || migration.version != MIGRATION_VERSION)
+                .filter(|migration| migration.version <= through_version)
                 .cloned()
                 .collect(),
         ),
@@ -392,7 +392,7 @@ async fn generated_transition_classifier_fresh_catalog_preserves_authority() {
     let migration_guard = common::fresh_db::acquire_migration_lock().await;
     let database = common::fresh_db::DisposableDatabase::mint("chat_freshdb_").await;
     let pool = database.connect(2).await;
-    apply_catalog(&pool, true).await;
+    apply_catalog(&pool, i64::MAX).await;
     drop(migration_guard);
     classifier_matrix(&pool).await;
     authority_matrix(&pool).await;
@@ -404,16 +404,15 @@ async fn generated_transition_classifier_upgrade_is_additive_and_idempotent() {
     let migration_guard = common::fresh_db::acquire_migration_lock().await;
     let database = common::fresh_db::DisposableDatabase::mint("chat_freshdb_").await;
     let pool = database.connect(2).await;
-    apply_catalog(&pool, false).await;
+    // Later migrations can replace the classifier or change unrelated authority
+    // objects. Test the upgrade from the actual historical prefix.
+    apply_catalog(&pool, MIGRATION_VERSION - 1).await;
     let (legacy_operation, legacy_result) =
         insert_authority_fixture(&pool, VARIANTS[1], true, false, Mismatch::None).await;
     legacy_result.expect("pre-upgrade native authority commits");
+    let generated_policy = serde_json::to_vec(&wrapper(VARIANTS[1], false)).unwrap();
     assert_eq!(
-        classify(
-            &pool,
-            &serde_json::to_vec(&wrapper(VARIANTS[1], false)).unwrap()
-        )
-        .await,
+        classify(&pool, &generated_policy).await,
         None,
         "old classifier reproduces missing-body-tag rejection"
     );
@@ -427,7 +426,12 @@ async fn generated_transition_classifier_upgrade_is_additive_and_idempotent() {
         "SELECT jsonb_build_object('claim', to_jsonb(c), 'receipt', to_jsonb(i)) \
          FROM chat.operation_claims c JOIN chat.idempotency_records i USING(operation_id) WHERE operation_id=$1",
     ).bind(legacy_operation).fetch_one(&pool).await.unwrap();
-    apply_catalog(&pool, true).await;
+    apply_catalog(&pool, MIGRATION_VERSION).await;
+    assert_eq!(
+        classify(&pool, &generated_policy).await.as_deref(),
+        Some("blue.catbird.chat.defs#policyTransitionBody"),
+        "the catalog migration enables generated wrappers before the manual reapply"
+    );
     // Explicit second execution tests SQL idempotency independently of SQLx's
     // already-applied migration skip. It does not edit the migration ledger.
     sqlx::raw_sql(MIGRATION_SQL)
@@ -449,7 +453,7 @@ async fn generated_transition_classifier_upgrade_is_additive_and_idempotent() {
     .unwrap();
     assert_eq!(
         after_ledger, before_ledger,
-        "old migration checksums remain untouched"
+        "the upgrade leaves the historical migration prefix untouched"
     );
     let after_rows: Value = sqlx::query_scalar(
         "SELECT jsonb_build_object('claim', to_jsonb(c), 'receipt', to_jsonb(i)) \
