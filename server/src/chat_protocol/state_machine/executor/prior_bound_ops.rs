@@ -208,7 +208,8 @@ pub(in crate::chat_protocol::state_machine::executor) mod prior_bound {
             }
         };
 
-        let mut request_keys: BTreeMap<([u8; 16], [u8; 32]), bool> = BTreeMap::new();
+        let mut request_keys: BTreeMap<([u8; 16], [u8; 32]), (LeafRecoveryKind, bool)> =
+            BTreeMap::new();
         for change in effects.recovery_request_changes() {
             let (Some(before_request), Some(after_request)) = (change.before(), change.after())
             else {
@@ -248,8 +249,14 @@ pub(in crate::chat_protocol::state_machine::executor) mod prior_bound {
             };
             if !recovery_request_identity_is_unchanged(before_request, after_request)
                 || before_request.status != RecoveryRequestStatus::Open
-                || before_request.bound_coordinate != *prior
-                || request_keys.insert(key, expired).is_some()
+                || !crate::chat_protocol::state_machine::recovery_coordinate_matches_prior(
+                    before_request.kind,
+                    &before_request.bound_coordinate,
+                    prior,
+                )
+                || request_keys
+                    .insert(key, (before_request.kind, expired))
+                    .is_some()
             {
                 return Err(ExecutorError::InconsistentPlan(
                     "metadata recovery request terminalization drifted",
@@ -276,6 +283,11 @@ pub(in crate::chat_protocol::state_machine::executor) mod prior_bound {
             if own == Some(key) {
                 continue;
             }
+            let Some(&(req_kind, _)) = request_keys.get(&key) else {
+                return Err(ExecutorError::InconsistentPlan(
+                    "metadata reservation terminalization has no matching request",
+                ));
+            };
             let expired = match after_reservation.status {
                 ReservationStatus::Released
                     if terminal_is_exact_transition(&after_reservation.terminal, producer) =>
@@ -299,7 +311,11 @@ pub(in crate::chat_protocol::state_machine::executor) mod prior_bound {
             };
             if !recovery_reservation_identity_is_unchanged(before_reservation, after_reservation)
                 || before_reservation.status != ReservationStatus::Active
-                || before_reservation.bound_coordinate != *prior
+                || !crate::chat_protocol::state_machine::recovery_coordinate_matches_prior(
+                    req_kind,
+                    &before_reservation.bound_coordinate,
+                    prior,
+                )
                 || reservation_keys.insert(key, expired).is_some()
             {
                 return Err(ExecutorError::InconsistentPlan(
@@ -333,21 +349,26 @@ pub(in crate::chat_protocol::state_machine::executor) mod prior_bound {
             .collect::<BTreeMap<_, _>>();
         verify_recovery_package_bijection(effects)?;
         let own_edges = usize::from(own.is_some());
-        if request_keys != reservation_keys
-                || request_keys.len() != package_keys.len()
-                || package_keys.len() + own_edges != effects.package_transitions().len()
-                // Design 4.3: `Reserved -> Expired` is rejected for prior-bound
-                // families. It is production-unproducible — MIN_KEY_PACKAGE_REMAINING
-                // (600s) strictly exceeds RECOVERY_RESERVATION_TTL (300s), so
-                // `recovery_expiry`'s `.min()` never clamps — but readers still
-                // accepted it. Both Row A and Row B terminalize the package to
-                // `Available`; only the request/reservation terminal shape differs.
-                || request_keys.keys().any(|key| {
-                    !matches!(
-                        package_keys.get(key),
-                        Some((PackageStatus::Reserved, PackageStatus::Available))
-                    )
-                })
+        let request_expired_map: BTreeMap<_, _> = request_keys
+            .iter()
+            .map(|(&key, &(_, expired))| (key, expired))
+            .collect();
+        if request_expired_map != reservation_keys
+            || request_keys.len() != package_keys.len()
+            || package_keys.len() + own_edges != effects.package_transitions().len()
+            // Design 4.3: `Reserved -> Expired` is rejected for short-TTL
+            // add/replace prior-bound families. For 7-day `joinAdd` recoveries,
+            // a due expiry clamped at `package_not_after` legitimately emits
+            // `Reserved -> Expired`.
+            || request_keys.iter().any(|(key, &(kind, expired))| {
+                !match package_keys.get(key) {
+                    Some((PackageStatus::Reserved, PackageStatus::Available)) => true,
+                    Some((PackageStatus::Reserved, PackageStatus::Expired)) => {
+                        kind == LeafRecoveryKind::JoinAdd && expired
+                    }
+                    _ => false,
+                }
+            })
         {
             return Err(ExecutorError::InconsistentPlan(
                 "metadata recovery request/reservation/package families are not bijective",
@@ -382,7 +403,8 @@ pub(in crate::chat_protocol::state_machine::executor) mod prior_bound {
                     "metadata package authority has no exact reservation",
                 ))?;
             let (origin_key_id, origin_auth_generation) = match &request.origin {
-                RecoveryOriginEvidence::Acceptance(value) => {
+                RecoveryOriginEvidence::Acceptance(value)
+                | RecoveryOriginEvidence::InviteLinkRedemption(value) => {
                     let authority =
                         value
                             .authority
@@ -392,32 +414,51 @@ pub(in crate::chat_protocol::state_machine::executor) mod prior_bound {
                             ))?;
                     (authority.key_id, authority.auth_generation)
                 }
+                RecoveryOriginEvidence::JoinRequestApproval(value) => {
+                    match value.body_binding.as_ref() {
+                        Some(TransitionBodyBinding::JoinRequestApproved {
+                            requester_key_id,
+                            requester_auth_generation,
+                            ..
+                        }) => (*requester_key_id, *requester_auth_generation),
+                        _ => {
+                            return Err(ExecutorError::InconsistentPlan(
+                                "prior-bound join-request recovery has no requester binding",
+                            ))
+                        }
+                    }
+                }
                 RecoveryOriginEvidence::Request(value) => (value.key_id, value.auth_generation),
             };
-            // Amended design 4.4 check 8. The wrapper SHA has a comparand on the
-            // `Acceptance` branch only; on the `Request` branch check 8 reads
-            // neither the body binding nor the signed authority, and their
-            // absence is NOT a rejection ground — `RequestEvidence.key_id` and
-            // `.auth_generation` are non-Optional and are taken directly above.
-            // A universal fail-closed rule would be a different truth table than
-            // the sealed base and would strand design 6.4 positive rows 2/3/4.
-            if let RecoveryOriginEvidence::Acceptance(value) = &request.origin {
-                let recovery = match value.body_binding.as_ref() {
-                    Some(TransitionBodyBinding::Acceptance { recovery, .. }) => recovery,
-                    _ => {
+            // Amended design 4.4 check 8.
+            match &request.origin {
+                RecoveryOriginEvidence::Acceptance(value)
+                | RecoveryOriginEvidence::InviteLinkRedemption(value)
+                | RecoveryOriginEvidence::JoinRequestApproval(value) => {
+                    let recovery =
+                        match value.body_binding.as_ref() {
+                            Some(
+                                TransitionBodyBinding::Acceptance { recovery, .. }
+                                | TransitionBodyBinding::InviteLinkRedemption { recovery, .. }
+                                | TransitionBodyBinding::JoinRequestApproved {
+                                    recovery: Some(recovery),
+                                    ..
+                                },
+                            ) => recovery,
+                            _ => return Err(ExecutorError::InconsistentPlan(
+                                "prior-bound recovery acceptance has no acceptance body binding",
+                            )),
+                        };
+                    if binding.key_package_wrapper_sha256 != recovery.key_package_wrapper_sha256
+                        || <[u8; 32]>::from(sha2::Sha256::digest(&recovery.key_package_wrapper))
+                            != recovery.key_package_wrapper_sha256
+                    {
                         return Err(ExecutorError::InconsistentPlan(
-                            "prior-bound recovery acceptance has no acceptance body binding",
-                        ))
+                            "prior-bound recovery package wrapper digest drift",
+                        ));
                     }
-                };
-                if binding.key_package_wrapper_sha256 != recovery.key_package_wrapper_sha256
-                    || <[u8; 32]>::from(sha2::Sha256::digest(&recovery.key_package_wrapper))
-                        != recovery.key_package_wrapper_sha256
-                {
-                    return Err(ExecutorError::InconsistentPlan(
-                        "prior-bound recovery package wrapper digest drift",
-                    ));
                 }
+                RecoveryOriginEvidence::Request(_) => {}
             }
             if binding.transaction_id != head.transaction_id
                     || binding.conversation_id != *prior.conversation_id()
@@ -425,7 +466,11 @@ pub(in crate::chat_protocol::state_machine::executor) mod prior_bound {
                     || binding.target != reservation.target
                     || binding.target_key_id != origin_key_id
                     || binding.target_auth_generation != origin_auth_generation
-                    || binding.bound_coordinate != *prior
+                    || !crate::chat_protocol::state_machine::recovery_coordinate_matches_prior(
+                        request.kind,
+                        &binding.bound_coordinate,
+                        prior,
+                    )
                     || binding.bound_coordinate != request.bound_coordinate
                     || binding.bound_coordinate != reservation.bound_coordinate
                     || binding.package_not_after != reservation.package_not_after
@@ -577,11 +622,15 @@ pub(in crate::chat_protocol::state_machine::executor) mod prior_bound {
                 continue;
             }
             if !recovery_request_identity_is_unchanged(before, after)
-                    || before.bound_coordinate != *prior
-                    // The own family closes by THIS producer's transition. An `Expiry`
-                    // terminal is never the fulfilling device's own work; it belongs to
-                    // a prior-bound peer family and is classified as such.
-                    || !terminal_is_exact_transition(&after.terminal, producer)
+                || !crate::chat_protocol::state_machine::recovery_coordinate_matches_prior(
+                    before.kind,
+                    &before.bound_coordinate,
+                    prior,
+                )
+                // The own family closes by THIS producer's transition. An `Expiry`
+                // terminal is never the fulfilling device's own work; it belongs to
+                // a prior-bound peer family and is classified as such.
+                || !terminal_is_exact_transition(&after.terminal, producer)
             {
                 return Err(ExecutorError::InconsistentPlan(
                     "fulfillment own recovery request identity/terminal drift",
@@ -607,10 +656,14 @@ pub(in crate::chat_protocol::state_machine::executor) mod prior_bound {
                 continue;
             }
             if before.status != ReservationStatus::Active
-                    || after.status != ReservationStatus::Consumed
-                    || !recovery_reservation_identity_is_unchanged(before, after)
-                    || before.bound_coordinate != *prior
-                    || !terminal_is_exact_transition(&after.terminal, producer)
+                || after.status != ReservationStatus::Consumed
+                || !recovery_reservation_identity_is_unchanged(before, after)
+                || !crate::chat_protocol::state_machine::recovery_coordinate_matches_prior(
+                    own_request.kind,
+                    &before.bound_coordinate,
+                    prior,
+                )
+                || !terminal_is_exact_transition(&after.terminal, producer)
                     // Sealed proved the own request and reservation agree field-for-field
                     // ("fulfillment own request/reservation are not bijective"). The
                     // key and request id are implied by the `own` match above; target,

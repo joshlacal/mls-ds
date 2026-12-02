@@ -113,12 +113,15 @@ impl ScheduleTerminalProof {
 pub(crate) enum LeafRecoveryKind {
     Add,
     Replace,
+    JoinAdd,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RecoverySource {
     Request,
     Acceptance,
+    InviteLinkRedemption,
+    JoinRequestApproval,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +145,8 @@ pub(crate) enum ReservationStatus {
 pub(in crate::chat_protocol::state_machine) enum RecoveryOriginEvidence {
     Acceptance(TransitionEvidence),
     Request(RequestEvidence),
+    InviteLinkRedemption(TransitionEvidence),
+    JoinRequestApproval(TransitionEvidence),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -547,6 +552,8 @@ pub(crate) enum WorkTerminalHydrationRow {
 pub(crate) enum RecoveryOriginHydrationRow {
     Acceptance(TransitionEvidence),
     Request(RequestEvidence),
+    InviteLinkRedemption(TransitionEvidence),
+    JoinRequestApproval(TransitionEvidence),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

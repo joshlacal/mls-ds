@@ -512,7 +512,8 @@ pub(crate) fn reserved_package_cas_for_request(
         .filter(|value| (1..=MAX_PROTOCOL_INTEGER).contains(value))
         .ok_or(StateMachineError::InvalidHydrationAuthority)?;
     let (origin_key_id, origin_auth_generation, origin_digest) = match &request.origin {
-        RecoveryOriginEvidence::Acceptance(value) => {
+        RecoveryOriginEvidence::Acceptance(value)
+        | RecoveryOriginEvidence::InviteLinkRedemption(value) => {
             let authority = value
                 .authority
                 .as_ref()
@@ -522,6 +523,17 @@ pub(crate) fn reserved_package_cas_for_request(
                 authority.auth_generation,
                 value.outer_entry_fingerprint,
             )
+        }
+        RecoveryOriginEvidence::JoinRequestApproval(value) => {
+            let (key_id, auth_gen) = match value.body_binding.as_ref() {
+                Some(TransitionBodyBinding::JoinRequestApproved {
+                    requester_key_id,
+                    requester_auth_generation,
+                    ..
+                }) => (*requester_key_id, *requester_auth_generation),
+                _ => return Err(StateMachineError::InvalidHydrationAuthority),
+            };
+            (key_id, auth_gen, value.outer_entry_fingerprint)
         }
         RecoveryOriginEvidence::Request(value) => (
             value.key_id,

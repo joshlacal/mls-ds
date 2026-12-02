@@ -90,6 +90,12 @@
               "minimum": 1,
               "maximum": 9007199254740991,
               "description": "Present only if more account deletions remain. Equal to the sequence of the last entry in accountDeletions. Pass this value as deletionsAfter to fetch the next page."
+            },
+            "pendingJoinRequestCount": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "description": "Number of currently pending approvalRequired join requests for this group. Present for active admins of group conversations; omitted for non-admins, direct conversations, and older servers."
             }
           }
         }

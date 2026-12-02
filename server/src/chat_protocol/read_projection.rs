@@ -1090,6 +1090,7 @@ const LEAF_ORIGIN_GENESIS: &str = "genesis";
 const LEAF_ORIGIN_KEY_PACKAGE: &str = "keyPackage";
 const LEAF_RECOVERY_KIND_ADD: &str = "add";
 const LEAF_RECOVERY_KIND_REPLACE: &str = "replace";
+const LEAF_RECOVERY_KIND_JOIN_ADD: &str = "joinAdd";
 const LEAF_RECOVERY_STATUS_OPEN: &str = "open";
 const LEAF_RECOVERY_STATUS_FULFILLED: &str = "fulfilled";
 const LEAF_RECOVERY_STATUS_CANCELLED: &str = "cancelled";
@@ -1097,6 +1098,8 @@ const LEAF_RECOVERY_STATUS_EXPIRED: &str = "expired";
 const LEAF_RECOVERY_STATUS_SUPERSEDED: &str = "superseded";
 const LEAF_RECOVERY_SOURCE_REQUEST: &str = "requestLeafRecovery";
 const LEAF_RECOVERY_SOURCE_ACCEPTANCE: &str = "acceptConversation";
+const LEAF_RECOVERY_SOURCE_REDEEM_INVITE_LINK: &str = "redeemInviteLink";
+const LEAF_RECOVERY_SOURCE_RESOLVE_JOIN_REQUEST: &str = "resolveJoinRequest";
 const RESERVATION_STATUS_ACTIVE: &str = "active";
 const RESERVATION_STATUS_CONSUMED: &str = "consumed";
 const RESERVATION_STATUS_EXPIRED: &str = "expired";
@@ -2010,6 +2013,9 @@ pub(crate) struct RetainedLeafRecoveryProjectionSource {
     requester_device_id: String,
     recovery_kind: chat_dto::LeafRecoveryKind,
     bound_coordinate: CheckedConversationCoordinates,
+    bound_generation: Option<i64>,
+    invite_link_id: Option<String>,
+    join_request_id: Option<String>,
     status: chat_dto::LeafRecoveryStatus,
     requested_at: chat_dto::CanonicalDatetime,
     expires_at: chat_dto::CanonicalDatetime,
@@ -2020,7 +2026,8 @@ pub(crate) struct RetainedLeafRecoveryProjectionSource {
 impl RetainedLeafRecoveryProjectionSource {
     /// `source` is the retained row's origin. A `requestLeafRecovery` row
     /// projects `signed_request_bytes` (the exact wrapper the server verified)
-    /// as `signedRequest`; an `acceptConversation` row carries none.
+    /// as `signedRequest`; `acceptConversation`, `redeemInviteLink`, and
+    /// `resolveJoinRequest` rows carry none.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         recovery_request_id: &str,
@@ -2041,7 +2048,11 @@ impl RetainedLeafRecoveryProjectionSource {
         checked_nonempty(requester_device_id, "leafRecovery.requesterDeviceId")?;
         let checked_recovery_kind = checked_enum(
             recovery_kind,
-            &[LEAF_RECOVERY_KIND_ADD, LEAF_RECOVERY_KIND_REPLACE],
+            &[
+                LEAF_RECOVERY_KIND_ADD,
+                LEAF_RECOVERY_KIND_REPLACE,
+                LEAF_RECOVERY_KIND_JOIN_ADD,
+            ],
             "leafRecovery.recoveryKind",
         )?;
         let checked_status = checked_enum(
@@ -2098,7 +2109,9 @@ impl RetainedLeafRecoveryProjectionSource {
             ));
         }
         let signed_request = match source {
-            LEAF_RECOVERY_SOURCE_ACCEPTANCE => None,
+            LEAF_RECOVERY_SOURCE_ACCEPTANCE
+            | LEAF_RECOVERY_SOURCE_REDEEM_INVITE_LINK
+            | LEAF_RECOVERY_SOURCE_RESOLVE_JOIN_REQUEST => None,
             LEAF_RECOVERY_SOURCE_REQUEST => Some(retained_signed_leaf_recovery_request(
                 signed_request_bytes,
                 recovery_request_id,
@@ -2117,6 +2130,11 @@ impl RetainedLeafRecoveryProjectionSource {
                 ))
             }
         };
+        let bound_generation = if recovery_kind == LEAF_RECOVERY_KIND_JOIN_ADD {
+            Some(bound_coordinate.generation)
+        } else {
+            None
+        };
         Ok(Self {
             recovery_request_id: String::from(recovery_request_id),
             conversation_id: String::from(conversation_id),
@@ -2124,12 +2142,42 @@ impl RetainedLeafRecoveryProjectionSource {
             requester_device_id: String::from(requester_device_id),
             recovery_kind: checked_recovery_kind,
             bound_coordinate,
+            bound_generation,
+            invite_link_id: None,
+            join_request_id: None,
             status: checked_status,
             requested_at,
             expires_at,
             reservation,
             signed_request,
         })
+    }
+
+    pub(crate) fn with_join_add_context(
+        mut self,
+        invite_link_id: Option<String>,
+        join_request_id: Option<String>,
+    ) -> Result<Self, ProjectionError> {
+        if self.recovery_kind.as_str() == LEAF_RECOVERY_KIND_JOIN_ADD {
+            let link_id = invite_link_id.ok_or_else(|| {
+                source_inconsistency(
+                    "leafRecovery.inviteLinkId",
+                    "joinAdd recovery must carry inviteLinkId",
+                )
+            })?;
+            checked_nonempty(&link_id, "leafRecovery.inviteLinkId")?;
+            if let Some(ref req_id) = join_request_id {
+                checked_nonempty(req_id, "leafRecovery.joinRequestId")?;
+            }
+            self.invite_link_id = Some(link_id);
+            self.join_request_id = join_request_id;
+        } else if invite_link_id.is_some() || join_request_id.is_some() {
+            return Err(source_inconsistency(
+                "leafRecovery.inviteLinkId",
+                "non-joinAdd recovery must not carry inviteLinkId or joinRequestId",
+            ));
+        }
+        Ok(self)
     }
 }
 
@@ -2410,7 +2458,7 @@ pub(crate) fn conversation_state_view(
         ));
     };
     Ok(chat_dto::ConversationState {
-        direct_request: state.direct_request.clone(),
+        direct_request: state.direct_request.clone().map(Box::new),
         cipher_suite: state.cipher_suite.clone(),
         conversation_kind: state.conversation_kind.clone(),
         coordinates: conversation_coordinates_dto(&state.coordinates),
@@ -2427,7 +2475,7 @@ pub(crate) fn conversation_state_view(
                 extra_data: None,
             })
             .collect(),
-        metadata_snapshot: chat_dto::MetadataSnapshot {
+        metadata_snapshot: Box::new(chat_dto::MetadataSnapshot {
             coordinate: chat_dto::MetadataCryptoContext {
                 conversation_id: state.metadata_snapshot.coordinate.conversation_id.clone(),
                 generation: state.metadata_snapshot.coordinate.generation,
@@ -2482,15 +2530,17 @@ pub(crate) fn conversation_state_view(
                 .metadata_snapshot
                 .avatar_binding
                 .as_ref()
-                .map(|binding| chat_dto::MetadataAvatarBinding {
-                    blob_id: binding.blob_id.clone(),
-                    ciphertext_sha256: binding.ciphertext_sha256.clone(),
-                    ciphertext_size: binding.ciphertext_size,
-                    purpose: binding.purpose.clone(),
-                    extra_data: None,
+                .map(|binding| {
+                    Box::new(chat_dto::MetadataAvatarBinding {
+                        blob_id: binding.blob_id.clone(),
+                        ciphertext_sha256: binding.ciphertext_sha256.clone(),
+                        ciphertext_size: binding.ciphertext_size,
+                        purpose: binding.purpose.clone(),
+                        extra_data: None,
+                    })
                 }),
             extra_data: None,
-        },
+        }),
         participants: state
             .participants
             .iter()
@@ -2500,11 +2550,13 @@ pub(crate) fn conversation_state_view(
                 status: participant.status.clone(),
                 leaf_count: participant.leaf_count,
                 invitation_provenance: participant.invitation_provenance.as_ref().map(
-                    |provenance| chat_dto::InvitationProvenance {
-                        invitation_transition_id: provenance.invitation_transition_id.clone(),
-                        invited_by_did: provenance.invited_by_did.clone(),
-                        invited_by_device_id: provenance.invited_by_device_id.clone(),
-                        extra_data: None,
+                    |provenance| {
+                        Box::new(chat_dto::InvitationProvenance {
+                            invitation_transition_id: provenance.invitation_transition_id.clone(),
+                            invited_by_did: provenance.invited_by_did.clone(),
+                            invited_by_device_id: provenance.invited_by_device_id.clone(),
+                            extra_data: None,
+                        })
                     },
                 ),
                 labyrinth_head: None,
@@ -2529,8 +2581,8 @@ pub(crate) fn conversation_inventory_item(
         ConversationProjectionSource::State(state) => Ok(
             chat_dto::ConversationInventoryItem::ConversationInventoryState(Box::new(
                 chat_dto::ConversationInventoryState {
-                    direct_request: state.direct_request.clone(),
-                    state: conversation_state_view(source)?,
+                    direct_request: state.direct_request.clone().map(Box::new),
+                    state: Box::new(conversation_state_view(source)?),
                     extra_data: None,
                 },
             )),
@@ -2596,14 +2648,17 @@ pub(crate) fn leaf_recovery_view(
 ) -> Result<chat_dto::LeafRecoveryView, ProjectionError> {
     Ok(chat_dto::LeafRecoveryView {
         bound_coordinate: conversation_coordinates_dto(&source.bound_coordinate),
+        bound_generation: source.bound_generation,
         conversation_id: source.conversation_id.clone(),
         expires_at: source.expires_at.clone(),
+        invite_link_id: source.invite_link_id.clone(),
+        join_request_id: source.join_request_id.clone(),
         recovery_kind: source.recovery_kind.clone(),
         recovery_request_id: source.recovery_request_id.clone(),
         requested_at: source.requested_at.clone(),
         requester_device_id: source.requester_device_id.clone(),
         requester_did: source.requester_did.clone(),
-        reservation: chat_dto::LeafRecoveryReservation {
+        reservation: Box::new(chat_dto::LeafRecoveryReservation {
             bound_coordinate: conversation_coordinates_dto(&source.reservation.bound_coordinate),
             cipher_suite: source.reservation.cipher_suite.clone(),
             conversation_id: source.reservation.conversation_id.clone(),
@@ -2625,8 +2680,8 @@ pub(crate) fn leaf_recovery_view(
             requester_key_id: source.reservation.requester_key_id.clone(),
             status: source.reservation.status.clone(),
             extra_data: None,
-        },
-        signed_request: source.signed_request.clone(),
+        }),
+        signed_request: source.signed_request.clone().map(Box::new),
         status: source.status.clone(),
         extra_data: None,
     })

@@ -278,6 +278,27 @@ pub(super) async fn execute_admitted(
                 tracing::error!(?error, conversation_id = %crate::crypto::redact_for_log(&cid.to_string()), "close receipt erasure failed");
                 ChatFailure::storage(endpoint)
             })?;
+            // O7 / I14: Purge active invite links' encrypted previews & cancel pending join
+            // requests (releasing reserved KPs and emitting `#joinRequestEvent(linkRevoked)`)
+            // before wiping closed conversation operational rows.
+            let self_did = runtime
+                .self_ds_did()
+                .unwrap_or_else(|| "did:web:localhost".to_owned());
+            crate::chat_protocol::repository::invite_links::purge_invite_links_for_close(
+                &mut tx,
+                cid,
+                &self_did,
+                crate::sim_hooks::current_utc(),
+            )
+            .await
+            .map_err(|error| {
+                tracing::error!(
+                    ?error,
+                    conversation_id = %crate::crypto::redact_for_log(&cid.to_string()),
+                    "close invite-link O7 purge failed"
+                );
+                ChatFailure::storage(endpoint)
+            })?;
             let wiped: bool =
                 sqlx::query_scalar("SELECT chat.wipe_closed_conversation_operational_rows($1)")
                     .bind(cid)

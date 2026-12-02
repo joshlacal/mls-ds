@@ -600,18 +600,38 @@ impl PlannedTransition {
             })
             .cloned()
             .collect::<Vec<_>>();
-        if missing_edges.len() != guards.len() {
+        if missing_edges.len() > guards.len() {
             return Err(StateMachineError::InvalidHydrationAuthority);
         }
+        let mut seen_guards = BTreeSet::new();
+        let mut matched_edges = 0usize;
         for guard in guards {
             let request_id = *guard.request_id().as_bytes();
-            let edge = missing_edges
-                .iter()
-                .find(|edge| edge.request_id == request_id)
-                .ok_or(StateMachineError::InvalidHydrationAuthority)?;
+            if !seen_guards.insert(request_id) {
+                return Err(StateMachineError::InvalidHydrationAuthority);
+            }
             let request = prior
                 .recovery_request(&request_id)
                 .ok_or(StateMachineError::InvalidHydrationAuthority)?;
+            let Some(edge) = missing_edges
+                .iter()
+                .find(|edge| edge.request_id == request_id)
+            else {
+                // Generation-scoped `joinAdd` requests survive sibling
+                // same-generation transitions; a caller that locked all open
+                // recovery packages ahead of planning may legitimately supply
+                // guards for surviving `joinAdd` rows. Any other unmatched
+                // guard remains a strict authority violation.
+                let survived_join_add = request.kind == LeafRecoveryKind::JoinAdd
+                    && self
+                        .state
+                        .recovery_request(&request_id)
+                        .is_some_and(|after| after.status == RecoveryRequestStatus::Open);
+                if survived_join_add {
+                    continue;
+                }
+                return Err(StateMachineError::InvalidHydrationAuthority);
+            };
             let reservation = prior
                 .recovery_reservation(&request_id)
                 .ok_or(StateMachineError::InvalidHydrationAuthority)?;
@@ -623,6 +643,10 @@ impl PlannedTransition {
                 edge.to,
             )?;
             self.effects.recovery_package_cas.push(binding);
+            matched_edges += 1;
+        }
+        if matched_edges != missing_edges.len() {
+            return Err(StateMachineError::InvalidHydrationAuthority);
         }
         if !package_cas_bijection_valid(&self.effects) {
             return Err(StateMachineError::InvalidHydrationAuthority);

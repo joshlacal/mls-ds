@@ -325,6 +325,9 @@ pub(in crate::chat_protocol::state_machine) fn plan_leaf_recovery_request_inner(
     }) {
         return Err(StateMachineError::LeafRecoveryAlreadyOpen);
     }
+    if command.kind == LeafRecoveryKind::JoinAdd {
+        return Err(StateMachineError::RecoveryKindMismatch);
+    }
     let has_leaf = prior.leaf(&command.actor).is_some();
     if (command.kind == LeafRecoveryKind::Add && has_leaf)
         || (command.kind == LeafRecoveryKind::Replace && !has_leaf)
@@ -410,11 +413,23 @@ pub(in crate::chat_protocol::state_machine) fn recovery_expiry(
     received_at: ServerTimestamp,
     package_not_after: ServerTimestamp,
 ) -> Result<ServerTimestamp, StateMachineError> {
+    recovery_expiry_for_kind(LeafRecoveryKind::Add, received_at, package_not_after)
+}
+
+pub(in crate::chat_protocol::state_machine) fn recovery_expiry_for_kind(
+    kind: LeafRecoveryKind,
+    received_at: ServerTimestamp,
+    package_not_after: ServerTimestamp,
+) -> Result<ServerTimestamp, StateMachineError> {
     if package_not_after <= received_at {
         return Err(StateMachineError::WorkExpired);
     }
+    let ttl_millis = match kind {
+        LeafRecoveryKind::JoinAdd => JOIN_ADD_RECOVERY_TTL_MILLIS,
+        LeafRecoveryKind::Add | LeafRecoveryKind::Replace => RECOVERY_RESERVATION_TTL_MILLIS,
+    };
     Ok(received_at
-        .checked_add_millis(RECOVERY_RESERVATION_TTL_MILLIS)?
+        .checked_add_millis(ttl_millis)?
         .min(package_not_after))
 }
 
@@ -459,7 +474,11 @@ pub(in crate::chat_protocol::state_machine) fn plan_leaf_recovery_cancellation_i
     if request.target != command.actor {
         return Err(StateMachineError::RecoveryDeviceMismatch);
     }
-    if request.bound_coordinate != prior.coordinate {
+    if !recovery_coordinate_matches_prior(
+        request.kind,
+        &request.bound_coordinate,
+        &prior.coordinate,
+    ) {
         return Err(StateMachineError::LeafRecoverySuperseded);
     }
     if command.received_at >= request.expires_at {

@@ -24,8 +24,8 @@ use super::{
     key_packages::{self, KeyPackageOwner, NewKeyPackage},
 };
 use super::{
-    acceptance, creation, device_approval, leave, recovery, reset, revocation, submit_transition,
-    welcome_terminal,
+    acceptance, creation, device_approval, invite_links, leave, recovery, reset, revocation,
+    submit_transition, welcome_terminal,
 };
 
 #[derive(Debug, Error)]
@@ -547,6 +547,11 @@ pub(crate) fn endpoint_has_operation_claim(endpoint: &str) -> bool {
             | "blue.catbird.chat.revokeDevice"
             | "blue.catbird.chat.sendMessage"
             | "blue.catbird.chat.submitTransition"
+            | "blue.catbird.chat.createInviteLink"
+            | "blue.catbird.chat.revokeInviteLink"
+            | "blue.catbird.chat.redeemInviteLink"
+            | "blue.catbird.chat.resolveJoinRequest"
+            | "blue.catbird.chat.withdrawJoinRequest"
     )
 }
 
@@ -741,6 +746,7 @@ pub(in crate::chat_protocol::repository) enum SignedOperationReplayPostStateProo
     Creation(creation::CreationReplayPostStateProof),
     Acceptance(acceptance::AcceptanceReplayPostStateProof),
     Leave(leave::LeaveReplayPostStateProof),
+    InviteLink(invite_links::InviteLinkReplayPostStateProof),
 }
 
 impl SignedOperationReplayPostStateProof {
@@ -757,6 +763,7 @@ impl SignedOperationReplayPostStateProof {
             Self::Creation(proof) => proof.transaction_id(),
             Self::Acceptance(proof) => proof.transaction_id(),
             Self::Leave(proof) => proof.transaction_id(),
+            Self::InviteLink(proof) => proof.transaction_id(),
         }
     }
 
@@ -773,6 +780,7 @@ impl SignedOperationReplayPostStateProof {
             Self::Creation(proof) => proof.operation_id(),
             Self::Acceptance(proof) => proof.operation_id(),
             Self::Leave(proof) => proof.operation_id(),
+            Self::InviteLink(proof) => proof.operation_id(),
         }
     }
 
@@ -789,6 +797,7 @@ impl SignedOperationReplayPostStateProof {
             Self::Creation(proof) => proof.principal_did(),
             Self::Acceptance(proof) => proof.principal_did(),
             Self::Leave(proof) => proof.principal_did(),
+            Self::InviteLink(proof) => proof.principal_did(),
         }
     }
 
@@ -805,6 +814,7 @@ impl SignedOperationReplayPostStateProof {
             Self::Creation(proof) => proof.endpoint_nsid(),
             Self::Acceptance(proof) => proof.endpoint_nsid(),
             Self::Leave(proof) => proof.endpoint_nsid(),
+            Self::InviteLink(proof) => proof.endpoint_nsid(),
         }
     }
 
@@ -821,6 +831,7 @@ impl SignedOperationReplayPostStateProof {
             Self::Creation(proof) => proof.mutation_kind(),
             Self::Acceptance(proof) => proof.mutation_kind(),
             Self::Leave(proof) => proof.mutation_kind(),
+            Self::InviteLink(proof) => proof.mutation_kind(),
         }
     }
 
@@ -837,6 +848,7 @@ impl SignedOperationReplayPostStateProof {
             Self::Creation(proof) => proof.request_digest(),
             Self::Acceptance(proof) => proof.request_digest(),
             Self::Leave(proof) => proof.request_digest(),
+            Self::InviteLink(proof) => proof.request_digest(),
         }
     }
 
@@ -855,6 +867,7 @@ impl SignedOperationReplayPostStateProof {
             Self::Creation(proof) => proof.accepted_request_sha256(),
             Self::Acceptance(proof) => proof.accepted_request_sha256(),
             Self::Leave(proof) => proof.accepted_request_sha256(),
+            Self::InviteLink(proof) => proof.accepted_request_sha256(),
         }
     }
 
@@ -871,6 +884,7 @@ impl SignedOperationReplayPostStateProof {
             Self::Creation(proof) => proof.signature(),
             Self::Acceptance(proof) => proof.signature(),
             Self::Leave(proof) => proof.signature(),
+            Self::InviteLink(proof) => proof.signature(),
         }
     }
 
@@ -887,6 +901,7 @@ impl SignedOperationReplayPostStateProof {
             Self::Creation(proof) => proof.post_state_digest(),
             Self::Acceptance(proof) => proof.post_state_digest(),
             Self::Leave(proof) => proof.post_state_digest(),
+            Self::InviteLink(proof) => proof.post_state_digest(),
         }
     }
 
@@ -905,6 +920,7 @@ impl SignedOperationReplayPostStateProof {
             Self::Creation(proof) => proof.expected_status(),
             Self::Acceptance(proof) => proof.expected_status(),
             Self::Leave(proof) => proof.expected_response_status(),
+            Self::InviteLink(proof) => proof.expected_status(),
         }
     }
 
@@ -923,6 +939,7 @@ impl SignedOperationReplayPostStateProof {
             Self::Creation(proof) => proof.expected_response_sha256(),
             Self::Acceptance(proof) => proof.expected_response_sha256(),
             Self::Leave(proof) => proof.expected_response_sha256(),
+            Self::InviteLink(proof) => proof.expected_response_sha256(),
         }
     }
 
@@ -939,6 +956,7 @@ impl SignedOperationReplayPostStateProof {
             Self::Creation(proof) => proof.validates_seal(),
             Self::Acceptance(proof) => proof.validates_seal(),
             Self::Leave(proof) => proof.validates_seal(),
+            Self::InviteLink(proof) => proof.validates_seal(),
         }
     }
 
@@ -1013,6 +1031,28 @@ impl SignedOperationReplayPostStateProof {
                 ) | (
                     "blue.catbird.chat.closeConversation",
                     SignedMutationKind::ConversationClose,
+                )
+            ),
+            Self::InviteLink(proof) => matches!(
+                (proof.endpoint_nsid(), proof.mutation_kind()),
+                (
+                    "blue.catbird.chat.createInviteLink",
+                    SignedMutationKind::InviteLinkCreate,
+                ) | (
+                    "blue.catbird.chat.revokeInviteLink",
+                    SignedMutationKind::InviteLinkRevoke,
+                ) | (
+                    "blue.catbird.chat.redeemInviteLink",
+                    SignedMutationKind::InviteLinkRedemption,
+                ) | (
+                    "blue.catbird.chat.resolveJoinRequest",
+                    SignedMutationKind::JoinRequestApprove,
+                ) | (
+                    "blue.catbird.chat.resolveJoinRequest",
+                    SignedMutationKind::JoinRequestReject,
+                ) | (
+                    "blue.catbird.chat.withdrawJoinRequest",
+                    SignedMutationKind::JoinRequestWithdraw,
                 )
             ),
         }
@@ -2229,6 +2269,16 @@ impl PreparedBusinessPrelude {
         )
     }
 
+    pub(crate) fn verify_invite_link_operation(
+        self,
+        endpoint_nsid: &str,
+        mutation_kind: SignedMutationKind,
+        operation_id: Uuid,
+        mutation: &VerifiedSignedMutation,
+    ) -> Result<Self, PreludeError> {
+        self.verify_exact_operation_claim(endpoint_nsid, mutation_kind, operation_id, mutation)
+    }
+
     fn verify_exact_operation_claim(
         self,
         endpoint_nsid: &str,
@@ -2489,7 +2539,13 @@ pub(crate) async fn prepare_signed_operation(
     let trusted = admission.pre_replay().trusted_instant();
     if matches!(
         binding.endpoint_nsid.as_str(),
-        "blue.catbird.chat.submitTransition" | "blue.catbird.chat.createConversation"
+        "blue.catbird.chat.submitTransition"
+            | "blue.catbird.chat.createConversation"
+            | "blue.catbird.chat.createInviteLink"
+            | "blue.catbird.chat.revokeInviteLink"
+            | "blue.catbird.chat.redeemInviteLink"
+            | "blue.catbird.chat.resolveJoinRequest"
+            | "blue.catbird.chat.withdrawJoinRequest"
     ) && signed_at.datetime() < trusted.datetime()
         && crate::chat_protocol::validation::validate_first_execution_signed_at(signed_at, trusted)
             .is_err()

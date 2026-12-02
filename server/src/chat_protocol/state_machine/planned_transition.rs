@@ -116,16 +116,7 @@ pub(in crate::chat_protocol::state_machine) fn plan_leave_fulfillment_inner(
     state
         .participants
         .retain(|participant| participant.principal != command.requester);
-    effects.superseded_recovery_requests = state
-        .recovery_requests
-        .iter()
-        .filter(|request| {
-            request.status == RecoveryRequestStatus::Open
-                && request.bound_coordinate == prior.coordinate
-        })
-        .map(|request| request.request_id)
-        .collect();
-    resolve_prior_bound_work(
+    effects.superseded_recovery_requests = resolve_prior_bound_work(
         &mut state,
         &prior.coordinate,
         &command.transition,
@@ -242,16 +233,7 @@ pub(in crate::chat_protocol::state_machine) fn plan_close_inner(
         })
         .collect();
     effects.terminal_proof_recipients = historical_devices.into_iter().collect();
-    effects.superseded_recovery_requests = state
-        .recovery_requests
-        .iter()
-        .filter(|request| {
-            request.status == RecoveryRequestStatus::Open
-                && request.bound_coordinate == prior.coordinate
-        })
-        .map(|request| request.request_id)
-        .collect();
-    resolve_prior_bound_work(
+    effects.superseded_recovery_requests = resolve_prior_bound_work(
         &mut state,
         &prior.coordinate,
         &command.transition,
@@ -480,6 +462,9 @@ impl TransitionEvidence {
                 target: acceptor.clone(),
                 kind: LeafRecoveryKind::Add,
                 bound_coordinate: next,
+                bound_generation: None,
+                invite_link_id: None,
+                join_request_id: None,
                 requester_key_id,
                 requester_auth_generation,
                 key_package_ref,

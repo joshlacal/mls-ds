@@ -1470,6 +1470,11 @@ fn process_public_commit_with_max(
             | (Proposal::Remove(_), RawCommitProposalKind::Add) => {
                 return Err(WireValidationError::UnsupportedCommitProposal)
             }
+            // Covers optional OpenMLS feature-gated proposals (`AppDataUpdate`,
+            // `AppEphemeral` when `openmls/extensions-draft` is unified in workspace
+            // builds such as `catbird-sim`) fail-closed.
+            #[allow(unreachable_patterns)]
+            _ => return Err(WireValidationError::UnsupportedCommitProposal),
         }
     }
 

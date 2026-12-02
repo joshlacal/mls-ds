@@ -1241,6 +1241,9 @@ pub(crate) async fn try_relay_group_state_page(
         "SELECT sequencer_ds FROM chat.conversations \
           WHERE conversation_id=$1 AND kind='group' AND is_remote \
          UNION ALL \
+         SELECT sequencer_did FROM chat.remote_group_memberships \
+          WHERE conversation_id=$1 AND user_did=$2 AND status IN ('pending', 'active') \
+         UNION ALL \
          SELECT i.coordinator_did FROM chat.direct_request_transport_inbox i \
            JOIN chat.direct_request_outbound_routes o \
              ON o.request_id = i.request_id AND o.actor_did = i.sender_did \
@@ -1354,9 +1357,14 @@ pub(crate) async fn try_relay_group_pending_welcomes(
     conversation_id: Uuid,
 ) -> Result<Option<Vec<Value>>, GroupRelayError> {
     let sequencer: Option<String> = sqlx::query_scalar(
-        "SELECT sequencer_ds FROM chat.conversations WHERE conversation_id=$1 AND kind='group' AND is_remote",
+        "SELECT sequencer_ds FROM chat.conversations WHERE conversation_id=$1 AND kind='group' AND is_remote \
+         UNION ALL \
+         SELECT sequencer_did FROM chat.remote_group_memberships \
+          WHERE conversation_id=$1 AND user_did=$2 AND status IN ('pending', 'active') \
+         LIMIT 1",
     )
     .bind(conversation_id)
+    .bind(actor_did)
     .fetch_optional(pool)
     .await
     .map_err(|e| GroupRelayError::Internal(e.to_string()))?

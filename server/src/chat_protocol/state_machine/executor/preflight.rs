@@ -681,7 +681,11 @@ pub(in crate::chat_protocol::state_machine::executor) fn preflight_leaf_recovery
         "fulfillment carries no target leaf change",
     ))?;
     if is_replace != (own_request.kind == LeafRecoveryKind::Replace)
-        || (!is_replace && own_request.kind != LeafRecoveryKind::Add)
+        || (!is_replace
+            && !matches!(
+                own_request.kind,
+                LeafRecoveryKind::Add | LeafRecoveryKind::JoinAdd
+            ))
         || hydration
             .leaves
             .iter()

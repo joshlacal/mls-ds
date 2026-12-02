@@ -693,6 +693,10 @@ pub(crate) fn classify_role_producer(
             TransitionBodyBinding::Creation { .. }
             | TransitionBodyBinding::DirectRequestPublication { .. },
         ) => Ok(None),
+        Some(
+            TransitionBodyBinding::InviteLinkRedemption { .. }
+            | TransitionBodyBinding::JoinRequestApproved { .. },
+        ) if role == ParticipantRole::Member => Ok(None),
         Some(TransitionBodyBinding::Policy {
             participant_changes,
             ..
@@ -760,6 +764,10 @@ pub(crate) fn classify_invitation(
                 .count()
                 == 1
         }
+        Some(TransitionBodyBinding::InviteLinkCreated { .. }) => evidence
+            .authority
+            .as_ref()
+            .is_some_and(|a| a.kind == SignedMutationKind::InviteLinkCreate && a.actor == inviter),
         _ => false,
     };
     if !records_invitation {
@@ -782,18 +790,27 @@ pub(crate) fn classify_acceptance(
     evidence: TransitionEvidence,
     principal: &PrincipalId,
 ) -> Result<TransitionEvidence, StateMachineError> {
-    let records_acceptance = matches!(
-        evidence.body_binding.as_ref(),
+    let records_acceptance = match evidence.body_binding.as_ref() {
         Some(
             TransitionBodyBinding::Acceptance { .. }
-                | TransitionBodyBinding::DirectRequestAcceptance { .. }
-        )
-    ) && evidence.authority.as_ref().is_some_and(|authority| {
-        matches!(
-            authority.kind,
-            SignedMutationKind::ParticipantAcceptance | SignedMutationKind::DirectRequestAcceptance
-        ) && authority.actor.principal() == principal
-    });
+            | TransitionBodyBinding::DirectRequestAcceptance { .. }
+            | TransitionBodyBinding::InviteLinkRedemption { .. },
+        ) => evidence.authority.as_ref().is_some_and(|authority| {
+            matches!(
+                authority.kind,
+                SignedMutationKind::ParticipantAcceptance
+                    | SignedMutationKind::DirectRequestAcceptance
+                    | SignedMutationKind::InviteLinkRedemption
+            ) && authority.actor.principal() == principal
+        }),
+        Some(TransitionBodyBinding::JoinRequestApproved { requester, .. }) => {
+            evidence.authority.as_ref().is_some_and(|authority| {
+                authority.kind == SignedMutationKind::JoinRequestApprove
+                    && requester.principal() == principal
+            })
+        }
+        _ => false,
+    };
     if !records_acceptance {
         return Err(StateMachineError::InvalidHydrationAuthority);
     }
@@ -802,8 +819,8 @@ pub(crate) fn classify_acceptance(
 
 /// Compare the KeyPackage artifact retained by a durable reservation/package
 /// row with the artifact signed into an already reverified participant
-/// acceptance. This is a read-only drift fence; it neither constructs nor
-/// relaxes transition evidence.
+/// acceptance or invite-link join admission. This is a read-only drift fence;
+/// it neither constructs nor relaxes transition evidence.
 #[allow(dead_code)] // wired by recovery-work hydration.
 pub(crate) fn acceptance_recovery_package_artifact_matches(
     evidence: &TransitionEvidence,
@@ -816,13 +833,81 @@ pub(crate) fn acceptance_recovery_package_artifact_matches(
     validate_transition_evidence(evidence)
         && matches!(
             evidence.body_binding.as_ref(),
-            Some(TransitionBodyBinding::Acceptance { recovery, .. })
-                if !durable_wrapper.is_empty()
-                    && <[u8; 32]>::from(Sha256::digest(durable_wrapper))
-                        == durable_wrapper_sha256
-                    && recovery.key_package_wrapper == durable_wrapper
-                    && recovery.key_package_wrapper_sha256 == durable_wrapper_sha256
-                    && recovery.canonical_digest != [0; 32]
+            Some(
+                TransitionBodyBinding::Acceptance { recovery, .. }
+                | TransitionBodyBinding::InviteLinkRedemption { recovery, .. }
+                | TransitionBodyBinding::JoinRequestApproved {
+                    recovery: Some(recovery),
+                    ..
+                }
+            ) if !durable_wrapper.is_empty()
+                && <[u8; 32]>::from(Sha256::digest(durable_wrapper))
+                    == durable_wrapper_sha256
+                && recovery.key_package_wrapper == durable_wrapper
+                && recovery.key_package_wrapper_sha256 == durable_wrapper_sha256
+                && recovery.canonical_digest != [0; 32]
+        )
+}
+
+/// Read-only requester binding extractor for transition-origin recovery work
+/// (`acceptConversation`, `redeemInviteLink`, `resolveJoinRequest`).
+pub(crate) fn recovery_origin_requester_binding(
+    evidence: &TransitionEvidence,
+) -> Option<([u8; 32], u64)> {
+    match evidence.body_binding.as_ref() {
+        Some(TransitionBodyBinding::JoinRequestApproved {
+            requester_key_id,
+            requester_auth_generation,
+            ..
+        }) => Some((*requester_key_id, *requester_auth_generation)),
+        Some(
+            TransitionBodyBinding::Acceptance { .. }
+            | TransitionBodyBinding::InviteLinkRedemption { .. },
+        ) => evidence
+            .authority
+            .as_ref()
+            .map(|authority| (authority.key_id, authority.auth_generation)),
+        _ => None,
+    }
+}
+
+/// Read-only drift fence for `joinRequestApprovedEntry` recovery origins:
+/// verifies that the embedded requester identity, key, generation, and
+/// `joinRequestDigest` match the durable `chat.leaf_recovery_requests` row.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn join_request_approval_recovery_origin_matches_durable(
+    evidence: &TransitionEvidence,
+    transition_id: &[u8; 16],
+    received_at: ServerTimestamp,
+    conversation_id: &[u8; 16],
+    target: &DeviceIdentity,
+    requester_key_id: &[u8; 32],
+    requester_auth_generation: u64,
+    redemption_request_digest: &[u8],
+) -> bool {
+    let Ok(redemption_digest) = <[u8; 32]>::try_from(redemption_request_digest) else {
+        return false;
+    };
+    validate_transition_evidence(evidence)
+        && evidence.transition_id == *transition_id
+        && evidence.received_at == received_at
+        && evidence.authority.as_ref().is_some_and(|authority| {
+            authority.kind == SignedMutationKind::JoinRequestApprove
+                && authority.control_conversation_id.as_ref() == Some(conversation_id)
+        })
+        && matches!(
+            evidence.body_binding.as_ref(),
+            Some(TransitionBodyBinding::JoinRequestApproved {
+                join_request_digest,
+                requester,
+                requester_key_id: bound_key_id,
+                requester_auth_generation: bound_auth_gen,
+                recovery: Some(_),
+                ..
+            }) if *join_request_digest == redemption_digest
+                && requester == target
+                && bound_key_id == requester_key_id
+                && *bound_auth_gen == requester_auth_generation
         )
 }
 

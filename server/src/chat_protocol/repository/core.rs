@@ -29,19 +29,20 @@ use super::super::{
     },
     state_machine::{
         acceptance_recovery_package_artifact_matches, classify_acceptance, classify_invitation,
-        classify_role_producer, hydrate_conversation_state, metadata_binding_of_transition,
+        classify_role_producer, hydrate_conversation_state,
+        join_request_approval_recovery_origin_matches_durable, metadata_binding_of_transition,
         recovery_cancellation_terminal_matches, recovery_fulfillment_terminal_matches,
-        recovery_supersession_terminal_matches, CloseKind, ConversationKind, ConversationState,
-        ConversationStateHydration, DeviceIdentity, HistoricalRehydrationAuthority,
-        HydrationAuthority, IntervalEndHydrationRow, IntervalHydrationRow, LeafHydrationRow,
-        LeafRecoveryKind, LeaveRequestHydrationRow, LeaveRequestStatus, MetadataSnapshotBinding,
-        OpeningKind, ParticipantHydrationRow, ParticipantRemovalEvidence, ParticipantRole,
-        ParticipantStatus, PersistedControlAuthority, PrincipalId, RecoveryOriginHydrationRow,
-        RecoveryRequestHydrationRow, RecoveryRequestStatus, RecoveryReservationHydrationRow,
-        RecoverySource, RequestEntryKind, RequestEvidence, ReservationStatus,
-        ResetRequestHydrationRow, ResetRequestStatus, ServerTimestamp, StateMachineError,
-        TerminalProofHydrationRow, TransitionEvidence, WelcomeHydrationRow, WelcomeStatus,
-        WorkTerminalHydrationRow,
+        recovery_origin_requester_binding, recovery_supersession_terminal_matches_kind, CloseKind,
+        ConversationKind, ConversationState, ConversationStateHydration, DeviceIdentity,
+        HistoricalRehydrationAuthority, HydrationAuthority, IntervalEndHydrationRow,
+        IntervalHydrationRow, LeafHydrationRow, LeafRecoveryKind, LeaveRequestHydrationRow,
+        LeaveRequestStatus, MetadataSnapshotBinding, OpeningKind, ParticipantHydrationRow,
+        ParticipantRemovalEvidence, ParticipantRole, ParticipantStatus, PersistedControlAuthority,
+        PrincipalId, RecoveryOriginHydrationRow, RecoveryRequestHydrationRow,
+        RecoveryRequestStatus, RecoveryReservationHydrationRow, RecoverySource, RequestEntryKind,
+        RequestEvidence, ReservationStatus, ResetRequestHydrationRow, ResetRequestStatus,
+        ServerTimestamp, StateMachineError, TerminalProofHydrationRow, TransitionEvidence,
+        WelcomeHydrationRow, WelcomeStatus, WorkTerminalHydrationRow,
     },
     validation::{BareDid, KeyThumbprint},
     wire::{validate_key_package, KeyPackageValidationPolicy, MAX_KEY_PACKAGE_WIRE_BYTES},
@@ -3412,15 +3413,12 @@ fn recovery_origin_binding(
     origin: &RecoveryOriginHydrationRow,
 ) -> Result<([u8; 32], u64, [u8; 32]), RecoveryPackageHydrationError> {
     match origin {
-        RecoveryOriginHydrationRow::Acceptance(evidence) => {
-            let authority = evidence
-                .signed_authority()
+        RecoveryOriginHydrationRow::Acceptance(evidence)
+        | RecoveryOriginHydrationRow::InviteLinkRedemption(evidence)
+        | RecoveryOriginHydrationRow::JoinRequestApproval(evidence) => {
+            let (key_id, auth_generation) = recovery_origin_requester_binding(evidence)
                 .ok_or(RecoveryPackageHydrationError::ReadSetMismatch)?;
-            Ok((
-                *authority.key_id(),
-                authority.auth_generation(),
-                *evidence.outer_entry_fingerprint(),
-            ))
+            Ok((key_id, auth_generation, *evidence.outer_entry_fingerprint()))
         }
         RecoveryOriginHydrationRow::Request(evidence) => {
             let authority = evidence
@@ -3868,9 +3866,22 @@ pub(crate) async fn hydrate_locked_reserved_recovery_package(
     let expires_server = recovery_timestamp(row.reservation_expires_at)?;
     let not_after_server = recovery_timestamp(row.not_after)?;
 
+    let head_coordinate_matches = match head.prior_coordinate() {
+        Some(prior) if request.kind == LeafRecoveryKind::JoinAdd => {
+            bound_coordinate.conversation_id() == prior.conversation_id()
+                && bound_coordinate.generation() == prior.generation()
+                && bound_coordinate.group_id() == prior.group_id()
+                && bound_coordinate.lifecycle() == prior.lifecycle()
+                && bound_coordinate.state_version() <= prior.state_version()
+                && bound_coordinate.epoch() <= prior.epoch()
+        }
+        Some(prior) => prior == &bound_coordinate,
+        None => false,
+    };
+
     if row.conversation_id != head.conversation_id()
         || row.recovery_request_id != request_id
-        || head.prior_coordinate() != Some(&bound_coordinate)
+        || !head_coordinate_matches
         || row.requester_did != row.recipient_did
         || row.requester_device_id != row.recipient_device_id
         || row.requester_did != row.package_owner_did
@@ -4479,9 +4490,13 @@ pub(crate) async fn hydrate_locked_invitation_quota(
     }
 
     let inviter_recent_24h: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM chat.participants \
-         WHERE created_by_did=$1 AND invitation_transition_id IS NOT NULL \
-           AND created_at >= now() - INTERVAL '24 hours'",
+        "SELECT count(*) FROM chat.participants p \
+         JOIN chat.transitions t \
+           ON t.conversation_id = p.conversation_id \
+          AND t.transition_id = p.invitation_transition_id \
+         WHERE p.created_by_did=$1 AND p.invitation_transition_id IS NOT NULL \
+           AND t.kind IN ('creation', 'policy') \
+           AND p.created_at >= now() - INTERVAL '24 hours'",
     )
     .bind(inviter_did)
     .fetch_one(&mut **transaction)
@@ -6042,6 +6057,10 @@ pub(crate) fn retained_metadata_head_from_current_evidence<'a>(
         SignedMutationKind::ConversationClose => "closeConversation",
         SignedMutationKind::ZeroLeafLeave => "leavePolicy",
         SignedMutationKind::LeaveCommitFulfillment => "leaveCommit",
+        SignedMutationKind::InviteLinkCreate => "inviteLinkCreate",
+        SignedMutationKind::InviteLinkRevoke => "inviteLinkRevoke",
+        SignedMutationKind::InviteLinkRedemption => "inviteLinkRedeem",
+        SignedMutationKind::JoinRequestApprove => "joinRequestApprove",
         _ => return Err(MetadataHydrationError::OutOfDomain),
     };
     if matches!(
@@ -6158,7 +6177,11 @@ pub(crate) fn select_retained_metadata_producer(
         | "policy"
         | "acceptConversation"
         | "leavePolicy"
-        | "closeConversation" => {
+        | "closeConversation"
+        | "inviteLinkCreate"
+        | "inviteLinkRevoke"
+        | "inviteLinkRedeem"
+        | "joinRequestApprove" => {
             if candidate.transition_id == head.current_transition_id
                 || candidate.seq >= head.current_seq
             {
@@ -6814,7 +6837,39 @@ pub(crate) fn map_recovery_control_evidence_error(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn recovery_acceptance_authority_matches_durable(
+    evidence: &TransitionEvidence,
+    transition_id: &[u8; 16],
+    received_at: ServerTimestamp,
+    conversation_id: &[u8; 16],
+    target: &DeviceIdentity,
+    requester_key_id: &[u8; 32],
+    requester_auth_generation: u64,
+    signed_request_bytes: &[u8],
+    signing_transcript_bytes: &[u8],
+    request_digest: &[u8],
+    signature: &[u8],
+) -> bool {
+    recovery_signed_origin_authority_matches_durable(
+        SignedMutationKind::ParticipantAcceptance,
+        evidence,
+        transition_id,
+        received_at,
+        conversation_id,
+        target,
+        requester_key_id,
+        requester_auth_generation,
+        signed_request_bytes,
+        signing_transcript_bytes,
+        request_digest,
+        signature,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recovery_signed_origin_authority_matches_durable(
+    expected_kind: SignedMutationKind,
     evidence: &TransitionEvidence,
     transition_id: &[u8; 16],
     received_at: ServerTimestamp,
@@ -6830,7 +6885,7 @@ pub(crate) fn recovery_acceptance_authority_matches_durable(
     evidence.signed_authority().is_some_and(|authority| {
         evidence.transition_id() == transition_id
             && evidence.received_at() == received_at
-            && authority.kind() == SignedMutationKind::ParticipantAcceptance
+            && authority.kind() == expected_kind
             && authority.control_conversation_id() == Some(conversation_id)
             && authority.actor() == target
             && authority.key_id() == requester_key_id
@@ -7146,11 +7201,14 @@ pub(crate) async fn load_recovery_work_hydration_rows(
         let kind = match recovery_kind.as_str() {
             "add" => LeafRecoveryKind::Add,
             "replace" => LeafRecoveryKind::Replace,
+            "joinAdd" => LeafRecoveryKind::JoinAdd,
             _ => return Err(RecoveryHydrationError::OutOfDomain),
         };
         let source = match source.as_str() {
             "requestLeafRecovery" => RecoverySource::Request,
             "acceptConversation" => RecoverySource::Acceptance,
+            "redeemInviteLink" => RecoverySource::InviteLinkRedemption,
+            "resolveJoinRequest" => RecoverySource::JoinRequestApproval,
             _ => return Err(RecoveryHydrationError::OutOfDomain),
         };
         let bound_coordinate = recovery_coordinate(
@@ -7434,8 +7492,9 @@ pub(crate) async fn load_recovery_work_hydration_rows(
                     let WorkTerminalHydrationRow::Transition(ref evidence) = terminal else {
                         return Err(RecoveryHydrationError::InvalidTerminal);
                     };
-                    if !recovery_supersession_terminal_matches(
+                    if !recovery_supersession_terminal_matches_kind(
                         evidence,
+                        kind,
                         &bound_coordinate,
                         recovery_timestamp(terminal_at)?,
                     ) {
@@ -7586,6 +7645,174 @@ pub(crate) async fn load_recovery_work_hydration_rows(
                 let evidence = classify_acceptance(evidence, target.principal())
                     .map_err(|_| RecoveryHydrationError::InvalidProvenance)?;
                 RecoveryOriginHydrationRow::Acceptance(evidence)
+            }
+            RecoverySource::InviteLinkRedemption => {
+                let candidates: Vec<(Uuid,)> = sqlx::query_as(
+                    r#"
+                    SELECT p.acceptance_transition_id
+                    FROM chat.participants p
+                    JOIN chat.transitions t
+                      ON t.conversation_id = p.conversation_id
+                     AND t.transition_id = p.acceptance_transition_id
+                     AND t.accepted_at = p.accepted_at
+                    JOIN chat.entries e
+                      ON e.conversation_id = t.conversation_id
+                     AND e.entry_id = p.acceptance_entry_id
+                     AND e.transition_id = t.transition_id
+                     AND e.seq = t.entry_seq
+                    WHERE p.conversation_id = $1
+                      AND p.user_did = $2
+                      AND p.acceptance_transition_id IS NOT NULL
+                      AND p.accepted_at = $3
+                      AND t.kind = 'inviteLinkRedeem'
+                      AND t.actor_did = $2
+                      AND t.actor_device_id = $4
+                      AND t.actor_key_id = $5
+                      AND t.actor_auth_generation = $6
+                      AND t.accepted_at = $3
+                      AND t.next_generation = $7
+                      AND t.next_state_version = $8
+                      AND t.signed_request_bytes = $9
+                      AND e.entry_kind =
+                          'blue.catbird.chat.defs#inviteLinkRedemptionEntry'
+                      AND e.actor_did = $2
+                      AND e.actor_device_id = $4
+                      AND e.actor_key_id = $5
+                      AND e.actor_auth_generation = $6
+                      AND e.received_at = $3
+                      AND e.signed_request_bytes = $9
+                    "#,
+                )
+                .bind(conversation_id)
+                .bind(&requester_did_locator)
+                .bind(requested_at)
+                .bind(requester_device_id)
+                .bind(&requester_key_id)
+                .bind(requester_auth_generation)
+                .bind(generation)
+                .bind(bound_state_version)
+                .bind(&signed_request_bytes)
+                .fetch_all(&mut **transaction)
+                .await?;
+                let transition_id = select_single_acceptance_origin(
+                    candidates
+                        .into_iter()
+                        .map(|(transition_id,)| transition_id)
+                        .collect(),
+                )?;
+                let evidence = load_historical_control_evidence(
+                    transaction,
+                    authority,
+                    conversation_id,
+                    transition_id,
+                )
+                .await
+                .map_err(map_recovery_control_evidence_error)?
+                .into_transition()
+                .map_err(|_| RecoveryHydrationError::InvalidProvenance)?;
+                let requester_key_bytes = URL_SAFE_NO_PAD
+                    .decode(&requester_key_id)
+                    .ok()
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                    .ok_or(RecoveryHydrationError::OutOfDomain)?;
+                if !recovery_signed_origin_authority_matches_durable(
+                    SignedMutationKind::InviteLinkRedemption,
+                    &evidence,
+                    transition_id.as_bytes(),
+                    received_at,
+                    &conversation_bytes,
+                    &target,
+                    &requester_key_bytes,
+                    requester_generation,
+                    &signed_request_bytes,
+                    &signing_transcript_bytes,
+                    &request_digest,
+                    &signature,
+                ) || !acceptance_recovery_package_artifact_matches(
+                    &evidence,
+                    &package_wrapper,
+                    &package_wrapper_sha256,
+                ) {
+                    return Err(RecoveryHydrationError::InvalidProvenance);
+                }
+                let evidence = classify_acceptance(evidence, target.principal())
+                    .map_err(|_| RecoveryHydrationError::InvalidProvenance)?;
+                RecoveryOriginHydrationRow::InviteLinkRedemption(evidence)
+            }
+            RecoverySource::JoinRequestApproval => {
+                let candidates: Vec<(Uuid,)> = sqlx::query_as(
+                    r#"
+                    SELECT p.acceptance_transition_id
+                    FROM chat.participants p
+                    JOIN chat.transitions t
+                      ON t.conversation_id = p.conversation_id
+                     AND t.transition_id = p.acceptance_transition_id
+                     AND t.accepted_at = p.accepted_at
+                    JOIN chat.entries e
+                      ON e.conversation_id = t.conversation_id
+                     AND e.entry_id = p.acceptance_entry_id
+                     AND e.transition_id = t.transition_id
+                     AND e.seq = t.entry_seq
+                    WHERE p.conversation_id = $1
+                      AND p.user_did = $2
+                      AND p.acceptance_transition_id IS NOT NULL
+                      AND p.accepted_at = $3
+                      AND t.kind = 'joinRequestApprove'
+                      AND t.accepted_at = $3
+                      AND t.next_generation = $4
+                      AND t.next_state_version = $5
+                      AND e.entry_kind =
+                          'blue.catbird.chat.defs#joinRequestApprovedEntry'
+                      AND e.received_at = $3
+                    "#,
+                )
+                .bind(conversation_id)
+                .bind(&requester_did_locator)
+                .bind(requested_at)
+                .bind(generation)
+                .bind(bound_state_version)
+                .fetch_all(&mut **transaction)
+                .await?;
+                let transition_id = select_single_acceptance_origin(
+                    candidates
+                        .into_iter()
+                        .map(|(transition_id,)| transition_id)
+                        .collect(),
+                )?;
+                let evidence = load_historical_control_evidence(
+                    transaction,
+                    authority,
+                    conversation_id,
+                    transition_id,
+                )
+                .await
+                .map_err(map_recovery_control_evidence_error)?
+                .into_transition()
+                .map_err(|_| RecoveryHydrationError::InvalidProvenance)?;
+                let requester_key_bytes = URL_SAFE_NO_PAD
+                    .decode(&requester_key_id)
+                    .ok()
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                    .ok_or(RecoveryHydrationError::OutOfDomain)?;
+                if !join_request_approval_recovery_origin_matches_durable(
+                    &evidence,
+                    transition_id.as_bytes(),
+                    received_at,
+                    &conversation_bytes,
+                    &target,
+                    &requester_key_bytes,
+                    requester_generation,
+                    &request_digest,
+                ) || !acceptance_recovery_package_artifact_matches(
+                    &evidence,
+                    &package_wrapper,
+                    &package_wrapper_sha256,
+                ) {
+                    return Err(RecoveryHydrationError::InvalidProvenance);
+                }
+                let evidence = classify_acceptance(evidence, target.principal())
+                    .map_err(|_| RecoveryHydrationError::InvalidProvenance)?;
+                RecoveryOriginHydrationRow::JoinRequestApproval(evidence)
             }
         };
 
@@ -10560,10 +10787,13 @@ fn graph_digest_recovery_request(digest: &mut Sha256, value: &RecoveryRequestHyd
     digest.update([match value.kind {
         LeafRecoveryKind::Add => 1,
         LeafRecoveryKind::Replace => 2,
+        LeafRecoveryKind::JoinAdd => 3,
     }]);
     digest.update([match value.source {
         RecoverySource::Request => 1,
         RecoverySource::Acceptance => 2,
+        RecoverySource::InviteLinkRedemption => 3,
+        RecoverySource::JoinRequestApproval => 4,
     }]);
     graph_digest_coordinate(digest, &value.bound_coordinate);
     digest.update(value.key_package_ref);
@@ -10584,6 +10814,14 @@ fn graph_digest_recovery_request(digest: &mut Sha256, value: &RecoveryRequestHyd
         RecoveryOriginHydrationRow::Request(value) => {
             digest.update([2]);
             graph_digest_request(digest, value);
+        }
+        RecoveryOriginHydrationRow::InviteLinkRedemption(value) => {
+            digest.update([3]);
+            graph_digest_transition(digest, value);
+        }
+        RecoveryOriginHydrationRow::JoinRequestApproval(value) => {
+            digest.update([4]);
+            graph_digest_transition(digest, value);
         }
     }
     graph_digest_option(digest, value.terminal.as_ref(), graph_digest_terminal);

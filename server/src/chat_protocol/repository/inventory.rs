@@ -2979,7 +2979,7 @@ fn read_facade_addressable_device(
         petrel_core::Did::parse(user_did).map_err(|_| ExistingDeviceReadFacadeError::Invariant)?;
     Ok(catbird_server::blue_catbird::chat::AddressableDevice {
         available_package_count: view.available_package_count,
-        capability,
+        capability: Box::new(capability),
         device_id: String::from(view.device_id.to_string()),
         key_id: String::from(view.key_id.as_str()),
         user_did,
@@ -3209,8 +3209,8 @@ async fn materialize_own_device_snapshot(
             None
         };
         let own = catbird_server::blue_catbird::chat::OwnDeviceView {
-            direct_request_key_pool,
-            device: read_facade_device_view(view),
+            direct_request_key_pool: direct_request_key_pool.map(Box::new),
+            device: Box::new(read_facade_device_view(view)),
             extra_data: None,
         };
         let payload_bytes = catbird_server::atproto_conv::wire_json_bytes(&own)
@@ -6833,6 +6833,7 @@ async fn retained_recovery_inbox_entries(
                request.bound_confirmation_tag, request.status,
                request.requested_at, request.expires_at,
                request.source, request.signed_request_bytes,
+               request.invite_link_id, request.join_request_id,
                conversation.lifecycle AS conversation_lifecycle,
                reservation.conversation_id AS reservation_conversation_id,
                reservation.generation AS reservation_generation,
@@ -6926,7 +6927,7 @@ async fn retained_recovery_inbox_entries(
             &row.conversation_lifecycle,
         )
         .map_err(InventoryRepositoryError::Projection)?;
-        let source = RetainedLeafRecoveryProjectionSource::new(
+        let mut source = RetainedLeafRecoveryProjectionSource::new(
             &row.recovery_request_id.to_string(),
             &row.conversation_id.to_string(),
             &row.requester_did,
@@ -6941,6 +6942,17 @@ async fn retained_recovery_inbox_entries(
             &row.signed_request_bytes,
         )
         .map_err(InventoryRepositoryError::Projection)?;
+        if row.recovery_kind == "joinAdd" {
+            let invite_link_id = row
+                .invite_link_id
+                .ok_or(InventoryRepositoryError::DurableRowInvalid)?;
+            source = source
+                .with_join_add_context(
+                    Some(invite_link_id.to_string()),
+                    row.join_request_id.map(|id| id.to_string()),
+                )
+                .map_err(InventoryRepositoryError::Projection)?;
+        }
         let input = LeafRecoveryInboxInput::leaf_recovery(source);
         let mut item_key_bytes = vec![0x00u8];
         item_key_bytes.extend_from_slice(row.recovery_request_id.as_bytes());
@@ -7089,6 +7101,10 @@ struct LeafRecoverySourceRow {
     expires_at: DateTime<Utc>,
     source: String,
     signed_request_bytes: Vec<u8>,
+    #[sqlx(default)]
+    invite_link_id: Option<Uuid>,
+    #[sqlx(default)]
+    join_request_id: Option<Uuid>,
     conversation_lifecycle: String,
     reservation_conversation_id: Uuid,
     reservation_generation: i64,

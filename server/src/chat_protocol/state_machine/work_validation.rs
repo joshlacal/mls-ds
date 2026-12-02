@@ -61,8 +61,12 @@ pub(in crate::chat_protocol::state_machine) fn validate_recovery_work(
             .iter()
             .find(|reservation| reservation.request_id == request.request_id)
             .ok_or(StateMachineError::InvariantViolation)?;
-        let expected_expiry = recovery_expiry(request.received_at, reservation.package_not_after)
-            .map_err(|_| StateMachineError::InvariantViolation)?;
+        let expected_expiry = recovery_expiry_for_kind(
+            request.kind,
+            request.received_at,
+            reservation.package_not_after,
+        )
+        .map_err(|_| StateMachineError::InvariantViolation)?;
         if reservation.target != request.target
             || reservation.bound_coordinate != request.bound_coordinate
             || reservation.key_package_ref != request.key_package_ref
@@ -84,6 +88,22 @@ pub(in crate::chat_protocol::state_machine) fn validate_recovery_work(
                     reservation,
                     state.coordinate.conversation_id(),
                 ) =>
+            {
+                Some(evidence.seq)
+            }
+            (
+                RecoverySource::InviteLinkRedemption,
+                RecoveryOriginEvidence::InviteLinkRedemption(evidence),
+            )
+            | (
+                RecoverySource::JoinRequestApproval,
+                RecoveryOriginEvidence::JoinRequestApproval(evidence),
+            ) if join_add_origin_matches_recovery(
+                evidence,
+                request,
+                reservation,
+                state.coordinate.conversation_id(),
+            ) =>
             {
                 Some(evidence.seq)
             }
@@ -109,12 +129,18 @@ pub(in crate::chat_protocol::state_machine) fn validate_recovery_work(
             RecoveryRequestStatus::Open => {
                 request.terminal.is_none()
                     && reservation.status == ReservationStatus::Active
-                    && request.bound_coordinate == state.coordinate
+                    && recovery_coordinate_matches_prior(
+                        request.kind,
+                        &request.bound_coordinate,
+                        &state.coordinate,
+                    )
                     && state
                         .participant(request.target.principal())
                         .is_some_and(ParticipantRecord::is_active)
                     && match request.kind {
-                        LeafRecoveryKind::Add => state.leaf(&request.target).is_none(),
+                        LeafRecoveryKind::Add | LeafRecoveryKind::JoinAdd => {
+                            state.leaf(&request.target).is_none()
+                        }
                         LeafRecoveryKind::Replace => state.leaf(&request.target).is_some(),
                     }
                     && open_targets.insert(request.target.clone())
@@ -176,8 +202,9 @@ pub(in crate::chat_protocol::state_machine) fn validate_recovery_work(
                                     request.received_at,
                                     request.expires_at,
                                 )
-                                && transition_consumes_coordinate(
+                                && transition_consumes_recovery_coordinate(
                                     evidence,
+                                    request.kind,
                                     &request.bound_coordinate,
                                 )
                         }
@@ -202,10 +229,18 @@ pub(in crate::chat_protocol::state_machine) fn revocation_supersedes_request(
     request: &RecoveryRequest,
 ) -> bool {
     let target_generation = match &request.origin {
-        RecoveryOriginEvidence::Acceptance(origin) => origin
+        RecoveryOriginEvidence::Acceptance(origin)
+        | RecoveryOriginEvidence::InviteLinkRedemption(origin) => origin
             .authority
             .as_ref()
             .map(|authority| authority.auth_generation),
+        RecoveryOriginEvidence::JoinRequestApproval(origin) => match origin.body_binding.as_ref() {
+            Some(TransitionBodyBinding::JoinRequestApproved {
+                requester_auth_generation,
+                ..
+            }) => Some(*requester_auth_generation),
+            _ => None,
+        },
         RecoveryOriginEvidence::Request(origin) => Some(origin.auth_generation),
     };
     validate_device_revocation_evidence(evidence)
@@ -219,7 +254,9 @@ pub(in crate::chat_protocol::state_machine) fn recovery_origin_received_at(
     origin: &RecoveryOriginEvidence,
 ) -> ServerTimestamp {
     match origin {
-        RecoveryOriginEvidence::Acceptance(evidence) => evidence.received_at,
+        RecoveryOriginEvidence::Acceptance(evidence)
+        | RecoveryOriginEvidence::InviteLinkRedemption(evidence)
+        | RecoveryOriginEvidence::JoinRequestApproval(evidence) => evidence.received_at,
         RecoveryOriginEvidence::Request(evidence) => evidence.received_at,
     }
 }
@@ -228,7 +265,9 @@ pub(in crate::chat_protocol::state_machine) fn recovery_origin_request_digest(
     origin: &RecoveryOriginEvidence,
 ) -> [u8; 32] {
     match origin {
-        RecoveryOriginEvidence::Acceptance(evidence) => evidence
+        RecoveryOriginEvidence::Acceptance(evidence)
+        | RecoveryOriginEvidence::InviteLinkRedemption(evidence)
+        | RecoveryOriginEvidence::JoinRequestApproval(evidence) => evidence
             .authority
             .as_ref()
             .map_or(evidence.outer_entry_fingerprint, |authority| {

@@ -1,0 +1,98 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.chat.getInviteLinkPreview",
+  "description": "Public unauthenticated preview query (strict IP rate-limited, CORS *) returning opaque AES-256-GCM encrypted group preview bytes for an active invite link. Exposes zero DIDs, zero conversationId, and zero plaintext metadata. Inactive, unknown, and terminally closed links return active=false with no preview bytes (unknown and closed both return unavailable to prevent existence oracles).",
+  "defs": {
+    "main": {
+      "type": "query",
+      "parameters": {
+        "type": "params",
+        "required": [
+          "inviteLinkId"
+        ],
+        "properties": {
+          "inviteLinkId": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 36,
+            "description": "Canonical lowercase hyphenated RFC 4122-variant UUIDv4 invite link ID."
+          },
+          "sequencerDid": {
+            "type": "string",
+            "format": "did",
+            "minLength": 12,
+            "maxLength": 261,
+            "description": "Optional canonical bare sequencer DID when calling a home or default delivery service to proxy a preview fetch for a federated sequencer."
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "inviteLinkId",
+            "active"
+          ],
+          "properties": {
+            "inviteLinkId": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#operationId"
+            },
+            "active": {
+              "type": "boolean"
+            },
+            "mode": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#inviteLinkMode",
+              "description": "Present iff active is true."
+            },
+            "encryptedPreview": {
+              "type": "bytes",
+              "minLength": 16,
+              "maxLength": 4096,
+              "description": "Present iff active is true. Opaque AES-256-GCM ciphertext plus 16-byte tag decrypted locally using invitePreviewKey derived from the URL fragment inviteSecret."
+            },
+            "previewNonce": {
+              "type": "bytes",
+              "minLength": 12,
+              "maxLength": 12,
+              "description": "Present iff active is true. 12-byte AES-256-GCM nonce for encryptedPreview."
+            },
+            "memberCount": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "description": "Present iff active is true. Current active participant count."
+            },
+            "expiresAt": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#canonicalDatetime",
+              "description": "Optional; present only when active is true and the link has an expiration time."
+            },
+            "restrictedByAllowlist": {
+              "type": "boolean",
+              "description": "Present iff active is true. True when the link restricts redemption to a specific allowedDids list without revealing any DID."
+            },
+            "inactiveReason": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#inviteLinkInactiveReason",
+              "description": "Present iff active is false."
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "FederationRelayUnavailable"
+        },
+        {
+          "name": "InvalidRequest"
+        },
+        {
+          "name": "RateLimited"
+        }
+      ]
+    }
+  }
+}

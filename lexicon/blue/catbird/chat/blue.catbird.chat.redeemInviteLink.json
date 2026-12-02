@@ -1,0 +1,166 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.chat.redeemInviteLink",
+  "description": "Redeems a group invite link from an authenticated enrolled non-pending_approval device. Always called on the caller's home delivery service (D1); when sequencerDid differs from home_ds_did, the home DS verifies device auth, non-pending_approval status, and KeyPackage ownership, relays S2S to sequencerDid, and atomically installs chat.remote_group_memberships on accepted admission. Verifies device signature and sk_inv linkProofSignature under stored pk_inv, link liveness/expiry/maxUses/allowedDids, kicked-member guard (createdSeq > lastRemovedSeq), every-pair block policy (bypassing allowIncoming), and roster ceiling (< 100). Open mode (or existing pending invitee) admits immediately to active with a generation-scoped joinAdd recovery and appends #inviteLinkRedemptionEntry; approvalRequired holds the knock and KeyPackage reservation off-coordinate (zero stateVersion increment) in chat_join_requests.",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "signedRequest"
+          ],
+          "properties": {
+            "signedRequest": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#signedInviteLinkRedemption"
+            },
+            "keyPackage": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#keyPackageArtifact",
+              "description": "Optional inline MLSMessage format 5 KeyPackage validated under all section 3 KeyPackage rules whose keyPackageRef MUST equal signedRequest.body.keyPackageRef. When omitted, the referenced available KeyPackage is selected from the device's uploaded inventory."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "outcome",
+            "conversationId"
+          ],
+          "properties": {
+            "outcome": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#redeemInviteLinkOutcome"
+            },
+            "conversationId": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#operationId"
+            },
+            "coordinates": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#conversationCoordinates",
+              "description": "Present iff outcome is joinedAwaitingLeaf."
+            },
+            "entry": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#inviteLinkRedemptionEntry",
+              "description": "Present iff outcome is joinedAwaitingLeaf."
+            },
+            "recovery": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#leafRecoveryView",
+              "description": "Present iff outcome is joinedAwaitingLeaf. Generation-scoped joinAdd recovery with min(receivedAt + 7 days, kp.not_after) expiry."
+            },
+            "joinRequest": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#joinRequestView",
+              "description": "Present iff outcome is joinRequested."
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "BlockedRelationship"
+        },
+        {
+          "name": "ConversationNotFound"
+        },
+        {
+          "name": "CoordinateOverflow"
+        },
+        {
+          "name": "CutoverRequired"
+        },
+        {
+          "name": "DeviceNotRegistered"
+        },
+        {
+          "name": "DevicePendingApproval"
+        },
+        {
+          "name": "DeviceRevoked"
+        },
+        {
+          "name": "FederationRelayUnavailable"
+        },
+        {
+          "name": "GroupFull"
+        },
+        {
+          "name": "IdempotencyConflict"
+        },
+        {
+          "name": "InvalidKeyPackage"
+        },
+        {
+          "name": "InvalidLinkProof"
+        },
+        {
+          "name": "InvalidRequest"
+        },
+        {
+          "name": "InvalidSignature"
+        },
+        {
+          "name": "InviteLinkExhausted"
+        },
+        {
+          "name": "InviteLinkExpired"
+        },
+        {
+          "name": "InviteLinkNotFound"
+        },
+        {
+          "name": "InviteLinkRevoked"
+        },
+        {
+          "name": "JoinRequestAlreadyPending"
+        },
+        {
+          "name": "JoinRequestLimitReached"
+        },
+        {
+          "name": "KeyPackageUnavailable"
+        },
+        {
+          "name": "NotAllowedByInviteLink"
+        },
+        {
+          "name": "RelationshipPolicyUnavailable"
+        },
+        {
+          "name": "RemovedFromConversation"
+        },
+        {
+          "name": "SignedOperationExpired"
+        },
+        {
+          "name": "AccountSessionExpired"
+        },
+        {
+          "name": "NotAuthorized"
+        },
+        {
+          "name": "AccountTakedown",
+          "description": "The operator has taken this account down. Only deleting the account's own data is still allowed."
+        },
+        {
+          "name": "DeviceBindingMismatch"
+        },
+        {
+          "name": "ProtocolUpgradeRequired"
+        },
+        {
+          "name": "RateLimited"
+        }
+      ]
+    }
+  }
+}

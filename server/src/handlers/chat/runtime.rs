@@ -83,6 +83,16 @@ impl Drop for WsSlotGuard {
     }
 }
 
+#[derive(Default)]
+struct PreviewRateLimiterState {
+    /// Map of client IP key -> (window_start_unix_secs, count_in_window).
+    windows: std::collections::HashMap<String, (i64, u32)>,
+}
+
+const DEFAULT_PREVIEW_RATE_LIMIT_PER_MIN: u32 = 30;
+const PREVIEW_RATE_WINDOW_SECS: i64 = 60;
+const PREVIEW_RATE_MAX_TRACKED_IPS: usize = 16_384;
+
 /// Shared, immutable clean-chat runtime, stored in `AppState` and extracted by
 /// every chat handler as `State<Arc<ChatRuntime>>`.
 pub struct ChatRuntime {
@@ -94,6 +104,8 @@ pub struct ChatRuntime {
     i13_receipt_signer: Option<Arc<crate::federation::receipt::I13ReceiptSigner>>,
     require_signed_reads: bool,
     ws_registry: Arc<std::sync::Mutex<WsRegistryState>>,
+    preview_rate_limiter: Arc<std::sync::Mutex<PreviewRateLimiterState>>,
+    preview_rate_limit_per_min: u32,
     events_notify: Arc<tokio::sync::Notify>,
     request_push_enabled: bool,
     requests_ready: std::sync::atomic::AtomicBool,
@@ -244,6 +256,11 @@ impl ChatRuntime {
                     .into(),
             );
         }
+        let preview_rate_limit_per_min = std::env::var("CHAT_INVITE_PREVIEW_RATE_LIMIT_PER_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_PREVIEW_RATE_LIMIT_PER_MIN);
         Ok(Self {
             cutover_enabled,
             request_producers_enabled,
@@ -252,6 +269,10 @@ impl ChatRuntime {
             i13_receipt_signer: None,
             require_signed_reads,
             ws_registry: Arc::new(std::sync::Mutex::new(WsRegistryState::default())),
+            preview_rate_limiter: Arc::new(std::sync::Mutex::new(
+                PreviewRateLimiterState::default(),
+            )),
+            preview_rate_limit_per_min,
             events_notify: Arc::new(tokio::sync::Notify::new()),
             request_push_enabled,
             requests_ready: std::sync::atomic::AtomicBool::new(false),
@@ -618,6 +639,18 @@ impl ChatRuntime {
         self.i13_receipt_signer.as_deref()
     }
 
+    /// Canonical bare DID of this delivery service (`resolver.self_did()` →
+    /// `i13_receipt_signer.sequencer_did()` → `SERVICE_DID`).
+    pub fn self_ds_did(&self) -> Option<String> {
+        if let Some(resolver) = self.resolver() {
+            return Some(crate::identity::canonical_did(resolver.self_did()).to_owned());
+        }
+        if let Some(signer) = self.i13_receipt_signer() {
+            return Some(crate::identity::canonical_did(signer.sequencer_did()).to_owned());
+        }
+        crate::identity::service_did_base_opt()
+    }
+
     pub fn with_require_signed_reads(mut self, required: bool) -> Self {
         self.require_signed_reads = required;
         self
@@ -874,6 +907,102 @@ impl ChatRuntime {
             Box::pin(async move {
                 let fut = crate::sim_hooks::scope_ds_clock(clock, async move {
                     let _ = prepared.deliver(&pool, resolver.as_deref()).await;
+                });
+                #[cfg(feature = "sim")]
+                {
+                    crate::sim_hooks::scope_optional_sim_ds(sim_hooks, fut).await;
+                }
+                #[cfg(not(feature = "sim"))]
+                {
+                    fut.await;
+                }
+            }),
+        );
+    }
+
+    /// Override per-IP per-minute rate limit for `getInviteLinkPreview`.
+    pub fn with_preview_rate_limit(mut self, max_per_min: u32) -> Self {
+        self.preview_rate_limit_per_min = max_per_min.max(1);
+        self
+    }
+
+    /// Check and consume one per-IP token for public `getInviteLinkPreview`.
+    /// Returns `Ok(())` if allowed, or `Err(retry_after_secs)` if rate-limited.
+    pub fn check_preview_rate_limit(&self, client_key: &str) -> Result<(), u64> {
+        let now_secs = crate::sim_hooks::current_utc().timestamp();
+        let mut guard = self
+            .preview_rate_limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.windows.len() >= PREVIEW_RATE_MAX_TRACKED_IPS
+            && !guard.windows.contains_key(client_key)
+        {
+            guard
+                .windows
+                .retain(|_, (start, _)| now_secs.saturating_sub(*start) < PREVIEW_RATE_WINDOW_SECS);
+            if guard.windows.len() >= PREVIEW_RATE_MAX_TRACKED_IPS {
+                guard.windows.clear();
+            }
+        }
+        let entry = guard
+            .windows
+            .entry(client_key.to_owned())
+            .or_insert((now_secs, 0));
+        if now_secs.saturating_sub(entry.0) >= PREVIEW_RATE_WINDOW_SECS {
+            entry.0 = now_secs;
+            entry.1 = 0;
+        }
+        if entry.1 >= self.preview_rate_limit_per_min {
+            let elapsed = now_secs.saturating_sub(entry.0).max(0);
+            let retry_after = (PREVIEW_RATE_WINDOW_SECS - elapsed).max(1) as u64;
+            return Err(retry_after);
+        }
+        entry.1 += 1;
+        Ok(())
+    }
+
+    /// Post-commit S2S delivery of closed `#joinRequestEvent` notifications to
+    /// remote requesters' home delivery services (`D1`).
+    pub fn spawn_post_commit_join_request_events(
+        &self,
+        pool: &DbPool,
+        sequencer_did: String,
+        deliveries: Vec<(
+            String,
+            crate::federation::group_relay::DeliverJoinRequestEventRequest,
+        )>,
+    ) {
+        if deliveries.is_empty() {
+            return;
+        }
+        let pool = pool.clone();
+        let resolver = self.resolver.clone();
+        let clock = Arc::clone(&self.clock);
+        #[cfg(feature = "sim")]
+        let sim_hooks = self.sim_hooks.clone();
+        self.spawner.spawn_box(
+            "chat.post_commit.join_request_events",
+            Box::pin(async move {
+                let fut = crate::sim_hooks::scope_ds_clock(clock, async move {
+                    for (target_home, req) in deliveries {
+                        if let Err(error) =
+                            crate::federation::group_relay::deliver_join_request_event_to_remote_home(
+                                &pool,
+                                resolver.as_deref(),
+                                &sequencer_did,
+                                &target_home,
+                                &req,
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                target_home = %target_home,
+                                join_request_id = %req.join_request_id,
+                                ?error,
+                                "post-commit S2S joinRequestEvent delivery failed"
+                            );
+                        }
+                    }
                 });
                 #[cfg(feature = "sim")]
                 {

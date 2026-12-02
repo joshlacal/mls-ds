@@ -562,7 +562,7 @@ fn origin_hostname_is_valid(host: &str) -> bool {
     })
 }
 
-const CHAT_ENDPOINTS: [&str; 37] = [
+const CHAT_ENDPOINTS: [&str; 46] = [
     "blue.catbird.chat.publishDirectRequestKeys",
     "blue.catbird.chat.prepareDirectRequest",
     "blue.catbird.chat.getDirectRequestOutcome",
@@ -600,6 +600,15 @@ const CHAT_ENDPOINTS: [&str; 37] = [
     "blue.catbird.chat.registerPushGateway",
     "blue.catbird.chat.relaySpaceCredential",
     "blue.catbird.chat.relaySpaceRead",
+    "blue.catbird.chat.createInviteLink",
+    "blue.catbird.chat.revokeInviteLink",
+    "blue.catbird.chat.getInviteLinkPreview",
+    "blue.catbird.chat.listInviteLinks",
+    "blue.catbird.chat.redeemInviteLink",
+    "blue.catbird.chat.resolveJoinRequest",
+    "blue.catbird.chat.withdrawJoinRequest",
+    "blue.catbird.chat.listJoinRequests",
+    "blue.catbird.chat.listOwnJoinRequests",
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -629,7 +638,11 @@ impl ValidatedChatNsid {
             | "blue.catbird.chat.getConversationState"
             | "blue.catbird.chat.getEntries"
             | "blue.catbird.chat.getPendingWelcomes"
-            | "blue.catbird.chat.getLeafRecoveryInbox" => Ok(CanonicalHttpMethod("GET")),
+            | "blue.catbird.chat.getLeafRecoveryInbox"
+            | "blue.catbird.chat.getInviteLinkPreview"
+            | "blue.catbird.chat.listInviteLinks"
+            | "blue.catbird.chat.listJoinRequests"
+            | "blue.catbird.chat.listOwnJoinRequests" => Ok(CanonicalHttpMethod("GET")),
             "blue.catbird.chat.subscribeEvents" => Err(AuthPrimitiveError::invalid(
                 "subscription tickets do not use DPoP request authentication",
             )),

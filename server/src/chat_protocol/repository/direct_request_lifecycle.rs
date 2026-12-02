@@ -71,6 +71,12 @@ pub(crate) async fn enforce_ordinary_mutation(
         LeaveCommitFulfillment(p) => p.body(),
         WelcomeAcknowledgement(p) => p.body(),
         WelcomeRejection(p) => p.body(),
+        InviteLinkCreate(p) => p.body(),
+        InviteLinkRevoke(p) => p.body(),
+        InviteLinkRedemption(p) => p.body(),
+        JoinRequestApprove(p) => p.body(),
+        JoinRequestReject(p) => p.body(),
+        JoinRequestWithdraw(p) => p.body(),
     };
     let id = match conversation_id(&body) {
         Some(id) => Some(id),

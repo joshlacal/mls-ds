@@ -54,7 +54,16 @@ pub(crate) use membership::{
 #[path = "remote_group_index.rs"]
 mod remote_group_index;
 pub(crate) use remote_group_index::{
-    append_relayed_inventory_items, forget_pending_welcomes, RemoteInventory,
+    append_relayed_inventory_items, forget_pending_welcomes,
+    upsert_direct_active_remote_membership, RemoteInventory,
+};
+
+#[path = "invite_link_relay.rs"]
+mod invite_link_relay;
+pub(crate) use invite_link_relay::{
+    deliver_join_request_event_to_remote_home, lookup_remote_group_sequencer,
+    relay_invite_link_mutation_to_sequencer, try_relay_group_invite_links,
+    try_relay_group_join_requests, DeliverJoinRequestEventRequest, RelayInviteLinkMutationRequest,
 };
 
 #[path = "entry_ack_relay.rs"]
@@ -308,6 +317,7 @@ pub fn group_relay_router(state: GroupRelayState) -> Router {
                 .layer(DefaultBodyLimit::max(SINGLE_MLS_ARTIFACT_BODY_LIMIT_BYTES)),
         )
         .merge(membership::routes())
+        .merge(invite_link_relay::routes())
         .merge(entry_ack_relay::routes())
         .with_state(state)
 }
@@ -2976,12 +2986,16 @@ async fn handle_deliver_group_entry(
             | Some("blue.catbird.chat.defs#policyTransitionBody")
             | Some("blue.catbird.chat.defs#participantAcceptanceBody")
             | Some("blue.catbird.chat.defs#leafRecoveryFulfillmentBody")
+            | Some("blue.catbird.chat.defs#inviteLinkRedemptionBody")
+            | Some("blue.catbird.chat.defs#joinRequestApproveBody")
     ) || matches!(
         entry_type,
         Some("blue.catbird.chat.defs#creationEntry")
             | Some("blue.catbird.chat.defs#policyEntry")
             | Some("blue.catbird.chat.defs#participantAcceptanceEntry")
             | Some("blue.catbird.chat.defs#leafRecoveryFulfillmentEntry")
+            | Some("blue.catbird.chat.defs#inviteLinkRedemptionEntry")
+            | Some("blue.catbird.chat.defs#joinRequestApprovedEntry")
     );
     if membership_entry {
         // Mirror membership only while a local participant still awaits a
@@ -3222,6 +3236,9 @@ async fn handle_deliver_group_entry(
     if let Some(push_client) = &state.push_gateway_client {
         let is_application = entry_type == Some("blue.catbird.chat.defs#applicationEntry")
             || body_type == Some("blue.catbird.chat.defs#applicationSendBody");
+        let is_invite_redemption = entry_type
+            == Some("blue.catbird.chat.defs#inviteLinkRedemptionEntry")
+            || body_type == Some("blue.catbird.chat.defs#inviteLinkRedemptionBody");
         let ct = is_application
             .then(|| {
                 req.entry
@@ -3240,16 +3257,35 @@ async fn handle_deliver_group_entry(
             .flatten();
         let epoch = req
             .entry
-            .pointer("/signedRequest/body/prior/epoch")
+            .pointer("/next/epoch")
+            .or_else(|| req.entry.pointer("/signedRequest/body/prior/epoch"))
             .and_then(Value::as_i64)
             .unwrap_or(0);
+        let redeemer_did = is_invite_redemption
+            .then(|| {
+                req.entry
+                    .pointer("/signedRequest/body/actorDid")
+                    .and_then(Value::as_str)
+            })
+            .flatten();
+        let wake_recipients: Vec<(String, Uuid)> = if let Some(redeemer) = redeemer_did {
+            req.recipient_devices
+                .iter()
+                .filter(|(did, _)| did != redeemer)
+                .cloned()
+                .collect()
+        } else {
+            req.recipient_devices.clone()
+        };
         let _ = push_client
             .dispatch_for_local_recipients(
                 &state.pool,
-                &req.recipient_devices,
+                &wake_recipients,
                 PushWakeDispatch {
                     wake_kind: if is_application {
                         PushWakeKind::ApplicationMessage
+                    } else if is_invite_redemption {
+                        PushWakeKind::GroupJoinFulfillmentNeeded
                     } else {
                         PushWakeKind::ControlTransition
                     },

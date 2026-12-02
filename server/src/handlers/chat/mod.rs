@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::{
     extract::{DefaultBodyLimit, FromRef, State},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, options, post},
     Router,
 };
 
@@ -29,6 +29,7 @@ mod get_devices;
 mod get_entries;
 mod get_own_devices;
 mod inventory;
+mod invite_links;
 mod leave;
 mod publish_direct_request;
 mod publish_typing;
@@ -59,6 +60,10 @@ pub(crate) use acknowledge_entries::execute_for_principal as acknowledge_entries
 pub(crate) use conversation_state::execute_federated_read as execute_federated_conversation_state_read;
 pub(crate) use get_entries::{
     facade_failure as entries_read_failure, federated_recovery_read_window,
+};
+pub(crate) use invite_links::{
+    execute_federated_invite_link, execute_federated_list_invite_links,
+    execute_federated_list_join_requests,
 };
 pub(crate) use welcome::execute_admitted as execute_federated_group_welcome;
 
@@ -294,6 +299,15 @@ fn is_implemented(endpoint: ChatEndpoint) -> bool {
             | ChatEndpoint::CancelLeafRecovery
             | ChatEndpoint::SubmitTransition
             | ChatEndpoint::GetEntries
+            | ChatEndpoint::CreateInviteLink
+            | ChatEndpoint::RevokeInviteLink
+            | ChatEndpoint::GetInviteLinkPreview
+            | ChatEndpoint::ListInviteLinks
+            | ChatEndpoint::RedeemInviteLink
+            | ChatEndpoint::ResolveJoinRequest
+            | ChatEndpoint::WithdrawJoinRequest
+            | ChatEndpoint::ListJoinRequests
+            | ChatEndpoint::ListOwnJoinRequests
     )
 }
 
@@ -452,6 +466,42 @@ where
         .route(
             &xrpc_path(ChatEndpoint::SubscribeEvents),
             sget(subscribe_events::handle),
+        )
+        .route(
+            &xrpc_path(ChatEndpoint::CreateInviteLink),
+            spost(invite_links::create_invite_link).layer(DefaultBodyLimit::max(262_144)),
+        )
+        .route(
+            &xrpc_path(ChatEndpoint::RevokeInviteLink),
+            spost(invite_links::revoke_invite_link).layer(DefaultBodyLimit::max(65_536)),
+        )
+        .route(
+            &xrpc_path(ChatEndpoint::GetInviteLinkPreview),
+            sget(invite_links::get_preview).merge(options(invite_links::get_preview_options)),
+        )
+        .route(
+            &xrpc_path(ChatEndpoint::ListInviteLinks),
+            sget(invite_links::list_invite_links),
+        )
+        .route(
+            &xrpc_path(ChatEndpoint::RedeemInviteLink),
+            spost(invite_links::redeem_invite_link).layer(DefaultBodyLimit::max(262_144)),
+        )
+        .route(
+            &xrpc_path(ChatEndpoint::ResolveJoinRequest),
+            spost(invite_links::resolve_join_request).layer(DefaultBodyLimit::max(65_536)),
+        )
+        .route(
+            &xrpc_path(ChatEndpoint::WithdrawJoinRequest),
+            spost(invite_links::withdraw_join_request).layer(DefaultBodyLimit::max(65_536)),
+        )
+        .route(
+            &xrpc_path(ChatEndpoint::ListJoinRequests),
+            sget(invite_links::list_join_requests),
+        )
+        .route(
+            &xrpc_path(ChatEndpoint::ListOwnJoinRequests),
+            sget(invite_links::list_own_join_requests),
         )
         .route(
             "/xrpc/blue.catbird.mlsDS.reserveRecipientBootstrap",

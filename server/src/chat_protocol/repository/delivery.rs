@@ -703,6 +703,7 @@ pub(crate) enum EventEntitlementKind {
     Welcome,
     Recovery,
     HistoricalSchedule,
+    JoinRequest,
 }
 
 impl EventEntitlementKind {
@@ -713,11 +714,12 @@ impl EventEntitlementKind {
             Self::Welcome => "welcome",
             Self::Recovery => "recovery",
             Self::HistoricalSchedule => "historicalSchedule",
+            Self::JoinRequest => "joinRequest",
         }
     }
 }
 
-/// Closed `chat.events.event_kind` domain. The ten variants map one-to-one to
+/// Closed `chat.events.event_kind` domain. The eleven variants map one-to-one to
 /// the schema's `events_kind_check`; no other kind can be authored.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EventKind {
@@ -731,6 +733,7 @@ pub(crate) enum EventKind {
     LeaveRequest,
     AccessEnded,
     Watermark,
+    JoinRequest,
 }
 
 impl EventKind {
@@ -746,6 +749,7 @@ impl EventKind {
             Self::LeaveRequest => "leaveRequest",
             Self::AccessEnded => "accessEnded",
             Self::Watermark => "watermark",
+            Self::JoinRequest => "joinRequest",
         }
     }
 }

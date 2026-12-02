@@ -5,6 +5,8 @@ pub(in crate::chat_protocol::state_machine) const MAX_PARTICIPANTS: usize = 100;
 pub(in crate::chat_protocol::state_machine) const MAX_LEAVES: usize = 100;
 pub(in crate::chat_protocol::state_machine) const MAX_LEAVES_PER_PRINCIPAL: usize = 20;
 pub(in crate::chat_protocol::state_machine) const RECOVERY_RESERVATION_TTL_MILLIS: i64 = 300_000;
+pub(in crate::chat_protocol::state_machine) const JOIN_ADD_RECOVERY_TTL_MILLIS: i64 =
+    7 * 86_400_000;
 pub(in crate::chat_protocol::state_machine) const CONSENT_TTL_MILLIS: i64 = 86_400_000;
 pub(in crate::chat_protocol::state_machine) const COMMIT_AAD_DOMAIN: &[u8] =
     b"CATBIRD-CHAT-MLS-AAD-COMMIT\0";
@@ -486,6 +488,36 @@ pub(in crate::chat_protocol::state_machine) enum TransitionBodyBinding {
         commit_sha256: [u8; 32],
         metadata: MetadataSnapshotBinding,
     },
+    InviteLinkCreated {
+        prior: PublicGroupSnapshotCoordinate,
+        next: PublicGroupSnapshotCoordinate,
+        invite_link_id: [u8; 16],
+    },
+    InviteLinkRevoked {
+        prior: PublicGroupSnapshotCoordinate,
+        next: PublicGroupSnapshotCoordinate,
+        invite_link_id: [u8; 16],
+    },
+    InviteLinkRedemption {
+        next: PublicGroupSnapshotCoordinate,
+        invite_link_id: [u8; 16],
+        recovery_request_id: [u8; 16],
+        key_package_ref: [u8; 32],
+        recovery: AcceptanceRecoveryBinding,
+    },
+    JoinRequestApproved {
+        prior: PublicGroupSnapshotCoordinate,
+        next: PublicGroupSnapshotCoordinate,
+        join_request_id: [u8; 16],
+        join_request_digest: [u8; 32],
+        invite_link_id: [u8; 16],
+        requester: DeviceIdentity,
+        requester_key_id: [u8; 32],
+        requester_auth_generation: u64,
+        recovery_request_id: [u8; 16],
+        key_package_ref: [u8; 32],
+        recovery: Option<AcceptanceRecoveryBinding>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -677,6 +709,9 @@ pub(in crate::chat_protocol::state_machine) struct AcceptanceRecoveryBinding {
     pub(in crate::chat_protocol::state_machine) key_package_wrapper_sha256: [u8; 32],
     pub(in crate::chat_protocol::state_machine) requested_at: ServerTimestamp,
     pub(in crate::chat_protocol::state_machine) expires_at: ServerTimestamp,
+    pub(in crate::chat_protocol::state_machine) bound_generation: Option<u64>,
+    pub(in crate::chat_protocol::state_machine) invite_link_id: Option<[u8; 16]>,
+    pub(in crate::chat_protocol::state_machine) join_request_id: Option<[u8; 16]>,
     pub(in crate::chat_protocol::state_machine) canonical_digest: [u8; 32],
 }
 

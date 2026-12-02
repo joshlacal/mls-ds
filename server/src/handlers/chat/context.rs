@@ -576,7 +576,14 @@ fn present_success(
         endpoint.nsid(),
         response_bytes,
     )
-    .map_err(|_| ChatFailure::invariant(endpoint))
+    .map_err(|err| {
+        tracing::error!(
+            endpoint = endpoint.nsid(),
+            ?err,
+            "present_success canonical output failed"
+        );
+        ChatFailure::invariant(endpoint)
+    })
 }
 
 /// Render a completed idempotency record (OQ-3): the stored status and stored
@@ -636,7 +643,13 @@ pub(crate) fn auth_repository_failure(
         E::DeviceNotRegistered | E::DeviceKeyMissing => C::DeviceNotRegistered,
         E::DeviceAlreadyRegistered => C::DeviceAlreadyExists,
         E::DeviceRevoked | E::DeviceKeyRevoked => C::DeviceRevoked,
-        E::DevicePendingApproval => C::NotAuthorized,
+        E::DevicePendingApproval => {
+            if endpoint.declares(C::DevicePendingApproval) {
+                C::DevicePendingApproval
+            } else {
+                C::NotAuthorized
+            }
+        }
         E::AuthenticationGenerationMismatch => {
             if endpoint.declares(C::AuthenticationGenerationConflict) {
                 C::AuthenticationGenerationConflict
@@ -682,18 +695,16 @@ pub(crate) fn operation_prelude_failure(
                 C::NotParticipant
             },
         ),
-        E::Database(_) => ChatFailure::storage(endpoint),
+        E::Database(db_err) => {
+            tracing::error!(endpoint = endpoint.nsid(), error = ?db_err, "operation prelude database failure");
+            ChatFailure::storage(endpoint)
+        }
         E::Authorization(error) => auth_repository_failure(endpoint, error),
         E::MissingDevice | E::MissingDeviceKey => {
             ChatFailure::protocol(endpoint, C::DeviceNotRegistered)
         }
         E::OperationIdConflict => ChatFailure::protocol(endpoint, C::IdempotencyConflict),
-        E::SignedOperationExpired
-            if matches!(
-                endpoint,
-                ChatEndpoint::SubmitTransition | ChatEndpoint::CreateConversation
-            ) =>
-        {
+        E::SignedOperationExpired if endpoint.declares(C::SignedOperationExpired) => {
             ChatFailure::protocol(endpoint, C::SignedOperationExpired)
         }
         E::SignedOperationExpired => ChatFailure::invariant(endpoint),
@@ -704,7 +715,10 @@ pub(crate) fn operation_prelude_failure(
         | E::ScopeDrift
         | E::MissingPrincipal
         | E::AuthorityBindingMismatch
-        | E::ClaimIntegrity => ChatFailure::invariant(endpoint),
+        | E::ClaimIntegrity => {
+            tracing::error!(endpoint = endpoint.nsid(), error = ?error, "operation prelude invariant failure");
+            ChatFailure::invariant(endpoint)
+        }
     }
 }
 

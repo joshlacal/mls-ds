@@ -142,6 +142,8 @@ pub const DISPOSABLE_PREFIXES: &[&str] = &[
     "chat_kpfetch_",
     // `tests/chat_protocol_direct_request_receipts.rs`
     "chat_receipts_",
+    // `tests/chat_protocol_invite_links.rs`
+    "chat_invite_links_",
     // `src/federation/group_membership.rs` (`reenrollment_tests`)
     "chat_remote_reenroll_",
     "chat_remote_export_",
