@@ -47,6 +47,7 @@ use crate::{
         transcript::{decode_canonical_signed_mutation, verify_ed25519_strict},
         validation::{CanonicalHttpMethod, TrustedRequestInstant},
     },
+    federation::resolver::get_or_build_pinned_client,
     storage::DbPool,
     util::outbound_body::{collect_bounded, ResponseBodyBudget, ERROR_RESPONSE_MAX_BYTES},
     SINGLE_MLS_ARTIFACT_BODY_LIMIT_BYTES,
@@ -223,15 +224,15 @@ async fn post_s2s_json<T: Serialize>(
         "{}/xrpc/{lxm}",
         destination.url.as_str().trim_end_matches('/')
     );
-    static INVITE_S2S_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    let client = INVITE_S2S_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(INVITE_RELAY_TIMEOUT)
-            .build()
-            .expect("build invite-link S2S HTTP client")
-    });
-    let mut req = group_s2s_post(client, &url);
+    let client = get_or_build_pinned_client(
+        &destination.host,
+        &destination.addrs,
+        INVITE_RELAY_TIMEOUT,
+        INVITE_RELAY_TIMEOUT,
+    )
+    .await
+    .map_err(GroupRelayError::from_local)?;
+    let mut req = group_s2s_post(&client, &url);
     req = attach_group_s2s_auth(
         req,
         caller_norm,

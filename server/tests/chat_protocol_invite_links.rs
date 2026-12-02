@@ -6,10 +6,11 @@
 
 mod common;
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 
 use axum::{
     body::Body,
+    extract::ConnectInfo,
     http::{Request, StatusCode},
     Router,
 };
@@ -1597,7 +1598,7 @@ async fn kicked_member_guard_allowlist_limit_rate_limit_and_o7_purges() {
                     .uri(format!(
                         "/xrpc/blue.catbird.chat.getInviteLinkPreview?inviteLinkId={probe_id}"
                     ))
-                    .header("x-forwarded-for", "203.0.113.42")
+                    .extension(ConnectInfo(SocketAddr::from(([203, 0, 113, 42], 12345))))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1880,7 +1881,7 @@ async fn kicked_member_guard_allowlist_limit_rate_limit_and_o7_purges() {
             .uri(format!(
                 "/xrpc/blue.catbird.chat.getInviteLinkPreview?inviteLinkId={new_id}"
             ))
-            .header("x-forwarded-for", "198.51.100.10")
+            .extension(ConnectInfo(SocketAddr::from(([198, 51, 100, 10], 12345))))
             .body(Body::empty())
             .unwrap(),
     )
@@ -2114,7 +2115,7 @@ async fn kicked_member_guard_allowlist_limit_rate_limit_and_o7_purges() {
                 "/xrpc/blue.catbird.chat.getInviteLinkPreview?inviteLinkId={}",
                 gen2_link.invite_link_id
             ))
-            .header("x-forwarded-for", "198.51.100.11")
+            .extension(ConnectInfo(SocketAddr::from(([198, 51, 100, 11], 12345))))
             .body(Body::empty())
             .unwrap(),
     )

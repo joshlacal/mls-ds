@@ -9,11 +9,11 @@
 //! - `blue.catbird.chat.listJoinRequests` (GET)
 //! - `blue.catbird.chat.listOwnJoinRequests` (GET)
 
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
     body::Bytes,
-    extract::{RawQuery, State},
+    extract::{ConnectInfo, Extension, RawQuery, State},
     http::{
         header::{
             ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
@@ -51,6 +51,8 @@ use crate::{
         upsert_direct_active_remote_membership, DeliverJoinRequestEventRequest,
         RelayInviteLinkMutationRequest,
     },
+    federation::resolver::get_or_build_pinned_client,
+    middleware::rate_limit::recovery_client_ip,
     push_gateway::client::{
         prepare_group_join_fulfillment_wake, prepare_group_join_request_pending_wake,
     },
@@ -224,10 +226,12 @@ pub(super) async fn get_preview_options() -> Response {
 pub(super) async fn get_preview(
     State(pool): State<DbPool>,
     State(runtime): State<Arc<ChatRuntime>>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
-    let response = handle_get_preview(&pool, &runtime, &headers, query.as_deref())
+    let peer = peer.map(|Extension(ConnectInfo(socket))| socket);
+    let response = handle_get_preview(&pool, &runtime, &headers, peer, query.as_deref())
         .await
         .unwrap_or_else(IntoResponse::into_response);
     with_preview_cors(response)
@@ -237,12 +241,13 @@ async fn handle_get_preview(
     pool: &DbPool,
     runtime: &ChatRuntime,
     headers: &HeaderMap,
+    peer: Option<SocketAddr>,
     query: Option<&str>,
 ) -> Result<Response, ChatFailure> {
     const ENDPOINT: ChatEndpoint = ChatEndpoint::GetInviteLinkPreview;
     context::require_cutover(runtime, ENDPOINT)?;
 
-    let client_ip = extract_client_ip_key(headers);
+    let client_ip = recovery_client_ip(headers, peer);
     if let Err(retry_after) = runtime.check_preview_rate_limit(&client_ip) {
         return Err(ChatFailure::protocol_with_retry(
             ENDPOINT,
@@ -290,14 +295,16 @@ async fn proxy_remote_invite_preview(
         destination.url.as_str().trim_end_matches('/'),
         invite_link_id.hyphenated()
     );
-    static PREVIEW_PROXY_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    let client = PREVIEW_PROXY_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(PREVIEW_PROXY_TIMEOUT)
-            .build()
-            .expect("build invite preview proxy HTTP client")
-    });
+    let client = get_or_build_pinned_client(
+        &destination.host,
+        &destination.addrs,
+        PREVIEW_PROXY_TIMEOUT,
+        PREVIEW_PROXY_TIMEOUT,
+    )
+    .await
+    .map_err(|_| {
+        ChatFailure::protocol(ENDPOINT, ChatProtocolErrorCode::FederationRelayUnavailable)
+    })?;
     let deadline = tokio::time::Instant::now() + PREVIEW_PROXY_TIMEOUT;
     let resp = crate::sim_hooks::send_reqwest(client.get(&url))
         .await
@@ -344,28 +351,6 @@ fn with_preview_cors(mut response: Response) -> Response {
     );
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
-}
-
-fn extract_client_ip_key(headers: &HeaderMap) -> String {
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff
-            .split(',')
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return first.to_owned();
-        }
-    }
-    if let Some(real_ip) = headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return real_ip.to_owned();
-    }
-    "unknown".to_owned()
 }
 
 // ============================================================================
