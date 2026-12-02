@@ -3599,8 +3599,8 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
                      (participant_period_id, conversation_id, user_did, status, role, \
                       role_transition_id, role_changed_at, created_by_did, created_by_device_id, \
                       current_membership, created_at) \
-                     VALUES ($1, $2, $3, 'active', 'admin', $4, clock_timestamp(), $3, $5, \
-                      true, clock_timestamp())",
+                     VALUES ($1, $2, $3, 'active', 'admin', $4, statement_timestamp(), $3, $5, \
+                      true, statement_timestamp())",
                 )
                 .bind(Uuid::new_v4())
                 .bind(Uuid::new_v4())

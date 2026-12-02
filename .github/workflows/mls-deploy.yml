@@ -30,8 +30,8 @@ env:
   IMAGE_NAME: ${{ github.repository }}/mls-server
   # Single source for every sibling checkout below. Repin these together when
   # the candidate sibling commits are final.
-  PETREL_REV: "ade9a61fe6704132dc98c7b8536df966da60894f"
-  PETREL_CATBIRD_REV: "138a9d99e95f91aad46cbc96d9fbaccdb5fcadb0"
+  PETREL_REV: "4d1ab9a18fc4b439fbc239d87d188369f6345d32"
+  PETREL_CATBIRD_REV: "d0de61f1abf1b15defb09b9d6312c978ba345a7f"
   # The client uses the Petrel-backed atproto-spaces compatibility crate.
   CATBIRD_ATPROTO_REV: "43472b041bc2de6dd3d8e85079bc176bc0136981"
   CATBIRD_MLS_REV: "3d4258ad249aa9012a44f1d753cacccf9bde8061"
@@ -529,6 +529,14 @@ jobs:
             a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_homes \
             -- --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/federated-send-ack.log"
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/federated-send-ack.log"
+
+      - name: Run invite-link and join-request integration tests
+        working-directory: ./server
+        env:
+          TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
+          CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
+          PGUSER: anonymous
+        run: cargo test --locked --features test-support --test chat_protocol_invite_links -- --test-threads=1
 
       - name: Preserve generated-transition handler receipts
         if: always()
