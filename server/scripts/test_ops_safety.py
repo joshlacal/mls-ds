@@ -512,7 +512,14 @@ class SiblingBuildInputTests(unittest.TestCase):
 
 class DestructiveRouteTests(unittest.TestCase):
     def test_no_script_runs_destructive_sql_through_doppler(self):
-        for script in [*REPO.glob("*.sh"), *SERVER.glob("*.sh"), *SCRIPTS.glob("*.sh")]:
+        cutover_dir = REPO / "scripts" / "pq0010-cutover"
+        for script in [
+            *REPO.glob("*.sh"),
+            *SERVER.glob("*.sh"),
+            *SCRIPTS.glob("*.sh"),
+            *cutover_dir.glob("*.sh"),
+            *cutover_dir.glob("*.py"),
+        ]:
             text = script.read_text()
             if "doppler run" in text:
                 for statement in ("TRUNCATE", "DROP DATABASE", "DROP SCHEMA", "reset-dev-db"):
@@ -523,6 +530,581 @@ class DestructiveRouteTests(unittest.TestCase):
         for target in ("deploy-fresh:", "clear-db:", "clear-db-fast:"):
             self.assertNotIn(target, server_makefile)
         self.assertNotIn("mls-ffi", (REPO / "Makefile").read_text())
+
+
+class Pq0010CutoverSafetyTests(unittest.TestCase):
+    cutover_dir = REPO / "scripts" / "pq0010-cutover"
+    runner_sh = cutover_dir / "run-pq0010-cutover.sh"
+    runner_py = cutover_dir / "run_pq0010_cutover.py"
+    purge_py = cutover_dir / "purge_test_pds_spaces.py"
+
+    def test_workflow_triggers_on_scripts_directory(self):
+        workflow = WORKFLOW.read_text()
+        self.assertGreaterEqual(workflow.count("- 'scripts/**'"), 2)
+
+    def test_sql_scripts_default_to_rollback_and_protect_sessions(self):
+        sql_files = sorted(self.cutover_dir.glob("*.sql"))
+        self.assertEqual(
+            [p.name for p in sql_files],
+            [
+                "00-apply-pq0010-migration.sql",
+                "01-mlsds-clean-slate-wipe.sql",
+                "02-circle-appview-clean-slate-wipe.sql",
+                "03-nest-push-clean-slate-wipe.sql",
+                "04-assert-pq0010-post-cutover.sql",
+            ],
+        )
+        for sql_file in sql_files:
+            text = sql_file.read_text()
+            self.assertIn(r"\set ON_ERROR_STOP on", text, sql_file.name)
+            self.assertIn("REPEATABLE READ", text, sql_file.name)
+            self.assertIn("ROLLBACK;", text, sql_file.name)
+            self.assertIn("SET LOCAL plpgsql.check_asserts = on;", text, sql_file.name)
+            self.assertIn("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;", text, sql_file.name)
+            if sql_file.name != "04-assert-pq0010-post-cutover.sql":
+                self.assertIn(r"\set pq0010_commit 0", text, sql_file.name)
+            else:
+                self.assertIn("READ ONLY", text, sql_file.name)
+                self.assertNotIn("COMMIT;", text, sql_file.name)
+
+        # Audit Gaps 1-3 in 01-mlsds-clean-slate-wipe.sql
+        mls_sql = (self.cutover_dir / "01-mlsds-clean-slate-wipe.sql").read_text()
+        preflight = mls_sql.split("$pq0010_mls_pre_guards$;", 1)[0]
+        self.assertIn("FROM chat.operation_claim_completeness_cutover WHERE singleton IS TRUE", preflight)
+        self.assertIn("IF v_legacy_receipt_count IS DISTINCT FROM 0 THEN", preflight)
+        self.assertIn("RESTART IDENTITY;", mls_sql)
+        self.assertIn("ALTER SEQUENCE chat.relationship_projection_revision_seq RESTART WITH 1;", mls_sql)
+        self.assertIn("UPDATE chat.direct_request_budget", mls_sql)
+        self.assertIn("DELETE FROM public.federation_outbox", mls_sql)
+        self.assertIn("DELETE FROM public.outbound_queue", mls_sql)
+        self.assertIn("DELETE FROM public.federation_sync_state", mls_sql)
+
+        # Audit Gap 4 in 03-nest-push-clean-slate-wipe.sql: strictly push_gateway_keys ONLY
+        nest_sql = (self.cutover_dir / "03-nest-push-clean-slate-wipe.sql").read_text()
+        self.assertNotIn("TRUNCATE", nest_sql)
+        self.assertNotIn("DROP TABLE", nest_sql)
+        deletes = re.findall(r"^\s*DELETE\s+FROM\s+(\S+)", nest_sql, re.M | re.I)
+        self.assertEqual(deletes, ["public.push_gateway_keys"])
+        self.assertIn("WHERE allowed_mls_service_did = current_setting('pq0010.mls_service_did');", nest_sql)
+        for protected in (
+            "push_accounts",
+            "user_devices",
+            "chat_muted_convos",
+            "chat_notified_watermarks",
+            "chat_poll_state",
+            "chat_mute_sync_generations",
+            "_sqlx_migrations",
+        ):
+            self.assertIn(protected, nest_sql)
+
+    def _run_cutover_with_stubs(
+        self,
+        *args,
+        systemd_map=None,
+        post_session_drop=False,
+        post_session_replacement=False,
+        post_v3_drop=False,
+        post_dm_drop=False,
+    ):
+        systemd_map = systemd_map or {
+            "valkey-server.service": "active",
+            "catbird-nest-prod.service": "active",
+            "catbird-mls-server.service": "inactive",
+            "catbird-circle-appview.service": "inactive",
+        }
+        with tempfile.TemporaryDirectory(prefix="pq0010-cutover-test-") as tmp:
+            root = Path(tmp)
+            stubs = root / "stubs"
+            stubs.mkdir()
+            calls_log = root / "calls.log"
+            calls_log.touch()
+            state_file = root / "state.json"
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "committed": False,
+                        "valkey_scans": 0,
+                        "valkey_v3_scans": 0,
+                        "nest_queries": 0,
+                        "systemd": systemd_map,
+                        "post_session_drop": post_session_drop,
+                        "post_session_replacement": post_session_replacement,
+                        "post_v3_drop": post_v3_drop,
+                        "post_dm_drop": post_dm_drop,
+                    }
+                )
+            )
+
+            stub_psql = f"""#!{shutil.which('python3')}
+import json, sys
+from pathlib import Path
+
+log = Path({str(calls_log)!r})
+state_path = Path({str(state_file)!r})
+import os
+state = json.loads(state_path.read_text())
+db = os.environ.get("PGDATABASE", "")
+with log.open("a") as fh:
+    fh.write(f"psql db={{db}} args={{sys.argv[1:]}}\\n")
+
+args = sys.argv[1:]
+if "-f" in args:
+    if "pq0010_commit=1" in args:
+        state["committed"] = True
+        state_path.write_text(json.dumps(state))
+    sys.exit(0)
+
+sql = args[args.index("-c") + 1] if "-c" in args else ""
+committed = state["committed"]
+if db == "catbird_push_prod":
+    if "encode(push_key_sha256" in sql:
+        print("aa" * 32 + "\\tblue.catbird\\tapns")
+    else:
+        state["nest_queries"] += 1
+        state_path.write_text(json.dumps(state))
+        wm = 49 if (state["post_dm_drop"] and state["nest_queries"] > 1) else 50
+        mls_keys = 0 if committed else 7
+        for k, v in [
+            ("_sqlx_migrations", 17),
+            ("chat_mute_sync_generations", 0),
+            ("chat_muted_convos", 3),
+            ("chat_notified_watermarks", wm),
+            ("chat_poll_state", 22),
+            ("push_accounts", 225),
+            ("push_accounts_unrevoked", 31),
+            ("push_gateway_keys_mls", mls_keys),
+            ("push_gateway_keys_non_mls", 0),
+            ("user_devices_active", 165),
+            ("user_devices_total", 229),
+        ]:
+            print(f"{{k}}\\t{{v}}")
+elif db == "circle_appview":
+    if "authority_did" in sql:
+        print("at-space://did:plc:test/blue.catbird.circle/1\\tdid:plc:test\\tblue.catbird.circle")
+    else:
+        circles = 0 if committed else 3
+        for k, v in [
+            ("_sqlx_migrations", 15),
+            ("circle_account_status", 5),
+            ("circle_records", 0 if committed else 2),
+            ("circles", circles),
+            ("oauth_sessions", 3),
+        ]:
+            print(f"{{k}}\\t{{v}}")
+elif db == "catbird_mls":
+    if "conversation_spaces" in sql or "labyrinth.epoch_heads" in sql:
+        pass
+    else:
+        for k, v in [
+            ("_sqlx_migrations", 159 if committed else 158),
+            ("budget_pending_bytes", 0),
+            ("budget_retained_bytes", 0 if committed else 11220620),
+            ("chat_conversations", 0 if committed else 6),
+            ("chat_devices", 0 if committed else 58),
+            ("chat_key_packages", 0 if committed else 2692),
+            ("direct_request_receipt_keys", 1),
+            ("labyrinth_epoch_heads", 0 if committed else 7),
+            ("labyrinth_recovery_shares", 0),
+            ("max_migration", "20261201000001" if committed else "20261125000001"),
+            ("retention_floor", 0),
+            ("service_auth_admissions", 810926),
+        ]:
+            print(f"{{k}}\\t{{v}}")
+"""
+            stub_pg_dump = f"""#!{shutil.which('python3')}
+import os, sys
+from pathlib import Path
+with Path({str(calls_log)!r}).open("a") as fh:
+    fh.write(f"pg_dump db={{os.environ.get('PGDATABASE')}} args={{sys.argv[1:]}}\\n")
+sys.stdout.buffer.write(b"PGDMP-MOCK-ARCHIVE")
+"""
+            stub_pg_restore = f"""#!{shutil.which('python3')}
+import sys
+from pathlib import Path
+data = sys.stdin.buffer.read()
+with Path({str(calls_log)!r}).open("a") as fh:
+    fh.write(f"pg_restore bytes={{len(data)}} args={{sys.argv[1:]}}\\n")
+sys.exit(0 if data.startswith(b"PGDMP-") else 1)
+"""
+            stub_valkey = f"""#!{shutil.which('python3')}
+import json, sys
+from pathlib import Path
+state_path = Path({str(state_file)!r})
+state = json.loads(state_path.read_text())
+with Path({str(calls_log)!r}).open("a") as fh:
+    fh.write(f"valkey args={{sys.argv[1:]}}\\n")
+cmd = sys.argv[7]
+if cmd == "PING":
+    print("PONG")
+elif cmd == "DBSIZE":
+    print("306")
+elif cmd == "LASTSAVE":
+    print("1796175000")
+elif cmd == "BGSAVE":
+    print("Background saving started")
+elif cmd == "INFO":
+    print("rdb_bgsave_in_progress:0\\nrdb_last_bgsave_status:ok\\nrdb_last_save_time:1796175005")
+elif cmd == "SCAN":
+    pat = sys.argv[10]
+    if pat.endswith(":session:*"):
+        state["valkey_scans"] += 1
+        state_path.write_text(json.dumps(state))
+        n = 49 if (state["post_session_drop"] and state["valkey_scans"] > 1) else 50
+    elif pat.endswith(":session_index:*") or pat.endswith(":session_fp_index:*"):
+        n = 50
+    elif pat.endswith(":did_index:*"):
+        n = 31
+    elif pat.endswith(":upgrade_retired:*"):
+        n = 66
+    elif pat.endswith(":v3:ps:*"):
+        state["valkey_v3_scans"] += 1
+        state_path.write_text(json.dumps(state))
+        n = 0 if (state["post_v3_drop"] and state["valkey_v3_scans"] > 1) else 10
+    else:
+        n = 21
+    print("0")
+    for i in range(n):
+        replaced = (
+            pat.endswith(":session:*") and state["post_session_replacement"]
+            and state["valkey_scans"] > 1 and i == 0
+        )
+        print("replacement-session-key" if replaced else f"k{{i}}")
+"""
+            stub_systemctl = f"""#!{shutil.which('python3')}
+import json, sys
+from pathlib import Path
+state = json.loads(Path({str(state_file)!r}).read_text())
+unit = sys.argv[2]
+st = state["systemd"].get(unit, "inactive")
+print(st)
+sys.exit(0 if st == "active" else 3)
+"""
+            for name, content in (
+                ("psql", stub_psql),
+                ("pg_dump", stub_pg_dump),
+                ("pg_restore", stub_pg_restore),
+                ("valkey-cli", stub_valkey),
+                ("systemctl", stub_systemctl),
+            ):
+                p = stubs / name
+                p.write_text(content)
+                p.chmod(0o755)
+
+            backup_dir = root / "backups"
+            resolved_args = [str(backup_dir) if a == "{BACKUP_DIR}" else a for a in args]
+            env = {
+                "PATH": f"{stubs}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                "STUB_LOG": str(calls_log),
+                "STUB_STATE": str(state_file),
+            }
+            url_args = [
+                "--mls-db-url",
+                f"postgresql://catbird:{SECRET}@127.0.0.1:15432/catbird_mls",
+                "--circle-db-url",
+                f"postgresql://catbird:{SECRET}@127.0.0.1:15432/circle_appview",
+                "--nest-db-url",
+                f"postgresql://catbird:{SECRET}@127.0.0.1:15432/catbird_push_prod",
+            ]
+            cp = subprocess.run(
+                ["bash", str(self.runner_sh), *url_args, *resolved_args],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            receipt_exists = (backup_dir / "cutover-receipt.json").is_file()
+            receipt_text = (backup_dir / "cutover-receipt.json").read_text() if receipt_exists else ""
+            return cp, calls_log.read_text(), receipt_text
+
+    def test_runner_defaults_to_dry_run_rollback_and_redacts_secrets(self):
+        cp, calls, _ = self._run_cutover_with_stubs()
+        self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+        out = json.loads(cp.stdout)
+        self.assertEqual(out["mode"], "DRY_RUN_ROLLBACK")
+        self.assertIn("pq0010_commit=0", calls)
+        self.assertNotIn("pq0010_commit=1", calls)
+        self.assertNotIn("pg_dump", calls)
+        self.assertNotIn(SECRET, cp.stdout + cp.stderr + calls)
+
+    def test_dry_run_detects_a_session_replaced_without_a_count_drop(self):
+        cp, calls, _ = self._run_cutover_with_stubs(post_session_replacement=True)
+        self.assertNotEqual(cp.returncode, 0)
+        self.assertIn("CRITICAL VALKEY SESSION LOSS on session", cp.stderr)
+        self.assertNotIn("pq0010_commit=1", calls)
+        self.assertNotIn("replacement-session-key", cp.stdout + cp.stderr)
+
+    def test_runner_refuses_execute_without_backup_dir_or_with_active_writers(self):
+        cp_no_bak, calls_no_bak, _ = self._run_cutover_with_stubs("--execute-pq0010-cutover")
+        self.assertNotEqual(cp_no_bak.returncode, 0)
+        self.assertEqual(calls_no_bak, "")
+
+        cp_active_mls, calls_active, _ = self._run_cutover_with_stubs(
+            "--execute-pq0010-cutover",
+            "--backup-dir",
+            "{BACKUP_DIR}",
+            systemd_map={
+                "valkey-server.service": "active",
+                "catbird-nest-prod.service": "active",
+                "catbird-mls-server.service": "active",
+                "catbird-circle-appview.service": "inactive",
+            },
+        )
+        self.assertNotEqual(cp_active_mls.returncode, 0)
+        self.assertNotIn("pq0010_commit=1", calls_active)
+
+        cp_stopped_valkey, calls_valkey, _ = self._run_cutover_with_stubs(
+            "--execute-pq0010-cutover",
+            "--backup-dir",
+            "{BACKUP_DIR}",
+            systemd_map={
+                "valkey-server.service": "inactive",
+                "catbird-nest-prod.service": "active",
+                "catbird-mls-server.service": "inactive",
+                "catbird-circle-appview.service": "inactive",
+            },
+        )
+        self.assertNotEqual(cp_stopped_valkey.returncode, 0)
+        self.assertNotIn("pq0010_commit=1", calls_valkey)
+
+    def test_runner_aborts_if_valkey_sessions_or_bluesky_dms_decrease(self):
+        cp_sess, _, _ = self._run_cutover_with_stubs(
+            "--execute-pq0010-cutover",
+            "--backup-dir",
+            "{BACKUP_DIR}",
+            post_session_drop=True,
+        )
+        self.assertNotEqual(cp_sess.returncode, 0)
+        self.assertIn("CRITICAL VALKEY SESSION LOSS", cp_sess.stderr)
+
+        cp_v3, _, _ = self._run_cutover_with_stubs(
+            "--execute-pq0010-cutover",
+            "--backup-dir",
+            "{BACKUP_DIR}",
+            post_v3_drop=True,
+        )
+        self.assertNotEqual(cp_v3.returncode, 0)
+        self.assertIn("CRITICAL VALKEY SESSION LOSS on v3_ps", cp_v3.stderr)
+
+        cp_dm, _, _ = self._run_cutover_with_stubs(
+            "--execute-pq0010-cutover",
+            "--backup-dir",
+            "{BACKUP_DIR}",
+            post_dm_drop=True,
+        )
+        self.assertNotEqual(cp_dm.returncode, 0)
+        self.assertIn("chat_notified_watermarks", cp_dm.stderr)
+
+    def test_runner_executes_clean_cutover_with_backups_and_receipt(self):
+        cp, calls, receipt_text = self._run_cutover_with_stubs(
+            "--execute-pq0010-cutover",
+            "--backup-dir",
+            "{BACKUP_DIR}",
+        )
+        self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+        out = json.loads(cp.stdout)
+        self.assertEqual(out["mode"], "EXECUTE_COMMIT")
+        self.assertEqual(out["nest_post"]["push_gateway_keys_mls"], 0)
+        self.assertEqual(out["valkey_post"]["session"], 50)
+        self.assertIn("BGSAVE", calls)
+        self.assertEqual(calls.count("pg_dump "), 4)
+        self.assertEqual(calls.count("pg_restore "), 4)
+        self.assertIn("04-assert-pq0010-post-cutover.sql", calls)
+        self.assertTrue(receipt_text)
+        self.assertNotIn(SECRET, cp.stdout + cp.stderr + calls + receipt_text)
+
+    def test_purge_helper_matches_only_catbird_circle_and_labyrinth_spaces(self):
+        import importlib.util
+        import sys
+
+        old_dwb = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec = importlib.util.spec_from_file_location("purge_test_pds_spaces", self.purge_py)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        finally:
+            sys.dont_write_bytecode = old_dwb
+
+        for target in (
+            "at-space://did:plc:abc/blue.catbird.circle/3muzcqxsahsiq",
+            "at:space/did:plc:abc/blue.catbird.circle/3muzcqxsahsiq",
+            "at-space://did:plc:abc/blue.catbird.circle.encrypted/3muzcqxsahsiq",
+            "at-space://did:plc:abc/blue.catbird.labyrinth.mailbox/self",
+            "at:space/did:web:chat.catbird.blue/blue.catbird.labyrinth.conversation/conv-0",
+        ):
+            self.assertTrue(mod.is_target_catbird_space_uri(target), target)
+
+        for non_target in (
+            "",
+            "at://did:plc:abc/app.bsky.feed.post/3k",
+            "at:space/did:plc:abc/app.bulleted.space/self",
+            "at-space://did:plc:abc/my.bulletin.board/self",
+            "at-space://did:plc:abc/blue.catbird.other/self",
+        ):
+            self.assertFalse(mod.is_target_catbird_space_uri(non_target), non_target)
+
+    def test_purge_helper_verifies_bearer_did_and_space_authority(self):
+        import http.server
+        import sys
+        import threading
+        import urllib.parse
+
+        test_did = "did:plc:testuser000001"
+        prod_did = "did:plc:produser999999"
+        server_state = {
+            "session_mode": "nest",
+            "token_to_did": {
+                "tok-test": test_did,
+                "tok-prod": prod_did,
+            },
+            "spaces": [
+                f"at-space://{test_did}/blue.catbird.circle/3ktestcircle",
+                f"at-space://{test_did}/blue.catbird.labyrinth.mailbox/self",
+                "at:space/did:web:chat.catbird.blue/blue.catbird.labyrinth.conversation/conv-1",
+                f"at-space://{prod_did}/blue.catbird.circle/3kprodcircle",
+                f"at-space://{prod_did}/blue.catbird.labyrinth.conversation/3kprodconv",
+                f"at:space/{test_did}/app.bulleted.space/self",
+            ],
+            "records": [f"at://{test_did}/blue.catbird.labyrinth.mailboxKeys/self"],
+            "requests": [],
+        }
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                return
+
+            def _auth_did(self):
+                hdr = self.headers.get("Authorization", "")
+                if not hdr.startswith("Bearer "):
+                    return None
+                return server_state["token_to_did"].get(hdr[len("Bearer ") :])
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                server_state["requests"].append(("GET", parsed.path))
+                if parsed.path == "/auth/session":
+                    if server_state["session_mode"] == "pds":
+                        return self._send(404, {"error": "NotFound"})
+                    did = self._auth_did()
+                    return self._send(200, {"did": did}) if did else self._send(401, {"error": "Unauthorized"})
+                if parsed.path == "/xrpc/com.atproto.server.getSession":
+                    did = self._auth_did()
+                    return self._send(200, {"did": did}) if did else self._send(401, {"error": "Unauthorized"})
+                if parsed.path == "/xrpc/com.atproto.space.listSpaces":
+                    if not self._auth_did():
+                        return self._send(401, {"error": "Unauthorized"})
+                    return self._send(200, {"spaces": [
+                        {"space": u, "repoRev": "3lw6wr2k7xk2l", **(
+                            {"spaceRev": "3lw6wr2k7xk2l"}
+                            if "did:web:chat.catbird.blue" not in u else {}
+                        )}
+                        for u in server_state["spaces"]
+                    ]})
+                if parsed.path == "/xrpc/com.atproto.repo.listRecords":
+                    return self._send(200, {"records": [{"uri": u} for u in server_state["records"]]})
+                return self._send(404, {"error": "NotFound"})
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base_test_env = {
+                **os.environ,
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "NO_PROXY": "127.0.0.1,localhost",
+                "no_proxy": "127.0.0.1,localhost",
+            }
+            # A mismatched bearer must fail before the helper lists any Spaces.
+            env_mismatch = {**base_test_env, "TEST_BEARER": "tok-prod"}
+            cp_bad = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(self.purge_py),
+                    "--dry-run",
+                    "--allow-did",
+                    test_did,
+                    "--did",
+                    test_did,
+                    "--nest-url",
+                    f"http://127.0.0.1:{port}",
+                    "--session-bearer-env",
+                    "TEST_BEARER",
+                ],
+                env=env_mismatch,
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertNotEqual(cp_bad.returncode, 0)
+            self.assertIn("does not match --did", cp_bad.stderr)
+            self.assertEqual(server_state["requests"], [("GET", "/auth/session")])
+
+            # 2. Direct PDS fallback (/auth/session -> 404 -> getSession -> 200) + authority guard:
+            #    Targets only the authenticated account's authority views and mailbox keys.
+            server_state["requests"].clear()
+            server_state["session_mode"] = "pds"
+            env_ok = {**base_test_env, "TEST_BEARER": "tok-test"}
+            cp_ok = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(self.purge_py),
+                    "--dry-run",
+                    "--allow-did",
+                    test_did,
+                    "--did",
+                    test_did,
+                    "--nest-url",
+                    f"http://127.0.0.1:{port}",
+                    "--session-bearer-env",
+                    "TEST_BEARER",
+                ],
+                env=env_ok,
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(cp_ok.returncode, 0, cp_ok.stdout + cp_ok.stderr)
+            res = json.loads(cp_ok.stdout)["xrpc_result"]
+            self.assertEqual(res["verified_bearer_did"], test_did)
+            self.assertEqual(
+                res["target_spaces_found"],
+                sorted(
+                    [
+                        f"at-space://{test_did}/blue.catbird.circle/3ktestcircle",
+                        f"at-space://{test_did}/blue.catbird.labyrinth.mailbox/self",
+                    ]
+                ),
+            )
+            self.assertEqual(
+                res["skipped_unowned_catbird_spaces"],
+                sorted([
+                    f"at-space://{prod_did}/blue.catbird.circle/3kprodcircle",
+                    f"at-space://{prod_did}/blue.catbird.labyrinth.conversation/3kprodconv",
+                    "at:space/did:web:chat.catbird.blue/blue.catbird.labyrinth.conversation/conv-1",
+                ]),
+            )
+            self.assertEqual(
+                res["ignored_non_catbird_spaces"],
+                [f"at:space/{test_did}/app.bulleted.space/self"],
+            )
+            self.assertEqual(res["mailbox_keys_rkeys_found"], ["self"])
+            self.assertEqual(res["deleted_spaces"], [])
+            self.assertEqual(res["deleted_mailbox_keys_rkeys"], [])
+            self.assertTrue(all(method == "GET" for method, *_ in server_state["requests"]))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":

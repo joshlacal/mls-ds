@@ -75,3 +75,5 @@ e2e-tests/target/
 /_trash/
 
 e2e-birdaemon/target/
+__pycache__/
+*.py[cod]

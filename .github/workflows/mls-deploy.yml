@@ -9,6 +9,7 @@ on:
       - 'server/**'
       - 'e2e-tests/**'
       - 'lexicon/**'
+      - 'scripts/**'
       - '.github/workflows/mls-deploy.yml'
       - 'docker-compose.federation.yml'
   pull_request:
@@ -19,6 +20,7 @@ on:
       - 'server/**'
       - 'e2e-tests/**'
       - 'lexicon/**'
+      - 'scripts/**'
       - '.github/workflows/mls-deploy.yml'
       - 'docker-compose.federation.yml'
   workflow_dispatch:
