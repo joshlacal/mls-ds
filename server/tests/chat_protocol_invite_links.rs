@@ -2351,7 +2351,7 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
     };
     use std::sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        OnceLock,
+        Mutex as StdMutex, OnceLock,
     };
 
     let _ = tracing_subscriber::fmt()
@@ -2465,6 +2465,8 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
     let router_b_cell: Arc<OnceLock<RoutedTarget>> = Arc::new(OnceLock::new());
     let hold_approval = Arc::new(AtomicBool::new(false));
     let held_attempts = Arc::new(AtomicUsize::new(0));
+    let held_revocation = Arc::new(StdMutex::new(None::<Uuid>));
+    let revocation_attempted = Arc::new(AtomicBool::new(false));
 
     let make_hooks = |self_did: &'static str,
                       self_url: String,
@@ -2472,6 +2474,8 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
                       b_cell: Arc<OnceLock<RoutedTarget>>| {
         let hold_approval = Arc::clone(&hold_approval);
         let held_attempts = Arc::clone(&held_attempts);
+        let held_revocation = Arc::clone(&held_revocation);
+        let revocation_attempted = Arc::clone(&revocation_attempted);
         Arc::new(SimDsHooks {
             service_did: self_did.to_owned(),
             self_endpoint: self_url,
@@ -2482,7 +2486,27 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
                 let b_cell = Arc::clone(&b_cell);
                 let hold_approval = Arc::clone(&hold_approval);
                 let held_attempts = Arc::clone(&held_attempts);
+                let held_revocation = Arc::clone(&held_revocation);
+                let revocation_attempted = Arc::clone(&revocation_attempted);
                 Box::pin(async move {
+                    if request.url.path().ends_with("deliverJoinRequestEvent") {
+                        let held_request_id = *held_revocation.lock().unwrap();
+                        if held_request_id.is_some_and(|id| {
+                            serde_json::from_slice::<Value>(&request.body).is_ok_and(|body| {
+                                body["kind"] == "linkRevoked"
+                                    && body["joinRequestId"]
+                                        .as_str()
+                                        .and_then(|id| Uuid::parse_str(id).ok())
+                                        == Some(id)
+                            })
+                        }) {
+                            revocation_attempted.store(true, Ordering::SeqCst);
+                            return ::http::Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .body(br#"{"error":"InternalServerError"}"#.to_vec())
+                                .map_err(|error| error.to_string());
+                        }
+                    }
                     if hold_approval.load(Ordering::SeqCst)
                         && request.url.path().ends_with("deliverJoinRequestEvent")
                         && serde_json::from_slice::<Value>(&request.body)
@@ -2943,7 +2967,8 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
     wait_for_remote_admin_invite_event(&pool_b, jr_dave_id, &bob.device.did, "withdrawn").await;
     set_remote_admin_fixture(&pool_a, cid, &bob.device.did, "member").await;
 
-    // Reset and close both cancel a pending remote knock on the requester's home.
+    // Close sends new cancellations and retains earlier undelivered terminal notices.
+    let mut reset_delivery_id = None;
     for close in [false, true] {
         let link = scope_sim_ds(Arc::clone(&hooks_a), async {
             create_invite_link_ok(
@@ -2992,6 +3017,9 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
             .unwrap()
         };
         assert_eq!(request_status().await, "pending");
+        if !close {
+            *held_revocation.lock().unwrap() = Some(request_id);
+        }
 
         scope_sim_ds(Arc::clone(&hooks_a), async {
             if close {
@@ -3002,7 +3030,27 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
         })
         .await;
 
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        if !close {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while !revocation_attempted.load(Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the reset tried to notify the temporarily unavailable home");
+            let delivery_id: String = sqlx::query_scalar(
+                "SELECT id FROM outbound_queue WHERE id LIKE $1 AND status = 'pending'",
+            )
+            .bind(format!("invite-event-{request_id}-linkRevoked-%"))
+            .fetch_one(&pool_a)
+            .await
+            .unwrap();
+            assert_eq!(request_status().await, "pending");
+            reset_delivery_id = Some((delivery_id, request_id));
+            continue;
+        }
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
             while request_status().await != "linkRevoked" {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
@@ -3017,6 +3065,28 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
             panic!("{transition} must update the requester's remote ledger to linkRevoked");
         });
     }
+
+    let (reset_delivery_id, reset_request_id) = reset_delivery_id.unwrap();
+    *held_revocation.lock().unwrap() = None;
+    scope_sim_ds(Arc::clone(&hooks_a), async {
+        let item = queue
+            .claim_due_batch(256)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|item| item.id == reset_delivery_id)
+            .expect("close preserved the previous terminal notice for retry");
+        queue.process_item(&item, &outbound, &auth_sign).await;
+    })
+    .await;
+    let reset_request_status: String = sqlx::query_scalar(
+        "SELECT status FROM chat.remote_join_requests WHERE join_request_id = $1",
+    )
+    .bind(reset_request_id)
+    .fetch_one(&pool_b)
+    .await
+    .unwrap();
+    assert_eq!(reset_request_status, "linkRevoked");
 
     std::env::remove_var("FEDERATION_MODE");
     std::env::remove_var("FEDERATION_GROUP_RELAY_HMAC_SECRET");

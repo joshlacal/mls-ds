@@ -372,19 +372,6 @@ CREATE INDEX remote_join_requests_requester_idx
 CREATE INDEX remote_join_requests_convo_requester_idx
     ON chat.remote_join_requests (conversation_id, requester_did);
 
--- A remote admin does not have a requester ledger row. Record accepted
--- deliveries separately so retry does not emit duplicate device events.
-CREATE TABLE chat.remote_join_request_admin_receipts (
-    conversation_id UUID NOT NULL,
-    join_request_id UUID NOT NULL CHECK (chat.is_uuid_v4(join_request_id)),
-    admin_did TEXT NOT NULL,
-    event_kind TEXT NOT NULL CHECK (event_kind IN ('requested', 'withdrawn')),
-    PRIMARY KEY (conversation_id, admin_did, join_request_id),
-    FOREIGN KEY (conversation_id, admin_did)
-        REFERENCES chat.remote_group_memberships (conversation_id, user_did)
-        ON DELETE CASCADE
-);
-
 -- ============================================================================
 -- 3. Generation-scoped `joinAdd` recovery kind & KP/Welcome/Recovery triggers
 -- ============================================================================

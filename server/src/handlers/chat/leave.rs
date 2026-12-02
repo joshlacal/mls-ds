@@ -318,7 +318,7 @@ pub(super) async fn execute_admitted(
             if !wiped {
                 return Err(ChatFailure::invariant(endpoint));
             }
-            // The wipe emptied this conversation's queue; the close goes last.
+            // Put the close after the wipe of the conversation's MLS queue.
             if let Some(fanout) = prepared_group_fanout.as_ref() {
                 fanout.enqueue(&mut tx).await.map_err(|error| {
                     tracing::error!(%error, conversation_id = %crate::crypto::redact_for_log(&cid.to_string()), "close fanout enqueue failed");
@@ -343,7 +343,7 @@ pub(super) async fn execute_admitted(
             }
         }
     }
-    // The close wipe removes old queued work for this conversation.
+    // Queue the newly cancelled requests once the close has wiped operational rows.
     if let Some((self_did, notifications)) = &invite_link_cancellations {
         crate::federation::group_relay::enqueue_join_request_events(
             &mut tx,
