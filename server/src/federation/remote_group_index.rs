@@ -699,8 +699,9 @@ pub(crate) async fn forget_pending_welcomes(
 /// Atomically install or upgrade a home-DS remote group membership row after a
 /// sequencer-authenticated `redeemInviteLink` (`joinedAwaitingLeaf` /
 /// `alreadyParticipant`) or `#joinRequestEvent(approved)` handoff (`D1`).
-pub(crate) async fn upsert_direct_active_remote_membership(
-    pool: &DbPool,
+/// The existing row can advance only with newer evidence from its sequencer.
+pub(crate) async fn upsert_direct_active_remote_membership<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     conversation_id: Uuid,
     user_did: &str,
     sequencer_did: &str,
@@ -716,12 +717,11 @@ pub(crate) async fn upsert_direct_active_remote_membership(
          VALUES ($1, $2, $3, 'active', $4, $5, $6) \
          ON CONFLICT (conversation_id, user_did) DO UPDATE \
             SET status = 'active', \
-                sequencer_did = EXCLUDED.sequencer_did, \
-                evidence_seq = GREATEST(m.evidence_seq, EXCLUDED.evidence_seq), \
-                evidence_entry_id = CASE WHEN EXCLUDED.evidence_seq >= m.evidence_seq \
-                                         THEN EXCLUDED.evidence_entry_id \
-                                         ELSE m.evidence_entry_id END, \
-                updated_at = EXCLUDED.updated_at",
+                evidence_seq = EXCLUDED.evidence_seq, \
+                evidence_entry_id = EXCLUDED.evidence_entry_id, \
+                updated_at = EXCLUDED.updated_at \
+          WHERE m.sequencer_did = EXCLUDED.sequencer_did \
+            AND m.evidence_seq < EXCLUDED.evidence_seq",
     )
     .bind(conversation_id)
     .bind(crate::identity::canonical_did(user_did))
@@ -729,7 +729,7 @@ pub(crate) async fn upsert_direct_active_remote_membership(
     .bind(seq)
     .bind(evidence_entry_id)
     .bind(now)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(())
 }
@@ -739,6 +739,113 @@ mod tests {
     use super::*;
 
     const INVITEE: &str = "did:plc:inviteeaaaaaaaaaaaaaaaaa";
+
+    #[cfg(feature = "test-support")]
+    #[sqlx::test(migrations = "migrations")]
+    #[ignore = "requires a disposable PostgreSQL test instance"]
+    async fn direct_membership_updates_respect_sequencer_order(pool: DbPool) {
+        let conversation = Uuid::new_v4();
+        let sequencer = "did:web:sequencer.example";
+        let other_sequencer = "did:web:other.example";
+        let first_entry = Uuid::new_v4();
+        let removed_entry = Uuid::new_v4();
+        let fresh_entry = Uuid::new_v4();
+        let first_time = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let removed_time = first_time + chrono::Duration::seconds(1);
+        let retry_time = first_time + chrono::Duration::seconds(2);
+        let fresh_time = first_time + chrono::Duration::seconds(3);
+
+        let membership = || {
+            sqlx::query_as::<_, (String, String, i64, Uuid, DateTime<Utc>)>(
+                "SELECT sequencer_did, status, evidence_seq, evidence_entry_id, updated_at \
+                 FROM chat.remote_group_memberships \
+                 WHERE conversation_id = $1 AND user_did = $2",
+            )
+            .bind(conversation)
+            .bind(INVITEE)
+            .fetch_one(&pool)
+        };
+
+        upsert_direct_active_remote_membership(
+            &pool,
+            conversation,
+            INVITEE,
+            sequencer,
+            2,
+            first_entry,
+            first_time,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            membership().await.unwrap(),
+            (
+                sequencer.into(),
+                "active".into(),
+                2,
+                first_entry,
+                first_time
+            )
+        );
+
+        let mut tx = pool.begin().await.unwrap();
+        let removal = MembershipEvidence {
+            seq: 4,
+            entry_id: removed_entry,
+            removed: vec![INVITEE.into()],
+            ..MembershipEvidence::default()
+        };
+        apply_membership_evidence(&mut tx, conversation, sequencer, &removal, removed_time)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        for (source, seq) in [(sequencer, 2), (sequencer, 4), (other_sequencer, 5)] {
+            upsert_direct_active_remote_membership(
+                &pool,
+                conversation,
+                INVITEE,
+                source,
+                seq,
+                first_entry,
+                retry_time,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                membership().await.unwrap(),
+                (
+                    sequencer.into(),
+                    "removed".into(),
+                    4,
+                    removed_entry,
+                    removed_time
+                )
+            );
+        }
+
+        upsert_direct_active_remote_membership(
+            &pool,
+            conversation,
+            INVITEE,
+            sequencer,
+            5,
+            fresh_entry,
+            fresh_time,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            membership().await.unwrap(),
+            (
+                sequencer.into(),
+                "active".into(),
+                5,
+                fresh_entry,
+                fresh_time
+            )
+        );
+    }
+
     #[test]
     fn sequencer_receipt_is_not_part_of_the_actor_signed_projection() {
         let entry = json!({
