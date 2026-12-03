@@ -4,9 +4,8 @@
 
 ## Status
 
-- **Last seal (R0):** bookmark `clean-slate-2026-10-31`, mls-ds `d5f6993c`, 129 SQL migrations.
-- **This document:** the Task 4 fix-round R3 provisional source on top of the bookmark. This source cut is **unsealed**; sealing still requires the complete local gate matrix, R3 pressure-tank Phase 1/2, fresh independent simulation/production review, and explicit authorization. R3 integrates the R1/R2 cross-home protocol work plus authoritative routing, production-only ES256 service auth, bounded relays, database race fixes, deterministic server simulation hooks, the archive mailbox/inventory contract, and sender-bound archive attestations. Its generated/runtime dependency inputs are PetrelCatbird `1193ac5fdcff9a4c283704d649cdc3a6663fb8bf`, catbird-atproto `971fd048b4ab2128b8d5b2c35f1be7885abfa1ce`, labyrinth `276c0972a05eb96f87509e8916e0e51ac46ac154`, catbird-mls `f609cd3413eff8dc291f25e607290627c16c4a0e`, and BIRDaemon `079d6199fc5c301ed402a45d00358bd401cffcbc`.
-- **Migrations are held.** The clean-slate work has run them only against local disposable and guarded test databases. Do not apply them to a production database until R3 is sealed and the production migration is separately authorized. See [server/migrations/README.md](server/migrations/README.md).
+- **Production baseline (2026-12-03, Catbird 1.0):** `main` runs OpenMLS `0.10.0-rc.1` (`0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`), the clean-chat XRPC endpoints (including encrypted group invite links and join requests from `#85`), cross-home federated durable events, `SealedWake` v2 push wakes, strict PostgreSQL TLS cutover handling (`#84`), and AT Protocol Spaces Public Beta archive coordination.
+- **Migrations need explicit authorization.** Managed SQL migrations live under `server/migrations/`. Server startup applies any pending migration unless `SKIP_MIGRATIONS` is set, so starting a new tree against a production database is itself a migration. Migrations outside the generated seal (see [server/migrations/README.md](server/migrations/README.md)) must not be applied to a production database until they are sealed and that production migration is separately authorized. Back up PostgreSQL first in every case.
 - **Database:** PostgreSQL 16.
 
 ## 1. Roles
