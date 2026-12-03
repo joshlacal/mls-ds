@@ -134,9 +134,17 @@ async fn every_clean_endpoint_is_registered_and_cutover_gated() {
             .oneshot(request)
             .await
             .expect("route response");
+        let (status, expected_error) = match endpoint {
+            ChatEndpoint::AcceptConversation => (StatusCode::BAD_REQUEST, "InvalidRequest"),
+            ChatEndpoint::GetInviteLinkPreview => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "FederationRelayUnavailable",
+            ),
+            _ => (StatusCode::BAD_REQUEST, "CutoverRequired"),
+        };
         assert_eq!(
             response.status(),
-            StatusCode::BAD_REQUEST,
+            status,
             "{} must be reachable with its declared method",
             endpoint.nsid()
         );
@@ -153,11 +161,6 @@ async fn every_clean_endpoint_is_registered_and_cutover_gated() {
                 bytes
             )
         });
-        let expected_error = if *endpoint == ChatEndpoint::AcceptConversation {
-            "InvalidRequest"
-        } else {
-            "CutoverRequired"
-        };
         assert_eq!(body["error"], expected_error, "{}", endpoint.nsid());
     }
 }

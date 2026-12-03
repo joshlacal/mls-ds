@@ -246,7 +246,12 @@ async fn handle_get_preview(
     query: Option<&str>,
 ) -> Result<Response, ChatFailure> {
     const ENDPOINT: ChatEndpoint = ChatEndpoint::GetInviteLinkPreview;
-    context::require_cutover(runtime, ENDPOINT)?;
+    if !runtime.cutover_enabled() {
+        return Err(ChatFailure::protocol(
+            ENDPOINT,
+            ChatProtocolErrorCode::FederationRelayUnavailable,
+        ));
+    }
 
     let client_ip = recovery_client_ip(headers, peer);
     if let Err(retry_after) = runtime.check_preview_rate_limit(&client_ip) {
