@@ -21,6 +21,7 @@ Catbird Chat is cutting over from the interim OpenMLS 0.9 post-quantum cipher su
 | `02-circle-appview-clean-slate-wipe.sql` | `circle_appview` | Truncates the 15 Circle index/state tables (`RESTART IDENTITY`) while asserting exact preservation of `oauth_sessions`, `_sqlx_migrations`, `circle_account_status`, `circle_identity_cursor`, `auth_jti_nonce`, and `moderation_account_labels`. |
 | `03-nest-push-clean-slate-wipe.sql` | `catbird_push_prod` | Deletes **only** `public.push_gateway_keys WHERE allowed_mls_service_did = 'did:web:chat.catbird.blue'` (**Gap 4**) with `DO $$ ASSERT ... $$` guards refusing if any FK/trigger exists on `push_gateway_keys` or if any other table changes count. |
 | `04-assert-pq0010-post-cutover.sql` | `catbird_mls` | Read-only post-cutover verification gate checking 159 clean migrations, `0x0010` `cipherSuite`, zeroed singletons, 0 rows across all 100 semantic `chat`/`labyrinth` tables, reset sequences, and 0 UUIDv4 rows in `public` federation tables. |
+| `05-apply-invite-link-migrations.sql` | `catbird_mls` | Run by hand after the runner, not by it. Applies `20261202000001_invite_links_and_join_requests.sql` and `20261202000003_preserve_invite_delivery_receipts.sql` in one transaction and records their sqlx SHA-384 checksums, taking the database from 159 to 161 migrations so `catbird-deploy`'s `migration_gate` accepts an image built from main. Read-only preflight by default. |
 | `run_pq0010_cutover.py` / `run-pq0010-cutover.sh` | All 3 DBs + Valkey DB 1 | Orchestrates `--dry-run` (`ROLLBACK`) or `--execute-pq0010-cutover` (`BGSAVE`, `pg_dump -Fc` + `pg_restore --list`, systemd quiesce check, `COMMIT`, post-cutover gate, and pre/post `nest` Valkey + Postgres session assertions). |
 | `purge_test_pds_spaces.py` | Swan / PDSes | **Gap 5** allowlist-gated read-only inventory (`--dry-run`) and authenticated XRPC cleanup (`--execute`) of test `blue.catbird.circle*` / `blue.catbird.labyrinth.*` Spaces and `blue.catbird.labyrinth.mailboxKeys` records (never touching non-Catbird Spaces or logging out `nest` sessions). |
 
@@ -51,9 +52,24 @@ sudo ./scripts/pq0010-cutover/run-pq0010-cutover.sh \
   --execute-pq0010-cutover \
   --backup-dir "/root/catbird-deploy/pq0010-cutover-$(date -u +%Y%m%dT%H%M%SZ)"
 
-# 3. Clear test accounts' Swan / PDS Circle & Labyrinth Spaces + mailboxKeys before restarting circle-appview,
-#    then deploy Phase 2 mls-ds (0x0010) via catbird-deploy and start catbird-circle-appview.
+# 3. Clear test accounts' Swan / PDS Circle & Labyrinth Spaces + mailboxKeys before restarting circle-appview
+#    (purge_test_pds_spaces.py --execute; see its --help for the per-account session bearer).
+
+# 4. Apply the invite-link migrations (159 -> 161). Only after step 2 wrote cutover-receipt.json,
+#    with catbird-mls-server.service still stopped. Preflight first, then commit:
+sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -d catbird_mls \
+  -f ./scripts/pq0010-cutover/05-apply-invite-link-migrations.sql
+sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -v pq0010_commit=1 -d catbird_mls \
+  -f ./scripts/pq0010-cutover/05-apply-invite-link-migrations.sql
+
+# 5. Deploy mls-ds (0x0010 + invite links) via catbird-deploy, then start catbird-circle-appview.
 ```
+
+### 4. Why step 05 is separate
+
+`04-assert-pq0010-post-cutover.sql` pins exactly 159 migrations and 100 `chat` tables, and the runner ends with it. The two invite-link migrations landed on main afterwards and add four tables, so they are applied by `05-apply-invite-link-migrations.sql` once the runner has passed. After step 05 commits, do not run `04` or the runner again: both refuse the 161-migration schema. Step 05 is idempotent and accepts only two states, 159 migrations at `20261201000001` or 161 at `20261202000003`, each with verified checksums. A deploy of the earlier `a71b2d3a` image does not need it.
+
+The pre-cutover `catbird_mls.dump` in the backup directory is still the rollback point for this step: restoring it (see below) returns the database to the 158-migration state.
 
 ## Partial Cutover Recovery
 

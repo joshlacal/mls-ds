@@ -5,6 +5,7 @@ The shell scripts run against stub `psql`, `sqlx`, and `docker` binaries that
 only log their arguments, so no database or container is ever touched.
 """
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -552,6 +553,7 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
                 "02-circle-appview-clean-slate-wipe.sql",
                 "03-nest-push-clean-slate-wipe.sql",
                 "04-assert-pq0010-post-cutover.sql",
+                "05-apply-invite-link-migrations.sql",
             ],
         )
         for sql_file in sql_files:
@@ -596,6 +598,36 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             "_sqlx_migrations",
         ):
             self.assertIn(protected, nest_sql)
+
+    def test_invite_link_migration_step_pins_real_checksums_and_stays_out_of_the_runner(self):
+        step = (self.cutover_dir / "05-apply-invite-link-migrations.sql").read_text()
+        migrations = {
+            "20261201000001": "20261201000001_pq0010_protocol_capabilities.sql",
+            "20261202000001": "20261202000001_invite_links_and_join_requests.sql",
+            "20261202000003": "20261202000003_preserve_invite_delivery_receipts.sql",
+        }
+        for version, name in migrations.items():
+            # sqlx records the SHA-384 of the migration file's bytes.
+            checksum = hashlib.sha384((SERVER / "migrations" / name).read_bytes()).hexdigest()
+            self.assertIn(checksum, step, name)
+            self.assertIn(version, step, name)
+        applied_here = list(migrations.values())[1:]
+        for name in applied_here:
+            self.assertIn("\\ir ../../server/migrations/" + name, step)
+            # sqlx derives the description from the file name.
+            description = name.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
+            self.assertIn(f"'{description}'", step)
+        # The step must name every migration newer than the pq0010 one, so a
+        # later migration cannot be left out of the manual production path.
+        newer = sorted(
+            path.name
+            for path in (SERVER / "migrations").glob("*.sql")
+            if path.name.split("_", 1)[0] > "20261201000001"
+        )
+        self.assertEqual(newer, applied_here)
+        # 04 pins 159 migrations, so the runner must finish before this step.
+        self.assertNotIn("05-apply-invite-link-migrations", self.runner_py.read_text())
+        self.assertNotIn("05-apply-invite-link-migrations", self.runner_sh.read_text())
 
     def _run_cutover_with_stubs(
         self,
