@@ -192,6 +192,7 @@ impl Identity {
             jwk: self.device.jwk.clone(),
             jkt: self.device.jkt.clone(),
         };
+        http::register_read_key(device.device_id, &ed25519);
         Self {
             device,
             ed25519,
