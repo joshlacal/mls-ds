@@ -4,8 +4,8 @@
 
 ## Status
 
-- **Production baseline (2026-12-03, Catbird 1.0):** `main` runs OpenMLS `0.10.0-rc.1` (`0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`), 45 clean-chat XRPC endpoints (including encrypted group invite links and join requests from `#85`), cross-home federated durable events, `SealedWake` v2 push wakes, strict PostgreSQL TLS cutover handling (`#84`), and AT Protocol Spaces Public Beta archive coordination.
-- **Migrations:** Managed SQL migrations live under `server/migrations/` (see `server/migrations/README.md`). Always back up PostgreSQL before applying new schema revisions in production.
+- **Production baseline (2026-12-03, Catbird 1.0):** `main` runs OpenMLS `0.10.0-rc.1` (`0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`), the clean-chat XRPC endpoints (including encrypted group invite links and join requests from `#85`), cross-home federated durable events, `SealedWake` v2 push wakes, strict PostgreSQL TLS cutover handling (`#84`), and AT Protocol Spaces Public Beta archive coordination.
+- **Migrations need explicit authorization.** Managed SQL migrations live under `server/migrations/`. Server startup applies any pending migration unless `SKIP_MIGRATIONS` is set, so starting a new tree against a production database is itself a migration. Migrations outside the generated seal (see [server/migrations/README.md](server/migrations/README.md)) must not be applied to a production database until they are sealed and that production migration is separately authorized. Back up PostgreSQL first in every case.
 - **Database:** PostgreSQL 16.
 
 ## 1. Roles
