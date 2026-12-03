@@ -151,7 +151,7 @@ async fn has_active_local_device(pool: &PgPool, did: &str) -> Result<bool, sqlx:
         "SELECT EXISTS ( \
              SELECT 1 FROM chat.devices \
               WHERE user_did = $1 AND status = 'active' AND revoked_at IS NULL \
-                AND NOT (dpop_jkt IS NULL AND device_name = 'federated-group-device') \
+                AND device_origin = 'local' \
          )",
     )
     .bind(crate::identity::canonical_did(did))

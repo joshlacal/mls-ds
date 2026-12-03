@@ -45,7 +45,28 @@ use tokens::{ParsedToken, SpaceTokenClaims, SpaceTokenKind};
 
 use crate::{push_gateway::ssrf::validate_https_url_with_resolver, storage::DbPool};
 
+use crate::util::outbound_body::{decode_json_bounded, ResponseBodyBudget, DID_DOCUMENT_MAX_BYTES};
+
 pub use handlers::space_host_router;
+
+const SPACE_IDENTITY_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn fetch_space_identity_json(
+    request: reqwest::RequestBuilder,
+    document: &str,
+) -> Result<Value, String> {
+    let deadline = tokio::time::Instant::now() + SPACE_IDENTITY_TIMEOUT;
+    let response = crate::sim_hooks::send_reqwest(request).await?;
+    if !response.status().is_success() {
+        return Err(format!("{document} HTTP {}", response.status().as_u16()));
+    }
+    decode_json_bounded(
+        response,
+        ResponseBodyBudget::new(DID_DOCUMENT_MAX_BYTES, deadline),
+    )
+    .await
+    .map_err(|error| format!("{document}: {error}"))
+}
 
 /// JOSE `typ` of the authority's signed refusal of a Space credential. It names a token the
 /// same `#atproto` key signs for no other purpose (credentials, service auth).
@@ -413,25 +434,14 @@ impl SpaceHostRuntime {
 
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
+            .timeout(SPACE_IDENTITY_TIMEOUT)
             .resolve_to_addrs(&validated.host, &validated.pinned_addrs)
             .build()
             .map_err(|e| SpaceError::DidResolutionFailed(e.to_string()))?;
 
-        let resp = crate::sim_hooks::send_reqwest(client.get(&validated.effective_url))
+        let doc = fetch_space_identity_json(client.get(&validated.effective_url), "DID document")
             .await
             .map_err(SpaceError::DidResolutionFailed)?;
-        if !resp.status().is_success() {
-            return Err(SpaceError::DidResolutionFailed(format!(
-                "DID document HTTP {}",
-                resp.status().as_u16()
-            )));
-        }
-        let doc: Value = resp
-            .json()
-            .await
-            .map_err(|e| SpaceError::DidResolutionFailed(e.to_string()))?;
-
         let vk = extract_atproto_verifying_key(&doc, &bare_did)?;
         let fragment = did_or_ref
             .split_once('#')
@@ -514,24 +524,15 @@ impl SpaceHostRuntime {
 
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
+            .timeout(SPACE_IDENTITY_TIMEOUT)
             .resolve_to_addrs(&validated.host, &validated.pinned_addrs)
             .build()
             .map_err(|e| SpaceError::Unauthorized(e.to_string()))?;
 
-        let resp = crate::sim_hooks::send_reqwest(client.get(&validated.effective_url))
-            .await
-            .map_err(SpaceError::Unauthorized)?;
-        if !resp.status().is_success() {
-            return Err(SpaceError::Unauthorized(format!(
-                "client metadata HTTP {}",
-                resp.status().as_u16()
-            )));
-        }
-        let meta: Value = resp
-            .json()
-            .await
-            .map_err(|e| SpaceError::Unauthorized(e.to_string()))?;
+        let meta =
+            fetch_space_identity_json(client.get(&validated.effective_url), "client metadata")
+                .await
+                .map_err(SpaceError::Unauthorized)?;
         if meta.get("client_id").and_then(Value::as_str) != Some(client_id_url) {
             return Err(SpaceError::Unauthorized(
                 "client metadata client_id mismatch".into(),
@@ -555,24 +556,16 @@ impl SpaceHostRuntime {
             .map_err(|e| SpaceError::Unauthorized(e.to_string()))?;
             let jwks_client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(10))
+                .timeout(SPACE_IDENTITY_TIMEOUT)
                 .resolve_to_addrs(&jwks_validated.host, &jwks_validated.pinned_addrs)
                 .build()
                 .map_err(|e| SpaceError::Unauthorized(e.to_string()))?;
-            let jwks_resp =
-                crate::sim_hooks::send_reqwest(jwks_client.get(&jwks_validated.effective_url))
-                    .await
-                    .map_err(SpaceError::Unauthorized)?;
-            if !jwks_resp.status().is_success() {
-                return Err(SpaceError::Unauthorized(format!(
-                    "client jwks_uri HTTP {}",
-                    jwks_resp.status().as_u16()
-                )));
-            }
-            let jwks_doc: Value = jwks_resp
-                .json()
-                .await
-                .map_err(|e| SpaceError::Unauthorized(e.to_string()))?;
+            let jwks_doc = fetch_space_identity_json(
+                jwks_client.get(&jwks_validated.effective_url),
+                "client jwks_uri",
+            )
+            .await
+            .map_err(SpaceError::Unauthorized)?;
             jwks_doc
                 .get("keys")
                 .and_then(Value::as_array)
@@ -815,6 +808,41 @@ mod tests {
         ] {
             assert!(parse_strict_space_ref(rejected).is_none(), "{rejected}");
         }
+    }
+
+    #[tokio::test]
+    async fn space_identity_json_rejects_large_documents_before_decode() {
+        use axum::{body::Body, routing::get};
+        use futures::stream;
+        let oversized = vec![b' '; DID_DOCUMENT_MAX_BYTES + 1];
+        let app = Router::new()
+            .route("/valid", get(|| async { r#"{"keys":[]}"# }))
+            .route(
+                "/declared",
+                get({
+                    let bytes = oversized.clone();
+                    move || async move { bytes }
+                }),
+            )
+            .route(
+                "/streamed",
+                get(move || async move {
+                    Body::from_stream(stream::iter([Ok::<_, std::io::Error>(oversized)]))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let fetch = |path| {
+            fetch_space_identity_json(client.get(format!("http://{address}/{path}")), "fixture")
+        };
+        assert_eq!(fetch("valid").await.unwrap(), json!({"keys": []}));
+        for path in ["declared", "streamed"] {
+            let error = fetch(path).await.unwrap_err();
+            assert!(error.contains("exceed"), "{path}: {error}");
+        }
+        server.abort();
     }
 
     #[tokio::test]

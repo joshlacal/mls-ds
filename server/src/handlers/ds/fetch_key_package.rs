@@ -1,8 +1,10 @@
 use axum::{extract::State, Json};
 use base64::Engine;
 use serde_json::json;
+use sqlx::{Postgres, Transaction};
 use std::{future::Future, sync::Arc};
 use tracing::{debug, warn};
+use uuid::Uuid;
 
 use crate::{
     auth::AuthUser, crypto::redact_for_log, federation::FederationError, identity::canonical_did,
@@ -11,22 +13,68 @@ use crate::{
 
 const NSID: &str = "blue.catbird.mlsDS.fetchKeyPackage";
 
-async fn claim_current_authorized_key_package(
-    pool: &DbPool,
-    resolver: &crate::federation::DsResolver,
-    recipient_did: &str,
-    requester_ds: &str,
-) -> Result<Option<(Vec<u8>, String)>, FederationError> {
-    claim_current_authorized_key_package_with(pool, recipient_did, requester_ds, || {
-        resolver.resolve_authorized_device_keys(recipient_did)
-    })
-    .await
+struct PackageFetch<'a> {
+    conversation_id: Uuid,
+    recipient_did: &'a str,
+    requester_ds: &'a str,
+    local_ds: &'a str,
+}
+
+impl PackageFetch<'_> {
+    /// Hold the routing row and the current memberships that authorize this
+    /// fetch through commit. Read membership in a fresh statement after any
+    /// concurrent sequencer transfer or conversation update releases the head.
+    async fn lock_authority(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+    ) -> Result<(), FederationError> {
+        let (is_remote, sequencer_ds) = sqlx::query_as::<_, (bool, Option<String>)>(
+            "SELECT is_remote, sequencer_ds FROM chat.conversations WHERE conversation_id=$1 FOR SHARE",
+        )
+        .bind(self.conversation_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| FederationError::ConversationNotFound { convo_id: self.conversation_id.to_string() })?;
+
+        // A positive witness for each predicate is enough. The locks on these
+        // participant rows conflict with removal and home reassignment.
+        let (recipient_is_member, caller_is_member_ds) = sqlx::query_as::<_, (bool, bool)>(
+            "SELECT EXISTS(SELECT 1 FROM chat.participants
+                           WHERE conversation_id=$1 AND current_membership AND user_did=$2
+                           FOR SHARE),
+                    EXISTS(SELECT 1 FROM chat.participants
+                           WHERE conversation_id=$1 AND current_membership AND COALESCE(ds_did,$3)=$4
+                           FOR SHARE)",
+        )
+        .bind(self.conversation_id)
+        .bind(self.recipient_did)
+        .bind(self.local_ds)
+        .bind(self.requester_ds)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !recipient_is_member {
+            return Err(FederationError::RecipientNotFound {
+                did: self.recipient_did.to_owned(),
+            });
+        }
+        let sequencer = if is_remote {
+            sequencer_ds.as_deref().unwrap_or(self.local_ds)
+        } else {
+            self.local_ds
+        };
+        if self.requester_ds != canonical_did(sequencer) && !caller_is_member_ds {
+            return Err(FederationError::AuthFailed {
+                reason: "requesting delivery service is not authorized for this conversation"
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
 }
 
 async fn claim_current_authorized_key_package_with<Resolve, ResolveFuture>(
     pool: &DbPool,
-    recipient_did: &str,
-    requester_ds: &str,
+    fetch: &PackageFetch<'_>,
     resolve_authoritative_keys: Resolve,
 ) -> Result<Option<(Vec<u8>, String)>, FederationError>
 where
@@ -35,7 +83,7 @@ where
 {
     let authoritative_keys = resolve_authoritative_keys().await.map_err(|error| {
         warn!(
-            recipient = %redact_for_log(recipient_did),
+            recipient = %redact_for_log(fetch.recipient_did),
             retryable = error.is_retryable(),
             reason = error.reason_code(),
             "Authoritative device resolution failed for federated KeyPackage fetch"
@@ -60,12 +108,20 @@ where
         reason: "authorized KeyPackage claim failed".to_string(),
     };
     let mut tx = pool.begin().await.map_err(claim_failed)?;
-    let reserved = crate::chat_protocol::repository::key_packages::reserve_federated_key_package(
+    use crate::chat_protocol::repository::key_packages::{
+        lock_federated_package_owner, reserve_for_locked_owner,
+    };
+
+    let owner = lock_federated_package_owner(&mut tx, fetch.recipient_did, &authoritative_keys)
+        .await
+        .map_err(claim_failed)?;
+    fetch.lock_authority(&mut tx).await?;
+    let reserved = reserve_for_locked_owner(
         &mut tx,
-        recipient_did,
-        requester_ds,
-        &authoritative_keys,
+        &owner,
+        fetch.requester_ds,
         crate::sim_hooks::current_utc(),
+        crate::sim_hooks::current_utc,
     )
     .await
     .map_err(claim_failed)?;
@@ -100,60 +156,22 @@ pub async fn fetch_key_package(
                 convo_id: convo_id.to_string(),
             })?;
 
-        let row = sqlx::query_as::<_, (bool, Option<String>, bool, bool)>(
-            "SELECT \
-               c.is_remote, \
-               c.sequencer_ds, \
-               EXISTS( \
-                 SELECT 1 FROM chat.participants recipient \
-                 WHERE recipient.conversation_id = c.conversation_id \
-                   AND recipient.current_membership = TRUE \
-                   AND recipient.user_did = $4 \
-               ) AS recipient_is_member, \
-               EXISTS( \
-                 SELECT 1 FROM chat.participants requester \
-                 WHERE requester.conversation_id = c.conversation_id \
-                   AND requester.current_membership = TRUE \
-                   AND COALESCE(requester.ds_did, $2) = $3 \
-               ) AS caller_is_member_ds \
-             FROM chat.conversations c \
-             WHERE c.conversation_id = $1",
-        )
-        .bind(convo_uuid)
-        .bind(&self_did)
-        .bind(&requester_ds)
-        .bind(recipient_did)
-        .fetch_optional(&pool)
-        .await
-        .map_err(FederationError::Database)?;
-
-        let Some((is_remote, sequencer_ds, recipient_is_member, caller_is_member_ds)) = row else {
-            return Err(FederationError::ConversationNotFound {
-                convo_id: convo_id.to_string(),
-            });
+        let fetch = PackageFetch {
+            conversation_id: convo_uuid,
+            recipient_did,
+            requester_ds: &requester_ds,
+            local_ds: &self_did,
         };
+        // Reject unrelated peers before consulting the recipient's external
+        // device authority. Release these locks for the network request.
+        let mut preflight = pool.begin().await?;
+        fetch.lock_authority(&mut preflight).await?;
+        preflight.commit().await?;
 
-        if !recipient_is_member {
-            return Err(FederationError::RecipientNotFound {
-                did: recipient_did.clone(),
-            });
-        }
-
-        let expected_sequencer = if is_remote {
-            canonical_did(&sequencer_ds.unwrap_or_else(|| self_did.clone())).to_string()
-        } else {
-            canonical_did(&self_did).to_string()
-        };
-        let caller_is_authorized = requester_ds == expected_sequencer || caller_is_member_ds;
-        if !caller_is_authorized {
-            return Err(FederationError::AuthFailed {
-                reason: "requesting delivery service is not authorized for this conversation"
-                    .to_string(),
-            });
-        }
-
-        match claim_current_authorized_key_package(&pool, &resolver, recipient_did, &requester_ds)
-            .await?
+        match claim_current_authorized_key_package_with(&pool, &fetch, || {
+            resolver.resolve_authorized_device_keys(recipient_did)
+        })
+        .await?
         {
             Some((key_package_data, key_package_hash)) => {
                 crate::metrics::record_key_package_claim("claimed");
@@ -202,13 +220,94 @@ pub struct FetchKeyPackageParams {
 mod tests {
     use super::*;
 
+    fn test_fetch(recipient_did: &str) -> PackageFetch<'_> {
+        PackageFetch {
+            conversation_id: Uuid::new_v4(),
+            recipient_did,
+            requester_ds: "did:web:requester.example.com",
+            local_ds: "did:web:local.example.com",
+        }
+    }
+
+    #[tokio::test]
+    async fn federated_key_package_authority_is_rechecked_after_resolution_and_locked_to_commit() {
+        let db = crate::common::fresh_db::fresh_fully_migrated_db("chat_kpfetch_").await;
+        let pool = db.connect(4).await;
+        use crate::chat_protocol::test_support::{
+            seed_clean_slate_application_fixture,
+            seed_clean_slate_remove_zero_leaf_member_for_test,
+            seed_clean_slate_zero_leaf_member_at_home,
+        };
+        let local_ds = "did:web:local.example.com";
+        let peer_ds = "did:web:requester.example.com";
+        let peer_member = "did:web:reservation-member.routing.example.com";
+        let conversation = seed_clean_slate_application_fixture(&pool, false, local_ds, None)
+            .await
+            .expect("published group");
+        seed_clean_slate_zero_leaf_member_at_home(
+            &pool,
+            conversation.conversation_id,
+            &conversation.sender_did,
+            peer_member,
+            Some(peer_ds),
+        )
+        .await
+        .expect("add a member at the requesting peer");
+        let fetch = PackageFetch {
+            conversation_id: conversation.conversation_id,
+            recipient_did: &conversation.recipient_did,
+            requester_ds: peer_ds,
+            local_ds,
+        };
+        let mut preflight = pool.begin().await.unwrap();
+        fetch
+            .lock_authority(&mut preflight)
+            .await
+            .expect("current peer is eligible");
+        // Each authorization witness must remain locked until commit, including
+        // the recipient row when its home differs from the requesting peer.
+        for participant in [peer_member, conversation.recipient_did.as_str()] {
+            let error = sqlx::query("SELECT participant_period_id FROM chat.participants WHERE conversation_id=$1 AND user_did=$2 AND current_membership FOR UPDATE NOWAIT")
+                .bind(fetch.conversation_id).bind(participant).fetch_one(&pool).await.unwrap_err();
+            assert_eq!(
+                error.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("55P03")
+            );
+        }
+        let error = sqlx::query("SELECT conversation_id FROM chat.conversations WHERE conversation_id=$1 FOR UPDATE NOWAIT")
+            .bind(fetch.conversation_id).fetch_one(&pool).await.unwrap_err();
+        assert_eq!(
+            error.as_database_error().and_then(|e| e.code()).as_deref(),
+            Some("55P03")
+        );
+        preflight.commit().await.unwrap();
+
+        let result = claim_current_authorized_key_package_with(&pool, &fetch, || async {
+            seed_clean_slate_remove_zero_leaf_member_for_test(
+                &pool,
+                fetch.conversation_id,
+                &conversation.sender_did,
+                peer_member,
+            )
+            .await
+            .expect("remove the peer member before reservation");
+            Ok(vec![ed25519_dalek::SigningKey::from_bytes(
+                &conversation.recipient_ed25519_seed,
+            )
+            .verifying_key()
+            .to_bytes()
+            .to_vec()])
+        })
+        .await;
+        assert!(matches!(result, Err(FederationError::AuthFailed { .. })));
+    }
+
     #[tokio::test]
     async fn incomplete_authority_returns_auth_failed_without_touching_pool() {
         let pool = DbPool::connect_lazy("postgres://127.0.0.1:5432/unused").expect("lazy pool");
         let result = claim_current_authorized_key_package_with(
             &pool,
-            "did:plc:w2incomplete",
-            "did:web:requester.example.com",
+            &test_fetch("did:plc:w2incomplete"),
             || async {
                 Err(FederationError::ResolutionFailed {
                     did: String::new(),
@@ -227,8 +326,7 @@ mod tests {
         let pool = DbPool::connect_lazy("postgres://127.0.0.1:5432/unused").expect("lazy pool");
         let result = claim_current_authorized_key_package_with(
             &pool,
-            "did:plc:w2empty",
-            "did:web:requester.example.com",
+            &test_fetch("did:plc:w2empty"),
             || async { Ok(Vec::new()) },
         )
         .await;
@@ -269,8 +367,7 @@ mod tests {
         ] {
             let failed = claim_current_authorized_key_package_with(
                 &pool,
-                "did:plc:w2transient",
-                "did:web:requester.example.com",
+                &test_fetch("did:plc:w2transient"),
                 move || async move { Err(error) },
             )
             .await

@@ -41,7 +41,7 @@ use sha2::{Digest as _, Sha256};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
 };
@@ -180,6 +180,8 @@ async fn register_push_gateway_and_client_enforce_i12_cutoff_home_privacy_and_41
     // 2. Start local mock Push Gateway and register test loopback mapping for nest.example.test
     let captured: Arc<Mutex<Vec<CapturedWake>>> = Arc::new(Mutex::new(Vec::new()));
     let return_gone = Arc::new(AtomicBool::new(false));
+    let flaky_attempts = Arc::new(AtomicUsize::new(0));
+    let attempts = flaky_attempts.clone();
     let cap_clone = captured.clone();
     let gone_clone = return_gone.clone();
     let gw_app = Router::new().route(
@@ -187,8 +189,11 @@ async fn register_push_gateway_and_client_enforce_i12_cutoff_home_privacy_and_41
         post(move |headers: HeaderMap, raw_body: AxumBytes| {
             let cap = cap_clone.clone();
             let gone = gone_clone.clone();
+            let attempts = attempts.clone();
             async move {
                 let body: Value = serde_json::from_slice(&raw_body).expect("valid JSON wake body");
+                let is_flaky = body["pushKey"] == "flaky-recipient-test-key";
+                let is_refused = body["pushKey"] == "rejected-recipient-test-key";
                 cap.lock().unwrap().push(CapturedWake {
                     auth: headers
                         .get("authorization")
@@ -197,7 +202,11 @@ async fn register_push_gateway_and_client_enforce_i12_cutoff_home_privacy_and_41
                     raw_body: raw_body.to_vec(),
                     body,
                 });
-                if gone.load(Ordering::SeqCst) {
+                if is_refused {
+                    (StatusCode::BAD_REQUEST, Json(json!({})))
+                } else if is_flaky && attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (StatusCode::BAD_GATEWAY, Json(json!({})))
+                } else if gone.load(Ordering::SeqCst) {
                     (
                         StatusCode::GONE,
                         Json(json!({ "error": "PushTokenGone", "message": "APNs 410" })),
@@ -400,6 +409,92 @@ async fn register_push_gateway_and_client_enforce_i12_cutoff_home_privacy_and_41
             assert!(wakes[0].body["payload"].get(forbidden).is_none());
             assert!(wakes[1].body["payload"].get(forbidden).is_none());
         }
+    }
+
+    // A temporary refusal by the first device must neither suppress the second
+    // device nor repeat its successful delivery on the subsequent retry.
+    sqlx::query(
+        "INSERT INTO chat.push_gateway_bindings(user_did,device_id,gateway_url,app_id,push_key,\
+         key_id,auth_generation,signed_at,updated_at) \
+         VALUES($1,$2,$3,'blue.catbird.ios','flaky-recipient-test-key',$4,1,now(),now())",
+    )
+    .bind(&fixture.sender_did)
+    .bind(fixture.sender_device_id)
+    .bind(gw_url)
+    .bind(&fixture.sender_key_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = captured.lock().unwrap().len();
+    let delivered = client
+        .dispatch_for_local_recipients(
+            &pool,
+            &[
+                (fixture.sender_did.clone(), fixture.sender_device_id),
+                (fixture.recipient_did.clone(), fixture.recipient_device_id),
+            ],
+            PushWakeDispatch {
+                wake_kind: PushWakeKind::ControlTransition,
+                conversation_id: fixture.conversation_id,
+                generation: 1,
+                seq: 4,
+                epoch: 2,
+                ciphertext: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(delivered, 2);
+    assert_eq!(flaky_attempts.load(Ordering::SeqCst), 2);
+    {
+        let wakes = captured.lock().unwrap();
+        let calls = &wakes[before..];
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|w| w.body["pushKey"] == push_key)
+                .count(),
+            1
+        );
+        assert_eq!(
+            calls.last().unwrap().body["pushKey"],
+            "flaky-recipient-test-key"
+        );
+    }
+
+    sqlx::query("UPDATE chat.push_gateway_bindings SET push_key='rejected-recipient-test-key' WHERE user_did=$1 AND device_id=$2")
+        .bind(&fixture.sender_did)
+        .bind(fixture.sender_device_id)
+        .execute(&pool)
+        .await.unwrap();
+    let before = captured.lock().unwrap().len();
+    let result = client
+        .dispatch_for_local_recipients(
+            &pool,
+            &[
+                (fixture.sender_did.clone(), fixture.sender_device_id),
+                (fixture.recipient_did.clone(), fixture.recipient_device_id),
+            ],
+            PushWakeDispatch {
+                wake_kind: PushWakeKind::ControlTransition,
+                conversation_id: fixture.conversation_id,
+                generation: 1,
+                seq: 5,
+                epoch: 2,
+                ciphertext: None,
+            },
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(catbird_server::push_gateway::client::PushDispatchError::Rejected(_))
+    ));
+    {
+        let wakes = captured.lock().unwrap();
+        let calls = &wakes[before..];
+        assert_eq!(calls.len(), 2, "permanent refusals must not be retried");
+        assert!(calls.iter().any(|w| w.body["pushKey"] == push_key));
     }
 
     // 4. Trigger 410 Gone from Push Gateway -> binding is immediately pruned from chat.push_gateway_bindings!

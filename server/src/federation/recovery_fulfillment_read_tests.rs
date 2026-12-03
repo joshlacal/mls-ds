@@ -90,7 +90,15 @@ async fn restored_leafless_device_reads_only_its_pending_fulfillment_on_its_home
             format!("conversationId={cid}&actorDeviceId={id}&afterSeq={after}&limit={limit}");
         http::send(
             router.clone(),
-            http::unsigned_get_request(&reader(id), "blue.catbird.chat.getEntries", &query),
+            http::signed_get_request(
+                &reader(id),
+                // `member_device` enrolled each device with the key of its seed.
+                &ed25519_dalek::SigningKey::from_bytes(
+                    &[if id == target { 0x2a } else { 0x2b }; 32],
+                ),
+                "blue.catbird.chat.getEntries",
+                &query,
+            ),
         )
     };
     let (status, page) = read(target, 4, 1).await;

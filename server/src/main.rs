@@ -559,7 +559,9 @@ fn merge_application_routers(
         .layer(axum::middleware::from_fn(
             middleware::logging::log_headers_middleware,
         ))
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(|request: &axum::extract::Request| {
+            tracing::debug_span!("request", method = %request.method(), path = %request.uri().path())
+        }))
 }
 
 #[tokio::main]
@@ -1569,6 +1571,56 @@ mod tests {
         ] {
             assert_eq!(policy.total_timeout(path), Duration::from_secs(3), "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn http_trace_omits_query_values_from_emitted_json() {
+        #[derive(Clone)]
+        struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = Capture(output.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || capture.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        // With a single registered dispatcher, tracing decides whether a new
+        // callsite is enabled from the registering thread alone, so a concurrent
+        // test without a subscriber would cache these callsites as disabled.
+        // A second live dispatcher makes it ask every registered one.
+        let _all_dispatchers = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::callsite::rebuild_interest_cache();
+        let app = merge_application_routers(
+            Router::new().route("/trace-check", get(|| async { StatusCode::NO_CONTENT })),
+            Router::new(),
+            lazy_test_pool(),
+            IngressBodyPolicy::from_env(),
+        );
+        let response = app
+            .oneshot(
+                Request::get("/trace-check?ticket=private-test-marker")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("/trace-check"));
+        assert!(logs.contains("started processing request"));
+        assert!(!logs.contains("private-test-marker"));
     }
 
     #[tokio::test]

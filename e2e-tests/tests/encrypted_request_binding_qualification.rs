@@ -31,6 +31,70 @@ use uuid::Uuid;
 #[path = "support/live_direct_request.rs"]
 mod live_direct_request;
 
+/// Sibling devices can share their account service-auth key. Each read proof
+/// must still verify under the key belonging to the device named in its query.
+#[tokio::test]
+async fn fixture_reads_sign_the_canonical_query_with_each_devices_mls_key() -> anyhow::Result<()> {
+    use axum::{http::HeaderMap, routing::get, Json, Router};
+    use catbird_mls::client::chat_wire::{CHAT_READ_HEADER, CHAT_READ_SIG_HEADER};
+    use ed25519_dalek::{Signature, VerifyingKey};
+
+    const NSID: &str = "blue.catbird.chat.getEntries";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let app = Router::new().route(
+        &format!("/xrpc/{NSID}"),
+        get(|headers: HeaderMap| async move {
+            Json(json!([
+                headers.get(CHAT_READ_HEADER).and_then(|v| v.to_str().ok()),
+                headers
+                    .get(CHAT_READ_SIG_HEADER)
+                    .and_then(|v| v.to_str().ok())
+            ]))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let device = ServiceIdentity::new("did:web:fixture.example".into());
+    let mut sibling = device.clone();
+    sibling.device_id = Uuid::new_v4();
+    let first = MlsEngine::new("read-claim-first-device")?;
+    let second = MlsEngine::new("read-claim-second-device")?;
+    let parties = [(&device, &first), (&sibling, &second)];
+    let mut public_keys = Vec::new();
+    for (party, engine) in parties {
+        let identity = format!("{}#{}", party.did, party.device_id);
+        engine.create_key_package(&identity)?;
+        public_keys.push(engine.identity_public_key(&identity)?);
+        party.bind_read_signer(engine, &identity)?;
+    }
+    assert_ne!(public_keys[0], public_keys[1]);
+    for (party, engine) in parties {
+        let query = [("cursor".to_owned(), "a+b c".to_owned())];
+        let (status, body) = party.get(&client, &base, NSID, &query).await?;
+        assert!(status.is_success());
+        let [claim, signature]: [String; 2] = serde_json::from_slice(&body)?;
+        let claim_bytes = URL_SAFE_NO_PAD.decode(claim)?;
+        let decoded: Value = serde_json::from_slice(&claim_bytes)?;
+        assert_eq!(decoded["did"], party.did);
+        assert_eq!(decoded["deviceId"], party.device_id.to_string());
+        assert_eq!(decoded["nsid"], NSID);
+        assert_eq!(
+            decoded["query"],
+            format!("actorDeviceId={}&cursor=a%2Bb+c", party.device_id)
+        );
+        let public = engine.identity_public_key(&format!("{}#{}", party.did, party.device_id))?;
+        let public = VerifyingKey::from_bytes(public.as_slice().try_into()?)?;
+        let transcript = [b"CATBIRD-CHAT-READ\0".as_slice(), &claim_bytes].concat();
+        public.verify_strict(
+            &transcript,
+            &Signature::from_slice(&URL_SAFE_NO_PAD.decode(signature)?)?,
+        )?;
+    }
+    server.abort();
+    Ok(())
+}
+
 /// Compare exact retained authority and crypto rows without logging their bytes.
 fn durable_graph(f: &live_direct_request::PublishedRequestFixture) -> anyhow::Result<Vec<u8>> {
     validate_request_test_database_url(std::env::var("REQUEST_TEST_DATABASE_URL").ok().as_deref())?;

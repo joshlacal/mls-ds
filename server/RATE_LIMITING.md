@@ -7,7 +7,7 @@
 `rate_limit_middleware` charges every request to its client IP.
 
 - `RATE_LIMIT_IP_PER_MINUTE` (default 300) is the refill rate. `IP_RATE_BURST` (default: the larger of that value and 60) is the bucket size.
-- The client IP is the TCP peer address. Only when the peer is inside `TRUSTED_PROXY_CIDRS` does the server read `CF-Connecting-IP`, then the right-most untrusted `X-Forwarded-For` hop, then `X-Real-IP`. The default trusted ranges are loopback and private: `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `::1/128` and `fc00::/7`.
+- The client IP is the TCP peer address. Only when the peer is inside `TRUSTED_PROXY_CIDRS` does the server read `CF-Connecting-IP`, then the right-most untrusted `X-Forwarded-For` hop, then `X-Real-IP`. An unset or empty list trusts no proxies. Configure only the ingress addresses you operate and have them strip client-supplied forwarding headers before adding their own.
 - The response body is `{"error":"RateLimitExceeded", ...}`.
 - `RATE_LIMIT_IP_MAX_KEYS` (100,000) and `RATE_LIMIT_BUCKET_TTL_SECONDS` (600) bound the bucket cache.
 

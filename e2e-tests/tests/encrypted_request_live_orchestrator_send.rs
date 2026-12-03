@@ -67,11 +67,13 @@ async fn live_orchestrator_send_accepts_the_presented_echo_of_its_signed_request
     engine.create_key_package(&identity)?;
     let public = engine.identity_public_key(&identity)?;
     seed_service_device(&alice, &public)?;
+    alice.bind_read_signer(&engine, &identity)?;
     // A second real device so the send has an addressed recipient leaf.
     let bob_engine = MlsEngine::new("f37-bob")?;
     let bob_identity = format!("{}#{}", bob.did, bob.device_id);
     let (bob_package, _) = bob_engine.create_key_package(&bob_identity)?;
     seed_service_device(&bob, &bob_engine.identity_public_key(&bob_identity)?)?;
+    bob.bind_read_signer(&bob_engine, &bob_identity)?;
     // Authorized device keys come from the live device directory.
     let directory_key = |owner: &ServiceIdentity, key: Vec<u8>| {
         let (client, base, alice) = (client.clone(), server.base_url.clone(), alice.clone());

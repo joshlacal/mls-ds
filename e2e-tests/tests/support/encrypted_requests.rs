@@ -29,7 +29,7 @@ use std::{
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{LazyLock, Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
 };
 
 use anyhow::{bail, Context, Result};
@@ -38,8 +38,10 @@ use base64::{
     Engine as _,
 };
 use catbird_mls::chat_v2::transcript::direct_request::{self as protocol, DirectRequestKind};
+use catbird_mls::client::chat_wire;
 use catbird_mls::orchestrator::direct_request_bootstrap::DirectRequestBootstrap;
 use mls_e2e_tests::mls_engine::MlsEngine;
+use openmls_basic_credential::SignatureKeyPair;
 use p256::{
     ecdsa::{signature::Signer as _, Signature, SigningKey},
     pkcs8::{EncodePrivateKey, LineEnding},
@@ -304,7 +306,7 @@ pub async fn connect_guarded_request_database(max_connections: u32) -> Result<Da
         "request database is not loopback: {server_address:?}"
     );
 
-    install_or_validate_reviewed_baseline()?;
+    install_or_validate_reviewed_baseline_at(request_database_url())?;
     install_auth_replay_prerequisite()?;
     install_service_auth_prerequisite()?;
     let ledger: Vec<InstalledMigration> = serde_json::from_str(&psql_query(
@@ -349,7 +351,7 @@ fn install_auth_replay_prerequisite() -> Result<()> {
         auth_replay.version
     ))?;
     if installed.trim() == "f" {
-        apply_migration(&auth_replay)?;
+        apply_migration(request_database_url(), &auth_replay)?;
     } else {
         psql_exec(AUTH_JTI_MIGRATION)?;
     }
@@ -425,22 +427,36 @@ struct InstalledMigration {
     checksum: String,
 }
 
-fn install_or_validate_reviewed_baseline() -> Result<()> {
+/// Install the reviewed request schema on a dedicated loopback fixture database.
+pub fn install_reviewed_dedicated_baseline(db_url: &str) -> Result<()> {
+    anyhow::ensure!(
+        dedicated_request_database_name(db_url).is_some(),
+        "request schema installation requires a dedicated fixture database"
+    );
+    install_or_validate_reviewed_baseline_at(db_url)
+}
+
+fn install_or_validate_reviewed_baseline_at(db_url: &str) -> Result<()> {
+    validate_request_test_database_url(Some(db_url))?;
     assert_current_migration_frontier(std::path::Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../server/migrations"
     )));
     validate_reviewed_baseline_source()?;
     validate_reviewed_request_sources()?;
-    let ledger_exists = psql_query(
+    let ledger_exists = psql_query_at(
+        db_url,
         "SELECT CASE WHEN to_regclass('public._sqlx_migrations') IS NULL THEN '0' ELSE '1' END",
     )? == "1\n";
     let installed_versions = if ledger_exists {
-        psql_query("SELECT version::text FROM public._sqlx_migrations ORDER BY version")?
-            .lines()
-            .map(str::parse::<i64>)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .context("parse installed migration versions")?
+        psql_query_at(
+            db_url,
+            "SELECT version::text FROM public._sqlx_migrations ORDER BY version",
+        )?
+        .lines()
+        .map(str::parse::<i64>)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("parse installed migration versions")?
     } else {
         Vec::new()
     };
@@ -448,15 +464,15 @@ fn install_or_validate_reviewed_baseline() -> Result<()> {
         bail!("encrypted-request database contains a partial reviewed baseline")
     }
     if installed_versions.is_empty() {
-        psql_exec(
+        psql_exec_at(db_url,
             "CREATE TABLE IF NOT EXISTS public._sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL, installed_on TIMESTAMPTZ NOT NULL DEFAULT now(), success BOOLEAN NOT NULL, checksum BYTEA NOT NULL, execution_time BIGINT NOT NULL)",
         )?;
         for migration in reviewed_baseline() {
-            apply_migration(&migration)?;
+            apply_migration(db_url, &migration)?;
         }
     }
 
-    psql_exec(FEDERATION_CACHE_SCHEMA)?;
+    psql_exec_at(db_url, FEDERATION_CACHE_SCHEMA)?;
     for migration in reviewed_prerequisites() {
         anyhow::ensure!(
             hex::encode(Sha384::digest(migration.sql.as_bytes())) == migration.reviewed_sha384,
@@ -464,10 +480,10 @@ fn install_or_validate_reviewed_baseline() -> Result<()> {
             migration.filename
         );
         if !installed_versions.contains(&migration.version) {
-            apply_migration(&migration)?;
+            apply_migration(db_url, &migration)?;
         }
     }
-    let inventory_gc_contract = psql_query(
+    let inventory_gc_contract = psql_query_at(db_url,
         "SELECT (position('device_inventory_items' in immutable.prosrc)>0 AND position('session_replication_role' in immutable.prosrc)=0)::text||E'\\t'||(count(gc.oid)=2 AND bool_and(position('session_replication_role' in gc.prosrc)=0))::text FROM pg_proc immutable JOIN pg_namespace immutable_ns ON immutable_ns.oid=immutable.pronamespace LEFT JOIN pg_proc gc ON gc.pronamespace=immutable.pronamespace AND gc.proname IN ('gc_expired_inventory_sessions','gc_expired_device_inventory_sessions') WHERE immutable_ns.nspname='chat' AND immutable.proname='enforce_immutable_identity' GROUP BY immutable.prosrc",
     )?;
     anyhow::ensure!(
@@ -476,23 +492,27 @@ fn install_or_validate_reviewed_baseline() -> Result<()> {
     );
     for migration in reviewed_request_migrations() {
         if !installed_versions.contains(&migration.version) {
-            apply_migration(&migration)?;
+            apply_migration(db_url, &migration)?;
         }
     }
     Ok(())
 }
 
-fn apply_migration(migration: &BaselineMigration) -> Result<()> {
+fn apply_migration(db_url: &str, migration: &BaselineMigration) -> Result<()> {
     let checksum = hex::encode(Sha384::digest(migration.sql.as_bytes()));
     let escaped_description = migration.description.replace('\'', "''");
     let script = format!(
         "BEGIN; SELECT pg_advisory_xact_lock(20260919); SET LOCAL chat.operation_claim_activation_approved = 'handlers-and-legacy-apis-sealed'; {}\nINSERT INTO public._sqlx_migrations(version,description,success,checksum,execution_time) VALUES({},'{}',TRUE,decode('{}','hex'),0); COMMIT;",
         migration.sql, migration.version, escaped_description, checksum
     );
-    psql_exec(&script).with_context(|| format!("apply {}", migration.filename))
+    psql_exec_at(db_url, &script).with_context(|| format!("apply {}", migration.filename))
 }
 
 pub fn psql_query(sql: &str) -> Result<String> {
+    psql_query_at(request_database_url(), sql)
+}
+
+fn psql_query_at(db_url: &str, sql: &str) -> Result<String> {
     let output = Command::new("psql")
         .args([
             "-X",
@@ -503,7 +523,7 @@ pub fn psql_query(sql: &str) -> Result<String> {
             "-F",
             "\t",
             "-d",
-            request_database_url(),
+            db_url,
             "-c",
             sql,
         ])
@@ -518,17 +538,12 @@ pub fn psql_query(sql: &str) -> Result<String> {
 }
 
 fn psql_exec(sql: &str) -> Result<()> {
+    psql_exec_at(request_database_url(), sql)
+}
+
+fn psql_exec_at(db_url: &str, sql: &str) -> Result<()> {
     let output = Command::new("psql")
-        .args([
-            "-X",
-            "-v",
-            "ON_ERROR_STOP=1",
-            "-q",
-            "-d",
-            request_database_url(),
-            "-c",
-            sql,
-        ])
+        .args(["-X", "-v", "ON_ERROR_STOP=1", "-q", "-d", db_url, "-c", sql])
         .output()
         .context("launch psql mutation for encrypted-request harness")?;
     anyhow::ensure!(
@@ -854,6 +869,7 @@ pub struct ServiceIdentity {
     pub did: String,
     pub device_id: Uuid,
     jwt_key: SigningKey,
+    read_signers: Arc<Mutex<HashMap<(String, Uuid), SignatureKeyPair>>>,
     pub jwt_jwk: Value,
     audience: String,
 }
@@ -871,9 +887,63 @@ impl ServiceIdentity {
             did,
             device_id: Uuid::new_v4(),
             jwt_key,
+            read_signers: Arc::default(),
             jwt_jwk,
             audience: "did:web:chat.catbird.blue#atproto_mls".to_owned(),
         }
+    }
+
+    /// Bind the same MLS key this synthetic device used to enroll. Multiple
+    /// devices may share an account JWT key, but their read signers stay distinct.
+    pub fn bind_read_signer(&self, engine: &MlsEngine, identity: &str) -> Result<()> {
+        self.bind_read_context(&engine.context(), identity)
+    }
+
+    pub fn bind_read_context(&self, ctx: &catbird_mls::MLSContext, identity: &str) -> Result<()> {
+        anyhow::ensure!(
+            identity == format!("{}#{}", self.did, self.device_id),
+            "fixture MLS identity differs from the read device"
+        );
+        let raw = ctx.export_identity_key(identity.to_owned())?;
+        let signer: SignatureKeyPair = serde_json::from_slice(&raw)?;
+        self.read_signers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("fixture read signer lock poisoned"))?
+            .insert((self.did.clone(), self.device_id), signer);
+        Ok(())
+    }
+
+    fn fixture_read_headers(
+        &self,
+        nsid: &str,
+        raw_query: Option<&str>,
+    ) -> Result<Vec<(String, String)>> {
+        let signers = self
+            .read_signers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("fixture read signer lock poisoned"))?;
+        let Some(signer) = signers.get(&(self.did.clone(), self.device_id)) else {
+            // Unenrolled fixture identities can still exercise the server's rejection.
+            return Ok(Vec::new());
+        };
+        let pairs: Vec<_> =
+            url::form_urlencoded::parse(raw_query.unwrap_or_default().as_bytes()).collect();
+        let pairs: Vec<_> = pairs
+            .iter()
+            .map(|(k, v)| (k.as_ref(), v.as_ref()))
+            .collect();
+        let canonical = chat_wire::canonical_query_string(&pairs);
+        Ok(chat_wire::build_chat_read_headers(
+            nsid,
+            &canonical,
+            &self.did,
+            &self.device_id.to_string(),
+            signer,
+            monotonic_utc_now().timestamp_millis(),
+        )?
+        .into_iter()
+        .map(|header| (header.name, header.value))
+        .collect())
     }
 
     pub fn with_audience(mut self, audience: &str) -> Self {
@@ -965,15 +1035,21 @@ impl ServiceIdentity {
         );
         let mut query = vec![("actorDeviceId".to_owned(), self.device_id.to_string())];
         query.extend_from_slice(parameters);
-        let response = client
-            .get(format!("{base_url}/xrpc/{nsid}"))
-            .bearer_auth(self.jwt(nsid, true))
-            .query(&query)
-            .send()
-            .await
-            .context("shipping authenticated read")?;
-        let status = response.status();
-        Ok((status, response.bytes().await?.to_vec()))
+        let query = chat_wire::canonical_query_string(
+            &query
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        self.forward_exact_service_request(
+            client,
+            base_url,
+            reqwest::Method::GET,
+            nsid,
+            Some(&query),
+            None,
+        )
+        .await
     }
 
     /// Forward one exact client-produced XRPC body/query through the normal
@@ -988,6 +1064,35 @@ impl ServiceIdentity {
         nsid: &str,
         encoded_query: Option<&str>,
         body: Option<&[u8]>,
+    ) -> Result<(StatusCode, Vec<u8>)> {
+        let headers = if method == reqwest::Method::GET {
+            self.fixture_read_headers(nsid, encoded_query)?
+        } else {
+            Vec::new()
+        };
+        self.forward_exact_service_request_with_headers(
+            client,
+            base_url,
+            method,
+            nsid,
+            encoded_query,
+            body,
+            &headers,
+        )
+        .await
+    }
+
+    /// Authenticate the gateway hop and preserve the originating client's read
+    /// proof. A missing or partial proof is left for the delivery service to reject.
+    pub async fn forward_exact_service_request_with_headers(
+        &self,
+        client: &reqwest::Client,
+        base_url: &str,
+        method: reqwest::Method,
+        nsid: &str,
+        encoded_query: Option<&str>,
+        body: Option<&[u8]>,
+        headers: &[(String, String)],
     ) -> Result<(StatusCode, Vec<u8>)> {
         let suffix = nsid
             .strip_prefix("blue.catbird.chat.")
@@ -1018,6 +1123,13 @@ impl ServiceIdentity {
         let mut request = client
             .request(method, url)
             .bearer_auth(self.jwt(nsid, true));
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case(chat_wire::CHAT_READ_HEADER)
+                || name.eq_ignore_ascii_case(chat_wire::CHAT_READ_SIG_HEADER)
+            {
+                request = request.header(name.as_str(), value.as_str());
+            }
+        }
         if let Some(body) = body {
             request = request
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -1040,21 +1152,17 @@ impl ServiceIdentity {
         key_id: &str,
     ) -> Result<(StatusCode, Vec<u8>)> {
         const NSID: &str = "blue.catbird.chat.getDeviceKey";
-        let response = client
-            .get(format!("{base_url}/xrpc/{NSID}"))
-            .bearer_auth(self.jwt(NSID, true))
-            .query(&[
-                ("actorDeviceId", self.device_id.to_string()),
-                ("ownerDid", owner_did.to_owned()),
-                ("deviceId", device_id.to_string()),
-                ("keyId", key_id.to_owned()),
-            ])
-            .send()
-            .await
-            .context("shipping router device-key request")?;
-        let status = response.status();
-        let bytes = response.bytes().await?.to_vec();
-        Ok((status, bytes))
+        self.get(
+            client,
+            base_url,
+            NSID,
+            &[
+                ("ownerDid".to_owned(), owner_did.to_owned()),
+                ("deviceId".to_owned(), device_id.to_string()),
+                ("keyId".to_owned(), key_id.to_owned()),
+            ],
+        )
+        .await
     }
 }
 

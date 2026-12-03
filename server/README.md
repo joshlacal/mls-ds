@@ -31,7 +31,7 @@ cargo run
 
 ### Client: `blue.catbird.chat.*`
 
-Clients call only their home DS. Calls authenticate with an ATProto service-auth JWT for `{SERVICE_DID}#atproto_mls`: at most 60 s lifetime, exact `lxm`, unique `jti`. The `subscribeEvents` WebSocket instead presents a one-use ticket from `getSubscriptionTicket`. Mutations carry the device's signed request. With `CHAT_REQUIRE_SIGNED_READS`, GET reads must carry device-signed read headers too.
+Clients call only their home DS. Calls authenticate with an ATProto service-auth JWT for `{SERVICE_DID}#atproto_mls`: at most 60 s lifetime, exact `lxm`, unique `jti`. The `subscribeEvents` WebSocket instead presents a one-use ticket from `getSubscriptionTicket`. Mutations carry the device's signed request. Device-scoped chat GETs also require the enrolled device’s Ed25519 signature over the endpoint, canonical query, account DID, device ID and issuance time.
 
 Enabling chat cutover **or federation** requires a valid service signer: federation requires `SIGNING_KEY_PEM`, while chat additionally requires `RECEIPT_ISSUANCE_MODE=issue` with valid `RECEIPT_SIGNING_KEY_PEM`, `RECEIPT_VERIFICATION_METHOD`, and `RECEIPT_DID_DOCUMENT_JSON`, with the two signing keys distinct. Startup refuses either enabled mode without its signer. A signer-enabled server rejects an application send without `archiveCommitment` before sequencing it, so every accepted application entry has its I13 receipt. Runtime constructors stay signer-optional only for tests and historical-migration fixtures.
 

@@ -393,8 +393,12 @@ class FederationComposeTests(unittest.TestCase):
                 self.assertIn(f"      POSTGRES_DB: {database}\n", service.group(1))
                 self.assertIn(f'      - "127.0.0.1:{port}:5432"\n', service.group(1))
                 self.assertIn(f'"cluster_name=catbird-federation-{home}"', service.group(1))
-                self.assertIn(f"      DATABASE_URL: postgresql://catbird:catbird_dev_password@postgres-{home}:5432/"
-                              f"{database}\n", self.compose)
+                self.assertIn(f"      - {home}_pgsocket:/var/run/postgresql\n", service.group(1))
+                app = re.search(rf"^  {home}:\n((?:    .*\n)+)", self.compose, re.M)
+                self.assertIsNotNone(app)
+                self.assertIn(f"      - {home}_pgsocket:/var/run/postgresql:ro\n", app.group(1))
+                self.assertIn("      DATABASE_URL: postgresql://catbird:catbird_dev_password@%2Fvar%2Frun%2Fpostgresql/"
+                              f"{database}\n", app.group(1))
                 self.assertIn(f"    {port}) cluster=catbird-federation-{home} ;;\n", reset)
 
     def test_each_home_uses_its_fixture_identity_and_is_the_others_peer(self):
@@ -554,6 +558,7 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
                 "03-nest-push-clean-slate-wipe.sql",
                 "04-assert-pq0010-post-cutover.sql",
                 "05-apply-invite-link-migrations.sql",
+                "06-apply-security-hardening-migrations.sql",
             ],
         )
         for sql_file in sql_files:
@@ -624,10 +629,48 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             for path in (SERVER / "migrations").glob("*.sql")
             if path.name.split("_", 1)[0] > "20261201000001"
         )
-        self.assertEqual(newer, applied_here)
+        # Later migrations get their own hand-run step; together the steps
+        # must cover every migration newer than the pq0010 one.
+        self.assertEqual(newer, applied_here + list(self.HARDENING_MIGRATIONS.values()))
         # 04 pins 159 migrations, so the runner must finish before this step.
         self.assertNotIn("05-apply-invite-link-migrations", self.runner_py.read_text())
         self.assertNotIn("05-apply-invite-link-migrations", self.runner_sh.read_text())
+
+    HARDENING_MIGRATIONS = {
+        "20261203000001": "20261203000001_space_grants.sql",
+        "20261203000002": "20261203000002_chat_device_origin.sql",
+        "20261203000003": "20261203000003_push_recipient_settlement.sql",
+    }
+
+    def test_security_hardening_migration_step_pins_real_checksums_and_stays_out_of_the_runner(self):
+        name = "06-apply-security-hardening-migrations.sql"
+        step = (self.cutover_dir / name).read_text()
+        # The step starts from the state step 05 leaves, verified by checksum.
+        previous = SERVER / "migrations" / "20261202000003_preserve_invite_delivery_receipts.sql"
+        self.assertIn(hashlib.sha384(previous.read_bytes()).hexdigest(), step)
+        self.assertIn("161 AND v_max_version = 20261202000003", step)
+        self.assertIn("164 AND v_max_version = 20261203000003", step)
+        includes = []
+        for version, migration in self.HARDENING_MIGRATIONS.items():
+            # sqlx records the SHA-384 of the migration file's bytes.
+            checksum = hashlib.sha384((SERVER / "migrations" / migration).read_bytes()).hexdigest()
+            self.assertIn(checksum, step, migration)
+            self.assertIn(version, step, migration)
+            include = "\\ir ../../server/migrations/" + migration
+            self.assertIn(include, step)
+            includes.append(step.index(include))
+            # sqlx derives the description from the file name.
+            description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
+            self.assertIn(f"'{description}'", step)
+        self.assertEqual(includes, sorted(includes), "migrations must be applied in version order")
+        # Every migration on disk is covered by step 00, 05 or 06, so the
+        # newest one here is the newest the delivery service can require.
+        newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
+        self.assertEqual(newest, list(self.HARDENING_MIGRATIONS.values())[-1])
+        # The backfill disables two triggers; the step must prove they are back.
+        self.assertIn("tgenabled = 'D'", step)
+        self.assertNotIn("06-apply-security-hardening", self.runner_py.read_text())
+        self.assertNotIn("06-apply-security-hardening", self.runner_sh.read_text())
 
     def _run_cutover_with_stubs(
         self,

@@ -4902,26 +4902,31 @@ async fn http_get_devices_accepts_exact_device_and_rejects_did_device_and_jkt_dr
     assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
     assert_eq!(body["error"], "NotAuthorized");
 
+    let drift_device_id = Uuid::new_v4();
     let drift_query = format!(
         "?actorDeviceId={}&userDids={}",
-        Uuid::new_v4().hyphenated(),
+        drift_device_id.hyphenated(),
         device.did
     );
-    let (status, body) = http::send(
-        router.clone(),
-        http::unsigned_request_as(
-            &device,
-            "blue.catbird.chat.getDevices",
-            "GET",
-            &drift_query,
-            &device.did,
-            device.device_id,
-            &device.jkt,
-            &device.signing,
-            &device.jwk,
-        ),
-    )
-    .await;
+    let mut drift_request = http::unsigned_request_as(
+        &device,
+        "blue.catbird.chat.getDevices",
+        "GET",
+        &drift_query,
+        &device.did,
+        device.device_id,
+        &device.jkt,
+        &device.signing,
+        &device.jwk,
+    );
+    // A read claim for the unenrolled device id reaches the device lookup.
+    http::sign_read_request(
+        &mut drift_request,
+        &device.did,
+        drift_device_id,
+        &ed25519_dalek::SigningKey::from_bytes(&[0x5d; 32]),
+    );
+    let (status, body) = http::send(router.clone(), drift_request).await;
     assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
     assert_eq!(body["error"], "DeviceNotRegistered");
 }

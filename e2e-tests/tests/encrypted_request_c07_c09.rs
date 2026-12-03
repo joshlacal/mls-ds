@@ -100,8 +100,11 @@ async fn c07_live_router_recovery_pool_isolated_from_request_exhaustion() -> any
     let bob_public = bob_engine.identity_public_key(&bob_identity)?;
     let charlie_public = charlie_engine.identity_public_key(&charlie_identity)?;
     seed_service_device(&alice, &alice_public)?;
+    alice.bind_read_signer(&alice_engine, &alice_identity)?;
     seed_service_device(&bob, &bob_public)?;
+    bob.bind_read_signer(&bob_engine, &bob_identity)?;
     seed_service_device(&charlie, &charlie_public)?;
+    charlie.bind_read_signer(&charlie_engine, &charlie_identity)?;
 
     let bob_key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(&bob_public));
     let alice_key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(&alice_public));
@@ -388,6 +391,7 @@ async fn c07_live_router_unsigned_grant_rejects_before_publication() -> anyhow::
     let bob_public = bob_engine.identity_public_key(&bob_identity)?;
     let bob_key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(&bob_public));
     seed_service_device(&bob, &bob_public)?;
+    bob.bind_read_signer(&bob_engine, &bob_identity)?;
 
     let server = ShippingServerFixture::start(&https)?;
     let client = reqwest::Client::builder().build()?;
