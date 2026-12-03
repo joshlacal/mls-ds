@@ -64,6 +64,8 @@ mod chat_protocol {
 
 #[path = "common/signing_domain_bodies.rs"]
 mod bodies;
+#[path = "common/invite_link_signing_vectors.rs"]
+mod invite_link_vectors;
 
 use std::{
     collections::BTreeSet,
@@ -98,10 +100,14 @@ const CANONICAL_SOURCE_LEXICON_REVISION: &str = "517014dc51bab44dc5e6db959269205
 const CANONICAL_SOURCE_CORPUS_REVISION: &str = "e3356fd4f3349de1d647e3558964d08449c03b13";
 const CANONICAL_SOURCE_LEXICON_SHA256: &str =
     "835474a7bfe8da271e7d0730108b54929b3c77b687240746105f19218b92a927";
-const CURRENT_SOURCE_LEXICON_REVISION: &str = "517014dc51bab44dc5e6db959269205ca1bf8612";
-const CURRENT_SOURCE_CORPUS_REVISION: &str = "e3356fd4f3349de1d647e3558964d08449c03b13";
+// The server mirror was synced to the invite-link lexicon. These are the
+// `mls-deploy.yml` sibling pins the mirror matches byte for byte:
+// PetrelCatbird d0de61f1 and catbird-atproto bfaa1533. The frozen
+// eleven-case fixture and its CANONICAL_* pins above are unchanged.
+const CURRENT_SOURCE_LEXICON_REVISION: &str = "d0de61f1abf1b15defb09b9d6312c978ba345a7f";
+const CURRENT_SOURCE_CORPUS_REVISION: &str = "bfaa1533cb8dcc60ee0e6fa983cdc83457e3e97f";
 const CURRENT_SOURCE_LEXICON_SHA256: &str =
-    "835474a7bfe8da271e7d0730108b54929b3c77b687240746105f19218b92a927";
+    "5468775fb3f8afdf9bc1de565e25b0150d3b2c4c04eb7890cd03d7a77904ae55";
 
 /// A fixed, test-only Ed25519 seed. It is not the RFC 8032 seed the existing
 /// `signedMutator` vector uses, so a case cross-wired between the two fixtures
@@ -199,7 +205,10 @@ fn frozen_wrapper(body_name: &str) -> (Value, Vec<u8>, [u8; 32]) {
 
 /// The body names with no control entry, derived rather than transcribed: every
 /// signed-mutation kind that is not also a control-entry kind and is not the
-/// blob-deletion case the existing fixture already pins.
+/// blob-deletion case the existing fixture already pins. The invite-link and
+/// join-request kinds are excluded as a family: all six are pinned by the
+/// sibling fixture in `common/invite_link_signing_vectors.rs`, so this
+/// fixture keeps its eleven cases byte for byte.
 fn unpinned_body_names() -> Vec<&'static str> {
     let control: BTreeSet<&'static str> = ControlEntryKind::ALL
         .into_iter()
@@ -208,7 +217,9 @@ fn unpinned_body_names() -> Vec<&'static str> {
     SignedMutationKind::ALL
         .into_iter()
         .filter(|kind| {
-            *kind != SignedMutationKind::BlobDeletion && !control.contains(kind.body_name())
+            *kind != SignedMutationKind::BlobDeletion
+                && !invite_link_vectors::is_invite_link_kind(*kind)
+                && !control.contains(kind.body_name())
         })
         .map(SignedMutationKind::body_name)
         .collect()
@@ -487,7 +498,9 @@ fn every_signing_domain_now_has_a_server_vector() {
     // The accounting the vendoring clients rely on: fourteen domains were
     // already pinned by `mls_chat_contract_vectors.json`, these eleven are the
     // non-control active mutations (including `deviceApprovalBody`), and two
-    // direct-request control domains have independent vectors. Together they are
+    // direct-request control domains have independent vectors. The six
+    // invite-link and join-request domains (four of them control domains) are
+    // pinned by `mls_chat_invite_link_signing_vectors.json`. Together they are
     // the whole enum. Keep the expected set explicit so adding an enum arm or
     // silently dropping a fixture fails here.
     let expected = BTreeSet::from([
@@ -518,6 +531,12 @@ fn every_signing_domain_now_has_a_server_vector() {
         "welcomeRejectionBody",
         "directRequestPublicationBody",
         "directRequestAcceptanceBody",
+        "inviteLinkCreateBody",
+        "inviteLinkRevokeBody",
+        "inviteLinkRedemptionBody",
+        "joinRequestApproveBody",
+        "joinRequestRejectBody",
+        "joinRequestWithdrawBody",
     ]);
     let enum_kinds: BTreeSet<&'static str> = SignedMutationKind::ALL
         .into_iter()
@@ -530,10 +549,20 @@ fn every_signing_domain_now_has_a_server_vector() {
         .map(|kind| kind.signed_kind().body_name())
         .collect();
     let unpinned = unpinned_body_names();
-    assert_eq!(control.len(), 15);
+    // Fifteen control domains before invite links, plus the four invite-link
+    // control domains. The two join-request kinds with no control entry are
+    // the remaining two of the six the invite-link fixture pins.
+    assert_eq!(control.len(), 19);
     assert_eq!(unpinned.len(), 11);
+    let invite_link = invite_link_vectors::invite_link_fixture_body_names();
+    assert_eq!(invite_link.len(), 6);
+    let invite_link_without_control = invite_link
+        .iter()
+        .filter(|name| !control.contains(name.as_str()))
+        .count();
+    assert_eq!(invite_link_without_control, 2);
     assert_eq!(
-        control.len() + 1 + unpinned.len(),
+        control.len() + 1 + unpinned.len() + invite_link_without_control,
         SignedMutationKind::ALL.len()
     );
     assert_eq!(
@@ -569,6 +598,11 @@ fn every_signing_domain_now_has_a_server_vector() {
         );
     }
     fixture_kinds.extend(direct_request_fixture_body_names());
+    assert!(
+        fixture_kinds.is_disjoint(&invite_link),
+        "no invite-link domain may be pinned by two fixtures"
+    );
+    fixture_kinds.extend(invite_link);
     assert_eq!(
         fixture_kinds,
         expected.iter().map(|name| (*name).to_owned()).collect(),

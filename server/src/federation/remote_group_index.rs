@@ -753,7 +753,7 @@ mod tests {
     #[ignore = "requires a disposable PostgreSQL test instance"]
     async fn direct_membership_updates_respect_sequencer_order(pool: DbPool) {
         let conversation = Uuid::new_v4();
-        let sequencer = "did:web:sequencer.example";
+        let sequencer = "did:web:sequencer.example.com";
         let other_sequencer = "did:web:other.example";
         let first_entry = Uuid::new_v4();
         let removed_entry = Uuid::new_v4();
