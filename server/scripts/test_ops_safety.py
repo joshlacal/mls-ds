@@ -589,10 +589,11 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             self.assertIn(include, commit_branch, name)
             self.assertLess(commit_branch.index(include), commit_branch.index("COMMIT;"), name)
 
-        # Swan serves Space deletion as a simplespace procedure only.
+        # Swan serves Space deletion as com.atproto.space.deleteSpace; com.atproto.simplespace.*
+        # is a retired 404 guard (Swan SwanHTTP.swift registerUnknownPermissionedEndpointGuards).
         purge = self.purge_py.read_text()
-        self.assertIn('DELETE_SPACE_NSID = "com.atproto.simplespace.deleteSpace"', purge)
-        self.assertNotIn("/xrpc/com.atproto.space.deleteSpace", purge)
+        self.assertIn('DELETE_SPACE_NSID = "com.atproto.space.deleteSpace"', purge)
+        self.assertNotIn('"com.atproto.simplespace.', purge)
 
         # Audit Gaps 1-3 in 01-mlsds-clean-slate-wipe.sql
         mls_sql = (self.cutover_dir / "01-mlsds-clean-slate-wipe.sql").read_text()
@@ -1144,10 +1145,11 @@ sys.exit(0 if st == "active" else 3)
             self.assertIn("does not match --did", cp_bad.stderr)
             self.assertEqual(server_state["requests"], [("GET", "/auth/session")])
 
-            # 2. Direct PDS fallback (/auth/session -> 404 -> getSession -> 200) + authority guard:
-            #    Targets only the authenticated account's authority views and mailbox keys.
+            # 2. Authority guard with a nest session: targets only the authenticated account's
+            #    authority views and mailbox keys. (The password-session path is covered by
+            #    PurgeHelperSessionRoutingTests.)
             server_state["requests"].clear()
-            server_state["session_mode"] = "pds"
+            server_state["session_mode"] = "nest"
             env_ok = {**base_test_env, "TEST_BEARER": "tok-test"}
             cp_ok = subprocess.run(
                 [
@@ -1333,6 +1335,429 @@ sys.exit(0 if st == "active" else 3)
         with mock.patch.dict(os.environ, {}, clear=True):
             explicit_address = "postgresql://localhost/catbird_mls?hostaddr=192.0.2.10"
             self.assertEqual(mod.PgTarget("mls", "catbird_mls", explicit_address)._base_env()["PGSSLMODE"], "verify-full")
+
+
+PURGE_TEST_DID = "did:plc:testuser000001"
+PURGE_PROD_DID = "did:plc:produser999999"
+PURGE_CIRCLE = "blue.catbird.circle"
+PURGE_MAILBOX = "blue.catbird.labyrinth.mailbox"
+PURGE_CONVERSATION = "blue.catbird.labyrinth.conversation"
+
+
+class _SwanAndNestMock:
+    """In-process stand-ins for nest and a Swan PDS, modelled on their authorization code.
+
+    nest (`role="nest"`):
+      * `/auth/session` answers for a nest session bearer (nest `handlers/atproto.rs::get_session`).
+      * `com.atproto.space.*` is forwarded with the session's OAuth grant, so Swan's listing fence
+        applies: a listing is allowed only when a granted space type covers `spaceType` and its
+        authority covers `spaceDid`; an absent filter is `*`, which only a `*` grant covers
+        (Swan `ScopePermissions.allowsSpaceListing`). Refusal is `401 Unauthorized`.
+      * `deleteSpace` needs `manage=delete` on the type and the session DID as authority.
+      * `deleteRecord` on `blue.catbird.labyrinth.mailboxKeys` is `403 Forbidden`
+        (nest `validate_create_only_repo_mutation`).
+    Swan PDS (`role="pds"`), password session bearer:
+      * no `/auth/session` route (404); `com.atproto.server.getSession` answers.
+      * `listSpaces` refuses a password session with `401 Unauthorized` (hardened, no open interop).
+      * `deleteSpace` maps a legacy session to `400 SpaceNotFound` (`requireLifecycleAuthority`).
+      * `deleteRecord` on mailboxKeys succeeds.
+    Both: `com.atproto.simplespace.*` is `404 permissioned_endpoint_unavailable`.
+    """
+
+    def __init__(self, role, *, page_size=None):
+        import http.server
+        import threading
+        import urllib.parse
+
+        self.role = role
+        self.page_size = page_size
+        self.requests = []
+        # space uri -> authority DID; only the authority sees spaceRev.
+        self.spaces = {
+            f"at-space://{PURGE_TEST_DID}/{PURGE_CIRCLE}/3ktestcircle": PURGE_TEST_DID,
+            f"at-space://{PURGE_TEST_DID}/{PURGE_CIRCLE}/3ktestcircle2": PURGE_TEST_DID,
+            f"at-space://{PURGE_TEST_DID}/{PURGE_MAILBOX}/self": PURGE_TEST_DID,
+            f"at-space://{PURGE_PROD_DID}/{PURGE_CIRCLE}/3kprodcircle": PURGE_PROD_DID,
+            f"at:space/did:web:chat.catbird.blue/{PURGE_CONVERSATION}/conv-1": "did:web:chat.catbird.blue",
+            f"at:space/{PURGE_TEST_DID}/app.bulleted.space/self": PURGE_TEST_DID,
+        }
+        # Spaces the test account can see but does not own (member views).
+        self.member_views = {
+            f"at-space://{PURGE_PROD_DID}/{PURGE_CIRCLE}/3kprodcircle",
+            f"at:space/did:web:chat.catbird.blue/{PURGE_CONVERSATION}/conv-1",
+        }
+        self.records = {
+            PURGE_TEST_DID: ["000000000001", "self"],
+            PURGE_PROD_DID: ["self"],
+        }
+        # token -> (did, {space_type: (authority_grant, can_manage_delete)})
+        full = {
+            PURGE_CIRCLE: ("*", True),
+            "blue.catbird.circle.encrypted": ("*", True),
+            PURGE_MAILBOX: ("self", True),
+            PURGE_CONVERSATION: ("*", False),
+        }
+        no_circle = {k: v for k, v in full.items() if not k.startswith(PURGE_CIRCLE)}
+        self.nest_sessions = {
+            "nest-test": (PURGE_TEST_DID, full),
+            "nest-test-nocircle": (PURGE_TEST_DID, no_circle),
+            "nest-prod": (PURGE_PROD_DID, full),
+        }
+        self.password_sessions = {"pw-test": PURGE_TEST_DID, "pw-prod": PURGE_PROD_DID}
+
+        mock = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                return
+
+            def _bearer(self):
+                hdr = self.headers.get("Authorization", "")
+                return hdr[len("Bearer ") :] if hdr.startswith("Bearer ") else None
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _record(self, method):
+                parsed = urllib.parse.urlparse(self.path)
+                query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                body = None
+                if method == "POST":
+                    length = int(self.headers.get("Content-Length") or 0)
+                    body = json.loads(self.rfile.read(length) or b"{}")
+                mock.requests.append((method, parsed.path, query, body))
+                return parsed.path, query, body
+
+            def do_GET(self):
+                path, query, _ = self._record("GET")
+                return mock._get(self, path, query)
+
+            def do_POST(self):
+                path, _, body = self._record("POST")
+                return mock._post(self, path, body)
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    # -- routing -----------------------------------------------------------------------------
+
+    def _nest_session(self, handler):
+        return self.nest_sessions.get(handler._bearer() or "") if self.role == "nest" else None
+
+    def _password_did(self, handler):
+        return self.password_sessions.get(handler._bearer() or "") if self.role == "pds" else None
+
+    def _get(self, h, path, query):
+        if path.startswith("/xrpc/com.atproto.simplespace."):
+            return h._send(404, {"error": "permissioned_endpoint_unavailable"})
+        if path == "/auth/session":
+            if self.role != "nest":
+                return h._send(404, {"error": "NotFound"})
+            session = self._nest_session(h)
+            if not session:
+                return h._send(401, {"error": "AuthenticationRequired"})
+            return h._send(200, {"did": session[0], "granted_scopes": sorted(session[1])})
+        if path == "/xrpc/com.atproto.server.getSession":
+            did = self._password_did(h)
+            return h._send(200, {"did": did}) if did else h._send(401, {"error": "AuthenticationRequired"})
+        if path == "/xrpc/com.atproto.space.listSpaces":
+            return self._list_spaces(h, query)
+        if path == "/xrpc/com.atproto.repo.listRecords":
+            repo = query.get("repo", [""])[0]
+            collection = query.get("collection", [""])[0]
+            rkeys = self.records.get(repo, []) if collection == "blue.catbird.labyrinth.mailboxKeys" else []
+            return h._send(200, {"records": [{"uri": f"at://{repo}/{collection}/{r}"} for r in rkeys]})
+        return h._send(404, {"error": "NotFound"})
+
+    def _list_spaces(self, h, query):
+        session = self._nest_session(h)
+        if session is None:
+            # A password session (or no session) never reaches an account OAuth grant.
+            return h._send(401, {"error": "Unauthorized"})
+        did, grants = session
+        space_type = query.get("spaceType", ["*"])[0]
+        authority = query.get("spaceDid", ["*"])[0]
+        grant = grants.get(space_type)
+        if grant is None:
+            return h._send(401, {"error": "Unauthorized"})
+        grant_authority = did if grant[0] == "self" else grant[0]
+        if not (grant_authority == "*" or (authority != "*" and grant_authority == authority)):
+            return h._send(401, {"error": "Unauthorized"})
+        rows = []
+        for uri in sorted(self.spaces):
+            auth = self.spaces[uri]
+            parts = uri.replace("at-space://", "").replace("at:space/", "").split("/")
+            if parts[1] != space_type or (authority != "*" and auth != authority):
+                continue
+            if auth != did and uri not in self.member_views:
+                continue
+            row = {"space": uri, "repoRev": "3lw6wr2k7xk2l"}
+            if auth == did:
+                row["spaceRev"] = "3lw6wr2k7xk2l"
+            rows.append(row)
+        cursor = query.get("cursor", [None])[0]
+        if cursor is not None:
+            rows = [r for r in rows if r["space"] > cursor]
+        out = {"spaces": rows}
+        if self.page_size and len(rows) > self.page_size:
+            out = {"spaces": rows[: self.page_size], "cursor": rows[self.page_size - 1]["space"]}
+        return h._send(200, out)
+
+    def _post(self, h, path, body):
+        if path.startswith("/xrpc/com.atproto.simplespace."):
+            return h._send(404, {"error": "permissioned_endpoint_unavailable"})
+        if path == "/xrpc/com.atproto.space.deleteSpace":
+            session = self._nest_session(h)
+            uri = (body or {}).get("space", "")
+            if session is None or self.spaces.get(uri) != session[0]:
+                return h._send(400, {"error": "SpaceNotFound"})
+            space_type = uri.replace("at-space://", "").replace("at:space/", "").split("/")[1]
+            grant = session[1].get(space_type)
+            if not grant or not grant[1]:
+                return h._send(400, {"error": "NotAuthorized"})
+            del self.spaces[uri]
+            return h._send(200, {})
+        if path == "/xrpc/com.atproto.repo.deleteRecord":
+            if (body or {}).get("collection") == "blue.catbird.labyrinth.mailboxKeys" and self.role == "nest":
+                return h._send(403, {"error": "Forbidden"})
+            did = self._password_did(h)
+            if did is None or body.get("repo") != did:
+                return h._send(401, {"error": "AuthenticationRequired"})
+            rkeys = self.records.get(did, [])
+            if body.get("rkey") in rkeys:
+                rkeys.remove(body["rkey"])
+            return h._send(200, {})
+        return h._send(404, {"error": "NotFound"})
+
+
+class PurgeHelperSessionRoutingTests(unittest.TestCase):
+    """The purge helper against mocks of nest and a Swan PDS. No network or real deletion."""
+
+    purge_py = REPO / "scripts" / "pq0010-cutover" / "purge_test_pds_spaces.py"
+
+    def setUp(self):
+        self.mocks = []
+
+    def tearDown(self):
+        for mock in self.mocks:
+            mock.close()
+
+    def _mock(self, role, **kwargs):
+        mock = _SwanAndNestMock(role, **kwargs)
+        self.mocks.append(mock)
+        return mock
+
+    def _run(self, mock, token, *args, allow=(PURGE_TEST_DID,), did=PURGE_TEST_DID):
+        import sys
+
+        env = {
+            **os.environ,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "NO_PROXY": "127.0.0.1,localhost",
+            "no_proxy": "127.0.0.1,localhost",
+        }
+        cmd = [sys.executable, "-B", str(self.purge_py)]
+        for d in allow:
+            cmd += ["--allow-did", d]
+        cmd += ["--did", did, "--nest-url", mock.url]
+        if token is not None:
+            env["PURGE_TEST_BEARER"] = token
+            cmd += ["--session-bearer-env", "PURGE_TEST_BEARER"]
+        cmd += list(args)
+        return subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=30)
+
+    def _writes(self, mock):
+        return [(m, p, b) for m, p, _q, b in mock.requests if m != "GET"]
+
+    def _list_queries(self, mock):
+        return [q for _m, p, q, _b in mock.requests if p == "/xrpc/com.atproto.space.listSpaces"]
+
+    def _assert_every_listing_is_filtered_to_self(self, mock, expected_types):
+        queries = self._list_queries(mock)
+        self.assertTrue(queries)
+        for q in queries:
+            self.assertEqual(q.get("spaceDid"), [PURGE_TEST_DID], q)
+            self.assertEqual(len(q.get("spaceType", [])), 1, q)
+            self.assertIn(q["spaceType"][0], expected_types)
+        self.assertEqual({q["spaceType"][0] for q in queries}, set(expected_types))
+
+    def test_nest_session_dry_run_lists_each_type_for_its_own_did_and_writes_nothing(self):
+        nest = self._mock("nest")
+        cp = self._run(nest, "nest-test", "--dry-run", "--targets", "spaces")
+        self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+        res = json.loads(cp.stdout)["xrpc_result"]
+        self.assertEqual(res["session_kind"], "nest")
+        self.assertEqual(
+            res["target_spaces_found"],
+            sorted([
+                f"at-space://{PURGE_TEST_DID}/{PURGE_CIRCLE}/3ktestcircle",
+                f"at-space://{PURGE_TEST_DID}/{PURGE_CIRCLE}/3ktestcircle2",
+                f"at-space://{PURGE_TEST_DID}/{PURGE_MAILBOX}/self",
+            ]),
+        )
+        self.assertEqual(res["mailbox_keys_rkeys_found"], [])
+        self.assertEqual(self._writes(nest), [])
+        self._assert_every_listing_is_filtered_to_self(
+            nest,
+            (PURGE_CIRCLE, "blue.catbird.circle.encrypted", PURGE_MAILBOX, PURGE_CONVERSATION),
+        )
+
+    def test_unfiltered_listing_is_what_swan_refuses(self):
+        # Guards the mock itself: the pre-fix helper's unfiltered listing is denied.
+        import urllib.request
+
+        nest = self._mock("nest")
+        req = urllib.request.Request(
+            f"{nest.url}/xrpc/com.atproto.space.listSpaces",
+            headers={"Authorization": "Bearer nest-test"},
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            opener.open(req, timeout=10)
+        self.assertEqual(ctx.exception.code, 401)
+
+    def test_nest_session_execute_deletes_only_own_spaces_via_space_delete_space(self):
+        nest = self._mock("nest", page_size=1)
+        cp = self._run(nest, "nest-test", "--execute", "--targets", "spaces")
+        self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+        res = json.loads(cp.stdout)["xrpc_result"]
+        own = sorted([
+            f"at-space://{PURGE_TEST_DID}/{PURGE_CIRCLE}/3ktestcircle",
+            f"at-space://{PURGE_TEST_DID}/{PURGE_CIRCLE}/3ktestcircle2",
+            f"at-space://{PURGE_TEST_DID}/{PURGE_MAILBOX}/self",
+        ])
+        self.assertEqual(res["deleted_spaces"], own)
+        self.assertEqual(res["deleted_mailbox_keys_rkeys"], [])
+        writes = self._writes(nest)
+        self.assertEqual(sorted(b["space"] for _m, _p, b in writes), own)
+        self.assertTrue(all(p == "/xrpc/com.atproto.space.deleteSpace" for _m, p, _b in writes))
+        # Everything not owned by the test account survives, as do its mailboxKeys records.
+        self.assertIn(f"at-space://{PURGE_PROD_DID}/{PURGE_CIRCLE}/3kprodcircle", nest.spaces)
+        self.assertIn(f"at:space/{PURGE_TEST_DID}/app.bulleted.space/self", nest.spaces)
+        self.assertEqual(nest.records[PURGE_TEST_DID], ["000000000001", "self"])
+        # Pagination kept the filters on every page (Swan rejects a cursor outside them).
+        paged = [q for q in self._list_queries(nest) if "cursor" in q]
+        self.assertTrue(paged)
+        for q in paged:
+            self.assertEqual(q["spaceDid"], [PURGE_TEST_DID])
+            self.assertTrue(q["cursor"][0].split("/")[-2] == q["spaceType"][0] or q["cursor"][0].endswith(q["spaceType"][0]))
+
+    def test_nest_session_without_a_types_scope_fails_before_writes_unless_narrowed(self):
+        nest = self._mock("nest")
+        cp = self._run(nest, "nest-test-nocircle", "--execute", "--targets", "spaces")
+        self.assertNotEqual(cp.returncode, 0)
+        self.assertIn("spaceType=blue.catbird.circle", cp.stderr)
+        self.assertIn("--space-type", cp.stderr)
+        self.assertEqual(self._writes(nest), [])
+
+        nest.requests.clear()
+        cp = self._run(
+            nest,
+            "nest-test-nocircle",
+            "--execute",
+            "--targets",
+            "spaces",
+            "--space-type",
+            PURGE_MAILBOX,
+        )
+        self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+        res = json.loads(cp.stdout)["xrpc_result"]
+        self.assertEqual(res["deleted_spaces"], [f"at-space://{PURGE_TEST_DID}/{PURGE_MAILBOX}/self"])
+        self._assert_every_listing_is_filtered_to_self(nest, (PURGE_MAILBOX,))
+        self.assertIn(f"at-space://{PURGE_TEST_DID}/{PURGE_CIRCLE}/3ktestcircle", nest.spaces)
+
+    def test_password_session_at_the_pds_deletes_mailbox_keys_without_listing_spaces(self):
+        pds = self._mock("pds")
+        cp = self._run(pds, "pw-test", "--dry-run", "--targets", "mailbox-keys")
+        self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+        res = json.loads(cp.stdout)["xrpc_result"]
+        self.assertEqual(res["session_kind"], "pds-password")
+        self.assertEqual(res["mailbox_keys_rkeys_found"], ["000000000001", "self"])
+        self.assertEqual(self._writes(pds), [])
+
+        pds.requests.clear()
+        cp = self._run(pds, "pw-test", "--execute", "--targets", "mailbox-keys")
+        self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+        res = json.loads(cp.stdout)["xrpc_result"]
+        self.assertEqual(res["deleted_mailbox_keys_rkeys"], ["000000000001", "self"])
+        self.assertEqual(res["deleted_spaces"], [])
+        self.assertEqual(self._list_queries(pds), [])
+        writes = self._writes(pds)
+        self.assertEqual(
+            [(p, b["repo"], b["collection"], b["rkey"]) for _m, p, b in writes],
+            [
+                ("/xrpc/com.atproto.repo.deleteRecord", PURGE_TEST_DID, "blue.catbird.labyrinth.mailboxKeys", "000000000001"),
+                ("/xrpc/com.atproto.repo.deleteRecord", PURGE_TEST_DID, "blue.catbird.labyrinth.mailboxKeys", "self"),
+            ],
+        )
+        self.assertEqual(pds.records[PURGE_TEST_DID], [])
+        self.assertEqual(pds.records[PURGE_PROD_DID], ["self"])
+        self.assertEqual(len(pds.spaces), 6)
+
+    def test_refuses_combinations_the_services_reject_before_any_write(self):
+        nest = self._mock("nest")
+        pds = self._mock("pds")
+
+        # No --targets with --execute: argparse refuses before any request.
+        cp = self._run(nest, "nest-test", "--execute")
+        self.assertEqual(cp.returncode, 2)
+        self.assertIn("--targets", cp.stderr)
+        cp = self._run(nest, "nest-test", "--execute", "--targets", "both")
+        self.assertEqual(cp.returncode, 2)
+        self.assertEqual(nest.requests, [])
+
+        # Spaces with a password session at the PDS: only the identity check runs.
+        cp = self._run(pds, "pw-test", "--execute", "--targets", "spaces")
+        self.assertNotEqual(cp.returncode, 0)
+        self.assertIn("nest session", cp.stderr)
+        self.assertEqual(
+            [p for _m, p, _q, _b in pds.requests],
+            ["/auth/session", "/xrpc/com.atproto.server.getSession"],
+        )
+
+        # mailboxKeys with a nest session: nest would answer 403, so stop before writing.
+        nest.requests.clear()
+        cp = self._run(nest, "nest-test", "--execute", "--targets", "mailbox-keys")
+        self.assertNotEqual(cp.returncode, 0)
+        self.assertIn("nest refuses deleteRecord", cp.stderr)
+        self.assertEqual([p for _m, p, _q, _b in nest.requests], ["/auth/session"])
+
+        # Spaces need a bearer at all.
+        cp = self._run(nest, None, "--dry-run", "--targets", "spaces")
+        self.assertEqual(cp.returncode, 2)
+
+        # A bearer for another account still fails the identity check first.
+        nest.requests.clear()
+        cp = self._run(nest, "nest-prod", "--execute", "--targets", "spaces")
+        self.assertNotEqual(cp.returncode, 0)
+        self.assertIn("does not match --did", cp.stderr)
+        self.assertEqual([p for _m, p, _q, _b in nest.requests], ["/auth/session"])
+
+        # Not one write reached either mock, and simplespace was never called.
+        for mock in (nest, pds):
+            self.assertEqual(self._writes(mock), [])
+            self.assertFalse(any("simplespace" in p for _m, p, _q, _b in mock.requests))
+        self.assertEqual(len(nest.spaces), 6)
+        self.assertEqual(pds.records[PURGE_TEST_DID], ["000000000001", "self"])
+
+    def test_dry_run_with_a_password_session_reports_the_space_denial_read_only(self):
+        pds = self._mock("pds")
+        cp = self._run(pds, "pw-test", "--dry-run")
+        self.assertNotEqual(cp.returncode, 0)
+        self.assertIn("HTTP 401", cp.stderr)
+        self.assertIn("--targets mailbox-keys", cp.stderr)
+        self.assertTrue(all(m == "GET" for m, _p, _q, _b in pds.requests))
 
 
 if __name__ == "__main__":

@@ -55,8 +55,15 @@ sudo ./scripts/pq0010-cutover/run-pq0010-cutover.sh \
 
 # 3. Clear test accounts' Swan / PDS Circle & Labyrinth Spaces + mailboxKeys before restarting circle-appview
 #    (purge_test_pds_spaces.py --execute; see its --help for the per-account session bearer).
-#    The bearer must be an OAuth session with the Space scopes: Swan refuses password
-#    (createSession) sessions at every Space endpoint, so those can only delete mailboxKeys records.
+#    Each account takes two runs, because no single session can delete both:
+#      --targets spaces        a Catbird nest session bearer, --nest-url https://api.catbird.blue.
+#                              Swan lists Spaces per type for the session's own DID under its
+#                              space: scopes and deletes with com.atproto.space.deleteSpace, which
+#                              needs manage=delete on that type. Narrow with --space-type when the
+#                              session lacks a type's scope.
+#      --targets mailbox-keys  a password (createSession) access token, --nest-url set to the
+#                              account's PDS. nest refuses deleteRecord on mailboxKeys, and Swan
+#                              refuses password sessions at Space listing and deletion.
 
 # 4. Apply the invite-link migrations (159 -> 161). Only after step 2 wrote cutover-receipt.json,
 #    with catbird-mls-server.service still stopped. Preflight first, then commit:
