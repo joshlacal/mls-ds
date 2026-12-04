@@ -54,6 +54,11 @@ MAILBOX_KEYS_COLLECTION = "blue.catbird.labyrinth.mailboxKeys"
 # The exact Space types listed. Swan's listing fence needs a grant that covers the requested
 # type and authority, so every listing names one of these and the verified account DID.
 LISTABLE_SPACE_TYPES = TARGET_SPACE_TYPES + TARGET_SPACE_PREFIXES
+# Conversation Spaces cannot be deleted with the Labyrinth conversation scope (it has no `manage`),
+# so a real run that included them would stop at the first one and leave the mailbox Space unpurged.
+# They are skipped unless --include-conversation-spaces is passed.
+CONVERSATION_SPACE_TYPE = "blue.catbird.labyrinth.conversation"
+DEFAULT_SPACE_TYPES = tuple(t for t in LISTABLE_SPACE_TYPES if t != CONVERSATION_SPACE_TYPE)
 SESSION_NEST = "nest"
 SESSION_PDS_PASSWORD = "pds-password"
 
@@ -367,7 +372,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         dest="space_types",
         choices=LISTABLE_SPACE_TYPES,
-        help="Limit Space listing and deletion to these Catbird Space types (repeatable; default all).",
+        help=(
+            "Limit Space listing and deletion to these Catbird Space types (repeatable; default all "
+            "except conversation Spaces)."
+        ),
+    )
+    p.add_argument(
+        "--include-conversation-spaces",
+        action="store_true",
+        help=(
+            "Also list and delete blue.catbird.labyrinth.conversation Spaces. Off by default: the "
+            "conversation scope has no manage, so deleting one fails and would stop the run."
+        ),
     )
     return p
 
@@ -416,7 +432,16 @@ def main(argv: Optional[list[str]] = None) -> int:
             parser.error("--space-type applies only to Space targets")
         want_spaces = targets_mode in ("spaces", "both")
         want_mailbox_keys = targets_mode in ("mailbox-keys", "both")
-        space_types = tuple(dict.fromkeys(args.space_types)) if args.space_types else LISTABLE_SPACE_TYPES
+        if args.include_conversation_spaces and targets_mode == "mailbox-keys":
+            parser.error("--include-conversation-spaces applies only to Space targets")
+        if CONVERSATION_SPACE_TYPE in (args.space_types or ()) and not args.include_conversation_spaces:
+            parser.error(f"--space-type {CONVERSATION_SPACE_TYPE} also needs --include-conversation-spaces")
+        if args.space_types:
+            space_types = tuple(dict.fromkeys(args.space_types))
+        elif args.include_conversation_spaces:
+            space_types = LISTABLE_SPACE_TYPES
+        else:
+            space_types = DEFAULT_SPACE_TYPES
         base_url = validate_xrpc_base_url(args.nest_url, has_bearer=bool(bearer))
 
         verified_bearer_did: Optional[str] = None

@@ -1610,8 +1610,37 @@ class PurgeHelperSessionRoutingTests(unittest.TestCase):
         self.assertEqual(self._writes(nest), [])
         self._assert_every_listing_is_filtered_to_self(
             nest,
-            (PURGE_CIRCLE, "blue.catbird.circle.encrypted", PURGE_MAILBOX, PURGE_CONVERSATION),
+            (PURGE_CIRCLE, "blue.catbird.circle.encrypted", PURGE_MAILBOX),
         )
+
+    def test_conversation_spaces_are_skipped_by_default_and_mailbox_is_still_purged(self):
+        nest = self._mock("nest")
+        own_conv = f"at-space://{PURGE_TEST_DID}/{PURGE_CONVERSATION}/own-conv"
+        nest.spaces[own_conv] = PURGE_TEST_DID
+        cp = self._run(nest, "nest-test", "--execute", "--targets", "spaces")
+        self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+        res = json.loads(cp.stdout)["xrpc_result"]
+        self.assertNotIn(PURGE_CONVERSATION, res["space_types_listed"])
+        self.assertIn(f"at-space://{PURGE_TEST_DID}/{PURGE_MAILBOX}/self", res["deleted_spaces"])
+        self.assertNotIn(own_conv, res["deleted_spaces"])
+        self.assertIn(own_conv, nest.spaces)
+        self.assertNotIn(f"at-space://{PURGE_TEST_DID}/{PURGE_MAILBOX}/self", nest.spaces)
+        self.assertTrue(all(q["spaceType"][0] != PURGE_CONVERSATION for q in self._list_queries(nest)))
+
+    def test_include_conversation_spaces_flag_lists_them(self):
+        nest = self._mock("nest")
+        own_conv = f"at-space://{PURGE_TEST_DID}/{PURGE_CONVERSATION}/own-conv"
+        nest.spaces[own_conv] = PURGE_TEST_DID
+        cp = self._run(nest, "nest-test", "--dry-run", "--targets", "spaces", "--include-conversation-spaces")
+        self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+        res = json.loads(cp.stdout)["xrpc_result"]
+        self.assertIn(PURGE_CONVERSATION, res["space_types_listed"])
+        self.assertIn(own_conv, res["target_spaces_found"])
+        self.assertEqual(self._writes(nest), [])
+        # Explicit --space-type for conversation Spaces needs the flag too.
+        cp = self._run(nest, "nest-test", "--dry-run", "--targets", "spaces", "--space-type", PURGE_CONVERSATION)
+        self.assertNotEqual(cp.returncode, 0)
+        self.assertIn("--include-conversation-spaces", cp.stderr)
 
     def test_unfiltered_listing_is_what_swan_refuses(self):
         # Guards the mock itself: the pre-fix helper's unfiltered listing is denied.

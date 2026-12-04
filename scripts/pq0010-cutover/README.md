@@ -61,6 +61,9 @@ sudo ./scripts/pq0010-cutover/run-pq0010-cutover.sh \
 #                              space: scopes and deletes with com.atproto.space.deleteSpace, which
 #                              needs manage=delete on that type. Narrow with --space-type when the
 #                              session lacks a type's scope.
+#                              Conversation Spaces are skipped (the conversation scope has no
+#                              manage, so deleting one fails and would stop the run before the
+#                              mailbox Space); --include-conversation-spaces opts them in.
 #      --targets mailbox-keys  a password (createSession) access token, --nest-url set to the
 #                              account's PDS. nest refuses deleteRecord on mailboxKeys, and Swan
 #                              refuses password sessions at Space listing and deletion.
