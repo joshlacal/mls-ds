@@ -10,6 +10,11 @@ in `blue.catbird.labyrinth.mailboxKeys`. This helper:
      and never logs out or invalidates any Catbird `nest` session.
   4. Reads optional authenticated session bearers strictly from `--session-bearer-env <VAR>`
      (never from command-line arguments) when `--execute` is passed.
+
+Space deletion needs an OAuth session with the Space scopes. A password session from
+`com.atproto.server.createSession` is refused at every Space endpoint by design (Swan answers
+`404 permissioned_endpoint_unavailable`), so such a session can delete only the
+`blue.catbird.labyrinth.mailboxKeys` repo records.
 """
 
 from __future__ import annotations
@@ -26,6 +31,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Optional
+
+# Space deletion is a simplespace procedure; `com.atproto.space.deleteSpace` is not served.
+DELETE_SPACE_NSID = "com.atproto.simplespace.deleteSpace"
 
 
 TARGET_SPACE_TYPES = (
@@ -359,7 +367,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     raise RuntimeError(f"Refusing to delete unauthorized or non-Catbird space {s_uri!r}")
                 st, body = http_json(
                     "POST",
-                    f"{base_url}/xrpc/com.atproto.space.deleteSpace",
+                    f"{base_url}/xrpc/{DELETE_SPACE_NSID}",
                     bearer=bearer,
                     payload={"space": s_uri},
                 )

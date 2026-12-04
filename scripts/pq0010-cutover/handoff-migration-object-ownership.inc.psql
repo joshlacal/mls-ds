@@ -1,0 +1,129 @@
+-- Hand objects created by a hand-applied migration to the application role.
+--
+-- Included (\ir) by the hand-run migration steps (05, 06) inside their commit
+-- transaction, after the migrations and their post-checks.
+--
+-- Why: sqlx applies migrations as the application role, so every object it
+-- creates is owned by that role. The hand-run steps are executed by an
+-- administrative role (the README invokes psql as the postgres superuser), so
+-- the tables, views and functions they create end up owned by that role
+-- instead, and the server then fails with 42501 "permission denied for table
+-- ..." the first time it touches them. The 2026-12-04 production cutover hit
+-- exactly this on chat.chat_invite_links and chat.chat_join_requests.
+--
+-- What: the application role is taken from the owner of
+-- public._sqlx_migrations (sqlx created it), never hardcoded. Every relation,
+-- routine, enum and domain that the current role owns inside a schema owned by
+-- the application role is reassigned to the application role. Extension
+-- members and column-owned sequences are skipped (the first belong to their
+-- extension, the second follow their table). Idempotent: when the script is
+-- run as the application role itself, or nothing is left to hand over, it
+-- changes nothing. It fails the transaction if anything is still owned by the
+-- current role afterwards.
+
+DO $handoff_ownership$
+DECLARE
+  v_app_role NAME;
+  v_me NAME := current_user;
+  v_changed INT := 0;
+  v_left INT;
+  r RECORD;
+BEGIN
+  SELECT o.rolname INTO STRICT v_app_role
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_catalog.pg_roles o ON o.oid = c.relowner
+   WHERE n.nspname = 'public' AND c.relname = '_sqlx_migrations';
+
+  IF v_app_role = v_me THEN
+    RAISE NOTICE 'ownership handoff: running as the application role %, nothing to do', v_app_role;
+    RETURN;
+  END IF;
+
+  FOR r IN
+    SELECT CASE c.relkind
+             WHEN 'v' THEN 'VIEW'
+             WHEN 'm' THEN 'MATERIALIZED VIEW'
+             WHEN 'S' THEN 'SEQUENCE'
+             WHEN 'f' THEN 'FOREIGN TABLE'
+             ELSE 'TABLE'
+           END AS kind,
+           c.oid::regclass::TEXT AS ident
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_catalog.pg_roles so ON so.oid = n.nspowner
+      JOIN pg_catalog.pg_roles o ON o.oid = c.relowner
+     WHERE so.rolname = v_app_role
+       AND o.rolname = v_me
+       AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+       AND NOT EXISTS (
+             SELECT 1 FROM pg_catalog.pg_depend d
+              WHERE d.classid = 'pg_catalog.pg_class'::regclass
+                AND d.objid = c.oid
+                AND (d.deptype = 'e' OR (c.relkind = 'S' AND d.deptype IN ('a', 'i'))))
+    UNION ALL
+    SELECT 'ROUTINE', p.oid::regprocedure::TEXT
+      FROM pg_catalog.pg_proc p
+      JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+      JOIN pg_catalog.pg_roles so ON so.oid = n.nspowner
+      JOIN pg_catalog.pg_roles o ON o.oid = p.proowner
+     WHERE so.rolname = v_app_role
+       AND o.rolname = v_me
+       AND NOT EXISTS (
+             SELECT 1 FROM pg_catalog.pg_depend d
+              WHERE d.classid = 'pg_catalog.pg_proc'::regclass
+                AND d.objid = p.oid
+                AND d.deptype = 'e')
+    UNION ALL
+    SELECT CASE t.typtype WHEN 'd' THEN 'DOMAIN' ELSE 'TYPE' END, t.oid::regtype::TEXT
+      FROM pg_catalog.pg_type t
+      JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
+      JOIN pg_catalog.pg_roles so ON so.oid = n.nspowner
+      JOIN pg_catalog.pg_roles o ON o.oid = t.typowner
+     WHERE so.rolname = v_app_role
+       AND o.rolname = v_me
+       AND t.typtype IN ('e', 'd')
+       AND NOT EXISTS (
+             SELECT 1 FROM pg_catalog.pg_depend d
+              WHERE d.classid = 'pg_catalog.pg_type'::regclass
+                AND d.objid = t.oid
+                AND d.deptype = 'e')
+     ORDER BY 1, 2
+  LOOP
+    EXECUTE format('ALTER %s %s OWNER TO %I', r.kind, r.ident, v_app_role);
+    v_changed := v_changed + 1;
+  END LOOP;
+
+  SELECT (SELECT count(*)
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_catalog.pg_roles so ON so.oid = n.nspowner
+            JOIN pg_catalog.pg_roles o ON o.oid = c.relowner
+           WHERE so.rolname = v_app_role
+             AND o.rolname = v_me
+             AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', 'i', 'I')
+             AND NOT EXISTS (
+                   SELECT 1 FROM pg_catalog.pg_depend d
+                    WHERE d.classid = 'pg_catalog.pg_class'::regclass
+                      AND d.objid = c.oid
+                      AND d.deptype = 'e'))
+       + (SELECT count(*)
+            FROM pg_catalog.pg_proc p
+            JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+            JOIN pg_catalog.pg_roles so ON so.oid = n.nspowner
+            JOIN pg_catalog.pg_roles o ON o.oid = p.proowner
+           WHERE so.rolname = v_app_role
+             AND o.rolname = v_me
+             AND NOT EXISTS (
+                   SELECT 1 FROM pg_catalog.pg_depend d
+                    WHERE d.classid = 'pg_catalog.pg_proc'::regclass
+                      AND d.objid = p.oid
+                      AND d.deptype = 'e'))
+    INTO v_left;
+  ASSERT v_left = 0,
+    format('%s object(s) in application schemas are still owned by %s after the ownership handoff',
+           v_left, v_me);
+
+  RAISE NOTICE 'ownership handoff: reassigned % object(s) from % to %', v_changed, v_me, v_app_role;
+END
+$handoff_ownership$;
