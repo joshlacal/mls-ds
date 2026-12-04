@@ -55,6 +55,8 @@ sudo ./scripts/pq0010-cutover/run-pq0010-cutover.sh \
 
 # 3. Clear test accounts' Swan / PDS Circle & Labyrinth Spaces + mailboxKeys before restarting circle-appview
 #    (purge_test_pds_spaces.py --execute; see its --help for the per-account session bearer).
+#    The bearer must be an OAuth session with the Space scopes: Swan refuses password
+#    (createSession) sessions at every Space endpoint, so those can only delete mailboxKeys records.
 
 # 4. Apply the invite-link migrations (159 -> 161). Only after step 2 wrote cutover-receipt.json,
 #    with catbird-mls-server.service still stopped. Preflight first, then commit:
@@ -73,6 +75,8 @@ sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -v pq0010_commi
 The pre-cutover `catbird_mls.dump` in the backup directory is still the rollback point for this step: restoring it (see below) returns the database to the 158-migration state.
 
 ### 5. Step 06: the security-hardening migrations
+
+Steps 05 and 06 run as `postgres`, not as the application role that sqlx migrates with. Both therefore end their commit transaction with `handoff-migration-object-ownership.inc.psql`, which reassigns every table, view, sequence, routine, enum and domain the running role owns in the application's schemas to the owner of `public._sqlx_migrations`, and fails the transaction if anything is left behind. Without it the server gets `42501 permission denied` on the new tables (this happened in the 2026-12-04 production cutover). Re-running a step that is already applied repeats the handoff, so it also repairs a database migrated by an older copy of these scripts.
 
 `06-apply-security-hardening-migrations.sql` is not part of the cutover itself. Run it only when an image that contains the authorization and transport hardening is about to be deployed, after step 05 has committed and with `catbird-mls-server.service` stopped. It applies `20261203000001_space_grants.sql`, `20261203000002_chat_device_origin.sql` and `20261203000003_push_recipient_settlement.sql` in one transaction and records their sqlx SHA-384 checksums, taking the database from 161 to 164 migrations. It accepts only those two states. Preflight first, then commit:
 

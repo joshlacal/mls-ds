@@ -201,6 +201,10 @@ BEGIN
 END
 $invite_mig_post$;
 
+-- The role running this script (postgres, per the README) now owns whatever the
+-- migrations created; hand it to the application role or the server gets 42501.
+\ir handoff-migration-object-ownership.inc.psql
+
 SELECT 'invite_link_migration_version' AS check_name, max(version)::TEXT AS check_value
   FROM public._sqlx_migrations
 UNION ALL

@@ -574,6 +574,26 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
                 self.assertIn("READ ONLY", text, sql_file.name)
                 self.assertNotIn("COMMIT;", text, sql_file.name)
 
+        # The hand-run migration steps run as an administrative role, so they must hand
+        # the objects they create to the application role (2026-12-04 cutover: 42501).
+        handoff = (self.cutover_dir / "handoff-migration-object-ownership.inc.psql").read_text()
+        self.assertIn("relname = '_sqlx_migrations'", handoff)
+        self.assertIn("OWNER TO %I", handoff)
+        self.assertNotIn("OWNER TO catbird", handoff)
+        self.assertIn("ASSERT v_left = 0", handoff)
+        for name in ("05-apply-invite-link-migrations.sql", "06-apply-security-hardening-migrations.sql"):
+            text = (self.cutover_dir / name).read_text()
+            include = r"\ir handoff-migration-object-ownership.inc.psql"
+            self.assertEqual(text.count(include), 1, name)
+            commit_branch = text.split(r"\if :pq0010_commit")[-1].split(r"\else")[0]
+            self.assertIn(include, commit_branch, name)
+            self.assertLess(commit_branch.index(include), commit_branch.index("COMMIT;"), name)
+
+        # Swan serves Space deletion as a simplespace procedure only.
+        purge = self.purge_py.read_text()
+        self.assertIn('DELETE_SPACE_NSID = "com.atproto.simplespace.deleteSpace"', purge)
+        self.assertNotIn("/xrpc/com.atproto.space.deleteSpace", purge)
+
         # Audit Gaps 1-3 in 01-mlsds-clean-slate-wipe.sql
         mls_sql = (self.cutover_dir / "01-mlsds-clean-slate-wipe.sql").read_text()
         preflight = mls_sql.split("$pq0010_mls_pre_guards$;", 1)[0]
