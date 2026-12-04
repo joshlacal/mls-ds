@@ -229,6 +229,12 @@ impl CorsConfig {
                 header::CONTENT_TYPE,
                 header::RETRY_AFTER,
                 HeaderName::from_static("dpop-nonce"),
+                // relaySpaceRead returns the proofs used to authenticate Space records.
+                HeaderName::from_static("atproto-space-commit"),
+                HeaderName::from_static("atproto-space-record"),
+                HeaderName::from_static("atproto-space-mac"),
+                HeaderName::from_static("signature-input"),
+                HeaderName::from_static("signature"),
             ])
             .max_age(Duration::from_secs(86_400))
     }

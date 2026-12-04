@@ -2432,8 +2432,17 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        assert!(expose_headers.contains("retry-after"));
-        assert!(expose_headers.contains("dpop-nonce"));
+        for required in [
+            "retry-after",
+            "dpop-nonce",
+            "atproto-space-commit",
+            "atproto-space-record",
+            "atproto-space-mac",
+            "signature-input",
+            "signature",
+        ] {
+            assert!(expose_headers.split(',').any(|h| h.trim() == required));
+        }
 
         let missing_route_error = app
             .oneshot(
