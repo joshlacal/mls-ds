@@ -2069,6 +2069,16 @@ pub(crate) async fn try_relay_labyrinth_directory(
     let Some(resolver) = resolver else {
         return Ok(None);
     };
+    // The caller's own directory is read here. The caller was admitted as a device
+    // enrolled on this home, and its own directory writes (`publishEpochHead`,
+    // `purgeMailbox`) are recorded here with no relay, so reading them back from
+    // anywhere else could not return what it just wrote. Skipping the live
+    // declaration lookup also matters for speed: it costs a round trip to the
+    // account's PDS, and setting up a backup reads the owner's directory dozens
+    // of times in a row. Another account's home is still resolved live.
+    if crate::identity::dids_equivalent(target_did, &admission.did) {
+        return Ok(None);
+    }
     let target = resolver
         .resolve_authoritative_ds(target_did)
         .await
@@ -2384,6 +2394,83 @@ async fn get_labyrinth_directory(
 mod labyrinth_relay_tests {
     use super::*;
     use crate::federation::errors::ResolutionFailureKind;
+
+    /// A resolver whose live-declaration hook counts every lookup and answers "this DS".
+    fn counting_resolver(
+        pool: &DbPool,
+        lookups: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> super::super::super::resolver::DsResolver {
+        const SELF_DS: &str = "did:web:home.ds.test";
+        super::super::super::resolver::DsResolver::new(
+            pool.clone(),
+            reqwest::Client::new(),
+            SELF_DS.into(),
+            "https://home.ds.test".into(),
+            None,
+            3600,
+        )
+        .with_user_did_resolver_hook(std::sync::Arc::new(move |_did| {
+            lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(Ok(super::super::super::resolver::DsEndpoint {
+                did: SELF_DS.into(),
+                endpoint: "https://home.ds.test".into(),
+                supported_cipher_suites: None,
+                federation_capabilities: None,
+            }))
+        }))
+    }
+
+    /// A device reading its own account's directory is answered from this home with
+    /// no live declaration lookup: that account's own directory writes are recorded
+    /// here without one. Another account's directory is still resolved live.
+    #[tokio::test]
+    async fn a_callers_own_directory_is_read_locally_without_a_declaration_lookup() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@127.0.0.1/unused")
+            .unwrap();
+        let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let resolver = counting_resolver(&pool, lookups.clone());
+        let admission = crate::labyrinth::auth::Admission {
+            did: "did:plc:ownerowneraaaaaaaaaaaaaa".into(),
+            device_id: uuid::Uuid::new_v4(),
+            caller_status: "active".into(),
+            instant: chrono::Utc::now(),
+            write: None,
+            read: None,
+        };
+        let count = || lookups.load(std::sync::atomic::Ordering::SeqCst);
+
+        let own = try_relay_labyrinth_directory(
+            &pool,
+            Some(&resolver),
+            &admission,
+            "did:plc:ownerowneraaaaaaaaaaaaaa",
+            "blue.catbird.labyrinth.getEpochHead",
+            Some("did=did%3Aplc%3Aownerowneraaaaaaaaaaaaaa"),
+        )
+        .await;
+        assert!(matches!(own, Ok(None)), "own directory is served locally");
+        assert_eq!(
+            count(),
+            0,
+            "no live declaration lookup for the caller's own DID"
+        );
+
+        let peer = try_relay_labyrinth_directory(
+            &pool,
+            Some(&resolver),
+            &admission,
+            "did:plc:peerpeerpeeraaaaaaaaaaaa",
+            "blue.catbird.labyrinth.getEpochHead",
+            Some("did=did%3Aplc%3Apeerpeerpeeraaaaaaaaaaaa"),
+        )
+        .await;
+        assert!(
+            matches!(peer, Ok(None)),
+            "the hook homes the peer on this DS"
+        );
+        assert_eq!(count(), 1, "another account's home is still resolved live");
+    }
 
     /// The status, error name and `Retry-After` a Labyrinth client receives.
     fn wire(error: crate::labyrinth::error::LabyrinthError) -> (u16, &'static str, Option<String>) {
