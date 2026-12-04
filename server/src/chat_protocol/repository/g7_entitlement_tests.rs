@@ -8769,6 +8769,14 @@ fn c1_2_close_tombstone_projects_and_state_view_refuses() {
 fn c1_2_pending_welcome_projects_complete_dto() {
     let source = c1_2_welcome_source("pending");
     let dto = welcome_view(&source).expect("pending Welcome projects");
+    let canonical = super::super::read_projection::canonical_inventory_welcome(&source)
+        .expect("pending Welcome inventory union encodes");
+    let item: chat_dto::get_pending_welcomes::OutputItems =
+        serde_json::from_slice(canonical.bytes()).expect("generated inventory union decodes");
+    assert_eq!(
+        item,
+        chat_dto::get_pending_welcomes::OutputItems::WelcomeView(Box::new(dto.clone()))
+    );
     assert_eq!(dto.welcome_id.as_str(), C1_2_WELCOME_ID);
     assert_eq!(dto.conversation_id.as_str(), C1_2_CONVERSATION_ID);
     assert_eq!(dto.transition_seq, 2);
