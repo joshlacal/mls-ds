@@ -944,6 +944,24 @@ fn write_canonical_string(out: &mut Vec<u8>, text: &str) {
     out.push(b'"');
 }
 
+/// Ordinary Welcomes are record-shaped in the schema, but the inventory serves them
+/// as members of a closed union. Retain the canonical union bytes on first materialization.
+pub(crate) fn canonical_inventory_welcome(
+    source: &RetainedWelcomeProjectionSource,
+) -> Result<CanonicalChatJsonV1, ProjectionError> {
+    use chat_dto::get_pending_welcomes::OutputItems;
+    let dto = OutputItems::WelcomeView(Box::new(welcome_view(source)?));
+    let union = LexRefUnion {
+        refs: vec!["#welcomeView".into()],
+        description: None,
+        closed: Some(true),
+    };
+    let normalize = |tree: &CanonValue| normalize_union(chat_defs_doc(), &union, tree, 0, "");
+    encode_canonical_dto(&dto, normalize, |bytes| {
+        check_petrel_round_trip(&dto, bytes)
+    })
+}
+
 /// Stored-byte validation: decode the canonical bytes with the
 /// duplicate-detecting parser, decode them against the exact generated
 /// definition (schema-aware normalization), re-encode with this encoder, and
@@ -951,13 +969,12 @@ fn write_canonical_string(out: &mut Vec<u8>, text: &str) {
 /// interface, so the "exact generated definition" decode is the schema-aware
 /// normalization of the same tree the encoder itself writes; a writer that
 /// emitted anything non-canonical or denormalized is caught here.
-fn stored_byte_validation(
-    doc: &LexiconDoc,
-    def_name: &str,
+fn validate_canonical_bytes(
     canonical: &[u8],
+    normalize: impl Fn(&CanonValue) -> Result<CanonValue, ProjectionError>,
 ) -> Result<(), ProjectionError> {
     let tree = parse_strict_canonical_json(canonical)?;
-    let normalized = normalize_def(doc, def_name, &tree, 0, "")?;
+    let normalized = normalize(&tree)?;
     let mut rewritten = Vec::with_capacity(canonical.len());
     write_canonical_value(&mut rewritten, &normalized);
     if rewritten != canonical {
@@ -996,22 +1013,29 @@ where
     T: Serialize + serde::de::DeserializeOwned + PartialEq,
 {
     encode_canonical_chat_json(dto, definition_id, |bytes| {
-        let decoded: T = serde_json::from_slice(bytes).map_err(|_| {
-            ProjectionError::new(
-                ProjectionErrorKind::SerializationFailed,
-                "",
-                "generated DTO round-trip failed",
-            )
-        })?;
-        if decoded != *dto {
-            return Err(ProjectionError::new(
-                ProjectionErrorKind::DuplicateKey,
-                "",
-                "generated extension collides with a declared field",
-            ));
-        }
-        Ok(())
+        check_petrel_round_trip(dto, bytes)
     })
+}
+
+fn check_petrel_round_trip<T: serde::de::DeserializeOwned + PartialEq>(
+    dto: &T,
+    bytes: &[u8],
+) -> Result<(), ProjectionError> {
+    let decoded: T = serde_json::from_slice(bytes).map_err(|_| {
+        ProjectionError::new(
+            ProjectionErrorKind::SerializationFailed,
+            "",
+            "generated DTO round-trip failed",
+        )
+    })?;
+    if decoded != *dto {
+        return Err(ProjectionError::new(
+            ProjectionErrorKind::DuplicateKey,
+            "",
+            "generated extension collides with a declared field",
+        ));
+    }
+    Ok(())
 }
 
 fn encode_canonical_chat_json<T: Serialize>(
@@ -1028,6 +1052,18 @@ fn encode_canonical_chat_json<T: Serialize>(
             "lexicon document namespace mismatch",
         ));
     }
+    encode_canonical_dto(
+        dto,
+        |tree| normalize_def(doc, def_name, tree, 0, ""),
+        check_dto,
+    )
+}
+
+fn encode_canonical_dto<T: Serialize>(
+    dto: &T,
+    normalize: impl Fn(&CanonValue) -> Result<CanonValue, ProjectionError>,
+    check_dto: impl FnOnce(&[u8]) -> Result<(), ProjectionError>,
+) -> Result<CanonicalChatJsonV1, ProjectionError> {
     let bytes = serde_json::to_vec(dto).map_err(|_| {
         ProjectionError::new(
             ProjectionErrorKind::SerializationFailed,
@@ -1044,10 +1080,10 @@ fn encode_canonical_chat_json<T: Serialize>(
     }
     let tree = parse_strict_canonical_json(&bytes)?;
     check_dto(&bytes)?;
-    let normalized = normalize_def(doc, def_name, &tree, 0, "")?;
+    let normalized = normalize(&tree)?;
     let mut canonical = Vec::with_capacity(bytes.len() + bytes.len() / 8);
     write_canonical_value(&mut canonical, &normalized);
-    stored_byte_validation(doc, def_name, &canonical)?;
+    validate_canonical_bytes(&canonical, normalize)?;
     let digest = Sha256::digest(&canonical);
     Ok(CanonicalChatJsonV1 {
         bytes: canonical,
@@ -3594,13 +3630,14 @@ mod tests {
         let doc = chat_defs_doc();
         let name = "conversationRemovalTombstone";
         let canonical = br#"{"conversationId":"123e4567-e89b-12d3-a456-426614174000","deviceId":"123e4567-e89b-12d3-a456-426614174001","membershipIntervalId":"123e4567-e89b-12d3-a456-426614174000","removedAt":"2026-07-30T12:00:00.000Z","terminalSeq":7,"userDid":"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"}"#;
-        assert!(stored_byte_validation(doc, name, canonical).is_ok());
+        let normalize = |tree: &CanonValue| normalize_def(doc, name, tree, 0, "");
+        assert!(validate_canonical_bytes(canonical, normalize).is_ok());
         // A key-order-different spelling of the same object parses and
         // normalizes, but its re-encode sorts the members and therefore
         // differs: stored bytes that are not already canonical must reject.
         let reordered = br#"{"userDid":"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa","terminalSeq":7,"removedAt":"2026-07-30T12:00:00.000Z","membershipIntervalId":"123e4567-e89b-12d3-a456-426614174000","deviceId":"123e4567-e89b-12d3-a456-426614174001","conversationId":"123e4567-e89b-12d3-a456-426614174000"}"#;
         assert_ne!(reordered, canonical);
-        let error = stored_byte_validation(doc, name, reordered).unwrap_err();
+        let error = validate_canonical_bytes(reordered, normalize).unwrap_err();
         assert_eq!(error.kind(), ProjectionErrorKind::StoredBytesNotCanonical);
     }
 

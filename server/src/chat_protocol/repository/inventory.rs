@@ -2040,13 +2040,8 @@ pub(crate) async fn create_inventory_session(
     for (ordinal, (welcome_id, source)) in welcome_sources.iter().enumerate() {
         let ordinal =
             i64::try_from(ordinal).map_err(|_| InventoryRepositoryError::InvalidMaterialization)?;
-        let dto = super::super::read_projection::welcome_view(source)
+        let canonical = super::super::read_projection::canonical_inventory_welcome(source)
             .map_err(InventoryRepositoryError::Projection)?;
-        let canonical = super::super::read_projection::encode_canonical_petrel_chat_json_v1(
-            &dto,
-            "blue.catbird.chat.defs#welcomeView",
-        )
-        .map_err(InventoryRepositoryError::Projection)?;
         let payload_sha256 = canonical.sha256();
         welcome_items.push((
             ordinal,
@@ -6754,13 +6749,8 @@ pub(crate) async fn pending_welcome_views_for_conversation(
     let conversation = conversation_id.to_string();
     let mut views = Vec::new();
     for (_, source) in retained_welcome_sources(transaction, user_did, device_id, None).await? {
-        let dto = super::super::read_projection::welcome_view(&source)
+        let canonical = super::super::read_projection::canonical_inventory_welcome(&source)
             .map_err(InventoryRepositoryError::Projection)?;
-        let canonical = super::super::read_projection::encode_canonical_petrel_chat_json_v1(
-            &dto,
-            "blue.catbird.chat.defs#welcomeView",
-        )
-        .map_err(InventoryRepositoryError::Projection)?;
         let view: serde_json::Value = serde_json::from_slice(canonical.bytes())
             .map_err(|_| InventoryRepositoryError::InvalidMaterialization)?;
         if view
