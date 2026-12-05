@@ -88,6 +88,9 @@ pub enum PushWakeKind {
     Welcome,
     GroupJoinFulfillmentNeeded,
     GroupJoinRequestPending,
+    /// A new device enrolled for the account and waits for approval. The wake's
+    /// `conversationId` carries the new device's id, not a conversation.
+    DeviceAdded,
 }
 
 impl PushWakeKind {
@@ -99,6 +102,7 @@ impl PushWakeKind {
             Self::Welcome => WakePayloadWakeKind::Welcome,
             Self::GroupJoinFulfillmentNeeded => WakePayloadWakeKind::GroupJoinFulfillmentNeeded,
             Self::GroupJoinRequestPending => WakePayloadWakeKind::GroupJoinRequestPending,
+            Self::DeviceAdded => WakePayloadWakeKind::DeviceAdded,
         }
     }
 }
@@ -673,6 +677,47 @@ pub async fn prepare_group_join_request_pending_wake(
             generation,
             seq,
             epoch,
+            ciphertext: None,
+        },
+    }))
+}
+
+/// Capture, inside the enrollment transaction, the account's other active
+/// devices that can be woken, so they can alert their owner that `device_id`
+/// enrolled and is waiting out the deny window. The new device is never woken.
+/// The wake reuses the conversation wake shape: `conversationId` is the new
+/// device's id, with generation `0`, seq `1` and epoch `0`.
+pub async fn prepare_device_added_wake(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_did: &str,
+    device_id: Uuid,
+) -> Result<Option<PreparedLocalWake>, sqlx::Error> {
+    let candidates: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT d.user_did, d.device_id \
+           FROM chat.devices d \
+           JOIN chat.push_gateway_bindings b \
+             ON b.user_did = d.user_did AND b.device_id = d.device_id \
+          WHERE d.user_did = $1 \
+            AND d.device_id <> $2 \
+            AND d.status = 'active' \
+            AND d.revoked_at IS NULL \
+          ORDER BY 1, 2",
+    )
+    .bind(user_did)
+    .bind(device_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(PreparedLocalWake {
+        candidates,
+        wake: PushWakeDispatch {
+            wake_kind: PushWakeKind::DeviceAdded,
+            conversation_id: device_id,
+            generation: 0,
+            seq: 1,
+            epoch: 0,
             ciphertext: None,
         },
     }))
