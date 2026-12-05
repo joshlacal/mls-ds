@@ -165,18 +165,133 @@ async fn serve(
     };
     let bytes = match (relayed, Uuid::parse_str(&parsed.actor_device_id)) {
         (Some(inventory), Ok(device_id)) => {
-            append_relayed_inventory_items(
-                pool,
-                &subject,
-                device_id,
-                inventory,
-                response.into_bytes(),
-            )
-            .await
+            let bytes = if inventory == RemoteInventory::Conversations {
+                annotate_last_seq(pool, &subject, device_id, response.into_bytes()).await
+            } else {
+                response.into_bytes()
+            };
+            append_relayed_inventory_items(pool, &subject, device_id, inventory, bytes).await
         }
         _ => response.into_bytes(),
     };
     Ok(context::json_ok(bytes))
+}
+
+/// `conversationInventoryState` item `$type` that may carry `lastSeq`.
+const CONVERSATION_INVENTORY_STATE: &str = "blue.catbird.chat.defs#conversationInventoryState";
+
+/// Decision D-perf-3 (chat-latency v1, lane F3): add the optional `lastSeq`
+/// hint (the conversation's latest allocated entry seq, `next_entry_seq - 1`)
+/// and `pendingLeafRecoveryCount` (open, unexpired leaf-recovery requests) to
+/// each `conversationInventoryState` item on a `getConversations` page, so a
+/// client can skip `getEntries` for conversations it is already caught up on
+/// and that have no recovery work. Both come from one statement (one snapshot)
+/// for the whole page (no N+1), read at or after the inventory snapshot, so
+/// `lastSeq` is never below the item's own state.
+///
+/// `lastSeq` is only attached where this DS is the sequencer (`NOT
+/// is_remote`, so the value is authoritative rather than a lagging mirror),
+/// the conversation is active, and the requesting device still holds an
+/// active leaf at read time (so a device removed after the inventory snapshot
+/// learns nothing new). Any failure leaves the page unchanged: an absent
+/// `lastSeq` means "fetch as before", never "nothing new".
+async fn annotate_last_seq(
+    pool: &DbPool,
+    user_did: &str,
+    device_id: Uuid,
+    response: Vec<u8>,
+) -> Vec<u8> {
+    let Ok(mut page) = serde_json::from_slice::<serde_json::Value>(&response) else {
+        return response;
+    };
+    let listed: Vec<Uuid> = page
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item.get("$type").and_then(serde_json::Value::as_str)
+                == Some(CONVERSATION_INVENTORY_STATE)
+        })
+        .filter_map(|item| {
+            item.pointer("/state/coordinates/conversationId")?
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+        })
+        .collect();
+    if listed.is_empty() {
+        return response;
+    }
+    let rows: Vec<(Uuid, i64, i64)> = match sqlx::query_as(
+        "SELECT c.conversation_id, c.next_entry_seq - 1, \
+                (SELECT count(*) FROM chat.leaf_recovery_requests r \
+                  WHERE r.conversation_id = c.conversation_id AND r.status = 'open' \
+                    AND r.expires_at > clock_timestamp()) \
+           FROM chat.conversations c \
+          WHERE c.conversation_id = ANY($1::uuid[]) AND NOT c.is_remote \
+            AND c.lifecycle = 'active' AND c.next_entry_seq >= 1 \
+            AND EXISTS(SELECT 1 FROM chat.member_devices md \
+                 WHERE md.conversation_id = c.conversation_id \
+                   AND md.user_did = $2 AND md.device_id = $3 AND md.active)",
+    )
+    .bind(&listed)
+    .bind(user_did)
+    .bind(device_id)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "getConversations lastSeq read failed; omitting hint");
+            return response;
+        }
+    };
+    if !apply_last_seq(&mut page, &rows) {
+        return response;
+    }
+    serde_json::to_vec(&page).unwrap_or(response)
+}
+
+/// Attach `lastSeq` to the matching `conversationInventoryState` items.
+/// Returns whether any item changed.
+fn apply_last_seq(page: &mut serde_json::Value, rows: &[(Uuid, i64, i64)]) -> bool {
+    let Some(items) = page
+        .get_mut("items")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return false;
+    };
+    let mut changed = false;
+    for item in items {
+        if item.get("$type").and_then(serde_json::Value::as_str)
+            != Some(CONVERSATION_INVENTORY_STATE)
+        {
+            continue;
+        }
+        let Some(id) = item
+            .pointer("/state/coordinates/conversationId")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|id| Uuid::parse_str(id).ok())
+        else {
+            continue;
+        };
+        if let Some((_, seq, pending)) = rows
+            .iter()
+            .find(|(row_id, seq, pending)| *row_id == id && *seq >= 0 && *pending >= 0)
+        {
+            if let Some(object) = item.as_object_mut() {
+                // Both or neither: clients skip getEntries only when both are
+                // present (lane D contract, t230).
+                object.insert("lastSeq".to_owned(), serde_json::Value::from(*seq));
+                object.insert(
+                    "pendingLeafRecoveryCount".to_owned(),
+                    serde_json::Value::from(*pending),
+                );
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 struct QueryParams {
@@ -361,6 +476,36 @@ fn map_repository_error(endpoint: ChatEndpoint, error: InventoryRepositoryError)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn last_seq_is_attached_only_to_matching_conversation_state_items() {
+        let a = uuid::Uuid::new_v4();
+        let b = uuid::Uuid::new_v4();
+        let mut page = serde_json::json!({
+            "items": [
+                {"$type": super::CONVERSATION_INVENTORY_STATE,
+                 "state": {"coordinates": {"conversationId": a.to_string()}}},
+                {"$type": super::CONVERSATION_INVENTORY_STATE,
+                 "state": {"coordinates": {"conversationId": b.to_string()}}},
+                {"$type": "blue.catbird.chat.defs#conversationRemovalTombstone",
+                 "state": {"coordinates": {"conversationId": a.to_string()}}}
+            ],
+            "hasMore": false
+        });
+        assert!(super::apply_last_seq(&mut page, &[(a, 41, 2)]));
+        assert_eq!(page["items"][0]["lastSeq"], 41);
+        assert_eq!(page["items"][0]["pendingLeafRecoveryCount"], 2);
+        assert!(
+            page["items"][1].get("lastSeq").is_none(),
+            "unauthorized/remote: absent"
+        );
+        assert!(
+            page["items"][2].get("lastSeq").is_none(),
+            "tombstones never carry it"
+        );
+        let mut untouched = serde_json::json!({"items": []});
+        assert!(!super::apply_last_seq(&mut untouched, &[(a, 1, 0)]));
+    }
+
     use super::*;
 
     const ACTOR: &str = "018f0c4e-7a2b-4b15-8c21-4e6ad3d6a901";
