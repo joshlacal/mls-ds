@@ -1607,6 +1607,74 @@ async fn production_hydrated_genuine_creation_round_trips_locked_aggregate() {
     assert_executor_db_absent(&maintenance_url, &db_name).await;
 }
 
+/// Lane F2 (chat-latency v1): the historical-evidence legs batch their
+/// `chat.entries` reads and a second hydration under a fresh head lock reuses
+/// verified evidence without re-verifying it, yielding the identical sealed
+/// aggregate (same graph digest, same roster).
+#[tokio::test]
+async fn repeated_hydration_batches_evidence_reads_and_reuses_verified_evidence() {
+    use super::core::historical_evidence_metrics::snapshot;
+    let (pool, guard, graph) = private_genuine_graph().await;
+    let maintenance_url = guard.maintenance_url.clone();
+    let db_name = guard.db_name.clone();
+
+    async fn hydrate_once(
+        pool: &PgPool,
+        conversation_id: Uuid,
+    ) -> ([u8; 32], usize, usize, (u64, u64, u64)) {
+        let locked_at: DateTime<Utc> =
+            sqlx::query_scalar("SELECT date_trunc('milliseconds', clock_timestamp())")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let before = snapshot();
+        let locked = chat_protocol::repository::core::hydrate_locked_conversation_state(
+            &mut tx,
+            conversation_id,
+            locked_at,
+        )
+        .await
+        .expect("genuine creation hydrates");
+        let after = snapshot();
+        let out = (
+            *locked.locked_graph_digest(),
+            locked.state().participants().len(),
+            locked.state().leaves().len(),
+            (after.0 - before.0, after.1 - before.1, after.2 - before.2),
+        );
+        drop(locked);
+        rollback_with_constraints(tx).await;
+        out
+    }
+
+    let (cold_digest, cold_participants, cold_leaves, cold) =
+        hydrate_once(&pool, graph.conversation_id).await;
+    let (warm_digest, warm_participants, warm_leaves, warm) =
+        hydrate_once(&pool, graph.conversation_id).await;
+    eprintln!(
+        "F2 evidence counts (row_queries, verifications, cache_hits): cold={cold:?} warm={warm:?}"
+    );
+    assert_eq!(
+        cold_digest, warm_digest,
+        "cached evidence seals the same graph"
+    );
+    assert_eq!(cold_participants, warm_participants);
+    assert_eq!(cold_leaves, warm_leaves);
+    assert!(cold.1 > 0, "the cold hydration verifies its evidence");
+    assert_eq!(warm.1, 0, "the warm hydration re-verifies nothing");
+    assert_eq!(
+        warm.2,
+        cold.1 + cold.2,
+        "every evidence reference of the warm hydration is a cache hit"
+    );
+    assert_eq!(cold.0, warm.0, "row reads are independent of the cache");
+
+    pool.close().await;
+    drop(guard);
+    assert_executor_db_absent(&maintenance_url, &db_name).await;
+}
+
 // Behavioral replacement for the obsolete whole-file core.rs hash: exercise
 // the reviewed manifest and the actual row-lock/lease allocation contract.
 #[tokio::test]

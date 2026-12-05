@@ -2,6 +2,28 @@
 use super::*;
 
 impl HistoricalRehydrationAuthority {
+    /// Re-apply, to evidence verified earlier under another locked head of the
+    /// SAME conversation, the two head-dependent checks the durable-bytes
+    /// loaders make: the conversation binding and the strict `seq < head`
+    /// bound. Every other check is a pure function of the verified bytes, so a
+    /// process cache of verified evidence keyed by those bytes may reuse its
+    /// result only after this returns `true`. Heads only grow, so evidence
+    /// below an earlier head stays below every later one; the check is still
+    /// repeated rather than assumed.
+    pub(crate) fn readmits_cached_evidence(
+        &self,
+        conversation_id: &[u8; 16],
+        evidence: &PersistedControlAuthority,
+    ) -> bool {
+        if &self.expected_conversation_id != conversation_id {
+            return false;
+        }
+        match evidence.historical_seq() {
+            Some(seq) => seq < self.head_next_entry_seq,
+            None => false,
+        }
+    }
+
     /// Production constructor: binds the read-time authority to an EXISTING
     /// locked head (`prior_coordinate` = `Some`, `next_entry_seq >= 2`). The
     /// head's `next_entry_seq` becomes the strict upper bound for historical
@@ -1013,5 +1035,40 @@ pub(in crate::chat_protocol::state_machine) fn closed_timestamp(
     match object.get(name) {
         Some(CanonicalValueRef::Timestamp(value)) => canonical_server_timestamp(value),
         _ => Err(StateMachineError::InvalidHydrationAuthority),
+    }
+}
+
+#[cfg(test)]
+mod cached_evidence_readmission_tests {
+    use super::*;
+    use crate::chat_protocol::repository::core::LockedConversationHeadGuard;
+
+    fn authority(conversation: [u8; 16], next_entry_seq: u64) -> HistoricalRehydrationAuthority {
+        let head = LockedConversationHeadGuard::for_scope_test(
+            "1",
+            conversation,
+            true,
+            next_entry_seq,
+            [9; 32],
+        );
+        HistoricalRehydrationAuthority::from_locked_head(&head).unwrap()
+    }
+
+    #[test]
+    fn cached_evidence_is_readmitted_only_below_the_current_head_of_its_conversation() {
+        let conversation = *uuid::Uuid::new_v4().as_bytes();
+        let transition = *uuid::Uuid::new_v4().as_bytes();
+        let evidence = PersistedControlAuthority::Transition(
+            TransitionEvidence::new(5, transition, [3; 32]).unwrap(),
+        );
+        assert!(authority(conversation, 6).readmits_cached_evidence(&conversation, &evidence));
+        assert!(authority(conversation, 50).readmits_cached_evidence(&conversation, &evidence));
+        // Stale/at-head: a head at or below the entry seq rejects.
+        assert!(!authority(conversation, 5).readmits_cached_evidence(&conversation, &evidence));
+        assert!(!authority(conversation, 2).readmits_cached_evidence(&conversation, &evidence));
+        // Another conversation's authority never readmits it.
+        let other = *uuid::Uuid::new_v4().as_bytes();
+        assert!(!authority(other, 50).readmits_cached_evidence(&conversation, &evidence));
+        assert!(!authority(conversation, 50).readmits_cached_evidence(&other, &evidence));
     }
 }

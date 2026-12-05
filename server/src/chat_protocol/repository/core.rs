@@ -4906,19 +4906,92 @@ pub(crate) async fn load_historical_control_evidence(
     conversation_id: Uuid,
     transition_id: Uuid,
 ) -> Result<PersistedControlAuthority, ControlEvidenceLoadError> {
-    type EvidenceRow = (
-        Option<Vec<u8>>,
-        Option<Vec<u8>>,
-        Vec<u8>,
-        Vec<u8>,
-        Option<Vec<u8>>,
-        Vec<u8>,
-    );
+    let mut rows =
+        fetch_historical_evidence_rows(transaction, conversation_id, &[transition_id]).await?;
+    let row = rows.remove(&transition_id);
+    verify_historical_evidence_row(transaction, authority, conversation_id, transition_id, row)
+        .await
+}
+
+/// One durable `chat.entries` control row plus its JOINed historical signing
+/// key, exactly as [`load_historical_control_evidence`] reads it.
+type HistoricalEvidenceRow = (
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Vec<u8>,
+    Vec<u8>,
+    Option<Vec<u8>>,
+    Vec<u8>,
+);
+
+/// Rows prefetched by ONE `transition_id = ANY($2)` read for a hydration leg.
+/// Verification still runs per reference, lazily and in the leg's own row
+/// order, through [`verify_historical_evidence_row`], so every error outcome
+/// and its ordering are those of the per-row loader; only the round trips are
+/// batched. A transition id absent from the map is `EntryMissing`, as before.
+pub(crate) struct PrefetchedHistoricalEvidence {
+    rows: std::collections::HashMap<Uuid, HistoricalEvidenceRow>,
+}
+
+impl PrefetchedHistoricalEvidence {
+    pub(crate) async fn load(
+        transaction: &mut Transaction<'_, Postgres>,
+        conversation_id: Uuid,
+        transition_ids: impl IntoIterator<Item = Uuid>,
+    ) -> Result<Self, sqlx::Error> {
+        let mut ids: Vec<Uuid> = transition_ids.into_iter().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let rows = if ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            fetch_historical_evidence_rows(transaction, conversation_id, &ids).await?
+        };
+        Ok(Self { rows })
+    }
+
+    /// The per-reference equivalent of [`load_historical_control_evidence`]
+    /// over the prefetched row.
+    pub(crate) async fn verify(
+        &self,
+        transaction: &mut Transaction<'_, Postgres>,
+        authority: &HistoricalRehydrationAuthority,
+        conversation_id: Uuid,
+        transition_id: Uuid,
+    ) -> Result<PersistedControlAuthority, ControlEvidenceLoadError> {
+        verify_historical_evidence_row(
+            transaction,
+            authority,
+            conversation_id,
+            transition_id,
+            self.rows.get(&transition_id).cloned(),
+        )
+        .await
+    }
+}
+
+async fn fetch_historical_evidence_rows(
+    transaction: &mut Transaction<'_, Postgres>,
+    conversation_id: Uuid,
+    transition_ids: &[Uuid],
+) -> Result<std::collections::HashMap<Uuid, HistoricalEvidenceRow>, sqlx::Error> {
+    #[cfg(any(test, feature = "test-support"))]
+    historical_evidence_metrics::bump(&historical_evidence_metrics::ROW_QUERIES);
     // A pruned opening's redacted row is named only through `to_jsonb`, so older
     // acceptance manifests without the column still parse this statement.
-    let row: Option<EvidenceRow> = sqlx::query_as(
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        Uuid,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Vec<u8>,
+        Vec<u8>,
+        Option<Vec<u8>>,
+        Vec<u8>,
+    )> = sqlx::query_as(
         r#"
         SELECT
+            e.transition_id,
             e.accepted_payload_bytes,
             e.signed_request_bytes,
             dk.signing_public_key, e.outer_entry_fingerprint,
@@ -4931,14 +5004,131 @@ pub(crate) async fn load_historical_control_evidence(
          AND dk.device_id = e.actor_device_id
          AND dk.key_id = e.actor_key_id
         WHERE e.conversation_id = $1
-          AND e.transition_id = $2
+          AND e.transition_id = ANY($2::uuid[])
         "#,
     )
     .bind(conversation_id)
-    .bind(transition_id)
-    .fetch_optional(&mut **transaction)
+    .bind(transition_ids)
+    .fetch_all(&mut **transaction)
     .await?;
+    let mut map = std::collections::HashMap::with_capacity(rows.len());
+    for (transition_id, a, b, c, d, e, f) in rows {
+        // `(conversation_id, transition_id)` is unique
+        // (`entries_transition_identity_uq`); keep the first row regardless.
+        map.entry(transition_id).or_insert((a, b, c, d, e, f));
+    }
+    Ok(map)
+}
 
+/// Process-wide cache of historical control evidence that already passed
+/// [`verify_historical_evidence_row`]'s pure re-verification (ed25519 +
+/// DAG-CBOR + outer fingerprint + row digest). Keyed by
+/// `(conversation_id, transition_id, outer_entry_fingerprint)`; each value also
+/// carries the SHA-256 of every byte the verification consumed (public row,
+/// signed wrapper, historical signing key), and a hit must match it exactly.
+/// The head-dependent checks (conversation binding, `seq < head`) are re-run
+/// on every hit by `HistoricalRehydrationAuthority::readmits_cached_evidence`.
+/// Direct-request publication/acceptance rows (whose proof reads other tables)
+/// and pruned openings are never cached. `chat.entries` rows are immutable by
+/// trigger, so a key's bytes do not change; the digest check keeps the cache
+/// sound even if they did.
+mod historical_evidence_cache {
+    use super::{PersistedControlAuthority, Uuid};
+    use once_cell::sync::Lazy;
+
+    pub(super) type Key = (Uuid, Uuid, [u8; 32]);
+
+    const MAX_ENTRIES: u64 = 16_384;
+
+    type Value = ([u8; 32], PersistedControlAuthority);
+
+    static CACHE: Lazy<moka::sync::Cache<Key, Value>> = Lazy::new(|| {
+        moka::sync::Cache::builder()
+            .max_capacity(MAX_ENTRIES)
+            .time_to_idle(std::time::Duration::from_secs(30 * 60))
+            .build()
+    });
+
+    pub(super) fn get(key: &Key, input_digest: &[u8; 32]) -> Option<PersistedControlAuthority> {
+        CACHE
+            .get(key)
+            .filter(|(digest, _)| digest == input_digest)
+            .map(|(_, evidence)| evidence)
+    }
+
+    pub(super) fn insert(key: Key, input_digest: [u8; 32], evidence: PersistedControlAuthority) {
+        CACHE.insert(key, (input_digest, evidence));
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::chat_protocol::state_machine::TransitionEvidence;
+
+        #[test]
+        fn a_hit_requires_the_exact_verified_input_digest() {
+            let transition_id = Uuid::new_v4();
+            let key = (Uuid::new_v4(), transition_id, [7; 32]);
+            let evidence = PersistedControlAuthority::Transition(
+                TransitionEvidence::new(3, *transition_id.as_bytes(), [7; 32]).unwrap(),
+            );
+            insert(key, [1; 32], evidence.clone());
+            assert_eq!(get(&key, &[1; 32]), Some(evidence));
+            assert_eq!(get(&key, &[2; 32]), None, "changed bytes never hit");
+            let other = (key.0, key.1, [8; 32]);
+            assert_eq!(get(&other, &[1; 32]), None, "other fingerprint never hits");
+        }
+    }
+}
+
+/// Test-only per-thread counters for the before/after query and verification
+/// counts (`#[tokio::test]` runs each test on its own current-thread runtime,
+/// so concurrent tests do not disturb one another).
+#[cfg(any(test, feature = "test-support"))]
+pub mod historical_evidence_metrics {
+    use std::cell::Cell;
+    thread_local! {
+        /// `chat.entries` evidence reads (single or batched).
+        pub static ROW_QUERIES: Cell<u64> = const { Cell::new(0) };
+        /// Full signature + structure re-verifications (cache misses).
+        pub static VERIFICATIONS: Cell<u64> = const { Cell::new(0) };
+        /// Cache hits that skipped re-verification.
+        pub static CACHE_HITS: Cell<u64> = const { Cell::new(0) };
+    }
+    pub(super) fn bump(counter: &'static std::thread::LocalKey<Cell<u64>>) {
+        counter.with(|value| value.set(value.get() + 1));
+    }
+    /// `(row_queries, verifications, cache_hits)` on this thread so far.
+    pub fn snapshot() -> (u64, u64, u64) {
+        (
+            ROW_QUERIES.with(Cell::get),
+            VERIFICATIONS.with(Cell::get),
+            CACHE_HITS.with(Cell::get),
+        )
+    }
+}
+
+fn historical_evidence_input_digest(
+    public_row_json: &[u8],
+    raw_signed_wrapper: &[u8],
+    signing_public_key: &[u8],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"catbird/mls-ds/historical-evidence-cache/v1");
+    for part in [public_row_json, raw_signed_wrapper, signing_public_key] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    hasher.finalize().into()
+}
+
+async fn verify_historical_evidence_row(
+    transaction: &mut Transaction<'_, Postgres>,
+    authority: &HistoricalRehydrationAuthority,
+    conversation_id: Uuid,
+    transition_id: Uuid,
+    row: Option<HistoricalEvidenceRow>,
+) -> Result<PersistedControlAuthority, ControlEvidenceLoadError> {
     let (
         public_row_json,
         raw_signed_wrapper,
@@ -4976,6 +5166,29 @@ pub(crate) async fn load_historical_control_evidence(
         _ => return Err(ControlEvidenceLoadError::InvalidEvidence),
     };
 
+    let cache_key: Option<historical_evidence_cache::Key> =
+        <[u8; 32]>::try_from(stored_fingerprint.as_slice())
+            .ok()
+            .map(|fingerprint| (conversation_id, transition_id, fingerprint));
+    let input_digest = historical_evidence_input_digest(
+        &public_row_json,
+        &raw_signed_wrapper,
+        &signing_public_key,
+    );
+    if let Some(key) = cache_key.as_ref() {
+        if let Some(evidence) = historical_evidence_cache::get(key, &input_digest) {
+            if authority.readmits_cached_evidence(conversation_id.as_bytes(), &evidence) {
+                #[cfg(any(test, feature = "test-support"))]
+                historical_evidence_metrics::bump(&historical_evidence_metrics::CACHE_HITS);
+                return Ok(evidence);
+            }
+            // Otherwise fall through: the full path re-derives and enforces
+            // every bound itself.
+        }
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    historical_evidence_metrics::bump(&historical_evidence_metrics::VERIFICATIONS);
+
     let decoded = super::super::transcript::decode_and_verify_control_entry(
         &public_row_json,
         &signing_public_key,
@@ -5005,10 +5218,11 @@ pub(crate) async fn load_historical_control_evidence(
     if !fingerprint_matches {
         return Err(ControlEvidenceLoadError::InvalidEvidence);
     }
-    if matches!(
+    let direct_request = matches!(
         decoded.mutation().kind(),
         SignedMutationKind::DirectRequestPublication | SignedMutationKind::DirectRequestAcceptance
-    ) {
+    );
+    if direct_request {
         verify_direct_request_durable_proof(
             transaction,
             conversation_id,
@@ -5019,13 +5233,21 @@ pub(crate) async fn load_historical_control_evidence(
         )
         .await?;
     }
-    authority
+    let evidence = authority
         .hydrate_historical_control_from_durable_bytes(
             public_row_json,
             raw_signed_wrapper,
             &signing_public_key,
         )
-        .map_err(|_| ControlEvidenceLoadError::InvalidEvidence)
+        .map_err(|_| ControlEvidenceLoadError::InvalidEvidence)?;
+    // Direct-request proofs also depend on rows outside the digested inputs,
+    // so they are re-verified every time.
+    if !direct_request && evidence.historical_seq().is_some() {
+        if let Some(key) = cache_key {
+            historical_evidence_cache::insert(key, input_digest, evidence.clone());
+        }
+    }
+    Ok(evidence)
 }
 
 /// Read-time authority for v2 rows includes the dedicated server receipt and
@@ -5458,6 +5680,29 @@ async fn hydrate_participant_row(
     conversation_id: Uuid,
     row: DurableParticipantHydrationRow,
 ) -> Result<ParticipantHydrationRow, ParticipantHydrationError> {
+    let prefetched = PrefetchedHistoricalEvidence::load(
+        transaction,
+        conversation_id,
+        [
+            Some(row.role_transition_id),
+            row.invitation_transition_id,
+            row.acceptance_transition_id,
+        ]
+        .into_iter()
+        .flatten(),
+    )
+    .await?;
+    hydrate_participant_row_prefetched(transaction, authority, conversation_id, row, &prefetched)
+        .await
+}
+
+async fn hydrate_participant_row_prefetched(
+    transaction: &mut Transaction<'_, Postgres>,
+    authority: &HistoricalRehydrationAuthority,
+    conversation_id: Uuid,
+    row: DurableParticipantHydrationRow,
+    prefetched: &PrefetchedHistoricalEvidence,
+) -> Result<ParticipantHydrationRow, ParticipantHydrationError> {
     let principal = PrincipalId::new(row.user_did.into_bytes())
         .map_err(|_| ParticipantHydrationError::OutOfDomain)?;
     let status = match row.status.as_str() {
@@ -5471,15 +5716,16 @@ async fn hydrate_participant_row(
         _ => return Err(ParticipantHydrationError::OutOfDomain),
     };
 
-    let role_evidence = load_historical_control_evidence(
-        transaction,
-        authority,
-        conversation_id,
-        row.role_transition_id,
-    )
-    .await?
-    .into_transition()
-    .map_err(|_| ParticipantHydrationError::InvalidProvenance)?;
+    let role_evidence = prefetched
+        .verify(
+            transaction,
+            authority,
+            conversation_id,
+            row.role_transition_id,
+        )
+        .await?
+        .into_transition()
+        .map_err(|_| ParticipantHydrationError::InvalidProvenance)?;
     let role_producer = classify_role_producer(role_evidence, &principal, role)
         .map_err(|_| ParticipantHydrationError::InvalidProvenance)?;
 
@@ -5491,15 +5737,16 @@ async fn hydrate_participant_row(
             let inviter =
                 DeviceIdentity::new(inviter_principal, *row.created_by_device_id.as_bytes())
                     .map_err(|_| ParticipantHydrationError::OutOfDomain)?;
-            let evidence = load_historical_control_evidence(
-                transaction,
-                authority,
-                conversation_id,
-                invitation_transition_id,
-            )
-            .await?
-            .into_transition()
-            .map_err(|_| ParticipantHydrationError::InvalidProvenance)?;
+            let evidence = prefetched
+                .verify(
+                    transaction,
+                    authority,
+                    conversation_id,
+                    invitation_transition_id,
+                )
+                .await?
+                .into_transition()
+                .map_err(|_| ParticipantHydrationError::InvalidProvenance)?;
             Some(
                 classify_invitation(evidence, &principal, inviter)
                     .map_err(|_| ParticipantHydrationError::InvalidProvenance)?,
@@ -5510,15 +5757,16 @@ async fn hydrate_participant_row(
     let acceptance = match row.acceptance_transition_id {
         None => None,
         Some(acceptance_transition_id) => {
-            let evidence = load_historical_control_evidence(
-                transaction,
-                authority,
-                conversation_id,
-                acceptance_transition_id,
-            )
-            .await?
-            .into_transition()
-            .map_err(|_| ParticipantHydrationError::InvalidProvenance)?;
+            let evidence = prefetched
+                .verify(
+                    transaction,
+                    authority,
+                    conversation_id,
+                    acceptance_transition_id,
+                )
+                .await?
+                .into_transition()
+                .map_err(|_| ParticipantHydrationError::InvalidProvenance)?;
             Some(
                 classify_acceptance(evidence, &principal)
                     .map_err(|_| ParticipantHydrationError::InvalidProvenance)?,
@@ -5587,10 +5835,32 @@ pub(crate) async fn load_participant_hydration_rows(
     .fetch_all(&mut **transaction)
     .await?;
 
+    let prefetched = PrefetchedHistoricalEvidence::load(
+        transaction,
+        conversation_id,
+        rows.iter().flat_map(|row| {
+            [
+                Some(row.role_transition_id),
+                row.invitation_transition_id,
+                row.acceptance_transition_id,
+            ]
+            .into_iter()
+            .flatten()
+        }),
+    )
+    .await?;
     let mut participants = Vec::with_capacity(rows.len());
     for row in rows {
-        participants
-            .push(hydrate_participant_row(transaction, authority, conversation_id, row).await?);
+        participants.push(
+            hydrate_participant_row_prefetched(
+                transaction,
+                authority,
+                conversation_id,
+                row,
+                &prefetched,
+            )
+            .await?,
+        );
     }
     participants.sort_by(|left, right| left.principal.cmp(&right.principal));
     Ok(participants)
@@ -5713,6 +5983,13 @@ pub(crate) async fn load_interval_hydration_rows(
     .fetch_all(&mut **transaction)
     .await?;
 
+    let prefetched = PrefetchedHistoricalEvidence::load(
+        transaction,
+        conversation_id,
+        rows.iter()
+            .flat_map(|row| [Some(row.5), row.11].into_iter().flatten()),
+    )
+    .await?;
     let mut intervals: Vec<(DeviceIdentity, i64, IntervalHydrationRow)> =
         Vec::with_capacity(rows.len());
     for (
@@ -5754,15 +6031,16 @@ pub(crate) async fn load_interval_hydration_rows(
             PublicGroupSnapshotLifecycle::Active,
         );
 
-        let opening = load_historical_control_evidence(
-            transaction,
-            authority,
-            conversation_id,
-            opening_transition_id,
-        )
-        .await?
-        .into_transition()
-        .map_err(|_| IntervalHydrationError::InvalidProvenance)?;
+        let opening = prefetched
+            .verify(
+                transaction,
+                authority,
+                conversation_id,
+                opening_transition_id,
+            )
+            .await?
+            .into_transition()
+            .map_err(|_| IntervalHydrationError::InvalidProvenance)?;
 
         // The DDL close-shape check guarantees closing_transition_id and
         // closing_kind are jointly NULL (open) or jointly present (closed).
@@ -5777,15 +6055,16 @@ pub(crate) async fn load_interval_hydration_rows(
                     "terminal" => CloseKind::Terminal,
                     _ => return Err(IntervalHydrationError::OutOfDomain),
                 };
-                let evidence = load_historical_control_evidence(
-                    transaction,
-                    authority,
-                    conversation_id,
-                    closing_transition_id,
-                )
-                .await?
-                .into_transition()
-                .map_err(|_| IntervalHydrationError::InvalidProvenance)?;
+                let evidence = prefetched
+                    .verify(
+                        transaction,
+                        authority,
+                        conversation_id,
+                        closing_transition_id,
+                    )
+                    .await?
+                    .into_transition()
+                    .map_err(|_| IntervalHydrationError::InvalidProvenance)?;
                 Some(IntervalEndHydrationRow { evidence, kind })
             }
             _ => return Err(IntervalHydrationError::OutOfDomain),
