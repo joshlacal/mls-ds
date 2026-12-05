@@ -117,7 +117,7 @@ async fn purge_mailbox_reports_epoch_zero_for_an_account_that_never_had_a_chain(
         .ok();
 }
 
-/// Backdate `device`'s sibling-visible pending notice past the 72-hour hold.
+/// Backdate `device`'s sibling-visible pending notice past the one-hour deny window.
 async fn complete_pending_hold(env: &Env, device: &Device) {
     let mut tx = env.pool.begin().await.unwrap();
     sqlx::query("SET LOCAL session_replication_role = replica")
@@ -126,7 +126,7 @@ async fn complete_pending_hold(env: &Env, device: &Device) {
         .unwrap();
     let updated = sqlx::query(
         "UPDATE chat.device_promotion_audit \
-            SET recorded_at = clock_timestamp() - interval '73 hours' \
+            SET recorded_at = clock_timestamp() - interval '61 minutes' \
           WHERE user_did = $1 AND device_id = $2 AND event_kind = 'pending_notice'",
     )
     .bind(&device.did)
@@ -136,21 +136,6 @@ async fn complete_pending_hold(env: &Env, device: &Device) {
     .unwrap();
     assert_eq!(updated.rows_affected(), 1, "pending notice row");
     tx.commit().await.unwrap();
-}
-
-/// Mark `device` as last active `days` ago.
-async fn set_last_active_days_ago(env: &Env, device: &Device, days: i32) {
-    sqlx::query(
-        "UPDATE chat.devices \
-            SET last_active_at = clock_timestamp() - make_interval(days => $3) \
-          WHERE user_did = $1 AND device_id = $2",
-    )
-    .bind(&device.did)
-    .bind(device.device_id)
-    .bind(days)
-    .execute(&env.pool)
-    .await
-    .unwrap();
 }
 
 async fn device_status(env: &Env, device: &Device) -> String {
@@ -163,7 +148,7 @@ async fn device_status(env: &Env, device: &Device) -> String {
 }
 
 #[tokio::test]
-async fn pending_device_start_fresh_waits_for_the_hold_and_a_quiet_sibling() {
+async fn pending_device_start_fresh_wipes_at_once_and_joins_after_the_deny_window() {
     let env = Env::new().await;
     let lost = env.account().await;
     let (e0, l0) = chain::epoch_public(&lost, 0, [0x41; 32], None, None);
@@ -174,30 +159,24 @@ async fn pending_device_start_fresh_waits_for_the_hold_and_a_quiet_sibling() {
     // The replacement phone holds no recovery secret, so it enrolls pending.
     let fresh = env.pending_device_for(&lost.did, random_seed()).await;
 
-    // Before the hold completes it may not discard the chain.
-    fresh
-        .call("purgeMailbox", &json!({}))
-        .await
-        .fails(401, "NotAuthorized");
-    assert_eq!(count(&env, "epoch_heads", "did", &lost.did).await, 2);
-
-    // After the hold, an awake active sibling still vetoes it.
-    complete_pending_hold(&env, &fresh).await;
-    fresh
-        .call("purgeMailbox", &json!({}))
-        .await
-        .fails(401, "NotAuthorized");
-    assert_eq!(count(&env, "epoch_heads", "did", &lost.did).await, 2);
-
-    // Once the old device has been quiet for more than 72 hours, Start fresh works.
-    set_last_active_days_ago(&env, &lost, 4).await;
+    // Start fresh discards the chain at once, while the other device is still awake:
+    // anyone who can sign in to the PDS could delete the mailbox anyway.
     let purged = fresh.call("purgeMailbox", &json!({})).await;
     assert_eq!(purged.ok()["restartEpochNumber"], json!(2));
     assert_eq!(count(&env, "epoch_heads", "did", &lost.did).await, 0);
     assert_eq!(device_status(&env, &fresh).await, "pending_approval");
 
-    // The new chain starts unchained at the restart number and promotes the device.
+    // Its new unchained head can't promote it inside the deny window.
     let (restart, _) = chain::epoch_public(&fresh, 2, [0x51; 32], None, None);
+    fresh
+        .call("publishEpochHead", &publish(&restart))
+        .await
+        .fails(401, "NotAuthorized");
+    assert_eq!(count(&env, "epoch_heads", "did", &lost.did).await, 0);
+    assert_eq!(device_status(&env, &fresh).await, "pending_approval");
+
+    // After the window it promotes, even though the other device is still awake.
+    complete_pending_hold(&env, &fresh).await;
     fresh
         .call("publishEpochHead", &publish(&restart))
         .await
@@ -206,18 +185,13 @@ async fn pending_device_start_fresh_waits_for_the_hold_and_a_quiet_sibling() {
 }
 
 #[tokio::test]
-async fn pending_device_start_fresh_on_an_account_without_a_chain_needs_the_hold_too() {
+async fn pending_device_start_fresh_on_an_account_without_a_chain_works_at_once() {
     let env = Env::new().await;
     let old = env.account().await;
-    set_last_active_days_ago(&env, &old, 4).await;
     let fresh = env.pending_device_for(&old.did, random_seed()).await;
-    fresh
-        .call("purgeMailbox", &json!({}))
-        .await
-        .fails(401, "NotAuthorized");
-    complete_pending_hold(&env, &fresh).await;
     let reply = fresh.call("purgeMailbox", &json!({})).await;
     assert_eq!(reply.ok()["restartEpochNumber"], json!(0));
+    assert_eq!(device_status(&env, &fresh).await, "pending_approval");
 }
 
 #[tokio::test]

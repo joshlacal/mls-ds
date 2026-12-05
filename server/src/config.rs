@@ -686,7 +686,8 @@ impl Default for ChatRetentionConfig {
         Self {
             device_dormant_after_hours: DEVICE_DORMANCY_DAYS * 24,
             application_payload_ttl_hours: APPLICATION_RETENTION_DAYS * 24,
-            pending_device_hold_hours: 72,
+            pending_device_hold_hours:
+                crate::chat_protocol::device_activity::PENDING_DEVICE_HOLD_FLOOR_HOURS,
         }
     }
 }

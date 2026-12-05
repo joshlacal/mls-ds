@@ -3267,7 +3267,8 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
     // 1. Genesis `epoch = 0` self-promotion guard on Bob (`latest.is_none()`):
     //    Enroll `bob_d1` (`active`, 0 epoch heads published) and `bob_d2` (`pending_approval`).
     //    `bob_d2` MUST be rejected (`401 NotAuthorized`) on genesis while the
-    //    notice hold is fresh and while Bob's first device remains awake.
+    //    one-hour deny window is open, and promotes after it even though Bob's
+    //    first device remains awake.
     let bob_d1 = DeviceIdentity::build(&bob_acct, "Bob Phone", 2);
     let bob_d2 = DeviceIdentity::build(&bob_acct, "Bob Unapproved", 2);
     let (st_b1, b1_body) = http::send(router.clone(), bob_d1.enroll_request()).await;
@@ -3311,7 +3312,7 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
             .unwrap();
         sqlx::query(
             "UPDATE chat.device_promotion_audit \
-                SET recorded_at = clock_timestamp() - interval '73 hours' \
+                SET recorded_at = clock_timestamp() - interval '61 minutes' \
               WHERE user_did = $1 AND device_id = $2 AND event_kind = 'pending_notice'",
         )
         .bind(&bob_acct.did)
@@ -3326,16 +3327,17 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
         bob_d2.labyrinth_post_request("publishEpochHead", &json!({ "epoch": bob_genesis_epoch })),
     )
     .await;
-    assert_eq!(bob_aged_status, StatusCode::UNAUTHORIZED, "{bob_aged_body}");
-
-    // Have `bob_d1` (`active`) publish Bob's genesis epoch head (`epoch = 0`) so foreign-DID read tests have data.
-    let (bob_valid_gen, _) = build_epoch_public_for_device(&bob_d1, 0, [0x12_u8; 32], None, None);
-    let (st_bob_ok, bob_ok_body) = http::send(
-        router.clone(),
-        bob_d1.labyrinth_post_request("publishEpochHead", &json!({ "epoch": bob_valid_gen })),
+    // That genesis is also Bob's epoch head (`epoch = 0`) for the foreign-DID read tests.
+    assert_eq!(bob_aged_status, StatusCode::OK, "{bob_aged_body}");
+    let bob_d2_promoted: String = sqlx::query_scalar(
+        "SELECT status FROM chat.devices WHERE user_did = $1 AND device_id = $2",
     )
-    .await;
-    assert_eq!(st_bob_ok, StatusCode::OK, "{bob_ok_body}");
+    .bind(&bob_acct.did)
+    .bind(bob_d2.device_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(bob_d2_promoted, "active");
 
     // 2. Alice enrolls `alice_d1` (`active`) and publishes genesis `epoch = 0`.
     let alice_d1 = DeviceIdentity::build(&alice_acct, "Alice Lost iPhone", 2);
@@ -3452,8 +3454,13 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
         "self getMailboxKeysRecord on pending_approval: {self_mbx_body}"
     );
 
-    // 5. Foreign-DID Labyrinth reads AND privileged writes (`deleteAccountData`, `purgeMailbox`,
+    // 5. Foreign-DID Labyrinth reads AND privileged writes (`deleteAccountData`,
     //    `getConversations`, `getDevices`) MUST all fail closed (`401 NotAuthorized`)!
+    //    `purgeMailbox` is deliberately absent: Start fresh from a pending device
+    //    wipes at once (anyone who can write the account's PDS can already delete
+    //    the backup Space), and only the new genesis head waits out the deny
+    //    window. `labyrinth_retention` covers that path; calling it here would
+    //    reset the chain the steps below build on.
     for (label, req) in [
         (
             "foreign getEpochHead",
@@ -3473,10 +3480,6 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
         (
             "deleteAccountData",
             alice_d2.labyrinth_post_request("deleteAccountData", &json!({})),
-        ),
-        (
-            "purgeMailbox",
-            alice_d2.labyrinth_post_request("purgeMailbox", &json!({})),
         ),
         (
             "chat getConversations",
@@ -3535,7 +3538,7 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
     // 7. A valid chained restore promotes at once, even while another device
     //    is awake. The chained head proves the recovery code or backup
     //    passkey, and the account owner chose that proof over the sibling
-    //    approval and the 72-hour hold.
+    //    approval and the one-hour deny window.
     let (valid_ep1, alice_link1) =
         build_epoch_public_for_device(&alice_d2, 1, [0x32_u8; 32], Some(alice_link0), None);
     let alice_d1_awake: bool = sqlx::query_scalar(
@@ -3857,7 +3860,7 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
             .unwrap();
         sqlx::query(
             "UPDATE chat.device_promotion_audit \
-                SET recorded_at = clock_timestamp() - interval '73 hours' \
+                SET recorded_at = clock_timestamp() - interval '61 minutes' \
               WHERE user_did = $1 AND device_id = $2 AND event_kind = 'pending_notice'",
         )
         .bind(&carol_acct.did)
@@ -3867,8 +3870,8 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
         .unwrap();
         tx.commit().await.unwrap();
     }
-    // A genesis head proves no recovery secret, so an awake sibling still
-    // vetoes it even after the notice hold.
+    // A genesis head proves no recovery secret, but once the one-hour deny
+    // window has passed without a denial it promotes, even with an awake sibling.
     sqlx::query(
         "UPDATE chat.devices SET last_active_at = $3, dormant_at = NULL \
           WHERE user_did = $1 AND device_id = $2",
@@ -3876,25 +3879,6 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
     .bind(&carol_acct.did)
     .bind(carol_d1.device_id)
     .bind(Utc::now())
-    .execute(&pool)
-    .await
-    .unwrap();
-    let (veto_status, veto_body) = http::send(
-        router.clone(),
-        carol_d2.labyrinth_post_request(
-            "publishEpochHead",
-            &json!({ "epoch": carol_genesis.clone() }),
-        ),
-    )
-    .await;
-    assert_eq!(veto_status, StatusCode::UNAUTHORIZED, "{veto_body}");
-    sqlx::query(
-        "UPDATE chat.devices SET last_active_at = $3, dormant_at = NULL \
-          WHERE user_did = $1 AND device_id = $2",
-    )
-    .bind(&carol_acct.did)
-    .bind(carol_d1.device_id)
-    .bind(Utc::now() - Duration::hours(100))
     .execute(&pool)
     .await
     .unwrap();
