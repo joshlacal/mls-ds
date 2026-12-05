@@ -35,7 +35,7 @@ env:
   # Single source for every sibling checkout below. Repin these together when
   # the candidate sibling commits are final.
   PETREL_REV: "4d1ab9a18fc4b439fbc239d87d188369f6345d32"
-  PETREL_CATBIRD_REV: "d0de61f1abf1b15defb09b9d6312c978ba345a7f"
+  PETREL_CATBIRD_REV: "9d860ac0fb27489bc3aa47aaf6346a0656490f2d"
   # The client uses the Petrel-backed atproto-spaces compatibility crate.
   CATBIRD_ATPROTO_REV: "bfaa1533cb8dcc60ee0e6fa983cdc83457e3e97f"
   CATBIRD_MLS_REV: "6f9f92cad9d8f69f14c580a6684bb3cb6ba5db9a"

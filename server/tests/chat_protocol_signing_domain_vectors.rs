@@ -102,12 +102,12 @@ const CANONICAL_SOURCE_LEXICON_SHA256: &str =
     "835474a7bfe8da271e7d0730108b54929b3c77b687240746105f19218b92a927";
 // The server mirror was synced to the invite-link lexicon. These are the
 // `mls-deploy.yml` sibling pins the mirror matches byte for byte:
-// PetrelCatbird d0de61f1 and catbird-atproto bfaa1533. The frozen
+// PetrelCatbird 9d860ac0 and catbird-atproto bfaa1533. The frozen
 // eleven-case fixture and its CANONICAL_* pins above are unchanged.
-const CURRENT_SOURCE_LEXICON_REVISION: &str = "d0de61f1abf1b15defb09b9d6312c978ba345a7f";
+const CURRENT_SOURCE_LEXICON_REVISION: &str = "9d860ac0fb27489bc3aa47aaf6346a0656490f2d";
 const CURRENT_SOURCE_CORPUS_REVISION: &str = "bfaa1533cb8dcc60ee0e6fa983cdc83457e3e97f";
 const CURRENT_SOURCE_LEXICON_SHA256: &str =
-    "5468775fb3f8afdf9bc1de565e25b0150d3b2c4c04eb7890cd03d7a77904ae55";
+    "d9d8e34bb94854b495c81360c982d0dc1735a4b71c3d6a32314d72b3186b632b";
 
 /// A fixed, test-only Ed25519 seed. It is not the RFC 8032 seed the existing
 /// `signedMutator` vector uses, so a case cross-wired between the two fixtures
