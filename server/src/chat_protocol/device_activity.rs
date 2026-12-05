@@ -19,15 +19,20 @@ pub fn coarse_activity_day(instant: DateTime<Utc>) -> DateTime<Utc> {
     instant.duration_trunc(Duration::days(1)).unwrap_or(instant)
 }
 
+/// The deny window: a pending device without a recovery secret may promote
+/// itself only after its sibling-visible pending notice is this many hours old.
+/// Until then any active sibling can deny it by revoking it.
+pub const PENDING_DEVICE_HOLD_FLOOR_HOURS: i64 = 1;
+
 /// Recovery promotion requires a fresh, device-signed action after at least
-/// 72 hours of sibling-visible pending status. Operators may extend the hold,
+/// one hour of sibling-visible pending status. Operators may extend the hold,
 /// but cannot shorten the security floor.
 pub fn pending_device_hold_hours() -> i64 {
     std::env::var("CHAT_PENDING_DEVICE_HOLD_HOURS")
         .ok()
         .and_then(|v| v.parse::<i64>().ok())
-        .filter(|v| *v >= 72)
-        .unwrap_or(72)
+        .filter(|v| *v >= PENDING_DEVICE_HOLD_FLOOR_HOURS)
+        .unwrap_or(PENDING_DEVICE_HOLD_FLOOR_HOURS)
 }
 
 /// A successfully device-signed Labyrinth request is activity even when the

@@ -2809,7 +2809,7 @@ pub(super) async fn persist_enrollment_bootstrap_effects(
     // left by a purged one), or a conversation membership. An account with none
     // of those (every earlier device signed out or still pending, no backup
     // ever made, no conversations) has nothing to restore or protect, so its
-    // new device starts active instead of waiting 72 hours with no way out.
+    // new device starts active instead of waiting out a deny window with no way out.
     let enrolled_status = if enrollment_requires_pending_hold(transaction, scope.subject()).await? {
         "pending_approval"
     } else {

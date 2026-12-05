@@ -25,7 +25,6 @@ use crate::federation::space_read_relay::{
 use crate::handlers::chat::ChatRuntime;
 use crate::labyrinth::auth;
 use crate::labyrinth::error::{LabyrinthError, LabyrinthResult};
-use crate::labyrinth::repo::directory;
 use crate::labyrinth::repo::retention as repo;
 use crate::labyrinth::wire::io::{body, to_bytes};
 use crate::storage::DbPool;
@@ -46,23 +45,17 @@ pub async fn purge_mailbox(
 ) -> Response {
     respond(
         async {
-            // A pending device may "Start fresh" only after the unproven-recovery gate
-            // (72-hour sibling-visible hold, no awake active sibling).
+            // A pending device may "Start fresh" at once. Anyone who can sign in to the
+            // account's PDS can already delete the mailbox Space there, so a wait here
+            // protected nothing. What still waits is the device joining the account:
+            // its genesis head promotes it only after the one-hour deny window
+            // (`directory::record_head`).
             let adm =
                 admit_procedure_allowing_pending(&pool, &rt, "purgeMailbox", &headers, &bytes)
                     .await?;
             let EmptyIn {} = body(&bytes)?;
             let mut w = begin_write_allowing_pending!(&pool, adm);
             let caller = w.caller.clone();
-            if caller.status == "pending_approval" {
-                directory::require_pending_fresh_start(
-                    &mut w.tx,
-                    &caller.did,
-                    caller.device_id,
-                    w.instant,
-                )
-                .await?;
-            }
             let restart_epoch_number = repo::purge_mailbox(&mut w.tx, &caller.did).await?;
             w.finish_write(to_bytes(&json!({
                 "restartEpochNumber": restart_epoch_number,
