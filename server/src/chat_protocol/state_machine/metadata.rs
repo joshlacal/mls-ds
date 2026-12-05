@@ -605,6 +605,16 @@ pub(crate) enum PersistedControlAuthority {
 }
 
 impl PersistedControlAuthority {
+    /// The entry seq the historical loaders bound strictly below the locked
+    /// head, or `None` for request evidence without a control seq (never
+    /// produced by the durable-bytes loaders, and never cached).
+    pub(crate) fn historical_seq(&self) -> Option<u64> {
+        match self {
+            PersistedControlAuthority::Transition(evidence) => Some(evidence.seq),
+            PersistedControlAuthority::Request(evidence) => evidence.control_seq,
+        }
+    }
+
     /// Downcast a re-hydrated durable control row to its transition arm for
     /// participant-provenance hydration (G1b-2). A participant's role,
     /// invitation, and acceptance provenance are ALWAYS coordinate control

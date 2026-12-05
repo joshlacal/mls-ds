@@ -2615,13 +2615,16 @@ pub(crate) fn conversation_inventory_item(
 ) -> Result<chat_dto::ConversationInventoryItem, ProjectionError> {
     match source {
         ConversationProjectionSource::State(state) => Ok(
-            chat_dto::ConversationInventoryItem::ConversationInventoryState(Box::new(
-                chat_dto::ConversationInventoryState {
-                    direct_request: state.direct_request.clone().map(Box::new),
-                    state: Box::new(conversation_state_view(source)?),
-                    extra_data: None,
-                },
-            )),
+            chat_dto::ConversationInventoryItem::ConversationInventoryState(Box::new({
+                // `new` + field set (not a struct literal) so this builds
+                // with and without the optional `lastSeq` field, which
+                // the getConversations handler attaches per page.
+                let mut item = chat_dto::ConversationInventoryState::new(Box::new(
+                    conversation_state_view(source)?,
+                ));
+                item.direct_request = state.direct_request.clone().map(Box::new);
+                item
+            })),
         ),
         ConversationProjectionSource::Removal(removal) => Ok(
             chat_dto::ConversationInventoryItem::ConversationRemovalTombstone(Box::new(
