@@ -981,6 +981,95 @@ async fn historical_device_origin_preserves_local_enrollment_after_revocation() 
 }
 
 #[tokio::test]
+async fn pending_enrollment_alerts_only_the_accounts_other_active_devices() {
+    let _env_guard = W2D_ENV_LOCK.lock().await;
+    std::env::set_var("SERVICE_DID", "did:web:chat.catbird.blue");
+    std::env::set_var("SELF_ENDPOINT", "https://chat.catbird.blue");
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_w2d_").await;
+    let pool = db.connect(4).await;
+    let router = build_unified_router(pool.clone(), None).await;
+    let account = AccountIdentity::create().await;
+    let other_account = AccountIdentity::create().await;
+
+    let phone = DeviceIdentity::build(&account, "Phone", 1);
+    let laptop = DeviceIdentity::build(&account, "Laptop", 1);
+    let stranger = DeviceIdentity::build(&other_account, "Stranger", 1);
+    for device in [&phone, &laptop, &stranger] {
+        let (status, body) = http::send(router.clone(), device.enroll_request()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    // The laptop enrolled second, so it waits for approval. Promote it so the
+    // account has two active devices; only the phone gets a push binding.
+    sqlx::query("UPDATE chat.devices SET status = 'active' WHERE device_id = $1")
+        .bind(laptop.device_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for device in [&phone, &stranger] {
+        sqlx::query(
+            "INSERT INTO chat.push_gateway_bindings \
+                (user_did, device_id, gateway_url, app_id, push_key, key_id, auth_generation, signed_at, updated_at) \
+             VALUES ($1, $2, 'https://nest.catbird.blue/xrpc/blue.catbird.push.deliver', 'blue.catbird.ios', $3, $4, 1, clock_timestamp(), clock_timestamp())",
+        )
+        .bind(&device.did)
+        .bind(device.device_id)
+        .bind(format!("pk_{}", device.device_id.simple()))
+        .bind(&device.key_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let tablet = DeviceIdentity::build(&account, "Tablet", 1);
+    let (status, body) = http::send(router.clone(), tablet.enroll_request()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["device"]["status"], "pending_approval");
+
+    // The phone is woken. The laptop has no binding, the tablet is the new
+    // device itself, and the stranger belongs to another account.
+    let mut tx = pool.begin().await.unwrap();
+    let wake = catbird_server::push_gateway::client::prepare_device_added_wake(
+        &mut tx,
+        &account.did,
+        tablet.device_id,
+    )
+    .await
+    .unwrap()
+    .expect("the phone must be alerted");
+    tx.rollback().await.unwrap();
+    assert_eq!(wake.candidates(), &[(account.did.clone(), phone.device_id)]);
+
+    // A second new device alerts the phone again but not the tablet, which is
+    // itself still waiting for approval.
+    let watch = DeviceIdentity::build(&account, "Watch", 1);
+    let (status, body) = http::send(router.clone(), watch.enroll_request()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    sqlx::query(
+        "INSERT INTO chat.push_gateway_bindings \
+            (user_did, device_id, gateway_url, app_id, push_key, key_id, auth_generation, signed_at, updated_at) \
+         VALUES ($1, $2, 'https://nest.catbird.blue/xrpc/blue.catbird.push.deliver', 'blue.catbird.ios', $3, $4, 1, clock_timestamp(), clock_timestamp())",
+    )
+    .bind(&tablet.did)
+    .bind(tablet.device_id)
+    .bind(format!("pk_{}", tablet.device_id.simple()))
+    .bind(&tablet.key_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let wake = catbird_server::push_gateway::client::prepare_device_added_wake(
+        &mut tx,
+        &account.did,
+        watch.device_id,
+    )
+    .await
+    .unwrap()
+    .expect("the phone must be alerted");
+    tx.rollback().await.unwrap();
+    assert_eq!(wake.candidates(), &[(account.did.clone(), phone.device_id)]);
+}
+
+#[tokio::test]
 async fn d2_multidevice_enrollment_approval_and_device_view_end_to_end() {
     let _env_guard = W2D_ENV_LOCK.lock().await;
     std::env::set_var("SERVICE_DID", "did:web:chat.catbird.blue");

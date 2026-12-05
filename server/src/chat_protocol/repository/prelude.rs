@@ -1203,6 +1203,9 @@ impl PreparedReplenishmentPrelude {
 }
 
 impl EnrollmentBootstrapEffectAuthority<'_> {
+    pub(crate) fn subject(&self) -> &str {
+        self.authority.subject().as_str()
+    }
     pub(crate) fn enrollment_projection(
         &self,
     ) -> Result<DeviceEnrollmentProjection<'_>, PreludeError> {

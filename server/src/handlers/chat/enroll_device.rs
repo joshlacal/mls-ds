@@ -88,6 +88,7 @@ async fn enroll(
     // The MLS key packages travel in the signed enrollment body. Read and
     // validate them only through the borrowed absence-scope authority, then
     // persist effects before consuming completion authority.
+    let mut device_added_wake = None;
     let response_bytes = {
         let effect = prepared.effect_authority();
         let projection = effect
@@ -121,6 +122,17 @@ async fn enroll(
             prelude::persist_enrollment_bootstrap_effects(&mut transaction, &effect)
                 .await
                 .map_err(|error| context::operation_prelude_failure(ENDPOINT, error))?;
+        // A device that waits for approval alerts the account's other devices,
+        // which can deny it before the deny window ends.
+        if enrolled_status == "pending_approval" {
+            device_added_wake = crate::push_gateway::client::prepare_device_added_wake(
+                &mut transaction,
+                effect.subject(),
+                effect.device_id(),
+            )
+            .await
+            .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+        }
         let packages: Vec<NewKeyPackage<'_>> = raw_packages
             .iter()
             .zip(validated.iter())
@@ -171,6 +183,9 @@ async fn enroll(
         .commit()
         .await
         .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+    if let Some(wake) = device_added_wake {
+        runtime.spawn_post_commit_local_push(pool, wake);
+    }
 
     Ok(context::json_ok(response_bytes))
 }
