@@ -11,10 +11,14 @@ in `blue.catbird.labyrinth.mailboxKeys`. This helper:
   4. Reads optional authenticated session bearers strictly from `--session-bearer-env <VAR>`
      (never from command-line arguments) when `--execute` is passed.
 
-Space deletion needs an OAuth session with the Space scopes. A password session from
-`com.atproto.server.createSession` is refused at every Space endpoint by design (Swan answers
-`404 permissioned_endpoint_unavailable`), so such a session can delete only the
-`blue.catbird.labyrinth.mailboxKeys` repo records.
+No single session can clear both targets, so `--execute` takes exactly one `--targets`:
+  * `--targets spaces`: a Catbird nest session bearer against the nest URL. nest forwards
+    with the session's OAuth grant. Swan lists only per Space type and authority under the
+    granted `space:` scopes (an unfiltered listing needs a `space:*?authority=*` grant no
+    Catbird session holds), and deletes only with `manage=delete` on that type.
+  * `--targets mailbox-keys`: a password (`createSession`) access token sent directly to the
+    account's PDS. nest refuses every `deleteRecord` on `blue.catbird.labyrinth.mailboxKeys`,
+    and Swan refuses password sessions at the Space listing and lifecycle routes.
 """
 
 from __future__ import annotations
@@ -32,8 +36,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
-# Space deletion is a simplespace procedure; `com.atproto.space.deleteSpace` is not served.
-DELETE_SPACE_NSID = "com.atproto.simplespace.deleteSpace"
+# Swan serves Space deletion as `com.atproto.space.deleteSpace`. `com.atproto.simplespace.*`
+# was retired and answers `404 permissioned_endpoint_unavailable` to every method.
+DELETE_SPACE_NSID = "com.atproto.space.deleteSpace"
+LIST_SPACES_NSID = "com.atproto.space.listSpaces"
 
 
 TARGET_SPACE_TYPES = (
@@ -45,6 +51,16 @@ TARGET_SPACE_PREFIXES = (
     "blue.catbird.labyrinth.conversation",
 )
 MAILBOX_KEYS_COLLECTION = "blue.catbird.labyrinth.mailboxKeys"
+# The exact Space types listed. Swan's listing fence needs a grant that covers the requested
+# type and authority, so every listing names one of these and the verified account DID.
+LISTABLE_SPACE_TYPES = TARGET_SPACE_TYPES + TARGET_SPACE_PREFIXES
+# Conversation Spaces cannot be deleted with the Labyrinth conversation scope (it has no `manage`),
+# so a real run that included them would stop at the first one and leave the mailbox Space unpurged.
+# They are skipped unless --include-conversation-spaces is passed.
+CONVERSATION_SPACE_TYPE = "blue.catbird.labyrinth.conversation"
+DEFAULT_SPACE_TYPES = tuple(t for t in LISTABLE_SPACE_TYPES if t != CONVERSATION_SPACE_TYPE)
+SESSION_NEST = "nest"
+SESSION_PDS_PASSWORD = "pds-password"
 
 
 def parse_space_uri(space_uri: str) -> Optional[tuple[str, str, str]]:
@@ -192,11 +208,17 @@ def verify_authenticated_bearer_did(
     *,
     expected_did: str,
     allowed_dids: set[str],
-) -> str:
-    """Verify via Nest (/auth/session) or direct PDS (getSession) that bearer belongs to expected_did."""
+) -> tuple[str, str]:
+    """Verify via Nest (/auth/session) or direct PDS (getSession) that bearer belongs to expected_did.
+
+    Returns (did, session_kind). A bearer nest accepts at /auth/session is a nest session; one
+    only the PDS accepts is a password session, because this helper sends no DPoP proof.
+    """
     base = base_url.rstrip("/")
+    session_kind = SESSION_NEST
     status, data = http_json("GET", f"{base}/auth/session", bearer=bearer)
     if status in (404, 501):
+        session_kind = SESSION_PDS_PASSWORD
         status, data = http_json("GET", f"{base}/xrpc/com.atproto.server.getSession", bearer=bearer)
     if status != 200:
         raise RuntimeError(
@@ -212,7 +234,7 @@ def verify_authenticated_bearer_did(
         )
     if auth_did not in allowed_dids:
         raise RuntimeError(f"Authenticated bearer DID {auth_did!r} is not in --allow-did allowlist")
-    return auth_did
+    return auth_did, session_kind
 
 
 def list_public_mailbox_keys(pds_or_nest_url: str, did: str, bearer: Optional[str]) -> list[str]:
@@ -253,17 +275,50 @@ def list_authenticated_target_spaces(
     bearer: str,
     *,
     verified_did: str,
+    space_types: tuple[str, ...] = LISTABLE_SPACE_TYPES,
 ) -> tuple[list[str], list[str], list[str]]:
     base = nest_url.rstrip("/")
     targets: list[str] = []
     skipped_unowned: list[str] = []
     ignored: list[str] = []
+    for space_type in space_types:
+        if space_type not in LISTABLE_SPACE_TYPES:
+            raise RuntimeError(f"Refusing to list non-Catbird Space type {space_type!r}")
+        _list_target_spaces_of_type(
+            base,
+            bearer,
+            verified_did=verified_did,
+            space_type=space_type,
+            targets=targets,
+            skipped_unowned=skipped_unowned,
+            ignored=ignored,
+        )
+    return sorted(set(targets)), sorted(set(skipped_unowned)), sorted(set(ignored))
+
+
+def _list_target_spaces_of_type(
+    base: str,
+    bearer: str,
+    *,
+    verified_did: str,
+    space_type: str,
+    targets: list[str],
+    skipped_unowned: list[str],
+    ignored: list[str],
+) -> None:
     cursor: Optional[str] = None
     while True:
-        qs = f"?{urllib.parse.urlencode({'cursor': cursor})}" if cursor else ""
-        status, data = http_json("GET", f"{base}/xrpc/com.atproto.space.listSpaces{qs}", bearer=bearer)
+        query = {"spaceType": space_type, "spaceDid": verified_did, "limit": "100"}
+        if cursor:
+            query["cursor"] = cursor
+        qs = urllib.parse.urlencode(query)
+        status, data = http_json("GET", f"{base}/xrpc/{LIST_SPACES_NSID}?{qs}", bearer=bearer)
         if status != 200:
-            raise RuntimeError(f"com.atproto.space.listSpaces failed with HTTP {status}: {data.get('error')}")
+            raise RuntimeError(
+                f"{LIST_SPACES_NSID}(spaceType={space_type}) failed with HTTP {status}: {data.get('error')}. "
+                f"Listing needs a nest session granted a read action on space:{space_type} for {verified_did}; "
+                "narrow the run with --space-type, or use --targets mailbox-keys with a direct PDS password session"
+            )
         for item in data.get("spaces", []):
             uri = item.get("space")
             if not isinstance(uri, str) or not uri:
@@ -277,10 +332,12 @@ def list_authenticated_target_spaces(
                 targets.append(uri)
             else:
                 skipped_unowned.append(uri)
-        cursor = data.get("cursor")
-        if not cursor:
+        next_cursor = data.get("cursor")
+        if not next_cursor:
             break
-    return sorted(set(targets)), sorted(set(skipped_unowned)), sorted(set(ignored))
+        if next_cursor == cursor:
+            raise RuntimeError(f"{LIST_SPACES_NSID}(spaceType={space_type}) repeated cursor {next_cursor!r}")
+        cursor = next_cursor
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -301,6 +358,32 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--session-bearer-env",
         help="Environment variable name holding the authenticated session bearer (never pass tokens on CLI).",
+    )
+    p.add_argument(
+        "--targets",
+        choices=("spaces", "mailbox-keys", "both"),
+        help=(
+            "What to inventory or delete. --execute requires 'spaces' (nest session bearer at the nest URL) "
+            "or 'mailbox-keys' (password session bearer at the account's PDS). Dry-run defaults to 'both'."
+        ),
+    )
+    p.add_argument(
+        "--space-type",
+        action="append",
+        dest="space_types",
+        choices=LISTABLE_SPACE_TYPES,
+        help=(
+            "Limit Space listing and deletion to these Catbird Space types (repeatable; default all "
+            "except conversation Spaces)."
+        ),
+    )
+    p.add_argument(
+        "--include-conversation-spaces",
+        action="store_true",
+        help=(
+            "Also list and delete blue.catbird.labyrinth.conversation Spaces. Off by default: the "
+            "conversation scope has no manage, so deleting one fails and would stop the run."
+        ),
     )
     return p
 
@@ -337,25 +420,62 @@ def main(argv: Optional[list[str]] = None) -> int:
             bearer = os.environ.get(args.session_bearer_env, "").strip() or None
         if args.execute and not bearer:
             parser.error("--execute requires a non-empty token in the env var named by --session-bearer-env")
+        targets_mode = args.targets or "both"
+        if args.execute and targets_mode == "both":
+            parser.error(
+                "--execute needs --targets spaces (nest session) or --targets mailbox-keys "
+                "(direct PDS password session); no single session can delete both"
+            )
+        if targets_mode == "spaces" and not bearer:
+            parser.error("--targets spaces lists Spaces with an authenticated session; pass --session-bearer-env")
+        if args.space_types and targets_mode == "mailbox-keys":
+            parser.error("--space-type applies only to Space targets")
+        want_spaces = targets_mode in ("spaces", "both")
+        want_mailbox_keys = targets_mode in ("mailbox-keys", "both")
+        if args.include_conversation_spaces and targets_mode == "mailbox-keys":
+            parser.error("--include-conversation-spaces applies only to Space targets")
+        if CONVERSATION_SPACE_TYPE in (args.space_types or ()) and not args.include_conversation_spaces:
+            parser.error(f"--space-type {CONVERSATION_SPACE_TYPE} also needs --include-conversation-spaces")
+        if args.space_types:
+            space_types = tuple(dict.fromkeys(args.space_types))
+        elif args.include_conversation_spaces:
+            space_types = LISTABLE_SPACE_TYPES
+        else:
+            space_types = DEFAULT_SPACE_TYPES
         base_url = validate_xrpc_base_url(args.nest_url, has_bearer=bool(bearer))
 
         verified_bearer_did: Optional[str] = None
+        session_kind: Optional[str] = None
         target_spaces: list[str] = []
         skipped_unowned_spaces: list[str] = []
         ignored_spaces: list[str] = []
         if bearer:
-            verified_bearer_did = verify_authenticated_bearer_did(
+            verified_bearer_did, session_kind = verify_authenticated_bearer_did(
                 base_url,
                 bearer,
                 expected_did=args.did,
                 allowed_dids=allowed_dids,
             )
-            target_spaces, skipped_unowned_spaces, ignored_spaces = list_authenticated_target_spaces(
-                base_url,
-                bearer,
-                verified_did=verified_bearer_did,
-            )
-        rkeys = list_public_mailbox_keys(base_url, args.did, bearer)
+            # Refuse a combination the services will reject before any further request, so an
+            # --execute run never stops halfway.
+            if args.execute and want_spaces and session_kind != SESSION_NEST:
+                raise RuntimeError(
+                    "--targets spaces needs a Catbird nest session bearer at the nest URL; "
+                    "Swan refuses password sessions at the Space listing and lifecycle routes"
+                )
+            if args.execute and want_mailbox_keys and session_kind != SESSION_PDS_PASSWORD:
+                raise RuntimeError(
+                    "--targets mailbox-keys needs a password session bearer sent directly to the account's PDS; "
+                    f"nest refuses deleteRecord on {MAILBOX_KEYS_COLLECTION}"
+                )
+            if want_spaces:
+                target_spaces, skipped_unowned_spaces, ignored_spaces = list_authenticated_target_spaces(
+                    base_url,
+                    bearer,
+                    verified_did=verified_bearer_did,
+                    space_types=space_types,
+                )
+        rkeys = list_public_mailbox_keys(base_url, args.did, bearer) if want_mailbox_keys else []
 
         deleted_spaces: list[str] = []
         deleted_rkeys: list[str] = []
@@ -386,12 +506,15 @@ def main(argv: Optional[list[str]] = None) -> int:
                     raise RuntimeError(f"deleteRecord({MAILBOX_KEYS_COLLECTION}/{rkey}) failed with HTTP {st}: {body.get('error')}")
                 deleted_rkeys.append(rkey)
 
-            rem_spaces, _, _ = list_authenticated_target_spaces(
-                base_url,
-                bearer,
-                verified_did=verified_bearer_did,
-            )
-            rem_rkeys = list_public_mailbox_keys(base_url, args.did, bearer)
+            rem_spaces: list[str] = []
+            if want_spaces:
+                rem_spaces, _, _ = list_authenticated_target_spaces(
+                    base_url,
+                    bearer,
+                    verified_did=verified_bearer_did,
+                    space_types=space_types,
+                )
+            rem_rkeys = list_public_mailbox_keys(base_url, args.did, bearer) if want_mailbox_keys else []
             if rem_spaces or rem_rkeys:
                 raise RuntimeError(
                     f"Post-delete verification failed for {args.did}: remaining_spaces={rem_spaces}, remaining_mailbox_keys={rem_rkeys}"
@@ -400,6 +523,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         report["xrpc_result"] = {
             "did": args.did,
             "verified_bearer_did": verified_bearer_did,
+            "session_kind": session_kind,
+            "targets": targets_mode,
+            "space_types_listed": list(space_types) if want_spaces and bearer else [],
             "target_spaces_found": target_spaces,
             "skipped_unowned_catbird_spaces": skipped_unowned_spaces,
             "ignored_non_catbird_spaces": ignored_spaces,
