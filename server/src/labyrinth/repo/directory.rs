@@ -319,7 +319,8 @@ pub async fn record_head(
                 caller.device_id,
                 &caller.signing_key,
                 sig,
-            )?;
+            )
+            .map_err(|_| LabyrinthError::not_authorized("promotionSig does not verify"))?;
         } else if caller.status == "pending_approval" {
             if require_promotion_sig() {
                 return Err(LabyrinthError::not_authorized(
