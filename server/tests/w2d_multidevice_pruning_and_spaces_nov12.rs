@@ -3797,7 +3797,7 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
     .await;
     assert_eq!(
         er2_del_status,
-        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
         "pending_approval device must be blocked from deleteRecoveryShare"
     );
     let (dv2_read, dv2_read_body) = http::send(
