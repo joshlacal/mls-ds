@@ -172,6 +172,10 @@ pub(crate) async fn admit_unsigned_read_for_subject(
 ) -> Result<(VerifiedReadAdmission, String), ChatFailure> {
     require_cutover(runtime, endpoint)?;
     let principal = verify_service_principal(pool, endpoint, headers).await?;
+    // Every GET read requires cryptographic device-key proof (`catbird-chat-read*`).
+    // Non-GET read admissions (e.g. `POST getSubscriptionTicket`) verify device-signed
+    // headers whenever supplied; unsigned calls NEVER stamp `last_active_at` or clear
+    // `dormant_at`, so an account-only token cannot wake a dormant sibling device.
     if method.as_str() == "GET"
         || crate::chat_protocol::read_auth::has_any_read_auth_header(headers)
     {
@@ -183,20 +187,6 @@ pub(crate) async fn admit_unsigned_read_for_subject(
             headers,
         )
         .await?;
-    } else if let Ok(device_uuid) = uuid::Uuid::parse_str(actor_device_id) {
-        let _ = sqlx::query(
-            "UPDATE chat.devices \
-             SET last_active_at = $3, dormant_at = NULL \
-             WHERE user_did = $1 AND device_id = $2 AND status = 'active' \
-               AND (last_active_at IS DISTINCT FROM $3 OR dormant_at IS NOT NULL)",
-        )
-        .bind(principal.did())
-        .bind(device_uuid)
-        .bind(crate::chat_protocol::device_activity::coarse_activity_day(
-            crate::sim_hooks::current_utc(),
-        ))
-        .execute(pool)
-        .await;
     }
     let subject = principal.did().to_owned();
     let admission =

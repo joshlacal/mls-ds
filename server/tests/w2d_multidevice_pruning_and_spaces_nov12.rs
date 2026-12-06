@@ -3127,6 +3127,21 @@ fn build_epoch_public_for_device(
     (val, EpochLink { signing_seed, head })
 }
 
+fn build_promotion_sig_for_device(
+    dev: &DeviceIdentity,
+    epoch_signing_seed: [u8; 32],
+    head: &[u8; 32],
+) -> String {
+    let chat_pub = dev.device_signing.verifying_key().to_bytes();
+    let msg = catbird_server::labyrinth::heads::promotion_sig_message(
+        &dev.did,
+        dev.device_id,
+        &chat_pub,
+        head,
+    );
+    URL_SAFE_NO_PAD.encode(xeddsa_sign(epoch_signing_seed, &msg))
+}
+
 #[tokio::test]
 async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self_promotion() {
     let _env_guard = W2D_ENV_LOCK.lock().await;
@@ -3535,10 +3550,14 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
     .unwrap();
     assert_eq!(status_after_forged, "pending_approval");
 
-    // 7. A valid chained restore promotes at once, even while another device
-    //    is awake. The chained head proves the recovery code or backup
-    //    passkey, and the account owner chose that proof over the sibling
-    //    approval and the one-hour deny window.
+    // 7. Phase 1 `promotionSig` verification (`acf_00019fc8`):
+    //    Submitting `valid_ep1` with a forged `promotionSig` ALWAYS fails closed
+    //    (`401 NotAuthorized`) and keeps `alice_d2` in `pending_approval`. Once
+    //    `promotionSig` proves caller-bound possession of the epoch signing secret,
+    //    promotion succeeds at once even while another device is awake (overriding
+    //    the sibling approval and one-hour deny window). Requiring `promotionSig`
+    //    when omitted is gated behind `LABYRINTH_REQUIRE_PROMOTION_SIG=true` during
+    //    Phase 1 rollout so existing clients continue to rotate heads.
     let (valid_ep1, alice_link1) =
         build_epoch_public_for_device(&alice_d2, 1, [0x32_u8; 32], Some(alice_link0), None);
     let alice_d1_awake: bool = sqlx::query_scalar(
@@ -3554,15 +3573,46 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
         alice_d1_awake,
         "the sibling must still be awake for this check"
     );
+
+    let forged_promo_sig =
+        build_promotion_sig_for_device(&alice_d2, [0x99_u8; 32], &alice_link1.head);
+    let (st_ep1_bad_promo, ep1_bad_promo_body) = http::send(
+        router.clone(),
+        alice_d2.labyrinth_post_request(
+            "publishEpochHead",
+            &json!({ "epoch": valid_ep1.clone(), "promotionSig": forged_promo_sig }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_ep1_bad_promo,
+        StatusCode::UNAUTHORIZED,
+        "chained EpochPublic with forged promotionSig must fail closed: {ep1_bad_promo_body}"
+    );
+    let status_still_pending: String = sqlx::query_scalar(
+        "SELECT status FROM chat.devices WHERE user_did = $1 AND device_id = $2",
+    )
+    .bind(&alice_acct.did)
+    .bind(alice_d2.device_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status_still_pending, "pending_approval");
+
+    let valid_promo_d2 =
+        build_promotion_sig_for_device(&alice_d2, alice_link0.signing_seed, &alice_link1.head);
     let (st_ep1, ep1_body) = http::send(
         router.clone(),
-        alice_d2.labyrinth_post_request("publishEpochHead", &json!({ "epoch": valid_ep1.clone() })),
+        alice_d2.labyrinth_post_request(
+            "publishEpochHead",
+            &json!({ "epoch": valid_ep1.clone(), "promotionSig": valid_promo_d2 }),
+        ),
     )
     .await;
     assert_eq!(
         st_ep1,
         StatusCode::OK,
-        "valid recovery publishEpochHead must succeed: {ep1_body}"
+        "valid recovery publishEpochHead with promotionSig must succeed: {ep1_body}"
     );
 
     // Idempotent replay of `epoch = 1` also succeeds (`200 OK`).
@@ -3634,14 +3684,20 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
     )
     .await;
     assert_eq!(d3_early, StatusCode::UNAUTHORIZED);
-    // No active sibling is left to see a notice or approve. A chained head
-    // proves the recovery secret (code or backup passkey), so the restore
-    // promotes at once instead of stranding the account behind the hold.
-    let (alice_ep2, _) =
+    // No active sibling is left to see a notice or approve. A chained head +
+    // caller-bound promotionSig proves the recovery secret (code or backup
+    // passkey), so the restore promotes at once instead of stranding the
+    // account behind the hold.
+    let (alice_ep2, alice_link2) =
         build_epoch_public_for_device(&alice_d3, 2, [0x33_u8; 32], Some(alice_link1), None);
+    let valid_promo_d3 =
+        build_promotion_sig_for_device(&alice_d3, alice_link1.signing_seed, &alice_link2.head);
     let (d3_restore_status, d3_restore_body) = http::send(
         router.clone(),
-        alice_d3.labyrinth_post_request("publishEpochHead", &json!({ "epoch": alice_ep2 })),
+        alice_d3.labyrinth_post_request(
+            "publishEpochHead",
+            &json!({ "epoch": alice_ep2, "promotionSig": valid_promo_d3 }),
+        ),
     )
     .await;
     assert_eq!(d3_restore_status, StatusCode::OK, "{d3_restore_body}");
@@ -3692,6 +3748,58 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
     .await
     .unwrap();
     assert_eq!(dave_notices, 0);
+
+    // Conversely (`acf_54bd7bbb`), an account whose earlier device stored a live
+    // `labyrinth.recovery_shares` row (even with zero epoch heads/floor and zero
+    // conversations) MUST land in `pending_approval` after revoking all prior
+    // devices so a post-signout PDS takeover cannot immediately delete or list
+    // stored recovery shares.
+    let erin_acct = AccountIdentity::create().await;
+    let erin_d1 = DeviceIdentity::build(&erin_acct, "Erin Signed-Out Mac", 2);
+    let erin_d2 = DeviceIdentity::build(&erin_acct, "Erin Post-Revoke Device", 2);
+    let (er1_status, er1_body) = http::send(router.clone(), erin_d1.enroll_request()).await;
+    assert_eq!(er1_status, StatusCode::OK, "{er1_body}");
+    let erin_vid = [0x44_u8; 16];
+    sqlx::query(
+        "INSERT INTO labyrinth.recovery_shares \
+         (owner_did, vdevice_id, mechanism, encrypted_share, nonce, kek_key_id, fetch_verifier, created_by_device_id, created_at) \
+         VALUES ($1, $2, 'passkey', $3, $4, 'test-kek-1', $5, $6, now())",
+    )
+    .bind(&erin_acct.did)
+    .bind(&erin_vid[..])
+    .bind(&[0x66_u8; 48][..])
+    .bind(&[0x77_u8; 12][..])
+    .bind(&[0x55_u8; 32][..])
+    .bind(erin_d1.device_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let erin_self_revoke = erin_d1.revocation_wrapper(erin_d1.device_id, 1);
+    let (er1_rev_status, er1_rev_body) = http::send(
+        router.clone(),
+        erin_d1.dpop_signed_post_request("blue.catbird.chat.revokeDevice", &erin_self_revoke),
+    )
+    .await;
+    assert_eq!(er1_rev_status, StatusCode::OK, "{er1_rev_body}");
+    let (er2_status, er2_body) = http::send(router.clone(), erin_d2.enroll_request()).await;
+    assert_eq!(er2_status, StatusCode::OK, "{er2_body}");
+    assert_eq!(
+        er2_body["device"]["status"], "pending_approval",
+        "live labyrinth.recovery_shares must hold post-revocation re-enrollment in pending_approval"
+    );
+    let (er2_del_status, _) = http::send(
+        router.clone(),
+        erin_d2.labyrinth_post_request(
+            "deleteRecoveryShare",
+            &json!({ "vdeviceId": { "$bytes": STANDARD.encode(erin_vid) } }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        er2_del_status,
+        StatusCode::FORBIDDEN,
+        "pending_approval device must be blocked from deleteRecoveryShare"
+    );
     let (dv2_read, dv2_read_body) = http::send(
         router.clone(),
         dave_d2.dpop_get_request(

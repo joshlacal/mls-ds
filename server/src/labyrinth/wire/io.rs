@@ -33,11 +33,58 @@ pub fn body<T: DeserializeOwned>(bytes: &[u8]) -> LabyrinthResult<T> {
     serde_json::from_slice(bytes).map_err(|e| LabyrinthError::invalid(e.to_string()))
 }
 
+/// Optional 64-byte XEdDSA pending-device promotion signature (`promotionSig`),
+/// accepted as either a bare base64/base64url string or ATProto `{"$bytes": "..."}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromotionSigInput(pub Vec<u8>);
+
+impl PromotionSigInput {
+    pub fn array(&self) -> LabyrinthResult<[u8; 64]> {
+        self.0
+            .as_slice()
+            .try_into()
+            .map_err(|_| LabyrinthError::invalid("promotionSig must be 64 bytes"))
+    }
+}
+
+impl<'de> Deserialize<'de> for PromotionSigInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Raw(String),
+            AtBytes(super::bytes::Bytes),
+        }
+
+        match Repr::deserialize(deserializer)? {
+            Repr::AtBytes(bytes) => Ok(Self(bytes.0)),
+            Repr::Raw(encoded) => {
+                use base64::engine::general_purpose::{
+                    STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD,
+                };
+                use base64::Engine as _;
+                let trimmed = encoded.trim();
+                let decoded = URL_SAFE_NO_PAD
+                    .decode(trimmed)
+                    .or_else(|_| URL_SAFE.decode(trimmed))
+                    .or_else(|_| STANDARD.decode(trimmed))
+                    .or_else(|_| STANDARD_NO_PAD.decode(trimmed))
+                    .map_err(|_| {
+                        serde::de::Error::custom("promotionSig must be valid base64 or $bytes")
+                    })?;
+                Ok(Self(decoded))
+            }
+        }
+    }
+}
+
 /// `publishEpochHead` input.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PublishHeadIn {
     pub epoch: Box<RawValue>,
+    #[serde(default)]
+    pub promotion_sig: Option<PromotionSigInput>,
 }
 
 /// `{items, cursor?}`.

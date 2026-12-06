@@ -100,7 +100,7 @@ fn configure_security_env() {
     std::env::set_var("SERVICE_DID", "did:web:destination.catbird.blue");
     std::env::set_var("ENFORCE_LXM", "true");
     std::env::set_var("ENFORCE_JTI", "true");
-    std::env::set_var("JTI_TTL_SECONDS", "120");
+    std::env::set_var("JTI_TTL_SECONDS", "360");
     catbird_server::federation::open_federation_for_test();
 }
 

@@ -139,6 +139,29 @@ fn validate_receipt_startup(
     }
 }
 
+fn validate_direct_xrpc_proxy_startup(
+    is_production: bool,
+    release_build: bool,
+    proxy_env_present: bool,
+) -> Result<(), &'static str> {
+    if !proxy_env_present {
+        return Ok(());
+    }
+    if release_build {
+        return Err(
+            "SECURITY ERROR: ENABLE_DIRECT_XRPC_PROXY is set in a RELEASE build. \
+             This debug-only feature exposes all XRPC traffic and must never be enabled in release builds.",
+        );
+    }
+    if is_production {
+        return Err(
+            "SECURITY ERROR: ENABLE_DIRECT_XRPC_PROXY is set in a PRODUCTION environment. \
+             Refusing to mount unauthenticated XRPC proxy when APP_ENV/runtime is production.",
+        );
+    }
+    Ok(())
+}
+
 fn is_production_environment() -> bool {
     let explicit_env = std::env::var("APP_ENV")
         .or_else(|_| std::env::var("ENVIRONMENT"))
@@ -660,6 +683,23 @@ async fn main() -> anyhow::Result<()> {
         "Authentication configuration loaded"
     );
 
+    auth::validate_jti_ttl_startup(std::env::var("JTI_TTL_SECONDS").ok().as_deref())
+        .unwrap_or_else(|error| panic!("Refusing to start: {error}"));
+
+    let enable_metrics = truthy_env_var("ENABLE_METRICS");
+    metrics::validate_metrics_startup(
+        enable_metrics,
+        std::env::var("METRICS_TOKEN").ok().as_deref(),
+    )
+    .unwrap_or_else(|error| panic!("Refusing to start: {error}"));
+
+    validate_direct_xrpc_proxy_startup(
+        is_production,
+        cfg!(not(debug_assertions)),
+        std::env::var_os("ENABLE_DIRECT_XRPC_PROXY").is_some(),
+    )
+    .unwrap_or_else(|error| panic!("Refusing to start: {error}"));
+
     if is_production {
         if truthy_env_var("ALLOW_UNSAFE_AUTH") {
             panic!(
@@ -1127,10 +1167,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let metrics_router = if matches!(
-        std::env::var("ENABLE_METRICS").as_deref(),
-        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("YES")
-    ) {
+    let metrics_router = if enable_metrics {
         Router::new()
             .route("/metrics", get(metrics::metrics_handler))
             .with_state(metrics_handle)
@@ -1149,33 +1186,19 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(debug_assertions)]
     let base_router = {
         let mut base_router = base_router;
-        if matches!(
-            std::env::var("ENABLE_DIRECT_XRPC_PROXY").as_deref(),
-            Ok("1") | Ok("true") | Ok("TRUE")
-        ) {
+        if !is_production && truthy_env_var("ENABLE_DIRECT_XRPC_PROXY") {
             let upstream = std::env::var("UPSTREAM_XRPC_BASE")
                 .unwrap_or_else(|_| "http://127.0.0.1:3000".to_string());
-            let proxy_state = xrpc_proxy::ProxyState {
-                client: reqwest::Client::new(),
-                base: upstream,
-            };
+            let proxy_state = xrpc_proxy::ProxyState::try_new_loopback(&upstream)
+                .unwrap_or_else(|error| panic!("Refusing to start debug XRPC proxy: {error}"));
             let proxy_router = Router::new()
                 .route("/xrpc/*rest", any(xrpc_proxy::proxy))
                 .with_state(proxy_state);
             base_router = base_router.merge(proxy_router);
-            tracing::warn!("⚠️  ENABLE_DIRECT_XRPC_PROXY is enabled (DEBUG BUILD ONLY); forward-all /xrpc/* is active");
+            tracing::warn!("⚠️  ENABLE_DIRECT_XRPC_PROXY is enabled (NON-PROD DEBUG BUILD ONLY); loopback /xrpc/* proxy is active");
         }
         base_router
     };
-
-    #[cfg(not(debug_assertions))]
-    if std::env::var("ENABLE_DIRECT_XRPC_PROXY").is_ok() {
-        panic!(
-            "SECURITY ERROR: ENABLE_DIRECT_XRPC_PROXY is set in a RELEASE build. \
-             This debug-only feature exposes all XRPC traffic and must never be enabled in production. \
-             Remove the environment variable to proceed."
-        );
-    }
 
     let ds_router = Router::new()
         .route(
@@ -2342,7 +2365,6 @@ mod tests {
             .expect("response");
         assert_eq!(too_large_labyrinth.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
-
     #[tokio::test]
     async fn federated_cors_preflight_and_responses_allow_browser_xrpc_without_credentials() {
         let base_router =
@@ -2508,5 +2530,23 @@ mod tests {
             .headers()
             .get("access-control-allow-origin")
             .is_none());
+    }
+
+    #[test]
+    fn direct_xrpc_proxy_startup_rejects_production_and_release_builds() {
+        assert!(validate_direct_xrpc_proxy_startup(false, false, false).is_ok());
+        assert!(validate_direct_xrpc_proxy_startup(true, false, false).is_ok());
+        assert!(validate_direct_xrpc_proxy_startup(false, true, false).is_ok());
+        assert!(validate_direct_xrpc_proxy_startup(true, true, false).is_ok());
+
+        // Non-production debug build may opt in (still constrained to loopback upstream).
+        assert!(validate_direct_xrpc_proxy_startup(false, false, true).is_ok());
+
+        // Debug build running with APP_ENV=production MUST refuse to start.
+        assert!(validate_direct_xrpc_proxy_startup(true, false, true).is_err());
+
+        // Any release build with ENABLE_DIRECT_XRPC_PROXY set MUST refuse to start.
+        assert!(validate_direct_xrpc_proxy_startup(false, true, true).is_err());
+        assert!(validate_direct_xrpc_proxy_startup(true, true, true).is_err());
     }
 }

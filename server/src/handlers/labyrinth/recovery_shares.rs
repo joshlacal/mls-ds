@@ -207,14 +207,19 @@ pub async fn get_recovery_share(
                 .is_some_and(|row| verifier_matches(&row.fetch_verifier, &supplied));
             if !matches {
                 throttle_bad_fetch(read.caller.device_id, &headers, peer)?;
-                repo::record_denied(
-                    &mut read.tx,
-                    &did,
-                    &vid,
-                    read.caller.device_id,
-                    read.instant,
-                )
-                .await?;
+                // Record immutable `fetchDenied` audit rows only when a live share
+                // exists at `(did, vdeviceId)` so nonexistent random `vdeviceId`
+                // probes cannot grow `labyrinth.recovery_share_events` unboundedly.
+                if stored.is_some() {
+                    repo::record_denied(
+                        &mut read.tx,
+                        &did,
+                        &vid,
+                        read.caller.device_id,
+                        read.instant,
+                    )
+                    .await?;
+                }
                 read.finish_read().await?;
                 return Err(unavailable());
             }

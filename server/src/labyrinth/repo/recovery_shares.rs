@@ -16,6 +16,7 @@ use crate::labyrinth::recovery_tombstones::RecoveryTombstones;
 
 const MAX_LIVE_PER_DID: i64 = 16;
 const MAX_NEW_PER_DEVICE_DAY: i64 = 8;
+const MAX_DENIED_EVENTS_PER_DID_HOUR: i64 = 64;
 
 fn unavailable() -> LabyrinthError {
     LabyrinthError::not_found("RecoveryShareUnavailable")
@@ -331,6 +332,18 @@ pub async fn record_denied(
     actor: Uuid,
     at: DateTime<Utc>,
 ) -> LabyrinthResult<()> {
+    let recent_denied: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM labyrinth.recovery_share_events \
+         WHERE owner_did=$1 AND kind='fetchDenied' \
+           AND at > $2 - INTERVAL '1 hour'",
+    )
+    .bind(did)
+    .bind(at)
+    .fetch_one(&mut *conn)
+    .await?;
+    if recent_denied >= MAX_DENIED_EVENTS_PER_DID_HOUR {
+        return Ok(());
+    }
     event(conn, did, vid, "fetchDenied", Some(actor), at).await
 }
 
