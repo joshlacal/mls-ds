@@ -3759,15 +3759,18 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
     let erin_d2 = DeviceIdentity::build(&erin_acct, "Erin Post-Revoke Device", 2);
     let (er1_status, er1_body) = http::send(router.clone(), erin_d1.enroll_request()).await;
     assert_eq!(er1_status, StatusCode::OK, "{er1_body}");
+    let erin_vid = [0x44_u8; 16];
     sqlx::query(
         "INSERT INTO labyrinth.recovery_shares \
-         (owner_did, credential_id, authenticator_pubkey, share_ciphertext, backup_cid, created_at) \
-         VALUES ($1, $2, $3, $4, 'bafyreierinbackupcid0000000000000000000000000000000000000000', now())",
+         (owner_did, vdevice_id, mechanism, encrypted_share, nonce, kek_key_id, fetch_verifier, created_by_device_id, created_at) \
+         VALUES ($1, $2, 'passkey', $3, $4, 'test-kek-1', $5, $6, now())",
     )
     .bind(&erin_acct.did)
-    .bind(&[0x44_u8; 32][..])
-    .bind(&[0x55_u8; 65][..])
-    .bind(&[0x66_u8; 60][..])
+    .bind(&erin_vid[..])
+    .bind(&[0x66_u8; 48][..])
+    .bind(&[0x77_u8; 12][..])
+    .bind(&[0x55_u8; 32][..])
+    .bind(erin_d1.device_id)
     .execute(&pool)
     .await
     .unwrap();
@@ -3788,7 +3791,7 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
         router.clone(),
         erin_d2.labyrinth_post_request(
             "deleteRecoveryShare",
-            &json!({ "credentialId": { "$bytes": STANDARD.encode([0x44_u8; 32]) } }),
+            &json!({ "vdeviceId": { "$bytes": STANDARD.encode(erin_vid) } }),
         ),
     )
     .await;
