@@ -1,6 +1,6 @@
 -- Hand objects created by a hand-applied migration to the application role.
 --
--- Included (\ir) by the hand-run migration steps (05, 06) inside their commit
+-- Included (\ir) by the hand-run migration steps (05, 06, 07) inside their commit
 -- transaction, after the migrations and their post-checks.
 --
 -- Why: sqlx applies migrations as the application role, so every object it

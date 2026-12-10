@@ -559,6 +559,7 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
                 "04-assert-pq0010-post-cutover.sql",
                 "05-apply-invite-link-migrations.sql",
                 "06-apply-security-hardening-migrations.sql",
+                "07-apply-pending-device-expiry-migration.sql",
             ],
         )
         for sql_file in sql_files:
@@ -581,7 +582,11 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
         self.assertIn("OWNER TO %I", handoff)
         self.assertNotIn("OWNER TO catbird", handoff)
         self.assertIn("ASSERT v_left = 0", handoff)
-        for name in ("05-apply-invite-link-migrations.sql", "06-apply-security-hardening-migrations.sql"):
+        for name in (
+            "05-apply-invite-link-migrations.sql",
+            "06-apply-security-hardening-migrations.sql",
+            "07-apply-pending-device-expiry-migration.sql",
+        ):
             text = (self.cutover_dir / name).read_text()
             include = r"\ir handoff-migration-object-ownership.inc.psql"
             self.assertEqual(text.count(include), 1, name)
@@ -652,7 +657,12 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
         )
         # Later migrations get their own hand-run step; together the steps
         # must cover every migration newer than the pq0010 one.
-        self.assertEqual(newer, applied_here + list(self.HARDENING_MIGRATIONS.values()))
+        self.assertEqual(
+            newer,
+            applied_here
+            + list(self.HARDENING_MIGRATIONS.values())
+            + list(self.EXPIRY_MIGRATIONS.values()),
+        )
         # 04 pins 159 migrations, so the runner must finish before this step.
         self.assertNotIn("05-apply-invite-link-migrations", self.runner_py.read_text())
         self.assertNotIn("05-apply-invite-link-migrations", self.runner_sh.read_text())
@@ -684,14 +694,40 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
             self.assertIn(f"'{description}'", step)
         self.assertEqual(includes, sorted(includes), "migrations must be applied in version order")
-        # Every migration on disk is covered by step 00, 05 or 06, so the
-        # newest one here is the newest the delivery service can require.
-        newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
-        self.assertEqual(newest, list(self.HARDENING_MIGRATIONS.values())[-1])
+        # Step 07 starts from the state this step leaves.
+        expiry_step = (self.cutover_dir / "07-apply-pending-device-expiry-migration.sql").read_text()
+        newest_here = list(self.HARDENING_MIGRATIONS.values())[-1]
+        checksum = hashlib.sha384((SERVER / "migrations" / newest_here).read_bytes()).hexdigest()
+        self.assertIn(checksum, expiry_step)
         # The backfill disables two triggers; the step must prove they are back.
         self.assertIn("tgenabled = 'D'", step)
         self.assertNotIn("06-apply-security-hardening", self.runner_py.read_text())
         self.assertNotIn("06-apply-security-hardening", self.runner_sh.read_text())
+
+    EXPIRY_MIGRATIONS = {
+        "20261210000001": "20261210000001_pending_device_expiry.sql",
+    }
+
+    def test_pending_device_expiry_migration_step_pins_real_checksums_and_stays_out_of_the_runner(self):
+        name = "07-apply-pending-device-expiry-migration.sql"
+        step = (self.cutover_dir / name).read_text()
+        self.assertIn("164 AND v_max_version = 20261203000003", step)
+        self.assertIn("165 AND v_max_version = 20261210000001", step)
+        for version, migration in self.EXPIRY_MIGRATIONS.items():
+            # sqlx records the SHA-384 of the migration file's bytes.
+            checksum = hashlib.sha384((SERVER / "migrations" / migration).read_bytes()).hexdigest()
+            self.assertIn(checksum, step, migration)
+            self.assertIn(version, step, migration)
+            self.assertIn("\\ir ../../server/migrations/" + migration, step)
+            # sqlx derives the description from the file name.
+            description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
+            self.assertIn(f"'{description}'", step)
+        # Every migration on disk is covered by step 00, 05, 06 or 07, so the
+        # newest one here is the newest the delivery service can require.
+        newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
+        self.assertEqual(newest, list(self.EXPIRY_MIGRATIONS.values())[-1])
+        self.assertNotIn("07-apply-pending-device-expiry", self.runner_py.read_text())
+        self.assertNotIn("07-apply-pending-device-expiry", self.runner_sh.read_text())
 
     def _run_cutover_with_stubs(
         self,
