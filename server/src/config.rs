@@ -679,6 +679,9 @@ pub struct ChatRetentionConfig {
     pub device_dormant_after_hours: i64,
     pub application_payload_ttl_hours: i64,
     pub pending_device_hold_hours: i64,
+    /// Hours after which an unapproved, never-promoted `pending_approval`
+    /// device with no activity is revoked (`CHAT_PENDING_DEVICE_EXPIRY_HOURS`).
+    pub pending_device_expiry_hours: i64,
 }
 
 impl Default for ChatRetentionConfig {
@@ -688,6 +691,8 @@ impl Default for ChatRetentionConfig {
             application_payload_ttl_hours: APPLICATION_RETENTION_DAYS * 24,
             pending_device_hold_hours:
                 crate::chat_protocol::device_activity::PENDING_DEVICE_HOLD_FLOOR_HOURS,
+            pending_device_expiry_hours:
+                crate::chat_protocol::device_activity::PENDING_DEVICE_EXPIRY_DEFAULT_HOURS,
         }
     }
 }
@@ -697,6 +702,8 @@ impl ChatRetentionConfig {
         Self {
             pending_device_hold_hours:
                 crate::chat_protocol::device_activity::pending_device_hold_hours(),
+            pending_device_expiry_hours:
+                crate::chat_protocol::device_activity::pending_device_expiry_hours(),
             ..Self::default()
         }
     }

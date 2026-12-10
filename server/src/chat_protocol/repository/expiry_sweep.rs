@@ -82,6 +82,8 @@ pub enum ExpirySweepError {
     Execution(ExecutorError),
     #[error("clean-chat expiry sweep direct request error: {0}")]
     DirectRequest(String),
+    #[error("clean-chat pending device expiry error: {0}")]
+    PendingDeviceExpiry(String),
 }
 
 impl From<ExecutorError> for ExpirySweepError {
@@ -635,6 +637,308 @@ pub async fn mark_inactive_devices(
     }
     tx.commit().await?;
     Ok(marked_count)
+}
+
+// ===========================================================================
+// Pending-device expiry — abandoned `pending_approval` devices.
+// ===========================================================================
+
+/// One pending device the sweep revoked. The worker uses it for the same
+/// post-commit effects a signed `revokeDevice` triggers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExpiredPendingDevice {
+    pub user_did: String,
+    pub device_id: Uuid,
+    pub revocation_id: Uuid,
+}
+
+/// Tallies of one pending-device expiry pass.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PendingDeviceExpiryOutcome {
+    /// Devices revoked and committed in this pass.
+    pub expired: Vec<ExpiredPendingDevice>,
+    /// Candidates left alone: busy (locked by a concurrent request), no longer
+    /// eligible under the lock, or holding conversation work a server-authored
+    /// revocation cannot release.
+    pub skipped: usize,
+    /// Candidates whose transaction failed; each was rolled back.
+    pub errors: usize,
+}
+
+/// Outcome of one candidate's transaction.
+enum PendingDeviceExpiry {
+    Expired(ExpiredPendingDevice),
+    Skipped,
+}
+
+/// Revoke up to `limit` local `pending_approval` devices that were never
+/// approved or promoted and have shown no activity for `expire_after`.
+///
+/// A pending device's activity is its enrollment: request authentication does
+/// not stamp `last_active_at` while a device is pending, so the clock runs from
+/// the later of its coarse `last_active_at` day (given the same one-day margin
+/// as the dormancy sweep) and its precise pending notice.
+///
+/// Each device is revoked in its own transaction through the ordinary terminal
+/// state: an immutable `pending_expiry` row in `chat.device_revocations`, the
+/// device and its current key `revoked`, every live key package retired
+/// (`revoked`, or `expired` at its own `not_after` once that has passed), its
+/// push-gateway binding deleted and its unblocked application payloads pruned,
+/// exactly as `revokeDevice` completes. The principal row and then the device
+/// row are locked `SKIP LOCKED`, the order enrollment, approval and sibling
+/// revocation use, so the sweep never waits on live traffic: a busy device is
+/// left for the next pass. Every eligibility fact is re-read under those
+/// locks, so an approval or recovery promotion that commits first leaves the
+/// device active and untouched, and one that commits after finds it revoked and
+/// fails (`DeviceRevoked`, or the promotion's status compare-and-set).
+///
+/// A pending device that holds conversation work (a leaf, a Welcome, a direct
+/// request delivery, a reservation, a reserved package, or an open leaf
+/// recovery request) is never expired here: releasing that work needs the
+/// signed G6 revocation planner, and a sibling can still revoke it. Chat
+/// admission refuses every signed conversation mutation from a pending device,
+/// so it cannot originate a membership request that would outlive it.
+pub async fn expire_abandoned_pending_devices(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    expire_after: chrono::Duration,
+    limit: i64,
+) -> Result<PendingDeviceExpiryOutcome, ExpirySweepError> {
+    let accepted_at = DateTime::from_timestamp_millis(now.timestamp_millis())
+        .ok_or(ExpirySweepError::TrustedInstantMismatch)?;
+    let notice_cutoff = accepted_at - expire_after;
+    let activity_cutoff = notice_cutoff - chrono::Duration::days(1);
+    let candidates: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT d.user_did, d.device_id \
+           FROM chat.devices d \
+           JOIN chat.device_promotion_audit notice \
+             ON notice.user_did = d.user_did AND notice.device_id = d.device_id \
+            AND notice.event_kind = 'pending_notice' \
+          WHERE d.status = 'pending_approval' AND d.revoked_at IS NULL \
+            AND d.device_origin = 'local' \
+            AND d.last_active_at <= $1 \
+            AND notice.recorded_at <= $2 \
+          ORDER BY d.last_active_at ASC, d.user_did ASC, d.device_id ASC \
+          LIMIT $3",
+    )
+    .bind(activity_cutoff)
+    .bind(notice_cutoff)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+
+    let mut outcome = PendingDeviceExpiryOutcome::default();
+    for (user_did, device_id) in candidates {
+        match expire_one_pending_device(
+            pool,
+            &user_did,
+            device_id,
+            accepted_at,
+            activity_cutoff,
+            notice_cutoff,
+        )
+        .await
+        {
+            Ok(PendingDeviceExpiry::Expired(expired)) => outcome.expired.push(expired),
+            Ok(PendingDeviceExpiry::Skipped) => outcome.skipped += 1,
+            Err(error) => {
+                outcome.errors += 1;
+                tracing::warn!(
+                    user_did = %crate::crypto::redact_for_log(&user_did),
+                    device_id = %device_id,
+                    %error,
+                    "pending device expiry failed; the device stays pending"
+                );
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+#[derive(sqlx::FromRow)]
+struct LockedPendingDevice {
+    status: String,
+    device_origin: String,
+    auth_generation: i64,
+    last_active_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    notice_at: Option<DateTime<Utc>>,
+    ever_approved: bool,
+    holds_conversation_work: bool,
+}
+
+async fn expire_one_pending_device(
+    pool: &PgPool,
+    user_did: &str,
+    device_id: Uuid,
+    accepted_at: DateTime<Utc>,
+    activity_cutoff: DateTime<Utc>,
+    notice_cutoff: DateTime<Utc>,
+) -> Result<PendingDeviceExpiry, ExpirySweepError> {
+    let mut tx = pool.begin().await?;
+    let principal: Option<String> = sqlx::query_scalar(
+        "SELECT user_did FROM chat.principals WHERE user_did = $1 FOR UPDATE SKIP LOCKED",
+    )
+    .bind(user_did)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if principal.is_none() {
+        tx.rollback().await?;
+        return Ok(PendingDeviceExpiry::Skipped);
+    }
+    let device: Option<LockedPendingDevice> = sqlx::query_as(
+        "SELECT d.status, d.device_origin, d.auth_generation, d.last_active_at, d.updated_at, \
+                (SELECT n.recorded_at FROM chat.device_promotion_audit n \
+                  WHERE n.user_did = d.user_did AND n.device_id = d.device_id \
+                    AND n.event_kind = 'pending_notice') AS notice_at, \
+                (EXISTS (SELECT 1 FROM chat.device_promotion_audit p \
+                          WHERE p.user_did = d.user_did AND p.device_id = d.device_id \
+                            AND p.event_kind = 'recovery_promoted') \
+                 OR EXISTS (SELECT 1 FROM chat.device_approvals a \
+                             WHERE a.target_did = d.user_did \
+                               AND a.target_device_id = d.device_id)) AS ever_approved, \
+                (EXISTS (SELECT 1 FROM chat.member_devices m \
+                          WHERE m.user_did = d.user_did AND m.device_id = d.device_id) \
+                 OR EXISTS (SELECT 1 FROM chat.welcome_deliveries w \
+                             WHERE w.recipient_did = d.user_did \
+                               AND w.recipient_device_id = d.device_id) \
+                 OR EXISTS (SELECT 1 FROM chat.direct_request_device_deliveries r \
+                             WHERE r.owner_did = d.user_did AND r.owner_device_id = d.device_id) \
+                 OR EXISTS (SELECT 1 FROM chat.key_package_reservations kr \
+                             WHERE kr.status = 'active' \
+                               AND ((kr.recipient_did = d.user_did \
+                                     AND kr.recipient_device_id = d.device_id) \
+                                 OR (kr.requester_did = d.user_did \
+                                     AND kr.requester_device_id = d.device_id))) \
+                 OR EXISTS (SELECT 1 FROM chat.leaf_recovery_requests lr \
+                             WHERE lr.requester_did = d.user_did \
+                               AND lr.requester_device_id = d.device_id \
+                               AND lr.status = 'open')) AS holds_conversation_work \
+           FROM chat.devices d \
+          WHERE d.user_did = $1 AND d.device_id = $2 \
+          FOR UPDATE OF d SKIP LOCKED",
+    )
+    .bind(user_did)
+    .bind(device_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(device) = device else {
+        tx.rollback().await?;
+        return Ok(PendingDeviceExpiry::Skipped);
+    };
+    let eligible = device.status == "pending_approval"
+        && device.device_origin == "local"
+        && device.last_active_at <= activity_cutoff
+        && device
+            .notice_at
+            .is_some_and(|notice| notice <= notice_cutoff)
+        && !device.ever_approved
+        && !device.holds_conversation_work
+        && device.updated_at <= accepted_at;
+    if !eligible {
+        tx.rollback().await?;
+        return Ok(PendingDeviceExpiry::Skipped);
+    }
+    let packages: Vec<(Vec<u8>, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT key_package_ref, status, not_after FROM chat.key_packages \
+          WHERE owner_did = $1 AND owner_device_id = $2 \
+            AND status IN ('available', 'reserved') \
+          ORDER BY key_package_ref \
+          FOR UPDATE",
+    )
+    .bind(user_did)
+    .bind(device_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    if packages.iter().any(|(_, status, _)| status != "available") {
+        tx.rollback().await?;
+        return Ok(PendingDeviceExpiry::Skipped);
+    }
+
+    let revocation_id = Uuid::new_v4();
+    super::transition::insert_pending_device_expiry_revocation(
+        &mut tx,
+        revocation_id,
+        user_did,
+        device_id,
+        device.auth_generation,
+        accepted_at,
+    )
+    .await
+    .map_err(pending_expiry_write_error)?;
+    super::transition::cas_registration_revoke(
+        &mut tx,
+        &super::transition::RegistrationRevoke {
+            target_did: user_did.to_owned(),
+            target_device_id: device_id,
+            expected_auth_generation: device.auth_generation,
+            revocation_id,
+            revoked_at: accepted_at,
+        },
+    )
+    .await
+    .map_err(pending_expiry_write_error)?;
+    for (key_package_ref, _, not_after) in &packages {
+        let successor = if *not_after <= accepted_at {
+            super::transition::PackageSuccessor::Expire {
+                terminal_at: *not_after,
+            }
+        } else {
+            super::transition::PackageSuccessor::Revoke {
+                terminal_revocation_id: revocation_id,
+                terminal_at: accepted_at,
+            }
+        };
+        super::transition::cas_key_package_status(
+            &mut tx,
+            key_package_ref,
+            super::transition::PackageStatus::Available,
+            &successor,
+        )
+        .await
+        .map_err(pending_expiry_write_error)?;
+    }
+    sqlx::query("DELETE FROM chat.push_gateway_bindings WHERE user_did = $1 AND device_id = $2")
+        .bind(user_did)
+        .bind(device_id)
+        .execute(&mut *tx)
+        .await?;
+    super::delivery::prune_unblocked_for_device_and_notify(
+        &mut tx,
+        user_did,
+        device_id,
+        accepted_at,
+    )
+    .await
+    .map_err(|error| match error {
+        super::delivery::DeliveryRepositoryError::Database(db) => ExpirySweepError::Database(db),
+        other => ExpirySweepError::PendingDeviceExpiry(format!(
+            "prune expired pending device payloads: {other:?}"
+        )),
+    })?;
+    tx.commit().await?;
+    tracing::info!(
+        user_did = %crate::crypto::redact_for_log(user_did),
+        device_id = %device_id,
+        revocation_id = %revocation_id,
+        "expired abandoned pending chat device"
+    );
+    Ok(PendingDeviceExpiry::Expired(ExpiredPendingDevice {
+        user_did: user_did.to_owned(),
+        device_id,
+        revocation_id,
+    }))
+}
+
+fn pending_expiry_write_error(
+    error: super::transition::TransitionRepositoryError,
+) -> ExpirySweepError {
+    match error {
+        super::transition::TransitionRepositoryError::Database(db) => {
+            ExpirySweepError::Database(db)
+        }
+        other => ExpirySweepError::PendingDeviceExpiry(format!("{other:?}")),
+    }
 }
 
 /// Delete up to `limit` outbound routes no pair coordinator answered, an hour

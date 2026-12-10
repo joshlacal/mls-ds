@@ -2489,6 +2489,39 @@ pub(crate) async fn insert_device_revocation(
     Ok(())
 }
 
+/// Insert the immutable, server-authored revocation row that ends an abandoned
+/// `pending_approval` device (`revocation_kind = 'pending_expiry'`). It carries
+/// no actor, request or signature; the deferred mapping proof instead requires
+/// that the target is a local device that was never approved or promoted, and
+/// the device lifecycle trigger refuses it for any device that is not pending.
+/// The caller must then revoke the registration with [`cas_registration_revoke`]
+/// and retire every live key package, exactly as a signed revocation does.
+pub(crate) async fn insert_pending_device_expiry_revocation(
+    transaction: &mut Transaction<'_, Postgres>,
+    revocation_id: Uuid,
+    target_did: &str,
+    target_device_id: Uuid,
+    target_auth_generation: i64,
+    accepted_at: DateTime<Utc>,
+) -> Result<(), TransitionRepositoryError> {
+    sqlx::query(
+        r#"
+        INSERT INTO chat.device_revocations(
+            revocation_id, revocation_kind, target_did, target_device_id,
+            target_auth_generation, accepted_at
+        ) VALUES ($1,'pending_expiry',$2,$3,$4,$5)
+        "#,
+    )
+    .bind(revocation_id)
+    .bind(target_did)
+    .bind(target_device_id)
+    .bind(target_auth_generation)
+    .bind(accepted_at)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
 /// The target-registration revoke a `device_revocations` insert authorizes. The
 /// `devices` row goes `active -> revoked` and both it and the single
 /// `device_keys` row bind `(revocation_id, revoked_at)`; the deferred
