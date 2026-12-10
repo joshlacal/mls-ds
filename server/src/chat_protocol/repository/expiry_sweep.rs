@@ -698,6 +698,10 @@ enum PendingDeviceExpiry {
 /// signed G6 revocation planner, and a sibling can still revoke it. Chat
 /// admission refuses every signed conversation mutation from a pending device,
 /// so it cannot originate a membership request that would outlive it.
+///
+/// Those lasting exclusions are also applied before the `limit`, so a batch of
+/// held devices at the head of the queue never hides eligible devices behind
+/// it. They are re-read under the locks before anything is revoked.
 pub async fn expire_abandoned_pending_devices(
     pool: &PgPool,
     now: DateTime<Utc>,
@@ -718,6 +722,32 @@ pub async fn expire_abandoned_pending_devices(
             AND d.device_origin = 'local' \
             AND d.last_active_at <= $1 \
             AND notice.recorded_at <= $2 \
+            AND NOT EXISTS (SELECT 1 FROM chat.device_promotion_audit p \
+                             WHERE p.user_did = d.user_did AND p.device_id = d.device_id \
+                               AND p.event_kind = 'recovery_promoted') \
+            AND NOT EXISTS (SELECT 1 FROM chat.device_approvals a \
+                             WHERE a.target_did = d.user_did \
+                               AND a.target_device_id = d.device_id) \
+            AND NOT EXISTS (SELECT 1 FROM chat.member_devices m \
+                             WHERE m.user_did = d.user_did AND m.device_id = d.device_id) \
+            AND NOT EXISTS (SELECT 1 FROM chat.welcome_deliveries w \
+                             WHERE w.recipient_did = d.user_did \
+                               AND w.recipient_device_id = d.device_id) \
+            AND NOT EXISTS (SELECT 1 FROM chat.direct_request_device_deliveries r \
+                             WHERE r.owner_did = d.user_did AND r.owner_device_id = d.device_id) \
+            AND NOT EXISTS (SELECT 1 FROM chat.key_package_reservations kr \
+                             WHERE kr.status = 'active' \
+                               AND ((kr.recipient_did = d.user_did \
+                                     AND kr.recipient_device_id = d.device_id) \
+                                 OR (kr.requester_did = d.user_did \
+                                     AND kr.requester_device_id = d.device_id))) \
+            AND NOT EXISTS (SELECT 1 FROM chat.leaf_recovery_requests lr \
+                             WHERE lr.requester_did = d.user_did \
+                               AND lr.requester_device_id = d.device_id \
+                               AND lr.status = 'open') \
+            AND NOT EXISTS (SELECT 1 FROM chat.key_packages kp \
+                             WHERE kp.owner_did = d.user_did AND kp.owner_device_id = d.device_id \
+                               AND kp.status = 'reserved') \
           ORDER BY d.last_active_at ASC, d.user_did ASC, d.device_id ASC \
           LIMIT $3",
     )

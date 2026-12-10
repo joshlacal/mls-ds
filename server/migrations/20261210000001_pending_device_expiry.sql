@@ -22,7 +22,7 @@
 LOCK TABLE chat.device_revocations, chat.devices IN ACCESS EXCLUSIVE MODE;
 
 ALTER TABLE chat.device_revocations
-    ADD COLUMN revocation_kind TEXT NOT NULL DEFAULT 'signed',
+    ADD COLUMN IF NOT EXISTS revocation_kind TEXT NOT NULL DEFAULT 'signed',
     ALTER COLUMN actor_did DROP NOT NULL,
     ALTER COLUMN actor_device_id DROP NOT NULL,
     ALTER COLUMN actor_key_id DROP NOT NULL,
