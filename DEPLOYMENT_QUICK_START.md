@@ -1,5 +1,7 @@
 # Quick Start: Production Deployment Summary
 
+> Historical deployment notes for the earlier MLS service. For current configuration and migration prerequisites, see the [operator guide](SELF_HOSTING.md).
+
 ✅ **All changes committed and pushed to GitHub**
 
 ## What Was Created

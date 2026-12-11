@@ -1,5 +1,7 @@
 # MLS Performance Test Suite Index
 
+> Historical test harness for the earlier MLS implementation. For the current Rust and two-home suites, see the [server test guide](../../server/README.md#tests).
+
 ## 📊 Overview
 
 Comprehensive performance testing suite for MLS integration in CatbirdChat, covering encryption speed, memory usage, network efficiency, battery consumption, and database performance.

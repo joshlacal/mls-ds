@@ -1,5 +1,7 @@
 # Client Integration Guide: Idempotency & Two-Phase Welcome
 
+> Historical reference for the earlier MLS schema and API. For the current service, see the [server reference](README.md#routes).
+
 ## 🎉 Implementation Complete
 
 All server-side changes have been implemented and deployed:

@@ -1,5 +1,7 @@
 # MLS E2E Test Suite - Quick Index
 
+> Historical test harness for the earlier MLS implementation. For the current Rust and two-home suites, see the [server test guide](../server/README.md#tests).
+
 **Quick Links:** [Test Report](E2E_TEST_REPORT.md) | [README](README.md) | [Quick Start](QUICK_START.md) | [Implementation Summary](IMPLEMENTATION_SUMMARY.md)
 
 ---

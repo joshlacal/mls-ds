@@ -1,5 +1,7 @@
 # Production Deployment Checklist
 
+> Historical deployment notes for the earlier MLS service. For current configuration and migration prerequisites, see the [operator guide](../SELF_HOSTING.md).
+
 Use this checklist when deploying the Catbird MLS Server to production.
 
 ## Pre-Deployment

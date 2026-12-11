@@ -1,5 +1,7 @@
 # Database Schema Documentation
 
+> Historical reference for the earlier MLS schema and API. For the current service, see the [server reference](README.md#routes).
+
 ## Overview
 
 The Catbird MLS Server uses PostgreSQL as its primary database for storing conversations, messages, members, key packages, and blob data. This document provides comprehensive documentation of the schema design, indexing strategy, and usage patterns.

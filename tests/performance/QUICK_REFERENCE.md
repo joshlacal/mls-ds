@@ -1,5 +1,7 @@
 # Performance Testing Quick Reference
 
+> Historical test harness for the earlier MLS implementation. For the current Rust and two-home suites, see the [server test guide](../../server/README.md#tests).
+
 ## Quick Start
 
 ```bash

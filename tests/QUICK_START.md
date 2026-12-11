@@ -1,5 +1,7 @@
 # MLS Test Suite - Quick Start Guide
 
+> Historical test harness for the earlier MLS implementation. For the current Rust and two-home suites, see the [server test guide](../server/README.md#tests).
+
 ## 🚀 Run Tests in 30 Seconds
 
 ```bash

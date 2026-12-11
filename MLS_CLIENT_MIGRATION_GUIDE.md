@@ -1,5 +1,7 @@
 # MLS Server Improvements - Client Migration Guide
 
+> Historical reference for the earlier MLS schema and API. For the current service, see the [server reference](server/README.md).
+
 ## Executive Summary
 
 The MLS server has been enhanced with **5 major improvements** that eliminate the need for client-side message buffering, enable immediate gap detection, and guarantee correct message ordering for MLS cryptographic processing.

@@ -1,19 +1,21 @@
 # Catbird MLS server (`catbird-server`)
 
-The Rust/Axum delivery service behind `blue.catbird.chat`. Operators start with [../SELF_HOSTING.md](../SELF_HOSTING.md), which covers identity, keys, federation, retention, and what is sealed (R0) versus the unsealed Task 4 R1 provisional commits.
+The Rust/Axum delivery service behind `blue.catbird.chat`. Operators start with [../SELF_HOSTING.md](../SELF_HOSTING.md), which covers identity, keys, federation, retention, and local federation stacks.
 
 **Migrations are held.** Startup applies pending migrations to `DATABASE_URL` unless `SKIP_MIGRATIONS` is set. Never start this tree, `make deploy` or `make migrate` against a production database until the production migration is authorized. See [migrations/README.md](migrations/README.md).
 
 ## Build and run
 
+Place the pinned Petrel, PetrelCatbird and labyrinth checkouts beside this repository. Configure a development PostgreSQL database before running the binary. See the [developer quickstart](../DEVELOPER_QUICKSTART.md).
+
 From `server/` (default features `namespace-bluecatbird` and `server-bin`):
 
 ```sh
-cargo build
-cargo run
+cargo build --locked --bin catbird-server
+cargo run --locked --bin catbird-server
 ```
 
-`CMAKE_POLICY_VERSION_MINIMUM=3.5` is set in the repository's `.cargo/config.toml`. Known pre-existing issue: on the maintainer's macOS toolchain a default `--release` build fails in `sqlx-macros` (stripped dylib); debug builds work.
+`CMAKE_POLICY_VERSION_MINIMUM=3.5` is set in the repository's `.cargo/config.toml`. For the reproducible release toolchain and sibling revisions, see the [CI workflow](../.github/workflows/mls-deploy.yml).
 
 ## Routes
 
@@ -23,25 +25,26 @@ cargo run
 |---|---|---|
 | `/health`, `/health/live`, `/health/ready` | always | |
 | `/metrics` | `ENABLE_METRICS` is truthy | `METRICS_TOKEN`, if set, is a required bearer token |
-| `blue.catbird.chat.*` | always | 37 endpoints; each answers `CutoverRequired` until `CHAT_CUTOVER_ENABLED` is set |
-| `blue.catbird.mlsDS.*` | always | 35 S2S and admin routes |
+| `blue.catbird.chat.*` | always | 46 endpoints; each answers `CutoverRequired` until `CHAT_CUTOVER_ENABLED` is set |
+| `blue.catbird.mlsDS.*` | always | Federation transport, group invite links, join requests and peer administration |
 | `com.atproto.space.*`, `com.atproto.memberspace.*`, `com.atproto.managedspace.*` | `SERVICE_DID` and a P-256 Space-host key | Conversation Space authority, host, and managed-space routes (`authorizeSpaceSync`, `listWriters`, `getSpace`, `notifyRepoUpdate`, `removeWriter`, plus memberspace/managedspace host endpoints) |
-| `blue.catbird.labyrinth.*` | `LABYRINTH_ENABLED` is truthy | 7 directory, signed mailbox-key relay, and account-lifecycle routes |
+| `blue.catbird.labyrinth.*` | `LABYRINTH_ENABLED` is truthy | Directory, signed mailbox-key relay, account lifecycle and recovery-share routes |
 | `did:web` document path | `RECEIPT_ISSUANCE_MODE=issue` | serves `RECEIPT_DID_DOCUMENT_JSON` |
 
 ### Client: `blue.catbird.chat.*`
 
-Clients call only their home DS. Calls authenticate with an ATProto service-auth JWT for `{SERVICE_DID}#atproto_mls`: at most 60 s lifetime, exact `lxm`, unique `jti`. The `subscribeEvents` WebSocket instead presents a one-use ticket from `getSubscriptionTicket`. Mutations carry the device's signed request. Device-scoped chat GETs also require the enrolled device’s Ed25519 signature over the endpoint, canonical query, account DID, device ID and issuance time.
+Clients call only their home DS. Calls authenticate with an ATProto service-auth JWT for `{SERVICE_DID}#atproto_mls`: at most 60 s lifetime, exact `lxm`, unique `jti`. The public `getInviteLinkPreview` query accepts unauthenticated requests. The `subscribeEvents` WebSocket presents a one-use ticket from `getSubscriptionTicket`. Mutations carry the device's signed request. Device-scoped chat GETs also require the enrolled device’s Ed25519 signature over the endpoint, canonical query, account DID, device ID and issuance time.
 
 Enabling chat cutover **or federation** requires a valid service signer: federation requires `SIGNING_KEY_PEM`, while chat additionally requires `RECEIPT_ISSUANCE_MODE=issue` with valid `RECEIPT_SIGNING_KEY_PEM`, `RECEIPT_VERIFICATION_METHOD`, and `RECEIPT_DID_DOCUMENT_JSON`, with the two signing keys distinct. Startup refuses either enabled mode without its signer. A signer-enabled server rejects an application send without `archiveCommitment` before sequencing it, so every accepted application entry has its I13 receipt. Runtime constructors stay signer-optional only for tests and historical-migration fixtures.
 
 | Method (body limit) | Endpoints |
 |---|---|
-| GET | `getDirectRequestOutcome`, `getDeviceKey`, `getDevices`, `getOwnDevices`, `getConversationState`, `getEntries`, `getConversations`, `getPendingWelcomes`, `getLeafRecoveryInbox`, `subscribeEvents` (WebSocket) |
+| GET | `getDirectRequestOutcome`, `getDeviceKey`, `getDevices`, `getOwnDevices`, `getConversationState`, `getEntries`, `getConversations`, `getPendingWelcomes`, `getLeafRecoveryInbox`, `getInviteLinkPreview` (public, also accepts OPTIONS), `listInviteLinks`, `listJoinRequests`, `listOwnJoinRequests`, `subscribeEvents` (WebSocket) |
 | POST (16 MiB) | `publishDirectRequestKeys`, `publishDirectRequest` |
 | POST (15 MiB) | `createConversation`, `submitTransition`, `sendMessage` |
 | POST (12 MiB) | `enrollDevice`, `replenishKeyPackages` |
-| POST (64 KiB) | `prepareDirectRequest`, `cancelDirectRequestPreparation`, `registerPushGateway`, `relaySpaceCredential`, `relaySpaceRead`, `acknowledgeEntries` |
+| POST (256 KiB) | `createInviteLink`, `redeemInviteLink` |
+| POST (64 KiB) | `revokeInviteLink`, `resolveJoinRequest`, `withdrawJoinRequest`, `prepareDirectRequest`, `cancelDirectRequestPreparation`, `registerPushGateway`, `relaySpaceCredential`, `relaySpaceRead`, `acknowledgeEntries` |
 | POST (4 MiB) | `approveDevice`, `requestReset`, `activateReset`, `revokeDevice`, `acknowledgeWelcome`, `rejectWelcome`, `requestLeafRecovery`, `cancelLeafRecovery`, `requestLeave`, `cancelLeave`, `closeConversation`, `publishTyping`, `acceptConversation`, `getSubscriptionTicket` |
 
 The list is pinned by `chat_protocol_route_inventory`. The pre-clean-slate `blue.catbird.mlsChat.*` and `blue.catbird.mls.*` APIs are gone; for example, `/xrpc/blue.catbird.mlsChat.updatePushToken` returns `404`.
@@ -55,6 +58,7 @@ The list is pinned by `chat_protocol_route_inventory`. The pre-clean-slate `blue
 | Original DS routes | POST `deliverMessage`, `deliverWelcome`, `submitCommit` (15 MiB each), `transferSequencer`; GET `fetchKeyPackage` (reserves a recovery KeyPackage for the calling DS), `getConvoDigest`, `getConvoEvents`, `healthCheck` (unauthenticated) |
 | Peer administration | GET `getFederationPeers`, `getFederationMode`; POST `upsertFederationPeer`, `deleteFederationPeer`, `setFederationMode`. Callers must be in `FEDERATION_ADMIN_DIDS`. GET `resolveDeliveryService` needs any authenticated user. |
 | Groups and cross-home effects | POST `relayGroupMutation`, `deliverGroupEntry`, `deliverTransportControlEntry` (15 MiB each); `resolveGroupDevices`; `fetchKeyPackage` (a pending participant’s signed acceptance or an active member’s signed leaf-recovery request for the requesting device); `getLabyrinthDirectory`, `getGroupConversationState`, `getGroupPendingWelcomes`, `notifyEntriesPruned` (64 KiB each); `getGroupRecoveryReadWindow` (8 KiB, current acknowledged recovery interval for the authenticated home and device); `relayEntryAck`, `relayAccountDeletion` (16 KiB each) |
+| Group invite links and join requests | POST `relayInviteLinkMutation`, `getGroupInviteLinks`, `getGroupJoinRequests` and `deliverJoinRequestEvent` |
 | C33 direct requests | POST `reserveRecipientBootstrap`, `releaseRecipientBootstrap`, `prepareDirectRequest`, `deliverAcceptance`, `deliverAcceptanceEntry` (64 KiB each); `publishDirectRequest`, `deliverDirectRequest` (16 MiB each); `relaySendMessage`, `deliverMessageEntry` (15 MiB each); GET `getDirectRequestOutcome` |
 
 ### Space host: `com.atproto.space.*`
@@ -63,7 +67,7 @@ POST `authorizeSpaceSync`, `notifyRepoUpdate`, `removeWriter`; GET `listWriters`
 
 ### Labyrinth directory: `blue.catbird.labyrinth.*`
 
-POST `publishEpochHead`, `purgeMailbox`, `deleteAccountData`; GET `getEpochHead`, `getMailboxKeysRecord`, `getChatDeviceKeys`, `getMemberDevices` (64 KiB). For a remote subject, `getEpochHead` and `getChatDeviceKeys` relay the device-signed read to the subject's home over `getLabyrinthDirectory`; `getMailboxKeysRecord` fetches and cryptographically verifies the subject's signed `com.atproto.sync.getRecord` CARv1 repository proof for `blue.catbird.labyrinth.mailboxKeys`. No archive storage, MEK, thread or Space-policy endpoint remains here: `appendBatch`, `getEpoch`, `getThreadStorage`, `appendSpaceBatch`, `listSpaceBatches`, `getSpaceMembership` and `deleteSpaceGeneration` are not mounted.
+POST `publishEpochHead`, `purgeMailbox`, `deleteAccountData`; GET `getEpochHead`, `getMailboxKeysRecord`, `getChatDeviceKeys`, `getMemberDevices` (64 KiB). Recovery shares add POST `putRecoveryShare`, `getRecoveryShare`, `deleteRecoveryShare` and GET `listRecoveryShares`, `listRecoveryShareEvents`, `getRecoveryShareCapabilities`. See the [recovery-share setup and protocol](docs/recovery-shares.md). For a remote subject, `getEpochHead` and `getChatDeviceKeys` relay the device-signed read to the subject's home over `getLabyrinthDirectory`; `getMailboxKeysRecord` fetches and cryptographically verifies the subject's signed `com.atproto.sync.getRecord` CARv1 repository proof for `blue.catbird.labyrinth.mailboxKeys`. No archive storage, MEK, thread or Space-policy endpoint remains here: `appendBatch`, `getEpoch`, `getThreadStorage`, `appendSpaceBatch`, `listSpaceBatches`, `getSpaceMembership` and `deleteSpaceGeneration` are not mounted.
 
 ## Background workers
 
@@ -113,7 +117,7 @@ cargo test --features sim --test deterministic_server_clock_test
 cargo test --test clean_chat_empty_preflight
 ```
 
-`clean_chat_empty_preflight` runs `scripts/assert_clean_chat_empty.sql`, which accepts only a sealed migration catalog. The checked-in generated seal recognizes 147 migrations ending at `20261115000001`; the source catalog also contains the three unsealed `20261116000003`, `20261116000004` and `20261116000005` migrations. Never hand-edit the generated relation or checksum arrays. After the migration source is final, set `PRIVATE_TEST_DATABASE_URL` to a PostgreSQL 16 maintenance URL of the form `postgresql://<CREATEDB-role>@127.0.0.1:<non-5432-port>/postgres`, then run from `server/`:
+`clean_chat_empty_preflight` runs `scripts/assert_clean_chat_empty.sql`, which accepts only a sealed migration catalog. The generated catalog covers 159 migrations through `20261201000001`. Five later migrations are outside that catalog. See the [migration guide](migrations/README.md#status) for the exact versions. Never hand-edit the generated relation or checksum arrays. After the migration source is final, set `PRIVATE_TEST_DATABASE_URL` to a PostgreSQL 16 maintenance URL of the form `postgresql://<CREATEDB-role>@127.0.0.1:<non-5432-port>/postgres`, then run from `server/`:
 
 ```sh
 TEST_DATABASE_URL="$PRIVATE_TEST_DATABASE_URL" \
