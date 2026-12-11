@@ -117,7 +117,7 @@ cargo test --features sim --test deterministic_server_clock_test
 cargo test --test clean_chat_empty_preflight
 ```
 
-`clean_chat_empty_preflight` runs `scripts/assert_clean_chat_empty.sql`, which accepts only a sealed migration catalog. The generated catalog covers 159 migrations through `20261201000001`. Five later migrations are outside that catalog. See the [migration guide](migrations/README.md#status) for the exact versions. Never hand-edit the generated relation or checksum arrays. After the migration source is final, set `PRIVATE_TEST_DATABASE_URL` to a PostgreSQL 16 maintenance URL of the form `postgresql://<CREATEDB-role>@127.0.0.1:<non-5432-port>/postgres`, then run from `server/`:
+`clean_chat_empty_preflight` runs `scripts/assert_clean_chat_empty.sql`, which accepts only a sealed migration catalog. The generated catalog covers 159 migrations through `20261201000001`. Six later migrations are outside that catalog. See the [migration guide](migrations/README.md#status) for the exact versions. Never hand-edit the generated relation or checksum arrays. After the migration source is final, set `PRIVATE_TEST_DATABASE_URL` to a PostgreSQL 16 maintenance URL of the form `postgresql://<CREATEDB-role>@127.0.0.1:<non-5432-port>/postgres`, then run from `server/`:
 
 ```sh
 TEST_DATABASE_URL="$PRIVATE_TEST_DATABASE_URL" \
