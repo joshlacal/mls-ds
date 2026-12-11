@@ -5929,3 +5929,356 @@ async fn b1_b10_a6_r2_remediation_end_to_end() {
     std::env::remove_var("FEDERATION_TEST_ALLOW_ALL_RELATIONSHIPS");
     std::env::remove_var("APP_ENV");
 }
+
+/// Move a pending device's enrollment back by `days`: both its coarse
+/// `last_active_at` day and its precise pending notice, which are the two
+/// clocks the pending-device expiry sweep reads.
+async fn age_pending_enrollment(pool: &sqlx::PgPool, device: &DeviceIdentity, days: i64) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE chat.devices \
+            SET last_active_at = date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC') \
+                                 AT TIME ZONE 'UTC' - make_interval(days => $3::int), \
+                created_at = created_at - make_interval(days => $3::int), \
+                updated_at = updated_at - make_interval(days => $3::int) \
+          WHERE user_did = $1 AND device_id = $2",
+    )
+    .bind(&device.did)
+    .bind(device.device_id)
+    .bind(days as i32)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE chat.device_promotion_audit \
+            SET recorded_at = recorded_at - make_interval(days => $3::int) \
+          WHERE user_did = $1 AND device_id = $2 AND event_kind = 'pending_notice'",
+    )
+    .bind(&device.did)
+    .bind(device.device_id)
+    .bind(days as i32)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn device_status(pool: &sqlx::PgPool, device: &DeviceIdentity) -> String {
+    sqlx::query_scalar("SELECT status FROM chat.devices WHERE user_did = $1 AND device_id = $2")
+        .bind(&device.did)
+        .bind(device.device_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn insert_push_binding(pool: &sqlx::PgPool, device: &DeviceIdentity) {
+    sqlx::query(
+        "INSERT INTO chat.push_gateway_bindings \
+            (user_did, device_id, gateway_url, app_id, push_key, key_id, auth_generation, signed_at, updated_at) \
+         VALUES ($1, $2, 'https://nest.catbird.blue/xrpc/blue.catbird.push.deliver', 'blue.catbird.ios', $3, $4, 1, clock_timestamp(), clock_timestamp())",
+    )
+    .bind(&device.did)
+    .bind(device.device_id)
+    .bind(format!("pk_{}", device.device_id.simple()))
+    .bind(&device.key_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn abandoned_pending_devices_expire_through_the_revoked_state() {
+    use catbird_server::chat_protocol::repository::expiry_sweep::expire_abandoned_pending_devices;
+
+    let _env_guard = W2D_ENV_LOCK.lock().await;
+    std::env::set_var("SERVICE_DID", "did:web:chat.catbird.blue");
+    std::env::set_var("SELF_ENDPOINT", "https://chat.example.net");
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_w2d_").await;
+    let pool = db.connect(6).await;
+    let resolver = Arc::new(
+        DsResolver::new(
+            pool.clone(),
+            reqwest::Client::new(),
+            "did:web:chat.catbird.blue".to_owned(),
+            "https://chat.example.net".to_owned(),
+            None,
+            300,
+        )
+        .with_user_did_resolver_hook(Arc::new(|_did| {
+            Some(Ok(catbird_server::federation::resolver::DsEndpoint {
+                did: "did:web:chat.catbird.blue".to_owned(),
+                endpoint: "https://chat.example.net".to_owned(),
+                supported_cipher_suites: None,
+                federation_capabilities: None,
+            }))
+        })),
+    );
+    let router = build_unified_router(pool.clone(), Some(resolver)).await;
+    let window = Duration::days(7);
+
+    let alice = AccountIdentity::create().await;
+    let bob = AccountIdentity::create().await;
+    let phone = DeviceIdentity::build(&alice, "Phone", 2);
+    let laptop = DeviceIdentity::build(&alice, "Laptop", 2);
+    let tablet = DeviceIdentity::build(&alice, "Tablet", 1);
+    let bob_phone = DeviceIdentity::build(&bob, "Bob Phone", 1);
+    let bob_spare = DeviceIdentity::build(&bob, "Bob Spare", 1);
+    for (device, expected) in [
+        (&phone, "active"),
+        (&laptop, "pending_approval"),
+        (&tablet, "pending_approval"),
+        (&bob_phone, "active"),
+        (&bob_spare, "pending_approval"),
+    ] {
+        let (status, body) = http::send(router.clone(), device.enroll_request()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["device"]["status"], expected);
+    }
+    insert_push_binding(&pool, &phone).await;
+    insert_push_binding(&pool, &laptop).await;
+
+    // The laptop and Bob's spare were abandoned eight days ago. One of the
+    // laptop's packages has also outlived its own lifetime, so it retires as
+    // `expired` at that lifetime rather than `revoked`. The phone is an active
+    // device last seen 30 days ago, and the tablet enrolled today.
+    age_pending_enrollment(&pool, &laptop, 8).await;
+    age_pending_enrollment(&pool, &bob_spare, 8).await;
+    let lapsed_package: Vec<u8> = {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let lapsed: Vec<u8> = sqlx::query_scalar(
+            "UPDATE chat.key_packages \
+                SET not_before = clock_timestamp() - interval '4 hours', \
+                    created_at = clock_timestamp() - interval '3 hours', \
+                    not_after = date_trunc('milliseconds', clock_timestamp() - interval '1 hour') \
+              WHERE key_package_ref = ( \
+                    SELECT key_package_ref FROM chat.key_packages \
+                     WHERE owner_did = $1 AND owner_device_id = $2 \
+                     ORDER BY key_package_ref LIMIT 1) \
+          RETURNING key_package_ref",
+        )
+        .bind(&laptop.did)
+        .bind(laptop.device_id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE chat.devices SET last_active_at = last_active_at - interval '30 days' \
+              WHERE user_did = $1 AND device_id = $2",
+        )
+        .bind(&phone.did)
+        .bind(phone.device_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        lapsed
+    };
+
+    // 1. A request that holds Bob's principal lock (enrollment, approval, a
+    //    sibling revocation) makes the sweep skip his spare instead of waiting.
+    let mut bob_lock = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM chat.principals WHERE user_did = $1 FOR UPDATE")
+        .bind(&bob.did)
+        .execute(&mut *bob_lock)
+        .await
+        .unwrap();
+    let first = expire_abandoned_pending_devices(&pool, Utc::now(), window, 100)
+        .await
+        .unwrap();
+    bob_lock.rollback().await.unwrap();
+    assert_eq!(first.errors, 0, "{first:?}");
+    assert_eq!(first.skipped, 1, "{first:?}");
+    assert_eq!(first.expired.len(), 1, "{first:?}");
+    assert_eq!(first.expired[0].user_did, alice.did);
+    assert_eq!(first.expired[0].device_id, laptop.device_id);
+    assert_eq!(device_status(&pool, &bob_spare).await, "pending_approval");
+
+    // 2. The laptop is revoked through the ordinary terminal state: a
+    //    server-authored `pending_expiry` revocation with no signer, its key
+    //    revoked, every package retired, its push binding gone.
+    let (status, revoked_at, revocation_id): (String, Option<chrono::DateTime<Utc>>, Option<Uuid>) =
+        sqlx::query_as(
+            "SELECT status, revoked_at, revocation_id FROM chat.devices \
+              WHERE user_did = $1 AND device_id = $2",
+        )
+        .bind(&laptop.did)
+        .bind(laptop.device_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "revoked");
+    assert_eq!(revocation_id, Some(first.expired[0].revocation_id));
+    let (kind, actor_did, signature_present): (String, Option<String>, bool) = sqlx::query_as(
+        "SELECT revocation_kind, actor_did, signature IS NOT NULL \
+           FROM chat.device_revocations WHERE revocation_id = $1",
+    )
+    .bind(first.expired[0].revocation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(kind, "pending_expiry");
+    assert_eq!(actor_did, None);
+    assert!(!signature_present);
+    let live_keys: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat.device_keys \
+          WHERE user_did = $1 AND device_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(&laptop.did)
+    .bind(laptop.device_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(live_keys, 0);
+    let packages: Vec<(Vec<u8>, String, Option<Uuid>, Option<chrono::DateTime<Utc>>)> =
+        sqlx::query_as(
+            "SELECT key_package_ref, status, terminal_revocation_id, terminal_at \
+               FROM chat.key_packages WHERE owner_did = $1 AND owner_device_id = $2 \
+              ORDER BY key_package_ref",
+        )
+        .bind(&laptop.did)
+        .bind(laptop.device_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(packages.len(), 2);
+    for (package_ref, status, terminal_revocation_id, terminal_at) in &packages {
+        if *package_ref == lapsed_package {
+            assert_eq!(status, "expired");
+            assert_eq!(*terminal_revocation_id, None);
+        } else {
+            assert_eq!(status, "revoked");
+            assert_eq!(*terminal_revocation_id, revocation_id);
+            assert_eq!(*terminal_at, revoked_at);
+        }
+    }
+    let bindings: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat.push_gateway_bindings WHERE user_did = $1 AND device_id = $2",
+    )
+    .bind(&laptop.did)
+    .bind(laptop.device_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(bindings, 0);
+
+    // 3. Active and recently enrolled devices are never touched, however long
+    //    an active device has been quiet.
+    assert_eq!(device_status(&pool, &phone).await, "active");
+    assert_eq!(device_status(&pool, &tablet).await, "pending_approval");
+    let phone_bindings: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat.push_gateway_bindings WHERE user_did = $1 AND device_id = $2",
+    )
+    .bind(&phone.did)
+    .bind(phone.device_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(phone_bindings, 1);
+
+    // 4. Approving the expired laptop fails cleanly: it is revoked.
+    let approve = phone.approval_wrapper(&laptop, 1, Uuid::new_v4());
+    let (approve_status, approve_body) = http::send(
+        router.clone(),
+        phone.dpop_signed_post_request("blue.catbird.chat.approveDevice", &approve),
+    )
+    .await;
+    assert_eq!(approve_status, StatusCode::UNAUTHORIZED, "{approve_body}");
+    assert_eq!(approve_body["error"], "DeviceRevoked");
+    assert_eq!(device_status(&pool, &laptop).await, "revoked");
+
+    // 5. Once the lock is released the next pass expires Bob's spare, and its
+    //    own recovery promotion, which would otherwise succeed after the notice
+    //    hold, now fails and leaves no promotion behind.
+    let second = expire_abandoned_pending_devices(&pool, Utc::now(), window, 100)
+        .await
+        .unwrap();
+    assert_eq!(second.errors, 0, "{second:?}");
+    assert_eq!(second.expired.len(), 1, "{second:?}");
+    assert_eq!(second.expired[0].device_id, bob_spare.device_id);
+    let (genesis, _) = build_epoch_public_for_device(&bob_spare, 0, [0x37_u8; 32], None, None);
+    let (promote_status, promote_body) = http::send(
+        router.clone(),
+        bob_spare.labyrinth_post_request("publishEpochHead", &json!({ "epoch": genesis })),
+    )
+    .await;
+    assert_eq!(promote_status, StatusCode::UNAUTHORIZED, "{promote_body}");
+    assert_eq!(device_status(&pool, &bob_spare).await, "revoked");
+    let promotions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat.device_promotion_audit \
+          WHERE user_did = $1 AND device_id = $2 AND event_kind = 'recovery_promoted'",
+    )
+    .bind(&bob.did)
+    .bind(bob_spare.device_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(promotions, 0);
+
+    // 6. The pass is idempotent: nothing is left to expire.
+    let third = expire_abandoned_pending_devices(&pool, Utc::now(), window, 100)
+        .await
+        .unwrap();
+    assert!(third.expired.is_empty(), "{third:?}");
+    assert_eq!(third.errors, 0);
+
+    // 7. A device that was approved is never expired, even with an aged notice.
+    let approve_tablet = phone.approval_wrapper(&tablet, 1, Uuid::new_v4());
+    let (approve_status, approve_body) = http::send(
+        router.clone(),
+        phone.dpop_signed_post_request("blue.catbird.chat.approveDevice", &approve_tablet),
+    )
+    .await;
+    assert_eq!(approve_status, StatusCode::OK, "{approve_body}");
+    age_pending_enrollment(&pool, &tablet, 30).await;
+    let fourth = expire_abandoned_pending_devices(&pool, Utc::now(), window, 100)
+        .await
+        .unwrap();
+    assert!(fourth.expired.is_empty(), "{fourth:?}");
+    assert_eq!(device_status(&pool, &tablet).await, "active");
+
+    // 8. The database refuses a server-authored expiry of an active device,
+    //    whatever writes it.
+    let mut tx = pool.begin().await.unwrap();
+    let forged = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO chat.device_revocations \
+            (revocation_id, revocation_kind, target_did, target_device_id, \
+             target_auth_generation, accepted_at) \
+         VALUES ($1, 'pending_expiry', $2, $3, 1, date_trunc('milliseconds', clock_timestamp()))",
+    )
+    .bind(forged)
+    .bind(&phone.did)
+    .bind(phone.device_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let forged_revoke = sqlx::query(
+        "UPDATE chat.devices SET status = 'revoked', \
+                revoked_at = date_trunc('milliseconds', clock_timestamp()), \
+                revocation_id = $3, updated_at = clock_timestamp() \
+          WHERE user_did = $1 AND device_id = $2",
+    )
+    .bind(&phone.did)
+    .bind(phone.device_id)
+    .bind(forged)
+    .execute(&mut *tx)
+    .await;
+    let error = forged_revoke.expect_err("an active device must not be expired");
+    assert!(
+        error
+            .to_string()
+            .contains("pending device expiry may only revoke a pending device"),
+        "{error}"
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(device_status(&pool, &phone).await, "active");
+}

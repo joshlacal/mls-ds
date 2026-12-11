@@ -157,6 +157,37 @@ pub async fn run_chat_expiry_sweeper(pool: DbPool, runtime: Arc<ChatRuntime>) {
             Ok(_) => {}
             Err(error) => tracing::warn!(%error, "device dormancy sweep failed"),
         }
+        match crate::chat_protocol::repository::expiry_sweep::expire_abandoned_pending_devices(
+            &pool,
+            now,
+            chrono::Duration::hours(retention.pending_device_expiry_hours),
+            config.batch,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                for expired in &outcome.expired {
+                    runtime.disconnect_device_ws(&expired.user_did, expired.device_id);
+                    runtime.spawn_post_commit_device_revoked(&pool, &expired.user_did);
+                }
+                if !outcome.expired.is_empty() {
+                    runtime.notify_events();
+                    tracing::info!(
+                        expired = outcome.expired.len(),
+                        expire_after_hours = retention.pending_device_expiry_hours,
+                        "revoked abandoned pending devices"
+                    );
+                }
+                if outcome.errors > 0 {
+                    tracing::warn!(
+                        errors = outcome.errors,
+                        skipped = outcome.skipped,
+                        "pending device expiry completed with errors"
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(%error, "pending device expiry sweep failed"),
+        }
         match crate::chat_protocol::repository::expiry_sweep::prune_expired_application_payloads(
             &pool, now,
         )

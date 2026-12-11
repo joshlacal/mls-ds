@@ -35,6 +35,30 @@ pub fn pending_device_hold_hours() -> i64 {
         .unwrap_or(PENDING_DEVICE_HOLD_FLOOR_HOURS)
 }
 
+/// A `pending_approval` device that no sibling approved and that was never
+/// promoted is revoked by the expiry sweep after this many hours without
+/// activity. Pending devices do not stamp activity on authentication, so in
+/// practice the window runs from enrollment.
+pub const PENDING_DEVICE_EXPIRY_DEFAULT_HOURS: i64 = 7 * 24;
+
+/// The expiry window always leaves a full day after the recovery-promotion
+/// hold, so a device can never be expired before its owner could promote it.
+pub const PENDING_DEVICE_EXPIRY_HOLD_MARGIN_HOURS: i64 = 24;
+
+/// Hours an abandoned pending device waits before the sweep revokes it, from
+/// `CHAT_PENDING_DEVICE_EXPIRY_HOURS`. A missing, unparsable or non-positive
+/// value falls back to seven days; any value is raised to the recovery hold
+/// plus one day.
+pub fn pending_device_expiry_hours() -> i64 {
+    let floor = pending_device_hold_hours() + PENDING_DEVICE_EXPIRY_HOLD_MARGIN_HOURS;
+    std::env::var("CHAT_PENDING_DEVICE_EXPIRY_HOURS")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(PENDING_DEVICE_EXPIRY_DEFAULT_HOURS)
+        .max(floor)
+}
+
 /// A successfully device-signed Labyrinth request is activity even when the
 /// device uses no chat endpoint. Wake only a still-active device, and retain the
 /// same coarse UTC-day privacy bound as chat reads and ACKs. Callers must invoke

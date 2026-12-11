@@ -46,7 +46,7 @@ pub fn reviewed_baseline() -> [BaselineMigration; 14] {
     ]
 }
 
-pub fn reviewed_request_migrations() -> [BaselineMigration; 75] {
+pub fn reviewed_request_migrations() -> [BaselineMigration; 76] {
     [
         baseline!(20260919000001, "direct request preparation", "20260919000001_direct_request_preparation.sql", "d4d3527aa77b8fe91d8d754f72290b682571cc6731866d72c059f10d4b2f7cf8ef629069737addeedaabd6f6eee682ca"),
         baseline!(20260919000002, "direct request publication", "20260919000002_direct_request_publication.sql", "7fda0b09fcdef20e4da2e1701f6a56c12f636f7881b46e2f6e249cb0d5fc2aa63c734dc07cbb543169398253e29cec9e"),
@@ -123,6 +123,7 @@ pub fn reviewed_request_migrations() -> [BaselineMigration; 75] {
         baseline!(20261203000001, "space grants", "20261203000001_space_grants.sql", "3272d43077e1074a8fecd073112e8d60c122edad42746c757d8d15539330f4a343808b8691f925c56379a90dcd135f53"),
         baseline!(20261203000002, "chat device origin", "20261203000002_chat_device_origin.sql", "0cf55e68f6c390451ec1197e42991faf95255e453c6cf34d3c23fafb333c9a6efec823ae004cf36b63012fffd9d7ea5c"),
         baseline!(20261203000003, "push recipient settlement", "20261203000003_push_recipient_settlement.sql", "39a81a1629cd30c231bf715addfa0e27261ab9d8f7e0d116e13e1f2d107eec2bda2efd2333d8239364fecd914c016725"),
+        baseline!(20261210000001, "pending device expiry", "20261210000001_pending_device_expiry.sql", "3b9bc5164264293534641eac6fb5db75b498fc16c609d3d6981f5fe2de025857c571310a55f6648760145d50adc4e64d"),
     ]
 }
 pub fn reviewed_auth_replay_prerequisite() -> BaselineMigration {
