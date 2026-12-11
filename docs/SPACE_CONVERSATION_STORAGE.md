@@ -1,6 +1,6 @@
 # Conversation Spaces, close, and account deletion
 
-This describes the clean-slate model in the Task 4 R2 provisional commits, which are unsealed; its migrations are held (see [../SELF_HOSTING.md](../SELF_HOSTING.md#status)). Archive records (`blue.catbird.labyrinth.batch`, `.mek` and `.attachmentManifest`) live in each member's own repository inside the conversation's Space, on the member's PDS. mls-ds stores no archive ciphertext, batch reference or MEK. The archive design is Labyrinth's [MLS DS backend](../../labyrinth/docs/MLSDS_BACKEND.md).
+Archive records (`blue.catbird.labyrinth.batch`, `.mek` and `.attachmentManifest`) live in each member's own repository inside the conversation's Space, on the member's PDS. mls-ds stores no archive ciphertext, batch reference or MEK. The archive design is Labyrinth's [MLS DS backend](https://github.com/joshlacal/labyrinth/blob/main/docs/MLSDS_BACKEND.md).
 
 **Superseded design.** Until 2026-10-31 this document described DS-retained Space batch references (`labyrinth.thread_storage`, `labyrinth.batches`), the `getThreadStorage`, `appendSpaceBatch` and `listSpaceBatches` gateway, and Swan as an external Space authority calling `getSpaceMembership` and `deleteSpaceGeneration` under `LABYRINTH_CONVERSATION_SPACE_AUTHORITY_DID`. Migration `20261031200001_clean_slate_spaces_only.sql` dropped those tables, and none of those routes or settings exists any more. [SPACE_CONVERSATION_STORAGE_VERIFICATION.md](SPACE_CONVERSATION_STORAGE_VERIFICATION.md) is the historical record of that design.
 

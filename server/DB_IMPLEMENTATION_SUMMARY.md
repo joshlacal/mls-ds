@@ -1,5 +1,7 @@
 # Database Implementation Summary
 
+> Historical reference for the earlier MLS schema and API. For the current service, see the [server reference](README.md#routes).
+
 ## Overview
 
 Successfully implemented a comprehensive PostgreSQL database layer for the Catbird MLS Server with full CRUD operations, connection pooling, transaction support, and extensive testing.

@@ -4,7 +4,7 @@
 
 ## Status
 
-- **Production baseline (2026-12-03, Catbird 1.0):** `main` runs OpenMLS `0.10.0-rc.1` (`0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`), the clean-chat XRPC endpoints (including encrypted group invite links and join requests from `#85`), cross-home federated durable events, `SealedWake` v2 push wakes, strict PostgreSQL TLS cutover handling (`#84`), and AT Protocol Spaces Public Beta archive coordination.
+- **Server implementation:** This checkout supports OpenMLS `0.10.0-rc.1` (`0x0010` `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`), the clean-chat XRPC endpoints (including encrypted group invite links and join requests from `#85`), cross-home federated durable events, `SealedWake` v2 push wakes, strict PostgreSQL TLS cutover handling (`#84`), and AT Protocol Spaces Public Beta archive coordination.
 - **Migrations need explicit authorization.** Managed SQL migrations live under `server/migrations/`. Server startup applies any pending migration unless `SKIP_MIGRATIONS` is set, so starting a new tree against a production database is itself a migration. Migrations outside the generated seal (see [server/migrations/README.md](server/migrations/README.md)) must not be applied to a production database until they are sealed and that production migration is separately authorized. Back up PostgreSQL first in every case.
 - **Database:** PostgreSQL 16.
 
@@ -13,7 +13,7 @@
 - **Home.** Every client request goes to the account's home. The home enrolls the account's devices and holds their KeyPackages and Push Gateway bindings. It relays to the right DS anything that belongs elsewhere. No client enrolls on, or publishes KeyPackages to, another DS.
 - **Group sequencer.** The DS that created a group sequences it. It verifies each actor's device signature, assigns the `seq`, and signs the `I13` receipt. Every other participant's home keeps a mirror that only the sequencer's `deliverGroupEntry` stream writes.
 - **C33 coordinator and transport-only home.** A direct conversation between accounts on two homes is sequenced by the home whose normalized DID sorts first. The other home is transport-only: it stores the coordinator's entries and keeps no seq chain of its own.
-- **Space authority.** The sequencing DS is the Space authority and Space host for its conversations' Spaces (section 7).
+- **Space authority.** The sequencing DS is the Space authority and Space host for its conversations' Spaces (section 8).
 
 ## 2. Identity and keys
 
@@ -30,6 +30,8 @@ A release build counts as production unless `APP_ENV` (or `ENVIRONMENT`, `RUST_E
 | `CHAT_CUTOVER_ENABLED`, `CHAT_CURSOR_KEY_ID`, `CHAT_CURSOR_SEALING_SECRET`, `CHAT_SUBSCRIPTION_ENDPOINT` | The `blue.catbird.chat.*` runtime. Cutover requires the I13 signer above, the cursor key ID and sealing secret (canonical base64url, 32 bytes each), and the `subscribeEvents` WebSocket URL. Startup checks the stored protocol fence and exits on a mismatch. |
 | `DATABASE_URL`, `DATABASE_MAX_CONNECTIONS` | Defaults `postgres://localhost/catbird` and `90`. Startup runs pending migrations unless `SKIP_MIGRATIONS` is set; see the migrations README before any production start. |
 
+For a remote PostgreSQL host the driver enforces `sslmode=verify-full` in every environment. A connection URL can supply `sslrootcert` for your database CA. Loopback and Unix socket connections can use their configured local mode. The [database connection code](server/src/db.rs) applies the same policy on startup and in the connection tests.
+
 Publish these in the DS's DID document. A `did:plc` DS publishes them through PLC operations.
 
 - `#atproto`: P-256 `Multikey` for `SIGNING_KEY_PEM`.
@@ -42,6 +44,8 @@ Publish these in the DS's DID document. A `did:plc` DS publishes them through PL
 That validated signer is the only receipt signer in the process: commit receipts, message receipts, group close and account-deletion authorities all use it. A signer-enabled server refuses an application send without `archiveCommitment` before consuming its sequence number. `RECEIPT_ISSUANCE_MODE=disabled` signs nothing even if `RECEIPT_SIGNING_KEY_PEM` is set, and is accepted only while chat cutover is disabled. To rotate, publish `#mls-receipt-2` (then `-3`, …) while keeping every earlier method in the document and point `RECEIPT_VERIFICATION_METHOD` at the newest; peers verify each receipt against the exact method its `kid` names, so receipts signed before the rotation still verify.
 
 A user's `blue.catbird.chat.declaration/self` names the home: `deliveryService` is the DS's bare DID and `protocolVersion` is `"1"` or `"2"`. Authorization, membership persistence and confidential routing use only this live declaration and fail closed without it. Non-authorizing delivery lookups try, in order: a fresh cache entry (`ENDPOINT_CACHE_TTL`, 3,600 s), the user's DID document `#atproto_mls` service, this declaration, a legacy profile record, and an expired cache entry no older than one additional cache TTL. If a live step could not answer now (the PLC directory, a `did:web` host or the PDS unreachable or answering 5xx/429, or a temporary DNS failure) and no bounded-stale entry exists, the lookup fails retryably instead of falling back to `DEFAULT_DS_DID`/`DEFAULT_DS_ENDPOINT`; a malformed document or record still decides.
+
+For erasable recovery shares, configure the separately mounted key-encryption key, its ID and the tombstone file. See the [recovery-share setup and protocol](server/docs/recovery-shares.md).
 
 ## 3. Federation and peer policy
 
@@ -127,7 +131,7 @@ Neither relay writes Space or conversation rows. With `ENFORCE_JTI` on (the defa
 
 1. The client registers its native token with its app's Push Gateway (`blue.catbird.push.registerKey`) and receives an opaque `pushKey`.
 2. The device registers `{gatewayUrl, appId, pushKey}` with its home through `blue.catbird.chat.registerPushGateway`, signed with its Ed25519 device key over `CATBIRD-CHAT-PUSH-GATEWAY\0`. The URL must be `https://…/xrpc/blue.catbird.push.deliver`.
-3. Wakes are POSTs to `blue.catbird.push.deliver` with an ES256 service JWT (`aud` `did:web:<gateway host>`, `lxm` `blue.catbird.push.deliver`, 60 s, bound to the body hash) and a 10 s timeout. `wakeKind` is `applicationMessage`, `controlTransition`, `welcome` or `directRequest`. An entry wake carries coordinates and inlines the ciphertext only when it is at most 2,200 bytes. A sequencer wakes its local recipients after sequencing; a remote home wakes its devices after `deliverGroupEntry`. A `410 Gone` deletes the binding.
+3. Wakes are POSTs to `blue.catbird.push.deliver` with an ES256 service JWT (`aud` `did:web:<gateway host>`, `lxm` `blue.catbird.push.deliver`, 60 s, bound to the body hash) and a 10 s timeout. `wakeKind` identifies the event: `applicationMessage`, `controlTransition`, `welcome`, `directRequest`, `group_join_fulfillment_needed`, `group_join_request_pending` or `deviceAdded`. The gateway seals the default provider envelope. An entry wake carries coordinates and inlines the ciphertext only when it is at most 2,200 bytes. A sequencer wakes its local recipients after sequencing; a remote home wakes its devices after `deliverGroupEntry`. A `410 Gone` deletes the binding.
 4. **Direct-request wakes** require `CHAT_REQUEST_PUSH_ENABLED=1` together with cutover, `SERVICE_DID` and a Space-host key. They carry coordinates only. They come from a durable queue: the coordinator's publication outbox row, or, for a recipient on a transport-only home, that home's `deliverDirectRequest` inbox row (`chat.direct_request_transport_wakes`, R1). Before each attempt the worker re-checks that the request is still pending and importable and that the device is active. It then reads the pair's block relationships live from `public.api.bsky.app` (`app.bsky.graph.getRelationships`); any block in either direction, direct or by list, settles the work with no wake. If that read fails, the attempt is retried. Retries back off up to 2,560 s and stop after 10 failures or 24 hours.
 
 ## 10. Local stacks

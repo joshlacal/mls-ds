@@ -1,12 +1,12 @@
-# Lexicons
+# Delivery service lexicons
 
-AT Protocol lexicons for `mls-ds`, by namespace. The JSON files are the source of truth at PetrelCatbird `1193ac5fdcff9a4c283704d649cdc3a6663fb8bf`; the server's generated Rust types come from catbird-atproto `971fd048b4ab2128b8d5b2c35f1be7885abfa1ce` (`catbird_atproto::generated::blue_catbird::*`). The `blue.catbird.mls.*` lexicons this file used to describe belong to the pre-clean-slate API and no longer exist.
+This directory contains local AT Protocol lexicon JSON grouped by namespace. To change an API type, start with the canonical PetrelCatbird schemas and reconcile the generated PetrelCatbird bindings and their consumers. The server imports Rust types from `petrel_catbird::generated::blue::catbird` through its [namespace facade](../server/src/blue_catbird.rs). The [CI workflow](../.github/workflows/mls-deploy.yml) pins the sibling revisions.
 
-| Directory | Contents |
-|---|---|
-| `blue/catbird/chat/` | The client API served by `server/src/handlers/chat`: 36 queries and procedures plus the `subscribeEvents` subscription. Also `defs`, the `authFull` permission set, and the `declaration` and `device` records each account publishes on its PDS. |
-| `blue/catbird/labyrinth/` | The six directory and account-lifecycle endpoints served by `server/src/handlers/labyrinth` (`publishEpochHead`, `purgeMailbox`, `deleteAccountData`, `getEpochHead`, `getChatDeviceKeys`, `getMemberDevices`), plus `defs` and the Labyrinth record and Space types clients write to their own PDS. The `conversation` Space holds `batch`, `mek` and `attachmentManifest` records. |
-| `blue/catbird/mlsDS/` | The original S2S methods (`deliverMessage`, `deliverWelcome`, `submitCommit`, `fetchKeyPackage`, `getConvoDigest`, `getConvoEvents`, `transferSequencer`, `healthCheck`) and the peer-administration methods. |
-| `blue/catbird/bskychat/` | `pushHeartbeat` and `updateMuteStatus`. `mls-ds` mounts neither. |
+| Directory | What it describes |
+| --- | --- |
+| [chat](blue/catbird/chat) | Client queries, procedures and the WebSocket subscription, the `authFull` permission set, plus declaration, device and device-revocation records. |
+| [labyrinth](blue/catbird/labyrinth) | Labyrinth records, Space types and service methods. The directory and recovery handlers run on the delivery service. |
+| [mlsDS](blue/catbird/mlsDS) | Federation lexicons including delivery, sequencer and peer administration methods. Additional internal federation routes are defined in the server. |
+| [bskychat](blue/catbird/bskychat) | Bluesky chat polling methods used by Nest. |
 
-The S2S methods added for groups, cross-home effects and C33, such as `relayGroupMutation`, `deliverGroupEntry`, `relayEntryAck`, `notifyEntriesPruned`, `relayAccountDeletion`, `deliverTransportControlEntry` and `deliverDirectRequest`, have no lexicon file here. Their request types are defined in `server/src/federation/` and `server/src/handlers/ds/direct_requests.rs`. Every mounted route is listed in [../server/README.md](../server/README.md#routes).
+For the methods the delivery service actually mounts, use the [server route reference](../server/README.md#routes).

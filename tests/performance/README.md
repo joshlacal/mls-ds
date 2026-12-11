@@ -1,5 +1,7 @@
 # MLS Performance Test Suite
 
+> Historical test harness for the earlier MLS implementation. For the current Rust and two-home suites, see the [server test guide](../../server/README.md#tests).
+
 Comprehensive performance testing suite for MLS (Messaging Layer Security) integration in CatbirdChat.
 
 ## Test Suites

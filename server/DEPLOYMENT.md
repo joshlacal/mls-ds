@@ -1,5 +1,7 @@
 # Catbird MLS Server - Deployment Guide
 
+> Historical deployment notes for the earlier MLS service. For current configuration and migration prerequisites, see the [operator guide](../SELF_HOSTING.md).
+
 Complete production deployment guide for the Catbird MLS Server using systemd.
 
 ## Table of Contents

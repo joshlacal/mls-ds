@@ -1,5 +1,7 @@
 # MLS Integration Test Suite
 
+> Historical test harness for the earlier MLS implementation. For the current Rust and two-home suites, see the [server test guide](../server/README.md#tests).
+
 Comprehensive end-to-end testing for the MLS (Messaging Layer Security) integration in Catbird+Petrel.
 
 ## Overview

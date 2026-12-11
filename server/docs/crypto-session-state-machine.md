@@ -1,5 +1,7 @@
 # CryptoSession state machine — Phase 2 contract
 
+> Historical reference for the earlier MLS schema and API. For the current service, see the [server reference](../README.md#routes).
+
 Authoritative reference for the `crypto_sessions` lifecycle introduced in Phase 2 of the MLS-DS architectural redesign. This document is the contract; if code disagrees, the code has a bug.
 
 > **Architectural principle**: the server is a Delivery Service per RFC 9750 — it sequences observed envelopes and tracks public crypto session metadata. Clients own MLS cryptographic state. Every transition below moves *server-side observable* state; clients keep their own MLS group state and reconcile via SSE / commit submission.

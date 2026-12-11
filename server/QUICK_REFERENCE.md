@@ -1,5 +1,7 @@
 # Catbird MLS Server - Quick Reference
 
+> Historical reference for the earlier MLS schema and API. For the current service, see the [server reference](README.md#routes).
+
 ## 🚀 Quick Start Commands
 
 ### Development
