@@ -150,7 +150,7 @@ pub(super) async fn execute_admitted(
         .mutation_kind()
         .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
 
-    let (response, post_commit_bytes, group_fanout, local_push) = match mutation_kind {
+    let (response, group_fanout, local_push) = match mutation_kind {
         SignedMutationKind::LeafRecoveryFulfillment => {
             let (resp, bytes) =
                 recovery::execute_prepared(&mut transaction, runtime, ENDPOINT, prepared).await?;
@@ -166,7 +166,7 @@ pub(super) async fn execute_admitted(
             enqueue_c33_control(&mut transaction, c33_control_home.as_deref(), &bytes).await?;
             let (fanout, local_push) =
                 prepare_post_commit_work(&mut transaction, runtime, &bytes).await?;
-            (resp, None, fanout, local_push)
+            (resp, fanout, local_push)
         }
         SignedMutationKind::CommitTransition
         | SignedMutationKind::PolicyTransition
@@ -186,13 +186,6 @@ pub(super) async fn execute_admitted(
             enqueue_c33_control(&mut transaction, c33_control_home.as_deref(), &bytes).await?;
             let (fanout, local_push) =
                 prepare_post_commit_work(&mut transaction, runtime, &bytes).await?;
-            let post_commit = matches!(
-                mutation_kind,
-                SignedMutationKind::CommitTransition
-                    | SignedMutationKind::PolicyTransition
-                    | SignedMutationKind::LeaveCommitFulfillment
-            )
-            .then(|| bytes.clone());
             let resp = context::canonical_json_response(ENDPOINT, outcome.status(), bytes)
                 .inspect_err(|error| {
                     tracing::error!(
@@ -200,7 +193,7 @@ pub(super) async fn execute_admitted(
                         "submitTransition canonical response construction failed"
                     );
                 })?;
-            (resp, post_commit, fanout, local_push)
+            (resp, fanout, local_push)
         }
         _ => return Err(ChatFailure::invariant(ENDPOINT)),
     };
@@ -214,9 +207,6 @@ pub(super) async fn execute_admitted(
     }
     if let Some(wake) = local_push {
         runtime.spawn_post_commit_local_push(pool, wake);
-    }
-    if let Some(bytes) = post_commit_bytes {
-        runtime.spawn_post_commit_membership_transition(pool, &bytes);
     }
     runtime.notify_events();
     Ok(response)

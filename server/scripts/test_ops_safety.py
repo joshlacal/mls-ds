@@ -233,8 +233,7 @@ class TestGateTests(unittest.TestCase):
         for target in {
             "w2d_multidevice_pruning_and_spaces_nov12",
             "entry_payload_pruning_and_contiguity",
-            "labyrinth_recovery_shares",
-            "labyrinth_account_deletion",
+            "account_deletion",
         }:
             matches = [command for command in commands if target in command[2]]
             with self.subTest(target=target):
@@ -479,7 +478,7 @@ class SiblingBuildInputTests(unittest.TestCase):
     def test_every_image_build_supplies_each_named_context_the_dockerfile_copies(self):
         stages = set(re.findall(r"^FROM \S+ AS (\S+)", self.dockerfile, re.M))
         contexts = set(re.findall(r"^COPY --from=(\S+) ", self.dockerfile, re.M)) - stages
-        self.assertIn("labyrinth-protocol", contexts)
+        self.assertNotIn("labyrinth-protocol", contexts)
         builds = []
         for compose in (REPO / "docker-compose.federation.yml", REPO / "e2e-tests" / "docker-compose.federation.yml"):
             for block in re.finditer(r"^( *)additional_contexts:\n((?:\1 +\S.*\n)+)", compose.read_text(), re.M):
@@ -500,7 +499,6 @@ class SiblingBuildInputTests(unittest.TestCase):
         )
         self.assertIn("Petrel", repos)
         self.assertIn("PetrelCatbird", repos)
-        self.assertIn("labyrinth", repos)
         jobs = re.split(r"^  (?=[\w-]+:\n)", self.workflow.split("\njobs:\n", 1)[1], flags=re.M)
         builders = [job for job in jobs if "working-directory: ./server" in job or "file: ./server/Dockerfile" in job]
         self.assertEqual(len(builders), 3, [job.split(":", 1)[0] for job in builders])

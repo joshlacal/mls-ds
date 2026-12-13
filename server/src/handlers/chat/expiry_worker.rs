@@ -168,7 +168,6 @@ pub async fn run_chat_expiry_sweeper(pool: DbPool, runtime: Arc<ChatRuntime>) {
             Ok(outcome) => {
                 for expired in &outcome.expired {
                     runtime.disconnect_device_ws(&expired.user_did, expired.device_id);
-                    runtime.spawn_post_commit_device_revoked(&pool, &expired.user_did);
                 }
                 if !outcome.expired.is_empty() {
                     runtime.notify_events();

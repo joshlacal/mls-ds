@@ -36,9 +36,6 @@ pub use catbird_server::{
     util,
 };
 
-#[path = "common/chat_protocol_labyrinth.rs"]
-pub mod labyrinth;
-
 #[path = "common/chat_protocol_harness.rs"]
 mod chat_protocol;
 

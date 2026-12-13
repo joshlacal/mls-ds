@@ -31,9 +31,6 @@ use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 // Import from library crate instead of re-declaring modules
-use catbird_server::labyrinth::{
-    recovery_crypto::RecoveryCrypto, recovery_tombstones::RecoveryTombstones,
-};
 use catbird_server::{
     auth, config, db, federation, handlers, health, metrics, middleware, realtime,
     request_body_limit, workers, CHAT_DIRECT_REQUEST_BODY_LIMIT_BYTES,
@@ -89,43 +86,6 @@ fn truthy_env_var(name: &str) -> bool {
     std::env::var(name)
         .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
         .unwrap_or(false)
-}
-
-/// Validate the mounted KEK, verify the external deletion journal and replay
-/// it against a potentially restored PostgreSQL backup before any worker or
-/// listener can expose a share.
-async fn prepare_recovery_shares(
-    pool: &PgPool,
-    required: bool,
-) -> anyhow::Result<Option<(Arc<RecoveryCrypto>, Arc<RecoveryTombstones>)>> {
-    let crypto = RecoveryCrypto::from_env().map_err(anyhow::Error::msg)?;
-    let Some(crypto) = crypto else {
-        anyhow::ensure!(
-            !required,
-            "CHAT_CUTOVER_ENABLED requires a recovery-share KEK mount"
-        );
-        return Ok(None);
-    };
-    let path = std::env::var("LABYRINTH_RECOVERY_SHARE_TOMBSTONE_FILE").map_err(|_| {
-        anyhow::anyhow!("recovery-share tombstone journal path is required with a KEK")
-    })?;
-    let tombstones = RecoveryTombstones::open_existing(path, crypto.journal_key())
-        .map_err(anyhow::Error::msg)?;
-    let key_ids: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT kek_key_id FROM labyrinth.recovery_shares \
-         WHERE deleted_at IS NULL AND kek_key_id IS NOT NULL",
-    )
-    .fetch_all(pool)
-    .await?;
-    anyhow::ensure!(
-        key_ids.iter().all(|id| id == crypto.key_id()),
-        "recovery-share KEK ID does not match stored live shares; rewrap before rotation"
-    );
-    tombstones
-        .replay(pool)
-        .await
-        .map_err(|error| anyhow::anyhow!("recovery-share tombstone replay failed: {error}"))?;
-    Ok(Some((Arc::new(crypto), Arc::new(tombstones))))
 }
 
 fn validate_receipt_startup(
@@ -800,9 +760,6 @@ async fn main() -> anyhow::Result<()> {
     let db_pool = db::init_db_default().await?;
     tracing::info!("Database initialized");
 
-    let recovery_shares =
-        prepare_recovery_shares(&db_pool, truthy_env_var("CHAT_CUTOVER_ENABLED")).await?;
-
     // Initialize SSE state for realtime events
     let sse_buffer_size = std::env::var("SSE_BUFFER_SIZE")
         .unwrap_or_else(|_| "5000".to_string())
@@ -1014,20 +971,18 @@ async fn main() -> anyhow::Result<()> {
 
     let shutdown_token = tokio_util::sync::CancellationToken::new();
 
-    let mut chat_runtime = catbird_server::handlers::chat::ChatRuntime::from_env_with_federation(
-        sse_state.clone(),
-        resolver.clone(),
-        commit_submitter,
-        receipt_signer.clone(),
-    )
-    .unwrap_or_else(|error| {
-        tracing::error!("clean-chat runtime configuration rejected: {error}");
-        std::process::exit(1);
-    });
-    if let Some((crypto, tombstones)) = recovery_shares {
-        chat_runtime = chat_runtime.with_recovery_shares(crypto, tombstones);
-    }
-    let chat_runtime = Arc::new(chat_runtime);
+    let chat_runtime = Arc::new(
+        catbird_server::handlers::chat::ChatRuntime::from_env_with_federation(
+            sse_state.clone(),
+            resolver.clone(),
+            commit_submitter,
+            receipt_signer.clone(),
+        )
+        .unwrap_or_else(|error| {
+            tracing::error!("clean-chat runtime configuration rejected: {error}");
+            std::process::exit(1);
+        }),
+    );
 
     #[cfg(feature = "test-support")]
     if truthy_env_var("FEDERATION_TEST_INITIALIZE_CHAT_FENCE") {
@@ -1272,37 +1227,6 @@ async fn main() -> anyhow::Result<()> {
     let chat_router =
         catbird_server::handlers::chat::chat_router::<AppState>().with_state(app_state.clone());
     let base_router = base_router.merge(chat_router);
-
-    let base_router =
-        if let Some(space_cfg) = catbird_server::space_host::SpaceHostConfig::from_env() {
-            tracing::info!(
-                authority_did = %space_cfg.authority_did,
-                "Option A Conversation SpaceHost enabled (com.atproto.space.*)"
-            );
-            let space_rt = Arc::new(catbird_server::space_host::SpaceHostRuntime::new(
-                db_pool.clone(),
-                space_cfg,
-            ));
-            base_router.merge(catbird_server::space_host::space_host_router(space_rt))
-        } else {
-            base_router
-        };
-
-    let base_router = if truthy_env_var("LABYRINTH_ENABLED") {
-        tracing::info!(
-            "Labyrinth recovery/epoch-head directory enabled (blue.catbird.labyrinth.*)"
-        );
-        tokio::spawn(catbird_server::labyrinth::repo::retention::gc_worker(
-            db_pool.clone(),
-            std::time::Duration::from_secs(3600),
-        ));
-        base_router.merge(
-            catbird_server::handlers::labyrinth::labyrinth_router::<AppState>()
-                .with_state(app_state.clone()),
-        )
-    } else {
-        base_router
-    };
 
     tracing::info!(
         cors_allowed_origins = %cors_config.summary(),
@@ -2318,54 +2242,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lf10_labyrinth_routes_enforce_tightened_ingress_body_limits() {
-        assert_eq!(
-            request_body_limit("/xrpc/blue.catbird.labyrinth.publishEpochHead"),
-            1_572_864
-        );
-        assert_eq!(
-            request_body_limit("/xrpc/blue.catbird.labyrinth.purgeMailbox"),
-            1_572_864
-        );
-
-        let base_router = Router::new()
-            .route(
-                "/xrpc/blue.catbird.labyrinth.publishEpochHead",
-                post(consume_body),
-            )
-            .route(
-                "/xrpc/blue.catbird.labyrinth.purgeMailbox",
-                post(consume_body),
-            );
-        let app = merge_application_routers(
-            base_router,
-            Router::new(),
-            lazy_test_pool(),
-            test_ingress_policy(),
-        );
-
-        let within_limit = app
-            .clone()
-            .oneshot(
-                Request::post("/xrpc/blue.catbird.labyrinth.publishEpochHead")
-                    .body(Body::from(vec![b'x'; 1_572_864]))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        assert_eq!(within_limit.status(), StatusCode::NO_CONTENT);
-
-        let too_large_labyrinth = app
-            .oneshot(
-                Request::post("/xrpc/blue.catbird.labyrinth.purgeMailbox")
-                    .body(Body::from(vec![b'x'; 1_572_864 + 1]))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        assert_eq!(too_large_labyrinth.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    }
-    #[tokio::test]
     async fn federated_cors_preflight_and_responses_allow_browser_xrpc_without_credentials() {
         let base_router =
             Router::new().route("/xrpc/blue.catbird.chat.enrollDevice", post(consume_body));
@@ -2381,12 +2257,12 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method(axum::http::Method::OPTIONS)
-                    .uri("/xrpc/blue.catbird.labyrinth.getEpochHead")
+                    .uri("/xrpc/blue.catbird.chat.getEntries")
                     .header("origin", "https://thirdparty-client.example")
                     .header("access-control-request-method", "GET")
                     .header(
                         "access-control-request-headers",
-                        "authorization, catbird-chat-read, catbird-chat-read-signature, catbird-labyrinth-read, catbird-labyrinth-read-signature",
+                        "authorization, catbird-chat-read, catbird-chat-read-signature",
                     )
                     .body(Body::empty())
                     .expect("preflight"),
@@ -2416,12 +2292,6 @@ mod tests {
             "content-type",
             "catbird-chat-read",
             "catbird-chat-read-signature",
-            "catbird-labyrinth-read",
-            "catbird-labyrinth-read-signature",
-            "catbird-labyrinth-write",
-            "catbird-labyrinth-write-signature",
-            "catbird-labyrinth-key-proof",
-            "catbird-labyrinth-revocation-proof",
         ] {
             assert!(
                 allow_headers.split(',').any(|h| h.trim() == required),
@@ -2454,15 +2324,7 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        for required in [
-            "retry-after",
-            "dpop-nonce",
-            "atproto-space-commit",
-            "atproto-space-record",
-            "atproto-space-mac",
-            "signature-input",
-            "signature",
-        ] {
+        for required in ["retry-after", "dpop-nonce"] {
             assert!(expose_headers.split(',').any(|h| h.trim() == required));
         }
 

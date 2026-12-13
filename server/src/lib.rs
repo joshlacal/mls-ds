@@ -72,7 +72,6 @@ pub mod handlers;
 pub mod health;
 pub mod identity;
 pub mod json_extract;
-pub mod labyrinth;
 pub mod metrics;
 pub mod middleware;
 pub mod mls_group_info_verifier;
@@ -80,7 +79,6 @@ pub mod moderation;
 pub mod push_gateway;
 pub mod realtime;
 pub mod sim_hooks;
-pub mod space_host;
 pub mod storage;
 pub mod util;
 pub mod workers;
@@ -125,7 +123,6 @@ pub fn request_body_limit(path: &str) -> usize {
         | "/xrpc/blue.catbird.mlsDS.deliverTransportControlEntry" => {
             SINGLE_MLS_ARTIFACT_BODY_LIMIT_BYTES
         }
-        p if p.starts_with("/xrpc/blue.catbird.labyrinth.") => 1_572_864,
         _ => DEFAULT_REQUEST_BODY_LIMIT_BYTES,
     }
 }

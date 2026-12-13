@@ -31,14 +31,13 @@ const KILL_SWITCH: &str = "FEDERATION_EMERGENCY_KILL_SWITCH";
 const SELF_DID: &str = "did:web:ingress-gate.example";
 const PEER_DID: &str = "did:web:ingress-gate-peer.example";
 
-/// Every `group_relay_router` route: group relay, membership, Labyrinth
-/// directory, entry ACK, prune notice, account deletion, transport control.
+/// Every `group_relay_router` route: group relay, membership,
+/// entry ACK, prune notice, account deletion, transport control.
 const GROUP_RELAY_ROUTES: &[&str] = &[
     "blue.catbird.mlsDS.relayGroupMutation",
     "blue.catbird.mlsDS.deliverGroupEntry",
     "blue.catbird.mlsDS.resolveGroupDevices",
     "blue.catbird.mlsDS.fetchKeyPackage",
-    "blue.catbird.mlsDS.getLabyrinthDirectory",
     "blue.catbird.mlsDS.getGroupConversationState",
     "blue.catbird.mlsDS.getGroupPendingWelcomes",
     "blue.catbird.mlsDS.relayEntryAck",

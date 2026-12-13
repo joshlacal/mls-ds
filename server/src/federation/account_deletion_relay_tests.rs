@@ -7,7 +7,7 @@ use super::super::entry_ack_relay::account_deletion_relay::{
     accept_account_deletion_relay, AccountDeletionRelay,
 };
 use super::*;
-use crate::labyrinth::repo::retention::delete_account_data_with_conversations;
+use crate::federation::account_deletion::delete_account_data_with_conversations;
 
 const ACCOUNT_DELETED: &str = "blue.catbird.chat.defs#accountDeletedEntry";
 
@@ -300,7 +300,7 @@ async fn a_deleted_accounts_home_relays_each_remote_conversation_and_never_write
 
 #[tokio::test]
 async fn a_rotated_repository_must_reanchor_both_unchanged_records_then_redeliver_offline() {
-    use crate::federation::space_read_relay::test_car_builder::{
+    use crate::federation::device_repo_proof::test_car_builder::{
         deletion_evidence, deletion_evidence_with_repository,
     };
     let db = fresh_fully_migrated_db("chat_fed_relay_").await;
@@ -454,16 +454,17 @@ async fn a_sequencer_applies_its_homes_account_deletion_relay_exactly_once() {
             let plain = deletion_relay(&home_key, HOME, SEQ, cid, deleted, &deleted_at);
             let bad_authority = (StatusCode::FORBIDDEN, "NotAuthorized");
             assert_refused(&state, HOME, &plain, cid, bad_authority).await;
-            crate::federation::space_read_relay::test_car_builder::cache_deletion_repository(
+            crate::federation::device_repo_proof::test_car_builder::cache_deletion_repository(
                 deleted,
             )
             .await;
-            let evidence = crate::federation::space_read_relay::test_car_builder::deletion_evidence(
-                deleted,
-                fixture.sender_device_id,
-                [0x17; 16],
-                current_utc(),
-            );
+            let evidence =
+                crate::federation::device_repo_proof::test_car_builder::deletion_evidence(
+                    deleted,
+                    fixture.sender_device_id,
+                    [0x17; 16],
+                    current_utc(),
+                );
             let genuine = evidenced_relay(&home_key, &plain, evidence);
             let edited = |edit: &dyn Fn(&mut AccountDeletionRelay)| {
                 let mut relay = genuine.clone();
@@ -708,8 +709,8 @@ async fn a_delayed_first_relay_preserves_messages_after_the_home_deletion() {
         let cid = fixture.conversation_id;
         let deleted = &fixture.sender_did;
         let at = current_utc() - chrono::Duration::minutes(1);
-        crate::federation::space_read_relay::test_car_builder::cache_deletion_repository(deleted).await;
-        let evidence = crate::federation::space_read_relay::test_car_builder::deletion_evidence(
+        crate::federation::device_repo_proof::test_car_builder::cache_deletion_repository(deleted).await;
+        let evidence = crate::federation::device_repo_proof::test_car_builder::deletion_evidence(
             deleted, fixture.sender_device_id, [0x19; 16], at,
         );
         let plain = deletion_relay(&home_key, HOME, SEQ, cid, deleted, &canonical(at));
@@ -906,7 +907,7 @@ async fn a_c33_coordinator_applies_the_deletion_its_transport_only_home_relays()
         for _ in 0..2 {
             let local = scope_sim_ds(
                 Arc::clone(&home_hooks),
-                crate::labyrinth::repo::retention::delete_account_data_with_fixture_authority(
+                crate::federation::account_deletion::delete_account_data_with_fixture_authority(
                     &home_pool, deleted, at, None,
                 ),
             )
@@ -1111,7 +1112,7 @@ async fn a_c33_peer_home_that_cannot_be_resolved_now_holds_the_deletion_back() {
     let mut conn = pool.acquire().await.unwrap();
     let unresolved = scope_sim_ds(
         Arc::clone(&seq_hooks),
-        crate::labyrinth::repo::retention::purge_account(
+        crate::federation::account_deletion::purge_account(
             &mut conn,
             deleted,
             at,
@@ -1203,7 +1204,7 @@ async fn a_deleted_accounts_home_relays_the_devices_signed_write_and_key_proof()
         for _ in 0..2 {
             let sequenced = scope_sim_ds(
                 hooks(HOME, Some(&home_key), false, &network),
-                crate::labyrinth::repo::retention::delete_account_data_with_evidence(
+                crate::federation::account_deletion::delete_account_data_with_evidence(
                     &pool,
                     &deleted,
                     at,
@@ -1257,16 +1258,17 @@ async fn a_sequencer_stores_the_relayed_devices_signed_write_and_key_proof_verba
             let at = current_utc();
             let deleted_at = canonical(at);
             let plain = deletion_relay(&home_key, HOME, SEQ, cid, deleted, &deleted_at);
-            crate::federation::space_read_relay::test_car_builder::cache_deletion_repository(
+            crate::federation::device_repo_proof::test_car_builder::cache_deletion_repository(
                 deleted,
             )
             .await;
-            let evidence = crate::federation::space_read_relay::test_car_builder::deletion_evidence(
-                deleted,
-                fixture.sender_device_id,
-                [0x18; 16],
-                at,
-            );
+            let evidence =
+                crate::federation::device_repo_proof::test_car_builder::deletion_evidence(
+                    deleted,
+                    fixture.sender_device_id,
+                    [0x18; 16],
+                    at,
+                );
             let genuine = evidenced_relay(&home_key, &plain, evidence.clone());
             let bad = (StatusCode::BAD_REQUEST, "InvalidRequest");
             let tampered = (StatusCode::FORBIDDEN, "InvalidSignature");

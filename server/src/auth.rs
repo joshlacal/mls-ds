@@ -2029,71 +2029,6 @@ pub(crate) async fn verify_mls_service_principal(
     verify_mls_service_principal_inner(headers, pool, endpoint_nsid, true).await
 }
 
-/// Authenticate a deletion without consuming its service nonce yet. The
-/// device-signed intent is checked and bound to that nonce by the caller.
-pub(crate) async fn verify_account_deletion_service_principal(
-    headers: &axum::http::HeaderMap,
-    pool: &crate::storage::DbPool,
-    endpoint_nsid: &str,
-) -> Result<VerifiedServicePrincipal, AuthError> {
-    if endpoint_nsid != "blue.catbird.labyrinth.deleteAccountData" {
-        return Err(AuthError::InvalidToken(
-            "deletion retry admission used for another endpoint".into(),
-        ));
-    }
-    verify_mls_service_principal_inner(headers, pool, endpoint_nsid, false).await
-}
-
-/// Reserve a short-lived service nonce for this exact authenticated deletion.
-/// A retry must present the identical JWT and signed request bytes. The
-/// unsigned keyProof header may change after a failed repository lookup.
-pub(crate) async fn bind_account_deletion_service_nonce(
-    principal: &VerifiedServicePrincipal,
-    pool: &crate::storage::DbPool,
-    intent_sha256: [u8; 32],
-) -> Result<(), AuthError> {
-    use sha2::{Digest as _, Sha256};
-
-    if principal.endpoint_nsid != "blue.catbird.labyrinth.deleteAccountData" {
-        return Err(AuthError::InvalidToken(
-            "deletion retry binding used for another endpoint".into(),
-        ));
-    }
-    let token_sha256 = Sha256::digest(principal.token.as_bytes());
-    let now = crate::sim_hooks::current_utc();
-    let ttl = nonce_retention_seconds(
-        AuthEnforcementPolicy::from_env().jti_ttl_seconds,
-        principal.exp(),
-        now.timestamp(),
-    );
-    // The conflict update is a no-op. Its WHERE clause atomically rejects a
-    // reused JTI with a changed token, signed intent, or endpoint, including
-    // concurrent requests handled by different server processes.
-    let admitted: Option<String> = sqlx::query_scalar(
-        "INSERT INTO auth_jti_nonce \
-           (issuer_did, jti, endpoint_nsid, expires_at, created_at, \
-            deletion_token_sha256, deletion_intent_sha256) \
-         VALUES ($1, $2, $3, $4::timestamptz + make_interval(secs => $5), $4, $6, $7) \
-         ON CONFLICT (issuer_did, jti) DO UPDATE SET jti = EXCLUDED.jti \
-         WHERE auth_jti_nonce.endpoint_nsid = EXCLUDED.endpoint_nsid \
-           AND auth_jti_nonce.expires_at > $4 \
-           AND auth_jti_nonce.deletion_token_sha256 = EXCLUDED.deletion_token_sha256 \
-           AND auth_jti_nonce.deletion_intent_sha256 = EXCLUDED.deletion_intent_sha256 \
-         RETURNING issuer_did",
-    )
-    .bind(&principal.did)
-    .bind(&principal.jti)
-    .bind(&principal.endpoint_nsid)
-    .bind(now)
-    .bind(ttl as f64)
-    .bind(token_sha256.as_slice())
-    .bind(intent_sha256.as_slice())
-    .fetch_optional(pool)
-    .await
-    .map_err(|error| AuthError::Internal(format!("deletion jti binding failed: {error}")))?;
-    admitted.ok_or(AuthError::ReplayDetected).map(|_| ())
-}
-
 async fn verify_mls_service_principal_inner(
     headers: &axum::http::HeaderMap,
     pool: &crate::storage::DbPool,
@@ -2121,26 +2056,19 @@ async fn verify_mls_service_principal_inner(
     // check runs after the signature and audience are proven, so an
     // unauthenticated caller learns nothing about who is restricted.
     if crate::moderation::enforcement_enabled()
-        && !crate::moderation::exempt_from_account_restriction(endpoint_nsid)
         && crate::moderation::is_account_restricted(pool, issuer)
             .await
             .map_err(|error| AuthError::Internal(format!("moderation lookup failed: {error}")))?
     {
         return Err(AuthError::AccountTakendown);
     }
-    // A bad recovery-share token is deliberately throttled by the handler
-    // per signed device and network origin. Charging every attempt to this
-    // account's global buckets lets one ghost device lock out a legitimate
-    // pending device after enough wrong-token attempts.
-    if endpoint_nsid != "blue.catbird.labyrinth.getRecoveryShare" {
-        AUTH_MIDDLEWARE.check_rate_limit(issuer)?;
-        if let Err(retry_after) =
-            crate::middleware::rate_limit::DID_RATE_LIMITER.check_did_limit(issuer, endpoint_nsid)
-        {
-            return Err(AuthError::RateLimitExceeded {
-                retry_after_secs: retry_after,
-            });
-        }
+    AUTH_MIDDLEWARE.check_rate_limit(issuer)?;
+    if let Err(retry_after) =
+        crate::middleware::rate_limit::DID_RATE_LIMITER.check_did_limit(issuer, endpoint_nsid)
+    {
+        return Err(AuthError::RateLimitExceeded {
+            retry_after_secs: retry_after,
+        });
     }
 
     Ok(VerifiedServicePrincipal {
@@ -3188,7 +3116,7 @@ mod tests {
             "aud": ES256K_FIXTURE_AUDIENCE,
             "iat": now,
             "exp": now + 60,
-            "lxm": "blue.catbird.labyrinth.getThreadStorage",
+            "lxm": "blue.catbird.chat.getEntries",
             "jti": uuid::Uuid::new_v4().to_string(),
         });
         let message = format!(
@@ -3478,7 +3406,7 @@ mod tests {
             "aud": ES256_FIXTURE_AUDIENCE,
             "iat": now,
             "exp": now + 60,
-            "lxm": "blue.catbird.labyrinth.getSpaceMembership",
+            "lxm": "blue.catbird.chat.getEntries",
             "jti": uuid::Uuid::new_v4().to_string(),
         });
         let message = format!(

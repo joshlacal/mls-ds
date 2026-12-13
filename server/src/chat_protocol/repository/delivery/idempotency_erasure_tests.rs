@@ -13,8 +13,8 @@ use crate::{
         test_support::{seed_clean_slate_application_fixture, CleanSlateApplicationFixture},
     },
     common::{fresh_db::fresh_fully_migrated_db, http_acceptance as http},
+    federation::account_deletion::delete_account_data_with_conversations,
     federation::receipt::I13ReceiptSigner,
-    labyrinth::repo::retention::delete_account_data_with_conversations,
 };
 use axum::{http::StatusCode, Router};
 use base64::{engine::general_purpose::STANDARD, Engine as _};

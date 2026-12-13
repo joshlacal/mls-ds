@@ -488,7 +488,7 @@ jobs:
         # their own. Serialize tests because the harness varies process-wide
         # cutover configuration while constructing runtimes.
         run: |
-          cargo test --locked --features test-support --test labyrinth_directory --test labyrinth_retention --test labyrinth_recovery_shares --test labyrinth_account_deletion -- --test-threads=1
+          cargo test --locked --features test-support --test account_deletion -- --test-threads=1
 
       - name: Run deterministic clock and federated send regressions
         working-directory: ./server
@@ -597,7 +597,6 @@ jobs:
           build-contexts: |
             petrel=../Petrel/rust
             petrel-catbird=../PetrelCatbird/rust/petrel-catbird
-            labyrinth-protocol=../labyrinth/labyrinth-protocol
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

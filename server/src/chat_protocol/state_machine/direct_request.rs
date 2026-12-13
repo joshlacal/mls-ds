@@ -94,7 +94,7 @@ pub(crate) fn original_sender_attestation_json_for_test(
 ) -> Value {
     use ed25519_dalek::Signer as _;
 
-    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
+    let transcript = crate::federation::receipt::original_sender_archive_transcript(
         conversation_id,
         message_id,
         archive_commitment,

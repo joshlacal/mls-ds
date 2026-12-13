@@ -390,11 +390,6 @@ pub static FEDERATION_DS_RATE_LIMITER: Lazy<FederationPeerRateLimiter> =
 
 /// Per-IP rate limiter instance
 pub static IP_LIMITER: Lazy<RateLimiter> = Lazy::new(RateLimiter::default);
-/// `getRecoveryShare` charges only malformed/unauthorized ingress here. A
-/// signed wrong-token miss has its own device and IP buckets in the handler,
-/// and a valid fetch must not be blocked by another device's misses.
-static RECOVERY_SHARE_INGRESS_FAILURE_LIMITER: Lazy<RateLimiter> =
-    Lazy::new(|| RateLimiter::new(300, 300.0 / 60.0));
 
 static TRUSTED_PROXY_CIDRS: Lazy<Vec<IpNet>> = Lazy::new(|| {
     std::env::var("TRUSTED_PROXY_CIDRS")
@@ -426,24 +421,6 @@ pub async fn rate_limit_middleware(request: Request, next: Next) -> Result<Respo
     // ids and DIDs, and an address next to it would tie those identifiers to a network
     // location in the log.
     let path = request.uri().path().to_owned();
-    // A valid fetch is exempt from the shared pre-auth bucket: another
-    // device's wrong fetch tokens must not block this one. Malformed or
-    // unauthorized ingress still needs a per-IP cap before expensive auth.
-    if path == "/xrpc/blue.catbird.labyrinth.getRecoveryShare"
-        && request.method() == axum::http::Method::POST
-    {
-        let client_ip = extract_client_ip(&request);
-        if let Some(retry_after) =
-            RECOVERY_SHARE_INGRESS_FAILURE_LIMITER.retry_after_if_exhausted(&client_ip)
-        {
-            return Ok(rate_limited_response(retry_after));
-        }
-        let response = next.run(request).await;
-        if recovery_ingress_failure(response.status()) {
-            let _ = RECOVERY_SHARE_INGRESS_FAILURE_LIMITER.check(&client_ip);
-        }
-        return Ok(response);
-    }
     let client_ip = extract_client_ip(&request);
 
     match IP_LIMITER.check(&client_ip) {
@@ -461,14 +438,6 @@ pub async fn rate_limit_middleware(request: Request, next: Next) -> Result<Respo
             Ok(rate_limited_response(retry_after))
         }
     }
-}
-
-fn recovery_ingress_failure(status: StatusCode) -> bool {
-    status.is_client_error()
-        && !matches!(
-            status,
-            StatusCode::NOT_FOUND | StatusCode::TOO_MANY_REQUESTS
-        )
 }
 
 fn rate_limited_response(retry_after: u64) -> Response {
@@ -574,34 +543,6 @@ mod tests {
 
         // Should fail after exhausting tokens
         assert!(!bucket.try_consume());
-    }
-
-    #[test]
-    fn recovery_ingress_bucket_charges_failures_only() {
-        let limiter = RateLimiter::new(2, 0.001);
-        assert!(limiter.retry_after_if_exhausted("shared-ip").is_none());
-        assert!(limiter.check("shared-ip").is_ok());
-        assert!(limiter.retry_after_if_exhausted("shared-ip").is_none());
-        assert!(limiter.check("shared-ip").is_ok());
-        assert!(limiter.retry_after_if_exhausted("shared-ip").is_some());
-        assert!(limiter.retry_after_if_exhausted("other-ip").is_none());
-
-        for status in [
-            StatusCode::BAD_REQUEST,
-            StatusCode::UNAUTHORIZED,
-            StatusCode::FORBIDDEN,
-            StatusCode::METHOD_NOT_ALLOWED,
-            StatusCode::PAYLOAD_TOO_LARGE,
-        ] {
-            assert!(recovery_ingress_failure(status));
-        }
-        for status in [
-            StatusCode::OK,
-            StatusCode::NOT_FOUND,
-            StatusCode::TOO_MANY_REQUESTS,
-        ] {
-            assert!(!recovery_ingress_failure(status));
-        }
     }
 
     #[tokio::test]

@@ -577,11 +577,11 @@ impl PendingPair {
                 .unwrap()
         );
 
-        labyrinth_protocol::receipt::verify_sequencer_receipt(
+        crate::federation::receipt::verify_sequencer_receipt(
             &self.receipt.verifying_key(),
             C33_SEQ,
-            &labyrinth_protocol::receipt::SignedSequencerReceipt {
-                payload: labyrinth_protocol::receipt::SequencerReceiptPayload {
+            &crate::federation::receipt::SignedSequencerReceipt {
+                payload: crate::federation::receipt::SequencerReceiptPayload {
                     sequencer_did: C33_SEQ.to_owned(),
                     conversation_id: entry["conversationId"].as_str().unwrap().to_owned(),
                     group_id,
@@ -665,7 +665,7 @@ impl PendingPair {
     async fn relay_requester_deletion(&self) {
         scope_sim_ds(
             Arc::clone(&self.home_hooks),
-            crate::labyrinth::repo::retention::delete_account_data_with_fixture_authority(
+            crate::federation::account_deletion::delete_account_data_with_fixture_authority(
                 &self.home_pool,
                 &self.fixture.actor_did,
                 current_utc(),
@@ -691,7 +691,7 @@ impl PendingPair {
         assert_eq!(
             scope_sim_ds(
                 Arc::clone(&self.seq_hooks),
-                crate::labyrinth::repo::retention::delete_account_data_with_fixture_authority(
+                crate::federation::account_deletion::delete_account_data_with_fixture_authority(
                     &self.seq_pool,
                     &self.fixture.actor_did,
                     current_utc(),

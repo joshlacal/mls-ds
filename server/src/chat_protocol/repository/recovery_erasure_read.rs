@@ -67,9 +67,9 @@ async fn deletion_cut(
             if marker.key_proof.is_none() || marker.revocation_proof.is_none() {
                 return Err(Failure::NotEntitled);
             }
-            let proof: crate::labyrinth::auth::WriteBodyWire =
+            let proof: catbird_server::federation::receipt::WriteBodyWire =
                 serde_json::from_slice(&wire.write_body.0).map_err(|_| Failure::NotEntitled)?;
-            if proof.endpoint_nsid != "blue.catbird.labyrinth.deleteAccountData"
+            if proof.endpoint_nsid != catbird_server::federation::receipt::DELETE_ACCOUNT_DATA_NSID
                 || Uuid::parse_str(&proof.actor_device_id).map_err(|_| Failure::NotEntitled)?
                     == device
             {
@@ -319,9 +319,9 @@ mod tests {
     use crate::chat_protocol::test_support::seed_clean_slate_application_fixture;
     use crate::common::{fresh_db::fresh_fully_migrated_db, http_acceptance as http};
     use crate::federation::{
-        receipt::I13ReceiptSigner, space_read_relay::test_car_builder::deletion_evidence,
+        account_deletion::sequence_account_deleted_entry,
+        device_repo_proof::test_car_builder::deletion_evidence, receipt::I13ReceiptSigner,
     };
-    use crate::labyrinth::repo::retention::sequence_account_deleted_entry;
 
     #[tokio::test]
     async fn surviving_device_pages_only_its_erasure_controls_and_new_signed_entries() {

@@ -370,11 +370,11 @@ fn verify_application_event_receipt(
         return Err("application sequencer receipt binding mismatch".to_owned());
     }
 
-    labyrinth_protocol::receipt::verify_sequencer_receipt(
+    super::receipt::verify_sequencer_receipt(
         key,
         expected_sequencer,
-        &labyrinth_protocol::receipt::SignedSequencerReceipt {
-            payload: labyrinth_protocol::receipt::SequencerReceiptPayload {
+        &super::receipt::SignedSequencerReceipt {
+            payload: super::receipt::SequencerReceiptPayload {
                 sequencer_did: expected_sequencer.to_owned(),
                 conversation_id: expected_conversation_id.to_string(),
                 group_id: receipt_group_id,
