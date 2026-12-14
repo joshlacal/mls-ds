@@ -1,6 +1,6 @@
 {
   "lexicon": 1,
-  "id": "blue.catbird.labyrinth.getEpochHead",
+  "id": "blue.catbird.partridge.getEpochHead",
   "defs": {
     "main": {
       "type": "query",
@@ -35,7 +35,7 @@
           "properties": {
             "epoch": {
               "type": "ref",
-              "ref": "blue.catbird.labyrinth.defs#epochPublic"
+              "ref": "blue.catbird.partridge.defs#epochPublic"
             },
             "chain": {
               "type": "array",
@@ -43,7 +43,7 @@
               "maxLength": 1024,
               "items": {
                 "type": "ref",
-                "ref": "blue.catbird.labyrinth.defs#epochPublic"
+                "ref": "blue.catbird.partridge.defs#epochPublic"
               }
             },
             "floorSeq": {

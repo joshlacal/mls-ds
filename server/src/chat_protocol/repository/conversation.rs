@@ -159,7 +159,7 @@ pub(super) async fn read_local_conversation_state_with_authority(
         tracing::error!(class = ?error.kind(), "conversation state projection failed");
         ConversationStateReadError::Invariant
     })?;
-    attach_labyrinth_heads(transaction, &mut state.participants)
+    attach_partridge_heads(transaction, &mut state.participants)
         .await
         .map_err(|_| ConversationStateReadError::Storage)?;
     let established = includes_pending_requests(authority.relationship());
@@ -257,7 +257,7 @@ pub(super) async fn read_transport_home_conversation_state_in_tx(
     })?;
     // The heads come from this DS's own directory, as on the local path and
     // in getEpochHead, whichever DS sequences the conversation.
-    attach_labyrinth_heads(transaction, &mut state.participants)
+    attach_partridge_heads(transaction, &mut state.participants)
         .await
         .map_err(|_| ConversationStateReadError::Storage)?;
 
@@ -754,14 +754,14 @@ fn leave_view(
     })
 }
 
-/// `participantView.labyrinthHead` (labyrinth design §1a, Y5): each
-/// participant's latest head in the mls-ds Labyrinth directory
-/// (`labyrinth.epoch_heads`, migration 20261004100001). A database without
-/// the `labyrinth` schema (the frozen clean-chat test ledger, or a
-/// deployment without the Labyrinth migrations) projects no heads instead of
+/// `participantView.partridgeHead` (partridge design §1a, Y5): each
+/// participant's latest head in the mls-ds Partridge directory
+/// (`partridge.epoch_heads`, migration 20261214000001). A database without
+/// the `partridge` schema (the frozen clean-chat test ledger, or a
+/// deployment without the Partridge migrations) projects no heads instead of
 /// failing the chat read. Kept here, not in `crate::labyrinth`, because the
 /// test harnesses `include!` this file into their own crates.
-async fn attach_labyrinth_heads(
+async fn attach_partridge_heads(
     transaction: &mut Transaction<'_, Postgres>,
     participants: &mut [catbird_server::blue_catbird::chat::ParticipantView],
 ) -> Result<(), sqlx::Error> {
@@ -769,7 +769,7 @@ async fn attach_labyrinth_heads(
         return Ok(());
     }
     let installed: bool =
-        sqlx::query_scalar("SELECT to_regclass('labyrinth.epoch_heads') IS NOT NULL")
+        sqlx::query_scalar("SELECT to_regclass('partridge.epoch_heads') IS NOT NULL")
             .fetch_one(&mut **transaction)
             .await?;
     if !installed {
@@ -781,7 +781,7 @@ async fn attach_labyrinth_heads(
         .collect();
     let heads: Vec<(String, i64, Vec<u8>, String)> = sqlx::query_as(
         "SELECT DISTINCT ON (did) did, epoch_number, epoch_head, attestation_key_id \
-           FROM labyrinth.epoch_heads WHERE did = ANY($1) \
+           FROM partridge.epoch_heads WHERE did = ANY($1) \
           ORDER BY did, epoch_number DESC",
     )
     .bind(&dids)
@@ -792,8 +792,8 @@ async fn attach_labyrinth_heads(
             .iter()
             .find(|(did, ..)| did == participant.user_did.as_str())
         {
-            participant.labyrinth_head = Some(Box::new(
-                catbird_server::blue_catbird::chat::LabyrinthHead {
+            participant.partridge_head = Some(Box::new(
+                catbird_server::blue_catbird::chat::PartridgeHead {
                     attestation_key_id: String::from(key_id.as_str()),
                     epoch_head: petrel_core::Bytes(<[u8]>::to_vec(head)),
                     epoch_number: *epoch_number,
@@ -950,7 +950,7 @@ mod tests {
     }
 
     #[test]
-    fn conversation_state_response_carries_participant_labyrinth_head() {
+    fn conversation_state_response_carries_participant_partridge_head() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/chat_protocol_g7_canonical_json_v1.json"
         ))
@@ -967,10 +967,10 @@ mod tests {
         )
         .expect("decode");
         assert!(without
-            .pointer("/state/participants/0/labyrinthHead")
+            .pointer("/state/participants/0/partridgeHead")
             .is_none());
-        state.participants[0].labyrinth_head = Some(Box::new(
-            catbird_server::blue_catbird::chat::LabyrinthHead {
+        state.participants[0].partridge_head = Some(Box::new(
+            catbird_server::blue_catbird::chat::PartridgeHead {
                 attestation_key_id: String::from("key-id"),
                 epoch_head: petrel_core::Bytes(<[u8]>::to_vec(&[7; 32])),
                 epoch_number: 3,
@@ -983,8 +983,8 @@ mod tests {
         )
         .expect("decode");
         let head = with
-            .pointer("/state/participants/0/labyrinthHead")
-            .expect("labyrinthHead projected");
+            .pointer("/state/participants/0/partridgeHead")
+            .expect("partridgeHead projected");
         assert_eq!(head["epochNumber"], 3);
         assert_eq!(head["attestationKeyId"], "key-id");
         assert!(head

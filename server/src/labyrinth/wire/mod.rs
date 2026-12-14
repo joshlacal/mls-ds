@@ -1,4 +1,4 @@
-//! Wire shapes of the `blue.catbird.labyrinth.*` endpoints.
+//! Wire shapes of the `blue.catbird.partridge.*` endpoints.
 
 pub mod bytes;
 pub mod io;

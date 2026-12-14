@@ -129,3 +129,44 @@ pub fn epoch_public_for_key(
     }
     (v, Link { signing_seed, head })
 }
+
+/// Sign `PARTRIDGE-PROMOTE-V1:` binding `(did, device_id, caller_signing_key, head)`
+/// with `prev.signing_seed` (when chained) or `link.signing_seed` (on genesis).
+pub fn promotion_sig(device: &Device, link: &Link, prev: Option<Link>) -> [u8; 64] {
+    let msg = catbird_server::labyrinth::heads::promotion_sig_message(
+        &device.did,
+        device.device_id,
+        &device.chat_pub(),
+        &link.head,
+    );
+    let signer = prev.map(|p| p.signing_seed).unwrap_or(link.signing_seed);
+    xsign(signer, &msg)
+}
+
+/// Build the `publishEpochHead` JSON input with a valid `promotionSig`.
+pub fn publish_input(device: &Device, epoch: &Value, link: &Link, prev: Option<Link>) -> Value {
+    let sig = promotion_sig(device, link, prev);
+    serde_json::json!({
+        "epoch": epoch,
+        "promotionSig": b(&sig),
+    })
+}
+
+/// Build the `publishEpochHead` JSON input for a pre-built golden-vector epoch
+/// using its XEdDSA signing seed.
+pub fn publish_with_seed(device: &Device, epoch: &Value, signing_seed: [u8; 32]) -> Value {
+    let head: [u8; 32] = crate::harness::unb(&epoch["epochHead"])
+        .try_into()
+        .expect("32-byte epochHead");
+    let msg = catbird_server::labyrinth::heads::promotion_sig_message(
+        &device.did,
+        device.device_id,
+        &device.chat_pub(),
+        &head,
+    );
+    let sig = xsign(signing_seed, &msg);
+    serde_json::json!({
+        "epoch": epoch,
+        "promotionSig": b(&sig),
+    })
+}

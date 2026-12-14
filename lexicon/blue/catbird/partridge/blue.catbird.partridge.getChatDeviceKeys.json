@@ -1,10 +1,10 @@
 {
   "lexicon": 1,
-  "id": "blue.catbird.labyrinth.getChatDeviceKeys",
+  "id": "blue.catbird.partridge.getChatDeviceKeys",
   "defs": {
     "main": {
       "type": "query",
-      "description": "Every chat device key the DID registered, revoked ones included with their revocation time on the server clock ([CB-27]). Directory endpoint: any authenticated chat device may call it. Common errors: NotAuthorized, AccountSessionExpired, DeviceRevoked, RateLimited, InvalidRequest, PayloadTooLarge, QuotaExceeded.",
+      "description": "Active and previously-active revoked chat device keys the DID registered, with their UUIDv4 deviceId and revocation time on the server clock ([CB-27]). Excludes pending_approval devices so unapproved keys are never returned as current. Directory endpoint: any authenticated chat device may call it. Common errors: NotAuthorized, AccountSessionExpired, DeviceRevoked, RateLimited, InvalidRequest, PayloadTooLarge, QuotaExceeded.",
       "parameters": {
         "type": "params",
         "required": [
@@ -58,11 +58,18 @@
     "chatDeviceKey": {
       "type": "object",
       "required": [
+        "deviceId",
         "keyId",
         "signingPublicKey",
         "createdAt"
       ],
       "properties": {
+        "deviceId": {
+          "type": "string",
+          "minLength": 36,
+          "maxLength": 36,
+          "description": "Canonical lowercase hyphenated RFC 4122-variant UUIDv4 device ID of the chat device holding this key."
+        },
         "keyId": {
           "type": "string",
           "maxLength": 128,
@@ -83,6 +90,25 @@
           "type": "string",
           "format": "datetime",
           "description": "Revocation time."
+        },
+        "status": {
+          "type": "string",
+          "maxLength": 32,
+          "knownValues": [
+            "active",
+            "pending_approval",
+            "revoked"
+          ],
+          "description": "Lifecycle status of the owning chat device ('active' or 'revoked'; 'pending_approval' is excluded from directory results)."
+        },
+        "verificationTier": {
+          "type": "string",
+          "maxLength": 32,
+          "knownValues": [
+            "verified",
+            "unattested"
+          ],
+          "description": "Trust tier of the owning chat device ('verified' or 'unattested')."
         }
       }
     }

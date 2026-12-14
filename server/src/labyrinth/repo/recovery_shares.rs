@@ -141,14 +141,14 @@ pub async fn put(
     if !matches!(mechanism, "code" | "passkey") {
         return Err(LabyrinthError::invalid("mechanism must be code or passkey"));
     }
-    super::advisory_lock(conn, &format!("labyrinth.recovery_shares:{did}")).await?;
+    super::advisory_lock(conn, &format!("partridge.recovery_shares:{did}")).await?;
     if journal.contains(did, vid) {
         return Err(conflict());
     }
     let row: Option<RawShare> = sqlx::query_as(
         "SELECT mechanism,encrypted_share,nonce,kek_key_id,fetch_verifier, \
                 created_by_device_id,created_at,last_fetched_at,fetch_count,deleted_at \
-           FROM labyrinth.recovery_shares WHERE owner_did=$1 AND vdevice_id=$2 FOR UPDATE",
+           FROM partridge.recovery_shares WHERE owner_did=$1 AND vdevice_id=$2 FOR UPDATE",
     )
     .bind(did)
     .bind(vid.as_slice())
@@ -174,14 +174,14 @@ pub async fn put(
         return Err(conflict());
     }
     let live: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM labyrinth.recovery_shares \
+        "SELECT count(*) FROM partridge.recovery_shares \
          WHERE owner_did=$1 AND deleted_at IS NULL",
     )
     .bind(did)
     .fetch_one(&mut *conn)
     .await?;
     let recent: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM labyrinth.recovery_share_events \
+        "SELECT count(*) FROM partridge.recovery_share_events \
          WHERE owner_did=$1 AND actor_device_id=$2 AND kind='put' \
            AND at > $3 - INTERVAL '1 day'",
     )
@@ -195,7 +195,7 @@ pub async fn put(
     }
     let (key_id, nonce, encrypted) = crypto.encrypt(did, vid, share)?;
     sqlx::query(
-        "INSERT INTO labyrinth.recovery_shares \
+        "INSERT INTO partridge.recovery_shares \
          (owner_did,vdevice_id,mechanism,encrypted_share,nonce,kek_key_id, \
           fetch_verifier,created_by_device_id,created_at) \
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
@@ -229,7 +229,7 @@ pub async fn get(
     let row: Option<RawShare> = sqlx::query_as(
         "SELECT mechanism,encrypted_share,nonce,kek_key_id,fetch_verifier, \
                 created_by_device_id,created_at,last_fetched_at,fetch_count,deleted_at \
-           FROM labyrinth.recovery_shares \
+           FROM partridge.recovery_shares \
           WHERE owner_did=$1 AND vdevice_id=$2",
     )
     .bind(did)
@@ -251,7 +251,7 @@ async fn event(
     at: DateTime<Utc>,
 ) -> LabyrinthResult<()> {
     sqlx::query(
-        "INSERT INTO labyrinth.recovery_share_events \
+        "INSERT INTO partridge.recovery_share_events \
          (owner_did,vdevice_id,kind,actor_device_id,at) VALUES($1,$2,$3,$4,$5)",
     )
     .bind(did)
@@ -281,7 +281,7 @@ pub async fn record_fetch(
     // cannot hide repeated access by labeling it as verification forever.
     let first_verify = if verify {
         sqlx::query(
-            "UPDATE labyrinth.recovery_shares SET verified_at=$3 \
+            "UPDATE partridge.recovery_shares SET verified_at=$3 \
              WHERE owner_did=$1 AND vdevice_id=$2 AND deleted_at IS NULL \
                AND created_by_device_id=$4 AND verified_at IS NULL \
                AND created_at <= $3 AND created_at >= $3 - INTERVAL '10 minutes'",
@@ -299,7 +299,7 @@ pub async fn record_fetch(
     };
     if !first_verify {
         let affected = sqlx::query(
-            "UPDATE labyrinth.recovery_shares \
+            "UPDATE partridge.recovery_shares \
              SET fetch_count=fetch_count+1, \
                  last_fetched_at=GREATEST(created_at,last_fetched_at,$3) \
              WHERE owner_did=$1 AND vdevice_id=$2 AND deleted_at IS NULL",
@@ -333,7 +333,7 @@ pub async fn record_denied(
     at: DateTime<Utc>,
 ) -> LabyrinthResult<()> {
     let recent_denied: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM labyrinth.recovery_share_events \
+        "SELECT count(*) FROM partridge.recovery_share_events \
          WHERE owner_did=$1 AND kind='fetchDenied' \
            AND at > $2 - INTERVAL '1 hour'",
     )
@@ -357,9 +357,9 @@ pub async fn delete(
     at: DateTime<Utc>,
     journal: &RecoveryTombstones,
 ) -> LabyrinthResult<Option<DateTime<Utc>>> {
-    super::advisory_lock(conn, &format!("labyrinth.recovery_shares:{did}")).await?;
+    super::advisory_lock(conn, &format!("partridge.recovery_shares:{did}")).await?;
     let row: Option<(Option<DateTime<Utc>>, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT deleted_at,created_at FROM labyrinth.recovery_shares \
+        "SELECT deleted_at,created_at FROM partridge.recovery_shares \
          WHERE owner_did=$1 AND vdevice_id=$2 FOR UPDATE",
     )
     .bind(did)
@@ -394,7 +394,7 @@ async fn erase_row(
     at: DateTime<Utc>,
 ) -> LabyrinthResult<()> {
     sqlx::query(
-        "UPDATE labyrinth.recovery_shares \
+        "UPDATE partridge.recovery_shares \
          SET encrypted_share=NULL,nonce=NULL,kek_key_id=NULL,fetch_verifier=NULL,deleted_at=$3 \
          WHERE owner_did=$1 AND vdevice_id=$2 AND deleted_at IS NULL",
     )
@@ -443,7 +443,7 @@ pub async fn list(
     )> = sqlx::query_as(
         "SELECT vdevice_id,mechanism,created_at,created_by_device_id, \
                     last_fetched_at,fetch_count \
-               FROM labyrinth.recovery_shares \
+               FROM partridge.recovery_shares \
               WHERE owner_did=$1 AND deleted_at IS NULL \
                 AND ($2::bytea IS NULL OR vdevice_id>$2) \
               ORDER BY vdevice_id LIMIT $3",
@@ -501,7 +501,7 @@ pub async fn list_events(
         .unwrap_or(0);
     let rows: Vec<(i64, Vec<u8>, String, Option<Uuid>, DateTime<Utc>)> = sqlx::query_as(
         "SELECT id,vdevice_id,kind,actor_device_id,at \
-         FROM labyrinth.recovery_share_events \
+         FROM partridge.recovery_share_events \
          WHERE owner_did=$1 AND id>$2 ORDER BY id LIMIT $3",
     )
     .bind(did)
@@ -536,9 +536,9 @@ pub async fn purge(
     at: DateTime<Utc>,
     journal: &RecoveryTombstones,
 ) -> LabyrinthResult<usize> {
-    super::advisory_lock(conn, &format!("labyrinth.recovery_shares:{did}")).await?;
+    super::advisory_lock(conn, &format!("partridge.recovery_shares:{did}")).await?;
     let rows: Vec<(Vec<u8>, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT vdevice_id,created_at FROM labyrinth.recovery_shares \
+        "SELECT vdevice_id,created_at FROM partridge.recovery_shares \
          WHERE owner_did=$1 AND deleted_at IS NULL ORDER BY vdevice_id FOR UPDATE",
     )
     .bind(did)

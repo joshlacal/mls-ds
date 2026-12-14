@@ -26,7 +26,9 @@ use crate::handlers::chat::ChatRuntime;
 use crate::labyrinth::auth;
 use crate::labyrinth::error::{LabyrinthError, LabyrinthResult};
 use crate::labyrinth::recovery_crypto::{
-    fetch_verifier, seal_to_ephemeral_key, verifier_matches, RecoveryCrypto,
+    fetch_verifier, seal_to_ephemeral_key, validate_recovery_recipient_public_key,
+    verifier_matches, RecoveryCrypto, RECOVERY_SHARE_PQ_SUITE, RECOVERY_SHARE_RECIPIENT_PUBKEY_LEN,
+    RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION,
 };
 use crate::labyrinth::recovery_tombstones::RecoveryTombstones;
 use crate::labyrinth::repo::recovery_shares as repo;
@@ -189,7 +191,9 @@ pub async fn get_recovery_share(
             let token = input.fetch_token.array::<32>("fetchToken")?;
             let recipient_key = input
                 .recipient_public_key
-                .array::<32>("recipientPublicKey")?;
+                .array::<RECOVERY_SHARE_RECIPIENT_PUBKEY_LEN>("recipientPublicKey")?;
+            validate_recovery_recipient_public_key(&recipient_key)
+                .map_err(|_| LabyrinthError::invalid("recipientPublicKey is unusable"))?;
             if input
                 .purpose
                 .as_deref()
@@ -443,8 +447,8 @@ pub async fn get_recovery_share_capabilities(
             read.finish_read().await?;
             to_bytes(&json!({
                 "supported": true,
-                "version": 1,
-                "hpkeSuite": "DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_AES_256_GCM",
+                "version": RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION,
+                "hpkeSuite": RECOVERY_SHARE_PQ_SUITE,
                 "keyId": crypto.key_id(),
             }))
         }

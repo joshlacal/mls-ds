@@ -1,10 +1,10 @@
 {
   "lexicon": 1,
-  "id": "blue.catbird.labyrinth.virtualDevice",
+  "id": "blue.catbird.partridge.virtualDevice",
   "defs": {
     "main": {
       "type": "record",
-      "description": "A recovery bundle (SPEC \u00a76.2). rkey = hex(vdeviceId). Every encrypted* field is AEAD-sealed under vdeviceDecryptionKey with the paper's AAD strings. Immutable except lastUsedAt (server-stamped); deletable by the owner (remove a recovery method, [CB-39]).",
+      "description": "A recovery bundle (SPEC §6.2). rkey = hex(vdeviceId). Every encrypted* field is AEAD-sealed under vdeviceDecryptionKey with the paper's AAD strings. Immutable except lastUsedAt (server-stamped); deletable by the owner (remove a recovery method, [CB-39]).",
       "key": "any",
       "record": {
         "type": "object",
@@ -106,6 +106,12 @@
             "type": "string",
             "format": "datetime",
             "description": "[CB-39] Last successful restore or keep-alive, stamped by the server from its own clock (clients never write it). Keychain and passkey bundles expire 180 days after max(createdAt, lastUsedAt)."
+          },
+          "rpId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253,
+            "description": "WebAuthn Relying Party ID (domain) under which passkeyCredentialId was registered (e.g. 'passkey.catbird.blue'). Present when mechanism is 'passkey' so multi-client restores filter incompatible passkeys cleanly."
           }
         }
       }

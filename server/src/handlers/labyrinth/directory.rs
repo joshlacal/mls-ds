@@ -90,7 +90,7 @@ pub async fn get_epoch_head(
                 rt.resolver().map(Arc::as_ref),
                 &adm,
                 &did,
-                "blue.catbird.labyrinth.getEpochHead",
+                "blue.catbird.partridge.getEpochHead",
                 q.as_deref(),
             )
             .await?
@@ -192,7 +192,7 @@ pub async fn get_chat_device_keys(
                 rt.resolver().map(Arc::as_ref),
                 &adm,
                 &did,
-                "blue.catbird.labyrinth.getChatDeviceKeys",
+                "blue.catbird.partridge.getChatDeviceKeys",
                 q.as_deref(),
             )
             .await?
@@ -305,8 +305,11 @@ async fn keys_response_with_pending(
         .map(|key| {
             let mut item = json!({
                 "keyId": key.key_id,
+                "deviceId": key.device_id.hyphenated().to_string(),
                 "signingPublicKey": AtBytes(key.signing_public_key),
                 "createdAt": datetime(key.created_at),
+                "status": key.status,
+                "verificationTier": key.verification_tier,
             });
             if let Some(revoked_at) = key.revoked_at {
                 item["revokedAt"] = json!(datetime(revoked_at));
@@ -354,9 +357,9 @@ pub(crate) async fn read_federated_directory(
     proof: crate::labyrinth::read_auth::ReadProof,
 ) -> LabyrinthResult<Vec<u8>> {
     let allowed: &[&str] = match endpoint {
-        "blue.catbird.labyrinth.getEpochHead" => &["did", "epochNumber"],
-        "blue.catbird.labyrinth.getChatDeviceKeys" => &["did", "cursor", "limit"],
-        "blue.catbird.labyrinth.getMemberDevices" => &["threadId", "did", "cursor", "limit"],
+        "blue.catbird.partridge.getEpochHead" => &["did", "epochNumber"],
+        "blue.catbird.partridge.getChatDeviceKeys" => &["did", "cursor", "limit"],
+        "blue.catbird.partridge.getMemberDevices" => &["threadId", "did", "cursor", "limit"],
         _ => return Err(LabyrinthError::invalid("unsupported directory endpoint")),
     };
     let params = super::params::Params::parse(Some(query), allowed)?;
@@ -380,7 +383,7 @@ pub(crate) async fn read_federated_directory(
     )
     .await?;
     match endpoint {
-        "blue.catbird.labyrinth.getEpochHead" => {
+        "blue.catbird.partridge.getEpochHead" => {
             epoch_response(
                 pool,
                 admission,
@@ -389,10 +392,10 @@ pub(crate) async fn read_federated_directory(
             )
             .await
         }
-        "blue.catbird.labyrinth.getChatDeviceKeys" => {
+        "blue.catbird.partridge.getChatDeviceKeys" => {
             keys_response(pool, admission, did, &params.page()?).await
         }
-        "blue.catbird.labyrinth.getMemberDevices" => {
+        "blue.catbird.partridge.getMemberDevices" => {
             member_devices_response(
                 pool,
                 admission,
@@ -413,7 +416,7 @@ mod tests {
         let pool = crate::storage::DbPool::connect_lazy("postgres://127.0.0.1/unused").unwrap();
         let result = super::read_federated_directory(
             &pool,
-            "blue.catbird.labyrinth.purgeMailbox",
+            "blue.catbird.partridge.purgeMailbox",
             "",
             "did:web:actor.catbird.blue",
             uuid::Uuid::new_v4(),

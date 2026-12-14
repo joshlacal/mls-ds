@@ -1983,7 +1983,10 @@ pub(crate) fn verify_original_sender_archive_attestation(
     let signature: [u8; 64] = signature
         .try_into()
         .map_err(|_| AuthPrimitiveError::invalid("original sender archive signature length"))?;
-    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
+    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+        sender_did,
+        sender_device_id,
+        &transport_public_key,
         conversation_id,
         message_id,
         archive_commitment,

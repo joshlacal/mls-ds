@@ -1,10 +1,10 @@
 {
   "lexicon": 1,
-  "id": "blue.catbird.labyrinth.mek",
+  "id": "blue.catbird.partridge.mek",
   "defs": {
     "main": {
       "type": "record",
-      "description": "A Message Encryption Key distribution (SPEC \u00a77.3), written by the sender into its own repo inside the conversation space ([CB-15], [CB-21]). rkey = hex(mekId). One record carries the MEK for every roster member.",
+      "description": "A Message Encryption Key distribution (SPEC §7.3), written by the sender into its own repo inside the conversation space ([CB-15], [CB-21]). rkey = hex(mekId). One record carries the MEK for every roster member.",
       "key": "any",
       "record": {
         "type": "object",
@@ -37,7 +37,7 @@
           "sender": {
             "type": "union",
             "refs": [
-              "#labyrinthSender",
+              "#partridgeSender",
               "#transportSender"
             ],
             "closed": true
@@ -47,7 +47,7 @@
             "maxLength": 512,
             "items": {
               "type": "ref",
-              "ref": "blue.catbird.labyrinth.defs#mekRecipient"
+              "ref": "blue.catbird.partridge.defs#mekRecipient"
             },
             "description": "One entry per roster member, the sender included ([CB-16]). At most 512 so the record stays under the 1 MB write cap."
           },
@@ -58,7 +58,7 @@
         }
       }
     },
-    "labyrinthSender": {
+    "partridgeSender": {
       "type": "object",
       "required": [
         "did",
@@ -79,7 +79,7 @@
         },
         "senderEpoch": {
           "type": "ref",
-          "ref": "blue.catbird.labyrinth.defs#epochPublic",
+          "ref": "blue.catbird.partridge.defs#epochPublic",
           "description": "The sender's epoch public data (head = senderEpochHead), so readers can authenticate MEKs from epochs the sender has since rotated past."
         }
       },

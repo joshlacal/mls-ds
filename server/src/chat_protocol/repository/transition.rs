@@ -1148,6 +1148,31 @@ pub(crate) struct NewLeafRecoveryRequest {
     pub(crate) signature: Vec<u8>,
     pub(crate) requested_at: DateTime<Utc>,
     pub(crate) expires_at: DateTime<Utc>,
+    /// Optional serialized JSON object (`blue.catbird.chat.defs#siblingLeafApproval`
+    /// or `blue.catbird.chat.defs#recoveryChainProof`) extracted from the verified
+    /// signed `requestLeafRecovery` wrapper and stored in
+    /// `chat.leaf_recovery_requests.admission_proof` (JSONB).
+    pub(crate) admission_proof: Option<String>,
+}
+
+/// Extract the optional `body.admissionProof` JSON object from a verified
+/// signed `requestLeafRecovery` wrapper for storage in
+/// `chat.leaf_recovery_requests.admission_proof` (JSONB).
+pub(crate) fn extract_admission_proof_json(signed_request_bytes: &[u8]) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_slice(signed_request_bytes).ok()?;
+    let proof = parsed.get("body")?.get("admissionProof")?;
+    if !proof.is_object() {
+        return None;
+    }
+    let proof_type = proof.get("$type").and_then(serde_json::Value::as_str)?;
+    if matches!(
+        proof_type,
+        "blue.catbird.chat.defs#siblingLeafApproval" | "blue.catbird.chat.defs#recoveryChainProof"
+    ) {
+        serde_json::to_string(proof).ok()
+    } else {
+        None
+    }
 }
 
 pub(crate) async fn insert_leaf_recovery_request(
@@ -1172,12 +1197,12 @@ pub(crate) async fn insert_leaf_recovery_request(
                 terminal_transition_id, terminal_revocation_id,
                 terminal_signed_request_bytes, terminal_signing_transcript_bytes,
                 terminal_request_digest, terminal_signature, terminal_at,
-                invite_link_id, join_request_id
+                invite_link_id, join_request_id, admission_proof
             ) VALUES (
                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
                 $16, 'open', $17, $18, $19, $20, $21, $22,
                 NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-                $23, $24
+                $23, $24, $25::jsonb
             )
             "#,
         )
@@ -1205,6 +1230,7 @@ pub(crate) async fn insert_leaf_recovery_request(
         .bind(request.expires_at)
         .bind(invite_link_id)
         .bind(join_request_id)
+        .bind(&request.admission_proof)
         .execute(&mut **transaction)
         .await?;
         return Ok(());
@@ -1221,11 +1247,13 @@ pub(crate) async fn insert_leaf_recovery_request(
             signature, requested_at, expires_at, fulfilling_transition_id,
             terminal_transition_id, terminal_revocation_id,
             terminal_signed_request_bytes, terminal_signing_transcript_bytes,
-            terminal_request_digest, terminal_signature, terminal_at
+            terminal_request_digest, terminal_signature, terminal_at,
+            admission_proof
         ) VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
             $16, 'open', $17, $18, $19, $20, $21, $22,
-            NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+            NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+            $23::jsonb
         )
         "#,
     )
@@ -1251,6 +1279,7 @@ pub(crate) async fn insert_leaf_recovery_request(
     .bind(&request.signature)
     .bind(request.requested_at)
     .bind(request.expires_at)
+    .bind(&request.admission_proof)
     .execute(&mut **transaction)
     .await?;
     Ok(())
@@ -3137,7 +3166,7 @@ pub(crate) async fn insert_generation(
     Ok(())
 }
 
-/// Register the Option A conversation Space (`at:space/{authorityDid}/blue.catbird.labyrinth.conversation/{conversationId}-{generation}`)
+/// Register the Option A conversation Space (`at:space/{authorityDid}/blue.catbird.partridge.conversation/{conversationId}-{generation}`)
 /// in `chat.conversation_spaces` when the clean-slate migration is present.
 /// A local conversation's authority is `local_authority_did` (this DS); a
 /// remote mirror's is its sequencer.

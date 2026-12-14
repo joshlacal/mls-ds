@@ -723,6 +723,473 @@ async fn r4_leaf_recovery_views_carry_exactly_the_requesters_signed_request() {
     );
 }
 
+/// P0 S2: Split trust tiers & dual-proof leaf-recovery `add`:
+/// - `unattested` (`active`, `verification_tier = 'unattested'`) and `pending_approval`
+///   devices calling `requestLeafRecovery(recoveryKind = "add")` are rejected with
+///   `403 DeviceUnattested` before reserving a KeyPackage or writing any request row;
+/// - `verified` (`active`, `verification_tier = 'verified'`) devices calling
+///   `requestLeafRecovery(recoveryKind = "add")` with `#siblingLeafApproval` or
+///   `#recoveryChainProof` persist `admission_proof` in Postgres and project
+///   `admissionProof` in `requestLeafRecovery`, `getConversationState`, and
+///   `getLeafRecoveryInbox`;
+/// - `getOwnDevices` exposes `verificationTier` (`"verified"` vs `"unattested"`).
+#[tokio::test]
+async fn s2_trust_tiers_and_admission_proof_on_leaf_recovery() {
+    use sha2::{Digest as _, Sha256};
+
+    std::env::set_var("SERVICE_DID", "did:web:chat.catbird.blue");
+    std::env::set_var("SELF_ENDPOINT", "https://chat.catbird.blue");
+
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_gate8_r4_").await;
+    let pool = db.connect(4).await;
+    http::ensure_fence(&pool).await;
+    let fixture =
+        seed_clean_slate_application_fixture(&pool, false, "did:web:chat.catbird.blue", None)
+            .await
+            .expect("group fixture");
+    let sender_dev = http::ReadDevice {
+        account: fixture_device(&fixture.sender_did, fixture.sender_device_id),
+        key: EdSigningKey::from_bytes(&fixture.sender_ed25519_seed),
+    };
+    let fulfiller_dev = http::ReadDevice {
+        account: fixture_device(&fixture.recipient_did, fixture.recipient_device_id),
+        key: EdSigningKey::from_bytes(&fixture.recipient_ed25519_seed),
+    };
+    http::cache_device_did(&sender_dev).await;
+    http::cache_device_did(&fulfiller_dev).await;
+    let router = http::router_for_authenticated_acceptance(pool.clone()).await;
+    catbird_server::chat_protocol::test_support::seed_deterministic_recovery_reservation_fallback(
+        &pool,
+        vec![fixture.sender_did.clone(), fixture.recipient_did.clone()],
+    )
+    .await
+    .expect("fresh recoveryReservation fallback");
+
+    // Helper: insert a sibling device for `fixture.sender_did` with an available KeyPackage.
+    let seed_sibling = |status: &'static str, tier: &'static str, seed_byte: u8| {
+        let pool = pool.clone();
+        let did = fixture.sender_did.clone();
+        let jkt = sender_dev.account.jkt.clone();
+        let signing = sender_dev.account.signing.clone();
+        let jwk = sender_dev.account.jwk.clone();
+        async move {
+            let device_id = Uuid::new_v4();
+            let ed_key = EdSigningKey::from_bytes(&[seed_byte; 32]);
+            let pubkey = ed_key.verifying_key().to_bytes();
+            let key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(pubkey));
+            let now: chrono::DateTime<Utc> =
+                sqlx::query_scalar("SELECT date_trunc('milliseconds', clock_timestamp())")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SET LOCAL session_replication_role = replica")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO chat.devices \
+                 (user_did, device_id, device_name, status, verification_tier, dpop_jkt, \
+                  auth_generation, capabilities, created_at, updated_at, last_active_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, 1, chat.protocol_capabilities(), $7, $7, $7)",
+            )
+            .bind(&did)
+            .bind(device_id)
+            .bind(format!("sibling-{status}-{tier}"))
+            .bind(status)
+            .bind(tier)
+            .bind(&key_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO chat.device_keys \
+                 (user_did, device_id, key_id, signing_public_key, enrollment_auth_generation, created_at) \
+                 VALUES ($1, $2, $3, $4, 1, $5)",
+            )
+            .bind(&did)
+            .bind(device_id)
+            .bind(&key_id)
+            .bind(&pubkey[..])
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            let (kp_ref, wrapper, init_key, not_before, not_after) = {
+                use openmls::prelude::{tls_codec::Serialize as TlsSerialize, *};
+                use openmls_basic_credential::SignatureKeyPair;
+                use openmls_traits::types::SignatureScheme;
+                let provider = openmls_libcrux_crypto::Provider::new().unwrap();
+                let cs = Ciphersuite::MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519;
+                let signer = SignatureKeyPair::from_raw(
+                    SignatureScheme::ED25519,
+                    ed_key.to_bytes().to_vec(),
+                    pubkey.to_vec(),
+                );
+                let cred_bytes = format!("{did}#{device_id}").into_bytes();
+                let nb_secs =
+                    u64::try_from((now - chrono::Duration::seconds(60)).timestamp()).unwrap();
+                let na_secs =
+                    u64::try_from((now + chrono::Duration::hours(1)).timestamp()).unwrap();
+                let caps = Capabilities::new(
+                    Some(&[ProtocolVersion::Mls10]),
+                    Some(&[cs]),
+                    Some(&[]),
+                    Some(&[]),
+                    Some(&[CredentialType::Basic]),
+                );
+                let kp = KeyPackage::builder()
+                    .key_package_lifetime(Lifetime::init(nb_secs, na_secs))
+                    .leaf_node_capabilities(caps)
+                    .build(
+                        cs,
+                        &provider,
+                        &signer,
+                        CredentialWithKey {
+                            credential: BasicCredential::new(cred_bytes.clone()).into(),
+                            signature_key: pubkey.to_vec().into(),
+                        },
+                    )
+                    .unwrap()
+                    .key_package()
+                    .clone();
+                let wrapper = MlsMessageOut::from(kp).tls_serialize_detached().unwrap();
+                let validated = catbird_server::chat_protocol::wire::validate_key_package(
+                    &wrapper,
+                    catbird_server::chat_protocol::wire::KeyPackageValidationPolicy {
+                        expected_basic_credential: &cred_bytes,
+                        expected_signature_key: &pubkey,
+                        now_unix_seconds: u64::try_from(now.timestamp()).unwrap(),
+                        max_bytes: catbird_server::chat_protocol::wire::MAX_KEY_PACKAGE_WIRE_BYTES,
+                    },
+                )
+                .unwrap();
+                (
+                    *validated.key_package_ref(),
+                    wrapper,
+                    validated.init_key().to_vec(),
+                    chrono::DateTime::<Utc>::from_timestamp(nb_secs as i64, 0).unwrap(),
+                    chrono::DateTime::<Utc>::from_timestamp(na_secs as i64, 0).unwrap(),
+                )
+            };
+            sqlx::query(
+                "INSERT INTO chat.key_packages \
+                 (key_package_ref, wrapper_bytes, wrapper_sha256, init_key, owner_did, \
+                  owner_device_id, owner_key_id, owner_auth_generation, not_before, not_after, \
+                  status, created_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, $9, 'available', $10)",
+            )
+            .bind(&kp_ref[..])
+            .bind(&wrapper[..])
+            .bind(Sha256::digest(&wrapper).to_vec())
+            .bind(&init_key[..])
+            .bind(&did)
+            .bind(device_id)
+            .bind(&key_id)
+            .bind(not_before)
+            .bind(not_after)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+
+            let dev = http::ReadDevice {
+                account: http::Device {
+                    did,
+                    device_id,
+                    jkt,
+                    signing,
+                    jwk,
+                },
+                key: ed_key,
+            };
+            (dev, key_id)
+        }
+    };
+
+    let (unattested_dev, unattested_key_id) = seed_sibling("active", "unattested", 0x41).await;
+    let (pending_dev, pending_key_id) = seed_sibling("pending_approval", "unattested", 0x42).await;
+    let (verified_sibling_dev, verified_sibling_key_id) =
+        seed_sibling("active", "verified", 0x43).await;
+    let (verified_chain_dev, verified_chain_key_id) =
+        seed_sibling("active", "verified", 0x44).await;
+
+    // 1. `getOwnDevices` exposes `verificationTier` for every device.
+    let (status, own_devices) = http::send(
+        router.clone(),
+        sender_dev.get(
+            "blue.catbird.chat.getOwnDevices",
+            &format!("actorDeviceId={}", sender_dev.device_id),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "getOwnDevices: {own_devices}");
+    let devices_arr = own_devices["items"].as_array().unwrap();
+    let tier_of = |id: Uuid| -> String {
+        devices_arr
+            .iter()
+            .find(|d| d["device"]["deviceId"] == id.to_string())
+            .and_then(|d| d["device"]["verificationTier"].as_str())
+            .unwrap_or_else(|| panic!("device {id} missing verificationTier in {own_devices}"))
+            .to_owned()
+    };
+    assert_eq!(tier_of(fixture.sender_device_id), "verified");
+    assert_eq!(tier_of(unattested_dev.device_id), "unattested");
+    assert_eq!(tier_of(pending_dev.device_id), "unattested");
+    assert_eq!(tier_of(verified_sibling_dev.device_id), "verified");
+
+    // 2. `unattested` ("Start fresh") device MUST be rejected `403 DeviceUnattested` on `add`.
+    let unattested_req_id = Uuid::new_v4();
+    let unattested_signed =
+        catbird_server::chat_protocol::test_support::sign_mutation_json_for_test(
+            &json!({
+                "$type": "blue.catbird.chat.defs#leafRecoveryRequestBody",
+                "signatureDomain": "CATBIRD-CHAT-LEAF-RECOVERY-REQUEST\u{0000}",
+                "recoveryRequestId": unattested_req_id,
+                "idempotencyKey": unattested_req_id,
+                "actorDid": fixture.sender_did,
+                "actorDeviceId": unattested_dev.device_id,
+                "keyId": unattested_key_id,
+                "authGeneration": 1,
+                "prior": fixture.signed_request["body"]["prior"],
+                "recoveryKind": "add",
+                "signedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            }),
+            &unattested_dev.key,
+        )
+        .expect("sign unattested request");
+    let (st_unattested, body_unattested) = http::send(
+        router.clone(),
+        http::unsigned_json_request(
+            &unattested_dev,
+            "blue.catbird.chat.requestLeafRecovery",
+            serde_json::to_vec(&json!({ "signedRequest": unattested_signed })).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_unattested,
+        StatusCode::FORBIDDEN,
+        "unattested device add recovery must return 403: {body_unattested}"
+    );
+    assert_eq!(body_unattested["error"], "DeviceUnattested");
+
+    // 3. `pending_approval` device MUST be rejected `403 DeviceUnattested` on `add`.
+    let pending_req_id = Uuid::new_v4();
+    let pending_signed = catbird_server::chat_protocol::test_support::sign_mutation_json_for_test(
+        &json!({
+            "$type": "blue.catbird.chat.defs#leafRecoveryRequestBody",
+            "signatureDomain": "CATBIRD-CHAT-LEAF-RECOVERY-REQUEST\u{0000}",
+            "recoveryRequestId": pending_req_id,
+            "idempotencyKey": pending_req_id,
+            "actorDid": fixture.sender_did,
+            "actorDeviceId": pending_dev.device_id,
+            "keyId": pending_key_id,
+            "authGeneration": 1,
+            "prior": fixture.signed_request["body"]["prior"],
+            "recoveryKind": "add",
+            "signedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        }),
+        &pending_dev.key,
+    )
+    .expect("sign pending request");
+    let (st_pending, body_pending) = http::send(
+        router.clone(),
+        http::unsigned_json_request(
+            &pending_dev,
+            "blue.catbird.chat.requestLeafRecovery",
+            serde_json::to_vec(&json!({ "signedRequest": pending_signed })).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        st_pending,
+        StatusCode::FORBIDDEN,
+        "pending_approval device add recovery must return 403: {body_pending}"
+    );
+    assert_eq!(body_pending["error"], "DeviceUnattested");
+
+    let rejected_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat.leaf_recovery_requests \
+          WHERE recovery_request_id IN ($1, $2)",
+    )
+    .bind(unattested_req_id)
+    .bind(pending_req_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rejected_rows, 0, "rejected requests must store zero rows");
+
+    // 4. `verified` sibling carrying `#siblingLeafApproval` stores & projects `admissionProof`.
+    let sibling_req_id = Uuid::new_v4();
+    let issued_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let sibling_proof = json!({
+        "$type": "blue.catbird.chat.defs#siblingLeafApproval",
+        "approverDeviceId": fixture.sender_device_id,
+        "approverKeyId": fixture.sender_key_id,
+        "approverSigningPublicKey": STANDARD.encode(sender_dev.key.verifying_key().to_bytes()),
+        "requesterDeviceId": verified_sibling_dev.device_id,
+        "requesterSigningPublicKey": STANDARD.encode(verified_sibling_dev.key.verifying_key().to_bytes()),
+        "requesterAuthGeneration": 1,
+        "issuedAt": issued_at,
+        "signature": STANDARD.encode([0xAB_u8; 64]),
+    });
+    let sibling_signed = catbird_server::chat_protocol::test_support::sign_mutation_json_for_test(
+        &json!({
+            "$type": "blue.catbird.chat.defs#leafRecoveryRequestBody",
+            "signatureDomain": "CATBIRD-CHAT-LEAF-RECOVERY-REQUEST\u{0000}",
+            "recoveryRequestId": sibling_req_id,
+            "idempotencyKey": sibling_req_id,
+            "actorDid": fixture.sender_did,
+            "actorDeviceId": verified_sibling_dev.device_id,
+            "keyId": verified_sibling_key_id,
+            "authGeneration": 1,
+            "prior": fixture.signed_request["body"]["prior"],
+            "recoveryKind": "add",
+            "admissionProof": sibling_proof,
+            "signedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        }),
+        &verified_sibling_dev.key,
+    )
+    .expect("sign siblingLeafApproval request");
+    let (st_sib, ans_sib) = http::send(
+        router.clone(),
+        http::unsigned_json_request(
+            &verified_sibling_dev,
+            "blue.catbird.chat.requestLeafRecovery",
+            serde_json::to_vec(&json!({ "signedRequest": sibling_signed })).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st_sib, StatusCode::OK, "verified sibling add: {ans_sib}");
+    assert_eq!(
+        ans_sib["recovery"]["admissionProof"]["$type"],
+        "blue.catbird.chat.defs#siblingLeafApproval"
+    );
+    assert_eq!(
+        ans_sib["recovery"]["admissionProof"]["approverDeviceId"],
+        fixture.sender_device_id.to_string()
+    );
+    let stored_sib_type: Option<String> = sqlx::query_scalar(
+        "SELECT admission_proof->>'$type' FROM chat.leaf_recovery_requests \
+          WHERE recovery_request_id = $1",
+    )
+    .bind(sibling_req_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored_sib_type.as_deref(),
+        Some("blue.catbird.chat.defs#siblingLeafApproval")
+    );
+
+    // 5. `verified` sibling carrying `#recoveryChainProof` stores & projects `admissionProof`.
+    let chain_req_id = Uuid::new_v4();
+    let chain_proof = json!({
+        "$type": "blue.catbird.chat.defs#recoveryChainProof",
+        "epochNumber": 2,
+        "epochHead": STANDARD.encode([0x12_u8; 32]),
+        "promotionSig": STANDARD.encode([0x34_u8; 64]),
+        "mailboxKeysProof": STANDARD.encode([0x56_u8; 48]),
+    });
+    let chain_signed = catbird_server::chat_protocol::test_support::sign_mutation_json_for_test(
+        &json!({
+            "$type": "blue.catbird.chat.defs#leafRecoveryRequestBody",
+            "signatureDomain": "CATBIRD-CHAT-LEAF-RECOVERY-REQUEST\u{0000}",
+            "recoveryRequestId": chain_req_id,
+            "idempotencyKey": chain_req_id,
+            "actorDid": fixture.sender_did,
+            "actorDeviceId": verified_chain_dev.device_id,
+            "keyId": verified_chain_key_id,
+            "authGeneration": 1,
+            "prior": fixture.signed_request["body"]["prior"],
+            "recoveryKind": "add",
+            "admissionProof": chain_proof,
+            "signedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        }),
+        &verified_chain_dev.key,
+    )
+    .expect("sign recoveryChainProof request");
+    let (st_chain, ans_chain) = http::send(
+        router.clone(),
+        http::unsigned_json_request(
+            &verified_chain_dev,
+            "blue.catbird.chat.requestLeafRecovery",
+            serde_json::to_vec(&json!({ "signedRequest": chain_signed })).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st_chain, StatusCode::OK, "verified chain add: {ans_chain}");
+    assert_eq!(
+        ans_chain["recovery"]["admissionProof"]["$type"],
+        "blue.catbird.chat.defs#recoveryChainProof"
+    );
+    assert_eq!(ans_chain["recovery"]["admissionProof"]["epochNumber"], 2);
+    let stored_chain_type: Option<String> = sqlx::query_scalar(
+        "SELECT admission_proof->>'$type' FROM chat.leaf_recovery_requests \
+          WHERE recovery_request_id = $1",
+    )
+    .bind(chain_req_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored_chain_type.as_deref(),
+        Some("blue.catbird.chat.defs#recoveryChainProof")
+    );
+
+    // 6. Both proofs appear on `getConversationState.pendingLeafRecoveryRequests` AND `getLeafRecoveryInbox`.
+    let (st_state, state) = http::send(
+        router.clone(),
+        fulfiller_dev.get(
+            "blue.catbird.chat.getConversationState",
+            &format!(
+                "actorDeviceId={}&conversationId={}",
+                fixture.recipient_device_id, fixture.conversation_id
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(st_state, StatusCode::OK, "getConversationState: {state}");
+    let pending = state["pendingLeafRecoveryRequests"].as_array().unwrap();
+    let find_pending = |id: Uuid| {
+        pending
+            .iter()
+            .find(|item| item["recoveryRequestId"] == id.to_string())
+            .unwrap_or_else(|| panic!("missing recovery {id} in {state}"))
+    };
+    assert_eq!(
+        find_pending(sibling_req_id)["admissionProof"]["$type"],
+        "blue.catbird.chat.defs#siblingLeafApproval"
+    );
+    assert_eq!(
+        find_pending(chain_req_id)["admissionProof"]["$type"],
+        "blue.catbird.chat.defs#recoveryChainProof"
+    );
+
+    let sib_inbox = leaf_recovery_inbox(router.clone(), &verified_sibling_dev).await;
+    let sib_item = sib_inbox
+        .iter()
+        .find(|item| item["recoveryRequestId"] == sibling_req_id.to_string())
+        .expect("sibling recovery in inbox");
+    assert_eq!(
+        sib_item["admissionProof"]["$type"],
+        "blue.catbird.chat.defs#siblingLeafApproval"
+    );
+
+    let chain_inbox = leaf_recovery_inbox(router, &verified_chain_dev).await;
+    let chain_item = chain_inbox
+        .iter()
+        .find(|item| item["recoveryRequestId"] == chain_req_id.to_string())
+        .expect("chain recovery in inbox");
+    assert_eq!(
+        chain_item["admissionProof"]["$type"],
+        "blue.catbird.chat.defs#recoveryChainProof"
+    );
+}
+
 /// R4: `activateReset` signed by an active non-admin member, after an admin's
 /// pending reset request, is refused `AdminRequired` and changes nothing.
 #[tokio::test]

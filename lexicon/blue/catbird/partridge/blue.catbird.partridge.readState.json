@@ -1,10 +1,10 @@
 {
   "lexicon": 1,
-  "id": "blue.catbird.labyrinth.inviteLinkSecret",
+  "id": "blue.catbird.partridge.readState",
   "defs": {
     "main": {
       "type": "record",
-      "description": "Encrypted admin invite-link capability secret in the personal mailbox Space for multi-device invite link management. rkey = inviteLinkId. Plaintext holds { inviteLinkId, conversationId, sequencerDid, inviteSecret, createdAt }. Ciphertext is DNDK-GCM sealed under the personal mailbox epoch root key and AAD-bound to account DID, collection, and rkey.",
+      "description": "Encrypted per-conversation read-watermark state in the personal mailbox Space for monotonic MAX(readThroughSeq) unread synchronization across sibling devices. rkey = conversationId. Ciphertext is DNDK-GCM sealed under the epoch root key and AAD-bound to account DID, collection, and rkey.",
       "key": "any",
       "record": {
         "type": "object",
@@ -16,7 +16,7 @@
         "properties": {
           "ciphertext": {
             "type": "bytes",
-            "description": "DNDK-GCM sealed invite-link capability secret payload under the personal mailbox epoch root key.",
+            "description": "DNDK-GCM sealed read-watermark payload under the personal mailbox epoch root key.",
             "minLength": 1,
             "maxLength": 16384
           },
@@ -28,7 +28,7 @@
           },
           "updatedAt": {
             "type": "string",
-            "description": "Timestamp when this encrypted invite-link secret record was written.",
+            "description": "Timestamp when this encrypted read watermark was written.",
             "format": "datetime"
           }
         }

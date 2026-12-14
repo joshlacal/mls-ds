@@ -2,13 +2,13 @@
 //!
 //! Preserves metadata privacy when a client accesses a remote Space Authority or remote writer PDS:
 //! - The client connects ONLY to its own home `mls-ds` (`blue.catbird.chat.relaySpaceCredential`,
-//!   `blue.catbird.chat.relaySpaceRead`, and `blue.catbird.labyrinth.getMailboxKeysRecord`).
+//!   `blue.catbird.chat.relaySpaceRead`, and `blue.catbird.partridge.getMailboxKeysRecord`).
 //! - The home `mls-ds` resolves the target DID's HTTPS `:443` endpoint, enforces DNS-pinned SSRF
 //!   protection (`M-F06`), enforces a strict read-only `com.atproto.space.*` NSID allowlist,
 //!   forwards the client's RFC 9421 PoP headers (`Authorization`, `Atproto-Space-Audience`,
-//!   `Atproto-Space-Want-Mac`, `Accept-Signature`, `Signature-Input`, `Signature`) untouched,
+//!   `Accept-Signature`, `Signature-Input`, `Signature`) untouched,
 //!   preserves upstream `Atproto-Space-Commit`, `Atproto-Space-Record`, `Signature-Input`,
-//!   `Signature`, `Vary`, and `Atproto-Space-Mac` headers, and writes ZERO operational database
+//!   `Signature`, and `Vary` headers, and writes ZERO operational database
 //!   rows on the home `mls-ds`.
 //! - `relay_mailbox_keys_record` fetches `com.atproto.sync.getRecord` (`application/vnd.ipld.car`),
 //!   verifies CARv1 block CIDs, canonical IPLD DAG-CBOR encoding, the ATProto v3 root commit
@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-use crate::blue_catbird::labyrinth::mailbox_keys::MailboxKeys;
+use crate::blue_catbird::partridge::mailbox_keys::MailboxKeys;
 use crate::space_host::tokens::{verify_compact, ParsedToken, SpaceTokenKind};
 use petrel_crypto::ATProtoJWTVerificationKey as SpaceVerifyingKey;
 use petrel_spaces::decode_p256_did_key;
@@ -1350,7 +1350,7 @@ fn validate_mailbox_keys_cbor_value(
         }
     }
 
-    let expected_uri = format!("at://{target_did}/blue.catbird.labyrinth.mailboxKeys/{rkey}");
+    let expected_uri = format!("at://{target_did}/blue.catbird.partridge.mailboxKeys/{rkey}");
     let envelope = json!({
         "uri": expected_uri,
         "cid": record_cid.to_string(),
@@ -1373,7 +1373,7 @@ fn verify_mailbox_keys_car_proof(
         .get(&root_cid)
         .ok_or_else(|| SpaceRelayError::UpstreamError("missing root commit block".into()))?;
     let mst_root_cid = verify_atproto_v3_commit(commit_bytes, target_did, atproto_key)?;
-    let mst_key = format!("blue.catbird.labyrinth.mailboxKeys/{rkey}");
+    let mst_key = format!("blue.catbird.partridge.mailboxKeys/{rkey}");
     let mut visited = HashSet::new();
     let Some(record_cid) = walk_mst_proof(
         &blocks,
@@ -2190,7 +2190,7 @@ fn mailbox_resolution_error(error: FederationError) -> SpaceRelayError {
 ///
 /// Only `target_did` and `rkey` influence the outbound request: the PDS endpoint and `#atproto`
 /// signing key are live-resolved and DNS-pinned, the collection is fixed to
-/// `blue.catbird.labyrinth.mailboxKeys`, and no caller URL, authorization, headers, or token are
+/// `blue.catbird.partridge.mailboxKeys`, and no caller URL, authorization, headers, or token are
 /// forwarded. Unsigned HTTP `404`/`400` responses are NEVER trusted as `RecordNotFound`.
 pub async fn relay_mailbox_keys_record(
     resolver: &DsResolver,
@@ -2226,7 +2226,7 @@ pub async fn relay_mailbox_keys_record(
     .map_err(|error| SpaceRelayError::InvalidTargetEndpoint(error.to_string()))?;
     url.query_pairs_mut()
         .append_pair("did", target_did)
-        .append_pair("collection", "blue.catbird.labyrinth.mailboxKeys")
+        .append_pair("collection", "blue.catbird.partridge.mailboxKeys")
         .append_pair("rkey", rkey);
     let destination = resolver
         .resolve_endpoint_destination(url.as_str())
@@ -2273,7 +2273,6 @@ pub async fn relay_mailbox_keys_record(
 pub struct RelayedSpaceReadResponse {
     pub status: u16,
     pub content_type: String,
-    pub space_mac: Option<String>,
     pub space_commit: Option<String>,
     pub space_record: Option<String>,
     pub signature_input: Option<String>,
@@ -2290,7 +2289,6 @@ pub async fn relay_space_read_stateless(
     query: Option<&str>,
     credential: &str,
     space_audience: &str,
-    want_mac: Option<&str>,
     signature_input: &str,
     signature: &str,
 ) -> Result<RelayedSpaceReadResponse, SpaceRelayError> {
@@ -2300,7 +2298,6 @@ pub async fn relay_space_read_stateless(
         query,
         credential,
         space_audience,
-        want_mac,
         None,
         signature_input,
         signature,
@@ -2317,7 +2314,6 @@ pub async fn relay_space_read_with_headers(
     query: Option<&str>,
     credential: &str,
     space_audience: &str,
-    want_mac: Option<&str>,
     accept_signature: Option<&str>,
     signature_input: &str,
     signature: &str,
@@ -2349,9 +2345,6 @@ pub async fn relay_space_read_with_headers(
         .header("atproto-space-audience", space_audience.trim())
         .header("signature-input", signature_input.trim())
         .header("signature", signature.trim());
-    if let Some(wm) = want_mac.filter(|s| !s.is_empty()) {
-        req = req.header("atproto-space-want-mac", wm.trim());
-    }
     if let Some(accept_sig) = accept_signature.filter(|s| !s.is_empty()) {
         req = req.header("accept-signature", accept_sig.trim());
     }
@@ -2374,7 +2367,6 @@ pub async fn relay_space_read_with_headers(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_string();
-    let space_mac = header_str("atproto-space-mac");
     let space_commit = header_str("atproto-space-commit");
     let space_record = header_str("atproto-space-record");
     let resp_signature_input = header_str("signature-input");
@@ -2402,7 +2394,6 @@ pub async fn relay_space_read_with_headers(
     Ok(RelayedSpaceReadResponse {
         status,
         content_type,
-        space_mac,
         space_commit,
         space_record,
         signature_input: resp_signature_input,
@@ -2785,7 +2776,7 @@ mod tests {
     fn sample_mailbox_value(epoch_number: i64) -> Value {
         let bytes = |len| json!({ "$bytes": STANDARD.encode(vec![0x42u8; len]) });
         json!({
-            "$type": "blue.catbird.labyrinth.mailboxKeys",
+            "$type": "blue.catbird.partridge.mailboxKeys",
             "current": {
                 "epochNumber": epoch_number,
                 "authPubkey": bytes(32),
@@ -2859,7 +2850,7 @@ mod tests {
             did,
             "3l2aaaaaaaaaa",
             &secret,
-            &[("blue.catbird.labyrinth.mailboxKeys/000000000007", &value)],
+            &[("blue.catbird.partridge.mailboxKeys/000000000007", &value)],
             2,
         );
 
@@ -2908,7 +2899,7 @@ mod tests {
             did,
             "3l2aaaaaaaaaa",
             &secret,
-            &[("blue.catbird.labyrinth.mailboxKeys/000000000007", &val_7)],
+            &[("blue.catbird.partridge.mailboxKeys/000000000007", &val_7)],
         );
         let verified = verify_mailbox_keys_car_proof(&car, did, "000000000007", &vk)
             .expect("valid inclusion proof")
@@ -2916,11 +2907,11 @@ mod tests {
         let parsed: Value = serde_json::from_slice(&verified).unwrap();
         assert_eq!(
             parsed["uri"],
-            format!("at://{did}/blue.catbird.labyrinth.mailboxKeys/000000000007")
+            format!("at://{did}/blue.catbird.partridge.mailboxKeys/000000000007")
         );
         assert_eq!(
             parsed["cid"],
-            cids["blue.catbird.labyrinth.mailboxKeys/000000000007"].to_string()
+            cids["blue.catbird.partridge.mailboxKeys/000000000007"].to_string()
         );
         assert_eq!(parsed["value"]["current"]["epochNumber"], 7);
 
@@ -2941,7 +2932,7 @@ mod tests {
             did,
             "3l2aaaaaaaaaa",
             &secret,
-            &[("blue.catbird.labyrinth.mailboxKeys/000000000008", &val_7)],
+            &[("blue.catbird.partridge.mailboxKeys/000000000008", &val_7)],
         );
         assert!(verify_mailbox_keys_car_proof(&mismatch_car, did, "000000000008", &vk).is_err());
 
@@ -2951,14 +2942,14 @@ mod tests {
             did,
             "3l2aaaaaaaaaa",
             &secret,
-            &[("blue.catbird.labyrinth.mailboxKeys/self", &val_overflow)],
+            &[("blue.catbird.partridge.mailboxKeys/self", &val_overflow)],
         );
         assert!(verify_mailbox_keys_car_proof(&overflow_car, did, "self", &vk).is_err());
 
         // Truncated CAR block section shorter than CID fails closed without panic/underflow.
         let header = json_to_canonical_dagcbor(&json!({
             "version": 1,
-            "roots": [{ "$link": cids["blue.catbird.labyrinth.mailboxKeys/000000000007"].to_string() }],
+            "roots": [{ "$link": cids["blue.catbird.partridge.mailboxKeys/000000000007"].to_string() }],
         }));
         let mut truncated = Vec::new();
         encode_uvarint(header.len() as u64, &mut truncated);
@@ -3147,7 +3138,7 @@ mod tests {
             target,
             "3l2aaaaaaaaaa",
             &pds_secret,
-            &[("blue.catbird.labyrinth.mailboxKeys/self", &val)],
+            &[("blue.catbird.partridge.mailboxKeys/self", &val)],
         );
         let valid_car = Arc::new(valid_car);
 
@@ -3196,7 +3187,7 @@ mod tests {
                             assert_eq!(query.get("did").map(String::as_str), Some(target));
                             assert_eq!(
                                 query.get("collection").map(String::as_str),
-                                Some("blue.catbird.labyrinth.mailboxKeys")
+                                Some("blue.catbird.partridge.mailboxKeys")
                             );
                             for forbidden in [
                                 "authorization",
@@ -3266,7 +3257,7 @@ mod tests {
         let parsed: Value = serde_json::from_slice(&relayed).unwrap();
         assert_eq!(
             parsed["cid"],
-            cids["blue.catbird.labyrinth.mailboxKeys/self"].to_string()
+            cids["blue.catbird.partridge.mailboxKeys/self"].to_string()
         );
         assert_eq!(record_hits.load(Ordering::SeqCst), 1);
 
@@ -3332,7 +3323,6 @@ mod tests {
             None,
             "credential",
             "space",
-            None,
             "sig1=(\"@method\")",
             "sig1=:AA==:",
         )
@@ -3367,7 +3357,7 @@ mod tests {
             SigningKeyPair::from_p256_bytes(&secret.to_bytes()).unwrap(),
             SpaceTokenClaims {
                 iss: authority.into(),
-                sub: format!("at:space/{authority}/blue.catbird.labyrinth.mailbox/self"),
+                sub: format!("at:space/{authority}/blue.catbird.partridge.mailbox/self"),
                 aud: None,
                 iat: NOW,
                 exp: NOW + 600,
@@ -3474,7 +3464,7 @@ mod tests {
                 parts[2]
             );
             let mut wrong_space = claims.clone();
-            wrong_space.sub = format!("at:space/{authority}/blue.catbird.labyrinth.mailbox/other");
+            wrong_space.sub = format!("at:space/{authority}/blue.catbird.partridge.mailbox/other");
             let mut wrong_pop = claims.clone();
             wrong_pop.cnf = Some(CnfClaim {
                 kid: encode_p256_did_key(&attacker.public_key()),
@@ -3482,7 +3472,7 @@ mod tests {
             let mut wrong_authority = claims.clone();
             wrong_authority.iss = "did:web:another-authority.example".into();
             wrong_authority.sub =
-                "at:space/did:web:another-authority.example/blue.catbird.labyrinth.mailbox/self"
+                "at:space/did:web:another-authority.example/blue.catbird.partridge.mailbox/self"
                     .into();
             let mut expired = claims.clone();
             expired.iat = NOW - 600;
@@ -3519,10 +3509,10 @@ mod tests {
 
             let before = requests.load(Ordering::SeqCst);
             let at_space_scheme =
-                format!("at-space://{authority}/blue.catbird.labyrinth.mailbox/self");
-            let legacy_form = format!("at://{authority}/space/blue.catbird.labyrinth.mailbox/self");
+                format!("at-space://{authority}/blue.catbird.partridge.mailbox/self");
+            let legacy_form = format!("at://{authority}/space/blue.catbird.partridge.mailbox/self");
             let record_uri = format!(
-                "{}/did:plc:alice/blue.catbird.labyrinth.entry/3l2aaaaaaaaaa",
+                "{}/did:plc:alice/blue.catbird.partridge.entry/3l2aaaaaaaaaa",
                 claims.sub
             );
             for (target, space, pop_key) in [

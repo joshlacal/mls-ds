@@ -1,10 +1,10 @@
 {
   "lexicon": 1,
-  "id": "blue.catbird.labyrinth.device",
+  "id": "blue.catbird.partridge.device",
   "defs": {
     "main": {
       "type": "record",
-      "description": "A device enrolled in the mailbox (SPEC \u00a74), physical or virtual. Personal mailbox space. rkey = hex(deviceKeyPubkey). Immutable except that revokedAt is set once on revocation.",
+      "description": "A device enrolled in the mailbox (SPEC §4), physical or virtual. Personal mailbox space. rkey = hex(deviceKeyPubkey). Immutable except that revokedAt is set once on revocation.",
       "key": "any",
       "record": {
         "type": "object",
@@ -36,7 +36,7 @@
           },
           "epochStorageAuthKeyPubkey": {
             "type": "bytes",
-            "description": "Labyrinth HPKE auth key; absent for virtual devices.",
+            "description": "Partridge HPKE auth key; absent for virtual devices.",
             "maxLength": 32,
             "minLength": 32
           },
@@ -52,7 +52,7 @@
           },
           "chatBinding": {
             "type": "ref",
-            "ref": "blue.catbird.labyrinth.defs#transportAttestation",
+            "ref": "blue.catbird.partridge.defs#transportAttestation",
             "description": "[CB-36] Ed25519(chat key, \"catbird.labyrinth.device_binding:\" || did || \":\" || deviceKeyPubkey) by the chat device that enrolled this physical device. Absent for virtual devices; a physical device without a valid binding to a current chat device is dropped at the next rotation."
           },
           "revokedAt": {
@@ -62,7 +62,7 @@
           },
           "revocation": {
             "type": "ref",
-            "ref": "blue.catbird.labyrinth.defs#deviceRevocation",
+            "ref": "blue.catbird.partridge.defs#deviceRevocation",
             "description": "Cryptographic signature by the revoking physical device authenticating revokedAt."
           },
           "createdAt": {

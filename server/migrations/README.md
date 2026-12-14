@@ -4,7 +4,7 @@ SQL migrations for `catbird-server`, applied in version order by SQLx (`sqlx::mi
 
 ## Status
 
-The generated [database preflight](../scripts/assert_clean_chat_empty.sql) includes 159 migrations through `20261201000001_pq0010_protocol_capabilities.sql`. Six later files are present in this checkout:
+The generated [database preflight](../scripts/assert_clean_chat_empty.sql) includes 159 migrations through `20261201000001_pq0010_protocol_capabilities.sql`. Seven later files are present in this checkout:
 
 - `20261202000001_invite_links_and_join_requests.sql`
 - `20261202000003_preserve_invite_delivery_receipts.sql`
@@ -12,8 +12,9 @@ The generated [database preflight](../scripts/assert_clean_chat_empty.sql) inclu
 - `20261203000002_chat_device_origin.sql`
 - `20261203000003_push_recipient_settlement.sql`
 - `20261210000001_pending_device_expiry.sql`
+- `20261214000001_partridge_cutover_and_trust_tiers.sql`
 
-The checked-in preflight compares the installed versions, checksums and catalog to its generated values. A database with the six later migrations falls outside that snapshot. For a reseal, use the disposable database [generation and verification procedure](../README.md#tests). Generate checksums and table lists from the database.
+The checked-in preflight compares the installed versions, checksums and catalog to its generated values. A database with the seven later migrations falls outside that snapshot. For a reseal, use the disposable database [generation and verification procedure](../README.md#tests). Generate checksums and table lists from the database.
 
 Production migration requires separate authorization. Startup normally applies pending migrations. Back up PostgreSQL and verify the target catalog before an authorized rollout.
 

@@ -18,7 +18,7 @@ macro_rules! namespace_with_defs {
     };
 }
 
-namespace_with_defs!(chat, mls_ds, labyrinth, intel, onboarding);
+namespace_with_defs!(chat, mls_ds, partridge, intel, onboarding);
 
 pub mod circle {
     pub use petrel_catbird::generated::blue::catbird::circle::defs::*;

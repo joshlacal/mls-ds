@@ -1,10 +1,10 @@
 {
   "lexicon": 1,
-  "id": "blue.catbird.labyrinth.getMailboxKeysRecord",
+  "id": "blue.catbird.partridge.getMailboxKeysRecord",
   "defs": {
     "main": {
       "type": "query",
-      "description": "Reads one public mailboxKeys record through the authenticated caller's home mls-ds. The server resolves the target DID's PDS, fixes the collection to blue.catbird.labyrinth.mailboxKeys, and never forwards caller credentials or arbitrary URLs. Common errors: NotAuthorized, AccountSessionExpired, DeviceRevoked, RateLimited, InvalidRequest, RelayUnavailable.",
+      "description": "Reads one public mailboxKeys record through the authenticated caller's home mls-ds. The server resolves the target DID's PDS, fixes the collection to blue.catbird.partridge.mailboxKeys, and never forwards caller credentials or arbitrary URLs. Common errors: NotAuthorized, AccountSessionExpired, DeviceRevoked, RateLimited, InvalidRequest, RelayUnavailable.",
       "parameters": {
         "type": "params",
         "required": [
@@ -45,7 +45,7 @@
             },
             "value": {
               "type": "ref",
-              "ref": "blue.catbird.labyrinth.mailboxKeys"
+              "ref": "blue.catbird.partridge.mailboxKeys"
             }
           }
         }

@@ -6,7 +6,8 @@ pub async fn log_headers_middleware(request: Request, next: Next) -> Response {
     // Authentication tickets and cursors are carried in query parameters on
     // WebSocket upgrades. Log only the routing path so credentials cannot be
     // copied into debug logs.
-    let path = request.uri().path().to_string();
+    let raw_path = request.uri().path();
+    let path = crate::rendezvous::redact_rendezvous_path(raw_path).to_string();
 
     let headers = request.headers();
     let has_authorization = headers.contains_key("authorization");

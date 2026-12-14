@@ -1,10 +1,10 @@
 {
   "lexicon": 1,
-  "id": "blue.catbird.labyrinth.epoch",
+  "id": "blue.catbird.partridge.epoch",
   "defs": {
     "main": {
       "type": "record",
-      "description": "One mailbox epoch (SPEC \u00a75). rkey = epochNumber zero-padded to 12 digits; creating an existing rkey fails with RecordAlreadyExists, which is the race guard between devices ([CB-9]). Immutable once written.",
+      "description": "One mailbox epoch (SPEC §5). rkey = epochNumber zero-padded to 12 digits; creating an existing rkey fails with RecordAlreadyExists, which is the race guard between devices ([CB-9]). Immutable once written.",
       "key": "any",
       "record": {
         "type": "object",
@@ -16,7 +16,7 @@
         "properties": {
           "public": {
             "type": "ref",
-            "ref": "blue.catbird.labyrinth.defs#epochPublic"
+            "ref": "blue.catbird.partridge.defs#epochPublic"
           },
           "encryptedPreviousEpochNumber": {
             "type": "bytes",

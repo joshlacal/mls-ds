@@ -34,7 +34,7 @@ use catbird_server::storage::DbPool;
 
 use crate::common::fresh_db::{fresh_fully_migrated_db, DisposableDatabase};
 
-pub const PREFIX: &str = "blue.catbird.labyrinth.";
+pub const PREFIX: &str = "blue.catbird.partridge.";
 
 #[derive(Clone)]
 struct TestState {
@@ -458,7 +458,7 @@ pub async fn seed_conversation_with_storage(
         .map(str::to_owned)
         .unwrap_or_else(catbird_server::identity::service_did);
     let space_uri =
-        format!("at:space/{authority_did}/blue.catbird.labyrinth.conversation/{conversation_id}-1");
+        format!("at:space/{authority_did}/blue.catbird.partridge.conversation/{conversation_id}-1");
     sqlx::query(
         "INSERT INTO chat.conversation_spaces(conversation_id, generation, space_uri, authority_did, created_at) \
          VALUES ($1, 1, $2, $3, $4)",
@@ -773,8 +773,8 @@ impl Device {
         let (read, read_sig) = self.read_headers(&nsid, &query);
         let request = Request::get(format!("/xrpc/{nsid}?{query}"))
             .header("authorization", format!("Bearer {}", self.token(&nsid)))
-            .header("catbird-labyrinth-read", read)
-            .header("catbird-labyrinth-read-signature", read_sig)
+            .header("catbird-partridge-read", read)
+            .header("catbird-partridge-read-signature", read_sig)
             .body(Body::empty())
             .unwrap();
         send(&self.router, request).await
@@ -831,7 +831,7 @@ impl Device {
         let write = serde_json::to_vec(&write).unwrap();
         let sig = self
             .chat_key
-            .sign(&[b"CATBIRD-LABYRINTH-WRITE\0".as_slice(), &write].concat());
+            .sign(&[b"CATBIRD-PARTRIDGE-WRITE\0".as_slice(), &write].concat());
         (
             URL_SAFE_NO_PAD.encode(&write),
             URL_SAFE_NO_PAD.encode(sig.to_bytes()),
@@ -853,8 +853,8 @@ impl Device {
         let mut request = Request::post(format!("/xrpc/{nsid}"))
             .header("content-type", "application/json")
             .header("authorization", format!("Bearer {}", self.token(&nsid)))
-            .header("catbird-labyrinth-write", write)
-            .header("catbird-labyrinth-write-signature", sig);
+            .header("catbird-partridge-write", write)
+            .header("catbird-partridge-write-signature", sig);
         if name == "deleteAccountData" {
             use catbird_server::federation::space_read_relay::test_car_builder::build_signed_repo_car;
             use ed25519_dalek::Signer as _;
@@ -916,9 +916,9 @@ impl Device {
                 &[(rev_key.as_str(), &rev_record)],
             );
             request = request
-                .header("catbird-labyrinth-key-proof", URL_SAFE_NO_PAD.encode(proof))
+                .header("catbird-partridge-key-proof", URL_SAFE_NO_PAD.encode(proof))
                 .header(
-                    "catbird-labyrinth-revocation-proof",
+                    "catbird-partridge-revocation-proof",
                     URL_SAFE_NO_PAD.encode(rev_proof),
                 );
         }

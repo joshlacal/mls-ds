@@ -1691,7 +1691,7 @@ async fn get_space(
     let mut out = json!({
         "space": space_uri,
         "policy": {
-            "$type": "blue.catbird.labyrinth.conversationPolicy",
+            "$type": "blue.catbird.partridge.conversationPolicy",
             "authority": status.authority_did,
             "members": members,
         }
@@ -3533,7 +3533,7 @@ mod tests {
         assert!(inventory_commitment(&duplicate).is_err());
 
         let key = [9u8; 32];
-        let space = "at:space/did:web:authority.example/blue.catbird.labyrinth.conversation/test";
+        let space = "at:space/did:web:authority.example/blue.catbird.partridge.conversation/test";
         let cursor =
             encode_inventory_cursor(&key, space, "3l2aaaaaaaaab", &commitment, 100).unwrap();
         let decoded = decode_inventory_cursor(&key, space, &cursor).unwrap();

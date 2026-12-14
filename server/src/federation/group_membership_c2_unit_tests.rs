@@ -226,7 +226,7 @@ fn c2_decode_member_devices_relay_enforces_every_binding_and_page_bound() {
     .is_ok());
 
     for mutate in [
-        (|v: &mut Value| v["endpoint"] = json!("blue.catbird.labyrinth.other")) as fn(&mut Value),
+        (|v: &mut Value| v["endpoint"] = json!("blue.catbird.partridge.other")) as fn(&mut Value),
         |v| v["query"] = json!("other=1"),
         |v| v["sequencerDid"] = json!("did:web:other.example.com"),
         |v| v["sequencerTerm"] = json!(8),

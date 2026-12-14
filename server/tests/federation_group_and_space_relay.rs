@@ -12,7 +12,7 @@
 //!    - Enforces DNS-pinned SSRF guard (`400 InvalidTargetEndpoint` on `169.254.169.254` / `10.0.0.1`),
 //!    - Forwards `Authorization: Atproto-Space-Credential ...`, `Atproto-Space-Audience`,
 //!      `Atproto-Space-Want-Mac`, `Signature-Input`, and `Signature` untouched,
-//!    - Preserves upstream `Atproto-Space-Mac` and exposes `Access-Control-Expose-Headers: Atproto-Space-Mac`,
+//!    - Exposes Nov-12 Space read headers without retired Oct-29 `Atproto-Space-Mac`,
 //!    - Writes ZERO rows on the home `mls-ds`!
 
 mod common;
@@ -72,7 +72,7 @@ use uuid::Uuid;
 struct CapturedUpstreamRead {
     auth: Option<String>,
     audience: Option<String>,
-    want_mac: Option<String>,
+    accept_signature: Option<String>,
     sig_input: Option<String>,
     sig: Option<String>,
     query: Option<String>,
@@ -376,7 +376,7 @@ async fn d1_cross_server_group_relay_sequences_on_authority_and_fans_out_with_i1
         conversation_id: fixture.conversation_id,
         generation: 0,
         space_uri: format!(
-            "at:space/{seq_did}/blue.catbird.labyrinth.conversation/{}-0",
+            "at:space/{seq_did}/blue.catbird.partridge.conversation/{}-0",
             fixture.conversation_id
         ),
         recipient_dids: vec![fixture.recipient_did.clone()],
@@ -1363,8 +1363,8 @@ async fn stateless_3a_space_credential_and_read_relays_preserve_headers_reject_s
                                 .get("atproto-space-audience")
                                 .and_then(|v| v.to_str().ok())
                                 .map(str::to_owned),
-                            want_mac: headers
-                                .get("atproto-space-want-mac")
+                            accept_signature: headers
+                                .get("accept-signature")
                                 .and_then(|v| v.to_str().ok())
                                 .map(str::to_owned),
                             sig_input: headers
@@ -1386,7 +1386,13 @@ async fn stateless_3a_space_credential_and_read_relays_preserve_headers_reject_s
                             StatusCode::OK,
                             [
                                 ("content-type", "application/octet-stream"),
-                                ("atproto-space-mac", "enc=:AAECAw==:,mac=:BAUGBw==:"),
+                                ("atproto-space-commit", "commit-v2"),
+                                ("atproto-space-record", "record-v2"),
+                                (
+                                    "signature-input",
+                                    "sig1=(\"atproto-space-commit\");created=1700000000",
+                                ),
+                                ("signature", "sig1=:YWJj:"),
                             ],
                             b"ciphertext-space-blob-bytes".as_slice(),
                         )
@@ -1532,9 +1538,9 @@ async fn stateless_3a_space_credential_and_read_relays_preserve_headers_reject_s
     assert_eq!(ssrf_status, StatusCode::BAD_REQUEST);
     assert_eq!(ssrf_body["error"], "InvalidTargetEndpoint");
 
-    // 4. Valid relaySpaceRead forwards exact headers, returns raw bytes, preserves Atproto-Space-Mac,
-    //    sets Access-Control-Expose-Headers: Atproto-Space-Mac, and writes ZERO DB rows!
-    let want_mac = "did:key:zDnaerx9CtbPJ1q36T5Ln5wYt3MQYeGRG5ehnPAmxcf5mDZpv";
+    // 4. Valid relaySpaceRead forwards exact headers, returns raw bytes, preserves Nov-12 proof headers,
+    //    sets Access-Control-Expose-Headers without retired Oct-29 Atproto-Space-Mac, and writes ZERO DB rows!
+    let accept_sig = "sig1=(\"atproto-space-commit\" \"atproto-space-record\")";
     let read_req = http::unsigned_json_request(
         &user_dev,
         "blue.catbird.chat.relaySpaceRead",
@@ -1545,7 +1551,7 @@ async fn stateless_3a_space_credential_and_read_relays_preserve_headers_reject_s
             "query": format!("space={}&cid=bafkreiaaaa", urlencoding::encode(&space_uri)),
             "credential": cred_jwt,
             "spaceAudience": authority_did,
-            "wantMac": want_mac,
+            "acceptSignature": accept_sig,
             "signatureInput": sig_input,
             "signature": sig_val,
         }))
@@ -1555,12 +1561,13 @@ async fn stateless_3a_space_credential_and_read_relays_preserve_headers_reject_s
         .await
         .unwrap();
     assert_eq!(read_resp.status(), StatusCode::OK);
+    assert!(read_resp.headers().get("atproto-space-mac").is_none());
     assert_eq!(
         read_resp
             .headers()
-            .get("atproto-space-mac")
+            .get("atproto-space-commit")
             .and_then(|v| v.to_str().ok()),
-        Some("enc=:AAECAw==:,mac=:BAUGBw==:")
+        Some("commit-v2")
     );
     let expose = read_resp
         .headers()
@@ -1568,8 +1575,9 @@ async fn stateless_3a_space_credential_and_read_relays_preserve_headers_reject_s
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     assert!(
-        expose.to_ascii_lowercase().contains("atproto-space-mac"),
-        "Access-Control-Expose-Headers must expose Atproto-Space-Mac, got {expose:?}"
+        expose.to_ascii_lowercase().contains("atproto-space-commit")
+            && !expose.to_ascii_lowercase().contains("atproto-space-mac"),
+        "Access-Control-Expose-Headers must expose Nov-12 headers without Atproto-Space-Mac, got {expose:?}"
     );
     let raw_bytes = axum::body::to_bytes(read_resp.into_body(), 65536)
         .await
@@ -1582,7 +1590,7 @@ async fn stateless_3a_space_credential_and_read_relays_preserve_headers_reject_s
         Some(format!("Atproto-Space-Credential {cred_jwt}").as_str())
     );
     assert_eq!(upstream.audience.as_deref(), Some(authority_did));
-    assert_eq!(upstream.want_mac.as_deref(), Some(want_mac));
+    assert_eq!(upstream.accept_signature.as_deref(), Some(accept_sig));
     assert_eq!(upstream.sig_input.as_deref(), Some(sig_input.as_str()));
     assert_eq!(upstream.sig.as_deref(), Some(sig_val.as_str()));
     assert!(upstream

@@ -57,7 +57,7 @@ The list is pinned by `chat_protocol_route_inventory`. The pre-clean-slate `blue
 |---|---|
 | Original DS routes | POST `deliverMessage`, `deliverWelcome`, `submitCommit` (15 MiB each), `transferSequencer`; GET `fetchKeyPackage` (reserves a recovery KeyPackage for the calling DS), `getConvoDigest`, `getConvoEvents`, `healthCheck` (unauthenticated) |
 | Peer administration | GET `getFederationPeers`, `getFederationMode`; POST `upsertFederationPeer`, `deleteFederationPeer`, `setFederationMode`. Callers must be in `FEDERATION_ADMIN_DIDS`. GET `resolveDeliveryService` needs any authenticated user. |
-| Groups and cross-home effects | POST `relayGroupMutation`, `deliverGroupEntry`, `deliverTransportControlEntry` (15 MiB each); `resolveGroupDevices`; `fetchKeyPackage` (a pending participant’s signed acceptance or an active member’s signed leaf-recovery request for the requesting device); `getLabyrinthDirectory`, `getGroupConversationState`, `getGroupPendingWelcomes`, `notifyEntriesPruned` (64 KiB each); `getGroupRecoveryReadWindow` (8 KiB, current acknowledged recovery interval for the authenticated home and device); `relayEntryAck`, `relayAccountDeletion` (16 KiB each) |
+| Groups and cross-home effects | POST `relayGroupMutation`, `deliverGroupEntry`, `deliverTransportControlEntry` (15 MiB each); `resolveGroupDevices`; `fetchKeyPackage` (a pending participant’s signed acceptance or an active member’s signed leaf-recovery request for the requesting device); `getPartridgeDirectory`, `getGroupConversationState`, `getGroupPendingWelcomes`, `notifyEntriesPruned` (64 KiB each); `getGroupRecoveryReadWindow` (8 KiB, current acknowledged recovery interval for the authenticated home and device); `relayEntryAck`, `relayAccountDeletion` (16 KiB each) |
 | Group invite links and join requests | POST `relayInviteLinkMutation`, `getGroupInviteLinks`, `getGroupJoinRequests` and `deliverJoinRequestEvent` |
 | C33 direct requests | POST `reserveRecipientBootstrap`, `releaseRecipientBootstrap`, `prepareDirectRequest`, `deliverAcceptance`, `deliverAcceptanceEntry` (64 KiB each); `publishDirectRequest`, `deliverDirectRequest` (16 MiB each); `relaySendMessage`, `deliverMessageEntry` (15 MiB each); GET `getDirectRequestOutcome` |
 
@@ -65,9 +65,13 @@ The list is pinned by `chat_protocol_route_inventory`. The pre-clean-slate `blue
 
 POST `authorizeSpaceSync`, `notifyRepoUpdate`, `removeWriter`; GET `listWriters`, `getSpace` (plus hosted `getRecord`/`getRepo` and `com.atproto.memberspace.*` / `com.atproto.managedspace.*` ACL routes). Contracts are in [../SELF_HOSTING.md](../SELF_HOSTING.md#8-space-authority-host-and-relays-3a).
 
-### Labyrinth directory: `blue.catbird.labyrinth.*`
+### Partridge directory: `blue.catbird.partridge.*`
 
-POST `publishEpochHead`, `purgeMailbox`, `deleteAccountData`; GET `getEpochHead`, `getMailboxKeysRecord`, `getChatDeviceKeys`, `getMemberDevices` (64 KiB). Recovery shares add POST `putRecoveryShare`, `getRecoveryShare`, `deleteRecoveryShare` and GET `listRecoveryShares`, `listRecoveryShareEvents`, `getRecoveryShareCapabilities`. See the [recovery-share setup and protocol](docs/recovery-shares.md). For a remote subject, `getEpochHead` and `getChatDeviceKeys` relay the device-signed read to the subject's home over `getLabyrinthDirectory`; `getMailboxKeysRecord` fetches and cryptographically verifies the subject's signed `com.atproto.sync.getRecord` CARv1 repository proof for `blue.catbird.labyrinth.mailboxKeys`. No archive storage, MEK, thread or Space-policy endpoint remains here: `appendBatch`, `getEpoch`, `getThreadStorage`, `appendSpaceBatch`, `listSpaceBatches`, `getSpaceMembership` and `deleteSpaceGeneration` are not mounted.
+POST `publishEpochHead`, `purgeMailbox`, `deleteAccountData`; GET `getEpochHead`, `getMailboxKeysRecord`, `getChatDeviceKeys`, `getMemberDevices` (64 KiB). Recovery shares add POST `putRecoveryShare`, `getRecoveryShare`, `deleteRecoveryShare` and GET `listRecoveryShares`, `listRecoveryShareEvents`, `getRecoveryShareCapabilities` (V3 hybrid PQ `HYBRID_MLKEM768_X25519_HKDF_SHA256_AES_256_GCM`). See the [recovery-share setup and protocol](docs/recovery-shares.md). For a remote subject, `getEpochHead` and `getChatDeviceKeys` relay the device-signed read to the subject's home over `getPartridgeDirectory`; `getMailboxKeysRecord` fetches and cryptographically verifies the subject's signed `com.atproto.sync.getRecord` CARv1 repository proof for `blue.catbird.partridge.mailboxKeys`.
+
+### Stateless Rendezvous Relay: `/rendezvous`
+
+Unauthenticated, identity-free ephemeral relay (`POST /rendezvous`, `GET/PUT/DELETE /rendezvous/{id}`, ≤ 16 KiB opaque `application/octet-stream`, 180 s TTL, bounded in-memory table, monotonic `ETag` `1..=3`, per-IP rate-limited).
 
 ## Background workers
 
@@ -117,7 +121,7 @@ cargo test --features sim --test deterministic_server_clock_test
 cargo test --test clean_chat_empty_preflight
 ```
 
-`clean_chat_empty_preflight` runs `scripts/assert_clean_chat_empty.sql`, which accepts only a sealed migration catalog. The generated catalog covers 159 migrations through `20261201000001`. Six later migrations are outside that catalog. See the [migration guide](migrations/README.md#status) for the exact versions. Never hand-edit the generated relation or checksum arrays. After the migration source is final, set `PRIVATE_TEST_DATABASE_URL` to a PostgreSQL 16 maintenance URL of the form `postgresql://<CREATEDB-role>@127.0.0.1:<non-5432-port>/postgres`, then run from `server/`:
+`clean_chat_empty_preflight` runs `scripts/assert_clean_chat_empty.sql`, which accepts only a sealed migration catalog. The generated catalog covers 159 migrations through `20261201000001`. Seven later migrations are outside that catalog. See the [migration guide](migrations/README.md#status) for the exact versions. Never hand-edit the generated relation or checksum arrays. After the migration source is final, set `PRIVATE_TEST_DATABASE_URL` to a PostgreSQL 16 maintenance URL of the form `postgresql://<CREATEDB-role>@127.0.0.1:<non-5432-port>/postgres`, then run from `server/`:
 
 ```sh
 TEST_DATABASE_URL="$PRIVATE_TEST_DATABASE_URL" \

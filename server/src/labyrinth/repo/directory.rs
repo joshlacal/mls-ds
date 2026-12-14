@@ -12,7 +12,7 @@ use crate::labyrinth::heads::{
 };
 use crate::labyrinth::wire::records::EpochPublic;
 
-/// Maximum `chain` length returned by `getEpochHead` (`lexicon/blue.catbird.labyrinth.getEpochHead.json`).
+/// Maximum `chain` length returned by `getEpochHead` (`lexicon/blue.catbird.partridge.getEpochHead.json`).
 const MAX_CHAIN_HEADERS: i64 = 1024;
 
 /// The key id of `did`'s *current* chat device key `key`, if any.
@@ -73,12 +73,15 @@ pub(crate) fn parse_stored(text: &str) -> LabyrinthResult<EpochPublic> {
     })
 }
 
-/// The pending device's durable notice must be at least the configured hold old.
+/// The pending device's durable notice must be at least the configured hold old:
+/// 24-hour floor whenever any active non-dormant local sibling exists, or the
+/// 1-hour floor when all local siblings are dormant or absent.
 async fn require_pending_notice_hold(
     conn: &mut PgConnection,
     did: &str,
     device_id: Uuid,
     at: DateTime<Utc>,
+    has_active_non_dormant_sibling: bool,
 ) -> LabyrinthResult<()> {
     let notice_at: Option<DateTime<Utc>> = sqlx::query_scalar(
         "SELECT recorded_at FROM chat.device_promotion_audit \
@@ -88,10 +91,13 @@ async fn require_pending_notice_hold(
     .bind(device_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let cutoff = chrono::Duration::try_hours(
-        crate::chat_protocol::device_activity::pending_device_hold_hours(),
-    )
-    .and_then(|hold| at.checked_sub_signed(hold));
+    let hold_hours = if has_active_non_dormant_sibling {
+        crate::chat_protocol::device_activity::pending_device_active_sibling_hold_hours()
+    } else {
+        crate::chat_protocol::device_activity::pending_device_hold_hours()
+    };
+    let cutoff =
+        chrono::Duration::try_hours(hold_hours).and_then(|hold| at.checked_sub_signed(hold));
     if !matches!((notice_at, cutoff), (Some(notice), Some(cutoff)) if notice <= cutoff) {
         return Err(LabyrinthError::not_authorized(
             "pending device recovery hold is not complete",
@@ -103,14 +109,14 @@ async fn require_pending_notice_hold(
 /// Promote a pending device whose fresh `publishEpochHead` just succeeded.
 ///
 /// `chained_proof` is true when the head extends an existing chain with a
-/// verified `prevSig`, which only a holder of the account's recovery secret
-/// (recovery code or backup passkey) can produce.
+/// verified `prevSig` AND verified `promotionSig`, proving possession of the
+/// account's recovery secret.
 ///
-/// A chained proof promotes at once, whatever other devices are registered:
-/// the account owner chose the recovery code or backup passkey as enough on
-/// its own. A genesis head proves nothing, so it waits out the one-hour deny
-/// window, during which any active sibling can deny the pending device by
-/// revoking it.
+/// A chained proof promotes immediately to `verification_tier = 'verified'`.
+/// An unproven genesis ("Start fresh") proves no recovery secret, so it waits
+/// out the 24-hour deny window if any active non-dormant local sibling exists
+/// (or 1-hour floor when all local siblings are dormant/absent) and promotes to
+/// `verification_tier = 'unattested'`.
 async fn promote_pending_device(
     conn: &mut PgConnection,
     did: &str,
@@ -118,24 +124,27 @@ async fn promote_pending_device(
     at: DateTime<Utc>,
     chained_proof: bool,
 ) -> LabyrinthResult<()> {
-    lock_principal_and_siblings(conn, did, device_id).await?;
-    // A chained head proves the recovery secret (recovery code or backup
-    // passkey). The owner chose that proof over sibling approval and the hold,
-    // so it promotes at once.
+    let has_active_non_dormant_sibling = lock_principal_and_siblings(conn, did, device_id).await?;
     if !chained_proof {
-        require_pending_notice_hold(conn, did, device_id, at).await?;
+        require_pending_notice_hold(conn, did, device_id, at, has_active_non_dormant_sibling)
+            .await?;
     }
-    promote_locked_pending_device(conn, did, device_id, at).await
+    let verification_tier = if chained_proof {
+        "verified"
+    } else {
+        "unattested"
+    };
+    promote_locked_pending_device(conn, did, device_id, at, verification_tier).await
 }
 
 /// Lock the principal row and every active local sibling of `device_id`, so a
 /// concurrent sibling approval, denial or revocation and this promotion are
-/// ordered.
+/// ordered. Returns `true` if any active local sibling is non-dormant.
 async fn lock_principal_and_siblings(
     conn: &mut PgConnection,
     did: &str,
     device_id: Uuid,
-) -> LabyrinthResult<()> {
+) -> LabyrinthResult<bool> {
     // Enrollment and sibling revocation take this principal lock before device
     // rows. Authentication already holds the pending requester row, so NOWAIT
     // lets those earlier operations win without reversing their lock order.
@@ -150,11 +159,8 @@ async fn lock_principal_and_siblings(
     // Lock every active local sibling, including dormant ones. NOWAIT makes a
     // concurrent sibling wake/revocation win instead of deadlocking with the
     // pending caller's device lock acquired by request authentication.
-    // Sibling activity no longer vetoes recovery: the one-hour deny window is
-    // the protection, and a sibling that denies (revokes) the pending device in
-    // that hour wins this lock.
-    sqlx::query(
-        "SELECT 1 FROM chat.devices \
+    let sibling_non_dormant: Vec<bool> = sqlx::query_scalar(
+        "SELECT (dormant_at IS NULL) FROM chat.devices \
           WHERE user_did = $1 AND device_id <> $2 \
             AND status = 'active' AND revoked_at IS NULL \
             AND device_origin = 'local' \
@@ -165,7 +171,7 @@ async fn lock_principal_and_siblings(
     .fetch_all(&mut *conn)
     .await
     .map_err(promotion_lock_error)?;
-    Ok(())
+    Ok(sibling_non_dormant.into_iter().any(|active| active))
 }
 
 async fn promote_locked_pending_device(
@@ -173,10 +179,12 @@ async fn promote_locked_pending_device(
     did: &str,
     device_id: Uuid,
     at: DateTime<Utc>,
+    verification_tier: &str,
 ) -> LabyrinthResult<()> {
     let promoted = sqlx::query(
         "UPDATE chat.devices \
             SET status = 'active', \
+                verification_tier = $4, \
                 updated_at = GREATEST(updated_at, $3) \
           WHERE user_did = $1 \
             AND device_id = $2 \
@@ -185,6 +193,7 @@ async fn promote_locked_pending_device(
     .bind(did)
     .bind(device_id)
     .bind(at)
+    .bind(verification_tier)
     .execute(&mut *conn)
     .await?;
     if promoted.rows_affected() != 1 {
@@ -205,8 +214,9 @@ async fn promote_locked_pending_device(
     tracing::info!(
         user_did = %crate::crypto::redact_for_log(did),
         device_id = %device_id,
+        verification_tier = verification_tier,
         recorded_at = %at,
-        "pending chat device promoted via verified recovery epoch head"
+        "pending chat device promoted via epoch head publication"
     );
     Ok(())
 }
@@ -214,32 +224,10 @@ async fn promote_locked_pending_device(
 /// Accept `epoch` into the caller DID's head chain (`Gate 3`, `Gate 6`, `L-F01`).
 ///
 /// Recomputes `epochHead` (with `membersHash`), verifies XEdDSA `selfSig` and the calling
-/// chat device's Ed25519 attestation, enforces the monotonic `labyrinth.epoch_head_floors`
-/// rollback floor, and verifies `prevSig` under the previous epoch's signing key.
-/// Re-sending an identical head is idempotent; a different head at the same epoch number
-/// returns `409 EpochHeadConflict`.
-///
-/// A `pending_approval` device may publish a fresh head only after its
-/// sibling-visible one-hour deny window. An existing head requires a verified
-/// `prevSig` chain; a principal with no head may begin at genesis (or the next
-/// post-purge floor). Neither form bypasses a live sibling's approval or denial.
-///
-/// Phase 1 `promotionSig` rollout (`acf_00019fc8`): whenever `promotionSig` is
-/// supplied alongside a chained rotation (`latest.is_some()`), it is always
-/// verified against `(did, device_id, caller.signing_key, head)`. Requiring
-/// `promotionSig` on every `pending_approval` chained promotion is gated behind
-/// `LABYRINTH_REQUIRE_PROMOTION_SIG=true` (default `false`) until live clients
-/// emit it, so existing iOS/Android/web clients keep working during rollout.
-fn require_promotion_sig() -> bool {
-    std::env::var("LABYRINTH_REQUIRE_PROMOTION_SIG")
-        .ok()
-        .is_some_and(|raw| {
-            matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes"
-            )
-        })
-}
+/// chat device's Ed25519 attestation, enforces the monotonic `partridge.epoch_head_floors`
+/// rollback floor, verifies `prevSig` under the previous epoch's signing key, and
+/// unconditionally enforces `PARTRIDGE-PROMOTE-V1:` `promotionSig` on every
+/// `pending_approval` chained promotion (S1).
 pub async fn record_head(
     conn: &mut PgConnection,
     caller: &Caller,
@@ -252,9 +240,9 @@ pub async fn record_head(
     if parts.attestation_key != caller.signing_key {
         return Err(not_caller());
     }
-    advisory_lock(conn, &format!("labyrinth.epoch_heads:{did}")).await?;
+    advisory_lock(conn, &format!("partridge.epoch_heads:{did}")).await?;
     let existing: Option<String> = sqlx::query_scalar(
-        "SELECT epoch_public::text FROM labyrinth.epoch_heads \
+        "SELECT epoch_public::text FROM partridge.epoch_heads \
           WHERE did = $1 AND epoch_number = $2",
     )
     .bind(did)
@@ -273,7 +261,7 @@ pub async fn record_head(
         return Ok(());
     }
     let latest: Option<(i64, Vec<u8>, String)> = sqlx::query_as(
-        "SELECT epoch_number, epoch_head, epoch_public::text FROM labyrinth.epoch_heads \
+        "SELECT epoch_number, epoch_head, epoch_public::text FROM partridge.epoch_heads \
           WHERE did = $1 ORDER BY epoch_number DESC LIMIT 1",
     )
     .bind(did)
@@ -300,7 +288,7 @@ pub async fn record_head(
         ));
     }
     let floor: Option<i64> = sqlx::query_scalar(
-        "SELECT max_epoch_number FROM labyrinth.epoch_head_floors WHERE did = $1",
+        "SELECT max_epoch_number FROM partridge.epoch_head_floors WHERE did = $1",
     )
     .bind(did)
     .fetch_optional(&mut *conn)
@@ -309,34 +297,39 @@ pub async fn record_head(
         .map(|f| u64::try_from(f).map_err(|_| LabyrinthError::internal()))
         .transpose()?;
     check_chain_link(&parts, latest.map(|(n, head, _)| (n, head)), floor)?;
+    let Some(sig) = promotion_sig else {
+        if caller.status == "pending_approval" {
+            return Err(LabyrinthError::not_authorized(
+                "pending device chained promotion requires promotionSig",
+            ));
+        }
+        return Err(LabyrinthError::invalid("promotionSig is required"));
+    };
     if let Some((_, _, previous_signing_key)) = latest {
         verify_prev_sig(&parts, &previous_signing_key)?;
-        if let Some(sig) = promotion_sig {
-            verify_promotion_sig(
-                &parts,
-                &previous_signing_key,
-                did,
-                caller.device_id,
-                &caller.signing_key,
-                sig,
-            )
-            .map_err(|_| LabyrinthError::not_authorized("promotionSig does not verify"))?;
-        } else if caller.status == "pending_approval" {
-            if require_promotion_sig() {
-                return Err(LabyrinthError::not_authorized(
-                    "pending device chained promotion requires promotionSig",
-                ));
-            }
-            tracing::warn!(
-                user_did = %crate::crypto::redact_for_log(did),
-                device_id = %caller.device_id,
-                "pending chat device promoting via prevSig without promotionSig (LABYRINTH_REQUIRE_PROMOTION_SIG=false)"
-            );
-        }
+        verify_promotion_sig(
+            &parts,
+            Some(&previous_signing_key),
+            did,
+            caller.device_id,
+            &caller.signing_key,
+            sig,
+        )
+        .map_err(|_| LabyrinthError::not_authorized("promotionSig does not verify"))?;
+    } else {
+        verify_promotion_sig(
+            &parts,
+            None,
+            did,
+            caller.device_id,
+            &caller.signing_key,
+            sig,
+        )
+        .map_err(|_| LabyrinthError::not_authorized("promotionSig does not verify"))?;
     }
     let text = serde_json::to_string(epoch).map_err(|_| LabyrinthError::internal())?;
     sqlx::query(
-        "INSERT INTO labyrinth.epoch_heads \
+        "INSERT INTO partridge.epoch_heads \
            (did, epoch_number, epoch_head, previous_epoch_head, epoch_public, \
             epoch_public_bytes, attestation_key_id, received_at) \
          VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8)",
@@ -373,7 +366,7 @@ pub async fn get_head(
     n: Option<u64>,
 ) -> LabyrinthResult<Option<EpochHeadLookup>> {
     let row: Option<(i64, String, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT epoch_number, epoch_public::text, received_at FROM labyrinth.epoch_heads \
+        "SELECT epoch_number, epoch_public::text, received_at FROM partridge.epoch_heads \
           WHERE did = $1 AND ($2::bigint IS NULL OR epoch_number = $2) \
           ORDER BY epoch_number DESC LIMIT 1",
     )
@@ -387,7 +380,7 @@ pub async fn get_head(
     let epoch = super::stored_json(&text)?;
 
     let mut chain_rows: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT epoch_number, epoch_public::text FROM labyrinth.epoch_heads \
+        "SELECT epoch_number, epoch_public::text FROM partridge.epoch_heads \
           WHERE did = $1 AND epoch_number <= $2 \
           ORDER BY epoch_number DESC LIMIT $3",
     )
@@ -418,24 +411,35 @@ pub async fn get_head(
 /// One `getChatDeviceKeys` item.
 pub struct ChatKeyRow {
     pub key_id: String,
+    pub device_id: Uuid,
     pub signing_public_key: Vec<u8>,
     pub created_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
+    pub status: String,
+    pub verification_tier: String,
 }
 
-/// Every chat device key of `did`, revoked ones included (with the time).
+/// Active chat device keys of `did`, excluding `pending_approval` and revoked devices (S3).
 /// The cursor is the last `keyId`.
 pub async fn chat_device_keys(
     conn: &mut PgConnection,
     did: &str,
     page: &PageReq,
 ) -> LabyrinthResult<(Vec<ChatKeyRow>, Option<String>)> {
-    let mut rows: Vec<(String, Vec<u8>, DateTime<Utc>, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "SELECT k.key_id, k.signing_public_key, k.created_at, \
-                COALESCE(k.revoked_at, d.revoked_at) \
+    let mut rows: Vec<(
+        String,
+        Uuid,
+        Vec<u8>,
+        DateTime<Utc>,
+        Option<DateTime<Utc>>,
+        String,
+        String,
+    )> = sqlx::query_as(
+        "SELECT k.key_id, k.device_id, k.signing_public_key, k.created_at, \
+                COALESCE(k.revoked_at, d.revoked_at), d.status, d.verification_tier \
            FROM chat.device_keys k \
            JOIN chat.devices d ON d.user_did = k.user_did AND d.device_id = k.device_id \
-          WHERE k.user_did = $1 AND k.key_id > $2 \
+          WHERE k.user_did = $1 AND d.status = 'active' AND k.key_id > $2 \
           ORDER BY k.key_id LIMIT $3",
     )
     .bind(did)
@@ -449,11 +453,22 @@ pub async fn chat_device_keys(
     let items = rows
         .into_iter()
         .map(
-            |(key_id, signing_public_key, created_at, revoked_at)| ChatKeyRow {
+            |(
                 key_id,
+                device_id,
                 signing_public_key,
                 created_at,
                 revoked_at,
+                status,
+                verification_tier,
+            )| ChatKeyRow {
+                key_id,
+                device_id,
+                signing_public_key,
+                created_at,
+                revoked_at,
+                status,
+                verification_tier,
             },
         )
         .collect();

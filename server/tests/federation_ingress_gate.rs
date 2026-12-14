@@ -38,7 +38,7 @@ const GROUP_RELAY_ROUTES: &[&str] = &[
     "blue.catbird.mlsDS.deliverGroupEntry",
     "blue.catbird.mlsDS.resolveGroupDevices",
     "blue.catbird.mlsDS.fetchKeyPackage",
-    "blue.catbird.mlsDS.getLabyrinthDirectory",
+    "blue.catbird.mlsDS.getPartridgeDirectory",
     "blue.catbird.mlsDS.getGroupConversationState",
     "blue.catbird.mlsDS.getGroupPendingWelcomes",
     "blue.catbird.mlsDS.relayEntryAck",

@@ -1,10 +1,10 @@
 {
   "lexicon": 1,
-  "id": "blue.catbird.labyrinth.epochMember",
+  "id": "blue.catbird.partridge.epochMember",
   "defs": {
     "main": {
       "type": "record",
-      "description": "Membership of one device in one epoch (SPEC \u00a75.4-5.5). rkey = '<12-digit epoch>-<hex deviceKeyPubkey>'. Separate from the epoch record so adding a device never rewrites shared state. Immutable.",
+      "description": "Membership of one device in one epoch (SPEC §5.4-5.5). rkey = '<12-digit epoch>-<hex deviceKeyPubkey>'. Separate from the epoch record so adding a device never rewrites shared state. Immutable.",
       "key": "any",
       "record": {
         "type": "object",

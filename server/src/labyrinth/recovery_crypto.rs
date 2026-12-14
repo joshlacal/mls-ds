@@ -7,8 +7,13 @@ use std::path::Path;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use hpke_rs::{hpke_types::*, Hpke, HpkePublicKey, Mode};
-use hpke_rs_rust_crypto::HpkeRustCrypto;
+pub use labyrinth_protocol::limits::{
+    RECOVERY_SHARE_ENC_LEN, RECOVERY_SHARE_RECIPIENT_PUBKEY_LEN, RECOVERY_SHARE_SEALED_LEN,
+};
+pub use labyrinth_protocol::recovery_transit::{
+    validate_recovery_recipient_public_key, RECOVERY_SHARE_PQ_SUITE,
+    RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION,
+};
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -17,7 +22,6 @@ use zeroize::Zeroizing;
 use super::error::{LabyrinthError, LabyrinthResult};
 
 pub const FETCH_PREFIX: &[u8] = b"catbird.labyrinth.recovery_share.fetch.v1|";
-pub const HPKE_INFO: &[u8] = b"catbird.labyrinth.recovery_share.seal.v1";
 const STORAGE_AAD: &[u8] = b"catbird.labyrinth.recovery_share.storage.v1\0";
 const CANARY: &[u8] = b"catbird.labyrinth.recovery_share.kek.canary.v1";
 
@@ -229,37 +233,20 @@ pub fn verifier_matches(stored: &[u8], supplied: &[u8; 32]) -> bool {
     bool::from(expected.ct_eq(supplied))
 }
 
-/// RFC 9180 base-mode DHKEM(X25519, HKDF-SHA256), HKDF-SHA256,
-/// AES-256-GCM. The receiver's public key is fresh for this fetch.
+/// Hybrid post-quantum (`ML-KEM-768 + X25519` + `HKDF-SHA256` + `AES-256-GCM`)
+/// single-use transit seal for V3 recovery shares (Rule I16), delegated to
+/// `labyrinth_protocol::recovery_transit::seal_recovery_share`.
 pub fn seal_to_ephemeral_key(
     did: &str,
     vid: &[u8; 16],
-    recipient_public_key: &[u8; 32],
+    recipient_public_key: &[u8; RECOVERY_SHARE_RECIPIENT_PUBKEY_LEN],
     share: &[u8; 32],
-) -> LabyrinthResult<([u8; 32], [u8; 48])> {
-    let mut aad = Vec::with_capacity(did.len() + 1 + vid.len());
-    aad.extend_from_slice(did.as_bytes());
-    aad.push(0);
-    aad.extend_from_slice(vid);
-    let mut hpke = Hpke::<HpkeRustCrypto>::new(
-        Mode::Base,
-        KemAlgorithm::DhKem25519,
-        KdfAlgorithm::HkdfSha256,
-        AeadAlgorithm::Aes256Gcm,
-    );
-    let pk = HpkePublicKey::new(recipient_public_key.to_vec());
-    let (enc, sealed) = hpke
-        .seal(&pk, HPKE_INFO, &aad, share, None, None, None)
-        .map_err(|_| LabyrinthError::invalid("recipientPublicKey is unusable"))?;
-    let enc: [u8; 32] = enc
-        .as_slice()
-        .try_into()
-        .map_err(|_| LabyrinthError::internal())?;
-    let sealed: [u8; 48] = sealed
-        .as_slice()
-        .try_into()
-        .map_err(|_| LabyrinthError::internal())?;
-    Ok((enc, sealed))
+) -> LabyrinthResult<(
+    [u8; RECOVERY_SHARE_ENC_LEN],
+    [u8; RECOVERY_SHARE_SEALED_LEN],
+)> {
+    labyrinth_protocol::recovery_transit::seal_recovery_share(did, vid, recipient_public_key, share)
+        .map_err(|_| LabyrinthError::invalid("recipientPublicKey is unusable"))
 }
 
 #[cfg(test)]

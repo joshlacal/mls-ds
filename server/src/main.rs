@@ -113,7 +113,7 @@ async fn prepare_recovery_shares(
     let tombstones = RecoveryTombstones::open_existing(path, crypto.journal_key())
         .map_err(anyhow::Error::msg)?;
     let key_ids: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT kek_key_id FROM labyrinth.recovery_shares \
+        "SELECT DISTINCT kek_key_id FROM partridge.recovery_shares \
          WHERE deleted_at IS NULL AND kek_key_id IS NOT NULL",
     )
     .fetch_all(pool)
@@ -577,7 +577,8 @@ async fn cors_middleware(
 ) -> axum::response::Response {
     use tower::{Layer, Service};
 
-    if !request.uri().path().starts_with("/xrpc/") {
+    let path = request.uri().path();
+    if !path.starts_with("/xrpc/") && path != "/rendezvous" && !path.starts_with("/rendezvous/") {
         return next.run(request).await;
     }
     let is_options = request.method() == axum::http::Method::OPTIONS;
@@ -642,9 +643,12 @@ fn merge_application_routers_with_cors(
             cors_config.layer(),
             cors_middleware,
         ))
-        .layer(TraceLayer::new_for_http().make_span_with(|request: &axum::extract::Request| {
-            tracing::debug_span!("request", method = %request.method(), path = %request.uri().path())
-        }))
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|request: &axum::extract::Request| {
+                let path = catbird_server::rendezvous::redact_rendezvous_path(request.uri().path());
+                tracing::debug_span!("request", method = %request.method(), path = %path)
+            }),
+        )
 }
 
 #[tokio::main]
@@ -1289,9 +1293,10 @@ async fn main() -> anyhow::Result<()> {
             base_router
         };
 
-    let base_router = if truthy_env_var("LABYRINTH_ENABLED") {
+    let base_router = if truthy_env_var("PARTRIDGE_ENABLED") || truthy_env_var("LABYRINTH_ENABLED")
+    {
         tracing::info!(
-            "Labyrinth recovery/epoch-head directory enabled (blue.catbird.labyrinth.*)"
+            "Partridge recovery/epoch-head directory enabled (blue.catbird.partridge.*)"
         );
         tokio::spawn(catbird_server::labyrinth::repo::retention::gc_worker(
             db_pool.clone(),
@@ -1304,6 +1309,15 @@ async fn main() -> anyhow::Result<()> {
     } else {
         base_router
     };
+
+    let rendezvous_base_url = std::env::var("RENDEZVOUS_PUBLIC_URL")
+        .ok()
+        .or_else(|| std::env::var("PUBLIC_URL").ok());
+    let rendezvous_state = catbird_server::rendezvous::RendezvousState::new(rendezvous_base_url);
+    rendezvous_state.spawn_sweeper(std::time::Duration::from_secs(30));
+    let base_router = base_router.merge(catbird_server::rendezvous::rendezvous_router(
+        rendezvous_state,
+    ));
 
     tracing::info!(
         cors_allowed_origins = %cors_config.summary(),
@@ -2321,21 +2335,25 @@ mod tests {
     #[tokio::test]
     async fn lf10_labyrinth_routes_enforce_tightened_ingress_body_limits() {
         assert_eq!(
-            request_body_limit("/xrpc/blue.catbird.labyrinth.publishEpochHead"),
+            request_body_limit("/xrpc/blue.catbird.partridge.publishEpochHead"),
             1_572_864
         );
         assert_eq!(
-            request_body_limit("/xrpc/blue.catbird.labyrinth.purgeMailbox"),
+            request_body_limit("/xrpc/blue.catbird.partridge.purgeMailbox"),
             1_572_864
+        );
+        assert_eq!(
+            request_body_limit("/rendezvous"),
+            catbird_server::rendezvous::MAX_PAYLOAD_BYTES
         );
 
         let base_router = Router::new()
             .route(
-                "/xrpc/blue.catbird.labyrinth.publishEpochHead",
+                "/xrpc/blue.catbird.partridge.publishEpochHead",
                 post(consume_body),
             )
             .route(
-                "/xrpc/blue.catbird.labyrinth.purgeMailbox",
+                "/xrpc/blue.catbird.partridge.purgeMailbox",
                 post(consume_body),
             );
         let app = merge_application_routers(
@@ -2348,7 +2366,7 @@ mod tests {
         let within_limit = app
             .clone()
             .oneshot(
-                Request::post("/xrpc/blue.catbird.labyrinth.publishEpochHead")
+                Request::post("/xrpc/blue.catbird.partridge.publishEpochHead")
                     .body(Body::from(vec![b'x'; 1_572_864]))
                     .expect("request"),
             )
@@ -2358,7 +2376,7 @@ mod tests {
 
         let too_large_labyrinth = app
             .oneshot(
-                Request::post("/xrpc/blue.catbird.labyrinth.purgeMailbox")
+                Request::post("/xrpc/blue.catbird.partridge.purgeMailbox")
                     .body(Body::from(vec![b'x'; 1_572_864 + 1]))
                     .expect("request"),
             )
@@ -2382,12 +2400,12 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method(axum::http::Method::OPTIONS)
-                    .uri("/xrpc/blue.catbird.labyrinth.getEpochHead")
+                    .uri("/xrpc/blue.catbird.partridge.getEpochHead")
                     .header("origin", "https://thirdparty-client.example")
                     .header("access-control-request-method", "GET")
                     .header(
                         "access-control-request-headers",
-                        "authorization, catbird-chat-read, catbird-chat-read-signature, catbird-labyrinth-read, catbird-labyrinth-read-signature",
+                        "authorization, catbird-chat-read, catbird-chat-read-signature, catbird-partridge-read, catbird-partridge-read-signature",
                     )
                     .body(Body::empty())
                     .expect("preflight"),
@@ -2415,14 +2433,16 @@ mod tests {
         for required in [
             "authorization",
             "content-type",
+            "if-match",
+            "if-none-match",
             "catbird-chat-read",
             "catbird-chat-read-signature",
-            "catbird-labyrinth-read",
-            "catbird-labyrinth-read-signature",
-            "catbird-labyrinth-write",
-            "catbird-labyrinth-write-signature",
-            "catbird-labyrinth-key-proof",
-            "catbird-labyrinth-revocation-proof",
+            "catbird-partridge-read",
+            "catbird-partridge-read-signature",
+            "catbird-partridge-write",
+            "catbird-partridge-write-signature",
+            "catbird-partridge-key-proof",
+            "catbird-partridge-revocation-proof",
         ] {
             assert!(
                 allow_headers.split(',').any(|h| h.trim() == required),
@@ -2457,15 +2477,23 @@ mod tests {
             .to_ascii_lowercase();
         for required in [
             "retry-after",
+            "etag",
+            "location",
             "dpop-nonce",
+            "x-rendezvous-expires-in",
             "atproto-space-commit",
             "atproto-space-record",
-            "atproto-space-mac",
             "signature-input",
             "signature",
         ] {
             assert!(expose_headers.split(',').any(|h| h.trim() == required));
         }
+        assert!(
+            !expose_headers
+                .split(',')
+                .any(|h| h.trim() == "atproto-space-mac"),
+            "retired Oct-29 atproto-space-mac must not be exposed"
+        );
 
         let missing_route_error = app
             .oneshot(

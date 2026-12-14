@@ -20,7 +20,10 @@ use serde_json::{json, Value};
 
 use catbird_server::labyrinth::heads::{attestation_message, compute_epoch_head};
 
-fn publish(epoch: &Value) -> Value {
+const VECTOR_SEEDS: [[u8; 32]; 3] = [[0x10; 32], [0x11; 32], [0x12; 32]];
+const VECTOR_FORK_SEED: [u8; 32] = [0x21; 32];
+
+fn publish_without_sig(epoch: &Value) -> Value {
     json!({ "epoch": epoch })
 }
 
@@ -108,8 +111,8 @@ fn get_with(
         .header("authorization", format!("Bearer {}", device.token(&nsid)));
     if let Some((read, sig)) = headers {
         request = request
-            .header("catbird-labyrinth-read", read)
-            .header("catbird-labyrinth-read-signature", sig);
+            .header("catbird-partridge-read", read)
+            .header("catbird-partridge-read-signature", sig);
     }
     request.body(Body::empty()).unwrap()
 }
@@ -226,17 +229,17 @@ async fn retired_mailbox_virtual_device_and_orf_endpoints_return_404() {
 async fn writes_require_a_valid_signed_write_body() {
     let env = Env::new().await;
     let alice = env.account().await;
-    let (genesis, _) = chain::epoch_public(&alice, 0, [1; 32], None, None);
+    let (genesis, g_link) = chain::epoch_public(&alice, 0, [1; 32], None, None);
     let nsid = format!("{PREFIX}publishEpochHead");
-    let input = serde_json::to_vec(&publish(&genesis)).unwrap();
+    let input = serde_json::to_vec(&chain::publish_input(&alice, &genesis, &g_link, None)).unwrap();
     let op = *uuid::Uuid::new_v4().as_bytes();
 
     let post = |write: String, sig: String, body: Vec<u8>| {
         Request::post(format!("/xrpc/{nsid}"))
             .header("content-type", "application/json")
             .header("authorization", format!("Bearer {}", alice.token(&nsid)))
-            .header("catbird-labyrinth-write", write)
-            .header("catbird-labyrinth-write-signature", sig)
+            .header("catbird-partridge-write", write)
+            .header("catbird-partridge-write-signature", sig)
             .body(Body::from(body))
             .unwrap()
     };
@@ -300,16 +303,31 @@ async fn head_chain_accepts_crate_vectors_in_order_and_serves_them() {
         .query("getEpochHead", &[("did", v.did.clone())])
         .await
         .fails(404, "EpochNotFound");
-    for epoch in &v.chain[..2] {
-        d0.call("publishEpochHead", &publish(epoch)).await.ok();
-    }
-    d1.call("publishEpochHead", &publish(&v.chain[2]))
-        .await
-        .ok();
+    d0.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d0, &v.chain[0], VECTOR_SEEDS[0]),
+    )
+    .await
+    .ok();
+    d0.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d0, &v.chain[1], VECTOR_SEEDS[0]),
+    )
+    .await
+    .ok();
+    d1.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d1, &v.chain[2], VECTOR_SEEDS[1]),
+    )
+    .await
+    .ok();
     // Re-publishing an existing epoch's head is accepted (identical bytes).
-    d0.call("publishEpochHead", &publish(&v.chain[1]))
-        .await
-        .ok();
+    d0.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d0, &v.chain[1], VECTOR_SEEDS[0]),
+    )
+    .await
+    .ok();
 
     let latest = reader
         .query("getEpochHead", &[("did", v.did.clone())])
@@ -339,23 +357,38 @@ async fn head_chain_rejects_gaps_non_genesis_starts_and_forks() {
     let (d0, d1) = vector_devices(&env, &v).await;
 
     // Not genesis on an empty chain.
-    d0.call("publishEpochHead", &publish(&v.chain[1]))
-        .await
-        .fails(400, "InvalidEpochChain");
-    d0.call("publishEpochHead", &publish(&v.chain[0]))
-        .await
-        .ok();
+    d0.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d0, &v.chain[1], VECTOR_SEEDS[0]),
+    )
+    .await
+    .fails(400, "InvalidEpochChain");
+    d0.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d0, &v.chain[0], VECTOR_SEEDS[0]),
+    )
+    .await
+    .ok();
     // Skips epoch 1.
-    d1.call("publishEpochHead", &publish(&v.chain[2]))
-        .await
-        .fails(400, "InvalidEpochChain");
-    d0.call("publishEpochHead", &publish(&v.chain[1]))
-        .await
-        .ok();
+    d1.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d1, &v.chain[2], VECTOR_SEEDS[1]),
+    )
+    .await
+    .fails(400, "InvalidEpochChain");
+    d0.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d0, &v.chain[1], VECTOR_SEEDS[0]),
+    )
+    .await
+    .ok();
     // A different epoch 1 (same predecessor) is a fork -> 409 EpochHeadConflict.
-    d0.call("publishEpochHead", &publish(&v.fork))
-        .await
-        .fails(409, "EpochHeadConflict");
+    d0.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d0, &v.fork, VECTOR_FORK_SEED),
+    )
+    .await
+    .fails(409, "EpochHeadConflict");
 }
 
 /// Re-attest `epoch` after replacing its predecessor link, recomputing the
@@ -387,36 +420,54 @@ async fn head_chain_requires_a_recomputable_self_signed_attested_head() {
     let env = Env::new().await;
     let v = vectors();
     let (d0, _d1) = vector_devices(&env, &v).await;
-    d0.call("publishEpochHead", &publish(&v.chain[0]))
-        .await
-        .ok();
+    d0.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d0, &v.chain[0], VECTOR_SEEDS[0]),
+    )
+    .await
+    .ok();
 
     // Re-headed onto another predecessor: selfSig no longer verifies.
     let wrong_link = relinked(&v.did, &v.chain[1], [0xAB; 32], v.seeds[0]);
-    d0.call("publishEpochHead", &publish(&wrong_link))
-        .await
-        .fails(400, "InvalidRequest");
+    d0.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d0, &wrong_link, VECTOR_SEEDS[0]),
+    )
+    .await
+    .fails(400, "InvalidRequest");
     // A head that does not recompute from its keys.
     let mut tampered = v.chain[1].clone();
     tampered["authPubkey"] = b(&[0x5A; 32]);
-    d0.call("publishEpochHead", &publish(&tampered))
-        .await
-        .fails(400, "InvalidRequest");
+    d0.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d0, &tampered, VECTOR_SEEDS[0]),
+    )
+    .await
+    .fails(400, "InvalidRequest");
     // A forged attestation or self signature.
     let mut forged = v.chain[1].clone();
     forged["attestation"]["sig"] = b(&[0x11; 64]);
-    d0.call("publishEpochHead", &publish(&forged))
-        .await
-        .fails(400, "InvalidRequest");
+    d0.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d0, &forged, VECTOR_SEEDS[0]),
+    )
+    .await
+    .fails(400, "InvalidRequest");
     let mut forged = v.chain[1].clone();
     forged["selfSig"] = v.chain[0]["selfSig"].clone();
-    d0.call("publishEpochHead", &publish(&forged))
-        .await
-        .fails(400, "InvalidRequest");
+    d0.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d0, &forged, VECTOR_SEEDS[0]),
+    )
+    .await
+    .fails(400, "InvalidRequest");
     // A head for another DID (the caller's own DID is always the subject).
     let other = env.account().await;
     other
-        .call("publishEpochHead", &publish(&v.chain[0]))
+        .call(
+            "publishEpochHead",
+            &chain::publish_with_seed(&other, &v.chain[0], VECTOR_SEEDS[0]),
+        )
         .await
         .fails(400, "InvalidRequest");
 }
@@ -427,18 +478,86 @@ async fn prev_sig_must_be_signed_by_the_previous_epochs_key() {
     let alice = env.account().await;
     let (genesis, g) = chain::epoch_public(&alice, 0, [1; 32], None, None);
     alice
-        .call("publishEpochHead", &publish(&genesis))
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &genesis, &g, None),
+        )
         .await
         .ok();
     // Correct head, self signature and attestation, but prevSig by a key
     // that is not epoch 0's.
-    let (bad, _) = chain::epoch_public(&alice, 1, [2; 32], Some(g), Some([9; 32]));
+    let (bad, bad_link) = chain::epoch_public(&alice, 1, [2; 32], Some(g), Some([9; 32]));
     alice
-        .call("publishEpochHead", &publish(&bad))
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &bad, &bad_link, Some(g)),
+        )
         .await
         .fails(400, "InvalidRequest");
-    let (good, _) = chain::epoch_public(&alice, 1, [2; 32], Some(g), None);
-    alice.call("publishEpochHead", &publish(&good)).await.ok();
+    let (good, good_link) = chain::epoch_public(&alice, 1, [2; 32], Some(g), None);
+    alice
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &good, &good_link, Some(g)),
+        )
+        .await
+        .ok();
+}
+
+/// P0 S1: `promotionSig` is enforced UNCONDITIONALLY on every `pending_approval`
+/// chained `publishEpochHead` (no env toggle). Omitting or forging it always fails
+/// `401 NotAuthorized`, while a valid `PARTRIDGE-PROMOTE-V1:` signature promotes
+/// immediately to `status = 'active', verification_tier = 'verified'`.
+#[tokio::test]
+async fn s1_pending_chained_promotion_unconditionally_requires_promotion_sig() {
+    let env = Env::new().await;
+    let alice = env.account().await;
+    let (genesis, g) = chain::epoch_public(&alice, 0, [0xA1; 32], None, None);
+    alice
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &genesis, &g, None),
+        )
+        .await
+        .ok();
+
+    let recovering = env.pending_device_for(&alice.did, random_seed()).await;
+    let (ep1, l1) = chain::epoch_public(&recovering, 1, [0xA2; 32], Some(g), None);
+
+    // 1. Omitting promotionSig fails closed unconditionally (`401 NotAuthorized`).
+    recovering
+        .call("publishEpochHead", &publish_without_sig(&ep1))
+        .await
+        .fails(401, "NotAuthorized");
+
+    // 2. Forged promotionSig fails closed (`401 NotAuthorized`).
+    recovering
+        .call(
+            "publishEpochHead",
+            &json!({ "epoch": ep1, "promotionSig": b(&[0x55; 64]) }),
+        )
+        .await
+        .fails(401, "NotAuthorized");
+
+    // 3. Valid `PARTRIDGE-PROMOTE-V1:` promotionSig signed by epoch 0's signing key promotes immediately.
+    recovering
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&recovering, &ep1, &l1, Some(g)),
+        )
+        .await
+        .ok();
+
+    let (status, tier): (String, String) = sqlx::query_as(
+        "SELECT status, verification_tier FROM chat.devices WHERE user_did = $1 AND device_id = $2",
+    )
+    .bind(&alice.did)
+    .bind(recovering.device_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "active");
+    assert_eq!(tier, "verified");
 }
 
 #[tokio::test]
@@ -446,22 +565,40 @@ async fn head_attestation_must_be_the_callers_own_chat_key() {
     let env = Env::new().await;
     let v = vectors();
     let (d0, d1) = vector_devices(&env, &v).await;
-    for epoch in &v.chain[..2] {
-        d0.call("publishEpochHead", &publish(epoch)).await.ok();
-    }
+    d0.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d0, &v.chain[0], VECTOR_SEEDS[0]),
+    )
+    .await
+    .ok();
+    d0.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d0, &v.chain[1], VECTOR_SEEDS[0]),
+    )
+    .await
+    .ok();
     // Epoch 2 is attested by d1's key: d0 cannot publish it.
-    d0.call("publishEpochHead", &publish(&v.chain[2]))
-        .await
-        .fails(400, "AttestationNotCaller");
+    d0.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d0, &v.chain[2], VECTOR_SEEDS[1]),
+    )
+    .await
+    .fails(400, "AttestationNotCaller");
     // d1 cannot re-publish d0's epoch either.
-    d1.call("publishEpochHead", &publish(&v.chain[1]))
-        .await
-        .fails(400, "AttestationNotCaller");
+    d1.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d1, &v.chain[1], VECTOR_SEEDS[0]),
+    )
+    .await
+    .fails(400, "AttestationNotCaller");
     // Once d1 is revoked it cannot act at all.
     env.revoke(&d1).await;
-    d1.call("publishEpochHead", &publish(&v.chain[2]))
-        .await
-        .fails(401, "DeviceRevoked");
+    d1.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d1, &v.chain[2], VECTOR_SEEDS[1]),
+    )
+    .await
+    .fails(401, "DeviceRevoked");
 }
 
 #[tokio::test]
@@ -473,42 +610,78 @@ async fn a_space_hosted_account_publishes_heads_and_rejects_cross_device_forgeri
 
     // Genesis first, then each number once, chained.
     alice
-        .call("publishEpochHead", &publish(&one))
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &one, &l1, Some(g)),
+        )
         .await
         .fails(400, "InvalidEpochChain");
     alice
-        .call("publishEpochHead", &publish(&genesis))
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &genesis, &g, None),
+        )
         .await
         .ok();
-    let (bad, _) = chain::epoch_public(&alice, 1, [2; 32], Some(g), Some([9; 32]));
+    let (bad, bad_l) = chain::epoch_public(&alice, 1, [2; 32], Some(g), Some([9; 32]));
     alice
-        .call("publishEpochHead", &publish(&bad))
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &bad, &bad_l, Some(g)),
+        )
         .await
         .fails(400, "InvalidRequest");
-    alice.call("publishEpochHead", &publish(&one)).await.ok();
-    // Re-publishing identical bytes is fine; another head for 1 is a fork.
-    alice.call("publishEpochHead", &publish(&one)).await.ok();
-    let (fork, _) = chain::epoch_public(&alice, 1, [3; 32], Some(g), None);
     alice
-        .call("publishEpochHead", &publish(&fork))
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &one, &l1, Some(g)),
+        )
+        .await
+        .ok();
+    // Re-publishing identical bytes is fine; another head for 1 is a fork.
+    alice
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &one, &l1, Some(g)),
+        )
+        .await
+        .ok();
+    let (fork, fork_l) = chain::epoch_public(&alice, 1, [3; 32], Some(g), None);
+    alice
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &fork, &fork_l, Some(g)),
+        )
         .await
         .fails(409, "EpochHeadConflict");
 
     // Another chat device of the DID cannot publish a head attested by
     // alice's key, nor publish without epoch 1's signing key (`prevSig`).
     let other = env.device_for(&alice.did, random_seed()).await;
-    let (two, _) = chain::epoch_public(&alice, 2, [4; 32], Some(l1), None);
+    let (two, l2) = chain::epoch_public(&alice, 2, [4; 32], Some(l1), None);
     other
-        .call("publishEpochHead", &publish(&two))
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&other, &two, &l2, Some(l1)),
+        )
         .await
         .fails(400, "AttestationNotCaller");
-    let (rogue_two, _) = chain::epoch_public(&other, 2, [5; 32], Some(l1), Some([8; 32]));
+    let (rogue_two, rogue_l2) = chain::epoch_public(&other, 2, [5; 32], Some(l1), Some([8; 32]));
     other
-        .call("publishEpochHead", &publish(&rogue_two))
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&other, &rogue_two, &rogue_l2, Some(l1)),
+        )
         .await
         .fails(400, "InvalidRequest");
 
-    alice.call("publishEpochHead", &publish(&two)).await.ok();
+    alice
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &two, &l2, Some(l1)),
+        )
+        .await
+        .ok();
     let latest = other
         .query("getEpochHead", &[("did", alice.did.clone())])
         .await;
@@ -519,9 +692,12 @@ async fn a_space_hosted_account_publishes_heads_and_rejects_cross_device_forgeri
 async fn a_space_hosted_account_deletes_its_data_and_advances_floor() {
     let env = Env::new().await;
     let alice = env.account().await;
-    let (genesis, _) = chain::epoch_public(&alice, 0, [1; 32], None, None);
+    let (genesis, g) = chain::epoch_public(&alice, 0, [1; 32], None, None);
     alice
-        .call("publishEpochHead", &publish(&genesis))
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &genesis, &g, None),
+        )
         .await
         .ok();
 
@@ -533,12 +709,18 @@ async fn a_space_hosted_account_deletes_its_data_and_advances_floor() {
         .fails(404, "EpochNotFound");
     // Epoch 0 cannot be reused after purge; restarting at floor + 1 succeeds.
     alice
-        .call("publishEpochHead", &publish(&genesis))
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &genesis, &g, None),
+        )
         .await
         .fails(400, "InvalidEpochChain");
-    let (restarted, _) = chain::epoch_public(&alice, 1, [9; 32], None, None);
+    let (restarted, r_link) = chain::epoch_public(&alice, 1, [9; 32], None, None);
     alice
-        .call("publishEpochHead", &publish(&restarted))
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &restarted, &r_link, None),
+        )
         .await
         .ok();
 }
@@ -547,30 +729,54 @@ async fn a_space_hosted_account_deletes_its_data_and_advances_floor() {
 // Device views
 // ---------------------------------------------------------------------------
 
+/// P0 S3: `getChatDeviceKeys` filters `AND d.status = 'active'` (excluding
+/// `pending_approval` and `revoked` devices) and returns UUIDv4 `deviceId`,
+/// `status`, and `verificationTier` alongside `keyId`.
 #[tokio::test]
-async fn chat_device_keys_include_revoked_keys_with_their_time() {
+async fn chat_device_keys_exclude_pending_and_revoked_and_return_device_id() {
     let env = Env::new().await;
     let alice = env.account().await;
-    let second = env.device_for(&alice.did, random_seed()).await;
-    env.revoke(&second).await;
+    let second_active = env.device_for(&alice.did, random_seed()).await;
+    let pending_ghost = env.pending_device_for(&alice.did, random_seed()).await;
+    let revoked = env.device_for(&alice.did, random_seed()).await;
+    env.revoke(&revoked).await;
     let reader = env.account().await;
 
     let reply = reader
         .query("getChatDeviceKeys", &[("did", alice.did.clone())])
         .await;
     let items = reply.ok()["items"].as_array().unwrap().clone();
-    assert_eq!(items.len(), 2);
+    assert_eq!(
+        items.len(),
+        2,
+        "only active devices (alice + second_active) must be returned; pending_approval and revoked excluded"
+    );
     let find = |key: [u8; 32]| {
         items
             .iter()
             .find(|i| unb(&i["signingPublicKey"]) == key)
-            .unwrap()
-            .clone()
+            .cloned()
     };
-    assert!(find(alice.chat_pub()).get("revokedAt").is_none());
-    assert!(find(second.chat_pub())["revokedAt"].as_str().is_some());
+    let alice_item = find(alice.chat_pub()).expect("alice active device present");
+    assert_eq!(alice_item["deviceId"], alice.device_id.to_string());
+    assert_eq!(alice_item["status"], "active");
+    assert_eq!(alice_item["verificationTier"], "verified");
+    assert!(alice_item.get("revokedAt").is_none());
 
-    // Paging.
+    let second_item = find(second_active.chat_pub()).expect("second active device present");
+    assert_eq!(second_item["deviceId"], second_active.device_id.to_string());
+    assert_eq!(second_item["status"], "active");
+
+    assert!(
+        find(pending_ghost.chat_pub()).is_none(),
+        "S3: pending_approval device key must never leak from getChatDeviceKeys"
+    );
+    assert!(
+        find(revoked.chat_pub()).is_none(),
+        "S3: revoked device must be excluded by AND d.status = 'active'"
+    );
+
+    // Paging across the two active devices.
     let page = reader
         .query(
             "getChatDeviceKeys",
@@ -874,7 +1080,7 @@ async fn member_devices_use_the_pinned_two_home_sequencer_without_mirror_fallbac
     let peer_mode = Arc::new(AtomicU8::new(0));
     let peer_calls = Arc::new(AtomicUsize::new(0));
     let fake_router = Router::new().route(
-        "/xrpc/blue.catbird.mlsDS.getLabyrinthDirectory",
+        "/xrpc/blue.catbird.mlsDS.getPartridgeDirectory",
         post({
             let peer_mode = Arc::clone(&peer_mode);
             let peer_calls = Arc::clone(&peer_calls);
@@ -969,9 +1175,21 @@ async fn lf01_purge_preserves_epoch_head_high_water_floor() {
     let env = Env::new().await;
     let alice = env.account().await;
     let (e0, link0) = chain::epoch_public(&alice, 0, [0x11; 32], None, None);
-    let (e1, _) = chain::epoch_public(&alice, 1, [0x22; 32], Some(link0), None);
-    alice.call("publishEpochHead", &publish(&e0)).await.ok();
-    alice.call("publishEpochHead", &publish(&e1)).await.ok();
+    let (e1, link1) = chain::epoch_public(&alice, 1, [0x22; 32], Some(link0), None);
+    alice
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &e0, &link0, None),
+        )
+        .await
+        .ok();
+    alice
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &e1, &link1, Some(link0)),
+        )
+        .await
+        .ok();
 
     alice.call("purgeMailbox", &json!({})).await.ok();
     alice
@@ -980,27 +1198,48 @@ async fn lf01_purge_preserves_epoch_head_high_water_floor() {
         .fails(404, "EpochNotFound");
 
     // Re-anchoring at or below prior_max (1), or skipping past prior_max + 1, must fail.
-    let (re0, _) = chain::epoch_public(&alice, 0, [0x33; 32], None, None);
+    let (re0, re0_l) = chain::epoch_public(&alice, 0, [0x33; 32], None, None);
     alice
-        .call("publishEpochHead", &publish(&re0))
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &re0, &re0_l, None),
+        )
         .await
         .fails(400, "InvalidEpochChain");
-    let (re1, _) = chain::epoch_public(&alice, 1, [0x44; 32], None, None);
+    let (re1, re1_l) = chain::epoch_public(&alice, 1, [0x44; 32], None, None);
     alice
-        .call("publishEpochHead", &publish(&re1))
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &re1, &re1_l, None),
+        )
         .await
         .fails(400, "InvalidEpochChain");
-    let (skip3, _) = chain::epoch_public(&alice, 3, [0x55; 32], None, None);
+    let (skip3, skip3_l) = chain::epoch_public(&alice, 3, [0x55; 32], None, None);
     alice
-        .call("publishEpochHead", &publish(&skip3))
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &skip3, &skip3_l, None),
+        )
         .await
         .fails(400, "InvalidEpochChain");
 
     // Post-purge restart at prior_max + 1 (2) succeeds and extends normally to 3.
     let (re2, link2) = chain::epoch_public(&alice, 2, [0x66; 32], None, None);
-    alice.call("publishEpochHead", &publish(&re2)).await.ok();
-    let (e3, _) = chain::epoch_public(&alice, 3, [0x77; 32], Some(link2), None);
-    alice.call("publishEpochHead", &publish(&e3)).await.ok();
+    alice
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &re2, &link2, None),
+        )
+        .await
+        .ok();
+    let (e3, link3) = chain::epoch_public(&alice, 3, [0x77; 32], Some(link2), None);
+    alice
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &e3, &link3, Some(link2)),
+        )
+        .await
+        .ok();
 }
 
 #[tokio::test]

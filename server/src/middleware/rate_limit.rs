@@ -429,7 +429,7 @@ pub async fn rate_limit_middleware(request: Request, next: Next) -> Result<Respo
     // A valid fetch is exempt from the shared pre-auth bucket: another
     // device's wrong fetch tokens must not block this one. Malformed or
     // unauthorized ingress still needs a per-IP cap before expensive auth.
-    if path == "/xrpc/blue.catbird.labyrinth.getRecoveryShare"
+    if path == "/xrpc/blue.catbird.partridge.getRecoveryShare"
         && request.method() == axum::http::Method::POST
     {
         let client_ip = extract_client_ip(&request);

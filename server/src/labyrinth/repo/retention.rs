@@ -1,5 +1,5 @@
 //! Retention for the clean-slate `labyrinth` directory (`purgeMailbox`, `deleteAccountData`,
-//! and 7-day idempotency GC on `labyrinth.operations`).
+//! and 7-day idempotency GC on `partridge.operations`).
 
 use axum::http::StatusCode;
 use chrono::{DateTime, Duration, SecondsFormat, SubsecRound as _, Utc};
@@ -19,26 +19,26 @@ use crate::labyrinth::recovery_tombstones::RecoveryTombstones;
 use crate::labyrinth::repo::recovery_shares;
 use crate::storage::DbPool;
 
-/// Idempotency records in `labyrinth.operations` are kept for 7 days.
+/// Idempotency records in `partridge.operations` are kept for 7 days.
 pub const OPERATION_RETENTION_DAYS: i64 = 7;
 
 const ACCOUNT_DELETED_ENTRY_KIND: &str = "blue.catbird.chat.defs#accountDeletedEntry";
 
-/// `purgeMailbox`: raise `labyrinth.epoch_head_floors` to `MAX(epoch_number)` and delete
-/// `labyrinth.epoch_heads` for `did` so any reset must restart strictly at `floor + 1` (`L-F01`).
+/// `purgeMailbox`: raise `partridge.epoch_head_floors` to `MAX(epoch_number)` and delete
+/// `partridge.epoch_heads` for `did` so any reset must restart strictly at `floor + 1` (`L-F01`).
 ///
 /// Returns the epoch number the account's next head must use: `floor + 1` once any
 /// chain has ever been purged, else `0`. `getEpochHead` answers `EpochNotFound` both
 /// before the first head and after a purge, so this is how a client learns where a
 /// new chain starts. Purging again is a no-op that repeats the same answer.
 pub async fn purge_mailbox(conn: &mut PgConnection, did: &str) -> LabyrinthResult<u64> {
-    super::advisory_lock(conn, &format!("labyrinth.epoch_heads:{did}")).await?;
-    sqlx::query("SELECT labyrinth.purge_mailbox($1)")
+    super::advisory_lock(conn, &format!("partridge.epoch_heads:{did}")).await?;
+    sqlx::query("SELECT partridge.purge_mailbox($1)")
         .bind(did)
         .execute(&mut *conn)
         .await?;
     let floor: Option<i64> = sqlx::query_scalar(
-        "SELECT max_epoch_number FROM labyrinth.epoch_head_floors WHERE did = $1",
+        "SELECT max_epoch_number FROM partridge.epoch_head_floors WHERE did = $1",
     )
     .bind(did)
     .fetch_optional(&mut *conn)
@@ -89,7 +89,7 @@ pub(crate) async fn has_pending_peer_erasure(
 /// or transport-only home, and erase the payload of every `sendMessage` receipt `did`
 /// completed here, purge
 /// push gateway bindings for `did`, and purge the account's epoch-head directory chain
-/// while retaining 7-day `labyrinth.operations` idempotency records. A DS that cannot sign
+/// while retaining 7-day `partridge.operations` idempotency records. A DS that cannot sign
 /// an owed entry or relay refuses the whole deletion (`SignerUnavailable`), as does a C33
 /// pair `c33_peers` did not resolve (`PeerHomeUnavailable`).
 pub async fn purge_account(
@@ -122,7 +122,7 @@ pub async fn purge_account_with_recovery(
         // account identifier or a per-account history in the home ledger.
         let operation_digest = account_erasure_digest(did, &operation);
         let claimed = sqlx::query(
-            "INSERT INTO labyrinth.account_erasure_operations(operation_digest, cutoff)
+            "INSERT INTO partridge.account_erasure_operations(operation_digest, cutoff)
              VALUES ($1,$2) ON CONFLICT DO NOTHING",
         )
         .bind(operation_digest.as_slice())
@@ -164,7 +164,7 @@ async fn purge_new_account_operation(
 ) -> LabyrinthResult<usize> {
     if recovery_journal.is_none() {
         let live: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM labyrinth.recovery_shares \
+            "SELECT EXISTS(SELECT 1 FROM partridge.recovery_shares \
              WHERE owner_did=$1 AND deleted_at IS NULL)",
         )
         .bind(did)
@@ -775,10 +775,10 @@ pub struct GcCounts {
     pub operations: i64,
 }
 
-/// Expire `labyrinth.operations` older than [`OPERATION_RETENTION_DAYS`], up to `batch` rows.
+/// Expire `partridge.operations` older than [`OPERATION_RETENTION_DAYS`], up to `batch` rows.
 pub async fn run_gc(pool: &DbPool, now: DateTime<Utc>, batch: i32) -> LabyrinthResult<GcCounts> {
     let mut tx = pool.begin().await?;
-    let operations: i32 = sqlx::query_scalar("SELECT labyrinth.gc_operations($1, $2)")
+    let operations: i32 = sqlx::query_scalar("SELECT partridge.gc_operations($1, $2)")
         .bind(now - Duration::days(OPERATION_RETENTION_DAYS))
         .bind(batch)
         .fetch_one(&mut *tx)

@@ -352,7 +352,7 @@ impl TerminalCloseAuthority {
 const ACCOUNT_DELETED_ENTRY_TYPE: &str = "blue.catbird.chat.defs#accountDeletedEntry";
 
 /// The endpoint every `actorWrite` names: the deleting device's own `deleteAccountData`.
-pub const DELETE_ACCOUNT_DATA_NSID: &str = "blue.catbird.labyrinth.deleteAccountData";
+pub const DELETE_ACCOUNT_DATA_NSID: &str = "blue.catbird.partridge.deleteAccountData";
 /// Lexicon `accountDeletionActorWrite.writeBody` maximum length.
 pub const ACTOR_WRITE_BODY_MAX_BYTES: usize = 1024;
 /// Lexicon `accountDeletionActorWrite.payloadBytes` maximum length.
@@ -384,7 +384,7 @@ pub struct AccountDeletion {
 
 /// Lexicon `blue.catbird.chat.defs#accountDeletionActorWrite`: the deleting device's
 /// exact `labyrinthWriteBody` bytes and its Ed25519 signature over
-/// `CATBIRD-LABYRINTH-WRITE\0 || writeBody`.
+/// `CATBIRD-PARTRIDGE-WRITE\0 || writeBody`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountDeletionActorWrite {
@@ -527,7 +527,7 @@ impl AccountDeletionEvidence {
             write_body.resize(pad_to, b' ');
         }
         let signature = device_key
-            .sign(&[b"CATBIRD-LABYRINTH-WRITE\0".as_slice(), &write_body].concat())
+            .sign(&[b"CATBIRD-PARTRIDGE-WRITE\0".as_slice(), &write_body].concat())
             .to_bytes()
             .to_vec();
         Self {
@@ -2705,7 +2705,7 @@ mod tests {
         );
         let mut other_endpoint_body: Value =
             serde_json::from_slice(&other_endpoint.actor_write.write_body).unwrap();
-        other_endpoint_body["endpointNsid"] = json!("blue.catbird.labyrinth.purgeMailbox");
+        other_endpoint_body["endpointNsid"] = json!("blue.catbird.partridge.purgeMailbox");
         let other_endpoint_body = serde_json::to_vec(&other_endpoint_body).unwrap();
         for changed in [
             reshaped(&|e| e.actor_write.signature.truncate(63)),

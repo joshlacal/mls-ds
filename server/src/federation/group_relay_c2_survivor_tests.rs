@@ -496,7 +496,7 @@ async fn c2_account_deletion_binds_both_conversation_and_sequencer() {
         conversation_id,
         generation: 0,
         space_uri: format!(
-            "at:space/{sequencer}/blue.catbird.labyrinth.conversation/{conversation_id}-0"
+            "at:space/{sequencer}/blue.catbird.partridge.conversation/{conversation_id}-0"
         ),
         recipient_dids: Vec::new(),
         recipient_devices: Vec::new(),

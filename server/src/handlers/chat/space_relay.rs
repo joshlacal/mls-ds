@@ -264,7 +264,6 @@ async fn relay_read(
         input.query.as_ref().map(|s| s.as_ref()),
         input.credential.as_ref(),
         input.space_audience.as_ref(),
-        input.want_mac.as_ref().map(|s| s.as_ref()),
         input.accept_signature.as_ref().map(|s| s.as_ref()),
         input.signature_input.as_ref(),
         input.signature.as_ref(),
@@ -285,11 +284,10 @@ async fn relay_read(
     resp_headers.insert(
         HeaderName::from_static("access-control-expose-headers"),
         HeaderValue::from_static(
-            "Atproto-Space-Commit, Atproto-Space-Record, Signature-Input, Signature, Atproto-Space-Mac",
+            "Atproto-Space-Commit, Atproto-Space-Record, Signature-Input, Signature",
         ),
     );
     for (name, opt_val) in [
-        ("atproto-space-mac", relayed.space_mac),
         ("atproto-space-commit", relayed.space_commit),
         ("atproto-space-record", relayed.space_record),
         ("signature-input", relayed.signature_input),
@@ -319,7 +317,7 @@ mod tests {
     #[tokio::test]
     async fn authority_denials_keep_their_status_through_the_credential_relay() {
         let authority = "did:web:credential-relay-denial.example";
-        let space = format!("at:space/{authority}/blue.catbird.labyrinth.mailbox/self");
+        let space = format!("at:space/{authority}/blue.catbird.partridge.mailbox/self");
         let pop = p256::SecretKey::from_slice(&[0x31; 32]).unwrap();
         let kid = petrel_spaces::SigningKeyPair::from_p256_bytes(&pop.to_bytes())
             .unwrap()
@@ -371,7 +369,7 @@ mod tests {
     #[tokio::test]
     async fn signed_authority_refusals_cross_the_credential_relay_byte_for_byte() {
         let authority = "did:web:credential-relay-signed-denial.example";
-        let space = format!("at:space/{authority}/blue.catbird.labyrinth.conversation/c-0");
+        let space = format!("at:space/{authority}/blue.catbird.partridge.conversation/c-0");
         let pop = p256::SecretKey::from_slice(&[0x32; 32]).unwrap();
         let kid = petrel_spaces::SigningKeyPair::from_p256_bytes(&pop.to_bytes())
             .unwrap()
@@ -430,7 +428,7 @@ mod tests {
     #[tokio::test]
     async fn upstream_outages_are_retryable_503s_and_upstream_refusals_are_preserved() {
         let target = "did:web:space-relay-outage.example";
-        let space = format!("at:space/{target}/blue.catbird.labyrinth.mailbox/self");
+        let space = format!("at:space/{target}/blue.catbird.partridge.mailbox/self");
         let pop = p256::SecretKey::from_slice(&[0x31; 32]).unwrap();
         let kid = petrel_spaces::SigningKeyPair::from_p256_bytes(&pop.to_bytes())
             .unwrap()
@@ -477,7 +475,6 @@ mod tests {
                 None,
                 "credential",
                 "audience",
-                None,
                 "signature-input",
                 "signature",
             )
@@ -585,7 +582,7 @@ mod tests {
         let valid = json!({
             "actorDeviceId": "018f3f6a-7b2c-4d91-8a5e-0f123456789a",
             "authorityDid": authority,
-            "space": format!("at:space/{authority}/blue.catbird.labyrinth.mailbox/self"),
+            "space": format!("at:space/{authority}/blue.catbird.partridge.mailbox/self"),
             "delegationToken": "delegation.jwt.0123456789",
             "cnfKey": "did:key:zDnaerDaTF5BXEavCrfRZEk316dpbLsfPDZ3WJ5hRTPFU2169",
         });
@@ -594,7 +591,7 @@ mod tests {
         missing_pop_key.as_object_mut().unwrap().remove("cnfKey");
         let mut at_space_scheme = valid;
         at_space_scheme["space"] = json!(format!(
-            "at-space://{authority}/blue.catbird.labyrinth.mailbox/self"
+            "at-space://{authority}/blue.catbird.partridge.mailbox/self"
         ));
         for invalid in [missing_pop_key, at_space_scheme] {
             assert!(serde_json::from_value::<RelaySpaceCredential>(invalid).is_err());

@@ -525,7 +525,7 @@ async fn a_group_mirror_serves_its_stored_deletion_evidence_to_every_member_devi
     assert_eq!(verified, deletion);
 }
 
-const DELETE_ACCOUNT_DATA: &str = "blue.catbird.labyrinth.deleteAccountData";
+const DELETE_ACCOUNT_DATA: &str = "blue.catbird.partridge.deleteAccountData";
 
 /// A service-auth token `device`'s DID signs for `nsid`, issued at `iat` and
 /// valid for `lifetime` seconds.
@@ -590,7 +590,7 @@ impl SignedDeletion {
         }))
         .unwrap();
         let signature = chat_key
-            .sign(&[b"CATBIRD-LABYRINTH-WRITE\0".as_slice(), &write_body].concat())
+            .sign(&[b"CATBIRD-PARTRIDGE-WRITE\0".as_slice(), &write_body].concat())
             .to_bytes()
             .to_vec();
         Self {
@@ -618,18 +618,18 @@ impl SignedDeletion {
             .header("content-type", "application/json")
             .header("authorization", format!("Bearer {token}"))
             .header(
-                "catbird-labyrinth-write",
+                "catbird-partridge-write",
                 URL_SAFE_NO_PAD.encode(&self.write_body),
             )
             .header(
-                "catbird-labyrinth-write-signature",
+                "catbird-partridge-write-signature",
                 URL_SAFE_NO_PAD.encode(&self.signature),
             );
         if let Some(key_proof) = &self.key_proof {
-            request = request.header("catbird-labyrinth-key-proof", key_proof);
+            request = request.header("catbird-partridge-key-proof", key_proof);
         }
         if let Some(revocation_proof) = &self.revocation_proof {
-            request = request.header("catbird-labyrinth-revocation-proof", revocation_proof);
+            request = request.header("catbird-partridge-revocation-proof", revocation_proof);
         }
         request.body(axum::body::Body::from("{}")).unwrap()
     }

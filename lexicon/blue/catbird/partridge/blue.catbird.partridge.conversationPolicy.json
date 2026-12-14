@@ -1,6 +1,6 @@
 {
   "lexicon": 1,
-  "id": "blue.catbird.labyrinth.conversationPolicy",
+  "id": "blue.catbird.partridge.conversationPolicy",
   "defs": {
     "main": {
       "type": "object",
