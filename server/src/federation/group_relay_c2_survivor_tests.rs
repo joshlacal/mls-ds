@@ -403,7 +403,6 @@ async fn c2_remote_home_refusal_keeps_only_declared_identifier_shapes() {
     let request = DeliverGroupEntryRequest {
         conversation_id: Uuid::new_v4(),
         generation: 0,
-        space_uri: "at:space/did:web:relay-source.example.com/x".to_owned(),
         recipient_dids: Vec::new(),
         recipient_devices: Vec::new(),
         entry: json!({}),
@@ -495,9 +494,6 @@ async fn c2_account_deletion_binds_both_conversation_and_sequencer() {
     let request = |conversation_id: Uuid| DeliverGroupEntryRequest {
         conversation_id,
         generation: 0,
-        space_uri: format!(
-            "at:space/{sequencer}/blue.catbird.labyrinth.conversation/{conversation_id}-0"
-        ),
         recipient_dids: Vec::new(),
         recipient_devices: Vec::new(),
         entry: deletion.entry(&authority),

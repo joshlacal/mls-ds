@@ -86,7 +86,9 @@ async fn surviving_enrollment(
     did: &str,
     device: Uuid,
 ) -> Result<(String, i64), RelayFailure> {
-    use crate::federation::space_read_relay::{verify_live_recovered_enrollment, SpaceRelayError};
+    use crate::federation::device_repo_proof::{
+        verify_live_recovered_enrollment, DeviceRepoProofError,
+    };
 
     let (key_id, generation, public_key) = sqlx::query_as::<_, (String, i64, Vec<u8>)>(
         "SELECT k.key_id,d.auth_generation,k.signing_public_key FROM chat.devices d \
@@ -107,7 +109,7 @@ async fn surviving_enrollment(
     verify_live_recovered_enrollment(&resolver(pool), did, &device.to_string(), &key)
         .await
         .map_err(|error| match error {
-            SpaceRelayError::UpstreamUnavailable(_) => RelayFailure::unavailable(error),
+            DeviceRepoProofError::UpstreamUnavailable(_) => RelayFailure::unavailable(error),
             _ => RelayFailure::denied("surviving device lacks a matching current repository proof"),
         })?;
     Ok((key_id, generation))

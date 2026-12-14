@@ -1,3 +1,4 @@
+pub mod account_deletion;
 pub mod ack;
 #[cfg(not(any(test, feature = "test-support", feature = "sim")))]
 pub(crate) mod bootstrap;
@@ -6,6 +7,7 @@ pub mod bootstrap;
 pub mod canonical_relay;
 pub mod commit_submitter;
 pub mod declaration_client;
+pub mod device_repo_proof;
 pub mod envelope;
 pub mod errors;
 pub mod group_fanout;
@@ -18,7 +20,6 @@ pub mod reconciliation;
 pub mod resolver;
 pub mod sequencer;
 pub mod service_auth;
-pub mod space_read_relay;
 pub mod transfer;
 
 pub use ack::*;

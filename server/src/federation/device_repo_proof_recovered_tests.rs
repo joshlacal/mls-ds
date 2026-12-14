@@ -2,6 +2,7 @@ use super::test_car_builder::build_signed_repo_car;
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ed25519_dalek::Signer as _;
+use serde_json::json;
 
 #[test]
 fn recovered_read_requires_exact_enrollment_and_revocation_absence_at_current_head() {
@@ -10,9 +11,7 @@ fn recovered_read_requires_exact_enrollment_and_revocation_absence_at_current_he
     let sibling = "00000000-0000-4000-8000-00000000beef";
     let created = "2026-11-16T00:00:00.000Z";
     let repository = p256::SecretKey::from_slice(&[0x36; 32]).unwrap();
-    let key = crate::space_host::p256_verification_key(&p256::ecdsa::VerifyingKey::from(
-        repository.public_key(),
-    ));
+    let key = p256_verification_key(&p256::ecdsa::VerifyingKey::from(repository.public_key()));
     let actor = ed25519_dalek::SigningKey::from_bytes(&[0x37; 32]);
     let public = actor.verifying_key().to_bytes();
     let device_path = format!("blue.catbird.chat.device/{device}");
@@ -51,7 +50,6 @@ fn recovered_read_requires_exact_enrollment_and_revocation_absence_at_current_he
         verify_current_recovered_device(enrolled, revoked, observed, did, device, &public, &key)
     };
 
-    // The other device's real revocation does not bar this enrollment.
     verify(&live, &live, current).unwrap();
     let own_path = format!("blue.catbird.chat.deviceRevocation/{device}");
     let retired_records = [
@@ -62,7 +60,7 @@ fn recovered_read_requires_exact_enrollment_and_revocation_absence_at_current_he
     let latest = head(&retired);
     assert!(matches!(
         verify(&retired, &retired, latest),
-        Err(SpaceRelayError::DeviceRevoked(_))
+        Err(DeviceRepoProofError::DeviceRevoked(_))
     ));
     for (enrolled, revoked, observed) in [
         (&live, &live, latest),
@@ -71,10 +69,9 @@ fn recovered_read_requires_exact_enrollment_and_revocation_absence_at_current_he
     ] {
         assert!(matches!(
             verify(enrolled, revoked, observed),
-            Err(SpaceRelayError::UpstreamUnavailable(_))
+            Err(DeviceRepoProofError::UpstreamUnavailable(_))
         ));
     }
-    // Both paths must be proven even at the expected head.
     assert!(verify(&live, &[], current).is_err());
     assert!(verify(&[], &live, current).is_err());
     assert!(

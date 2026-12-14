@@ -21,10 +21,7 @@
 //! See `docs/program/decisions/ADR-008-auto-reset-protocol-binding.md` §D1
 //! and the spec referenced above for the rationale.
 
-use crate::{
-    chat_protocol::read_auth as chat_read,
-    labyrinth::{auth as archive_write, read_auth as archive_read},
-};
+use crate::chat_protocol::read_auth as chat_read;
 use http::{header, HeaderName, HeaderValue, Method};
 use std::{
     fmt,
@@ -218,23 +215,11 @@ impl CorsConfig {
                 HeaderName::from_static("idempotency-key"),
                 HeaderName::from_static(chat_read::CHAT_READ_HEADER),
                 HeaderName::from_static(chat_read::CHAT_READ_SIG_HEADER),
-                HeaderName::from_static(archive_read::READ_HEADER),
-                HeaderName::from_static(archive_read::READ_SIGNATURE_HEADER),
-                HeaderName::from_static(archive_write::WRITE_BODY_HEADER),
-                HeaderName::from_static(archive_write::WRITE_SIGNATURE_HEADER),
-                HeaderName::from_static(archive_write::KEY_PROOF_HEADER),
-                HeaderName::from_static(archive_write::REVOCATION_PROOF_HEADER),
             ])
             .expose_headers([
                 header::CONTENT_TYPE,
                 header::RETRY_AFTER,
                 HeaderName::from_static("dpop-nonce"),
-                // relaySpaceRead returns the proofs used to authenticate Space records.
-                HeaderName::from_static("atproto-space-commit"),
-                HeaderName::from_static("atproto-space-record"),
-                HeaderName::from_static("atproto-space-mac"),
-                HeaderName::from_static("signature-input"),
-                HeaderName::from_static("signature"),
             ])
             .max_age(Duration::from_secs(86_400))
     }
@@ -368,8 +353,6 @@ pub fn classify_device_auth_endpoint(nsid: &str) -> Option<DeviceAuthEndpointCla
         | "blue.catbird.chat.getOwnDevices"
         | "blue.catbird.chat.getPendingWelcomes"
         | "blue.catbird.chat.getSubscriptionTicket"
-        | "blue.catbird.chat.relaySpaceCredential"
-        | "blue.catbird.chat.relaySpaceRead"
         | "blue.catbird.chat.subscribeEvents" => Read,
 
         // Canary

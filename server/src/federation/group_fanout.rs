@@ -285,26 +285,6 @@ async fn prepare_fanout(
         return Ok(None);
     }
 
-    let stored_space_uri: Option<String> = sqlx::query_scalar(
-        "SELECT space_uri FROM chat.conversation_spaces \
-          WHERE conversation_id = $1 AND generation = $2",
-    )
-    .bind(convo_id)
-    .bind(generation)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|e| format!("group fanout space lookup failed: {e}"))?;
-    let space_uri = match stored_space_uri {
-        Some(uri) => uri,
-        // `at:space/{sequencer}/blue.catbird.labyrinth.conversation/{convo}-{generation}`
-        None => crate::space_host::conversation_space_ref(
-            &sequencer_did,
-            &format!("{convo_id}-{generation}"),
-        )
-        .map_err(|e| format!("group fanout space URI invalid: {e}"))?
-        .to_string(),
-    };
-
     let targets = by_ds
         .into_iter()
         .map(|(remote_home_did, (dids, devices))| RemoteHomeTarget {
@@ -312,7 +292,6 @@ async fn prepare_fanout(
             request: DeliverGroupEntryRequest {
                 conversation_id: convo_id,
                 generation,
-                space_uri: space_uri.clone(),
                 recipient_dids: dids.into_iter().collect(),
                 recipient_devices: devices,
                 entry: entry.clone(),

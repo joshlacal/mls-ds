@@ -1,7 +1,7 @@
-//! Clean-slate two-server federation & ATProto Spaces loopback server fixture (`G3`, `G4`, `G6`, `Gate 10`).
+//! Clean-slate two-server federation loopback server fixture (`G3`, `G4`, `G6`, `Gate 10`).
 //!
 //! Boots a real `catbird-server` HTTP stack (`chat_router` + `group_relay_router` +
-//! `space_host_router` + `labyrinth_router` + `/.well-known/did.json`) over a freshly
+//! `/.well-known/did.json`) over a freshly
 //! migrated PostgreSQL database (`clean_slate_fed_<32 lowercase hex>`), supporting both
 //! `did:web` (`ds-a`) and `did:plc` (`ds-b`) identities without requiring a Docker daemon.
 
@@ -34,35 +34,23 @@ use catbird_server::{
         },
     },
     federation::{
+        account_deletion::delete_account_data_with_conversations,
         canonical_relay::check_pair_owner_fence,
         group_relay::{group_relay_router, GroupRelayState},
         outbound::OutboundClient,
         receipt::I13ReceiptSigner,
-        space_read_relay::register_test_space_relay_target,
         DsResolver, ServiceAuthClient,
     },
     handlers::{
         chat::{chat_router, ChatRuntime},
         ds::{get_convo_digest, get_convo_events, health_check},
-        labyrinth::labyrinth_router,
     },
     identity::did_doc::{
         build_direct_request_receipt_did_document, build_service_did_document,
         did_web_document_path,
     },
-    labyrinth::{
-        recovery_crypto::RecoveryCrypto, recovery_tombstones::RecoveryTombstones,
-        repo::retention::delete_account_data_with_conversations,
-    },
     push_gateway::{client::PushGatewayClient, ssrf::register_test_gateway_override},
     realtime::SseState,
-    space_host::{
-        revocation_fanout::{
-            fan_out_space_deleted_for_conversation,
-            revoke_inactive_space_credentials_for_conversation,
-        },
-        space_host_router, SpaceHostConfig, SpaceHostRuntime,
-    },
     storage::DbPool,
 };
 use chrono::Utc;
@@ -102,7 +90,6 @@ struct CleanSlateServerState {
     resolver: Arc<DsResolver>,
     outbound: Arc<OutboundClient>,
     service_auth: Option<Arc<ServiceAuthClient>>,
-    space_host: Arc<SpaceHostRuntime>,
     service_did: String,
     signing_key: P256SigningKey,
     receipt_key: P256SigningKey,
@@ -230,11 +217,6 @@ async fn admin_register_did(
         .await;
     }
 
-    state
-        .space_host
-        .register_test_did_endpoint(&input.did, &vk, &input.endpoint_url);
-    register_test_space_relay_target(&input.did, &input.endpoint_url);
-
     (StatusCode::OK, Json(json!({ "registered": true })))
 }
 
@@ -347,29 +329,7 @@ async fn admin_seed_group_fixture(
         }
     }
 
-    let default_space_uri = format!(
-        "at:space/{}/blue.catbird.labyrinth.conversation/{}-0",
-        state.service_did, fixture.conversation_id
-    );
-    let _ = sqlx::query(
-        "INSERT INTO chat.conversation_spaces ( \
-             conversation_id, generation, space_uri, authority_did, created_at \
-         ) VALUES ($1, 0, $2, $3, clock_timestamp()) \
-         ON CONFLICT (conversation_id, generation) DO NOTHING",
-    )
-    .bind(fixture.conversation_id)
-    .bind(&default_space_uri)
-    .bind(&state.service_did)
-    .execute(&state.pool)
-    .await;
-
-    let space_uri: String = sqlx::query_scalar(
-        "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
-    )
-    .bind(fixture.conversation_id)
-    .fetch_one(&state.pool)
-    .await
-    .unwrap_or(default_space_uri);
+    let space_uri = String::new();
 
     (
         StatusCode::OK,
@@ -438,20 +398,11 @@ async fn admin_remove_member_d3(
         );
     }
 
-    // M-F04: Post-commit fan-out of notifyCredentialRevoked to ALL writers' PDSes!
-    let notified = revoke_inactive_space_credentials_for_conversation(
-        &state.space_host,
-        input.conversation_id,
-        0,
-    )
-    .await
-    .unwrap_or(0);
-
     (
         StatusCode::OK,
         Json(json!({
             "removed": true,
-            "notifiedWriterHosts": notified
+            "notifiedWriterHosts": 0
         })),
     )
 }
@@ -1289,16 +1240,9 @@ async fn admin_voluntary_leave(
         );
     }
 
-    let notified = revoke_inactive_space_credentials_for_conversation(
-        &state.space_host,
-        input.conversation_id,
-        0,
-    )
-    .await
-    .unwrap_or(0);
     (
         StatusCode::OK,
-        Json(json!({ "left": true, "notifiedWriterHosts": notified })),
+        Json(json!({ "left": true, "notifiedWriterHosts": 0 })),
     )
 }
 
@@ -1823,11 +1767,7 @@ async fn admin_close_and_wipe_conversation(
         true
     };
 
-    // Fan out notifySpaceDeleted to every writer's PDS before operational rows are wiped!
-    let notified =
-        fan_out_space_deleted_for_conversation(&state.space_host, input.conversation_id, 0)
-            .await
-            .unwrap_or(0);
+    let notified = 0usize;
 
     // Transition active conversation to `superseded` (satisfying `conversations_close_shape_check`)
     // and execute `chat.wipe_closed_conversation_operational_rows` atomically!
@@ -2164,22 +2104,6 @@ async fn run_fixture() -> Result<()> {
         .map_err(anyhow::Error::msg)?
         .with_resolver(resolver.clone())
         .with_i13_receipt_signer(i13_signer.clone());
-    if let Some(crypto) = RecoveryCrypto::from_env().map_err(anyhow::Error::msg)? {
-        let journal_path = std::env::var("LABYRINTH_RECOVERY_SHARE_TOMBSTONE_FILE")?;
-        // New fixture databases get a new journal. An explicit restart must
-        // retain the original independently mounted journal and KEK.
-        let journal = if std::env::var("CLEAN_SLATE_RESUME").as_deref() == Ok("1") {
-            RecoveryTombstones::open_existing(journal_path, crypto.journal_key())
-        } else {
-            RecoveryTombstones::provision_new(journal_path, crypto.journal_key())
-        }
-        .map_err(anyhow::Error::msg)?;
-        journal
-            .replay(&pool)
-            .await
-            .map_err(|e| anyhow::anyhow!("journal replay: {e}"))?;
-        runtime_builder = runtime_builder.with_recovery_shares(Arc::new(crypto), Arc::new(journal));
-    }
     if let Some(ref sa) = service_auth {
         let submitter = Arc::new(
             catbird_server::federation::commit_submitter::RemoteCommitSubmitter::new(
@@ -2196,11 +2120,6 @@ async fn run_fixture() -> Result<()> {
         .validate_protocol_fence(&pool)
         .await
         .map_err(anyhow::Error::msg)?;
-
-    let space_host = Arc::new(SpaceHostRuntime::new(
-        pool.clone(),
-        SpaceHostConfig::new(service_did.clone(), signing_key.clone()),
-    ));
 
     let did_doc = build_service_did_document(
         &service_did,
@@ -2278,7 +2197,6 @@ async fn run_fixture() -> Result<()> {
         resolver,
         outbound,
         service_auth,
-        space_host: space_host.clone(),
         service_did: service_did.clone(),
         signing_key,
         receipt_key,
@@ -2339,9 +2257,7 @@ async fn run_fixture() -> Result<()> {
     let app = Router::new()
         .route("/health", get(|| async { Json(json!({ "ok": true })) }))
         .merge(well_known_router)
-        .merge(chat_router::<CleanSlateServerState>().with_state(state.clone()))
-        .merge(labyrinth_router::<CleanSlateServerState>().with_state(state))
-        .merge(space_host_router(space_host))
+        .merge(chat_router::<CleanSlateServerState>().with_state(state))
         .merge(group_relay)
         .merge(reconciliation_router)
         .merge(admin_router);

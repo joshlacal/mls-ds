@@ -101,11 +101,11 @@ async fn c33_published_direct_request_expiry_supersedes_conversation_and_unblock
 }
 
 #[tokio::test]
-async fn conversation_spaces_registered_on_creation_with_active_vs_historical_roster_queries() {
+async fn creation_populates_active_participant_roster_without_space_tables() {
     let _env_guard = ENV_LOCK.lock().await;
-    let authority_did = "did:web:ds-space.selfhost.example.com";
+    let authority_did = "did:web:ds-roster.selfhost.example.com";
     std::env::set_var("SERVICE_DID", authority_did);
-    std::env::set_var("SELF_ENDPOINT", "https://ds-space.selfhost.example.com");
+    std::env::set_var("SELF_ENDPOINT", "https://ds-roster.selfhost.example.com");
 
     let db = common::fresh_db::fresh_fully_migrated_db("chat_space_roster_").await;
     let pool = db.connect(4).await;
@@ -114,24 +114,6 @@ async fn conversation_spaces_registered_on_creation_with_active_vs_historical_ro
     let fixture = seed_clean_slate_application_fixture(&pool, false, authority_did, None)
         .await
         .expect("seed group conversation");
-
-    let (space_uri, recorded_authority): (String, String) = sqlx::query_as(
-        "SELECT space_uri, authority_did FROM chat.conversation_spaces \
-         WHERE conversation_id = $1 AND generation = 0",
-    )
-    .bind(fixture.conversation_id)
-    .fetch_one(&pool)
-    .await
-    .expect("conversation_spaces row created on conversation creation");
-
-    assert_eq!(recorded_authority, authority_did);
-    assert_eq!(
-        space_uri,
-        format!(
-            "at:space/{authority_did}/blue.catbird.labyrinth.conversation/{}-0",
-            fixture.conversation_id
-        )
-    );
 
     let active_writers: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT p.user_did FROM chat.participants p \

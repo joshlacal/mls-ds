@@ -2705,8 +2705,8 @@ pub(crate) async fn test_record_completed_idempotency(
 /// enrollments, revocations and promotions of this account are serialized.
 /// A principal with no earlier local device keeps the first-device rule
 /// (active). Otherwise the hold applies when anything exists that it protects:
-/// a non-revoked active local device, a Labyrinth epoch head or head floor, or
-/// a current local or remote conversation membership.
+/// a non-revoked active local device, or a current local or remote conversation
+/// membership.
 async fn enrollment_requires_pending_hold(
     transaction: &mut Transaction<'_, Postgres>,
     subject: &str,
@@ -2721,12 +2721,6 @@ async fn enrollment_requires_pending_hold(
                      SELECT 1 FROM chat.devices \
                       WHERE user_did = $1 AND status = 'active' AND revoked_at IS NULL \
                         AND device_origin = 'local' \
-                 ) \
-                 OR EXISTS (SELECT 1 FROM labyrinth.epoch_heads WHERE did = $1) \
-                 OR EXISTS (SELECT 1 FROM labyrinth.epoch_head_floors WHERE did = $1) \
-                 OR EXISTS ( \
-                     SELECT 1 FROM labyrinth.recovery_shares \
-                      WHERE owner_did = $1 AND deleted_at IS NULL \
                  ) \
                  OR EXISTS ( \
                      SELECT 1 FROM chat.participants \

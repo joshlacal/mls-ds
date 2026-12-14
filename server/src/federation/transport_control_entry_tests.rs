@@ -11,12 +11,12 @@ use super::*;
 use crate::{
     chat_protocol::{repository::delivery, test_support::CleanSlateApplicationFixture},
     common::{fresh_db::DisposableDatabase, http_acceptance as http},
+    federation::account_deletion::purge_account,
     federation::{
         canonical_relay::{coordinator_handle_message, DeliverMessageEntryInput},
         queue::{claim_due_heads, mark_item_delivered},
         receipt::AccountDeletion,
     },
-    labyrinth::repo::retention::purge_account,
 };
 
 const CONTROL_PREFIX: &str = "transport-control-";
@@ -307,7 +307,7 @@ impl Pair {
             entry_id,
             deleted_at,
             evidence: Some(
-                crate::federation::space_read_relay::test_car_builder::deletion_evidence(
+                crate::federation::device_repo_proof::test_car_builder::deletion_evidence(
                     deleted_did,
                     uuid::uuid!("00000000-0000-4000-8000-000000000001"),
                     *entry_id.as_bytes(),
@@ -1598,7 +1598,7 @@ async fn survivor_metadata_never_resolves_or_queues_to_a_deleted_peer() {
     scope_ds_clock(p.clock.clone(), async {
         let sequenced = scope_sim_ds(
             Arc::clone(&p.seq_hooks),
-            crate::labyrinth::repo::retention::delete_account_data_with_fixture_authority(
+            crate::federation::account_deletion::delete_account_data_with_fixture_authority(
                 &p.seq_pool,
                 p.deleted(),
                 current_utc(),
@@ -1878,7 +1878,7 @@ async fn a_c33_coordinator_delivers_its_own_partys_deletion_to_the_peers_home() 
         // was not resolved before the transaction, the deletion commits nothing.
         let unsigned = scope_sim_ds(
             Arc::clone(&p.seq_hooks),
-            crate::labyrinth::repo::retention::delete_account_data_with_fixture_authority(
+            crate::federation::account_deletion::delete_account_data_with_fixture_authority(
                 &p.seq_pool,
                 &deleted,
                 at,
@@ -1916,7 +1916,7 @@ async fn a_c33_coordinator_delivers_its_own_partys_deletion_to_the_peers_home() 
         assert_eq!(
             scope_sim_ds(
                 Arc::clone(&p.seq_hooks),
-                crate::labyrinth::repo::retention::delete_account_data_with_fixture_authority(
+                crate::federation::account_deletion::delete_account_data_with_fixture_authority(
                     &p.seq_pool,
                     &deleted,
                     at,
@@ -1979,7 +1979,7 @@ async fn a_c33_coordinator_delivers_its_own_partys_deletion_to_the_peers_home() 
                 entry_id,
                 deleted_at: at,
                 evidence: Some(
-                    crate::federation::space_read_relay::test_car_builder::local_deletion_evidence(
+                    crate::federation::device_repo_proof::test_car_builder::local_deletion_evidence(
                         &deleted, at
                     )
                 ),
@@ -2229,7 +2229,7 @@ async fn a_c33_deletion_carries_the_devices_signed_write_and_key_proof_to_the_pe
     let deleted = p.deleted().to_owned();
     scope_ds_clock(p.clock.clone(), async {
         let at = current_utc();
-        let evidence = crate::federation::space_read_relay::test_car_builder::deletion_evidence(
+        let evidence = crate::federation::device_repo_proof::test_car_builder::deletion_evidence(
             &deleted,
             p.fixture.sender_device_id,
             [0xC3; 16],
@@ -2239,7 +2239,7 @@ async fn a_c33_deletion_carries_the_devices_signed_write_and_key_proof_to_the_pe
             assert!(
                 scope_sim_ds(
                     Arc::clone(&p.seq_hooks),
-                    crate::labyrinth::repo::retention::delete_account_data_with_evidence(
+                    crate::federation::account_deletion::delete_account_data_with_evidence(
                         &p.seq_pool,
                         &deleted,
                         at,

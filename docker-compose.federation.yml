@@ -46,7 +46,6 @@ x-ds-build: &ds-build
   additional_contexts:
     petrel: ../Petrel/rust
     petrel-catbird: ../PetrelCatbird/rust/petrel-catbird
-    labyrinth-protocol: ../labyrinth/labyrinth-protocol
 
 x-ds-environment: &ds-environment
   APP_ENV: test
@@ -57,7 +56,6 @@ x-ds-environment: &ds-environment
   CHAT_CUTOVER_ENABLED: "true"
   CHAT_CURSOR_KEY_ID: ERERERERERERERERERERERERERERERERERERERERERE
   CHAT_CURSOR_SEALING_SECRET: IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI
-  LABYRINTH_ENABLED: "true"
   FEDERATION_ENABLED: "true"
   FEDERATION_MODE: allowlist
   FEDERATION_ALLOW_INSECURE_HTTP: "true"

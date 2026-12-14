@@ -1308,16 +1308,6 @@ async fn seed_published_direct_request(
     .await
     .map_err(|e| format!("insert c33 generation: {e}"))?;
 
-    super::repository::transition::register_conversation_space_if_migrated(
-        &mut *tx,
-        conversation_id,
-        0,
-        created_at,
-        crate::identity::service_did_base_opt().as_deref(),
-    )
-    .await
-    .map_err(|e| format!("register c33 space: {e}"))?;
-
     sqlx::query(
         "INSERT INTO chat.generation_states( \
              conversation_id, generation, state_version, group_id, epoch, group_context_hash, \

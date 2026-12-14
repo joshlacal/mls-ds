@@ -2309,7 +2309,7 @@ async fn get_convo_events_keeps_serving_a_group_after_an_account_deletion() {
                 .all(|event| event["sequencerReceipt"].is_object())
     );
 
-    catbird_server::labyrinth::repo::retention::delete_account_data_with_conversations(
+    catbird_server::federation::account_deletion::delete_account_data_with_conversations(
         &pool,
         &fixture.sender_did,
         Utc::now(),

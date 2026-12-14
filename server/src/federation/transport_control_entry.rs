@@ -545,7 +545,7 @@ pub(crate) async fn accept_transport_control_entry(
             )
             .await?;
             if signed_at - deletion.deleted_at
-                > chrono::Duration::seconds(crate::labyrinth::auth::WRITE_SKEW_SECONDS)
+                > chrono::Duration::seconds(crate::federation::receipt::WRITE_SKEW_SECONDS)
             {
                 return Err(denied("device deletion postdates sequencer entry"));
             }
@@ -701,7 +701,7 @@ async fn prune_deleted_account_payloads(
     // The peer only removes entries within both the signed time and ordered entry boundary.
     let cutoff = deletion
         .deleted_at
-        .min(signed_at + chrono::Duration::seconds(crate::labyrinth::auth::WRITE_SKEW_SECONDS));
+        .min(signed_at + chrono::Duration::seconds(crate::federation::receipt::WRITE_SKEW_SECONDS));
     if !super::account_deletion_relay::claim_deletion_operation(
         tx,
         deletion.conversation_id,

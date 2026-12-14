@@ -70,7 +70,6 @@ petrel-crypto = { path = "../../Petrel/rust/petrel-crypto" }
 petrel-lexicon = { path = "../../Petrel/rust/petrel-lexicon" }
 petrel-spaces = { path = "../../Petrel/rust/petrel-spaces" }
 petrel-catbird = { path = "../../PetrelCatbird/rust/petrel-catbird" }
-labyrinth-protocol = { path = "../../labyrinth/labyrinth-protocol" }
 serde_html_form = "0.4"
 bytes = "1"
 
@@ -158,6 +157,11 @@ path = "tests/chat_protocol_device_handlers.rs"
 required-features = ["test-support"]
 
 [[test]]
+name = "chat_protocol_invite_links"
+path = "tests/chat_protocol_invite_links.rs"
+required-features = ["test-support"]
+
+[[test]]
 name = "chat_protocol_wire"
 path = "tests/chat_protocol_wire.rs"
 required-features = ["test-support"]
@@ -213,21 +217,6 @@ name = "chat_protocol_generated_transition_migration"
 path = "tests/chat_protocol_generated_transition_migration.rs"
 
 [[test]]
-name = "labyrinth_directory"
-path = "tests/labyrinth_directory.rs"
-required-features = ["test-support"]
-
-[[test]]
-name = "labyrinth_retention"
-path = "tests/labyrinth_retention.rs"
-required-features = ["test-support"]
-
-[[test]]
-name = "labyrinth_recovery_shares"
-path = "tests/labyrinth_recovery_shares.rs"
-required-features = ["test-support"]
-
-[[test]]
 name = "entry_payload_pruning_and_contiguity"
 path = "tests/entry_payload_pruning_and_contiguity.rs"
 required-features = ["test-support"]
@@ -240,11 +229,6 @@ required-features = ["test-support"]
 [[test]]
 name = "gate8_security_suite"
 path = "tests/gate8_security_suite.rs"
-required-features = ["test-support"]
-
-[[test]]
-name = "space_host_and_revocation"
-path = "tests/space_host_and_revocation.rs"
 required-features = ["test-support"]
 
 [[test]]

@@ -14,9 +14,9 @@ use super::*;
 use chrono::SecondsFormat;
 use sha2::{Digest, Sha256};
 
-use crate::federation::receipt::AccountDeletionEvidence;
+use crate::federation::account_deletion;
+use crate::federation::receipt::{AccountDeletionEvidence, WriteBodyWire, WRITE_SKEW_SECONDS};
 use crate::federation::resolver::{build_resolver_http_client, DsResolver};
-use crate::labyrinth::repo::retention;
 
 pub(crate) const RELAY_ACCOUNT_DELETION_NSID: &str = "blue.catbird.mlsDS.relayAccountDeletion";
 const SIGNING_DOMAIN: &[u8] = b"CATBIRD-MLSDS-ACCOUNT-DELETION-RELAY-V1\0";
@@ -219,16 +219,18 @@ pub(super) async fn verify_user_deletion(
             }
         })?
         .ok_or_else(|| denied("missing account repository key"))?;
-    crate::federation::space_read_relay::verify_peer_deletion_evidence(
+    crate::federation::device_repo_proof::verify_peer_deletion_evidence(
         resolver, did, evidence, &key,
     )
     .await
     .map_err(deletion_proof_error)
 }
 
-fn deletion_proof_error(error: crate::federation::space_read_relay::SpaceRelayError) -> Response {
+fn deletion_proof_error(
+    error: crate::federation::device_repo_proof::DeviceRepoProofError,
+) -> Response {
     match error {
-        crate::federation::space_read_relay::SpaceRelayError::UpstreamUnavailable(_) => {
+        crate::federation::device_repo_proof::DeviceRepoProofError::UpstreamUnavailable(_) => {
             unavailable(error)
         }
         _ => denied("device deletion authority did not verify"),
@@ -292,8 +294,7 @@ pub(crate) async fn accept_account_deletion_relay(
             .check_shape()
             .and_then(|()| evidence.signed_at())
             .map_err(|error| invalid(&error))?;
-        if (signed_at - deleted_at).num_seconds().abs() > crate::labyrinth::auth::WRITE_SKEW_SECONDS
-        {
+        if (signed_at - deleted_at).num_seconds().abs() > WRITE_SKEW_SECONDS {
             return Err(invalid(
                 "actorWrite was not signed within the deletion's write window",
             ));
@@ -357,9 +358,8 @@ pub(crate) async fn accept_account_deletion_relay(
             .key_proof
             .as_deref()
             .ok_or_else(|| denied("missing deleting device key proof"))?;
-        let write: crate::labyrinth::auth::WriteBodyWire =
-            serde_json::from_slice(&evidence.actor_write.write_body)
-                .map_err(|_| denied("malformed deleting device write"))?;
+        let write: WriteBodyWire = serde_json::from_slice(&evidence.actor_write.write_body)
+            .map_err(|_| denied("malformed deleting device write"))?;
         let repository_key = resolver
             .resolve_did_to_atproto_key(&relay.deleted_did)
             .await
@@ -371,7 +371,7 @@ pub(crate) async fn accept_account_deletion_relay(
                 }
             })?
             .ok_or_else(|| denied("missing account repository key"))?;
-        let verified_car = crate::federation::space_read_relay::reanchor_device_key_car(
+        let verified_car = crate::federation::device_repo_proof::reanchor_device_key_car(
             &resolver,
             key_car,
             &relay.deleted_did,
@@ -380,7 +380,7 @@ pub(crate) async fn accept_account_deletion_relay(
         )
         .await
         .map_err(deletion_proof_error)?;
-        let (device_key, _) = crate::federation::space_read_relay::chat_device_key_and_creation(
+        let (device_key, _) = crate::federation::device_repo_proof::chat_device_key_and_creation(
             &verified_car,
             &relay.deleted_did,
             &write.actor_device_id,
@@ -388,7 +388,7 @@ pub(crate) async fn accept_account_deletion_relay(
         )
         .map_err(|_| denied("invalid deleting device proof"))?;
         evidence.revocation_proof = Some(
-            crate::federation::space_read_relay::fetch_chat_device_revocation_proof(
+            crate::federation::device_repo_proof::fetch_chat_device_revocation_proof(
                 &resolver,
                 &relay.deleted_did,
                 &write.actor_device_id,
@@ -398,7 +398,7 @@ pub(crate) async fn accept_account_deletion_relay(
             )
             .await
             .map_err(|error| match error {
-                crate::federation::space_read_relay::SpaceRelayError::DeviceRevoked(_) => {
+                crate::federation::device_repo_proof::DeviceRepoProofError::DeviceRevoked(_) => {
                     denied("device revocation rejected deletion")
                 }
                 _ => unavailable(error),
@@ -406,8 +406,7 @@ pub(crate) async fn accept_account_deletion_relay(
         );
     }
     let signed_at = verify_user_deletion(&resolver, &relay.deleted_did, Some(evidence)).await?;
-    let cutoff = deleted_at
-        .min(signed_at + chrono::Duration::seconds(crate::labyrinth::auth::WRITE_SKEW_SECONDS));
+    let cutoff = deleted_at.min(signed_at + chrono::Duration::seconds(WRITE_SKEW_SECONDS));
     let now = crate::sim_hooks::current_utc();
     let mut tx = state.pool.begin().await.map_err(storage)?;
     let before_seq: Option<i64> = sqlx::query_scalar(
@@ -440,7 +439,7 @@ pub(crate) async fn accept_account_deletion_relay(
         return Ok(json!({"accepted": true, "sequenced": false, "prunedCount": 0}));
     }
     // A deletion this sequencer cannot sign answers 503, so the home's relay retries.
-    let sequenced = retention::sequence_account_deleted_entry(
+    let sequenced = account_deletion::sequence_account_deleted_entry(
         &mut tx,
         relay.conversation_id,
         &relay.deleted_did,
@@ -452,7 +451,7 @@ pub(crate) async fn accept_account_deletion_relay(
     .await
     .map_err(|error| s2s_err(error.status(), error.name(), error.message()))?
     .is_some();
-    let pruned = retention::prune_account_ciphertext_before(
+    let pruned = account_deletion::prune_account_ciphertext_before(
         &mut tx,
         relay.conversation_id,
         &relay.deleted_did,

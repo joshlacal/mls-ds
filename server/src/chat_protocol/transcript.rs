@@ -1983,7 +1983,7 @@ pub(crate) fn verify_original_sender_archive_attestation(
     let signature: [u8; 64] = signature
         .try_into()
         .map_err(|_| AuthPrimitiveError::invalid("original sender archive signature length"))?;
-    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
+    let transcript = catbird_server::federation::receipt::original_sender_archive_transcript(
         conversation_id,
         message_id,
         archive_commitment,

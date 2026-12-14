@@ -549,7 +549,7 @@ fn bind_application_archive_attestation(
     message_id: Uuid,
     archive_commitment: &[u8; 32],
 ) {
-    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
+    let transcript = catbird_server::federation::receipt::original_sender_archive_transcript(
         &conversation_id.to_string(),
         &message_id.to_string(),
         archive_commitment,

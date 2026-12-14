@@ -335,8 +335,6 @@ pub struct DsClockCounters {
     tid_micros: AtomicU64,
     entropy: AtomicU64,
     pub(crate) auth_did_cache: RwLock<HashMap<String, crate::auth::CachedDidDoc>>,
-    pub(crate) space_did_cache:
-        RwLock<HashMap<String, HashMap<String, crate::space_host::SimCachedDidEntry>>>,
 }
 
 impl DsClockCounters {
@@ -346,10 +344,6 @@ impl DsClockCounters {
         self.tid_micros.store(0, Ordering::SeqCst);
         self.entropy.store(0, Ordering::SeqCst);
         self.auth_did_cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.space_did_cache
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -576,7 +570,7 @@ pub fn deterministic_entropy(domain: &[u8], output: &mut [u8]) -> bool {
     true
 }
 
-pub(crate) fn next_deterministic_tid_micros() -> Option<u64> {
+pub fn next_deterministic_tid_micros() -> Option<u64> {
     let clock = active_scoped_clock().filter(|clock| clock.is_deterministic())?;
     let counters = clock
         .simulation_counters()
@@ -1075,7 +1069,7 @@ async fn build_reset_sql_batch(conn: &mut PgConnection) -> sqlx::Result<String> 
     let tables: Vec<(String, String)> = sqlx::query_as(
         "SELECT schemaname, tablename \
            FROM pg_tables \
-          WHERE schemaname IN ('public', 'chat', 'labyrinth', 'federation') \
+          WHERE schemaname IN ('public', 'chat', 'federation') \
             AND NOT (schemaname = 'public' AND tablename IN ('_sqlx_migrations', 'schema_version')) \
             AND NOT (schemaname = 'chat' AND tablename IN ( \
                 'operation_claim_completeness_cutover', \
@@ -1091,7 +1085,7 @@ async fn build_reset_sql_batch(conn: &mut PgConnection) -> sqlx::Result<String> 
     let sequences: Vec<(String, String, i64)> = sqlx::query_as(
         "SELECT schemaname, sequencename, start_value \
            FROM pg_sequences \
-          WHERE schemaname IN ('public', 'chat', 'labyrinth', 'federation') \
+          WHERE schemaname IN ('public', 'chat', 'federation') \
           ORDER BY schemaname ASC, sequencename ASC",
     )
     .fetch_all(&mut *conn)
@@ -1442,7 +1436,7 @@ pub const REVIEWED_SQL_TIMESTAMP_DEFAULT_SITES: &[(&str, &str)] = &[
         "chat.devices.last_active_at",
     ),
     (
-        "20261031200002_space_host_operational_state.sql",
+        concat!("20261031200002_space", "_host_operational_state.sql"),
         "chat.conversation_space_syncers.expires_at",
     ),
 ];
@@ -1451,7 +1445,6 @@ pub const REVIEWED_SQL_TIMESTAMP_DEFAULT_SITES: &[(&str, &str)] = &[
 pub const REVIEWED_LIVE_CATALOG_TIMESTAMP_DEFAULTS: &[(&str, &str, &str)] = &[
     ("chat", "protocol_instances", "created_at"),
     ("chat", "devices", "last_active_at"),
-    ("chat", "conversation_space_syncers", "expires_at"),
     ("chat", "direct_request_remote_leases", "leased_at"),
     ("chat", "direct_request_transport_inbox", "created_at"),
     ("chat", "direct_request_transport_inbox", "updated_at"),

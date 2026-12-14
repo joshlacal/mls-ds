@@ -1,8 +1,265 @@
 use chrono::{DateTime, SecondsFormat, Utc};
-use p256::ecdsa::{signature::Verifier, Signature, SigningKey, VerifyingKey};
+use hmac::{Hmac, Mac as _};
+use p256::ecdsa::{
+    signature::Signer as _, signature::Verifier, Signature, SigningKey, VerifyingKey,
+};
 use p256::pkcs8::DecodePrivateKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+const RECEIPT_DOMAIN_V2: &[u8] = b"catbird-mls-sequencer-receipt-v2\0";
+const RECEIPT_VERIFICATION_FRAGMENT: &str = "#mls-receipt-1";
+const ORIGINAL_SENDER_ARCHIVE_DOMAIN: &[u8] = b"catbird.labyrinth.original_sender_archive.v1\0";
+pub(crate) const WRITE_DOMAIN: &[u8] = b"CATBIRD-LABYRINTH-WRITE\0";
+pub(crate) const WRITE_SKEW_SECONDS: i64 = 300;
+const FRAME_NONCE_LEN: usize = 32;
+const ARCHIVE_COMMITMENT_LEN: usize = 32;
+const GROUP_ID_LEN: usize = 32;
+const ES256_SIG_LEN: usize = 64;
+
+type HmacSha256 = Hmac<Sha256>;
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReceiptError {
+    #[error("malformed sequencer receipt: {0}")]
+    MalformedReceipt(&'static str),
+    #[error("receipt key ID mismatch: expected {expected}, got {got}")]
+    ReceiptKeyIdMismatch { expected: String, got: String },
+    #[error("receipt authority mismatch: expected {expected}, got {got}")]
+    ReceiptAuthorityMismatch { expected: String, got: String },
+    #[error("invalid sequencer receipt signature")]
+    BadReceiptSignature,
+}
+
+fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+    let len = u32::try_from(bytes.len()).expect("transcript field fits in u32");
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+pub fn compute_archive_commitment(
+    frame_nonce: &[u8; FRAME_NONCE_LEN],
+    canonical_payload_bytes: &[u8],
+) -> [u8; ARCHIVE_COMMITMENT_LEN] {
+    let mut mac = HmacSha256::new_from_slice(frame_nonce).expect("HMAC-SHA256 accepts 32-byte key");
+    mac.update(canonical_payload_bytes);
+    mac.finalize().into_bytes().into()
+}
+
+pub fn original_sender_archive_transcript(
+    thread_id: &str,
+    message_id: &str,
+    archive_commitment: &[u8; ARCHIVE_COMMITMENT_LEN],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        ORIGINAL_SENDER_ARCHIVE_DOMAIN.len()
+            + 8
+            + thread_id.len()
+            + message_id.len()
+            + ARCHIVE_COMMITMENT_LEN,
+    );
+    out.extend_from_slice(ORIGINAL_SENDER_ARCHIVE_DOMAIN);
+    push_len_prefixed(&mut out, thread_id.as_bytes());
+    push_len_prefixed(&mut out, message_id.as_bytes());
+    out.extend_from_slice(archive_commitment);
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SequencerReceiptPayload {
+    pub sequencer_did: String,
+    pub conversation_id: String,
+    pub group_id: Vec<u8>,
+    pub epoch: u64,
+    pub sender_device_did_url: String,
+    pub entry_id: String,
+    pub archive_commitment: [u8; ARCHIVE_COMMITMENT_LEN],
+    pub seq: u64,
+    pub issued_at_ms: i64,
+}
+
+impl SequencerReceiptPayload {
+    pub fn split_sender_device(&self) -> Result<(&str, &str), ReceiptError> {
+        let (did, device_id) =
+            self.sender_device_did_url
+                .split_once('#')
+                .ok_or(ReceiptError::MalformedReceipt(
+                    "sender_device_did_url must contain '#'",
+                ))?;
+        if did.is_empty() || device_id.is_empty() || device_id.contains('#') {
+            return Err(ReceiptError::MalformedReceipt(
+                "sender_device_did_url has empty or duplicate fragment",
+            ));
+        }
+        Ok((did, device_id))
+    }
+
+    pub fn validate_structure(&self) -> Result<(), ReceiptError> {
+        if !self.sequencer_did.starts_with("did:web:")
+            && !self.sequencer_did.starts_with("did:plc:")
+        {
+            return Err(ReceiptError::MalformedReceipt(
+                "sequencer_did must be did:web or did:plc",
+            ));
+        }
+        if self.sequencer_did.contains('#') {
+            return Err(ReceiptError::MalformedReceipt(
+                "sequencer_did must be a bare DID without fragment",
+            ));
+        }
+        if self.conversation_id.is_empty() || self.entry_id.is_empty() {
+            return Err(ReceiptError::MalformedReceipt(
+                "conversation_id and entry_id must be non-empty",
+            ));
+        }
+        if self.group_id.len() != GROUP_ID_LEN {
+            return Err(ReceiptError::MalformedReceipt("group_id must be 32 bytes"));
+        }
+        if self.seq == 0 {
+            return Err(ReceiptError::MalformedReceipt("seq must be >= 1"));
+        }
+        if self.issued_at_ms < 0 {
+            return Err(ReceiptError::MalformedReceipt("issued_at_ms must be >= 0"));
+        }
+        let _ = self.split_sender_device()?;
+        Ok(())
+    }
+
+    pub fn canonical_signing_bytes(&self, key_id: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(RECEIPT_DOMAIN_V2);
+        push_len_prefixed(&mut out, self.sequencer_did.as_bytes());
+        push_len_prefixed(&mut out, key_id.as_bytes());
+        push_len_prefixed(&mut out, self.conversation_id.as_bytes());
+        push_len_prefixed(&mut out, &self.group_id);
+        out.extend_from_slice(&self.epoch.to_be_bytes());
+        push_len_prefixed(&mut out, self.sender_device_did_url.as_bytes());
+        push_len_prefixed(&mut out, self.entry_id.as_bytes());
+        out.extend_from_slice(&self.archive_commitment);
+        out.extend_from_slice(&self.seq.to_be_bytes());
+        out.extend_from_slice(&self.issued_at_ms.to_be_bytes());
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SignedSequencerReceipt {
+    pub payload: SequencerReceiptPayload,
+    pub key_id: String,
+    #[serde(with = "sig64_serde")]
+    pub signature: [u8; ES256_SIG_LEN],
+}
+
+mod sig64_serde {
+    use serde::{de::Error as _, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(sig: &[u8; 64], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(sig)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 64], D::Error> {
+        let v: Vec<u8> = Vec::<u8>::deserialize(d)?;
+        v.try_into()
+            .map_err(|_| D::Error::custom("ES256 signature must be 64 bytes"))
+    }
+}
+
+pub fn expected_receipt_key_id(sequencer_did: &str) -> String {
+    format!("{sequencer_did}{RECEIPT_VERIFICATION_FRAGMENT}")
+}
+
+pub fn receipt_key_generation(sequencer_did: &str, key_id: &str) -> Result<u64, ReceiptError> {
+    let Some((authority, fragment)) = key_id.split_once('#') else {
+        return Err(ReceiptError::ReceiptKeyIdMismatch {
+            expected: format!("{sequencer_did}#mls-receipt-<generation>"),
+            got: key_id.to_owned(),
+        });
+    };
+    let Some(generation) = fragment.strip_prefix("mls-receipt-") else {
+        return Err(ReceiptError::ReceiptKeyIdMismatch {
+            expected: format!("{sequencer_did}#mls-receipt-<generation>"),
+            got: key_id.to_owned(),
+        });
+    };
+    if authority != sequencer_did
+        || generation.is_empty()
+        || generation.starts_with('0')
+        || !generation.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(ReceiptError::ReceiptKeyIdMismatch {
+            expected: format!("{sequencer_did}#mls-receipt-<generation>"),
+            got: key_id.to_owned(),
+        });
+    }
+    generation
+        .parse::<u64>()
+        .ok()
+        .filter(|generation| *generation > 0)
+        .ok_or_else(|| ReceiptError::ReceiptKeyIdMismatch {
+            expected: format!("{sequencer_did}#mls-receipt-<generation>"),
+            got: key_id.to_owned(),
+        })
+}
+
+pub fn sign_sequencer_receipt(
+    sk: &SigningKey,
+    key_id: &str,
+    payload: &SequencerReceiptPayload,
+) -> Result<SignedSequencerReceipt, ReceiptError> {
+    payload.validate_structure()?;
+    receipt_key_generation(&payload.sequencer_did, key_id)?;
+    let transcript = payload.canonical_signing_bytes(key_id);
+    let raw_sig: Signature = sk.sign(&transcript);
+    let normalized = raw_sig.normalize_s().unwrap_or(raw_sig);
+    let sig_bytes: [u8; ES256_SIG_LEN] = normalized.to_bytes().into();
+    Ok(SignedSequencerReceipt {
+        payload: payload.clone(),
+        key_id: key_id.to_string(),
+        signature: sig_bytes,
+    })
+}
+
+pub fn verify_sequencer_receipt(
+    pk: &VerifyingKey,
+    expected_sequencer_did: &str,
+    receipt: &SignedSequencerReceipt,
+) -> Result<(), ReceiptError> {
+    receipt.payload.validate_structure()?;
+    if receipt.payload.sequencer_did != expected_sequencer_did {
+        return Err(ReceiptError::ReceiptAuthorityMismatch {
+            expected: expected_sequencer_did.to_string(),
+            got: receipt.payload.sequencer_did.clone(),
+        });
+    }
+    receipt_key_generation(expected_sequencer_did, &receipt.key_id)?;
+    let sig =
+        Signature::from_slice(&receipt.signature).map_err(|_| ReceiptError::BadReceiptSignature)?;
+    let normalized = sig.normalize_s().unwrap_or(sig);
+    let transcript = receipt.payload.canonical_signing_bytes(&receipt.key_id);
+    pk.verify(&transcript, &normalized)
+        .map_err(|_| ReceiptError::BadReceiptSignature)
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WriteBodyWire {
+    pub operation_id: String,
+    pub actor_device_id: String,
+    pub endpoint_nsid: String,
+    pub payload_sha256: String,
+    pub signed_at: String,
+}
+
+pub(crate) fn parse_device_id(value: &str) -> Result<Uuid, String> {
+    let id = Uuid::parse_str(value).map_err(|_| "actorDeviceId is not a UUID".to_owned())?;
+    if id.hyphenated().to_string() != value
+        || id.get_version_num() != 4
+        || id.get_variant() != uuid::Variant::RFC4122
+    {
+        return Err("actorDeviceId must be a canonical lowercase UUIDv4".to_owned());
+    }
+    Ok(id)
+}
 
 use super::envelope::{DELIVER_MESSAGE_NSID, DELIVER_WELCOME_NSID, SUBMIT_COMMIT_NSID};
 use super::errors::FederationError;
@@ -98,9 +355,8 @@ pub fn validate_receipt_did_document_method_for_service(
     let document: serde_json::Value =
         serde_json::from_str(document).map_err(|_| ReceiptDidDocumentError::MalformedDocument)?;
     let method_owner = crate::identity::canonical_did(service_did);
-    let configured_generation =
-        labyrinth_protocol::receipt::receipt_key_generation(method_owner, configured_method_id)
-            .map_err(|_| ReceiptDidDocumentError::DocumentOwnerMismatch)?;
+    let configured_generation = receipt_key_generation(method_owner, configured_method_id)
+        .map_err(|_| ReceiptDidDocumentError::DocumentOwnerMismatch)?;
     let receipt_methods = receipt_key_history(&document, method_owner, service_auth_key)?;
     let Some(current_key) = receipt_methods.get(&configured_generation) else {
         return Err(ReceiptDidDocumentError::MissingReceiptMethod);
@@ -124,7 +380,7 @@ pub fn retained_receipt_key(
     key_id: &str,
 ) -> Result<VerifyingKey, ReceiptDidDocumentError> {
     let method_owner = crate::identity::canonical_did(sequencer_did);
-    let generation = labyrinth_protocol::receipt::receipt_key_generation(method_owner, key_id)
+    let generation = receipt_key_generation(method_owner, key_id)
         .map_err(|_| ReceiptDidDocumentError::DocumentOwnerMismatch)?;
     receipt_key_history(document, method_owner, None)?
         .remove(&generation)
@@ -151,9 +407,7 @@ fn receipt_key_history(
         let Some(method_id) = method.get("id").and_then(serde_json::Value::as_str) else {
             continue;
         };
-        let Ok(generation) =
-            labyrinth_protocol::receipt::receipt_key_generation(method_owner, method_id)
-        else {
+        let Ok(generation) = receipt_key_generation(method_owner, method_id) else {
             continue;
         };
         if method.get("controller").and_then(serde_json::Value::as_str) != Some(method_owner) {
@@ -219,7 +473,7 @@ pub fn configured_receipt_signer(
     let Some((method_owner, _)) = method_id.split_once('#').filter(|(did, _)| {
         !did.is_empty()
             && (did.starts_with("did:web:") || did.starts_with("did:plc:"))
-            && labyrinth_protocol::receipt::receipt_key_generation(did, method_id).is_ok()
+            && receipt_key_generation(did, method_id).is_ok()
     }) else {
         return Err(ReceiptConfigError::UnexpectedVerificationMethod);
     };
@@ -293,8 +547,7 @@ impl TerminalCloseAuthority {
     ) -> Result<(), String> {
         let expected_sequencer = crate::identity::canonical_did(expected_sequencer);
         if self.sequencer_did != expected_sequencer
-            || labyrinth_protocol::receipt::receipt_key_generation(expected_sequencer, &self.key_id)
-                .is_err()
+            || receipt_key_generation(expected_sequencer, &self.key_id).is_err()
             || self.conversation_id != conversation_id
             || self.close_entry_sha256 != terminal_close_entry_sha256(entry)?
         {
@@ -426,9 +679,8 @@ pub struct AccountDeletionEvidence {
 impl AccountDeletionEvidence {
     /// The `operationId` (16 bytes) of a well-formed `writeBody`.
     pub fn operation_id(&self) -> Result<[u8; 16], String> {
-        let wire: crate::labyrinth::auth::WriteBodyWire =
-            serde_json::from_slice(&self.actor_write.write_body)
-                .map_err(|error| format!("actorWrite.writeBody: {error}"))?;
+        let wire: WriteBodyWire = serde_json::from_slice(&self.actor_write.write_body)
+            .map_err(|error| format!("actorWrite.writeBody: {error}"))?;
         let raw = hex::decode(&wire.operation_id)
             .map_err(|_| "actorWrite.writeBody.operationId is not hex".to_string())?;
         raw.try_into()
@@ -437,9 +689,8 @@ impl AccountDeletionEvidence {
 
     /// The `signedAt` of a well-formed `writeBody`.
     pub fn signed_at(&self) -> Result<DateTime<Utc>, String> {
-        let wire: crate::labyrinth::auth::WriteBodyWire =
-            serde_json::from_slice(&self.actor_write.write_body)
-                .map_err(|error| format!("actorWrite.writeBody: {error}"))?;
+        let wire: WriteBodyWire = serde_json::from_slice(&self.actor_write.write_body)
+            .map_err(|error| format!("actorWrite.writeBody: {error}"))?;
         DateTime::parse_from_rfc3339(&wire.signed_at)
             .map(|at| at.with_timezone(&Utc))
             .map_err(|_| "actorWrite.writeBody.signedAt is not RFC 3339".to_string())
@@ -466,7 +717,7 @@ impl AccountDeletionEvidence {
                 return Err("revocationProof length is out of range".to_string());
             }
         }
-        let wire: crate::labyrinth::auth::WriteBodyWire = serde_json::from_slice(write_body)
+        let wire: WriteBodyWire = serde_json::from_slice(write_body)
             .map_err(|error| format!("actorWrite.writeBody: {error}"))?;
         if let Some(payload) = &self.actor_write.payload_bytes {
             if payload.len() < 2 || payload.len() > ACTOR_PAYLOAD_MAX_BYTES {
@@ -491,7 +742,7 @@ impl AccountDeletionEvidence {
         if op.len() != 16 {
             return Err("actorWrite.writeBody.operationId must be 16 bytes".to_string());
         }
-        crate::labyrinth::auth::parse_device_id(&wire.actor_device_id)
+        parse_device_id(&wire.actor_device_id)
             .map_err(|_| "actorWrite.writeBody.actorDeviceId is not a UUID".to_string())?;
         self.signed_at().map(|_| ())
     }
@@ -679,11 +930,7 @@ impl AccountDeletionAuthority {
         deletion: &AccountDeletion,
     ) -> Result<(), String> {
         if self.sequencer_did != deletion.sequencer_did
-            || labyrinth_protocol::receipt::receipt_key_generation(
-                &deletion.sequencer_did,
-                &self.key_id,
-            )
-            .is_err()
+            || receipt_key_generation(&deletion.sequencer_did, &self.key_id).is_err()
         {
             return Err("account deletion authority binding mismatch".to_string());
         }
@@ -916,11 +1163,11 @@ pub fn verify_control_receipt(
     {
         return Err("control receipt binding mismatch".to_owned());
     }
-    labyrinth_protocol::receipt::verify_sequencer_receipt(
+    verify_sequencer_receipt(
         verifying_key,
         expected_sequencer,
-        &labyrinth_protocol::receipt::SignedSequencerReceipt {
-            payload: labyrinth_protocol::receipt::SequencerReceiptPayload {
+        &SignedSequencerReceipt {
+            payload: SequencerReceiptPayload {
                 sequencer_did: expected_sequencer.to_owned(),
                 conversation_id: input.conversation_id.clone(),
                 group_id,
@@ -941,7 +1188,7 @@ pub fn verify_control_receipt(
 impl I13ReceiptSigner {
     pub fn new(signing_key: SigningKey, sequencer_did: String) -> Self {
         let base = crate::identity::canonical_did(&sequencer_did).to_string();
-        let key_id = labyrinth_protocol::receipt::expected_receipt_key_id(&base);
+        let key_id = expected_receipt_key_id(&base);
         Self {
             signing_key,
             sequencer_did: base,
@@ -955,7 +1202,7 @@ impl I13ReceiptSigner {
         key_id: String,
     ) -> Result<Self, String> {
         let base = crate::identity::canonical_did(&sequencer_did).to_string();
-        labyrinth_protocol::receipt::receipt_key_generation(&base, &key_id)
+        receipt_key_generation(&base, &key_id)
             .map_err(|_| "receipt key ID does not name this sequencer".to_owned())?;
         Ok(Self {
             signing_key,
@@ -1082,11 +1329,8 @@ impl I13ReceiptSigner {
         archive_commitment: &[u8; 32],
         seq: u64,
         issued_at_ms: i64,
-    ) -> Result<
-        labyrinth_protocol::receipt::SignedSequencerReceipt,
-        labyrinth_protocol::ProtocolError,
-    > {
-        let payload = labyrinth_protocol::receipt::SequencerReceiptPayload {
+    ) -> Result<SignedSequencerReceipt, ReceiptError> {
+        let payload = SequencerReceiptPayload {
             sequencer_did: self.sequencer_did.clone(),
             conversation_id: conversation_id.to_string(),
             group_id: group_id.to_vec(),
@@ -1097,11 +1341,7 @@ impl I13ReceiptSigner {
             seq,
             issued_at_ms,
         };
-        labyrinth_protocol::receipt::sign_sequencer_receipt(
-            &self.signing_key,
-            &self.key_id,
-            &payload,
-        )
+        sign_sequencer_receipt(&self.signing_key, &self.key_id, &payload)
     }
 
     /// Capture scalar control fields from the server's transcript module.
@@ -1227,7 +1467,7 @@ impl I13ReceiptSigner {
 
     /// Project a `SignedSequencerReceipt` + `generation` into the canonical `blue.catbird.chat.defs#sequencerReceipt` JSON object (bare base64 for internal storage; `present_endpoint_output` / `encode_canonical_generated_chat_json_v1` wrap `$bytes` on wire).
     pub fn receipt_wire_json(
-        signed: &labyrinth_protocol::receipt::SignedSequencerReceipt,
+        signed: &SignedSequencerReceipt,
         generation: u64,
         sender_did: &str,
         sender_device_id: &str,

@@ -22,14 +22,14 @@ use catbird_server::{
     },
     federation::receipt::{
         configured_receipt_signer, validate_receipt_did_document_method_for_service,
-        I13ReceiptSigner,
+        verify_sequencer_receipt, I13ReceiptSigner, SequencerReceiptPayload,
+        SignedSequencerReceipt,
     },
     identity::did_doc::{build_service_did_document, did_web_document_path},
 };
 use chrono::{Duration, SecondsFormat, Utc};
 use common::http_acceptance as http;
 use ed25519_dalek::{Signer as _, SigningKey as EdSigningKey};
-use labyrinth_protocol::receipt::{verify_sequencer_receipt, SequencerReceiptPayload};
 use p256::{ecdsa::SigningKey as P256SigningKey, pkcs8::EncodePrivateKey, SecretKey as P256Secret};
 use rand::rngs::OsRng;
 use serde_json::{json, Value};
@@ -133,10 +133,18 @@ fn dynamic_service_did_doc_and_i13_receipt_signer_support_self_hosted_web_and_pl
                 .find(|method| method["id"] == format!("{service_did}{suffix}"))
                 .unwrap_or_else(|| panic!("missing {suffix} verification method"))
         };
-        assert_eq!(
-            method("#atproto_kem")["publicKeyMultibase"],
-            method("#atproto")["publicKeyMultibase"],
-            "the advertised KEM key must match SpaceHostConfig"
+        assert!(!method("#atproto")["publicKeyMultibase"].is_null());
+        assert!(
+            methods
+                .iter()
+                .all(|m| m["id"] != format!("{service_did}#atproto_kem")),
+            "decoupled mls-ds DID doc must not advertise #atproto_kem"
+        );
+        let services = doc["service"].as_array().expect("services");
+        assert!(
+            services.iter().any(|s| s["id"] == "#atproto_mls")
+                && services.iter().all(|s| s["id"] != "#atproto_pds"),
+            "decoupled mls-ds DID doc must advertise #atproto_mls only"
         );
         let doc_str = serde_json::to_string(&doc).expect("did doc json");
         let vm = format!("{service_did}#mls-receipt-1");
@@ -184,7 +192,7 @@ fn dynamic_service_did_doc_and_i13_receipt_signer_support_self_hosted_web_and_pl
         assert_eq!(signed.payload.sequencer_did, service_did);
         assert_eq!(signed.key_id, format!("{service_did}#mls-receipt-1"));
         verify_sequencer_receipt(receipt_key.verifying_key(), service_did, &signed)
-            .expect("labyrinth_protocol verifies dynamic SERVICE_DID I13 receipt");
+            .expect("federation::receipt verifies dynamic SERVICE_DID I13 receipt");
     }
 }
 
@@ -269,7 +277,7 @@ async fn i13_receipt_survives_all_device_ack_payload_pruning_and_preserves_seq_c
     let epoch = fixture.signed_request["body"]["prior"]["epoch"]
         .as_u64()
         .unwrap();
-    let reconstructed = labyrinth_protocol::receipt::SignedSequencerReceipt {
+    let reconstructed = SignedSequencerReceipt {
         payload: SequencerReceiptPayload {
             sequencer_did: self_did.to_string(),
             conversation_id: fixture.conversation_id.to_string(),
@@ -605,9 +613,9 @@ async fn delete_account_data_sequences_account_deleted_entry_in_active_conversat
     };
     http::cache_device_did(&sender_dev).await;
 
-    // Invoke deleteAccountData for sender_did via labyrinth retention repo
+    // Invoke account deletion for sender_did via federation::account_deletion
     let deleted_seqs =
-        catbird_server::labyrinth::repo::retention::delete_account_data_with_conversations(
+        catbird_server::federation::account_deletion::delete_account_data_with_conversations(
             &pool,
             &fixture.sender_did,
             Utc::now(),

@@ -233,8 +233,7 @@ class TestGateTests(unittest.TestCase):
         for target in {
             "w2d_multidevice_pruning_and_spaces_nov12",
             "entry_payload_pruning_and_contiguity",
-            "labyrinth_recovery_shares",
-            "labyrinth_account_deletion",
+            "account_deletion",
         }:
             matches = [command for command in commands if target in command[2]]
             with self.subTest(target=target):
@@ -479,7 +478,7 @@ class SiblingBuildInputTests(unittest.TestCase):
     def test_every_image_build_supplies_each_named_context_the_dockerfile_copies(self):
         stages = set(re.findall(r"^FROM \S+ AS (\S+)", self.dockerfile, re.M))
         contexts = set(re.findall(r"^COPY --from=(\S+) ", self.dockerfile, re.M)) - stages
-        self.assertIn("labyrinth-protocol", contexts)
+        self.assertNotIn("labyrinth-protocol", contexts)
         builds = []
         for compose in (REPO / "docker-compose.federation.yml", REPO / "e2e-tests" / "docker-compose.federation.yml"):
             for block in re.finditer(r"^( *)additional_contexts:\n((?:\1 +\S.*\n)+)", compose.read_text(), re.M):
@@ -500,7 +499,6 @@ class SiblingBuildInputTests(unittest.TestCase):
         )
         self.assertIn("Petrel", repos)
         self.assertIn("PetrelCatbird", repos)
-        self.assertIn("labyrinth", repos)
         jobs = re.split(r"^  (?=[\w-]+:\n)", self.workflow.split("\njobs:\n", 1)[1], flags=re.M)
         builders = [job for job in jobs if "working-directory: ./server" in job or "file: ./server/Dockerfile" in job]
         self.assertEqual(len(builders), 3, [job.split(":", 1)[0] for job in builders])
@@ -560,6 +558,7 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
                 "05-apply-invite-link-migrations.sql",
                 "06-apply-security-hardening-migrations.sql",
                 "07-apply-pending-device-expiry-migration.sql",
+                "08-apply-drop-labyrinth-and-space-host-migration.sql",
             ],
         )
         for sql_file in sql_files:
@@ -661,7 +660,8 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             newer,
             applied_here
             + list(self.HARDENING_MIGRATIONS.values())
-            + list(self.EXPIRY_MIGRATIONS.values()),
+            + list(self.EXPIRY_MIGRATIONS.values())
+            + list(self.DECOUPLING_MIGRATIONS.values()),
         )
         # 04 pins 159 migrations, so the runner must finish before this step.
         self.assertNotIn("05-apply-invite-link-migrations", self.runner_py.read_text())
@@ -722,12 +722,29 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             # sqlx derives the description from the file name.
             description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
             self.assertIn(f"'{description}'", step)
-        # Every migration on disk is covered by step 00, 05, 06 or 07, so the
-        # newest one here is the newest the delivery service can require.
-        newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
-        self.assertEqual(newest, list(self.EXPIRY_MIGRATIONS.values())[-1])
         self.assertNotIn("07-apply-pending-device-expiry", self.runner_py.read_text())
         self.assertNotIn("07-apply-pending-device-expiry", self.runner_sh.read_text())
+
+    DECOUPLING_MIGRATIONS = {
+        "20261213000001": "20261213000001_drop_labyrinth_and_space_host.sql",
+    }
+
+    def test_decoupling_migration_step_pins_real_checksums_and_stays_out_of_the_runner(self):
+        name = "08-apply-drop-labyrinth-and-space-host-migration.sql"
+        step = (self.cutover_dir / name).read_text()
+        self.assertIn("165 AND v_max_version = 20261210000001", step)
+        self.assertIn("166 AND v_max_version = 20261213000001", step)
+        for version, migration in self.DECOUPLING_MIGRATIONS.items():
+            checksum = hashlib.sha384((SERVER / "migrations" / migration).read_bytes()).hexdigest()
+            self.assertIn(checksum, step, migration)
+            self.assertIn(version, step, migration)
+            self.assertIn("\\ir ../../server/migrations/" + migration, step)
+            description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
+            self.assertIn(f"'{description}'", step)
+        newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
+        self.assertEqual(newest, list(self.DECOUPLING_MIGRATIONS.values())[-1])
+        self.assertNotIn("08-apply-drop-labyrinth-and-space-host", self.runner_py.read_text())
+        self.assertNotIn("08-apply-drop-labyrinth-and-space-host", self.runner_sh.read_text())
 
     def _run_cutover_with_stubs(
         self,

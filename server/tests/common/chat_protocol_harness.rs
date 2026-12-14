@@ -126,8 +126,60 @@ pub mod repository {
     pub mod expiry_sweep;
     #[path = "../../../server/src/chat_protocol/repository/inventory.rs"]
     pub mod inventory;
-    #[path = "../../../server/src/chat_protocol/repository/invite_links.rs"]
-    pub mod invite_links;
+    pub mod invite_links {
+        use crate::chat_protocol::transcript::SignedMutationKind;
+        use uuid::Uuid;
+
+        pub(in crate::chat_protocol::repository) struct InviteLinkReplayPostStateProof {
+            _sealed: (),
+            bytes32: [u8; 32],
+            bytes64: [u8; 64],
+            mutation_kind: SignedMutationKind,
+        }
+
+        impl InviteLinkReplayPostStateProof {
+            pub(in crate::chat_protocol::repository) fn transaction_id(&self) -> &str {
+                ""
+            }
+            pub(in crate::chat_protocol::repository) fn operation_id(&self) -> Uuid {
+                Uuid::nil()
+            }
+            pub(in crate::chat_protocol::repository) fn principal_did(&self) -> &str {
+                ""
+            }
+            pub(in crate::chat_protocol::repository) fn endpoint_nsid(&self) -> &str {
+                ""
+            }
+            pub(in crate::chat_protocol::repository) fn mutation_kind(&self) -> SignedMutationKind {
+                self.mutation_kind
+            }
+            pub(in crate::chat_protocol::repository) fn request_digest(&self) -> &[u8; 32] {
+                &self.bytes32
+            }
+            pub(in crate::chat_protocol::repository) fn accepted_request_sha256(
+                &self,
+            ) -> &[u8; 32] {
+                &self.bytes32
+            }
+            pub(in crate::chat_protocol::repository) fn signature(&self) -> &[u8; 64] {
+                &self.bytes64
+            }
+            pub(in crate::chat_protocol::repository) fn post_state_digest(&self) -> &[u8; 32] {
+                &self.bytes32
+            }
+            pub(in crate::chat_protocol::repository) fn expected_response_sha256(
+                &self,
+            ) -> &[u8; 32] {
+                &self.bytes32
+            }
+            pub(in crate::chat_protocol::repository) fn expected_status(&self) -> i32 {
+                0
+            }
+            pub(in crate::chat_protocol::repository) fn validates_seal(&self) -> bool {
+                false
+            }
+        }
+    }
     #[path = "../../../server/src/chat_protocol/repository/key_packages.rs"]
     pub mod key_packages;
     #[path = "../../../server/src/chat_protocol/repository/leave.rs"]

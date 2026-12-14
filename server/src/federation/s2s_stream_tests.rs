@@ -1076,9 +1076,6 @@ impl GroupStream {
             DeliverGroupEntryRequest {
                 conversation_id,
                 generation: 0,
-                space_uri: format!(
-                    "at:space/{SEQ}/blue.catbird.labyrinth.conversation/{conversation_id}-0"
-                ),
                 recipient_dids: Vec::new(),
                 recipient_devices: Vec::new(),
                 entry: json!({
@@ -1635,10 +1632,6 @@ impl GroupStream {
             DeliverGroupEntryRequest {
                 conversation_id: self.cid,
                 generation: 0,
-                space_uri: format!(
-                    "at:space/{SEQ}/blue.catbird.labyrinth.conversation/{}-0",
-                    self.cid
-                ),
                 recipient_dids: devices.iter().map(|(did, _)| did.to_string()).collect(),
                 recipient_devices: devices
                     .iter()
@@ -2910,7 +2903,7 @@ impl Network {
             host(user).to_owned(),
             json!({
                 "id": user,
-                "verificationMethod": [crate::federation::space_read_relay::test_car_builder::deletion_repository_method(user)],
+                "verificationMethod": [crate::federation::device_repo_proof::test_car_builder::deletion_repository_method(user)],
                 "service": [{
                     "id": "#atproto_pds",
                     "type": "AtprotoPersonalDataServer",

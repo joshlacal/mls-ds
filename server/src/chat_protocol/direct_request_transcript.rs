@@ -543,17 +543,24 @@ mod tests {
             .as_str()
             .unwrap()
             .as_bytes();
-        let commitment = labyrinth_protocol::receipt::compute_archive_commitment(&nonce, payload);
+        let commitment =
+            catbird_server::federation::receipt::compute_archive_commitment(&nonce, payload);
         assert_eq!(body["archiveCommitment"], STANDARD.encode(commitment));
         let mut changed_nonce = nonce;
         changed_nonce[0] ^= 1;
         assert_ne!(
             commitment,
-            labyrinth_protocol::receipt::compute_archive_commitment(&changed_nonce, payload)
+            catbird_server::federation::receipt::compute_archive_commitment(
+                &changed_nonce,
+                payload
+            )
         );
         assert_ne!(
             commitment,
-            labyrinth_protocol::receipt::compute_archive_commitment(&nonce, b"changed payload")
+            catbird_server::federation::receipt::compute_archive_commitment(
+                &nonce,
+                b"changed payload"
+            )
         );
         let receipt_key = STANDARD
             .decode(
@@ -1171,8 +1178,8 @@ pub fn verify_direct_request_opening_receipt(
             .as_u64()
             .ok_or_else(|| error("receipt integer"))
     };
-    let signed = labyrinth_protocol::receipt::SignedSequencerReceipt {
-        payload: labyrinth_protocol::receipt::SequencerReceiptPayload {
+    let signed = catbird_server::federation::receipt::SignedSequencerReceipt {
+        payload: catbird_server::federation::receipt::SequencerReceiptPayload {
             sequencer_did: text("sequencerDid")?.to_owned(),
             conversation_id: text("conversationId")?.to_owned(),
             group_id: binary("groupId")?,
@@ -1191,7 +1198,7 @@ pub fn verify_direct_request_opening_receipt(
             .map_err(|_| error("receipt signature length"))?,
     };
     let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(receipt_public_key).map_err(error)?;
-    labyrinth_protocol::receipt::verify_sequencer_receipt(&key, sequencer_did, &signed)
+    catbird_server::federation::receipt::verify_sequencer_receipt(&key, sequencer_did, &signed)
         .map_err(error)
 }
 
@@ -1214,10 +1221,10 @@ pub(crate) fn signed_opening_entry_for_test(
         .unwrap()
         .try_into()
         .unwrap();
-    let signed = labyrinth_protocol::receipt::sign_sequencer_receipt(
+    let signed = catbird_server::federation::receipt::sign_sequencer_receipt(
         &i13_key,
-        &labyrinth_protocol::receipt::expected_receipt_key_id(authority),
-        &labyrinth_protocol::receipt::SequencerReceiptPayload {
+        &catbird_server::federation::receipt::expected_receipt_key_id(authority),
+        &catbird_server::federation::receipt::SequencerReceiptPayload {
             sequencer_did: authority.into(),
             conversation_id: body["conversationId"].as_str().unwrap().into(),
             group_id: group,
@@ -1636,8 +1643,6 @@ pub(super) fn endpoint_output_schema(nsid: &str) -> Option<&'static Value> {
                 "redeemInviteLink",
                 "registerPushGateway",
                 "rejectWelcome",
-                "relaySpaceCredential",
-                "relaySpaceRead",
                 "replenishKeyPackages",
                 "requestLeafRecovery",
                 "requestLeave",

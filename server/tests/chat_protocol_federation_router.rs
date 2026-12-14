@@ -2962,11 +2962,12 @@ fn make_message_body_with_coordinates(
 ) -> (Value, Vec<u8>) {
     let msg_bytes = vec![0x31u8; 8];
     let archive_commitment: [u8; 32] = Sha256::digest(&msg_bytes).into();
-    let archive_transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
-        &convo_id.to_string(),
-        &message_id.to_string(),
-        &archive_commitment,
-    );
+    let archive_transcript =
+        catbird_server::federation::receipt::original_sender_archive_transcript(
+            &convo_id.to_string(),
+            &message_id.to_string(),
+            &archive_commitment,
+        );
     let archive_signature: ed25519_dalek::Signature = actor.signing_key.sign(&archive_transcript);
     let unsigned = json!({
         "$type": "blue.catbird.chat.defs#applicationSendBody",
