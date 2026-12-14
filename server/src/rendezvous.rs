@@ -1,6 +1,6 @@
 //! Untrusted stateless rendezvous relay (`POST /rendezvous`, `GET/PUT/DELETE /rendezvous/{id}`).
 //!
-//! Implements Section 3 of `docs/specs/atproto-device-delegation-rendezvous-draft.md`:
+//! Implements Section 3 of `docs/specs/partridge-stateless-qr-rendezvous.md`:
 //! - Strictly unauthenticated: zero OAuth tokens, cookies, DIDs, handles, or user identifiers.
 //! - 100% opaque bytes (`application/octet-stream`), `1..=16384` bytes per message.
 //! - Hard 180-second TTL from creation; `PUT` never extends expiry.
