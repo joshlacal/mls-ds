@@ -37,9 +37,9 @@ env:
   PETREL_REV: "4d1ab9a18fc4b439fbc239d87d188369f6345d32"
   PETREL_CATBIRD_REV: "4b1a159d9e403a8d65cbda241533a5218abcb8a8"
   # The client uses the Petrel-backed atproto-spaces compatibility crate.
-  CATBIRD_ATPROTO_REV: "bfaa1533cb8dcc60ee0e6fa983cdc83457e3e97f"
-  CATBIRD_MLS_REV: "6f9f92cad9d8f69f14c580a6684bb3cb6ba5db9a"
-  LABYRINTH_REV: "e1feeec7ba04448f0ca50481f585ce1b71ff8250"
+  CATBIRD_ATPROTO_REV: "b0d6a6e4a70931f60dc1a212e105a77bb26dc19c"
+  CATBIRD_MLS_REV: "63a280b27c9276f1d48f35708483e9e81c2ca1b8"
+  LABYRINTH_REV: "401ca2cff0eaae05c538e9dfa4dc15fcca5ba90c"
   # Bound stalls when fetching Git-pinned dependencies.
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   CARGO_NET_RETRY: "10"
