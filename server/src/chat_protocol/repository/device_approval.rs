@@ -1,11 +1,12 @@
 // Transaction-owning cross-device enrollment approval (`blue.catbird.chat.approveDevice`, D-2).
 //
-// An already-active device on `actor_did` promotes a sibling `'pending_approval'`
-// device on the same `actor_did` to `'active'` after verifying the sibling's
-// `deviceId`, `keyId`, `signaturePublicKey`, and `authGeneration`. Self-approval
-// (`actorDeviceId == targetDeviceId`) is rejected fail-closed (`InvalidRequest`),
-// an already-active target returns `DeviceAlreadyActive`, and a revoked target
-// returns `DeviceRevoked`.
+// An already-active, verified device on `actor_did` promotes a sibling
+// `'pending_approval'` or `(active, unattested)` device on the same `actor_did`
+// to `('active', 'verified')` after verifying the sibling's `deviceId`, `keyId`,
+// `signaturePublicKey`, and `authGeneration`. Unattested actors are rejected
+// fail-closed (`NotAuthorized`), self-approval (`actorDeviceId == targetDeviceId`)
+// is rejected fail-closed (`InvalidRequest`), an already-active verified target
+// returns `DeviceAlreadyActive`, and a revoked target returns `DeviceRevoked`.
 
 use chrono::{DateTime, Utc};
 use petrel_core::Bytes;
@@ -43,6 +44,8 @@ pub(crate) enum DeviceApprovalFacadeError {
     Prelude(#[from] PreludeError),
     #[error("device cannot approve itself")]
     SelfApproval,
+    #[error("unattested device cannot approve sibling devices")]
+    ActorUnattested,
     #[error("device approval target is missing")]
     TargetMissing,
     #[error("device approval target is already active")]
@@ -231,6 +234,29 @@ async fn execute_first_device_approval(
             .mutation()
             .ok_or(DeviceApprovalFacadeError::Integrity)?,
     )?;
+
+    // S2: Only an active `verified` sibling may attest/approve another device.
+    // Prevents an `(active, unattested)` "Start fresh" device from laundering
+    // itself or a newly enrolled accomplice to `verified`.
+    let actor_verification_tier: String = sqlx::query_scalar(
+        r#"
+        SELECT verification_tier
+          FROM chat.devices
+         WHERE user_did = $1
+           AND device_id = $2
+           AND status = 'active'
+           AND revoked_at IS NULL
+         FOR UPDATE
+        "#,
+    )
+    .bind(&input.actor_did)
+    .bind(input.actor_device_id)
+    .fetch_optional(&mut **transaction)
+    .await?
+    .ok_or(DeviceApprovalFacadeError::Integrity)?;
+    if actor_verification_tier != "verified" {
+        return Err(DeviceApprovalFacadeError::ActorUnattested);
+    }
 
     let target: ApprovalTargetRow = sqlx::query_as(
         r#"

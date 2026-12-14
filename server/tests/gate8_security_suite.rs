@@ -1190,6 +1190,234 @@ async fn s2_trust_tiers_and_admission_proof_on_leaf_recovery() {
     );
 }
 
+/// P0 S2 privilege-escalation regression: an `(active, unattested)` "Start fresh"
+/// device MUST NOT be able to call `approveDevice` to promote either a
+/// `pending_approval` sibling or another `(active, unattested)` sibling into
+/// `('active', 'verified')`, whereas an `(active, verified)` sibling CAN approve
+/// both targets.
+#[tokio::test]
+async fn s2_unattested_device_cannot_approve_sibling_devices() {
+    use sha2::{Digest as _, Sha256};
+
+    std::env::set_var("SERVICE_DID", "did:web:chat.catbird.blue");
+    std::env::set_var("SELF_ENDPOINT", "https://chat.catbird.blue");
+
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_gate8_r4_").await;
+    let pool = db.connect(4).await;
+    http::ensure_fence(&pool).await;
+    let fixture =
+        seed_clean_slate_application_fixture(&pool, false, "did:web:chat.catbird.blue", None)
+            .await
+            .expect("group fixture");
+    let verified_actor = http::ReadDevice {
+        account: fixture_device(&fixture.sender_did, fixture.sender_device_id),
+        key: EdSigningKey::from_bytes(&fixture.sender_ed25519_seed),
+    };
+    http::cache_device_did(&verified_actor).await;
+    let router = http::router_for_authenticated_acceptance(pool.clone()).await;
+
+    let seed_sibling = |status: &'static str, tier: &'static str, seed_byte: u8| {
+        let pool = pool.clone();
+        let did = fixture.sender_did.clone();
+        let jkt = verified_actor.account.jkt.clone();
+        let signing = verified_actor.account.signing.clone();
+        let jwk = verified_actor.account.jwk.clone();
+        async move {
+            let device_id = Uuid::new_v4();
+            let ed_key = EdSigningKey::from_bytes(&[seed_byte; 32]);
+            let pubkey = ed_key.verifying_key().to_bytes();
+            let key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(pubkey));
+            let now: chrono::DateTime<Utc> =
+                sqlx::query_scalar("SELECT date_trunc('milliseconds', clock_timestamp())")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SET LOCAL session_replication_role = replica")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO chat.devices \
+                 (user_did, device_id, device_name, status, verification_tier, dpop_jkt, \
+                  auth_generation, capabilities, created_at, updated_at, last_active_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6, 1, chat.protocol_capabilities(), $7, $7, $7)",
+            )
+            .bind(&did)
+            .bind(device_id)
+            .bind(format!("sibling-{status}-{tier}-{seed_byte:02x}"))
+            .bind(status)
+            .bind(tier)
+            .bind(&key_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO chat.device_keys \
+                 (user_did, device_id, key_id, signing_public_key, enrollment_auth_generation, created_at) \
+                 VALUES ($1, $2, $3, $4, 1, $5)",
+            )
+            .bind(&did)
+            .bind(device_id)
+            .bind(&key_id)
+            .bind(&pubkey[..])
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            let dev = http::ReadDevice {
+                account: http::Device {
+                    did,
+                    device_id,
+                    jkt,
+                    signing,
+                    jwk,
+                },
+                key: ed_key,
+            };
+            (dev, key_id)
+        }
+    };
+
+    let (unattested_actor, unattested_actor_key_id) =
+        seed_sibling("active", "unattested", 0x51).await;
+    let (pending_target, pending_target_key_id) =
+        seed_sibling("pending_approval", "unattested", 0x52).await;
+    let (unattested_target, unattested_target_key_id) =
+        seed_sibling("active", "unattested", 0x53).await;
+
+    let send_approve = |actor: &http::ReadDevice,
+                        actor_key_id: &str,
+                        target: &http::ReadDevice,
+                        target_key_id: &str| {
+        let router = router.clone();
+        let signed = catbird_server::chat_protocol::test_support::sign_mutation_json_for_test(
+            &json!({
+                "$type": "blue.catbird.chat.defs#deviceApprovalBody",
+                "signatureDomain": "CATBIRD-CHAT-DEVICE-APPROVE\u{0000}",
+                "actorDid": actor.account.did,
+                "actorDeviceId": actor.account.device_id,
+                "keyId": actor_key_id,
+                "authGeneration": 1,
+                "targetDeviceId": target.account.device_id,
+                "targetKeyId": target_key_id,
+                "targetSignaturePublicKey": STANDARD.encode(target.key.verifying_key().to_bytes()),
+                "targetAuthGeneration": 1,
+                "idempotencyKey": Uuid::new_v4(),
+                "signedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            }),
+            &actor.key,
+        )
+        .expect("sign deviceApprovalBody");
+        let req = http::unsigned_json_request(
+            actor,
+            "blue.catbird.chat.approveDevice",
+            serde_json::to_vec(&json!({ "signedRequest": signed })).unwrap(),
+        );
+        async move { http::send(router, req).await }
+    };
+
+    // 1. `(active, unattested)` actor MUST NOT approve a `pending_approval` sibling.
+    let (st_pend, body_pend) = send_approve(
+        &unattested_actor,
+        &unattested_actor_key_id,
+        &pending_target,
+        &pending_target_key_id,
+    )
+    .await;
+    assert_eq!(
+        st_pend,
+        StatusCode::UNAUTHORIZED,
+        "unattested actor approving pending_approval target must fail closed: {body_pend}"
+    );
+    assert_eq!(body_pend["error"], "NotAuthorized");
+
+    // 2. `(active, unattested)` actor MUST NOT approve another `(active, unattested)` sibling.
+    let (st_unat, body_unat) = send_approve(
+        &unattested_actor,
+        &unattested_actor_key_id,
+        &unattested_target,
+        &unattested_target_key_id,
+    )
+    .await;
+    assert_eq!(
+        st_unat,
+        StatusCode::UNAUTHORIZED,
+        "unattested actor approving unattested target must fail closed: {body_unat}"
+    );
+    assert_eq!(body_unat["error"], "NotAuthorized");
+
+    // Neither target changed status/tier, and zero approvals were recorded.
+    let (p_status, p_tier): (String, String) = sqlx::query_as(
+        "SELECT status, verification_tier FROM chat.devices WHERE user_did = $1 AND device_id = $2",
+    )
+    .bind(&fixture.sender_did)
+    .bind(pending_target.account.device_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (p_status.as_str(), p_tier.as_str()),
+        ("pending_approval", "unattested")
+    );
+
+    let (u_status, u_tier): (String, String) = sqlx::query_as(
+        "SELECT status, verification_tier FROM chat.devices WHERE user_did = $1 AND device_id = $2",
+    )
+    .bind(&fixture.sender_did)
+    .bind(unattested_target.account.device_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (u_status.as_str(), u_tier.as_str()),
+        ("active", "unattested")
+    );
+
+    let unattested_approvals: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat.device_approvals WHERE actor_did = $1 AND actor_device_id = $2",
+    )
+    .bind(&fixture.sender_did)
+    .bind(unattested_actor.account.device_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(unattested_approvals, 0);
+
+    // 3. `(active, verified)` actor CAN approve both `pending_approval` and `(active, unattested)`.
+    let (st_ok_pend, body_ok_pend) = send_approve(
+        &verified_actor,
+        &fixture.sender_key_id,
+        &pending_target,
+        &pending_target_key_id,
+    )
+    .await;
+    assert_eq!(
+        st_ok_pend,
+        StatusCode::OK,
+        "verified actor -> pending target: {body_ok_pend}"
+    );
+    assert_eq!(body_ok_pend["device"]["status"], "active");
+    assert_eq!(body_ok_pend["device"]["verificationTier"], "verified");
+
+    let (st_ok_unat, body_ok_unat) = send_approve(
+        &verified_actor,
+        &fixture.sender_key_id,
+        &unattested_target,
+        &unattested_target_key_id,
+    )
+    .await;
+    assert_eq!(
+        st_ok_unat,
+        StatusCode::OK,
+        "verified actor -> unattested target: {body_ok_unat}"
+    );
+    assert_eq!(body_ok_unat["device"]["status"], "active");
+    assert_eq!(body_ok_unat["device"]["verificationTier"], "verified");
+}
+
 /// R4: `activateReset` signed by an active non-admin member, after an admin's
 /// pending reset request, is refused `AdminRequired` and changes nothing.
 #[tokio::test]

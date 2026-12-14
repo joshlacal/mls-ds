@@ -48,8 +48,9 @@ pub async fn purge_mailbox(
             // A pending device may "Start fresh" at once. Anyone who can sign in to the
             // account's PDS can already delete the mailbox Space there, so a wait here
             // protected nothing. What still waits is the device joining the account:
-            // its genesis head promotes it only after the one-hour deny window
-            // (`directory::record_head`).
+            // its genesis head promotes it only after the deny window (24 hours when
+            // an active non-dormant local sibling exists, or 1 hour when all local
+            // siblings are dormant or absent; `directory::record_head`).
             let adm =
                 admit_procedure_allowing_pending(&pool, &rt, "purgeMailbox", &headers, &bytes)
                     .await?;

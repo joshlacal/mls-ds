@@ -84,6 +84,7 @@ fn approval_failure(error: DeviceApprovalFacadeError) -> ChatFailure {
         E::SelfApproval | E::TargetBindingMismatch => {
             ChatFailure::protocol(ENDPOINT, C::InvalidRequest)
         }
+        E::ActorUnattested => ChatFailure::protocol(ENDPOINT, C::NotAuthorized),
         E::TargetMissing => ChatFailure::protocol(ENDPOINT, C::DeviceNotFound),
         E::TargetAlreadyActive => ChatFailure::protocol(ENDPOINT, C::DeviceAlreadyActive),
         E::TargetRevoked => ChatFailure::protocol(ENDPOINT, C::DeviceRevoked),

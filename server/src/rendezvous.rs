@@ -341,15 +341,22 @@ fn derive_channel_url(state: &RendezvousState, headers: &HeaderMap, id: &str) ->
     format!("/rendezvous/{id}")
 }
 
-fn header_matches_etag(raw: &str, current_etag: &str) -> bool {
+fn header_matches_etag(raw: &str, current_etag: &str, allow_weak: bool) -> bool {
     let trimmed = raw.trim();
     if trimmed == "*" {
         return true;
     }
     for candidate in trimmed.split(',') {
         let token = candidate.trim();
-        let stripped = token.strip_prefix("W/").unwrap_or(token).trim();
-        if stripped == current_etag {
+        let candidate_tag = if allow_weak {
+            token.strip_prefix("W/").unwrap_or(token).trim()
+        } else {
+            if token.starts_with("W/") {
+                continue;
+            }
+            token
+        };
+        if candidate_tag == current_etag {
             return true;
         }
     }
@@ -457,7 +464,7 @@ async fn get_channel(
         let not_modified = headers
             .get(header::IF_NONE_MATCH)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|raw| header_matches_etag(raw, &etag));
+            .is_some_and(|raw| header_matches_etag(raw, &etag, true));
         if not_modified {
             (etag, remaining, None)
         } else {
@@ -533,7 +540,8 @@ async fn update_channel(
         }
         let current_etag = ch.etag();
         if let Some(expected) = if_match.as_deref() {
-            if !header_matches_etag(expected, &current_etag) {
+            // RFC 9110 §13.1.1: `If-Match` uses strong comparison (reject weak `W/` tags).
+            if !header_matches_etag(expected, &current_etag, false) {
                 let mut resp = error_response(
                     StatusCode::PRECONDITION_FAILED,
                     "PreconditionFailed",
@@ -722,7 +730,7 @@ mod tests {
         );
         assert_eq!(read_body(resp).await, b"offer-frame-v1");
 
-        // 3. GET with matching If-None-Match -> 304 Not Modified
+        // 3. GET with matching If-None-Match (strong or weak) -> 304 Not Modified
         let resp = app
             .clone()
             .oneshot(
@@ -735,14 +743,37 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
         assert_privacy_headers(&resp);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get(&location)
+                    .header(header::IF_NONE_MATCH, "W/\"1\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
 
-        // 4. PUT with stale If-Match -> 412 Precondition Failed
+        // 4. PUT with stale or weak If-Match -> 412 Precondition Failed (RFC 9110 §13.1.1)
         let resp = app
             .clone()
             .oneshot(
                 Request::put(&location)
                     .header(header::CONTENT_TYPE, "application/octet-stream")
                     .header(header::IF_MATCH, "\"2\"")
+                    .body(Body::from(b"kem-accept".as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::put(&location)
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::IF_MATCH, "W/\"1\"")
                     .body(Body::from(b"kem-accept".as_slice()))
                     .unwrap(),
             )
