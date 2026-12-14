@@ -32,6 +32,7 @@
 //     `<&[u8]>::try_into` or `GenericArray::from_slice` from generic-array
 //     1.x, which lands when we bump to `sha2 = "0.11"`. Tracked as
 //     TODO(phase-2.5-cleanup-genericarray).
+#![forbid(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::type_complexity)]
 #![allow(clippy::should_implement_trait)]

@@ -1,6 +1,7 @@
 // Mirror the surviving lib.rs crate-level allows for the bin target —
 // clippy treats them as separate compilation units. See lib.rs for the full
 // rationale (each entry has a concrete TODO(phase-2.5-cleanup-*) follow-up).
+#![forbid(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::type_complexity)]
 #![allow(clippy::should_implement_trait)]
