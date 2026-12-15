@@ -6,14 +6,18 @@ use std::{
 use catbird_server::chat_protocol::snapshot::{
     decode_public_group_snapshot, encode_public_group_snapshot, public_group_snapshot_binding,
     PublicGroupSnapshotBinding, PublicGroupSnapshotCoordinate, PublicGroupSnapshotLifecycle,
+    MAX_PROTOCOL_INTEGER,
 };
 use catbird_server::chat_protocol::wire::{
-    process_public_commit, validate_group_info, validate_key_package, validate_private_application,
+    process_public_commit, validate_group_info, validate_key_package,
+    validate_partridge_epoch_floor_extension_bytes, validate_private_application,
     validate_public_commit, validate_welcome, GroupInfoValidationPolicy,
     KeyPackageValidationPolicy, PublicCommitValidationPolicy, ValidatedGroupInfo,
     WireValidationError, MAX_GROUP_INFO_WIRE_BYTES, MAX_KEY_PACKAGE_LIFETIME_SECONDS,
     MAX_KEY_PACKAGE_WIRE_BYTES, MAX_PRIVATE_MESSAGE_WIRE_BYTES, MAX_PUBLIC_MESSAGE_WIRE_BYTES,
-    MAX_WELCOME_WIRE_BYTES, MIN_KEY_PACKAGE_REMAINING_SECONDS, XWING_CIPHERSUITE,
+    MAX_WELCOME_WIRE_BYTES, MIN_KEY_PACKAGE_REMAINING_SECONDS, PARTRIDGE_EPOCH_FLOOR_EXTENSION_LEN,
+    PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE, PARTRIDGE_EPOCH_FLOOR_EXTENSION_VERSION,
+    XWING_CIPHERSUITE,
 };
 use openmls::prelude::{tls_codec::Serialize as TlsSerialize, *};
 use openmls_basic_credential::SignatureKeyPair;
@@ -4502,6 +4506,1235 @@ fn sealed_crypto_wire_v09_corpus_consumer_validation() {
         assert_eq!(
             wrong_key_err.to_string(),
             "invalid clean-chat authentication input: signed body key ID mismatch"
+        );
+    }
+}
+
+fn build_partridge_epoch_floor_payload(
+    version: u16,
+    genesis_id: [u8; 16],
+    epoch_floor: u64,
+    epoch_pk_hash: [u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PARTRIDGE_EPOCH_FLOOR_EXTENSION_LEN);
+    out.extend_from_slice(&version.to_be_bytes());
+    out.extend_from_slice(&genesis_id);
+    out.extend_from_slice(&epoch_floor.to_be_bytes());
+    out.extend_from_slice(&epoch_pk_hash);
+    out
+}
+
+fn capabilities_with_partridge_epoch_floor() -> Capabilities {
+    Capabilities::new(
+        Some(&[ProtocolVersion::Mls10]),
+        Some(&[XWING_CIPHERSUITE]),
+        Some(&[ExtensionType::Unknown(PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE)]),
+        Some(&[]),
+        Some(&[CredentialType::Basic]),
+    )
+}
+
+fn leaf_extensions_for_type(extension_type: u16, payload: Vec<u8>) -> Extensions<LeafNode> {
+    Extensions::single(Extension::Unknown(
+        extension_type,
+        UnknownExtension(payload),
+    ))
+    .expect("valid leaf extension")
+}
+
+#[test]
+fn partridge_epoch_floor_extension_bytes_strict_validation() {
+    assert_eq!(PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE, 0xFF02);
+    assert_eq!(PARTRIDGE_EPOCH_FLOOR_EXTENSION_VERSION, 1);
+    assert_eq!(PARTRIDGE_EPOCH_FLOOR_EXTENSION_LEN, 58);
+
+    // Valid payloads: floor 0, mid value, exact MAX_PROTOCOL_INTEGER, and zero digest bytes.
+    for (genesis, floor, pk_hash) in [
+        ([0x00; 16], 0_u64, [0x00; 32]),
+        ([0x11; 16], 42_u64, [0x22; 32]),
+        ([0xAB; 16], MAX_PROTOCOL_INTEGER, [0xCD; 32]),
+    ] {
+        let payload = build_partridge_epoch_floor_payload(1, genesis, floor, pk_hash);
+        assert_eq!(payload.len(), 58);
+        validate_partridge_epoch_floor_extension_bytes(&payload)
+            .expect("valid 58-byte 0xFF02 payload must pass");
+    }
+
+    // Wrong lengths: 0, 57, 59 bytes.
+    let valid = build_partridge_epoch_floor_payload(1, [0x11; 16], 7, [0x22; 32]);
+    assert_eq!(
+        validate_partridge_epoch_floor_extension_bytes(&[]),
+        Err(WireValidationError::InvalidPartridgeEpochFloorExtension)
+    );
+    assert_eq!(
+        validate_partridge_epoch_floor_extension_bytes(&valid[..57]),
+        Err(WireValidationError::InvalidPartridgeEpochFloorExtension)
+    );
+    let mut too_long = valid.clone();
+    too_long.push(0x00);
+    assert_eq!(
+        validate_partridge_epoch_floor_extension_bytes(&too_long),
+        Err(WireValidationError::InvalidPartridgeEpochFloorExtension)
+    );
+
+    // Wrong versions: 0x0000, 0x0002, 0x0100 (little-endian).
+    for bad_version in [0x0000_u16, 0x0002, 0x0100, 0xFFFF] {
+        let payload = build_partridge_epoch_floor_payload(bad_version, [0x11; 16], 7, [0x22; 32]);
+        assert_eq!(
+            validate_partridge_epoch_floor_extension_bytes(&payload),
+            Err(WireValidationError::InvalidPartridgeEpochFloorExtension)
+        );
+    }
+
+    // Out-of-range epoch_floor (> MAX_PROTOCOL_INTEGER).
+    for bad_floor in [MAX_PROTOCOL_INTEGER + 1, u64::MAX] {
+        let payload = build_partridge_epoch_floor_payload(1, [0x11; 16], bad_floor, [0x22; 32]);
+        assert_eq!(
+            validate_partridge_epoch_floor_extension_bytes(&payload),
+            Err(WireValidationError::InvalidPartridgeEpochFloorExtension)
+        );
+    }
+}
+
+#[test]
+fn partridge_epoch_floor_key_package_and_group_info_acceptance_and_rejections() {
+    let now = frozen_now();
+    let lifetime = Lifetime::init(now - 60, now + 3_600);
+    let valid_payload = build_partridge_epoch_floor_payload(1, [0xA1; 16], 9, [0xB2; 32]);
+
+    // 1. KeyPackage with capabilities=[0xFF02] and leaf.extensions=[0xFF02(valid)] -> ACCEPTED.
+    let provider = openmls_libcrux_crypto::Provider::new().expect("libcrux provider");
+    let signer =
+        SignatureKeyPair::new(XWING_CIPHERSUITE.signature_algorithm()).expect("Ed25519 signer");
+    signer.store(provider.storage()).expect("store signer");
+    let kp_with_ext = KeyPackage::builder()
+        .key_package_lifetime(lifetime)
+        .leaf_node_capabilities(capabilities_with_partridge_epoch_floor())
+        .leaf_node_extensions(leaf_extensions_for_type(
+            PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+            valid_payload.clone(),
+        ))
+        .build(
+            XWING_CIPHERSUITE,
+            &provider,
+            &signer,
+            CredentialWithKey {
+                credential: BasicCredential::new(TEST_ALICE_CREDENTIAL.to_vec()).into(),
+                signature_key: signer.to_public_vec().into(),
+            },
+        )
+        .expect("build KeyPackage with 0xFF02 leaf extension");
+    let kp_wrapped = MlsMessageOut::from(kp_with_ext.key_package().clone())
+        .tls_serialize_detached()
+        .expect("serialize wrapped 0xFF02 KeyPackage");
+    let kp_policy = KeyPackageValidationPolicy {
+        expected_basic_credential: TEST_ALICE_CREDENTIAL,
+        expected_signature_key: &signer.to_public_vec(),
+        now_unix_seconds: now,
+        max_bytes: MAX_KEY_PACKAGE_WIRE_BYTES,
+    };
+    validate_key_package(&kp_wrapped, kp_policy)
+        .expect("KeyPackage with valid 0xFF02 leaf extension must be accepted");
+
+    // 2. KeyPackage advertising capabilities=[0xFF02] with empty leaf.extensions -> ACCEPTED.
+    let kp_cap_only = KeyPackage::builder()
+        .key_package_lifetime(lifetime)
+        .leaf_node_capabilities(capabilities_with_partridge_epoch_floor())
+        .build(
+            XWING_CIPHERSUITE,
+            &provider,
+            &signer,
+            CredentialWithKey {
+                credential: BasicCredential::new(TEST_ALICE_CREDENTIAL.to_vec()).into(),
+                signature_key: signer.to_public_vec().into(),
+            },
+        )
+        .expect("build capability-only 0xFF02 KeyPackage");
+    let kp_cap_only_wrapped = MlsMessageOut::from(kp_cap_only.key_package().clone())
+        .tls_serialize_detached()
+        .expect("serialize capability-only KeyPackage");
+    validate_key_package(&kp_cap_only_wrapped, kp_policy)
+        .expect("KeyPackage declaring 0xFF02 capability with empty leaf extensions must pass");
+
+    // 3. Rejections via mutated+resigned KeyPackage wire payloads.
+    let base_inner = kp_with_ext
+        .key_package()
+        .tls_serialize_detached()
+        .expect("serialize base KeyPackage inner");
+
+    // 3a. Unknown leaf extension types (0xFF03, 0xFF00), even when declared in capabilities.
+    for unknown_ext in [0xFF03_u16, 0xFF00] {
+        let mut wire_kp =
+            TestWireKeyPackage::tls_deserialize_exact(&base_inner).expect("parse KeyPackage");
+        wire_kp.payload.leaf_node.payload.capabilities.extensions = vec![unknown_ext];
+        wire_kp.payload.leaf_node.payload.extensions = vec![TestExtension {
+            extension_type: unknown_ext,
+            extension_data: valid_payload.clone().into(),
+        }];
+        resign_test_leaf_node(&mut wire_kp.payload.leaf_node, &signer);
+        resign_test_key_package(&mut wire_kp, &signer);
+        assert_eq!(
+            validate_key_package(&wrap_test_key_package(&wire_kp), kp_policy),
+            Err(WireValidationError::UnsupportedCapabilities),
+            "unknown capability extension 0x{unknown_ext:04X} must be rejected"
+        );
+
+        let mut undeclared_unknown =
+            TestWireKeyPackage::tls_deserialize_exact(&base_inner).expect("parse KeyPackage");
+        undeclared_unknown
+            .payload
+            .leaf_node
+            .payload
+            .capabilities
+            .extensions = vec![PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE];
+        undeclared_unknown.payload.leaf_node.payload.extensions = vec![TestExtension {
+            extension_type: unknown_ext,
+            extension_data: valid_payload.clone().into(),
+        }];
+        resign_test_leaf_node(&mut undeclared_unknown.payload.leaf_node, &signer);
+        resign_test_key_package(&mut undeclared_unknown, &signer);
+        assert_eq!(
+            validate_key_package(&wrap_test_key_package(&undeclared_unknown), kp_policy),
+            Err(WireValidationError::UnsupportedExtensions),
+            "unknown leaf extension 0x{unknown_ext:04X} must be rejected"
+        );
+    }
+
+    // 3b. Duplicate 0xFF02 in capabilities.extensions.
+    {
+        let mut wire_kp =
+            TestWireKeyPackage::tls_deserialize_exact(&base_inner).expect("parse KeyPackage");
+        wire_kp.payload.leaf_node.payload.capabilities.extensions = vec![
+            PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+            PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+        ];
+        resign_test_leaf_node(&mut wire_kp.payload.leaf_node, &signer);
+        resign_test_key_package(&mut wire_kp, &signer);
+        assert_eq!(
+            validate_key_package(&wrap_test_key_package(&wire_kp), kp_policy),
+            Err(WireValidationError::UnsupportedCapabilities)
+        );
+    }
+
+    // 3c. Duplicate 0xFF02 in leaf.payload.extensions (rejected by OpenMLS or wire check).
+    {
+        let mut wire_kp =
+            TestWireKeyPackage::tls_deserialize_exact(&base_inner).expect("parse KeyPackage");
+        wire_kp.payload.leaf_node.payload.extensions = vec![
+            TestExtension {
+                extension_type: PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+                extension_data: valid_payload.clone().into(),
+            },
+            TestExtension {
+                extension_type: PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+                extension_data: valid_payload.clone().into(),
+            },
+        ];
+        resign_test_leaf_node(&mut wire_kp.payload.leaf_node, &signer);
+        resign_test_key_package(&mut wire_kp, &signer);
+        assert!(
+            validate_key_package(&wrap_test_key_package(&wire_kp), kp_policy).is_err(),
+            "duplicate 0xFF02 in leaf.payload.extensions must be rejected"
+        );
+    }
+
+    // 3d. Wrong length (0, 57, 59 bytes), wrong version (0, 2), epoch_floor > MAX_PROTOCOL_INTEGER.
+    let bad_payloads: Vec<(&str, Vec<u8>)> = vec![
+        ("empty", vec![]),
+        ("57 bytes", valid_payload[..57].to_vec()),
+        ("59 bytes", {
+            let mut v = valid_payload.clone();
+            v.push(0x00);
+            v
+        }),
+        (
+            "version 0",
+            build_partridge_epoch_floor_payload(0, [0xA1; 16], 9, [0xB2; 32]),
+        ),
+        (
+            "version 2",
+            build_partridge_epoch_floor_payload(2, [0xA1; 16], 9, [0xB2; 32]),
+        ),
+        (
+            "epoch_floor > MAX_PROTOCOL_INTEGER",
+            build_partridge_epoch_floor_payload(
+                1,
+                [0xA1; 16],
+                MAX_PROTOCOL_INTEGER + 1,
+                [0xB2; 32],
+            ),
+        ),
+    ];
+    for (label, bad_bytes) in &bad_payloads {
+        let mut wire_kp =
+            TestWireKeyPackage::tls_deserialize_exact(&base_inner).expect("parse KeyPackage");
+        wire_kp.payload.leaf_node.payload.extensions = vec![TestExtension {
+            extension_type: PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+            extension_data: bad_bytes.clone().into(),
+        }];
+        resign_test_leaf_node(&mut wire_kp.payload.leaf_node, &signer);
+        resign_test_key_package(&mut wire_kp, &signer);
+        assert_eq!(
+            validate_key_package(&wrap_test_key_package(&wire_kp), kp_policy),
+            Err(WireValidationError::InvalidPartridgeEpochFloorExtension),
+            "KeyPackage with bad 0xFF02 payload ({label}) must be rejected"
+        );
+    }
+
+    // 3e. leaf.payload.extensions has 0xFF02 WITHOUT 0xFF02 in capabilities.extensions (RFC 9420 §7.2).
+    {
+        let mut wire_kp =
+            TestWireKeyPackage::tls_deserialize_exact(&base_inner).expect("parse KeyPackage");
+        wire_kp
+            .payload
+            .leaf_node
+            .payload
+            .capabilities
+            .extensions
+            .clear();
+        resign_test_leaf_node(&mut wire_kp.payload.leaf_node, &signer);
+        resign_test_key_package(&mut wire_kp, &signer);
+        assert_eq!(
+            validate_key_package(&wrap_test_key_package(&wire_kp), kp_policy),
+            Err(WireValidationError::UnsupportedCapabilities),
+            "0xFF02 leaf extension without 0xFF02 capability must be rejected"
+        );
+    }
+
+    // 3f. Outer KeyPackage.payload.extensions carrying 0xFF02 MUST remain rejected.
+    {
+        let mut wire_kp =
+            TestWireKeyPackage::tls_deserialize_exact(&base_inner).expect("parse KeyPackage");
+        wire_kp.payload.extensions.push(TestExtension {
+            extension_type: PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+            extension_data: valid_payload.clone().into(),
+        });
+        resign_test_key_package(&mut wire_kp, &signer);
+        assert_eq!(
+            validate_key_package(&wrap_test_key_package(&wire_kp), kp_policy),
+            Err(WireValidationError::UnsupportedExtensions),
+            "outer KeyPackage extensions must remain closed even for 0xFF02"
+        );
+    }
+
+    // 4. Genesis GroupInfo with 0xFF02 on creator leaf -> ACCEPTED, and malformed/GroupContext 0xFF02 -> REJECTED.
+    let group_config = MlsGroupCreateConfig::builder()
+        .ciphersuite(XWING_CIPHERSUITE)
+        .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+        .use_ratchet_tree_extension(true)
+        .capabilities(capabilities_with_partridge_epoch_floor())
+        .with_leaf_node_extensions(leaf_extensions_for_type(
+            PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+            valid_payload.clone(),
+        ))
+        .expect("leaf node extensions")
+        .lifetime(lifetime)
+        .build();
+    let group = MlsGroup::new_with_group_id(
+        &provider,
+        &signer,
+        &group_config,
+        GroupId::from_slice(&[0xD2; 32]),
+        CredentialWithKey {
+            credential: BasicCredential::new(TEST_ALICE_CREDENTIAL.to_vec()).into(),
+            signature_key: signer.to_public_vec().into(),
+        },
+    )
+    .expect("create 0x0010 group with 0xFF02 creator leaf");
+    let gi_bytes = group
+        .export_group_info(provider.crypto(), &signer, true)
+        .expect("export 0xFF02 GroupInfo")
+        .tls_serialize_detached()
+        .expect("serialize 0xFF02 GroupInfo");
+    let gi_policy = GroupInfoValidationPolicy {
+        expected_basic_credential: TEST_ALICE_CREDENTIAL,
+        expected_signature_key: &signer.to_public_vec(),
+        now_unix_seconds: now,
+        max_bytes: MAX_GROUP_INFO_WIRE_BYTES,
+        max_ratchet_tree_bytes: 786_432,
+        max_members: 1,
+    };
+    validate_group_info(&gi_bytes, gi_policy)
+        .expect("genesis GroupInfo with valid 0xFF02 creator leaf must be accepted");
+
+    // 4a. GroupInfo with undeclared 0xFF02 on creator leaf -> REJECTED.
+    {
+        let mut env =
+            TestGroupInfoEnvelope::tls_deserialize_exact(&gi_bytes).expect("parse GroupInfo");
+        mutate_singleton_leaf(&mut env, &signer, |leaf| {
+            leaf.payload.capabilities.extensions.clear();
+        });
+        let mutated = env.tls_serialize_detached().expect("serialize GroupInfo");
+        assert_eq!(
+            validate_group_info(&mutated, gi_policy)
+                .expect_err("undeclared 0xFF02 on creator leaf must fail"),
+            WireValidationError::UnsupportedCapabilities
+        );
+    }
+
+    // 4b. GroupInfo with malformed 0xFF02 on creator leaf -> REJECTED.
+    for (label, bad_bytes) in &bad_payloads {
+        let mut env =
+            TestGroupInfoEnvelope::tls_deserialize_exact(&gi_bytes).expect("parse GroupInfo");
+        mutate_singleton_leaf(&mut env, &signer, |leaf| {
+            leaf.payload.extensions = vec![TestExtension {
+                extension_type: PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+                extension_data: bad_bytes.clone().into(),
+            }];
+        });
+        let mutated = env.tls_serialize_detached().expect("serialize GroupInfo");
+        assert_eq!(
+            validate_group_info(&mutated, gi_policy)
+                .expect_err("bad 0xFF02 on creator leaf must fail"),
+            WireValidationError::InvalidPartridgeEpochFloorExtension,
+            "GroupInfo with bad 0xFF02 payload ({label}) must be rejected"
+        );
+    }
+
+    // 4c. GroupContext.extensions carrying 0xFF02 MUST remain rejected.
+    {
+        let mut env =
+            TestGroupInfoEnvelope::tls_deserialize_exact(&gi_bytes).expect("parse GroupInfo");
+        env.group_info.context.extensions.push(TestExtension {
+            extension_type: PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+            extension_data: valid_payload.into(),
+        });
+        resign_test_group_info(&mut env, &signer);
+        let mutated = env.tls_serialize_detached().expect("serialize GroupInfo");
+        assert_eq!(
+            validate_group_info(&mutated, gi_policy)
+                .expect_err("GroupContext 0xFF02 extension must fail"),
+            WireValidationError::UnsupportedGroupInfoExtensions
+        );
+    }
+}
+
+#[test]
+fn partridge_epoch_floor_openmls_public_group_lifecycle_mixed_legacy_and_upgraded() {
+    let now = frozen_now();
+    let lifetime = Lifetime::init(now - 60, now + 3_600);
+    let genesis_id = [0x42; 16];
+    let pk_hash_v1 = [0x10; 32];
+    let pk_hash_v2 = [0x20; 32];
+    let carol_credential: &[u8] = b"did:web:c.co#00000000-0000-4000-8000-000000000003";
+
+    // --- Scenario A: Upgraded Alice (0xFF02) adds Legacy Bob (no 0xFF02) + Upgraded Carol (0xFF02),
+    //     then Alice self_updates her 0xFF02 floor, then Legacy Bob upgrades via self_update! ---
+    let alice_provider = openmls_libcrux_crypto::Provider::new().expect("Alice provider");
+    let alice_signer =
+        SignatureKeyPair::new(XWING_CIPHERSUITE.signature_algorithm()).expect("Alice signer");
+    alice_signer
+        .store(alice_provider.storage())
+        .expect("store Alice signer");
+    let alice_config = MlsGroupCreateConfig::builder()
+        .ciphersuite(XWING_CIPHERSUITE)
+        .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+        .use_ratchet_tree_extension(true)
+        .capabilities(capabilities_with_partridge_epoch_floor())
+        .with_leaf_node_extensions(leaf_extensions_for_type(
+            PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+            build_partridge_epoch_floor_payload(1, genesis_id, 0, pk_hash_v1),
+        ))
+        .expect("Alice 0xFF02 leaf ext")
+        .lifetime(lifetime)
+        .build();
+    let mut alice_group = MlsGroup::new_with_group_id(
+        &alice_provider,
+        &alice_signer,
+        &alice_config,
+        GroupId::from_slice(&[0xD3; 32]),
+        CredentialWithKey {
+            credential: BasicCredential::new(TEST_ALICE_CREDENTIAL.to_vec()).into(),
+            signature_key: alice_signer.to_public_vec().into(),
+        },
+    )
+    .expect("create Alice upgraded group");
+
+    let genesis_gi = alice_group
+        .export_group_info(alice_provider.crypto(), &alice_signer, true)
+        .expect("export genesis GroupInfo")
+        .tls_serialize_detached()
+        .expect("serialize genesis GroupInfo");
+    let validated_genesis = validate_group_info(
+        &genesis_gi,
+        GroupInfoValidationPolicy {
+            expected_basic_credential: TEST_ALICE_CREDENTIAL,
+            expected_signature_key: &alice_signer.to_public_vec(),
+            now_unix_seconds: now,
+            max_bytes: MAX_GROUP_INFO_WIRE_BYTES,
+            max_ratchet_tree_bytes: 786_432,
+            max_members: 100,
+        },
+    )
+    .expect("validate upgraded genesis GroupInfo");
+    let mut server_state = validated_genesis.into_public_state();
+    let genesis_snapshot =
+        encode_public_group_snapshot(&server_state).expect("encode genesis snapshot");
+    let (g0_ctx, g0_tag) = exported_group_coordinate(&alice_group, &alice_provider, &alice_signer);
+    let mut server_binding = public_group_snapshot_binding(
+        &server_state,
+        &genesis_snapshot,
+        &PublicGroupSnapshotCoordinate::new(
+            TEST_CONVERSATION_ID,
+            0,
+            0,
+            [0xD3; 32],
+            0,
+            g0_ctx,
+            g0_tag,
+            PublicGroupSnapshotLifecycle::Active,
+        ),
+    )
+    .expect("bind genesis snapshot");
+
+    // Step 1: Add Legacy Bob (empty capabilities.extensions, empty leaf.extensions).
+    let bob_provider = openmls_libcrux_crypto::Provider::new().expect("Bob provider");
+    let bob_signer =
+        SignatureKeyPair::new(XWING_CIPHERSUITE.signature_algorithm()).expect("Bob signer");
+    bob_signer
+        .store(bob_provider.storage())
+        .expect("store Bob signer");
+    let bob_legacy_kp = KeyPackage::builder()
+        .leaf_node_capabilities(exact_capabilities())
+        .key_package_lifetime(lifetime)
+        .build(
+            XWING_CIPHERSUITE,
+            &bob_provider,
+            &bob_signer,
+            CredentialWithKey {
+                credential: BasicCredential::new(TEST_BOB_CREDENTIAL.to_vec()).into(),
+                signature_key: bob_signer.to_public_vec().into(),
+            },
+        )
+        .expect("build legacy Bob KeyPackage");
+    alice_group.set_aad(b"add-legacy-bob".to_vec());
+    let (add_bob_commit, bob_welcome, _) = alice_group
+        .add_members(
+            &alice_provider,
+            &alice_signer,
+            &[bob_legacy_kp.key_package().clone()],
+        )
+        .expect("Alice adds legacy Bob");
+    let add_bob_bytes = add_bob_commit
+        .tls_serialize_detached()
+        .expect("serialize Add Bob commit");
+    let bob_welcome_bytes = bob_welcome
+        .tls_serialize_detached()
+        .expect("serialize Bob Welcome");
+    alice_group
+        .merge_pending_commit(&alice_provider)
+        .expect("Alice merges Add Bob");
+
+    let (e1_ctx, e1_tag) = exported_group_coordinate(&alice_group, &alice_provider, &alice_signer);
+    let next_coord_1 = successor_coordinate(&server_binding, e1_ctx, e1_tag);
+    let parsed_1 = validate_public_commit(&add_bob_bytes, MAX_PUBLIC_MESSAGE_WIRE_BYTES)
+        .expect("validate Add Bob commit framing");
+    let processed_1 = process_public_commit(
+        &server_state,
+        parsed_1,
+        commit_policy(b"add-legacy-bob", &server_binding, &next_coord_1, now, 100),
+    )
+    .expect("PublicGroup + wire.rs must accept adding legacy Bob to upgraded Alice group");
+    assert_eq!(processed_1.adds().len(), 1);
+    server_binding = processed_1.next_binding().clone();
+    server_state = processed_1.into_next_state();
+
+    // Legacy Bob joins from Welcome cleanly.
+    let bob_welcome_in =
+        MlsMessageIn::tls_deserialize_exact(&bob_welcome_bytes).expect("decode Bob Welcome");
+    let MlsMessageBodyIn::Welcome(bob_welcome_inner) = bob_welcome_in.extract() else {
+        panic!("expected Welcome");
+    };
+    let mut bob_group = StagedWelcome::new_from_welcome(
+        &bob_provider,
+        alice_config.join_config(),
+        bob_welcome_inner,
+        Some(alice_group.export_ratchet_tree().into()),
+    )
+    .expect("legacy Bob stages Welcome from upgraded group")
+    .into_group(&bob_provider)
+    .expect("legacy Bob joins upgraded group");
+
+    // Step 2: Add Upgraded Carol (0xFF02 with epoch_floor = 7) to the mixed group.
+    let carol_provider = openmls_libcrux_crypto::Provider::new().expect("Carol provider");
+    let carol_signer =
+        SignatureKeyPair::new(XWING_CIPHERSUITE.signature_algorithm()).expect("Carol signer");
+    carol_signer
+        .store(carol_provider.storage())
+        .expect("store Carol signer");
+    let carol_kp = KeyPackage::builder()
+        .leaf_node_capabilities(capabilities_with_partridge_epoch_floor())
+        .leaf_node_extensions(leaf_extensions_for_type(
+            PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+            build_partridge_epoch_floor_payload(1, genesis_id, 7, pk_hash_v1),
+        ))
+        .key_package_lifetime(lifetime)
+        .build(
+            XWING_CIPHERSUITE,
+            &carol_provider,
+            &carol_signer,
+            CredentialWithKey {
+                credential: BasicCredential::new(carol_credential.to_vec()).into(),
+                signature_key: carol_signer.to_public_vec().into(),
+            },
+        )
+        .expect("build upgraded Carol KeyPackage");
+    alice_group.set_aad(b"add-upgraded-carol".to_vec());
+    let (add_carol_commit, carol_welcome, _) = alice_group
+        .add_members(
+            &alice_provider,
+            &alice_signer,
+            &[carol_kp.key_package().clone()],
+        )
+        .expect("Alice adds upgraded Carol");
+    let add_carol_bytes = add_carol_commit
+        .tls_serialize_detached()
+        .expect("serialize Add Carol commit");
+    let carol_welcome_bytes = carol_welcome
+        .tls_serialize_detached()
+        .expect("serialize Carol Welcome");
+    alice_group
+        .merge_pending_commit(&alice_provider)
+        .expect("Alice merges Add Carol");
+
+    // Legacy Bob processes Add Carol commit cleanly.
+    let bob_proc_carol = bob_group
+        .process_message(
+            &bob_provider,
+            ProtocolMessage::from(
+                MlsMessageIn::tls_deserialize_exact(&add_carol_bytes)
+                    .expect("decode Add Carol for Bob")
+                    .try_into_protocol_message()
+                    .expect("protocol msg"),
+            ),
+        )
+        .expect("legacy Bob processes Add Carol commit");
+    if let ProcessedMessageContent::StagedCommitMessage(staged) = bob_proc_carol.into_content() {
+        bob_group
+            .merge_staged_commit(&bob_provider, *staged)
+            .expect("legacy Bob merges Add Carol");
+    } else {
+        panic!("expected staged commit");
+    }
+
+    // Upgraded Carol joins mixed group from Welcome cleanly.
+    let carol_welcome_in =
+        MlsMessageIn::tls_deserialize_exact(&carol_welcome_bytes).expect("decode Carol Welcome");
+    let MlsMessageBodyIn::Welcome(carol_welcome_inner) = carol_welcome_in.extract() else {
+        panic!("expected Welcome");
+    };
+    let mut carol_group = StagedWelcome::new_from_welcome(
+        &carol_provider,
+        alice_config.join_config(),
+        carol_welcome_inner,
+        Some(alice_group.export_ratchet_tree().into()),
+    )
+    .expect("Carol stages Welcome")
+    .into_group(&carol_provider)
+    .expect("Carol joins mixed group");
+
+    let (e2_ctx, e2_tag) = exported_group_coordinate(&alice_group, &alice_provider, &alice_signer);
+    let next_coord_2 = successor_coordinate(&server_binding, e2_ctx, e2_tag);
+    let parsed_2 = validate_public_commit(&add_carol_bytes, MAX_PUBLIC_MESSAGE_WIRE_BYTES)
+        .expect("validate Add Carol commit framing");
+    let processed_2 = process_public_commit(
+        &server_state,
+        parsed_2,
+        commit_policy(
+            b"add-upgraded-carol",
+            &server_binding,
+            &next_coord_2,
+            now,
+            100,
+        ),
+    )
+    .expect("PublicGroup + wire.rs must accept adding upgraded Carol to mixed group");
+    assert_eq!(processed_2.adds().len(), 1);
+    server_binding = processed_2.next_binding().clone();
+    server_state = processed_2.into_next_state();
+
+    // Step 3: Alice commits a self_update advancing her 0xFF02 epoch_floor to 12.
+    alice_group.set_aad(b"alice-floor-bump-12".to_vec());
+    let alice_update_bundle = alice_group
+        .self_update(
+            &alice_provider,
+            &alice_signer,
+            LeafNodeParameters::builder()
+                .with_capabilities(capabilities_with_partridge_epoch_floor())
+                .with_extensions(leaf_extensions_for_type(
+                    PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+                    build_partridge_epoch_floor_payload(1, genesis_id, 12, pk_hash_v2),
+                ))
+                .build(),
+        )
+        .expect("Alice self_update with bumped 0xFF02 floor");
+    let alice_update_bytes = alice_update_bundle
+        .commit()
+        .tls_serialize_detached()
+        .expect("serialize Alice self_update");
+    alice_group
+        .merge_pending_commit(&alice_provider)
+        .expect("Alice merges self_update");
+
+    // Both Legacy Bob and Upgraded Carol process Alice's 0xFF02 self_update cleanly!
+    for (label, peer_group, peer_provider) in [
+        ("legacy Bob", &mut bob_group, &bob_provider),
+        ("upgraded Carol", &mut carol_group, &carol_provider),
+    ] {
+        let proc = peer_group
+            .process_message(
+                peer_provider,
+                ProtocolMessage::from(
+                    MlsMessageIn::tls_deserialize_exact(&alice_update_bytes)
+                        .expect("decode self_update")
+                        .try_into_protocol_message()
+                        .expect("protocol msg"),
+                ),
+            )
+            .unwrap_or_else(|e| {
+                panic!("{label} failed to process Alice 0xFF02 self_update: {e:?}")
+            });
+        if let ProcessedMessageContent::StagedCommitMessage(staged) = proc.into_content() {
+            peer_group
+                .merge_staged_commit(peer_provider, *staged)
+                .unwrap_or_else(|e| panic!("{label} failed to merge Alice self_update: {e:?}"));
+        } else {
+            panic!("{label} expected staged commit");
+        }
+    }
+
+    let (e3_ctx, e3_tag) = exported_group_coordinate(&alice_group, &alice_provider, &alice_signer);
+    let next_coord_3 = successor_coordinate(&server_binding, e3_ctx, e3_tag);
+    let parsed_3 = validate_public_commit(&alice_update_bytes, MAX_PUBLIC_MESSAGE_WIRE_BYTES)
+        .expect("validate Alice self_update framing");
+    let processed_3 = process_public_commit(
+        &server_state,
+        parsed_3,
+        commit_policy(
+            b"alice-floor-bump-12",
+            &server_binding,
+            &next_coord_3,
+            now,
+            100,
+        ),
+    )
+    .expect("PublicGroup + wire.rs must accept Alice 0xFF02 self_update");
+    let snapshot_3 = processed_3.next_snapshot().to_vec();
+    server_binding = processed_3.next_binding().clone();
+    server_state = processed_3.into_next_state();
+
+    // Verify snapshot round-trip preserves Alice's updated 0xFF02 leaf + Bob's legacy leaf + Carol's 0xFF02 leaf.
+    let reloaded_state = decode_public_group_snapshot(&snapshot_3, &server_binding)
+        .expect("reload snapshot containing mixed legacy and 0xFF02 leaves");
+    let alice_leaf = reloaded_state
+        .public_group()
+        .leaf(LeafNodeIndex::new(0))
+        .expect("Alice leaf");
+    assert_eq!(
+        alice_leaf
+            .extensions()
+            .unknown(PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE)
+            .map(|ext| ext.0.as_slice()),
+        Some(build_partridge_epoch_floor_payload(1, genesis_id, 12, pk_hash_v2).as_slice())
+    );
+    let bob_leaf = reloaded_state
+        .public_group()
+        .leaf(LeafNodeIndex::new(1))
+        .expect("Bob legacy leaf");
+    assert!(bob_leaf.extensions().iter().next().is_none());
+    assert!(bob_leaf.capabilities().extensions().is_empty());
+
+    // Step 4: Legacy Bob self_updates WITHOUT 0xFF02 (staying legacy alongside upgraded peers).
+    bob_group.set_aad(b"bob-legacy-refresh".to_vec());
+    let bob_refresh = bob_group
+        .self_update(
+            &bob_provider,
+            &bob_signer,
+            LeafNodeParameters::builder()
+                .with_capabilities(exact_capabilities())
+                .build(),
+        )
+        .expect("legacy Bob self_update");
+    let bob_refresh_bytes = bob_refresh
+        .commit()
+        .tls_serialize_detached()
+        .expect("serialize legacy Bob self_update");
+    bob_group
+        .merge_pending_commit(&bob_provider)
+        .expect("legacy Bob merges refresh");
+    let (e4_ctx, e4_tag) = exported_group_coordinate(&bob_group, &bob_provider, &bob_signer);
+    let next_coord_4 = successor_coordinate(&server_binding, e4_ctx, e4_tag);
+    let parsed_4 = validate_public_commit(&bob_refresh_bytes, MAX_PUBLIC_MESSAGE_WIRE_BYTES)
+        .expect("validate legacy Bob refresh");
+    let processed_4 = process_public_commit(
+        &server_state,
+        parsed_4,
+        commit_policy(
+            b"bob-legacy-refresh",
+            &server_binding,
+            &next_coord_4,
+            now,
+            100,
+        ),
+    )
+    .expect("PublicGroup + wire.rs must accept legacy Bob self_update in mixed group");
+    server_binding = processed_4.next_binding().clone();
+    server_state = processed_4.into_next_state();
+
+    // Step 5: Legacy Bob upgrades in-place to 0xFF02 via self_update.
+    bob_group.set_aad(b"bob-upgrade-0xff02".to_vec());
+    let bob_upgrade = bob_group
+        .self_update(
+            &bob_provider,
+            &bob_signer,
+            LeafNodeParameters::builder()
+                .with_capabilities(capabilities_with_partridge_epoch_floor())
+                .with_extensions(leaf_extensions_for_type(
+                    PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+                    build_partridge_epoch_floor_payload(1, genesis_id, 1, pk_hash_v1),
+                ))
+                .build(),
+        )
+        .expect("Bob upgrade self_update");
+    let bob_upgrade_bytes = bob_upgrade
+        .commit()
+        .tls_serialize_detached()
+        .expect("serialize Bob upgrade");
+    bob_group
+        .merge_pending_commit(&bob_provider)
+        .expect("Bob merges upgrade");
+    let (e5_ctx, e5_tag) = exported_group_coordinate(&bob_group, &bob_provider, &bob_signer);
+    let next_coord_5 = successor_coordinate(&server_binding, e5_ctx, e5_tag);
+    let parsed_5 = validate_public_commit(&bob_upgrade_bytes, MAX_PUBLIC_MESSAGE_WIRE_BYTES)
+        .expect("validate Bob upgrade framing");
+    let processed_5 = process_public_commit(
+        &server_state,
+        parsed_5,
+        commit_policy(
+            b"bob-upgrade-0xff02",
+            &server_binding,
+            &next_coord_5,
+            now,
+            100,
+        ),
+    )
+    .expect("PublicGroup + wire.rs must accept legacy Bob upgrading to 0xFF02");
+    assert_eq!(processed_5.next_binding().epoch(), 5);
+
+    // --- Scenario B: Legacy Alice (no 0xFF02) creates group, adds Upgraded Bob (0xFF02),
+    //     then Legacy Alice performs a legacy self_update while Bob's 0xFF02 leaf persists. ---
+    let legacy_provider = openmls_libcrux_crypto::Provider::new().expect("legacy provider");
+    let legacy_signer =
+        SignatureKeyPair::new(XWING_CIPHERSUITE.signature_algorithm()).expect("legacy signer");
+    legacy_signer
+        .store(legacy_provider.storage())
+        .expect("store legacy signer");
+    let legacy_config = MlsGroupCreateConfig::builder()
+        .ciphersuite(XWING_CIPHERSUITE)
+        .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+        .use_ratchet_tree_extension(true)
+        .capabilities(exact_capabilities())
+        .lifetime(lifetime)
+        .build();
+    let mut legacy_group = MlsGroup::new_with_group_id(
+        &legacy_provider,
+        &legacy_signer,
+        &legacy_config,
+        GroupId::from_slice(&[0xD5; 32]),
+        CredentialWithKey {
+            credential: BasicCredential::new(TEST_ALICE_CREDENTIAL.to_vec()).into(),
+            signature_key: legacy_signer.to_public_vec().into(),
+        },
+    )
+    .expect("create legacy group");
+    let legacy_gi = legacy_group
+        .export_group_info(legacy_provider.crypto(), &legacy_signer, true)
+        .expect("export legacy GroupInfo")
+        .tls_serialize_detached()
+        .expect("serialize legacy GroupInfo");
+    let legacy_validated = validate_group_info(
+        &legacy_gi,
+        GroupInfoValidationPolicy {
+            expected_basic_credential: TEST_ALICE_CREDENTIAL,
+            expected_signature_key: &legacy_signer.to_public_vec(),
+            now_unix_seconds: now,
+            max_bytes: MAX_GROUP_INFO_WIRE_BYTES,
+            max_ratchet_tree_bytes: 786_432,
+            max_members: 100,
+        },
+    )
+    .expect("validate legacy genesis GroupInfo");
+    let mut legacy_server_binding = binding_for_validated_group(&legacy_validated, 0, 0);
+    let mut legacy_server_state = legacy_validated.into_public_state();
+
+    let upg_provider = openmls_libcrux_crypto::Provider::new().expect("upgraded Bob provider");
+    let upg_signer =
+        SignatureKeyPair::new(XWING_CIPHERSUITE.signature_algorithm()).expect("upgraded Bob");
+    upg_signer
+        .store(upg_provider.storage())
+        .expect("store upgraded Bob");
+    let upg_kp = KeyPackage::builder()
+        .leaf_node_capabilities(capabilities_with_partridge_epoch_floor())
+        .leaf_node_extensions(leaf_extensions_for_type(
+            PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+            build_partridge_epoch_floor_payload(1, genesis_id, 3, pk_hash_v1),
+        ))
+        .key_package_lifetime(lifetime)
+        .build(
+            XWING_CIPHERSUITE,
+            &upg_provider,
+            &upg_signer,
+            CredentialWithKey {
+                credential: BasicCredential::new(TEST_BOB_CREDENTIAL.to_vec()).into(),
+                signature_key: upg_signer.to_public_vec().into(),
+            },
+        )
+        .expect("build upgraded Bob KeyPackage");
+    legacy_group.set_aad(b"legacy-adds-upgraded-bob".to_vec());
+    let (legacy_add_commit, upg_welcome, _) = legacy_group
+        .add_members(
+            &legacy_provider,
+            &legacy_signer,
+            &[upg_kp.key_package().clone()],
+        )
+        .expect("legacy Alice adds upgraded Bob");
+    let legacy_add_bytes = legacy_add_commit
+        .tls_serialize_detached()
+        .expect("serialize legacy Add commit");
+    let upg_welcome_bytes = upg_welcome
+        .tls_serialize_detached()
+        .expect("serialize upgraded Bob Welcome");
+    legacy_group
+        .merge_pending_commit(&legacy_provider)
+        .expect("legacy Alice merges Add");
+    let (b1_ctx, b1_tag) =
+        exported_group_coordinate(&legacy_group, &legacy_provider, &legacy_signer);
+    let b1_coord = successor_coordinate(&legacy_server_binding, b1_ctx, b1_tag);
+    let b1_parsed = validate_public_commit(&legacy_add_bytes, MAX_PUBLIC_MESSAGE_WIRE_BYTES)
+        .expect("validate legacy Add framing");
+    let b1_processed = process_public_commit(
+        &legacy_server_state,
+        b1_parsed,
+        commit_policy(
+            b"legacy-adds-upgraded-bob",
+            &legacy_server_binding,
+            &b1_coord,
+            now,
+            100,
+        ),
+    )
+    .expect("PublicGroup + wire.rs must accept legacy creator adding upgraded 0xFF02 Bob");
+    legacy_server_binding = b1_processed.next_binding().clone();
+    legacy_server_state = b1_processed.into_next_state();
+
+    // Upgraded Bob joins legacy Alice's group via Welcome cleanly.
+    let upg_welcome_in =
+        MlsMessageIn::tls_deserialize_exact(&upg_welcome_bytes).expect("decode Welcome");
+    let MlsMessageBodyIn::Welcome(upg_welcome_inner) = upg_welcome_in.extract() else {
+        panic!("expected Welcome");
+    };
+    let mut upg_bob_group = StagedWelcome::new_from_welcome(
+        &upg_provider,
+        legacy_config.join_config(),
+        upg_welcome_inner,
+        Some(legacy_group.export_ratchet_tree().into()),
+    )
+    .expect("upgraded Bob stages Welcome from legacy Alice")
+    .into_group(&upg_provider)
+    .expect("upgraded Bob joins legacy Alice group");
+
+    // Legacy Alice commits a legacy self_update while upgraded Bob's 0xFF02 leaf persists in tree.
+    legacy_group.set_aad(b"legacy-alice-refresh".to_vec());
+    let legacy_refresh = legacy_group
+        .self_update(
+            &legacy_provider,
+            &legacy_signer,
+            LeafNodeParameters::builder()
+                .with_capabilities(exact_capabilities())
+                .build(),
+        )
+        .expect("legacy Alice self_update");
+    let legacy_refresh_bytes = legacy_refresh
+        .commit()
+        .tls_serialize_detached()
+        .expect("serialize legacy Alice refresh");
+    legacy_group
+        .merge_pending_commit(&legacy_provider)
+        .expect("legacy Alice merges refresh");
+    let upg_proc = upg_bob_group
+        .process_message(
+            &upg_provider,
+            ProtocolMessage::from(
+                MlsMessageIn::tls_deserialize_exact(&legacy_refresh_bytes)
+                    .expect("decode refresh")
+                    .try_into_protocol_message()
+                    .expect("protocol msg"),
+            ),
+        )
+        .expect("upgraded Bob processes legacy Alice self_update");
+    if let ProcessedMessageContent::StagedCommitMessage(staged) = upg_proc.into_content() {
+        upg_bob_group
+            .merge_staged_commit(&upg_provider, *staged)
+            .expect("upgraded Bob merges legacy Alice self_update");
+    } else {
+        panic!("expected staged commit");
+    }
+    let (b2_ctx, b2_tag) =
+        exported_group_coordinate(&legacy_group, &legacy_provider, &legacy_signer);
+    let b2_coord = successor_coordinate(&legacy_server_binding, b2_ctx, b2_tag);
+    let b2_parsed = validate_public_commit(&legacy_refresh_bytes, MAX_PUBLIC_MESSAGE_WIRE_BYTES)
+        .expect("validate legacy refresh framing");
+    let b2_processed = process_public_commit(
+        &legacy_server_state,
+        b2_parsed,
+        commit_policy(
+            b"legacy-alice-refresh",
+            &legacy_server_binding,
+            &b2_coord,
+            now,
+            100,
+        ),
+    )
+    .expect("PublicGroup + wire.rs must accept legacy self_update alongside persisted 0xFF02 leaf");
+    assert_eq!(b2_processed.next_binding().epoch(), 2);
+}
+
+#[test]
+fn partridge_epoch_floor_commit_rejects_malformed_update_path_and_add_key_packages() {
+    let now = frozen_now();
+    let lifetime = Lifetime::init(now - 60, now + 3_600);
+    let genesis_id = [0x55; 16];
+    let pk_hash = [0x66; 32];
+    let valid_payload = build_partridge_epoch_floor_payload(1, genesis_id, 3, pk_hash);
+
+    // Helper: create fresh legacy Alice group + server state at epoch 0.
+    let setup = || {
+        let provider = openmls_libcrux_crypto::Provider::new().expect("provider");
+        let signer =
+            SignatureKeyPair::new(XWING_CIPHERSUITE.signature_algorithm()).expect("signer");
+        signer.store(provider.storage()).expect("store signer");
+        let config = MlsGroupCreateConfig::builder()
+            .ciphersuite(XWING_CIPHERSUITE)
+            .wire_format_policy(openmls::group::PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .use_ratchet_tree_extension(true)
+            .capabilities(exact_capabilities())
+            .lifetime(lifetime)
+            .build();
+        let group = MlsGroup::new_with_group_id(
+            &provider,
+            &signer,
+            &config,
+            GroupId::from_slice(&[0xD4; 32]),
+            CredentialWithKey {
+                credential: BasicCredential::new(TEST_ALICE_CREDENTIAL.to_vec()).into(),
+                signature_key: signer.to_public_vec().into(),
+            },
+        )
+        .expect("create group");
+        let gi = group
+            .export_group_info(provider.crypto(), &signer, true)
+            .expect("export GroupInfo")
+            .tls_serialize_detached()
+            .expect("serialize GroupInfo");
+        let validated = validate_group_info(
+            &gi,
+            GroupInfoValidationPolicy {
+                expected_basic_credential: TEST_ALICE_CREDENTIAL,
+                expected_signature_key: &signer.to_public_vec(),
+                now_unix_seconds: now,
+                max_bytes: MAX_GROUP_INFO_WIRE_BYTES,
+                max_ratchet_tree_bytes: 786_432,
+                max_members: 100,
+            },
+        )
+        .expect("validate genesis GroupInfo");
+        let binding = binding_for_validated_group(&validated, 0, 0);
+        (
+            provider,
+            signer,
+            group,
+            validated.into_public_state(),
+            binding,
+        )
+    };
+
+    let bad_commit_cases: Vec<(&str, u16, Vec<u8>)> = vec![
+        ("unknown ext 0xFF03", 0xFF03, valid_payload.clone()),
+        ("retired ext 0xFF00", 0xFF00, valid_payload.clone()),
+        ("wrong len 0", PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE, vec![]),
+        (
+            "wrong len 57",
+            PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+            valid_payload[..57].to_vec(),
+        ),
+        ("wrong len 59", PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE, {
+            let mut v = valid_payload.clone();
+            v.push(0x99);
+            v
+        }),
+        (
+            "wrong version 0",
+            PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+            build_partridge_epoch_floor_payload(0, genesis_id, 3, pk_hash),
+        ),
+        (
+            "wrong version 2",
+            PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+            build_partridge_epoch_floor_payload(2, genesis_id, 3, pk_hash),
+        ),
+        (
+            "epoch_floor > MAX_PROTOCOL_INTEGER",
+            PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+            build_partridge_epoch_floor_payload(1, genesis_id, MAX_PROTOCOL_INTEGER + 1, pk_hash),
+        ),
+    ];
+
+    // 1. Every bad extension in a self_update UpdatePath MUST fail with InvalidCommitUpdatePath.
+    for (label, ext_type, payload) in &bad_commit_cases {
+        let (provider, signer, mut group, state, binding) = setup();
+        let caps = Capabilities::new(
+            Some(&[ProtocolVersion::Mls10]),
+            Some(&[XWING_CIPHERSUITE]),
+            Some(&[ExtensionType::Unknown(*ext_type)]),
+            Some(&[]),
+            Some(&[CredentialType::Basic]),
+        );
+        group.set_aad(b"bad-update-path".to_vec());
+        let bundle = group
+            .self_update(
+                &provider,
+                &signer,
+                LeafNodeParameters::builder()
+                    .with_capabilities(caps)
+                    .with_extensions(leaf_extensions_for_type(*ext_type, payload.clone()))
+                    .build(),
+            )
+            .expect("OpenMLS builds opaque unknown extension self_update");
+        let commit_bytes = bundle
+            .commit()
+            .tls_serialize_detached()
+            .expect("serialize bad self_update");
+        group
+            .merge_pending_commit(&provider)
+            .expect("merge locally");
+        let (ctx, tag) = exported_group_coordinate(&group, &provider, &signer);
+        let next_coord = successor_coordinate(&binding, ctx, tag);
+        let parsed = validate_public_commit(&commit_bytes, MAX_PUBLIC_MESSAGE_WIRE_BYTES)
+            .expect("structural framing passes");
+        assert_eq!(
+            process_public_commit(
+                &state,
+                parsed,
+                commit_policy(b"bad-update-path", &binding, &next_coord, now, 100),
+            )
+            .expect_err("bad UpdatePath extension must fail"),
+            WireValidationError::InvalidCommitUpdatePath,
+            "self_update with {label} must fail with InvalidCommitUpdatePath"
+        );
+    }
+
+    // 2. Duplicate 0xFF02 in UpdatePath capabilities.extensions MUST fail with InvalidCommitUpdatePath.
+    {
+        let (provider, signer, mut group, state, binding) = setup();
+        let dup_caps = Capabilities::new(
+            Some(&[ProtocolVersion::Mls10]),
+            Some(&[XWING_CIPHERSUITE]),
+            Some(&[
+                ExtensionType::Unknown(PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE),
+                ExtensionType::Unknown(PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE),
+            ]),
+            Some(&[]),
+            Some(&[CredentialType::Basic]),
+        );
+        group.set_aad(b"dup-cap-update".to_vec());
+        let bundle = group
+            .self_update(
+                &provider,
+                &signer,
+                LeafNodeParameters::builder()
+                    .with_capabilities(dup_caps)
+                    .with_extensions(leaf_extensions_for_type(
+                        PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+                        valid_payload.clone(),
+                    ))
+                    .build(),
+            )
+            .expect("OpenMLS builds duplicate-capability self_update");
+        let commit_bytes = bundle
+            .commit()
+            .tls_serialize_detached()
+            .expect("serialize duplicate-capability self_update");
+        group
+            .merge_pending_commit(&provider)
+            .expect("merge locally");
+        let (ctx, tag) = exported_group_coordinate(&group, &provider, &signer);
+        let next_coord = successor_coordinate(&binding, ctx, tag);
+        let parsed = validate_public_commit(&commit_bytes, MAX_PUBLIC_MESSAGE_WIRE_BYTES)
+            .expect("structural framing passes");
+        assert_eq!(
+            process_public_commit(
+                &state,
+                parsed,
+                commit_policy(b"dup-cap-update", &binding, &next_coord, now, 100),
+            )
+            .expect_err("duplicate 0xFF02 in UpdatePath capabilities must fail"),
+            WireValidationError::InvalidCommitUpdatePath
+        );
+    }
+
+    // 3. Every bad extension in an Add proposal KeyPackage MUST fail with InvalidCommitAdd.
+    for (label, ext_type, payload) in &bad_commit_cases {
+        let (provider, signer, mut group, state, binding) = setup();
+        let bob_provider = openmls_libcrux_crypto::Provider::new().expect("Bob provider");
+        let bob_signer =
+            SignatureKeyPair::new(XWING_CIPHERSUITE.signature_algorithm()).expect("Bob signer");
+        bob_signer
+            .store(bob_provider.storage())
+            .expect("store Bob signer");
+        let bad_caps = Capabilities::new(
+            Some(&[ProtocolVersion::Mls10]),
+            Some(&[XWING_CIPHERSUITE]),
+            Some(&[ExtensionType::Unknown(*ext_type)]),
+            Some(&[]),
+            Some(&[CredentialType::Basic]),
+        );
+        let bob_kp = KeyPackage::builder()
+            .leaf_node_capabilities(bad_caps)
+            .leaf_node_extensions(leaf_extensions_for_type(*ext_type, payload.clone()))
+            .key_package_lifetime(lifetime)
+            .build(
+                XWING_CIPHERSUITE,
+                &bob_provider,
+                &bob_signer,
+                CredentialWithKey {
+                    credential: BasicCredential::new(TEST_BOB_CREDENTIAL.to_vec()).into(),
+                    signature_key: bob_signer.to_public_vec().into(),
+                },
+            )
+            .expect("OpenMLS builds opaque unknown extension KeyPackage");
+        group.set_aad(b"bad-add-kp".to_vec());
+        let (commit, _, _) = group
+            .add_members(&provider, &signer, &[bob_kp.key_package().clone()])
+            .expect("OpenMLS adds opaque unknown extension KeyPackage");
+        let commit_bytes = commit
+            .tls_serialize_detached()
+            .expect("serialize bad Add commit");
+        group
+            .merge_pending_commit(&provider)
+            .expect("merge locally");
+        let (ctx, tag) = exported_group_coordinate(&group, &provider, &signer);
+        let next_coord = successor_coordinate(&binding, ctx, tag);
+        let parsed = validate_public_commit(&commit_bytes, MAX_PUBLIC_MESSAGE_WIRE_BYTES)
+            .expect("structural framing passes");
+        assert_eq!(
+            process_public_commit(
+                &state,
+                parsed,
+                commit_policy(b"bad-add-kp", &binding, &next_coord, now, 100),
+            )
+            .expect_err("bad Add KeyPackage extension must fail"),
+            WireValidationError::InvalidCommitAdd,
+            "Add Commit with {label} must fail with InvalidCommitAdd"
         );
     }
 }
