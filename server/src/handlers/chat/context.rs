@@ -636,6 +636,8 @@ pub(crate) fn auth_repository_failure(
         E::DevicePendingApproval => {
             if endpoint.declares(C::DevicePendingApproval) {
                 C::DevicePendingApproval
+            } else if endpoint.declares(C::DeviceUnattested) {
+                C::DeviceUnattested
             } else {
                 C::NotAuthorized
             }

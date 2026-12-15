@@ -429,7 +429,7 @@ pub async fn rate_limit_middleware(request: Request, next: Next) -> Result<Respo
     // A valid fetch is exempt from the shared pre-auth bucket: another
     // device's wrong fetch tokens must not block this one. Malformed or
     // unauthorized ingress still needs a per-IP cap before expensive auth.
-    if path == "/xrpc/blue.catbird.labyrinth.getRecoveryShare"
+    if path == "/xrpc/blue.catbird.partridge.getRecoveryShare"
         && request.method() == axum::http::Method::POST
     {
         let client_ip = extract_client_ip(&request);
@@ -446,16 +446,17 @@ pub async fn rate_limit_middleware(request: Request, next: Next) -> Result<Respo
     }
     let client_ip = extract_client_ip(&request);
 
+    let log_path = crate::rendezvous::redact_rendezvous_path(&path);
     match IP_LIMITER.check(&client_ip) {
         Ok(()) => {
-            tracing::debug!(path = %path, "IP pre-auth rate limit passed");
+            tracing::debug!(path = %log_path, "IP pre-auth rate limit passed");
             Ok(next.run(request).await)
         }
         Err(retry_after) => {
             tracing::warn!(
                 "IP pre-auth rate limit exceeded for {}: {} (retry after {} seconds)",
                 client_ip,
-                path,
+                log_path,
                 retry_after
             );
             Ok(rate_limited_response(retry_after))

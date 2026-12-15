@@ -156,6 +156,7 @@ fn recovery_failure(endpoint: ChatEndpoint, error: RecoveryRepositoryError) -> C
             ChatFailure::protocol(endpoint, C::StaleCoordinates)
         }
         E::RecoveryMissing => ChatFailure::protocol(endpoint, C::LeafRecoveryNotFound),
+        E::DeviceUnattested => ChatFailure::protocol(endpoint, C::DeviceUnattested),
         E::PackageUnavailable | E::PackageHydration(P::PackageMissing) => {
             ChatFailure::protocol(endpoint, C::KeyPackageUnavailable)
         }
@@ -340,6 +341,10 @@ mod tests {
                 E::PackageHydration(P::PackageMissing),
             ),
             unavailable
+        );
+        assert_eq!(
+            wire(ChatEndpoint::RequestLeafRecovery, E::DeviceUnattested),
+            (403, false, Some("DeviceUnattested"))
         );
     }
 }

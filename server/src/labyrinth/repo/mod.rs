@@ -82,7 +82,7 @@ pub async fn advisory_lock(conn: &mut PgConnection, key: &str) -> LabyrinthResul
 /// Open the transaction-bound retention scope: every DELETE of a labyrinth row
 /// must run inside it.
 pub async fn open_retention_scope(conn: &mut PgConnection) -> LabyrinthResult<()> {
-    sqlx::query("SELECT labyrinth.open_retention_scope()")
+    sqlx::query("SELECT partridge.open_retention_scope()")
         .execute(&mut *conn)
         .await?;
     Ok(())

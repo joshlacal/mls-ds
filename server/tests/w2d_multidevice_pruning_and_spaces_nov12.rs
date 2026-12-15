@@ -13,7 +13,7 @@
 //!    and signed `403` `denial` passthrough + subscriber withdrawal; `relaySpaceRead` allowing
 //!    `com.atproto.space.listWriters`, forwarding `acceptSignature`, and preserving response proof
 //!    headers; `removeWriter` emitting `#repoRemoved` and `notifySpaceUpdate`).
-//! 4. `D-1` Signed `blue.catbird.labyrinth.getMailboxKeysRecord` CARv1 + ATProto v3 commit + MST
+//! 4. `D-1` Signed `blue.catbird.partridge.getMailboxKeysRecord` CARv1 + ATProto v3 commit + MST
 //!    inclusion/non-inclusion proof verification over HTTP (`200` verified inclusion, `404`
 //!    authenticated MST non-inclusion, `502 UpstreamError` on unsigned `404`/`200` JSON, bad
 //!    commit signature, tampered record block, or `epochNumber > 999_999_999_999`, plus strict
@@ -626,7 +626,7 @@ impl DeviceIdentity {
         raw_device_id: &str,
         params: &[(&str, &str)],
     ) -> Request<Body> {
-        let nsid = format!("blue.catbird.labyrinth.{name}");
+        let nsid = format!("blue.catbird.partridge.{name}");
         let mut qs = url::form_urlencoded::Serializer::new(String::new());
         for (k, v) in params {
             qs.append_pair(k, v);
@@ -662,11 +662,11 @@ impl DeviceIdentity {
             .uri(format!("/xrpc/{nsid}?{query}"))
             .header("authorization", format!("Bearer {token}"))
             .header(
-                "catbird-labyrinth-read",
+                "catbird-partridge-read",
                 URL_SAFE_NO_PAD.encode(&claim_bytes),
             )
             .header(
-                "catbird-labyrinth-read-signature",
+                "catbird-partridge-read-signature",
                 URL_SAFE_NO_PAD.encode(sig.to_bytes()),
             )
             .body(Body::empty())
@@ -679,7 +679,7 @@ impl DeviceIdentity {
         raw_actor_id: &str,
         extra_params: &[(&str, &str)],
     ) -> Request<Body> {
-        let nsid = format!("blue.catbird.labyrinth.{name}");
+        let nsid = format!("blue.catbird.partridge.{name}");
         let mut qs = url::form_urlencoded::Serializer::new(String::new());
         qs.append_pair("actorDeviceId", raw_actor_id);
         for (k, v) in extra_params {
@@ -716,11 +716,11 @@ impl DeviceIdentity {
             .uri(format!("/xrpc/{nsid}?{query}"))
             .header("authorization", format!("Bearer {token}"))
             .header(
-                "catbird-labyrinth-read",
+                "catbird-partridge-read",
                 URL_SAFE_NO_PAD.encode(&claim_bytes),
             )
             .header(
-                "catbird-labyrinth-read-signature",
+                "catbird-partridge-read-signature",
                 URL_SAFE_NO_PAD.encode(sig.to_bytes()),
             )
             .body(Body::empty())
@@ -728,7 +728,7 @@ impl DeviceIdentity {
     }
 
     fn labyrinth_post_request(&self, name: &str, payload: &Value) -> Request<Body> {
-        let nsid = format!("blue.catbird.labyrinth.{name}");
+        let nsid = format!("blue.catbird.partridge.{name}");
         let body = serde_json::to_vec(payload).unwrap();
         let operation_id = *Uuid::new_v4().as_bytes();
         let signed_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -742,7 +742,7 @@ impl DeviceIdentity {
         .unwrap();
         let sig = self
             .device_signing
-            .sign(&[b"CATBIRD-LABYRINTH-WRITE\0".as_slice(), &write_claim].concat());
+            .sign(&[b"CATBIRD-PARTRIDGE-WRITE\0".as_slice(), &write_claim].concat());
         let now = Utc::now().timestamp();
         let aud = catbird_server::auth::expected_mls_service_ref();
         let token = sign_es256_jwt(
@@ -764,11 +764,11 @@ impl DeviceIdentity {
             .header("content-type", "application/json")
             .header("authorization", format!("Bearer {token}"))
             .header(
-                "catbird-labyrinth-write",
+                "catbird-partridge-write",
                 URL_SAFE_NO_PAD.encode(&write_claim),
             )
             .header(
-                "catbird-labyrinth-write-signature",
+                "catbird-partridge-write-signature",
                 URL_SAFE_NO_PAD.encode(sig.to_bytes()),
             )
             .body(Body::from(body))
@@ -1164,7 +1164,7 @@ async fn d2_multidevice_enrollment_approval_and_device_view_end_to_end() {
             &json!({
                 "actorDeviceId": alice_d2.device_id,
                 "authorityDid": "did:web:chat.catbird.blue",
-                "space": format!("at:space/{}/blue.catbird.labyrinth.mailbox/self", alice_acct.did),
+                "space": format!("at:space/{}/blue.catbird.partridge.mailbox/self", alice_acct.did),
                 "delegationToken": "header.payload.sig",
                 "cnfKey": "did:key:zDnaerx9CtbPJ1q36T5Ln5wYt3MQYeGRG5ehnPAmxcf5mDZpv",
             }),
@@ -2062,7 +2062,7 @@ async fn y7_pruning_requires_recipient_quorum_after_72h_or_the_30d_ceiling() {
     // evidence. Re-sending the sender ACK after 72h must still retain the
     // payload while the only recipient is dormant.
     let fix2_space_uri = format!(
-        "at:space/{self_did}/blue.catbird.labyrinth.conversation/{}-0",
+        "at:space/{self_did}/blue.catbird.partridge.conversation/{}-0",
         fix2.conversation_id
     );
     sqlx::query(
@@ -2690,7 +2690,7 @@ async fn nov12_space_host_and_fc03_space_relays_end_to_end() {
 fn sample_mailbox_value(epoch_number: i64) -> Value {
     let bytes = |len| json!({ "$bytes": STANDARD.encode(vec![0x42_u8; len]) });
     json!({
-        "$type": "blue.catbird.labyrinth.mailboxKeys",
+        "$type": "blue.catbird.partridge.mailboxKeys",
         "current": {
             "epochNumber": epoch_number,
             "authPubkey": bytes(32),
@@ -2724,13 +2724,13 @@ async fn d1_get_mailbox_keys_record_verifies_signed_car_proofs_over_http() {
         target_did,
         "3l2aaaaaaaaaa",
         &pds_secret,
-        &[("blue.catbird.labyrinth.mailboxKeys/000000000007", &val_7)],
+        &[("blue.catbird.partridge.mailboxKeys/000000000007", &val_7)],
     );
     let (wrong_sig_car, _) = build_signed_repo_car(
         target_did,
         "3l2aaaaaaaaaa",
         &wrong_secret,
-        &[("blue.catbird.labyrinth.mailboxKeys/000000000007", &val_7)],
+        &[("blue.catbird.partridge.mailboxKeys/000000000007", &val_7)],
     );
     let mut tampered_car = valid_car.clone();
     if let Some(last) = tampered_car.last_mut() {
@@ -2741,7 +2741,7 @@ async fn d1_get_mailbox_keys_record_verifies_signed_car_proofs_over_http() {
         target_did,
         "3l2aaaaaaaaaa",
         &pds_secret,
-        &[("blue.catbird.labyrinth.mailboxKeys/self", &val_overflow)],
+        &[("blue.catbird.partridge.mailboxKeys/self", &val_overflow)],
     );
 
     // Modes:
@@ -2806,7 +2806,7 @@ async fn d1_get_mailbox_keys_record_verifies_signed_car_proofs_over_http() {
                         assert_eq!(q.get("did").map(String::as_str), Some(target_did));
                         assert_eq!(
                             q.get("collection").map(String::as_str),
-                            Some("blue.catbird.labyrinth.mailboxKeys")
+                            Some("blue.catbird.partridge.mailboxKeys")
                         );
                         assert!(
                             headers.get("authorization").is_none(),
@@ -2821,7 +2821,7 @@ async fn d1_get_mailbox_keys_record_verifies_signed_car_proofs_over_http() {
                             2 => (
                                 StatusCode::OK,
                                 Json(json!({
-                                    "uri": format!("at://{target_did}/blue.catbird.labyrinth.mailboxKeys/000000000007"),
+                                    "uri": format!("at://{target_did}/blue.catbird.partridge.mailboxKeys/000000000007"),
                                     "cid": "bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                                     "value": val_7,
                                 })),
@@ -2904,11 +2904,11 @@ async fn d1_get_mailbox_keys_record_verifies_signed_car_proofs_over_http() {
     );
     assert_eq!(
         ok_body["uri"],
-        format!("at://{target_did}/blue.catbird.labyrinth.mailboxKeys/000000000007")
+        format!("at://{target_did}/blue.catbird.partridge.mailboxKeys/000000000007")
     );
     assert_eq!(
         ok_body["cid"],
-        valid_cids["blue.catbird.labyrinth.mailboxKeys/000000000007"].to_string()
+        valid_cids["blue.catbird.partridge.mailboxKeys/000000000007"].to_string()
     );
     assert_eq!(ok_body["value"]["current"]["epochNumber"], 7);
 
@@ -3187,7 +3187,7 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
         &alice_acct.did,
         "3l2aaaaaaaaaa",
         &pds_secret,
-        &[("blue.catbird.labyrinth.mailboxKeys/self", &mbx_val)],
+        &[("blue.catbird.partridge.mailboxKeys/self", &mbx_val)],
     );
     let pds_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pds_addr = pds_listener.local_addr().unwrap();
@@ -3293,13 +3293,15 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
     assert_eq!(st_b2, StatusCode::OK, "{b2_body}");
     assert_eq!(b2_body["device"]["status"], "pending_approval");
 
-    let (bob_genesis_epoch, _bob_link0) =
+    let (bob_genesis_epoch, bob_link0) =
         build_epoch_public_for_device(&bob_d2, 0, [0x11_u8; 32], None, None);
+    let bob_genesis_promo =
+        build_promotion_sig_for_device(&bob_d2, bob_link0.signing_seed, &bob_link0.head);
     let (st_bob_gen, bob_gen_body) = http::send(
         router.clone(),
         bob_d2.labyrinth_post_request(
             "publishEpochHead",
-            &json!({ "epoch": bob_genesis_epoch.clone() }),
+            &json!({ "epoch": bob_genesis_epoch.clone(), "promotionSig": bob_genesis_promo.clone() }),
         ),
     )
     .await;
@@ -3319,6 +3321,7 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
     .unwrap();
     assert_eq!(bob_d2_status_db, "pending_approval");
 
+    // P0 S2a: while awake local sibling `bob_d1` exists, 61 minutes is NOT enough (24-hour deny window).
     {
         let mut tx = pool.begin().await.unwrap();
         sqlx::query("SET LOCAL session_replication_role = replica")
@@ -3337,15 +3340,50 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
         .unwrap();
         tx.commit().await.unwrap();
     }
+    let (bob_61m_status, bob_61m_body) = http::send(
+        router.clone(),
+        bob_d2.labyrinth_post_request(
+            "publishEpochHead",
+            &json!({ "epoch": bob_genesis_epoch.clone(), "promotionSig": bob_genesis_promo.clone() }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        bob_61m_status,
+        StatusCode::UNAUTHORIZED,
+        "awake local sibling enforces 24-hour deny window: {bob_61m_body}"
+    );
+
+    {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE chat.device_promotion_audit \
+                SET recorded_at = clock_timestamp() - interval '24 hours 1 minute' \
+              WHERE user_did = $1 AND device_id = $2 AND event_kind = 'pending_notice'",
+        )
+        .bind(&bob_acct.did)
+        .bind(bob_d2.device_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
     let (bob_aged_status, bob_aged_body) = http::send(
         router.clone(),
-        bob_d2.labyrinth_post_request("publishEpochHead", &json!({ "epoch": bob_genesis_epoch })),
+        bob_d2.labyrinth_post_request(
+            "publishEpochHead",
+            &json!({ "epoch": bob_genesis_epoch, "promotionSig": bob_genesis_promo }),
+        ),
     )
     .await;
     // That genesis is also Bob's epoch head (`epoch = 0`) for the foreign-DID read tests.
     assert_eq!(bob_aged_status, StatusCode::OK, "{bob_aged_body}");
-    let bob_d2_promoted: String = sqlx::query_scalar(
-        "SELECT status FROM chat.devices WHERE user_did = $1 AND device_id = $2",
+    let (bob_d2_promoted, bob_d2_tier): (String, String) = sqlx::query_as(
+        "SELECT status, verification_tier FROM chat.devices WHERE user_did = $1 AND device_id = $2",
     )
     .bind(&bob_acct.did)
     .bind(bob_d2.device_id)
@@ -3353,6 +3391,7 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
     .await
     .unwrap();
     assert_eq!(bob_d2_promoted, "active");
+    assert_eq!(bob_d2_tier, "unattested");
 
     // 2. Alice enrolls `alice_d1` (`active`) and publishes genesis `epoch = 0`.
     let alice_d1 = DeviceIdentity::build(&alice_acct, "Alice Lost iPhone", 2);
@@ -3362,9 +3401,14 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
 
     let (alice_ep0, alice_link0) =
         build_epoch_public_for_device(&alice_d1, 0, [0x21_u8; 32], None, None);
+    let alice_ep0_promo =
+        build_promotion_sig_for_device(&alice_d1, alice_link0.signing_seed, &alice_link0.head);
     let (st_ep0, ep0_body) = http::send(
         router.clone(),
-        alice_d1.labyrinth_post_request("publishEpochHead", &json!({ "epoch": alice_ep0 })),
+        alice_d1.labyrinth_post_request(
+            "publishEpochHead",
+            &json!({ "epoch": alice_ep0, "promotionSig": alice_ep0_promo }),
+        ),
     )
     .await;
     assert_eq!(st_ep0, StatusCode::OK, "alice genesis epoch=0: {ep0_body}");
@@ -3519,16 +3563,21 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
 
     // 6. Forged `prevSig` at `epoch = 1` (without Epoch 0's XEdDSA secret) fails closed (`400`)
     //    and leaves `alice_d2` in `pending_approval`!
-    let (forged_ep1, _) = build_epoch_public_for_device(
+    let (forged_ep1, forged_link1) = build_epoch_public_for_device(
         &alice_d2,
         1,
         [0x31_u8; 32],
         Some(alice_link0),
         Some([0x99_u8; 32]),
     );
+    let forged_ep1_promo =
+        build_promotion_sig_for_device(&alice_d2, forged_link1.signing_seed, &forged_link1.head);
     let (st_forged, forged_body) = http::send(
         router.clone(),
-        alice_d2.labyrinth_post_request("publishEpochHead", &json!({ "epoch": forged_ep1 })),
+        alice_d2.labyrinth_post_request(
+            "publishEpochHead",
+            &json!({ "epoch": forged_ep1, "promotionSig": forged_ep1_promo }),
+        ),
     )
     .await;
     assert_eq!(st_forged, StatusCode::BAD_REQUEST, "{forged_body}");
@@ -3550,16 +3599,24 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
     .unwrap();
     assert_eq!(status_after_forged, "pending_approval");
 
-    // 7. Phase 1 `promotionSig` verification (`acf_00019fc8`):
-    //    Submitting `valid_ep1` with a forged `promotionSig` ALWAYS fails closed
-    //    (`401 NotAuthorized`) and keeps `alice_d2` in `pending_approval`. Once
+    // 7. P0 S1 unconditional `promotionSig` verification:
+    //    Omitting OR forging `promotionSig` ALWAYS fails closed (`401 NotAuthorized`)
+    //    and keeps `alice_d2` in `pending_approval` (no env escape hatch). Once
     //    `promotionSig` proves caller-bound possession of the epoch signing secret,
     //    promotion succeeds at once even while another device is awake (overriding
-    //    the sibling approval and one-hour deny window). Requiring `promotionSig`
-    //    when omitted is gated behind `LABYRINTH_REQUIRE_PROMOTION_SIG=true` during
-    //    Phase 1 rollout so existing clients continue to rotate heads.
+    //    the sibling approval and 24-hour deny window) with `verification_tier = 'verified'`.
     let (valid_ep1, alice_link1) =
         build_epoch_public_for_device(&alice_d2, 1, [0x32_u8; 32], Some(alice_link0), None);
+    let (st_ep1_missing_promo, ep1_missing_promo_body) = http::send(
+        router.clone(),
+        alice_d2.labyrinth_post_request("publishEpochHead", &json!({ "epoch": valid_ep1.clone() })),
+    )
+    .await;
+    assert_eq!(
+        st_ep1_missing_promo,
+        StatusCode::UNAUTHORIZED,
+        "S1: chained EpochPublic without promotionSig must fail closed unconditionally: {ep1_missing_promo_body}"
+    );
     let alice_d1_awake: bool = sqlx::query_scalar(
         "SELECT last_active_at > now() - interval '72 hours' FROM chat.devices \
           WHERE user_did = $1 AND device_id = $2 AND status = 'active'",
@@ -3605,7 +3662,7 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
         router.clone(),
         alice_d2.labyrinth_post_request(
             "publishEpochHead",
-            &json!({ "epoch": valid_ep1.clone(), "promotionSig": valid_promo_d2 }),
+            &json!({ "epoch": valid_ep1.clone(), "promotionSig": valid_promo_d2.clone() }),
         ),
     )
     .await;
@@ -3618,13 +3675,16 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
     // Idempotent replay of `epoch = 1` also succeeds (`200 OK`).
     let (st_ep1_replay, ep1_replay_body) = http::send(
         router.clone(),
-        alice_d2.labyrinth_post_request("publishEpochHead", &json!({ "epoch": valid_ep1 })),
+        alice_d2.labyrinth_post_request(
+            "publishEpochHead",
+            &json!({ "epoch": valid_ep1, "promotionSig": valid_promo_d2 }),
+        ),
     )
     .await;
     assert_eq!(st_ep1_replay, StatusCode::OK, "{ep1_replay_body}");
 
-    let status_after_promote: String = sqlx::query_scalar(
-        "SELECT status FROM chat.devices WHERE user_did = $1 AND device_id = $2",
+    let (status_after_promote, tier_after_promote): (String, String) = sqlx::query_as(
+        "SELECT status, verification_tier FROM chat.devices WHERE user_did = $1 AND device_id = $2",
     )
     .bind(&alice_acct.did)
     .bind(alice_d2.device_id)
@@ -3635,6 +3695,7 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
         status_after_promote, "active",
         "a chained restore must atomically promote pending_approval -> active"
     );
+    assert_eq!(tier_after_promote, "verified");
     let promotion_audit_count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM chat.device_promotion_audit \
           WHERE user_did = $1 AND device_id = $2 AND event_kind = 'recovery_promoted'",
@@ -3761,7 +3822,7 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
     assert_eq!(er1_status, StatusCode::OK, "{er1_body}");
     let erin_vid = [0x44_u8; 16];
     sqlx::query(
-        "INSERT INTO labyrinth.recovery_shares \
+        "INSERT INTO partridge.recovery_shares \
          (owner_did, vdevice_id, mechanism, encrypted_share, nonce, kek_key_id, fetch_verifier, created_by_device_id, created_at) \
          VALUES ($1, $2, 'passkey', $3, $4, 'test-kek-1', $5, $6, now())",
     )
@@ -3785,7 +3846,7 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
     assert_eq!(er2_status, StatusCode::OK, "{er2_body}");
     assert_eq!(
         er2_body["device"]["status"], "pending_approval",
-        "live labyrinth.recovery_shares must hold post-revocation re-enrollment in pending_approval"
+        "live partridge.recovery_shares must hold post-revocation re-enrollment in pending_approval"
     );
     let (er2_del_status, _) = http::send(
         router.clone(),
@@ -3810,10 +3871,16 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
     .await;
     assert_eq!(dv2_read, StatusCode::OK, "{dv2_read_body}");
     // The new active device can publish its genesis head at once.
-    let (dave_genesis, _) = build_epoch_public_for_device(&dave_d2, 0, [0x55_u8; 32], None, None);
+    let (dave_genesis, dave_link0) =
+        build_epoch_public_for_device(&dave_d2, 0, [0x55_u8; 32], None, None);
+    let dave_promo =
+        build_promotion_sig_for_device(&dave_d2, dave_link0.signing_seed, &dave_link0.head);
     let (dv_genesis_status, dv_genesis_body) = http::send(
         router.clone(),
-        dave_d2.labyrinth_post_request("publishEpochHead", &json!({ "epoch": dave_genesis })),
+        dave_d2.labyrinth_post_request(
+            "publishEpochHead",
+            &json!({ "epoch": dave_genesis, "promotionSig": dave_promo }),
+        ),
     )
     .await;
     assert_eq!(dv_genesis_status, StatusCode::OK, "{dv_genesis_body}");
@@ -3856,7 +3923,7 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
         match protect {
             0 => {
                 sqlx::query(
-                    "INSERT INTO labyrinth.epoch_head_floors (did, max_epoch_number, updated_at) \
+                    "INSERT INTO partridge.epoch_head_floors (did, max_epoch_number, updated_at) \
                      VALUES ($1, 3, clock_timestamp())",
                 )
                 .bind(&acct.did)
@@ -3950,12 +4017,15 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
         !carol_d1_dormant,
         "recovery eligibility must not shorten the delivery dormancy window"
     );
-    let (carol_genesis, _) = build_epoch_public_for_device(&carol_d2, 0, [0x44_u8; 32], None, None);
+    let (carol_genesis, carol_link0) =
+        build_epoch_public_for_device(&carol_d2, 0, [0x44_u8; 32], None, None);
+    let carol_promo =
+        build_promotion_sig_for_device(&carol_d2, carol_link0.signing_seed, &carol_link0.head);
     let (c_early_status, c_early_body) = http::send(
         router.clone(),
         carol_d2.labyrinth_post_request(
             "publishEpochHead",
-            &json!({ "epoch": carol_genesis.clone() }),
+            &json!({ "epoch": carol_genesis.clone(), "promotionSig": carol_promo.clone() }),
         ),
     )
     .await;
@@ -3968,7 +4038,7 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
             .unwrap();
         sqlx::query(
             "UPDATE chat.device_promotion_audit \
-                SET recorded_at = clock_timestamp() - interval '61 minutes' \
+                SET recorded_at = clock_timestamp() - interval '24 hours 1 minute' \
               WHERE user_did = $1 AND device_id = $2 AND event_kind = 'pending_notice'",
         )
         .bind(&carol_acct.did)
@@ -3978,8 +4048,8 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
         .unwrap();
         tx.commit().await.unwrap();
     }
-    // A genesis head proves no recovery secret, but once the one-hour deny
-    // window has passed without a denial it promotes, even with an awake sibling.
+    // A genesis head proves no recovery secret, but once the 24-hour active-sibling
+    // deny window has passed without a denial it promotes as `unattested`.
     sqlx::query(
         "UPDATE chat.devices SET last_active_at = $3, dormant_at = NULL \
           WHERE user_did = $1 AND device_id = $2",
@@ -3992,12 +4062,15 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
     .unwrap();
     let (c_restore_status, c_restore_body) = http::send(
         router.clone(),
-        carol_d2.labyrinth_post_request("publishEpochHead", &json!({ "epoch": carol_genesis })),
+        carol_d2.labyrinth_post_request(
+            "publishEpochHead",
+            &json!({ "epoch": carol_genesis, "promotionSig": carol_promo }),
+        ),
     )
     .await;
     assert_eq!(c_restore_status, StatusCode::OK, "{c_restore_body}");
-    let c_final_status: String = sqlx::query_scalar(
-        "SELECT status FROM chat.devices WHERE user_did = $1 AND device_id = $2",
+    let (c_final_status, c_final_tier): (String, String) = sqlx::query_as(
+        "SELECT status, verification_tier FROM chat.devices WHERE user_did = $1 AND device_id = $2",
     )
     .bind(&carol_acct.did)
     .bind(carol_d2.device_id)
@@ -4005,6 +4078,7 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
     .await
     .unwrap();
     assert_eq!(c_final_status, "active");
+    assert_eq!(c_final_tier, "unattested");
 
     pool.close().await;
 }
@@ -4829,7 +4903,7 @@ async fn r2_spaces_nov12_client_attestation_notify_null_memberspace_check_access
 
     // 4. Finding 5(c) Part 2: Hosted `com.atproto.space.{putRecord,getRecord,getRepo}`
     //    with `STAR` v0.2 (`application/vnd.dasl.star`) + `Atproto-Space-Record` / `Atproto-Space-Commit` MACs!
-    let collection = "blue.catbird.labyrinth.archive";
+    let collection = "blue.catbird.partridge.archive";
     let mut cids = Vec::new();
     for (rkey, payload_byte) in [("3k2rec0000001", 0xA1_u8), ("3k2rec0000002", 0xB2_u8)] {
         let put_resp = http_client
@@ -5373,10 +5447,10 @@ async fn b1_b10_a6_r2_remediation_end_to_end() {
             serde_json::to_vec(&json!({
                 "space": space_uri,
                 "repo": fix.recipient_did,
-                "collection": "blue.catbird.labyrinth.batch",
+                "collection": "blue.catbird.partridge.batch",
                 "rkey": "3k2forged0001",
                 "record": {
-                    "$type": "blue.catbird.labyrinth.batch",
+                    "$type": "blue.catbird.partridge.batch",
                     "createdAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
                     "threadId": fix.conversation_id.to_string(),
                     "items": [{
@@ -5464,10 +5538,10 @@ async fn b1_b10_a6_r2_remediation_end_to_end() {
             serde_json::to_vec(&json!({
                 "space": space_uri,
                 "repo": fix.sender_did,
-                "collection": "blue.catbird.labyrinth.batch",
+                "collection": "blue.catbird.partridge.batch",
                 "rkey": "3k2malformed01",
                 "record": {
-                    "$type": "blue.catbird.labyrinth.batch",
+                    "$type": "blue.catbird.partridge.batch",
                     "createdAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
                     "threadId": fix.conversation_id.to_string(),
                     "items": [malformed_item],
@@ -5506,10 +5580,10 @@ async fn b1_b10_a6_r2_remediation_end_to_end() {
             serde_json::to_vec(&json!({
                 "space": space_uri,
                 "repo": fix.sender_did,
-                "collection": "blue.catbird.labyrinth.batch",
+                "collection": "blue.catbird.partridge.batch",
                 "rkey": "3k2redaction01",
                 "record": {
-                    "$type": "blue.catbird.labyrinth.batch",
+                    "$type": "blue.catbird.partridge.batch",
                     "createdAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
                     "threadId": fix.conversation_id.to_string(),
                     "items": [malformed_redaction_item],
@@ -5545,10 +5619,10 @@ async fn b1_b10_a6_r2_remediation_end_to_end() {
             serde_json::to_vec(&json!({
                 "space": space_uri,
                 "repo": fix.sender_did,
-                "collection": "blue.catbird.labyrinth.batch",
+                "collection": "blue.catbird.partridge.batch",
                 "rkey": "3k2mixedgen001",
                 "record": {
-                    "$type": "blue.catbird.labyrinth.batch",
+                    "$type": "blue.catbird.partridge.batch",
                     "createdAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
                     "threadId": fix.conversation_id.to_string(),
                     "items": [mixed_generation_item],
@@ -5582,10 +5656,10 @@ async fn b1_b10_a6_r2_remediation_end_to_end() {
             serde_json::to_vec(&json!({
                 "space": space_uri,
                 "repo": fix.sender_did,
-                "collection": "blue.catbird.labyrinth.batch",
+                "collection": "blue.catbird.partridge.batch",
                 "rkey": "3k2sparsehigh1",
                 "record": {
-                    "$type": "blue.catbird.labyrinth.batch",
+                    "$type": "blue.catbird.partridge.batch",
                     "createdAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
                     "threadId": fix.conversation_id.to_string(),
                     "items": [high_item],
@@ -5640,10 +5714,10 @@ async fn b1_b10_a6_r2_remediation_end_to_end() {
             serde_json::to_vec(&json!({
                 "space": space_uri,
                 "repo": fix.sender_did,
-                "collection": "blue.catbird.labyrinth.batch",
+                "collection": "blue.catbird.partridge.batch",
                 "rkey": "3k2sender0001",
                 "record": {
-                    "$type": "blue.catbird.labyrinth.batch",
+                    "$type": "blue.catbird.partridge.batch",
                     "createdAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
                     "threadId": fix.conversation_id.to_string(),
                     "items": [authentic_item],
@@ -5693,10 +5767,10 @@ async fn b1_b10_a6_r2_remediation_end_to_end() {
             serde_json::to_vec(&json!({
                 "space": space_uri,
                 "repo": fix.sender_did,
-                "collection": "blue.catbird.labyrinth.batch",
+                "collection": "blue.catbird.partridge.batch",
                 "rkey": "3k2recompute01",
                 "record": {
-                    "$type": "blue.catbird.labyrinth.batch",
+                    "$type": "blue.catbird.partridge.batch",
                     "createdAt": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
                     "threadId": fix.conversation_id.to_string(),
                     "items": [],
@@ -6204,10 +6278,14 @@ async fn abandoned_pending_devices_expire_through_the_revoked_state() {
     assert_eq!(second.errors, 0, "{second:?}");
     assert_eq!(second.expired.len(), 1, "{second:?}");
     assert_eq!(second.expired[0].device_id, bob_spare.device_id);
-    let (genesis, _) = build_epoch_public_for_device(&bob_spare, 0, [0x37_u8; 32], None, None);
+    let (genesis, g_link) = build_epoch_public_for_device(&bob_spare, 0, [0x37_u8; 32], None, None);
+    let g_promo = build_promotion_sig_for_device(&bob_spare, g_link.signing_seed, &g_link.head);
     let (promote_status, promote_body) = http::send(
         router.clone(),
-        bob_spare.labyrinth_post_request("publishEpochHead", &json!({ "epoch": genesis })),
+        bob_spare.labyrinth_post_request(
+            "publishEpochHead",
+            &json!({ "epoch": genesis, "promotionSig": g_promo }),
+        ),
     )
     .await;
     assert_eq!(promote_status, StatusCode::UNAUTHORIZED, "{promote_body}");

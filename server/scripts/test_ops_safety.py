@@ -560,6 +560,7 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
                 "05-apply-invite-link-migrations.sql",
                 "06-apply-security-hardening-migrations.sql",
                 "07-apply-pending-device-expiry-migration.sql",
+                "08-apply-partridge-cutover-migration.sql",
             ],
         )
         for sql_file in sql_files:
@@ -586,6 +587,7 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             "05-apply-invite-link-migrations.sql",
             "06-apply-security-hardening-migrations.sql",
             "07-apply-pending-device-expiry-migration.sql",
+            "08-apply-partridge-cutover-migration.sql",
         ):
             text = (self.cutover_dir / name).read_text()
             include = r"\ir handoff-migration-object-ownership.inc.psql"
@@ -661,7 +663,8 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             newer,
             applied_here
             + list(self.HARDENING_MIGRATIONS.values())
-            + list(self.EXPIRY_MIGRATIONS.values()),
+            + list(self.EXPIRY_MIGRATIONS.values())
+            + list(self.PARTRIDGE_MIGRATIONS.values()),
         )
         # 04 pins 159 migrations, so the runner must finish before this step.
         self.assertNotIn("05-apply-invite-link-migrations", self.runner_py.read_text())
@@ -722,12 +725,40 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             # sqlx derives the description from the file name.
             description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
             self.assertIn(f"'{description}'", step)
-        # Every migration on disk is covered by step 00, 05, 06 or 07, so the
-        # newest one here is the newest the delivery service can require.
-        newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
-        self.assertEqual(newest, list(self.EXPIRY_MIGRATIONS.values())[-1])
+        # Step 08 starts from the state this step leaves.
+        partridge_step = (self.cutover_dir / "08-apply-partridge-cutover-migration.sql").read_text()
+        newest_here = list(self.EXPIRY_MIGRATIONS.values())[-1]
+        checksum = hashlib.sha384((SERVER / "migrations" / newest_here).read_bytes()).hexdigest()
+        self.assertIn(checksum, partridge_step)
         self.assertNotIn("07-apply-pending-device-expiry", self.runner_py.read_text())
         self.assertNotIn("07-apply-pending-device-expiry", self.runner_sh.read_text())
+
+    PARTRIDGE_MIGRATIONS = {
+        "20261214000001": "20261214000001_partridge_cutover_and_trust_tiers.sql",
+    }
+
+    def test_partridge_cutover_migration_step_pins_real_checksums_and_stays_out_of_the_runner(self):
+        name = "08-apply-partridge-cutover-migration.sql"
+        step = (self.cutover_dir / name).read_text()
+        self.assertIn("165 AND v_max_version = 20261210000001", step)
+        self.assertIn("166 AND v_max_version = 20261214000001", step)
+        for version, migration in self.PARTRIDGE_MIGRATIONS.items():
+            # sqlx records the SHA-384 of the migration file's bytes.
+            checksum = hashlib.sha384((SERVER / "migrations" / migration).read_bytes()).hexdigest()
+            self.assertIn(checksum, step, migration)
+            self.assertIn(version, step, migration)
+            self.assertIn("\\ir ../../server/migrations/" + migration, step)
+            # sqlx derives the description from the file name.
+            description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
+            self.assertIn(f"'{description}'", step)
+        # The backfill disables triggers; the step must prove they are back.
+        self.assertIn("tgenabled = 'D'", step)
+        # Every migration on disk is covered by step 00, 05, 06, 07 or 08, so the
+        # newest one here is the newest the delivery service can require.
+        newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
+        self.assertEqual(newest, list(self.PARTRIDGE_MIGRATIONS.values())[-1])
+        self.assertNotIn("08-apply-partridge-cutover", self.runner_py.read_text())
+        self.assertNotIn("08-apply-partridge-cutover", self.runner_sh.read_text())
 
     def _run_cutover_with_stubs(
         self,

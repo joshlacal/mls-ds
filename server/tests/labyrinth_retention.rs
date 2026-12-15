@@ -1,9 +1,11 @@
-//! Clean-slate Labyrinth retention suite (`G6`, `I14`, `2A`, `L-F01`):
-//! - `purgeMailbox` & `deleteAccountData` purge `labyrinth.epoch_heads` while advancing
-//!   `labyrinth.epoch_head_floors`, leaving other accounts untouched;
-//! - `labyrinth.operations` idempotency records survive `deleteAccountData` so replays answer
+//! Clean-slate Partridge retention suite (`G6`, `I14`, `2A`, `L-F01`, `S2a`):
+//! - `purgeMailbox` & `deleteAccountData` purge `partridge.epoch_heads` while advancing
+//!   `partridge.epoch_head_floors`, leaving other accounts untouched;
+//! - `partridge.operations` idempotency records survive `deleteAccountData` so replays answer
 //!   from cached response bytes without recreating purged rows, then expire after 7 days via `run_gc`;
-//! - `labyrinth.open_retention_scope()` guards all rows against ordinary SQL `DELETE`/`UPDATE`;
+//! - `partridge.open_retention_scope()` guards all rows against ordinary SQL `DELETE`/`UPDATE`;
+//! - unproven genesis ("Start fresh") enforces the 24-hour active-sibling deny window vs
+//!   1-hour dormant-sibling deny window and promotes to `verification_tier = 'unattested'`;
 //! - all retired server-batch, MEK, redaction, attachment-ref, ORF, and virtual-device endpoints
 //!   return `404 Not Found`.
 
@@ -21,13 +23,11 @@ use chrono::Duration;
 use harness::*;
 use serde_json::{json, Value};
 
-fn publish(epoch: &Value) -> Value {
-    json!({ "epoch": epoch })
-}
+const VECTOR_SEEDS: [[u8; 32]; 3] = [[0x10; 32], [0x11; 32], [0x12; 32]];
 
 async fn count(env: &Env, table: &str, column: &str, did: &str) -> i64 {
     sqlx::query_scalar(&format!(
-        "SELECT count(*) FROM labyrinth.{table} WHERE {column} = $1"
+        "SELECT count(*) FROM partridge.{table} WHERE {column} = $1"
     ))
     .bind(did)
     .fetch_one(&env.pool)
@@ -43,18 +43,32 @@ async fn purge_mailbox_resets_the_account_advances_floor_and_leaves_others_untou
     let d1 = env.device_for(&v.did, v.seeds[1]).await;
     let bob = env.account().await;
 
-    d0.call("publishEpochHead", &publish(&v.chain[0]))
-        .await
-        .ok();
-    d0.call("publishEpochHead", &publish(&v.chain[1]))
-        .await
-        .ok();
-    d1.call("publishEpochHead", &publish(&v.chain[2]))
-        .await
-        .ok();
+    d0.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d0, &v.chain[0], VECTOR_SEEDS[0]),
+    )
+    .await
+    .ok();
+    d0.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d0, &v.chain[1], VECTOR_SEEDS[0]),
+    )
+    .await
+    .ok();
+    d1.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d1, &v.chain[2], VECTOR_SEEDS[1]),
+    )
+    .await
+    .ok();
 
-    let (bob_e0, _) = chain::epoch_public(&bob, 0, [0xB1; 32], None, None);
-    bob.call("publishEpochHead", &publish(&bob_e0)).await.ok();
+    let (bob_e0, bob_l0) = chain::epoch_public(&bob, 0, [0xB1; 32], None, None);
+    bob.call(
+        "publishEpochHead",
+        &chain::publish_input(&bob, &bob_e0, &bob_l0, None),
+    )
+    .await
+    .ok();
 
     let purged = d0.call("purgeMailbox", &json!({})).await;
     assert_eq!(
@@ -70,7 +84,7 @@ async fn purge_mailbox_resets_the_account_advances_floor_and_leaves_others_untou
     );
 
     let floor: i64 = sqlx::query_scalar(
-        "SELECT max_epoch_number FROM labyrinth.epoch_head_floors WHERE did = $1",
+        "SELECT max_epoch_number FROM partridge.epoch_head_floors WHERE did = $1",
     )
     .bind(&v.did)
     .fetch_one(&env.pool)
@@ -83,11 +97,19 @@ async fn purge_mailbox_resets_the_account_advances_floor_and_leaves_others_untou
         .fails(404, "EpochNotFound");
 
     // Epoch <= floor is blocked; restarting strictly at floor + 1 (3) succeeds.
-    d0.call("publishEpochHead", &publish(&v.chain[0]))
-        .await
-        .fails(400, "InvalidEpochChain");
-    let (restarted, _) = chain::epoch_public(&d0, 3, [0x99; 32], None, None);
-    d0.call("publishEpochHead", &publish(&restarted)).await.ok();
+    d0.call(
+        "publishEpochHead",
+        &chain::publish_with_seed(&d0, &v.chain[0], VECTOR_SEEDS[0]),
+    )
+    .await
+    .fails(400, "InvalidEpochChain");
+    let (restarted, restarted_link) = chain::epoch_public(&d0, 3, [0x99; 32], None, None);
+    d0.call(
+        "publishEpochHead",
+        &chain::publish_input(&d0, &restarted, &restarted_link, None),
+    )
+    .await
+    .ok();
 
     // Idempotent replay and empty-chain no-op purge both succeed.
     d0.call_op("purgeMailbox", &json!({}), [0x77; 16])
@@ -110,15 +132,18 @@ async fn purge_mailbox_reports_epoch_zero_for_an_account_that_never_had_a_chain(
     let alice = env.account().await;
     let reply = alice.call("purgeMailbox", &json!({})).await;
     assert_eq!(reply.ok()["restartEpochNumber"], json!(0));
-    let (genesis, _) = chain::epoch_public(&alice, 0, [0x31; 32], None, None);
+    let (genesis, g_link) = chain::epoch_public(&alice, 0, [0x31; 32], None, None);
     alice
-        .call("publishEpochHead", &publish(&genesis))
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &genesis, &g_link, None),
+        )
         .await
         .ok();
 }
 
-/// Backdate `device`'s sibling-visible pending notice past the one-hour deny window.
-async fn complete_pending_hold(env: &Env, device: &Device) {
+/// Backdate `device`'s sibling-visible pending notice by `minutes` minutes.
+async fn age_pending_notice(env: &Env, device: &Device, minutes: i64) {
     let mut tx = env.pool.begin().await.unwrap();
     sqlx::query("SET LOCAL session_replication_role = replica")
         .execute(&mut *tx)
@@ -126,11 +151,12 @@ async fn complete_pending_hold(env: &Env, device: &Device) {
         .unwrap();
     let updated = sqlx::query(
         "UPDATE chat.device_promotion_audit \
-            SET recorded_at = clock_timestamp() - interval '61 minutes' \
+            SET recorded_at = clock_timestamp() - make_interval(mins => $3) \
           WHERE user_did = $1 AND device_id = $2 AND event_kind = 'pending_notice'",
     )
     .bind(&device.did)
     .bind(device.device_id)
+    .bind(minutes as i32)
     .execute(&mut *tx)
     .await
     .unwrap();
@@ -138,23 +164,35 @@ async fn complete_pending_hold(env: &Env, device: &Device) {
     tx.commit().await.unwrap();
 }
 
-async fn device_status(env: &Env, device: &Device) -> String {
-    sqlx::query_scalar("SELECT status FROM chat.devices WHERE user_did = $1 AND device_id = $2")
-        .bind(&device.did)
-        .bind(device.device_id)
-        .fetch_one(&env.pool)
-        .await
-        .unwrap()
+async fn device_status_and_tier(env: &Env, device: &Device) -> (String, String) {
+    sqlx::query_as(
+        "SELECT status, verification_tier FROM chat.devices WHERE user_did = $1 AND device_id = $2",
+    )
+    .bind(&device.did)
+    .bind(device.device_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
-async fn pending_device_start_fresh_wipes_at_once_and_joins_after_the_deny_window() {
+async fn pending_device_start_fresh_enforces_24h_active_sibling_hold_and_unattested_tier() {
     let env = Env::new().await;
     let lost = env.account().await;
     let (e0, l0) = chain::epoch_public(&lost, 0, [0x41; 32], None, None);
-    let (e1, _) = chain::epoch_public(&lost, 1, [0x42; 32], Some(l0), None);
-    lost.call("publishEpochHead", &publish(&e0)).await.ok();
-    lost.call("publishEpochHead", &publish(&e1)).await.ok();
+    let (e1, l1) = chain::epoch_public(&lost, 1, [0x42; 32], Some(l0), None);
+    lost.call(
+        "publishEpochHead",
+        &chain::publish_input(&lost, &e0, &l0, None),
+    )
+    .await
+    .ok();
+    lost.call(
+        "publishEpochHead",
+        &chain::publish_input(&lost, &e1, &l1, Some(l0)),
+    )
+    .await
+    .ok();
 
     // The replacement phone holds no recovery secret, so it enrolls pending.
     let fresh = env.pending_device_for(&lost.did, random_seed()).await;
@@ -164,24 +202,88 @@ async fn pending_device_start_fresh_wipes_at_once_and_joins_after_the_deny_windo
     let purged = fresh.call("purgeMailbox", &json!({})).await;
     assert_eq!(purged.ok()["restartEpochNumber"], json!(2));
     assert_eq!(count(&env, "epoch_heads", "did", &lost.did).await, 0);
-    assert_eq!(device_status(&env, &fresh).await, "pending_approval");
+    assert_eq!(
+        device_status_and_tier(&env, &fresh).await,
+        ("pending_approval".into(), "unattested".into())
+    );
 
-    // Its new unchained head can't promote it inside the deny window.
-    let (restart, _) = chain::epoch_public(&fresh, 2, [0x51; 32], None, None);
+    // Its new unchained head cannot promote at 0m, 61m, or 23h59m while an active
+    // non-dormant local sibling exists (S2a 24-hour deny window).
+    let (restart, restart_link) = chain::epoch_public(&fresh, 2, [0x51; 32], None, None);
+    let restart_req = chain::publish_input(&fresh, &restart, &restart_link, None);
     fresh
-        .call("publishEpochHead", &publish(&restart))
+        .call("publishEpochHead", &restart_req)
+        .await
+        .fails(401, "NotAuthorized");
+
+    age_pending_notice(&env, &fresh, 61).await;
+    fresh
+        .call("publishEpochHead", &restart_req)
+        .await
+        .fails(401, "NotAuthorized");
+
+    age_pending_notice(&env, &fresh, 24 * 60 - 1).await;
+    fresh
+        .call("publishEpochHead", &restart_req)
         .await
         .fails(401, "NotAuthorized");
     assert_eq!(count(&env, "epoch_heads", "did", &lost.did).await, 0);
-    assert_eq!(device_status(&env, &fresh).await, "pending_approval");
+    assert_eq!(
+        device_status_and_tier(&env, &fresh).await,
+        ("pending_approval".into(), "unattested".into())
+    );
 
-    // After the window it promotes, even though the other device is still awake.
-    complete_pending_hold(&env, &fresh).await;
+    // After the 24-hour window, unproven genesis promotes to `active` + `unattested`.
+    age_pending_notice(&env, &fresh, 24 * 60 + 1).await;
+    fresh.call("publishEpochHead", &restart_req).await.ok();
+    assert_eq!(
+        device_status_and_tier(&env, &fresh).await,
+        ("active".into(), "unattested".into())
+    );
+}
+
+#[tokio::test]
+async fn pending_device_start_fresh_with_all_siblings_dormant_joins_after_one_hour() {
+    let env = Env::new().await;
+    let lost = env.account().await;
+    let (e0, l0) = chain::epoch_public(&lost, 0, [0x41; 32], None, None);
+    lost.call(
+        "publishEpochHead",
+        &chain::publish_input(&lost, &e0, &l0, None),
+    )
+    .await
+    .ok();
+
+    let fresh = env.pending_device_for(&lost.did, random_seed()).await;
+
+    // Mark the only active sibling dormant so the 1-hour lockout floor applies.
+    sqlx::query(
+        "UPDATE chat.devices SET dormant_at = clock_timestamp() - interval '1 day' \
+          WHERE user_did = $1 AND device_id = $2",
+    )
+    .bind(&lost.did)
+    .bind(lost.device_id)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    fresh.call("purgeMailbox", &json!({})).await.ok();
+    let (restart, restart_link) = chain::epoch_public(&fresh, 1, [0x52; 32], None, None);
+    let restart_req = chain::publish_input(&fresh, &restart, &restart_link, None);
+
+    // Still rejected inside 1 hour.
     fresh
-        .call("publishEpochHead", &publish(&restart))
+        .call("publishEpochHead", &restart_req)
         .await
-        .ok();
-    assert_eq!(device_status(&env, &fresh).await, "active");
+        .fails(401, "NotAuthorized");
+
+    // Promoted after 61 minutes with `verification_tier = 'unattested'`.
+    age_pending_notice(&env, &fresh, 61).await;
+    fresh.call("publishEpochHead", &restart_req).await.ok();
+    assert_eq!(
+        device_status_and_tier(&env, &fresh).await,
+        ("active".into(), "unattested".into())
+    );
 }
 
 #[tokio::test]
@@ -191,7 +293,10 @@ async fn pending_device_start_fresh_on_an_account_without_a_chain_works_at_once(
     let fresh = env.pending_device_for(&old.did, random_seed()).await;
     let reply = fresh.call("purgeMailbox", &json!({})).await;
     assert_eq!(reply.ok()["restartEpochNumber"], json!(0));
-    assert_eq!(device_status(&env, &fresh).await, "pending_approval");
+    assert_eq!(
+        device_status_and_tier(&env, &fresh).await,
+        ("pending_approval".into(), "unattested".into())
+    );
 }
 
 #[tokio::test]
@@ -199,14 +304,14 @@ async fn delete_account_data_purges_heads_and_preserves_idempotency_operations()
     let env = Env::new().await;
     let alice = env.account().await;
     let (genesis, g_link) = chain::epoch_public(&alice, 0, [0x11; 32], None, None);
-    let (epoch1, _) = chain::epoch_public(&alice, 1, [0x22; 32], Some(g_link), None);
+    let (epoch1, l1) = chain::epoch_public(&alice, 1, [0x22; 32], Some(g_link), None);
+    let genesis_req = chain::publish_input(&alice, &genesis, &g_link, None);
+    let epoch1_req = chain::publish_input(&alice, &epoch1, &l1, Some(g_link));
 
     let op_id = [0x0B; 16];
-    let before = alice
-        .call_op("publishEpochHead", &publish(&genesis), op_id)
-        .await;
+    let before = alice.call_op("publishEpochHead", &genesis_req, op_id).await;
     before.ok();
-    alice.call("publishEpochHead", &publish(&epoch1)).await.ok();
+    alice.call("publishEpochHead", &epoch1_req).await.ok();
 
     alice.call("deleteAccountData", &json!({})).await.ok();
     assert_eq!(count(&env, "epoch_heads", "did", &alice.did).await, 0);
@@ -216,9 +321,7 @@ async fn delete_account_data_purges_heads_and_preserves_idempotency_operations()
     let ops = count(&env, "operations", "owner_did", &alice.did).await;
     assert!(ops >= 3, "operations kept across deleteAccountData: {ops}");
 
-    let replay = alice
-        .call_op("publishEpochHead", &publish(&genesis), op_id)
-        .await;
+    let replay = alice.call_op("publishEpochHead", &genesis_req, op_id).await;
     assert_eq!(replay.status, StatusCode::OK);
     assert_eq!(replay.bytes, before.bytes);
     assert_eq!(
@@ -232,33 +335,36 @@ async fn delete_account_data_purges_heads_and_preserves_idempotency_operations()
 async fn retention_scope_blocks_raw_sql_mutations_and_gc_expires_operations_after_7_days() {
     let env = Env::new().await;
     let alice = env.account().await;
-    let (genesis, _) = chain::epoch_public(&alice, 0, [0x44; 32], None, None);
+    let (genesis, g_link) = chain::epoch_public(&alice, 0, [0x44; 32], None, None);
     alice
-        .call("publishEpochHead", &publish(&genesis))
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&alice, &genesis, &g_link, None),
+        )
         .await
         .ok();
 
-    // Ordinary SQL outside `labyrinth.open_retention_scope()` cannot DELETE or UPDATE rows.
+    // Ordinary SQL outside `partridge.open_retention_scope()` cannot DELETE or UPDATE rows.
     assert!(
-        sqlx::query("DELETE FROM labyrinth.epoch_heads")
+        sqlx::query("DELETE FROM partridge.epoch_heads")
             .execute(&env.pool)
             .await
             .is_err(),
-        "raw DELETE on labyrinth.epoch_heads must be rejected by retention scope trigger"
+        "raw DELETE on partridge.epoch_heads must be rejected by retention scope trigger"
     );
     assert!(
-        sqlx::query("UPDATE labyrinth.epoch_heads SET received_at = now()")
+        sqlx::query("UPDATE partridge.epoch_heads SET received_at = now()")
             .execute(&env.pool)
             .await
             .is_err(),
-        "raw UPDATE on labyrinth.epoch_heads must be rejected by immutability trigger"
+        "raw UPDATE on partridge.epoch_heads must be rejected by immutability trigger"
     );
     assert!(
-        sqlx::query("DELETE FROM labyrinth.operations")
+        sqlx::query("DELETE FROM partridge.operations")
             .execute(&env.pool)
             .await
             .is_err(),
-        "raw DELETE on labyrinth.operations must be rejected outside retention scope"
+        "raw DELETE on partridge.operations must be rejected outside retention scope"
     );
 
     let now = env.now().await;

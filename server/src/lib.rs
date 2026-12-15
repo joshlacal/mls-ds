@@ -32,6 +32,7 @@
 //     `<&[u8]>::try_into` or `GenericArray::from_slice` from generic-array
 //     1.x, which lands when we bump to `sha2 = "0.11"`. Tracked as
 //     TODO(phase-2.5-cleanup-genericarray).
+#![forbid(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::type_complexity)]
 #![allow(clippy::should_implement_trait)]
@@ -79,6 +80,7 @@ pub mod mls_group_info_verifier;
 pub mod moderation;
 pub mod push_gateway;
 pub mod realtime;
+pub mod rendezvous;
 pub mod sim_hooks;
 pub mod space_host;
 pub mod storage;
@@ -125,7 +127,8 @@ pub fn request_body_limit(path: &str) -> usize {
         | "/xrpc/blue.catbird.mlsDS.deliverTransportControlEntry" => {
             SINGLE_MLS_ARTIFACT_BODY_LIMIT_BYTES
         }
-        p if p.starts_with("/xrpc/blue.catbird.labyrinth.") => 1_572_864,
+        p if p.starts_with("/xrpc/blue.catbird.partridge.") => 1_572_864,
+        p if p == "/rendezvous" || p.starts_with("/rendezvous/") => rendezvous::MAX_PAYLOAD_BYTES,
         _ => DEFAULT_REQUEST_BODY_LIMIT_BYTES,
     }
 }

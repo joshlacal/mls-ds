@@ -2036,7 +2036,7 @@ pub(crate) async fn verify_account_deletion_service_principal(
     pool: &crate::storage::DbPool,
     endpoint_nsid: &str,
 ) -> Result<VerifiedServicePrincipal, AuthError> {
-    if endpoint_nsid != "blue.catbird.labyrinth.deleteAccountData" {
+    if endpoint_nsid != "blue.catbird.partridge.deleteAccountData" {
         return Err(AuthError::InvalidToken(
             "deletion retry admission used for another endpoint".into(),
         ));
@@ -2054,7 +2054,7 @@ pub(crate) async fn bind_account_deletion_service_nonce(
 ) -> Result<(), AuthError> {
     use sha2::{Digest as _, Sha256};
 
-    if principal.endpoint_nsid != "blue.catbird.labyrinth.deleteAccountData" {
+    if principal.endpoint_nsid != "blue.catbird.partridge.deleteAccountData" {
         return Err(AuthError::InvalidToken(
             "deletion retry binding used for another endpoint".into(),
         ));
@@ -2132,7 +2132,7 @@ async fn verify_mls_service_principal_inner(
     // per signed device and network origin. Charging every attempt to this
     // account's global buckets lets one ghost device lock out a legitimate
     // pending device after enough wrong-token attempts.
-    if endpoint_nsid != "blue.catbird.labyrinth.getRecoveryShare" {
+    if endpoint_nsid != "blue.catbird.partridge.getRecoveryShare" {
         AUTH_MIDDLEWARE.check_rate_limit(issuer)?;
         if let Err(retry_after) =
             crate::middleware::rate_limit::DID_RATE_LIMITER.check_did_limit(issuer, endpoint_nsid)
@@ -3188,7 +3188,7 @@ mod tests {
             "aud": ES256K_FIXTURE_AUDIENCE,
             "iat": now,
             "exp": now + 60,
-            "lxm": "blue.catbird.labyrinth.getThreadStorage",
+            "lxm": "blue.catbird.partridge.getEpochHead",
             "jti": uuid::Uuid::new_v4().to_string(),
         });
         let message = format!(
@@ -3478,7 +3478,7 @@ mod tests {
             "aud": ES256_FIXTURE_AUDIENCE,
             "iat": now,
             "exp": now + 60,
-            "lxm": "blue.catbird.labyrinth.getSpaceMembership",
+            "lxm": "blue.catbird.partridge.getSpaceMembership",
             "jti": uuid::Uuid::new_v4().to_string(),
         });
         let message = format!(

@@ -131,7 +131,7 @@ pub fn enforcement_enabled() -> bool {
 /// Endpoints a restricted account may still call. Deleting one's own data
 /// must always work.
 pub fn exempt_from_account_restriction(endpoint_nsid: &str) -> bool {
-    endpoint_nsid == "blue.catbird.labyrinth.deleteAccountData"
+    endpoint_nsid == "blue.catbird.partridge.deleteAccountData"
 }
 
 /// Whether `did` is currently locked out by the operator.

@@ -827,7 +827,6 @@ async fn bench_mls_ds_space_read_relay_keepalive() {
                         axum::http::StatusCode::OK,
                         [
                             ("content-type", "application/octet-stream"),
-                            ("atproto-space-mac", "mac-v1"),
                             ("atproto-space-commit", "commit-v1"),
                             ("atproto-space-record", "record-v1"),
                             (
@@ -854,10 +853,9 @@ async fn bench_mls_ds_space_read_relay_keepalive() {
         let out = relay_space_read_with_headers(
             target_did,
             "com.atproto.space.getBlob",
-            Some("space=at%3Aspace%2Fdid%3Aweb%3Abench-space-writer.example%2Fblue.catbird.labyrinth.conversation%2Fc-0&cid=bafkreia"),
+            Some("space=at%3Aspace%2Fdid%3Aweb%3Abench-space-writer.example%2Fblue.catbird.partridge.conversation%2Fc-0&cid=bafkreia"),
             "cred-jwt",
             target_did,
-            Some("hmac-sha256"),
             Some("sig1=(\"atproto-space-commit\")"),
             "sig1=(\"@method\")",
             "sig1=:YWJj:",
@@ -866,7 +864,6 @@ async fn bench_mls_ds_space_read_relay_keepalive() {
         .unwrap();
         assert_eq!(out.status, 200);
         assert_eq!(out.body.len(), 65_536);
-        assert_eq!(out.space_mac.as_deref(), Some("mac-v1"));
         assert_eq!(out.space_commit.as_deref(), Some("commit-v1"));
     }
 
@@ -877,10 +874,9 @@ async fn bench_mls_ds_space_read_relay_keepalive() {
         let out = relay_space_read_with_headers(
             target_did,
             "com.atproto.space.getBlob",
-            Some("space=at%3Aspace%2Fdid%3Aweb%3Abench-space-writer.example%2Fblue.catbird.labyrinth.conversation%2Fc-0&cid=bafkreia"),
+            Some("space=at%3Aspace%2Fdid%3Aweb%3Abench-space-writer.example%2Fblue.catbird.partridge.conversation%2Fc-0&cid=bafkreia"),
             "cred-jwt",
             target_did,
-            Some("hmac-sha256"),
             Some("sig1=(\"atproto-space-commit\")"),
             "sig1=(\"@method\")",
             "sig1=:YWJj:",

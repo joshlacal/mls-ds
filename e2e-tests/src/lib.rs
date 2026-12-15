@@ -164,13 +164,21 @@ pub fn archive_bound_application(
     let frame_nonce: [u8; 32] = rand::random();
     let archive_commitment =
         labyrinth_protocol::receipt::compute_archive_commitment(&frame_nonce, canonical_payload);
+    let sender_transport_public_key = engine.identity_public_key(identity)?;
+    let sender_transport_public_key_bytes: [u8; 32] = sender_transport_public_key
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("sender transport public key must be 32 bytes"))?;
     let attestation = OriginalSenderArchiveAttestationEnvelope {
         sender_did: sender_did.to_owned(),
         sender_device_id: sender_device_id.to_owned(),
-        sender_transport_public_key: engine.identity_public_key(identity)?,
+        sender_transport_public_key,
         signature: engine.sign_with_identity_key(
             identity,
-            &labyrinth_protocol::transcripts::original_sender_archive_transcript(
+            &labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+                sender_did,
+                sender_device_id,
+                &sender_transport_public_key_bytes,
                 &canonical_conversation_id,
                 &canonical_message_id,
                 &archive_commitment,
@@ -193,11 +201,13 @@ pub fn archive_bound_application(
     });
     let aad_bytes = catbird_mls::orchestrator::canonical_application_aad_bytes(&aad)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let plaintext = serde_json::to_vec(&PrivateMessagePlaintextEnvelope {
+    let plaintext = PrivateMessagePlaintextEnvelope {
         frame_nonce,
         canonical_payload_bytes: canonical_payload.to_vec(),
         original_sender_attestation: Some(attestation),
-    })?;
+    }
+    .to_padded_bytes()
+    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     Ok((aad, aad_bytes, plaintext))
 }
 

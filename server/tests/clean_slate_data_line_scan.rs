@@ -8,8 +8,9 @@
 //!    `chat.devices`, and caps `chat.metadata_snapshots` at `<= 16 KiB` (`1A`), while carrying
 //!    `chat.device_entry_acks`, `chat.conversation_spaces`, `chat.conversation_space_syncers`,
 //!    `chat.space_credential_jtis`, `chat.space_delegation_jtis`, and `chat.push_gateway_bindings`.
-//! 3. `labyrinth` contains strictly `epoch_heads`, `epoch_head_floors`, and `operations`
-//!    (zero mailbox, thread, MEK, attachment, ORF, or virtual-device tables).
+//! 3. `partridge` contains strictly `account_erasure_operations`, `epoch_heads`,
+//!    `epoch_head_floors`, `operations`, `recovery_share_events`, and `recovery_shares`
+//!    (zero `labyrinth` schema tables; zero mailbox, thread, MEK, attachment, ORF, or virtual-device tables).
 //! 4. `chat.wipe_closed_conversation_operational_rows` refuses `active` conversations (`23514`)
 //!    and completely wipes operational rows for a closed/superseded conversation across `chat.*`.
 //! 5. `Cargo.toml` carries zero `aws-sdk-s3`, `aws-config`, `a2`, or `ractor` dependencies.
@@ -96,20 +97,38 @@ async fn catalog_enforces_clean_slate_spaces_only_data_line() {
         );
     }
 
-    let labyrinth_tables: Vec<String> = sqlx::query_scalar(
+    let legacy_labyrinth_tables: Vec<String> = sqlx::query_scalar(
         "SELECT tablename FROM pg_tables WHERE schemaname = 'labyrinth' ORDER BY tablename",
     )
     .fetch_all(&pool)
     .await
-    .expect("list labyrinth tables");
-    let expected_labyrinth: BTreeSet<String> = ["epoch_head_floors", "epoch_heads", "operations"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    let actual_labyrinth: BTreeSet<String> = labyrinth_tables.into_iter().collect();
+    .expect("list legacy labyrinth tables");
+    assert!(
+        legacy_labyrinth_tables.is_empty(),
+        "legacy labyrinth schema must be renamed to partridge; found: {legacy_labyrinth_tables:?}"
+    );
+
+    let partridge_tables: Vec<String> = sqlx::query_scalar(
+        "SELECT tablename FROM pg_tables WHERE schemaname = 'partridge' ORDER BY tablename",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("list partridge tables");
+    let expected_partridge: BTreeSet<String> = [
+        "account_erasure_operations",
+        "epoch_head_floors",
+        "epoch_heads",
+        "operations",
+        "recovery_share_events",
+        "recovery_shares",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let actual_partridge: BTreeSet<String> = partridge_tables.into_iter().collect();
     assert_eq!(
-        actual_labyrinth, expected_labyrinth,
-        "labyrinth schema must hold strictly epoch_heads, epoch_head_floors, and operations"
+        actual_partridge, expected_partridge,
+        "partridge schema must hold strictly epoch_heads, epoch_head_floors, operations, recovery shares, and account erasure operations"
     );
 
     let cargo_toml = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
@@ -178,7 +197,7 @@ async fn closed_conversation_and_account_purge_wipe_operational_rows() {
     .expect("insert chat.device_keys");
 
     sqlx::query(
-        "INSERT INTO labyrinth.epoch_heads \
+        "INSERT INTO partridge.epoch_heads \
          (did, epoch_number, epoch_head, previous_epoch_head, epoch_public, epoch_public_bytes, attestation_key_id, received_at) \
          VALUES ($1, 0, $2, NULL, '{\"epochNumber\":0}'::jsonb, 17, $3, $4)",
     )
@@ -188,16 +207,16 @@ async fn closed_conversation_and_account_purge_wipe_operational_rows() {
     .bind(now)
     .execute(&pool)
     .await
-    .expect("insert labyrinth.epoch_heads");
+    .expect("insert partridge.epoch_heads");
 
-    sqlx::query("SELECT labyrinth.purge_mailbox($1)")
+    sqlx::query("SELECT partridge.purge_mailbox($1)")
         .bind(did)
         .execute(&pool)
         .await
-        .expect("labyrinth.purge_mailbox must succeed after dropping mailbox/orf tables");
+        .expect("partridge.purge_mailbox must succeed after dropping mailbox/orf tables");
 
     let remaining_heads: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM labyrinth.epoch_heads WHERE did = $1")
+        sqlx::query_scalar("SELECT count(*) FROM partridge.epoch_heads WHERE did = $1")
             .bind(did)
             .fetch_one(&pool)
             .await
@@ -205,7 +224,7 @@ async fn closed_conversation_and_account_purge_wipe_operational_rows() {
     assert_eq!(remaining_heads, 0, "epoch_heads must wipe on account purge");
 
     let floor: Option<i64> = sqlx::query_scalar(
-        "SELECT max_epoch_number FROM labyrinth.epoch_head_floors WHERE did = $1",
+        "SELECT max_epoch_number FROM partridge.epoch_head_floors WHERE did = $1",
     )
     .bind(did)
     .fetch_one(&pool)

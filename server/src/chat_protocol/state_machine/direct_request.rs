@@ -94,7 +94,11 @@ pub(crate) fn original_sender_attestation_json_for_test(
 ) -> Value {
     use ed25519_dalek::Signer as _;
 
-    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
+    let transport_pubkey = signing_key.verifying_key().to_bytes();
+    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+        sender_did,
+        &sender_device_id.to_string(),
+        &transport_pubkey,
         conversation_id,
         message_id,
         archive_commitment,

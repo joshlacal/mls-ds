@@ -1500,6 +1500,7 @@ fn extract_qualified_table(lower_trimmed: &str, prefix: &str) -> Option<String> 
         .collect();
     if token.starts_with("chat.")
         || token.starts_with("labyrinth.")
+        || token.starts_with("partridge.")
         || token.starts_with("federation.")
     {
         Some(token)

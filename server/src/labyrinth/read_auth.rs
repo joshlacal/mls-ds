@@ -4,13 +4,13 @@
 //! query was an unsigned claim. Every Labyrinth query therefore also carries
 //! a claim signed by the named chat device's Ed25519 key:
 //!
-//! * header `catbird-labyrinth-read` = base64url (no padding) of the claim,
+//! * header `catbird-partridge-read` = base64url (no padding) of the claim,
 //!   the compact JSON object
 //!   `{"v":1,"nsid":<NSID>,"query":<canonical query>,"did":<did>,"deviceId":<uuid>,"issuedAt":<ms>}`
 //!   with exactly that key order and serde_json escaping (only `"`, `\` and
 //!   control characters escaped; `/` and non-ASCII raw);
-//! * header `catbird-labyrinth-read-signature` = base64url (no padding) of
-//!   Ed25519 over `CATBIRD-LABYRINTH-READ\0 || claim bytes`.
+//! * header `catbird-partridge-read-signature` = base64url (no padding) of
+//!   Ed25519 over `CATBIRD-PARTRIDGE-READ\0 || claim bytes`.
 //!
 //! The canonical query is every query parameter of the request (including
 //! `actorDeviceId`), form-decoded, sorted by (key, value) on the decoded
@@ -37,9 +37,9 @@ use super::auth::{load_current_device_with_pending, parse_device_id, DeviceLock}
 use super::error::{LabyrinthError, LabyrinthResult};
 use crate::storage::DbPool;
 
-pub const READ_HEADER: &str = "catbird-labyrinth-read";
-pub const READ_SIGNATURE_HEADER: &str = "catbird-labyrinth-read-signature";
-pub const READ_DOMAIN: &[u8] = b"CATBIRD-LABYRINTH-READ\0";
+pub const READ_HEADER: &str = "catbird-partridge-read";
+pub const READ_SIGNATURE_HEADER: &str = "catbird-partridge-read-signature";
+pub const READ_DOMAIN: &[u8] = b"CATBIRD-PARTRIDGE-READ\0";
 /// Accepted distance between `issuedAt` and the server instant.
 pub const READ_SKEW_MS: i64 = 300_000;
 

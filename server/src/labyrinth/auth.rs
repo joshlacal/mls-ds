@@ -35,19 +35,19 @@ use super::read_auth::{self, ReadProof};
 use crate::auth::AuthError;
 use crate::storage::DbPool;
 
-/// Header carrying `base64url(labyrinthWriteBody JSON)`.
-pub const WRITE_BODY_HEADER: &str = "catbird-labyrinth-write";
+/// Header carrying `base64url(partridgeWriteBody JSON)`.
+pub const WRITE_BODY_HEADER: &str = "catbird-partridge-write";
 /// Header carrying `base64url(Ed25519 sig over WRITE_DOMAIN || body bytes)`.
-pub const WRITE_SIGNATURE_HEADER: &str = "catbird-labyrinth-write-signature";
+pub const WRITE_SIGNATURE_HEADER: &str = "catbird-partridge-write-signature";
 /// Optional `deleteAccountData` header carrying `base64url(keyProof)`: the
 /// repository proof of the signing device's key, at most 16384 bytes decoded.
-pub const KEY_PROOF_HEADER: &str = "catbird-labyrinth-key-proof";
+pub const KEY_PROOF_HEADER: &str = "catbird-partridge-key-proof";
 /// Optional `deleteAccountData` header carrying `base64url(revocationProof)`: the
 /// repository proof of the deleting device's self-signed `blue.catbird.chat.deviceRevocation`
 /// record, at most 16384 bytes decoded.
-pub const REVOCATION_PROOF_HEADER: &str = "catbird-labyrinth-revocation-proof";
-/// Signature domain of `labyrinthWriteBody`.
-pub const WRITE_DOMAIN: &[u8] = b"CATBIRD-LABYRINTH-WRITE\0";
+pub const REVOCATION_PROOF_HEADER: &str = "catbird-partridge-revocation-proof";
+/// Signature domain of `partridgeWriteBody`.
+pub const WRITE_DOMAIN: &[u8] = b"CATBIRD-PARTRIDGE-WRITE\0";
 /// Accepted skew between `signedAt` and the server instant.
 pub const WRITE_SKEW_SECONDS: i64 = 300;
 
@@ -741,7 +741,7 @@ async fn begin_write_with_pending(
     .await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!(
-            "labyrinth.operations:{}:{}",
+            "partridge.operations:{}:{}",
             caller.did,
             hex::encode(write.operation_id)
         ))
@@ -768,7 +768,7 @@ async fn completed_operation(
 ) -> LabyrinthResult<Option<Vec<u8>>> {
     let row: Option<(String, Vec<u8>, Uuid, Vec<u8>)> = sqlx::query_as(
         "SELECT endpoint_nsid, payload_sha256, actor_device_id, response \
-           FROM labyrinth.operations \
+           FROM partridge.operations \
           WHERE owner_did = $1 AND operation_id = $2",
     )
     .bind(did)
@@ -807,7 +807,7 @@ pub async fn completed_write_for_admission(
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!(
-            "labyrinth.operations:{}:{}",
+            "partridge.operations:{}:{}",
             admission.did,
             hex::encode(write.operation_id)
         ))
@@ -836,7 +836,7 @@ impl RequestTx {
     pub async fn finish_write(mut self, response: Vec<u8>) -> LabyrinthResult<Vec<u8>> {
         let write = self.write.take().ok_or_else(LabyrinthError::internal)?;
         let inserted = sqlx::query(
-            "INSERT INTO labyrinth.operations \
+            "INSERT INTO partridge.operations \
                (owner_did, operation_id, endpoint_nsid, payload_sha256, actor_device_id, \
                 response, created_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
@@ -875,7 +875,7 @@ mod service_auth_failure_tests {
     #[test]
     fn a_did_document_outage_is_retryable_and_a_refusal_stays_401() {
         let outage = service_auth_failure(
-            "blue.catbird.labyrinth.getEpochHead",
+            "blue.catbird.partridge.getEpochHead",
             AuthError::DidResolutionUnavailable("authority answered 503".into()),
         );
         assert_eq!(outage.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
@@ -888,7 +888,7 @@ mod service_auth_failure_tests {
             Some("5")
         );
         let refusal = service_auth_failure(
-            "blue.catbird.labyrinth.getEpochHead",
+            "blue.catbird.partridge.getEpochHead",
             AuthError::DidResolutionFailed("authority answered 404".into()),
         );
         assert_eq!(
@@ -902,7 +902,7 @@ mod service_auth_failure_tests {
     #[test]
     fn a_takedown_is_403_account_takedown() {
         let takedown = service_auth_failure(
-            "blue.catbird.labyrinth.getEpochHead",
+            "blue.catbird.partridge.getEpochHead",
             AuthError::AccountTakendown,
         );
         assert_eq!(

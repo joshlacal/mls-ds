@@ -1,7 +1,7 @@
 //! Option A Conversation `SpaceHost` (`atproto#5187` / Spec §6.1, §6.2, §6.5).
 //!
 //! Each sequencing `mls-ds` (`did:web` or `did:plc`) acts as the Space Authority and
-//! Space Host for conversation Spaces (`at:space/{authority_did}/blue.catbird.labyrinth.conversation/{conversation_id}-{generation}`).
+//! Space Host for conversation Spaces (`at:space/{authority_did}/blue.catbird.partridge.conversation/{conversation_id}-{generation}`).
 //!
 //! Key security & federation invariants:
 //! - Zero `NOT c.is_remote` local-only guards anywhere in `space_host`.
@@ -744,7 +744,7 @@ pub fn conversation_space_ref(
 ) -> Result<SpaceRef, petrel_core::SyntaxError> {
     SpaceRef::from_parts(
         &petrel_core::Did::parse(authority)?,
-        &petrel_core::Nsid::parse("blue.catbird.labyrinth.conversation")?,
+        &petrel_core::Nsid::parse("blue.catbird.partridge.conversation")?,
         &petrel_core::RecordKey::parse(key)?,
     )
 }
@@ -789,22 +789,22 @@ mod tests {
 
     #[test]
     fn strict_space_ref_accepts_only_the_at_space_form() {
-        let space = "at:space/did:web:authority.example/blue.catbird.labyrinth.conversation/c-0";
+        let space = "at:space/did:web:authority.example/blue.catbird.partridge.conversation/c-0";
         let parsed = parse_strict_space_ref(space).expect("canonical Space ref");
         assert_eq!(parsed.space_did().as_str(), "did:web:authority.example");
         assert_eq!(
             parsed.space_type().as_str(),
-            "blue.catbird.labyrinth.conversation"
+            "blue.catbird.partridge.conversation"
         );
         assert_eq!(parsed.skey().as_str(), "c-0");
         for rejected in [
-            "at://did:web:authority.example/space/blue.catbird.labyrinth.conversation/c-0",
-            "at:space/authority.example/blue.catbird.labyrinth.conversation/c-0",
-            "at-space://did:web:authority.example/blue.catbird.labyrinth.conversation/c-0",
-            "at://space/did:web:authority.example/blue.catbird.labyrinth.conversation/c-0",
-            "at://did:web:authority.example/com.atproto.space.space/blue.catbird.labyrinth.conversation:c-0",
-            "at:space/did:web:authority.example/blue.catbird.labyrinth.conversation/c-0/did:plc:a/b.c.d/3l2a",
-            "at:space/did:web:authority.example/blue.catbird.labyrinth.conversation/c-0/",
+            "at://did:web:authority.example/space/blue.catbird.partridge.conversation/c-0",
+            "at:space/authority.example/blue.catbird.partridge.conversation/c-0",
+            "at-space://did:web:authority.example/blue.catbird.partridge.conversation/c-0",
+            "at://space/did:web:authority.example/blue.catbird.partridge.conversation/c-0",
+            "at://did:web:authority.example/com.atproto.space.space/blue.catbird.partridge.conversation:c-0",
+            "at:space/did:web:authority.example/blue.catbird.partridge.conversation/c-0/did:plc:a/b.c.d/3l2a",
+            "at:space/did:web:authority.example/blue.catbird.partridge.conversation/c-0/",
         ] {
             assert!(parse_strict_space_ref(rejected).is_none(), "{rejected}");
         }
@@ -860,7 +860,7 @@ mod tests {
         let now = DateTime::from_timestamp(1_600_000_000, 0).unwrap();
         let clock = Arc::new(ManualDsClock::new(now));
         let space_uri =
-            "at:space/did:web:authority.example/blue.catbird.labyrinth.conversation/test-0";
+            "at:space/did:web:authority.example/blue.catbird.partridge.conversation/test-0";
         let credential_kid = petrel_spaces::encode_p256_did_key(
             runtime
                 .config

@@ -296,7 +296,7 @@ async fn prepare_fanout(
     .map_err(|e| format!("group fanout space lookup failed: {e}"))?;
     let space_uri = match stored_space_uri {
         Some(uri) => uri,
-        // `at:space/{sequencer}/blue.catbird.labyrinth.conversation/{convo}-{generation}`
+        // `at:space/{sequencer}/blue.catbird.partridge.conversation/{convo}-{generation}`
         None => crate::space_host::conversation_space_ref(
             &sequencer_did,
             &format!("{convo_id}-{generation}"),

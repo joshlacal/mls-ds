@@ -2722,10 +2722,10 @@ async fn enrollment_requires_pending_hold(
                       WHERE user_did = $1 AND status = 'active' AND revoked_at IS NULL \
                         AND device_origin = 'local' \
                  ) \
-                 OR EXISTS (SELECT 1 FROM labyrinth.epoch_heads WHERE did = $1) \
-                 OR EXISTS (SELECT 1 FROM labyrinth.epoch_head_floors WHERE did = $1) \
+                 OR EXISTS (SELECT 1 FROM partridge.epoch_heads WHERE did = $1) \
+                 OR EXISTS (SELECT 1 FROM partridge.epoch_head_floors WHERE did = $1) \
                  OR EXISTS ( \
-                     SELECT 1 FROM labyrinth.recovery_shares \
+                     SELECT 1 FROM partridge.recovery_shares \
                       WHERE owner_did = $1 AND deleted_at IS NULL \
                  ) \
                  OR EXISTS ( \
@@ -2814,24 +2814,26 @@ pub(super) async fn persist_enrollment_bootstrap_effects(
     // of those (every earlier device signed out or still pending, no backup
     // ever made, no conversations) has nothing to restore or protect, so its
     // new device starts active instead of waiting out a deny window with no way out.
-    let enrolled_status = if enrollment_requires_pending_hold(transaction, scope.subject()).await? {
-        "pending_approval"
-    } else {
-        "active"
-    };
+    let (enrolled_status, verification_tier) =
+        if enrollment_requires_pending_hold(transaction, scope.subject()).await? {
+            ("pending_approval", "unattested")
+        } else {
+            ("active", "verified")
+        };
     let coarse_active_at = super::super::device_activity::coarse_activity_day(trusted_at);
     let inserted_device = sqlx::query(
         r#"
         INSERT INTO chat.devices (
-            user_did, device_id, device_name, status, dpop_jkt, device_origin,
+            user_did, device_id, device_name, status, verification_tier, dpop_jkt, device_origin,
             auth_generation, capabilities, last_active_at, created_at, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,'local',1,chat.protocol_capabilities(),$6,$7,$7)
+        ) VALUES ($1,$2,$3,$4,$5,$6,'local',1,chat.protocol_capabilities(),$7,$8,$8)
         "#,
     )
     .bind(scope.subject())
     .bind(scope.device_id())
     .bind(device_name)
     .bind(enrolled_status)
+    .bind(verification_tier)
     .bind(scope.new_jkt())
     .bind(coarse_active_at)
     .bind(trusted_at)

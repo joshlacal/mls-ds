@@ -3286,6 +3286,7 @@ async fn execute_first_redeem_invite_link<T: PublicTransport>(
                 signature: entry.mutation().signature().to_vec(),
                 requested_at: now,
                 expires_at: recovery_expires_at,
+                admission_proof: None,
             },
         )
         .await?;
@@ -4252,6 +4253,7 @@ async fn execute_first_resolve_join_request<T: PublicTransport>(
                         signature: jr.signature.clone(),
                         requested_at: now,
                         expires_at: *recovery_expires_at,
+                        admission_proof: None,
                     },
                 )
                 .await?;

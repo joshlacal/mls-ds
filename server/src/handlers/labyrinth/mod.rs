@@ -1,4 +1,4 @@
-//! HTTP layer of the clean-slate Labyrinth directory (`blue.catbird.labyrinth.*`).
+//! HTTP layer of the clean-slate Partridge directory (`blue.catbird.partridge.*`).
 //!
 //! The directory, account-lifecycle, and erasable recovery-share endpoints.
 
@@ -22,8 +22,8 @@ use crate::handlers::chat::ChatRuntime;
 use crate::labyrinth::error::LabyrinthResult;
 use crate::storage::DbPool;
 
-/// NSID prefix of every Labyrinth endpoint.
-pub const NSID_PREFIX: &str = "blue.catbird.labyrinth.";
+/// NSID prefix of every Partridge endpoint.
+pub const NSID_PREFIX: &str = "blue.catbird.partridge.";
 
 const KIB: usize = 1024;
 const LIMIT_DEFAULT: usize = 64 * KIB;
@@ -69,7 +69,7 @@ fn respond(result: LabyrinthResult<Vec<u8>>) -> Response {
     }
 }
 
-/// Build the `blue.catbird.labyrinth.*` router.
+/// Build the `blue.catbird.partridge.*` router.
 pub fn labyrinth_router<S>() -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -133,9 +133,9 @@ mod tests {
     #[test]
     fn every_lexicon_endpoint_is_registered_exactly_once() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../lexicon/blue/catbird/labyrinth");
+            .join("../lexicon/blue/catbird/partridge");
         let mut lexicon = std::collections::BTreeSet::new();
-        for entry in std::fs::read_dir(dir).expect("labyrinth lexicon dir") {
+        for entry in std::fs::read_dir(dir).expect("partridge lexicon dir") {
             let path = entry.expect("entry").path();
             let doc: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");

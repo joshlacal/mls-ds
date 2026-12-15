@@ -243,7 +243,7 @@ impl RecoveryTombstones {
             .collect();
         let mut tx = pool.begin().await?;
         let database_tombstones: Vec<(String, Vec<u8>)> = sqlx::query_as(
-            "SELECT owner_did,vdevice_id FROM labyrinth.recovery_shares \
+            "SELECT owner_did,vdevice_id FROM partridge.recovery_shares \
              WHERE deleted_at IS NOT NULL",
         )
         .fetch_all(&mut *tx)
@@ -258,7 +258,7 @@ impl RecoveryTombstones {
         let mut erased = 0;
         for item in items {
             let changed = sqlx::query(
-                "UPDATE labyrinth.recovery_shares SET encrypted_share=NULL, nonce=NULL, \
+                "UPDATE partridge.recovery_shares SET encrypted_share=NULL, nonce=NULL, \
                  kek_key_id=NULL, fetch_verifier=NULL, deleted_at=$3 \
                  WHERE owner_did=$1 AND vdevice_id=$2 AND deleted_at IS NULL",
             )
@@ -271,7 +271,7 @@ impl RecoveryTombstones {
             if changed != 0 {
                 erased += changed as usize;
                 sqlx::query(
-                    "INSERT INTO labyrinth.recovery_share_events \
+                    "INSERT INTO partridge.recovery_share_events \
                      (owner_did,vdevice_id,kind,actor_device_id,at) VALUES($1,$2,$3,NULL,$4)",
                 )
                 .bind(&item.did)

@@ -549,7 +549,11 @@ fn bind_application_archive_attestation(
     message_id: Uuid,
     archive_commitment: &[u8; 32],
 ) {
-    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
+    let transport_pubkey = signing_key.verifying_key().to_bytes();
+    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+        sender_did,
+        &sender_device_id.to_string(),
+        &transport_pubkey,
         &conversation_id.to_string(),
         &message_id.to_string(),
         archive_commitment,

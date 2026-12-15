@@ -209,11 +209,19 @@ impl CorsConfig {
         };
         CorsLayer::new()
             .allow_origin(allow_origin)
-            .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::DELETE,
+                Method::OPTIONS,
+            ])
             .allow_headers([
                 header::AUTHORIZATION,
                 header::CONTENT_TYPE,
                 header::ACCEPT,
+                header::IF_MATCH,
+                header::IF_NONE_MATCH,
                 HeaderName::from_static("dpop"),
                 HeaderName::from_static("idempotency-key"),
                 HeaderName::from_static(chat_read::CHAT_READ_HEADER),
@@ -228,11 +236,13 @@ impl CorsConfig {
             .expose_headers([
                 header::CONTENT_TYPE,
                 header::RETRY_AFTER,
+                header::ETAG,
+                header::LOCATION,
                 HeaderName::from_static("dpop-nonce"),
-                // relaySpaceRead returns the proofs used to authenticate Space records.
+                HeaderName::from_static("x-rendezvous-expires-in"),
+                // relaySpaceRead returns the Nov-12 RFC 9421 proofs used to authenticate Space records.
                 HeaderName::from_static("atproto-space-commit"),
                 HeaderName::from_static("atproto-space-record"),
-                HeaderName::from_static("atproto-space-mac"),
                 HeaderName::from_static("signature-input"),
                 HeaderName::from_static("signature"),
             ])

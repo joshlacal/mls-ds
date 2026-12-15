@@ -20,9 +20,9 @@ pub(crate) use recovery_reads::{recovery_window_for_home, try_relay_recovery_ent
 
 const DIRECTORY_NSID: &str = "blue.catbird.mlsDS.resolveGroupDevices";
 const PACKAGE_NSID: &str = "blue.catbird.mlsDS.fetchKeyPackage";
-const LABYRINTH_DIRECTORY_NSID: &str = "blue.catbird.mlsDS.getLabyrinthDirectory";
+const LABYRINTH_DIRECTORY_NSID: &str = "blue.catbird.mlsDS.getPartridgeDirectory";
 const GROUP_STATE_NSID: &str = "blue.catbird.mlsDS.getGroupConversationState";
-const LABYRINTH_MEMBER_DEVICES_ENDPOINT: &str = "blue.catbird.labyrinth.getMemberDevices";
+const LABYRINTH_MEMBER_DEVICES_ENDPOINT: &str = "blue.catbird.partridge.getMemberDevices";
 const GROUP_WELCOMES_NSID: &str = "blue.catbird.mlsDS.getGroupPendingWelcomes";
 
 const CLAIM_GROUP_PACKAGE_EXPORT_SQL: &str = r#"
@@ -72,7 +72,7 @@ pub(super) fn routes() -> Router<GroupRelayState> {
                 .layer(DefaultBodyLimit::max(SINGLE_MLS_ARTIFACT_BODY_LIMIT_BYTES)),
         )
         .route(
-            "/xrpc/blue.catbird.mlsDS.getLabyrinthDirectory",
+            "/xrpc/blue.catbird.mlsDS.getPartridgeDirectory",
             post(ClockScoped(get_labyrinth_directory)).layer(DefaultBodyLimit::max(65_536)),
         )
         .route(
@@ -2174,8 +2174,8 @@ async fn get_labyrinth_directory(
     };
     if !matches!(
         request.endpoint.as_str(),
-        "blue.catbird.labyrinth.getEpochHead"
-            | "blue.catbird.labyrinth.getChatDeviceKeys"
+        "blue.catbird.partridge.getEpochHead"
+            | "blue.catbird.partridge.getChatDeviceKeys"
             | LABYRINTH_MEMBER_DEVICES_ENDPOINT
     ) {
         return s2s_err(
@@ -2445,7 +2445,7 @@ mod labyrinth_relay_tests {
             Some(&resolver),
             &admission,
             "did:plc:ownerowneraaaaaaaaaaaaaa",
-            "blue.catbird.labyrinth.getEpochHead",
+            "blue.catbird.partridge.getEpochHead",
             Some("did=did%3Aplc%3Aownerowneraaaaaaaaaaaaaa"),
         )
         .await;
@@ -2461,7 +2461,7 @@ mod labyrinth_relay_tests {
             Some(&resolver),
             &admission,
             "did:plc:peerpeerpeeraaaaaaaaaaaa",
-            "blue.catbird.labyrinth.getEpochHead",
+            "blue.catbird.partridge.getEpochHead",
             Some("did=did%3Aplc%3Apeerpeerpeeraaaaaaaaaaaa"),
         )
         .await;

@@ -1380,6 +1380,7 @@ async fn recovery_request_and_reservation_insert_shapes_are_faithful() {
         signature: vec![0xc3_u8; 64],
         requested_at: now,
         expires_at,
+        admission_proof: None,
     };
     // The reservation FKs the reserved KeyPackage. Each transaction that inserts
     // one seeds its own tx-scoped KeyPackage (rolled back with the tx) and binds
@@ -1971,6 +1972,7 @@ async fn seed_welcome_delivery_prereqs(
         signature: vec![0x53_u8; 64],
         requested_at: now,
         expires_at: reservation_expiry,
+        admission_proof: None,
     };
     insert_leaf_recovery_request(tx, &recovery)
         .await

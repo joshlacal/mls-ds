@@ -10,10 +10,12 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use catbird_server::labyrinth::recovery_crypto::{fetch_verifier, HPKE_INFO};
+use catbird_server::labyrinth::recovery_crypto::{
+    fetch_verifier, RECOVERY_SHARE_ENC_LEN, RECOVERY_SHARE_PQ_SUITE,
+    RECOVERY_SHARE_RECIPIENT_PUBKEY_LEN, RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION,
+};
 use harness::{b, send, unb, Device, Env, PREFIX};
-use hpke_rs::{hpke_types::*, Hpke, Mode};
-use hpke_rs_rust_crypto::HpkeRustCrypto;
+use labyrinth_protocol::recovery_transit::RecoveryTransitKeypair;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -35,15 +37,11 @@ async fn pending(env: &Env, device: &Device) {
     tx.commit().await.unwrap();
 }
 
-fn hpke_pair() -> (Hpke<HpkeRustCrypto>, hpke_rs::HpkePrivateKey, Vec<u8>) {
-    let mut hpke = Hpke::<HpkeRustCrypto>::new(
-        Mode::Base,
-        KemAlgorithm::DhKem25519,
-        KdfAlgorithm::HkdfSha256,
-        AeadAlgorithm::Aes256Gcm,
-    );
-    let (sk, pk) = hpke.generate_key_pair().unwrap().into_keys();
-    (hpke, sk, pk.as_slice().to_vec())
+fn transit_pair() -> (RecoveryTransitKeypair, Vec<u8>) {
+    let kp = RecoveryTransitKeypair::generate().expect("generate hybrid PQ transit keypair");
+    let pk = kp.public_key_bytes().to_vec();
+    assert_eq!(pk.len(), RECOVERY_SHARE_RECIPIENT_PUBKEY_LEN);
+    (kp, pk)
 }
 
 fn put_input(did: &str, vid: &[u8; 16], share: &[u8; 32], token: &[u8; 32]) -> Value {
@@ -64,27 +62,18 @@ fn fetch_input(vid: &[u8; 16], token: &[u8; 32], public: &[u8], purpose: &str) -
     })
 }
 
-fn open(
-    hpke: &Hpke<HpkeRustCrypto>,
-    sk: &hpke_rs::HpkePrivateKey,
-    did: &str,
-    vid: &[u8; 16],
-    reply: &Value,
-) -> Vec<u8> {
-    let mut aad = did.as_bytes().to_vec();
-    aad.push(0);
-    aad.extend_from_slice(vid);
-    hpke.open(
-        &unb(&reply["enc"]),
-        sk,
-        HPKE_INFO,
-        &aad,
-        &unb(&reply["sealedShare"]),
-        None,
-        None,
-        None,
-    )
-    .unwrap()
+fn open(kp: &RecoveryTransitKeypair, did: &str, vid: &[u8; 16], reply: &Value) -> Vec<u8> {
+    let enc = unb(&reply["enc"]);
+    assert_eq!(
+        enc.len(),
+        RECOVERY_SHARE_ENC_LEN,
+        "V3 hybrid PQ transit enc must be 1120 bytes (ML-KEM-768 1088 + X25519 32)"
+    );
+    let sealed = unb(&reply["sealedShare"]);
+    assert_eq!(sealed.len(), 48);
+    kp.open(did, vid, &enc, &sealed)
+        .expect("hybrid PQ transit decryption")
+        .to_vec()
 }
 
 async fn put_share(env: &Env) -> (Device, [u8; 16], [u8; 32], [u8; 32]) {
@@ -122,13 +111,18 @@ async fn pending_fetch_is_hpke_sealed_and_did_scoped_without_operation_write() {
         capabilities.ok(),
         &json!({
             "supported": true,
-            "version": 1,
-            "hpkeSuite": "DHKEM_X25519_HKDF_SHA256_HKDF_SHA256_AES_256_GCM",
+            "version": RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION,
+            "hpkeSuite": RECOVERY_SHARE_PQ_SUITE,
             "keyId": "test-key",
         })
     );
+    assert_eq!(capabilities.json["version"], json!(2));
+    assert_eq!(
+        capabilities.json["hpkeSuite"],
+        json!("HYBRID_MLKEM768_X25519_HKDF_SHA256_AES_256_GCM")
+    );
     let events_after_capability: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM labyrinth.recovery_share_events WHERE owner_did=$1",
+        "SELECT count(*) FROM partridge.recovery_share_events WHERE owner_did=$1",
     )
     .bind(&alice.did)
     .fetch_one(&env.pool)
@@ -137,7 +131,7 @@ async fn pending_fetch_is_hpke_sealed_and_did_scoped_without_operation_write() {
     assert_eq!(events_after_capability, 1, "capability read has no event");
 
     let operations_before: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM labyrinth.operations WHERE owner_did=$1")
+        sqlx::query_scalar("SELECT count(*) FROM partridge.operations WHERE owner_did=$1")
             .bind(&alice.did)
             .fetch_one(&env.pool)
             .await
@@ -146,22 +140,29 @@ async fn pending_fetch_is_hpke_sealed_and_did_scoped_without_operation_write() {
         operations_before, 2,
         "the capability read adds no operation"
     );
-    let (hpke, sk, pk) = hpke_pair();
+    // Classical 32-byte X25519 recipient public keys must be rejected under V3 PQ transit.
+    restoring
+        .call(
+            "getRecoveryShare",
+            &fetch_input(&vid, &token, &[0x11; 32], "restore"),
+        )
+        .await
+        .fails(400, "InvalidRequest");
+
+    let (kp, pk) = transit_pair();
     let verified = alice
         .call(
             "getRecoveryShare",
             &fetch_input(&vid, &token, &pk, "verify"),
         )
         .await;
-    assert_eq!(
-        open(&hpke, &sk, &alice.did, &vid, verified.ok()),
-        share.to_vec()
-    );
+    assert_eq!(open(&kp, &alice.did, &vid, verified.ok()), share.to_vec());
     let input = fetch_input(&vid, &token, &pk, "restore");
     let fetched = restoring.call("getRecoveryShare", &input).await;
     let output = fetched.ok();
+    assert_eq!(unb(&output["enc"]).len(), RECOVERY_SHARE_ENC_LEN);
     assert_eq!(unb(&output["sealedShare"]).len(), 48);
-    assert_eq!(open(&hpke, &sk, &alice.did, &vid, output), share.to_vec());
+    assert_eq!(open(&kp, &alice.did, &vid, output), share.to_vec());
     // The original creator cannot suppress a later fetch by repeating the
     // one-time `verify` purpose after the first read-back.
     let repeated_verify = alice
@@ -171,7 +172,7 @@ async fn pending_fetch_is_hpke_sealed_and_did_scoped_without_operation_write() {
         )
         .await;
     assert_eq!(
-        open(&hpke, &sk, &alice.did, &vid, repeated_verify.ok()),
+        open(&kp, &alice.did, &vid, repeated_verify.ok()),
         share.to_vec()
     );
     assert!(!fetched
@@ -179,7 +180,7 @@ async fn pending_fetch_is_hpke_sealed_and_did_scoped_without_operation_write() {
         .windows(share.len())
         .any(|window| window == share));
     let operations_after: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM labyrinth.operations WHERE owner_did=$1")
+        sqlx::query_scalar("SELECT count(*) FROM partridge.operations WHERE owner_did=$1")
             .bind(&alice.did)
             .fetch_one(&env.pool)
             .await
@@ -194,8 +195,8 @@ async fn pending_fetch_is_hpke_sealed_and_did_scoped_without_operation_write() {
     let wrong_issuer = Request::post(format!("/xrpc/{nsid}"))
         .header("content-type", "application/json")
         .header("authorization", format!("Bearer {}", bob.token(&nsid)))
-        .header("catbird-labyrinth-write", write)
-        .header("catbird-labyrinth-write-signature", signature)
+        .header("catbird-partridge-write", write)
+        .header("catbird-partridge-write-signature", signature)
         .body(Body::from(body))
         .unwrap();
     send(&env.router, wrong_issuer)
@@ -292,7 +293,7 @@ async fn thousand_bad_tokens_from_ghost_do_not_block_valid_fetch() {
     pending(&env, &ghost).await;
     let legitimate = env.device_for(&alice.did, harness::random_seed()).await;
     pending(&env, &legitimate).await;
-    let (hpke, sk, pk) = hpke_pair();
+    let (kp, pk) = transit_pair();
     for attempt in 0_u32..1000 {
         let mut wrong = [0; 32];
         wrong[..4].copy_from_slice(&attempt.to_be_bytes());
@@ -317,12 +318,9 @@ async fn thousand_bad_tokens_from_ghost_do_not_block_valid_fetch() {
             &fetch_input(&vid, &token, &pk, "restore"),
         )
         .await;
-    assert_eq!(
-        open(&hpke, &sk, &alice.did, &vid, valid.ok()),
-        share.to_vec()
-    );
+    assert_eq!(open(&kp, &alice.did, &vid, valid.ok()), share.to_vec());
     let operations: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM labyrinth.operations WHERE owner_did=$1")
+        sqlx::query_scalar("SELECT count(*) FROM partridge.operations WHERE owner_did=$1")
             .bind(&alice.did)
             .fetch_one(&env.pool)
             .await
@@ -347,7 +345,7 @@ async fn deleting_erases_storage_and_replay_erases_restored_old_row() {
         Option<Vec<u8>>,
     ) = sqlx::query_as(
         "SELECT nonce, encrypted_share, kek_key_id, fetch_verifier \
-         FROM labyrinth.recovery_shares \
+         FROM partridge.recovery_shares \
          WHERE owner_did=$1 AND vdevice_id=$2",
     )
     .bind(&alice.did)
@@ -366,7 +364,7 @@ async fn deleting_erases_storage_and_replay_erases_restored_old_row() {
         Option<Vec<u8>>,
     ) = sqlx::query_as(
         "SELECT nonce, encrypted_share, kek_key_id, fetch_verifier \
-         FROM labyrinth.recovery_shares \
+         FROM partridge.recovery_shares \
          WHERE owner_did=$1 AND vdevice_id=$2",
     )
     .bind(&alice.did)
@@ -382,7 +380,7 @@ async fn deleting_erases_storage_and_replay_erases_restored_old_row() {
             .len(),
         0
     );
-    let (_, _, pk) = hpke_pair();
+    let (_, pk) = transit_pair();
     alice
         .call(
             "getRecoveryShare",
@@ -410,7 +408,7 @@ async fn deleting_erases_storage_and_replay_erases_restored_old_row() {
         .await
         .unwrap();
     sqlx::query(
-        "UPDATE labyrinth.recovery_shares \
+        "UPDATE partridge.recovery_shares \
          SET nonce=$3, encrypted_share=$4, kek_key_id=$5, fetch_verifier=$6, deleted_at=NULL \
          WHERE owner_did=$1 AND vdevice_id=$2",
     )
@@ -439,7 +437,7 @@ async fn deleting_erases_storage_and_replay_erases_restored_old_row() {
         Option<Vec<u8>>,
     ) = sqlx::query_as(
         "SELECT nonce, encrypted_share, kek_key_id, fetch_verifier \
-         FROM labyrinth.recovery_shares \
+         FROM partridge.recovery_shares \
          WHERE owner_did=$1 AND vdevice_id=$2",
     )
     .bind(&alice.did)
@@ -456,7 +454,7 @@ async fn delete_account_data_purges_recovery_share() {
     let (alice, vid, _, token) = put_share(&env).await;
     alice.call("deleteAccountData", &json!({})).await.ok();
     let held: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT encrypted_share FROM labyrinth.recovery_shares \
+        "SELECT encrypted_share FROM partridge.recovery_shares \
          WHERE owner_did=$1 AND vdevice_id=$2",
     )
     .bind(&alice.did)
@@ -465,7 +463,7 @@ async fn delete_account_data_purges_recovery_share() {
     .await
     .unwrap();
     assert!(held.is_none());
-    let (_, _, pk) = hpke_pair();
+    let (_, pk) = transit_pair();
     alice
         .call(
             "getRecoveryShare",

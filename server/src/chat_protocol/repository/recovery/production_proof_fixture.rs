@@ -1118,7 +1118,11 @@ fn application_routing_original_sender_attestation(
     message_id: Uuid,
     archive_commitment: &[u8; 32],
 ) -> ApplicationRoutingOriginalSenderAttestation {
-    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript(
+    let transport_pubkey = requester.signing_public_key();
+    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+        &requester.did,
+        &requester.device_id.to_string(),
+        &transport_pubkey,
         &Uuid::from_bytes(*prior.conversation_id()).to_string(),
         &message_id.to_string(),
         archive_commitment,

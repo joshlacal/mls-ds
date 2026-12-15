@@ -1,4 +1,4 @@
-//! Strict wire shapes of `blue.catbird.labyrinth.defs#epochPublic` and
+//! Strict wire shapes of `blue.catbird.partridge.defs#epochPublic` and
 //! `#transportAttestation` as accepted by the `mls-ds` epoch-head directory.
 
 use serde::{Deserialize, Serialize};

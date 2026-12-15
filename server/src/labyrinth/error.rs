@@ -1,7 +1,7 @@
 //! The one failure type of the Labyrinth endpoints and its wire form.
 //!
 //! Every failure is an atproto XRPC error body `{"error", "message"}` with the
-//! status and error name the `blue.catbird.labyrinth.*` lexicons declare (plus
+//! status and error name the `blue.catbird.partridge.*` lexicons declare (plus
 //! the design's common errors, docs/MLSDS_BACKEND.md §2). Storage failures are
 //! logged here and cross the wire as a bare `InternalServerError`.
 

@@ -1,4 +1,4 @@
-//! Labyrinth 1.1 verifying epoch-head directory and device-key view (`blue.catbird.labyrinth.*`).
+//! Partridge verifying epoch-head directory and device-key view (`blue.catbird.partridge.*`).
 //!
 //! Under clean-slate Spaces-only consolidation (`G6`, `I14`, `2A`), `mls-ds` stores zero
 //! Labyrinth mailboxes, sender batches, MEKs, attachment references, ORF states, or virtual

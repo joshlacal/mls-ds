@@ -1,8 +1,11 @@
 //! Epoch-head verification delegated to `labyrinth_protocol::epoch_chain` (`Gate 3`, `Gate 6`).
 
 use labyrinth_protocol::epoch_chain::{
-    compute_epoch_head as protocol_compute_epoch_head, ed25519_verify_strict, xeddsa_verify,
+    compute_epoch_head as protocol_compute_epoch_head, ed25519_verify_strict,
+    promotion_sig_message as protocol_promotion_sig_message,
+    verify_promotion_sig as protocol_verify_promotion_sig, xeddsa_verify,
 };
+pub use labyrinth_protocol::transcripts::EPOCH_PROMOTE_SIG_PREFIX;
 use labyrinth_protocol::transcripts::{
     EPOCH_ATTEST_PREFIX, EPOCH_PREV_SIG_PREFIX, EPOCH_SELF_SIG_PREFIX,
 };
@@ -126,11 +129,8 @@ pub fn verify_epoch_public(did: &str, epoch: &EpochPublic) -> LabyrinthResult<He
     })
 }
 
-/// Domain prefix for `pending_approval` recovery promotion proof (`acf_00019fc8`).
-pub const EPOCH_PROMOTE_SIG_PREFIX: &[u8] = b"LABYRINTH-PROMOTE-V1:";
-
-/// Canonical byte transcript signed by `previous_signing_key` or `epoch.signing_pubkey`
-/// when a `pending_approval` device promotes itself via `publishEpochHead`.
+/// Canonical `PARTRIDGE-PROMOTE-V1:` byte transcript signed by `previous_signing_key`
+/// or `epoch.signing_pubkey` on `publishEpochHead`.
 ///
 /// Binds the private epoch signing secret to `(did, device_id, caller_signing_key, head)`
 /// so a public `EpochPublic` copied from the account's PDS `mailboxKeys` repository
@@ -141,16 +141,8 @@ pub fn promotion_sig_message(
     caller_signing_key: &[u8; 32],
     head: &[u8; 32],
 ) -> Vec<u8> {
-    [
-        EPOCH_PROMOTE_SIG_PREFIX,
-        did.as_bytes(),
-        b":",
-        device_id.hyphenated().to_string().as_bytes(),
-        b":",
-        caller_signing_key.as_slice(),
-        head.as_slice(),
-    ]
-    .concat()
+    let device_id_str = device_id.hyphenated().to_string();
+    protocol_promotion_sig_message(did, &device_id_str, caller_signing_key, head)
 }
 
 /// SPEC §5.3 `prev_sig`: epoch `n`'s head signed by epoch `n - 1`'s signing key.
@@ -170,25 +162,28 @@ pub fn verify_prev_sig(parts: &HeadParts, previous_signing_key: &[u8; 32]) -> La
     }
 }
 
-/// Verify a `pending_approval` caller's `promotionSig` under either epoch `n - 1`'s
-/// XEdDSA signing key (`previous_signing_key`) or epoch `n`'s XEdDSA signing key
-/// (`parts.signing_key`). Neither private key is disclosed in public `mailboxKeys`.
+/// Verify a `PARTRIDGE-PROMOTE-V1:` `promotionSig` via `labyrinth_protocol::epoch_chain`
+/// under either epoch `n - 1`'s XEdDSA signing key (`previous_signing_key`, when chained)
+/// or epoch `n`'s XEdDSA signing key (`parts.signing_key`).
 pub fn verify_promotion_sig(
     parts: &HeadParts,
-    previous_signing_key: &[u8; 32],
+    previous_signing_key: Option<&[u8; 32]>,
     did: &str,
     device_id: uuid::Uuid,
     caller_signing_key: &[u8; 32],
     promotion_sig: &[u8; 64],
 ) -> LabyrinthResult<()> {
-    let msg = promotion_sig_message(did, device_id, caller_signing_key, &parts.head);
-    if xeddsa_verify(previous_signing_key, &msg, promotion_sig).is_ok()
-        || xeddsa_verify(&parts.signing_key, &msg, promotion_sig).is_ok()
-    {
-        Ok(())
-    } else {
-        Err(bad_sig("promotionSig"))
-    }
+    let device_id_str = device_id.hyphenated().to_string();
+    protocol_verify_promotion_sig(
+        did,
+        &device_id_str,
+        caller_signing_key,
+        &parts.head,
+        previous_signing_key,
+        &parts.signing_key,
+        promotion_sig,
+    )
+    .map_err(|_| bad_sig("promotionSig"))
 }
 
 /// Check genesis / post-purge `floor + 1` restart / contiguous `latest + 1` extension.
@@ -310,23 +305,38 @@ mod tests {
         let sig_by_next = xeddsa_sign_for_test(next_seed, &msg);
         let sig_by_wrong = xeddsa_sign_for_test(wrong_seed, &msg);
 
-        assert!(
-            verify_promotion_sig(&parts, &prev_pub, did, device_id, &caller_key, &sig_by_prev)
-                .is_ok()
-        );
-        assert!(
-            verify_promotion_sig(&parts, &prev_pub, did, device_id, &caller_key, &sig_by_next)
-                .is_ok()
-        );
+        assert!(verify_promotion_sig(
+            &parts,
+            Some(&prev_pub),
+            did,
+            device_id,
+            &caller_key,
+            &sig_by_prev
+        )
+        .is_ok());
+        assert!(verify_promotion_sig(
+            &parts,
+            Some(&prev_pub),
+            did,
+            device_id,
+            &caller_key,
+            &sig_by_next
+        )
+        .is_ok());
         // Public prevSig cannot be reused as promotionSig.
-        assert!(
-            verify_promotion_sig(&parts, &prev_pub, did, device_id, &caller_key, &prev_sig)
-                .is_err()
-        );
+        assert!(verify_promotion_sig(
+            &parts,
+            Some(&prev_pub),
+            did,
+            device_id,
+            &caller_key,
+            &prev_sig
+        )
+        .is_err());
         // Wrong key, wrong DID, wrong device_id, or wrong caller signing key all fail closed.
         assert!(verify_promotion_sig(
             &parts,
-            &prev_pub,
+            Some(&prev_pub),
             did,
             device_id,
             &caller_key,
@@ -335,7 +345,7 @@ mod tests {
         .is_err());
         assert!(verify_promotion_sig(
             &parts,
-            &prev_pub,
+            Some(&prev_pub),
             "did:plc:otheruser000000000000000",
             device_id,
             &caller_key,
@@ -344,7 +354,7 @@ mod tests {
         .is_err());
         assert!(verify_promotion_sig(
             &parts,
-            &prev_pub,
+            Some(&prev_pub),
             did,
             other_device,
             &caller_key,
@@ -353,7 +363,7 @@ mod tests {
         .is_err());
         assert!(verify_promotion_sig(
             &parts,
-            &prev_pub,
+            Some(&prev_pub),
             did,
             device_id,
             &other_caller_key,
