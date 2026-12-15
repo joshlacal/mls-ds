@@ -1,3 +1,7 @@
+use catbird_server::chat_protocol::snapshot::MAX_PROTOCOL_INTEGER;
+use catbird_server::chat_protocol::wire::{
+    PARTRIDGE_EPOCH_FLOOR_EXTENSION_LEN, PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+};
 use catbird_server::mls_group_info_verifier::{
     verify_group_info, ExpectedGroupInfoSigner, GroupInfoAssurance, GroupInfoVerificationError,
     GroupInfoVerifierLimits,
@@ -796,4 +800,143 @@ fn concurrent_verification_budget_fails_closed() {
         GroupInfoVerifierLimits::default(),
     )
     .expect("budget permits work again after all guards are dropped");
+}
+
+fn partridge_payload(version: u16, epoch_floor: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PARTRIDGE_EPOCH_FLOOR_EXTENSION_LEN);
+    out.extend_from_slice(&version.to_be_bytes());
+    out.extend_from_slice(&[0x1A; 16]);
+    out.extend_from_slice(&epoch_floor.to_be_bytes());
+    out.extend_from_slice(&[0x2B; 32]);
+    out
+}
+
+fn fixture_with_leaf_extension(
+    cap_extensions: &[ExtensionType],
+    leaf_extensions: Extensions<LeafNode>,
+) -> Fixture {
+    let provider = openmls_rust_crypto::OpenMlsRustCrypto::default();
+    let signer = SignatureKeyPair::new(CIPHERSUITE.signature_algorithm()).expect("signer");
+    signer.store(provider.storage()).expect("store signer");
+    let credential_with_key = CredentialWithKey {
+        credential: BasicCredential::new(b"did:plc:alice".to_vec()).into(),
+        signature_key: signer.to_public_vec().into(),
+    };
+    let capabilities = Capabilities::new(
+        Some(&[ProtocolVersion::Mls10]),
+        Some(&[CIPHERSUITE]),
+        Some(cap_extensions),
+        Some(&[]),
+        Some(&[CredentialType::Basic]),
+    );
+    let config = MlsGroupCreateConfig::builder()
+        .ciphersuite(CIPHERSUITE)
+        .use_ratchet_tree_extension(true)
+        .capabilities(capabilities)
+        .with_leaf_node_extensions(leaf_extensions)
+        .expect("leaf node extensions")
+        .build();
+    let group = MlsGroup::new_with_group_id(
+        &provider,
+        &signer,
+        &config,
+        GroupId::from_slice(b"group-info-verifier-test"),
+        credential_with_key,
+    )
+    .expect("create group");
+    let message = group
+        .export_group_info(provider.crypto(), &signer, true)
+        .expect("export group info");
+    Fixture {
+        bytes: message
+            .tls_serialize_detached()
+            .expect("serialize wrapped GroupInfo"),
+        signer_key: signer.to_public_vec(),
+    }
+}
+
+#[test]
+fn partridge_epoch_floor_leaf_extension_is_accepted_and_malformed_variants_rejected() {
+    let valid = fixture_with_leaf_extension(
+        &[ExtensionType::Unknown(PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE)],
+        Extensions::single(Extension::Unknown(
+            PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+            UnknownExtension(partridge_payload(1, 7)),
+        ))
+        .expect("valid leaf extension"),
+    );
+    verify_group_info(
+        &valid.bytes,
+        &ExpectedGroupInfoSigner::by_signature_key(&valid.signer_key),
+        GroupInfoVerifierLimits::default(),
+    )
+    .expect("valid 0xFF02 leaf extension must be accepted");
+
+    let cap_only = fixture_with_leaf_extension(
+        &[ExtensionType::Unknown(PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE)],
+        Extensions::empty(),
+    );
+    verify_group_info(
+        &cap_only.bytes,
+        &ExpectedGroupInfoSigner::by_signature_key(&cap_only.signer_key),
+        GroupInfoVerifierLimits::default(),
+    )
+    .expect("0xFF02 capability without leaf extension must be accepted");
+
+    let bad_cases = [
+        (
+            "unknown ext 0xFF03",
+            vec![ExtensionType::Unknown(0xFF03)],
+            Extensions::single(Extension::Unknown(
+                0xFF03,
+                UnknownExtension(partridge_payload(1, 7)),
+            )),
+        ),
+        (
+            "duplicate 0xFF02 capability",
+            vec![
+                ExtensionType::Unknown(PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE),
+                ExtensionType::Unknown(PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE),
+            ],
+            Extensions::single(Extension::Unknown(
+                PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+                UnknownExtension(partridge_payload(1, 7)),
+            )),
+        ),
+        (
+            "wrong length 57",
+            vec![ExtensionType::Unknown(PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE)],
+            Extensions::single(Extension::Unknown(
+                PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+                UnknownExtension(partridge_payload(1, 7)[..57].to_vec()),
+            )),
+        ),
+        (
+            "wrong version 2",
+            vec![ExtensionType::Unknown(PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE)],
+            Extensions::single(Extension::Unknown(
+                PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+                UnknownExtension(partridge_payload(2, 7)),
+            )),
+        ),
+        (
+            "epoch_floor > MAX_PROTOCOL_INTEGER",
+            vec![ExtensionType::Unknown(PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE)],
+            Extensions::single(Extension::Unknown(
+                PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+                UnknownExtension(partridge_payload(1, MAX_PROTOCOL_INTEGER + 1)),
+            )),
+        ),
+    ];
+    for (label, caps, exts) in bad_cases {
+        let fixture =
+            fixture_with_leaf_extension(&caps, exts.expect("valid OpenMLS unknown extension"));
+        let err = verify_group_info(
+            &fixture.bytes,
+            &ExpectedGroupInfoSigner::by_signature_key(&fixture.signer_key),
+            GroupInfoVerifierLimits::default(),
+        )
+        .expect_err(&format!("{label} must be rejected"));
+        assert_invalid_public_state(err);
+    }
 }

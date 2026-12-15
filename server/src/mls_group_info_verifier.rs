@@ -10,8 +10,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use openmls::{
     ciphersuite::{signable::Verifiable, signature::SignaturePublicKey},
+    extensions::{Extension, ExtensionType},
     group::{ProposalStore, PublicGroup},
-    prelude::{BasicCredential, Credential, LeafNodeIndex, MlsMessageBodyIn, MlsMessageIn},
+    prelude::{
+        BasicCredential, Credential, LeafNode, LeafNodeIndex, MlsMessageBodyIn, MlsMessageIn,
+    },
 };
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_traits::types::{Ciphersuite, SignatureScheme};
@@ -480,6 +483,44 @@ fn count_nonblank_leaf_slots(
     Ok((member_count, leaf_capacity))
 }
 
+fn validate_leaf_partridge_extensions(leaf: &LeafNode) -> Result<(), GroupInfoVerificationError> {
+    use crate::chat_protocol::wire::{
+        validate_partridge_epoch_floor_extension_bytes, PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE,
+    };
+
+    let has_partridge_capability = match leaf.capabilities().extensions() {
+        [] => false,
+        [ExtensionType::Unknown(PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE)] => true,
+        _ => {
+            return Err(GroupInfoVerificationError::InvalidPublicState(
+                "leaf node advertises unsupported extension capabilities".to_owned(),
+            ));
+        }
+    };
+    let mut saw_partridge_extension = false;
+    for extension in leaf.extensions().iter() {
+        match extension {
+            Extension::Unknown(PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE, payload) => {
+                if !has_partridge_capability || saw_partridge_extension {
+                    return Err(GroupInfoVerificationError::InvalidPublicState(
+                        "leaf node 0xFF02 extension is undeclared or duplicated".to_owned(),
+                    ));
+                }
+                validate_partridge_epoch_floor_extension_bytes(payload.0.as_slice()).map_err(
+                    |error| GroupInfoVerificationError::InvalidPublicState(error.to_string()),
+                )?;
+                saw_partridge_extension = true;
+            }
+            _ => {
+                return Err(GroupInfoVerificationError::InvalidPublicState(
+                    "leaf node contains unsupported extension".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Strictly parse and authenticate one wrapped MLS `GroupInfo`.
 pub fn verify_group_info(
     bytes: &[u8],
@@ -561,6 +602,7 @@ pub fn verify_group_info(
         let Some(leaf) = public_group.leaf(LeafNodeIndex::new(leaf_index)) else {
             continue;
         };
+        validate_leaf_partridge_extensions(leaf)?;
         member_count += 1;
         if leaf.signature_key().as_slice() == expected_signer.signature_key {
             if expected_signer
