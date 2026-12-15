@@ -1665,3 +1665,214 @@ async fn a_prepare_replay_the_coordinator_store_cannot_serve_is_retryable() {
         "nothing was decided"
     );
 }
+
+/// P0-2: Once a 1:1 request pins its pair coordinator at genesis (`prepareDirectRequest`),
+/// changing either party's live `blue.catbird.chat.declaration/self` mid-flight MUST NOT
+/// flip the active request's coordinator across prepare replay, publish, or outcome reads.
+#[tokio::test]
+async fn p0_2_pinned_pair_coordinator_survives_mid_flight_declaration_rotation() {
+    let (_db, pool, network, sender, recipient, home_hooks, router, _) = relay_home(None).await;
+
+    let request_id = Uuid::new_v4();
+    let prepare = sender.sign(DirectRequestKind::Prepare, &recipient, request_id);
+    let prepared_outcome = prepared(request_id);
+    network.serve(COORDINATOR_DS, answering(prepared_outcome.clone()));
+    // MOVED_DS (< COORDINATOR_DS) rejects everything if ever wrongly contacted.
+    network.serve(MOVED_DS, refusing());
+
+    assert_eq!(
+        call(&router, &home_hooks, &sender, PREPARE, &prepare).await,
+        (StatusCode::OK, None, prepared_outcome.clone())
+    );
+    assert_eq!(
+        route(&pool, request_id).await.as_deref(),
+        Some(COORDINATOR_DS)
+    );
+
+    // Mid-conversation declaration rotation: recipient moves to MOVED_DS (< COORDINATOR_DS)
+    // and sender moves to RECIPIENT_DS — live `min()` would flip away from COORDINATOR_DS.
+    network.declare_user(&recipient, MOVED_DS);
+    network.declare_user(&sender.device.did, RECIPIENT_DS);
+
+    // 1. Replaying `prepareDirectRequest` for `request_id` still routes to pinned COORDINATOR_DS.
+    assert_eq!(
+        call(&router, &home_hooks, &sender, PREPARE, &prepare).await,
+        (StatusCode::OK, None, prepared_outcome)
+    );
+    assert_eq!(relayed(&network, RELAY_PREPARE).len(), 2);
+
+    // 2. `publishDirectRequest` for `request_id` still routes to pinned COORDINATOR_DS
+    //    (never recomputing `min()` against MOVED_DS).
+    let publish = sender.sign(DirectRequestKind::Publish, &recipient, request_id);
+    let unknown = json!({
+        "outcome": {
+            "$type": "blue.catbird.chat.defs#directRequestUnknownOutcome",
+            "requestId": request_id,
+        }
+    });
+    network.serve(COORDINATOR_DS, answering(unknown.clone()));
+    assert_eq!(
+        call(&router, &home_hooks, &sender, PUBLISH, &publish).await,
+        (StatusCode::OK, None, unknown.clone())
+    );
+    assert_eq!(relayed(&network, RELAY_PUBLISH), [publish]);
+
+    // 3. `getDirectRequestOutcome` for `request_id` still relays to pinned COORDINATOR_DS
+    //    without calling live `resolve_pair_coordinator` (which would fail because sender moved).
+    let outcome_query = format!(
+        "actorDeviceId={}&requestId={}",
+        sender.device.device_id, request_id
+    );
+    let (status, body) = scope_sim_ds(Arc::clone(&home_hooks), async {
+        let mut req = http::unsigned_get_request(
+            &sender.device,
+            "blue.catbird.chat.getDirectRequestOutcome",
+            &outcome_query,
+        );
+        http::sign_read_request(
+            &mut req,
+            &sender.device.did,
+            sender.device.device_id,
+            &sender.signing,
+        );
+        http::send(router.clone(), req).await
+    })
+    .await;
+    assert_eq!(status, StatusCode::OK, "getDirectRequestOutcome: {body}");
+    assert_eq!(body, unknown);
+}
+
+/// P0-2: On the coordinator, `chat.generations` pins `(pair_coordinator_did,
+/// direct_low_home_ds, direct_high_home_ds)` immutably (protected by
+/// `generations_identity_immutable`). Mid-conversation declaration rotation to
+/// `MOVED_DS` does NOT flip `C33PeerHomes::transition_peer`, `C33PeerHomes::peer_home`,
+/// or `coordinator_get_outcome` authorization.
+#[tokio::test]
+async fn p0_2_pinned_generation_pair_routing_is_immutable_and_immune_to_declaration_rotation() {
+    let (_db, pool, network, hooks, runtime, request) = coordinator_of_a_published_request().await;
+
+    // Pin generation 0 to (coordinator = COORDINATOR_DS, actor_home = SENDER_DS, recipient_home = COORDINATOR_DS)
+    // as genesis publication does on a federated C33 coordinator.
+    let pinned = crate::federation::canonical_relay::PinnedPairRouting::from_pair_homes(
+        &request.actor_did,
+        SENDER_DS,
+        &request.recipient_did,
+        COORDINATOR_DS,
+        COORDINATOR_DS,
+    );
+    sqlx::query("ALTER TABLE chat.generations DISABLE TRIGGER generations_identity_immutable")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE chat.generations \
+            SET pair_coordinator_did = $2, \
+                direct_low_home_ds = $3, \
+                direct_high_home_ds = $4 \
+          WHERE conversation_id = $1 AND generation = 0",
+    )
+    .bind(request.conversation_id)
+    .bind(&pinned.coordinator_did)
+    .bind(&pinned.direct_low_home_ds)
+    .bind(&pinned.direct_high_home_ds)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("ALTER TABLE chat.generations ENABLE TRIGGER generations_identity_immutable")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 1. Immutability trigger rejects any post-insert mutation of pinned routing columns.
+    let mutate_err = sqlx::query(
+        "UPDATE chat.generations \
+            SET pair_coordinator_did = $2 \
+          WHERE conversation_id = $1 AND generation = 0",
+    )
+    .bind(request.conversation_id)
+    .bind(MOVED_DS)
+    .execute(&pool)
+    .await
+    .expect_err("generations_identity_immutable must reject pair_coordinator_did mutation");
+    assert!(
+        mutate_err.to_string().contains("immutable"),
+        "unexpected error: {mutate_err}"
+    );
+
+    // 2. Rotate BOTH parties' live declarations away from their genesis homes to MOVED_DS.
+    network.documents.lock().unwrap().insert(
+        host(MOVED_DS).to_owned(),
+        json!({
+            "id": MOVED_DS,
+            "service": [{
+                "id": "#atproto_mls",
+                "type": "AtprotoMLSDeliveryService",
+                "serviceEndpoint": format!("https://{}", host(MOVED_DS)),
+            }],
+        }),
+    );
+    network.declare_user(&request.actor_did, MOVED_DS);
+    network.declare_user(&request.recipient_did, MOVED_DS);
+
+    // 3. Coordinator routing helpers MUST read the pinned generation routing, never MOVED_DS.
+    let loaded = crate::federation::canonical_relay::load_pinned_generation_pair_routing(
+        &pool,
+        request.conversation_id,
+        Some(0),
+    )
+    .await
+    .unwrap()
+    .expect("pinned routing present");
+    assert_eq!(loaded.2, pinned);
+
+    scope_sim_ds(Arc::clone(&hooks), async {
+        // C33PeerHomes::transition_peer for recipient (at COORDINATOR_DS) routes to pinned SENDER_DS.
+        let peer_for_recipient = crate::federation::group_relay::C33PeerHomes::transition_peer(
+            &pool,
+            request.conversation_id,
+            &request.recipient_did,
+        )
+        .await
+        .unwrap()
+        .expect("C33 direct pair");
+        assert_eq!(peer_for_recipient.home.as_deref(), Some(SENDER_DS));
+        assert!(!peer_for_recipient.deleted);
+
+        // C33PeerHomes::peer_home for actor (at pinned SENDER_DS) stays SENDER_DS, never MOVED_DS.
+        let actor_home = crate::federation::group_relay::C33PeerHomes::peer_home(
+            &pool,
+            request.conversation_id,
+            &request.actor_did,
+        )
+        .await
+        .unwrap();
+        assert_eq!(actor_home.as_deref(), Some(SENDER_DS));
+
+        // `coordinator_get_outcome` authorizes pinned SENDER_DS and rejects live MOVED_DS.
+        let allowed = coordinator_get_outcome(
+            &pool,
+            &runtime,
+            SENDER_DS,
+            request.request_id,
+            request.actor_device_id,
+        )
+        .await
+        .expect("pinned SENDER_DS remains authorized after declaration rotation");
+        assert!(allowed["outcome"].is_object(), "{allowed}");
+
+        let denied = coordinator_get_outcome(
+            &pool,
+            &runtime,
+            MOVED_DS,
+            request.request_id,
+            request.actor_device_id,
+        )
+        .await
+        .expect_err("live MOVED_DS must not hijack pinned active generation");
+        assert!(
+            matches!(denied, FederationError::AuthFailed { .. }),
+            "expected AuthFailed for MOVED_DS, got {denied:?}"
+        );
+    })
+    .await;
+}

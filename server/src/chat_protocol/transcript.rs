@@ -1426,6 +1426,31 @@ impl CanonicalSignedMutation {
         }
         Ok(kinds)
     }
+
+    pub fn reset_new_sequencer_did(&self) -> Option<&BareDid> {
+        if !matches!(
+            self.kind,
+            SignedMutationKind::ResetRequest | SignedMutationKind::ResetActivation
+        ) {
+            return None;
+        }
+        match self.body.get("newSequencerDid") {
+            Some(DagValue::Did(did)) => Some(did),
+            None => None,
+            _ => unreachable!("verified newSequencerDid"),
+        }
+    }
+
+    pub fn reset_new_sequencer_term(&self) -> Option<u64> {
+        if self.kind != SignedMutationKind::ResetActivation {
+            return None;
+        }
+        match self.body.get("newSequencerTerm") {
+            Some(DagValue::Integer(term)) => Some(*term),
+            None => None,
+            _ => unreachable!("verified newSequencerTerm"),
+        }
+    }
 }
 
 fn exact_wrapper_fields(
@@ -1693,6 +1718,20 @@ fn canonical_from_projected(
     match body.get("signatureDomain") {
         Some(DagValue::Text(value)) if value.as_bytes() == kind.domain() => {}
         _ => return Err(AuthPrimitiveError::invalid("signed body domain")),
+    }
+    if kind == SignedMutationKind::ResetActivation {
+        let has_did = body.contains_key("newSequencerDid");
+        let has_term = body.contains_key("newSequencerTerm");
+        if has_did != has_term {
+            return Err(AuthPrimitiveError::invalid(
+                "resetActivationBody requires newSequencerDid and newSequencerTerm as an atomic pair",
+            ));
+        }
+        if matches!(body.get("newSequencerTerm"), Some(DagValue::Integer(0))) {
+            return Err(AuthPrimitiveError::invalid(
+                "resetActivationBody newSequencerTerm must be >= 1",
+            ));
+        }
     }
     let transcript = transcript_for(kind, &body)?;
     Ok(CanonicalSignedMutation {
@@ -2506,6 +2545,13 @@ impl<'a> ResetRequestProjection<'a> {
     pub fn reason(&self) -> &'a str {
         body_text(&self.0.canonical.body, "reason")
     }
+    pub fn new_sequencer_did(&self) -> Option<&'a BareDid> {
+        match self.0.canonical.body.get("newSequencerDid") {
+            Some(DagValue::Did(value)) => Some(value),
+            None => None,
+            _ => unreachable!("verified reset request newSequencerDid"),
+        }
+    }
 }
 impl<'a> ResetActivationProjection<'a> {
     pub fn reset_request_id(&self) -> &'a CanonicalUuidV4 {
@@ -2534,6 +2580,20 @@ impl<'a> ResetActivationProjection<'a> {
     }
     pub fn metadata_snapshot(&self) -> ClosedObjectRef<'a> {
         body_object(&self.0.canonical.body, "metadataSnapshot")
+    }
+    pub fn new_sequencer_did(&self) -> Option<&'a BareDid> {
+        match self.0.canonical.body.get("newSequencerDid") {
+            Some(DagValue::Did(value)) => Some(value),
+            None => None,
+            _ => unreachable!("verified reset activation newSequencerDid"),
+        }
+    }
+    pub fn new_sequencer_term(&self) -> Option<u64> {
+        match self.0.canonical.body.get("newSequencerTerm") {
+            Some(DagValue::Integer(value)) => Some(*value),
+            None => None,
+            _ => unreachable!("verified reset activation newSequencerTerm"),
+        }
     }
 }
 impl<'a> LeafRecoveryRequestProjection<'a> {
@@ -5168,5 +5228,301 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    fn sign_test_wrapper(body: &serde_json::Value, key: &ed25519_dalek::SigningKey) -> Vec<u8> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use ed25519_dalek::Signer as _;
+
+        let mut wrapper = serde_json::json!({
+            "body": body,
+            "signature": STANDARD.encode([0_u8; 64]),
+        });
+        let unsigned = serde_json::to_vec(&wrapper).unwrap();
+        let canonical = decode_canonical_signed_mutation(&unsigned).unwrap();
+        let sig = key.sign(canonical.transcript_bytes());
+        wrapper["signature"] = serde_json::json!(STANDARD.encode(sig.to_bytes()));
+        serde_json::to_vec(&wrapper).unwrap()
+    }
+
+    fn sample_prior_json(conversation_id: uuid::Uuid) -> serde_json::Value {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        serde_json::json!({
+            "conversationId": conversation_id,
+            "generation": 0,
+            "stateVersion": 2,
+            "groupId": STANDARD.encode([0x11_u8; 32]),
+            "epoch": 2,
+            "groupContextHash": STANDARD.encode([0x22_u8; 32]),
+            "confirmationTag": STANDARD.encode([0x33_u8; 32]),
+            "lifecycle": "active",
+        })
+    }
+
+    fn sample_reset_activation_body(
+        actor_did: &str,
+        actor_device_id: uuid::Uuid,
+        actor_key_id: &str,
+        signing_key: &ed25519_dalek::SigningKey,
+        new_sequencer_did: Option<&str>,
+        new_sequencer_term: Option<u64>,
+    ) -> serde_json::Value {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use sha2::{Digest as _, Sha256};
+
+        let convo_id = uuid::Uuid::new_v4();
+        let transition_id = uuid::Uuid::new_v4();
+        let reset_request_id = uuid::Uuid::new_v4();
+        let prior = sample_prior_json(convo_id);
+        let mut retired = prior.clone();
+        retired["stateVersion"] = serde_json::json!(3);
+        retired["lifecycle"] = serde_json::json!("superseded");
+        let group_info = [0x44_u8; 32];
+        let ciphertext = [0x55_u8; 16];
+        let mut body = serde_json::json!({
+            "$type": "blue.catbird.chat.defs#resetActivationBody",
+            "signatureDomain": "CATBIRD-CHAT-RESET-ACTIVATE\u{0000}",
+            "resetRequestId": reset_request_id,
+            "transitionId": transition_id,
+            "conversationKind": "group",
+            "actorDid": actor_did,
+            "actorDeviceId": actor_device_id,
+            "keyId": actor_key_id,
+            "authGeneration": 1,
+            "prior": prior,
+            "retired": retired,
+            "successor": {
+                "conversationId": convo_id,
+                "generation": 1,
+                "stateVersion": 0,
+                "groupId": STANDARD.encode([0x66_u8; 32]),
+                "epoch": 0,
+                "groupContextHash": STANDARD.encode([0x77_u8; 32]),
+                "confirmationTag": STANDARD.encode([0x88_u8; 32]),
+                "lifecycle": "active",
+            },
+            "manifest": {
+                "participants": [
+                    { "userDid": actor_did, "status": "active", "role": "admin" }
+                ],
+                "actorLeaf": {
+                    "userDid": actor_did,
+                    "deviceId": actor_device_id,
+                    "leafOrigin": "genesis",
+                },
+            },
+            "genesisGroupInfo": {
+                "framing": "mlsMessage",
+                "contentType": "groupInfo",
+                "bytes": STANDARD.encode(group_info),
+                "sha256": STANDARD.encode(Sha256::digest(group_info)),
+            },
+            "metadataSnapshot": {
+                "coordinate": {
+                    "conversationId": STANDARD.encode(convo_id.as_bytes()),
+                    "generation": 1,
+                    "groupId": STANDARD.encode([0x66_u8; 32]),
+                    "epoch": 0,
+                    "groupContextHash": STANDARD.encode([0x77_u8; 32]),
+                    "confirmationTag": STANDARD.encode([0x88_u8; 32]),
+                },
+                "originTransitionId": transition_id,
+                "metadataVersion": 2,
+                "nonce": STANDARD.encode([0x99_u8; 12]),
+                "ciphertext": STANDARD.encode(ciphertext),
+                "ciphertextSha256": STANDARD.encode(Sha256::digest(ciphertext)),
+                "ciphertextSize": ciphertext.len(),
+                "authorProof": {
+                    "authorDid": actor_did,
+                    "authorDeviceId": actor_device_id,
+                    "authorKeyId": actor_key_id,
+                    "signaturePublicKey": STANDARD.encode(signing_key.verifying_key().to_bytes()),
+                    "authGenerationAtOrigin": 1,
+                    "originTransitionId": transition_id,
+                    "originSeq": 4,
+                    "roleAtOrigin": "admin",
+                    "deviceStatusAtOrigin": "active",
+                },
+            },
+            "idempotencyKey": transition_id,
+            "signedAt": "2026-12-15T07:00:00.000Z",
+        });
+        if let Some(did) = new_sequencer_did {
+            body["newSequencerDid"] = serde_json::json!(did);
+        }
+        if let Some(term) = new_sequencer_term {
+            body["newSequencerTerm"] = serde_json::json!(term);
+        }
+        body
+    }
+
+    #[test]
+    fn p2_5a_reset_request_and_activation_migration_projections_decode_valid_fields() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x42_u8; 32]);
+        let pk = key.verifying_key().to_bytes();
+        let key_id = ed25519_key_id(&pk).unwrap().as_str().to_owned();
+        let actor_did = "did:plc:p25aunitactoraaaaaaaaaaa";
+        let actor_device_id = uuid::Uuid::new_v4();
+        let convo_id = uuid::Uuid::new_v4();
+        let req_id = uuid::Uuid::new_v4();
+        let target_ds = "did:web:beta.p2-5a.example.com";
+
+        let req_body = serde_json::json!({
+            "$type": "blue.catbird.chat.defs#resetRequestBody",
+            "signatureDomain": "CATBIRD-CHAT-RESET-REQUEST\u{0000}",
+            "resetRequestId": req_id,
+            "idempotencyKey": req_id,
+            "actorDid": actor_did,
+            "actorDeviceId": actor_device_id,
+            "keyId": key_id,
+            "authGeneration": 1,
+            "prior": sample_prior_json(convo_id),
+            "reason": "manualRecovery",
+            "newSequencerDid": target_ds,
+            "signedAt": "2026-12-15T07:00:00.000Z",
+        });
+        let req_bytes = sign_test_wrapper(&req_body, &key);
+        let canonical_req = decode_canonical_signed_mutation(&req_bytes).unwrap();
+        assert_eq!(
+            canonical_req.reset_new_sequencer_did().map(BareDid::as_str),
+            Some(target_ds)
+        );
+        assert_eq!(canonical_req.reset_new_sequencer_term(), None);
+        let verified_req = decode_and_verify_signed_mutation(&req_bytes, &pk).unwrap();
+        match verified_req.projection() {
+            VerifiedMutationProjection::ResetRequest(proj) => {
+                assert_eq!(
+                    proj.new_sequencer_did().map(BareDid::as_str),
+                    Some(target_ds)
+                );
+            }
+            _ => panic!("expected ResetRequest projection"),
+        }
+
+        let act_body = sample_reset_activation_body(
+            actor_did,
+            actor_device_id,
+            &key_id,
+            &key,
+            Some(target_ds),
+            Some(1),
+        );
+        let act_bytes = sign_test_wrapper(&act_body, &key);
+        let canonical_act = decode_canonical_signed_mutation(&act_bytes).unwrap();
+        assert_eq!(
+            canonical_act.reset_new_sequencer_did().map(BareDid::as_str),
+            Some(target_ds)
+        );
+        assert_eq!(canonical_act.reset_new_sequencer_term(), Some(1));
+        let verified_act = decode_and_verify_signed_mutation(&act_bytes, &pk).unwrap();
+        match verified_act.projection() {
+            VerifiedMutationProjection::ResetActivation(proj) => {
+                assert_eq!(
+                    proj.new_sequencer_did().map(BareDid::as_str),
+                    Some(target_ds)
+                );
+                assert_eq!(proj.new_sequencer_term(), Some(1));
+            }
+            _ => panic!("expected ResetActivation projection"),
+        }
+    }
+
+    #[test]
+    fn p2_5a_reset_activation_rejects_half_present_migration_pair() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x43_u8; 32]);
+        let pk = key.verifying_key().to_bytes();
+        let key_id = ed25519_key_id(&pk).unwrap().as_str().to_owned();
+        let actor_did = "did:plc:p25aunitactorbbbbbbbbbbb";
+        let actor_device_id = uuid::Uuid::new_v4();
+
+        for (did, term) in [
+            (Some("did:web:beta.p2-5a.example.com"), None),
+            (None, Some(1)),
+        ] {
+            let body =
+                sample_reset_activation_body(actor_did, actor_device_id, &key_id, &key, did, term);
+            let wrapper = serde_json::to_vec(&serde_json::json!({
+                "body": body,
+                "signature": STANDARD.encode([0_u8; 64]),
+            }))
+            .unwrap();
+            assert!(
+                decode_canonical_signed_mutation(&wrapper).is_err(),
+                "half-present pair ({did:?}, {term:?}) must fail closed"
+            );
+            assert!(
+                decode_and_verify_signed_mutation(&wrapper, &pk).is_err(),
+                "half-present pair ({did:?}, {term:?}) must fail closed in verify"
+            );
+        }
+    }
+
+    #[test]
+    fn p2_5a_reset_migration_rejects_zero_term_and_fragment_did() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x44_u8; 32]);
+        let pk = key.verifying_key().to_bytes();
+        let key_id = ed25519_key_id(&pk).unwrap().as_str().to_owned();
+        let actor_did = "did:plc:p25aunitactorccccccccccc";
+        let actor_device_id = uuid::Uuid::new_v4();
+
+        // Zero term on resetActivationBody must fail closed.
+        let zero_term = sample_reset_activation_body(
+            actor_did,
+            actor_device_id,
+            &key_id,
+            &key,
+            Some("did:web:beta.p2-5a.example.com"),
+            Some(0),
+        );
+        let wrapper = serde_json::to_vec(&serde_json::json!({
+            "body": zero_term,
+            "signature": STANDARD.encode([0_u8; 64]),
+        }))
+        .unwrap();
+        assert!(decode_canonical_signed_mutation(&wrapper).is_err());
+
+        // Fragment DID on resetActivationBody must fail closed.
+        let frag_act = sample_reset_activation_body(
+            actor_did,
+            actor_device_id,
+            &key_id,
+            &key,
+            Some("did:web:beta.p2-5a.example.com#atproto_mls"),
+            Some(1),
+        );
+        let wrapper = serde_json::to_vec(&serde_json::json!({
+            "body": frag_act,
+            "signature": STANDARD.encode([0_u8; 64]),
+        }))
+        .unwrap();
+        assert!(decode_canonical_signed_mutation(&wrapper).is_err());
+
+        // Fragment DID on resetRequestBody must fail closed.
+        let convo_id = uuid::Uuid::new_v4();
+        let req_id = uuid::Uuid::new_v4();
+        let frag_req = serde_json::json!({
+            "$type": "blue.catbird.chat.defs#resetRequestBody",
+            "signatureDomain": "CATBIRD-CHAT-RESET-REQUEST\u{0000}",
+            "resetRequestId": req_id,
+            "idempotencyKey": req_id,
+            "actorDid": actor_did,
+            "actorDeviceId": actor_device_id,
+            "keyId": key_id,
+            "authGeneration": 1,
+            "prior": sample_prior_json(convo_id),
+            "reason": "manualRecovery",
+            "newSequencerDid": "did:web:beta.p2-5a.example.com#atproto_mls",
+            "signedAt": "2026-12-15T07:00:00.000Z",
+        });
+        let wrapper = serde_json::to_vec(&serde_json::json!({
+            "body": frag_req,
+            "signature": STANDARD.encode([0_u8; 64]),
+        }))
+        .unwrap();
+        assert!(decode_canonical_signed_mutation(&wrapper).is_err());
     }
 }

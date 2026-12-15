@@ -519,6 +519,7 @@ pub(in crate::chat_protocol::state_machine) fn require_metadata_body<'a>(
 pub(in crate::chat_protocol::state_machine) fn require_reset_activation_body(
     evidence: &TransitionEvidence,
     reset_request_id: &[u8; 16],
+    expected_new_sequencer_did: Option<&BareDid>,
     prior: &ConversationState,
     retired: &PublicGroupSnapshotCoordinate,
     actor: &DeviceIdentity,
@@ -535,12 +536,15 @@ pub(in crate::chat_protocol::state_machine) fn require_reset_activation_body(
             manifest,
             group_info_sha256,
             metadata,
-            ..
+            new_sequencer_did,
+            new_sequencer_term,
         }) if *signed_kind == prior.kind
             && signed_request_id == reset_request_id
             && signed_prior == &prior.coordinate
             && signed_retired == retired
             && signed_successor == successor
+            && new_sequencer_did.is_some() == new_sequencer_term.is_some()
+            && new_sequencer_did.as_ref() == expected_new_sequencer_did
             && (evidence.authority.is_none()
                 || (successor_public_state.verified_group_info_sha256()
                     == Some(group_info_sha256)
@@ -563,7 +567,8 @@ pub(in crate::chat_protocol::state_machine) fn require_reset_activation_body(
             manifest,
             group_info_sha256,
             metadata,
-            ..
+            new_sequencer_did,
+            new_sequencer_term,
         }) => {
             tracing::warn!(
                 kind_ok = *signed_kind == prior.kind,
@@ -571,6 +576,8 @@ pub(in crate::chat_protocol::state_machine) fn require_reset_activation_body(
                 prior_ok = signed_prior == &prior.coordinate,
                 retired_ok = signed_retired == retired,
                 successor_ok = signed_successor == successor,
+                migration_pair_ok = new_sequencer_did.is_some() == new_sequencer_term.is_some(),
+                migration_target_ok = new_sequencer_did.as_ref() == expected_new_sequencer_did,
                 no_authority = evidence.authority.is_none(),
                 group_info_ok =
                     successor_public_state.verified_group_info_sha256() == Some(group_info_sha256),

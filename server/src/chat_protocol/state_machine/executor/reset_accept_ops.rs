@@ -163,6 +163,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_reset_activ
     generation: i64,
     state_version: i64,
     epoch: i64,
+    historical_write_authority: Option<&HistoricalExecutionWriteAuthority>,
 ) -> Result<AppliedTransition, ExecutorError> {
     let effects = plan.effects();
     let hydration = plan.state();
@@ -255,22 +256,82 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_reset_activ
         ))?;
     let reset_request_id =
         preflight_reset_activation(plan, ctx, prior, retired, transition_id, seq_i64)?;
+    let migration = match hydration.producer.body_binding.as_ref() {
+        Some(TransitionBodyBinding::ResetActivation {
+            new_sequencer_did: Some(target_did),
+            new_sequencer_term: Some(new_term),
+            ..
+        }) => Some((target_did.as_str(), checked_i64(*new_term)?)),
+        Some(TransitionBodyBinding::ResetActivation {
+            new_sequencer_did: None,
+            new_sequencer_term: None,
+            ..
+        })
+        | None => None,
+        _ => {
+            return Err(ExecutorError::InconsistentPlan(
+                "reset activation body binding mismatch",
+            ));
+        }
+    };
 
-    // 1. Head CAS to the successor pointer (generation+1, stateVersion 0).
-    transition::cas_conversation_head(
-        transaction,
-        &transition::ConversationHeadCas {
-            conversation_id,
-            expected_generation: prior_generation,
-            expected_state_version: prior_state_version,
-            expected_next_entry_seq,
-            successor_generation: generation,
-            successor_state_version: state_version,
-            successor_next_entry_seq,
-            close: None,
-        },
-    )
-    .await?;
+    // 1. Head CAS to the successor pointer (generation+1, stateVersion 0),
+    //    and when carrying P2-5a sequencer migration coordinates, atomically
+    //    update `(is_remote, sequencer_ds, sequencer_term)` under the term CAS.
+    if let Some((target_did, new_term)) = migration {
+        let (exact_term_cas, successor_is_remote, successor_sequencer_ds) = if !ctx.is_remote {
+            let expected_next = ctx
+                .sequencer_term
+                .checked_add(1)
+                .ok_or(ExecutorError::ValueOutOfRange)?;
+            if new_term != expected_next {
+                return Err(ExecutorError::InconsistentPlan(
+                    "local sequencer migration term must advance strictly by +1",
+                ));
+            }
+            (true, false, None)
+        } else {
+            if new_term <= ctx.sequencer_term || ctx.sequencer_ds.as_deref() != Some(target_did) {
+                return Err(ExecutorError::InconsistentPlan(
+                    "remote sequencer migration target/term mismatch",
+                ));
+            }
+            (false, true, Some(target_did.to_owned()))
+        };
+        transition::cas_conversation_head_with_sequencer_migration(
+            transaction,
+            &transition::SequencerMigrationHeadCas {
+                conversation_id,
+                expected_generation: prior_generation,
+                expected_state_version: prior_state_version,
+                expected_next_entry_seq,
+                expected_sequencer_term: ctx.sequencer_term,
+                exact_term_cas,
+                successor_generation: generation,
+                successor_state_version: state_version,
+                successor_next_entry_seq,
+                successor_is_remote,
+                successor_sequencer_ds,
+                successor_sequencer_term: new_term,
+            },
+        )
+        .await?;
+    } else {
+        transition::cas_conversation_head(
+            transaction,
+            &transition::ConversationHeadCas {
+                conversation_id,
+                expected_generation: prior_generation,
+                expected_state_version: prior_state_version,
+                expected_next_entry_seq,
+                successor_generation: generation,
+                successor_state_version: state_version,
+                successor_next_entry_seq,
+                close: None,
+            },
+        )
+        .await?;
+    }
 
     // 2. Supersede the old generation (points at the retired state).
     transition::supersede_generation(
@@ -311,6 +372,23 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_reset_activ
     .await?;
 
     // 4. Fresh successor generation (epoch 0, fresh group id).
+    let migrated_pair_routing = match migration {
+        Some((target_did, _)) if hydration.kind == ConversationKind::Direct => {
+            transition::derive_migrated_direct_pair_routing(
+                transaction,
+                conversation_id,
+                prior_generation,
+                target_did,
+                &ctx.actor.user_did,
+            )
+            .await?
+        }
+        _ => None,
+    };
+    let generation_authority_fallback = crate::identity::service_did_base_opt();
+    let generation_authority = migration
+        .map(|(target_did, _)| target_did)
+        .or(generation_authority_fallback.as_deref());
     transition::insert_generation(
         transaction,
         &NewGeneration {
@@ -322,8 +400,9 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_reset_activ
             current_state_version: state_version,
             activated_seq: seq_i64,
             activated_at: applied_at,
+            pair_routing: migrated_pair_routing,
         },
-        crate::identity::service_did_base_opt().as_deref(),
+        generation_authority,
     )
     .await?;
 
@@ -550,7 +629,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_reset_activ
         &recipients,
     )
     .await?;
-    let event_positions = write_events(transaction, ctx, None).await?;
+    let event_positions = write_events(transaction, ctx, historical_write_authority).await?;
 
     // 13. Supersede prior-coordinate open work the reset retired: the retired
     //     generation's pending welcome(s) + any open recovery request / active

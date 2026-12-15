@@ -25,6 +25,8 @@ Catbird Chat is cutting over from the interim OpenMLS 0.9 post-quantum cipher su
 | `06-apply-security-hardening-migrations.sql` | `catbird_mls` | Run by hand after step 05, and only before deploying an image that contains the authorization and transport hardening. Applies `20261203000001_space_grants.sql`, `20261203000002_chat_device_origin.sql` and `20261203000003_push_recipient_settlement.sql` in one transaction and records their sqlx SHA-384 checksums, taking the database from 161 to 164 migrations. Read-only preflight by default. |
 | `07-apply-pending-device-expiry-migration.sql` | `catbird_mls` | Run by hand after step 06, and only before deploying an image that expires abandoned pending devices. Applies `20261210000001_pending_device_expiry.sql` and records its sqlx SHA-384 checksum, taking the database from 164 to 165 migrations. Read-only preflight by default. |
 | `08-apply-partridge-cutover-migration.sql` | `catbird_mls` | Run by hand after step 07, and only before deploying an image containing the Partridge cutover (`labyrinth` -> `partridge` schema rename, split device trust tiers, and dual-proof leaf-recovery admission proof). Applies `20261214000001_partridge_cutover_and_trust_tiers.sql` and records its sqlx SHA-384 checksum, taking the database from 165 to 166 migrations. Read-only preflight by default. |
+| `09-apply-pair-coordinator-pinning-migration.sql` | `catbird_mls` | Run by hand after step 08, and only before deploying an image containing Workstream C P0-2/P1-3 (generation-pinned 1:1 pair coordinator & peer home DS columns on `chat.generations`/`chat.direct_request_attempts` plus `activateReset` rate-limit indexes). Applies `20261215000001_pin_pair_coordinator_per_generation.sql` and records its sqlx SHA-384 checksum, taking the database from 166 to 167 migrations. Read-only preflight by default. |
+| `10-apply-reset-sequencer-migration.sql` | `catbird_mls` | Run by hand after step 09, and only before deploying an image containing Workstream C P2-5a (optional immutable `new_sequencer_did` column on `chat.reset_requests` and local-takeover preservation of `historical_bootstrap_last_seq`). Applies `20261215000002_reset_request_sequencer_migration.sql` and records its sqlx SHA-384 checksum, taking the database from 167 to 168 migrations. Read-only preflight by default. |
 | `run_pq0010_cutover.py` / `run-pq0010-cutover.sh` | All 3 DBs + Valkey DB 1 | Orchestrates `--dry-run` (`ROLLBACK`) or `--execute-pq0010-cutover` (`BGSAVE`, `pg_dump -Fc` + `pg_restore --list`, systemd quiesce check, `COMMIT`, post-cutover gate, and pre/post `nest` Valkey + Postgres session assertions). |
 | `purge_test_pds_spaces.py` | Swan / PDSes | **Gap 5** allowlist-gated read-only inventory (`--dry-run`) and authenticated XRPC cleanup (`--execute`) of test `blue.catbird.circle*` / `blue.catbird.labyrinth.*` Spaces and `blue.catbird.labyrinth.mailboxKeys` records (never touching non-Catbird Spaces or logging out `nest` sessions). |
 
@@ -121,6 +123,28 @@ sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -d catbird_mls 
   -f ./scripts/pq0010-cutover/08-apply-partridge-cutover-migration.sql
 sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -v pq0010_commit=1 -d catbird_mls \
   -f ./scripts/pq0010-cutover/08-apply-partridge-cutover-migration.sql
+```
+
+### 8. Step 09: Pair coordinator pinning & `activateReset` rate-limit indexes
+
+`09-apply-pair-coordinator-pinning-migration.sql` follows the same rules as steps 06..08. Run it only when an image containing Workstream C P0-2/P1-3 (immutable per-generation 1:1 pair coordinator & peer home DS pinning plus `activateReset` rate-limit indexes) is about to be deployed, after step 08 has committed and with `catbird-mls-server.service` stopped. It applies `20261215000001_pin_pair_coordinator_per_generation.sql` in one transaction and records its sqlx SHA-384 checksum, taking the database from 166 to 167 migrations. It accepts only those two states. Preflight first, then commit:
+
+```bash
+sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -d catbird_mls \
+  -f ./scripts/pq0010-cutover/09-apply-pair-coordinator-pinning-migration.sql
+sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -v pq0010_commit=1 -d catbird_mls \
+  -f ./scripts/pq0010-cutover/09-apply-pair-coordinator-pinning-migration.sql
+```
+
+### 9. Step 10: Admin-signed sequencer migration (`new_sequencer_did` on `chat.reset_requests`)
+
+`10-apply-reset-sequencer-migration.sql` follows the same rules as steps 06..09. Run it only when an image containing Workstream C P2-5a (admin-signed `generation + 1` sequencer migration via `newSequencerDid` / `newSequencerTerm`) is about to be deployed, after step 09 has committed and with `catbird-mls-server.service` stopped. It applies `20261215000002_reset_request_sequencer_migration.sql` in one transaction and records its sqlx SHA-384 checksum, taking the database from 167 to 168 migrations. It accepts only those two states. Preflight first, then commit:
+
+```bash
+sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -d catbird_mls \
+  -f ./scripts/pq0010-cutover/10-apply-reset-sequencer-migration.sql
+sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -v pq0010_commit=1 -d catbird_mls \
+  -f ./scripts/pq0010-cutover/10-apply-reset-sequencer-migration.sql
 ```
 
 ## Partial Cutover Recovery

@@ -475,6 +475,12 @@ impl SignedOperationAdmission {
             .map_err(AuthRepositoryError::from)
     }
 
+    pub(crate) fn reset_new_sequencer_did(&self) -> Option<&str> {
+        self.canonical
+            .reset_new_sequencer_did()
+            .map(|did| did.as_str())
+    }
+
     pub(super) fn into_first_authority(
         self,
     ) -> Result<VerifiedChatDeviceRequest, AuthRepositoryError> {

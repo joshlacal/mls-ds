@@ -105,6 +105,7 @@ pub struct ChatRuntime {
     ws_registry: Arc<std::sync::Mutex<WsRegistryState>>,
     preview_rate_limiter: Arc<std::sync::Mutex<PreviewRateLimiterState>>,
     preview_rate_limit_per_min: u32,
+    activate_reset_rate_limit: crate::chat_protocol::repository::reset::ActivateResetRateLimit,
     events_notify: Arc<tokio::sync::Notify>,
     request_push_enabled: bool,
     requests_ready: std::sync::atomic::AtomicBool,
@@ -258,6 +259,8 @@ impl ChatRuntime {
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_PREVIEW_RATE_LIMIT_PER_MIN);
+        let activate_reset_rate_limit =
+            crate::chat_protocol::repository::reset::ActivateResetRateLimit::from_env();
         Ok(Self {
             cutover_enabled,
             request_producers_enabled,
@@ -269,6 +272,7 @@ impl ChatRuntime {
                 PreviewRateLimiterState::default(),
             )),
             preview_rate_limit_per_min,
+            activate_reset_rate_limit,
             events_notify: Arc::new(tokio::sync::Notify::new()),
             request_push_enabled,
             requests_ready: std::sync::atomic::AtomicBool::new(false),
@@ -292,6 +296,20 @@ impl ChatRuntime {
     pub fn with_clock(mut self, clock: Arc<dyn crate::sim_hooks::DsClock>) -> Self {
         self.clock = clock;
         self
+    }
+
+    pub fn with_activate_reset_rate_limit(
+        mut self,
+        policy: crate::chat_protocol::repository::reset::ActivateResetRateLimit,
+    ) -> Self {
+        self.activate_reset_rate_limit = policy;
+        self
+    }
+
+    pub fn activate_reset_rate_limit(
+        &self,
+    ) -> crate::chat_protocol::repository::reset::ActivateResetRateLimit {
+        self.activate_reset_rate_limit
     }
 
     pub fn clock(&self) -> &Arc<dyn crate::sim_hooks::DsClock> {

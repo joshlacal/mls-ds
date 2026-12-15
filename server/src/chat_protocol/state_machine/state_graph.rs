@@ -497,6 +497,8 @@ impl RecoveryPlanEncoder {
                 manifest,
                 group_info_sha256,
                 metadata,
+                new_sequencer_did,
+                new_sequencer_term,
             } => {
                 self.u8(6);
                 self.u8(conversation_kind_code(*kind));
@@ -507,6 +509,12 @@ impl RecoveryPlanEncoder {
                 self.roster_manifest(manifest);
                 self.bytes(group_info_sha256);
                 self.metadata(metadata);
+                self.option(new_sequencer_did.as_ref(), |encoder, did| {
+                    encoder.bytes(did.as_str().as_bytes())
+                });
+                self.option(new_sequencer_term.as_ref(), |encoder, term| {
+                    encoder.u64(*term)
+                });
             }
             TransitionBodyBinding::LeafRecoveryFulfillment {
                 recovery_request_id,
@@ -778,9 +786,15 @@ impl RecoveryPlanEncoder {
                     encoder.u8(recovery_kind_code(*kind));
                 }
                 RequestBodyBinding::LeafRecoveryCancellation => encoder.u8(2),
-                RequestBodyBinding::ResetRequest { prior } => {
+                RequestBodyBinding::ResetRequest {
+                    prior,
+                    new_sequencer_did,
+                } => {
                     encoder.u8(3);
                     encoder.coordinate(prior);
+                    encoder.option(new_sequencer_did.as_ref(), |encoder, did| {
+                        encoder.bytes(did.as_str().as_bytes())
+                    });
                 }
                 RequestBodyBinding::LeaveRequest { prior } => {
                     encoder.u8(4);

@@ -157,17 +157,22 @@ async fn handle_inner(
         .await
         .map_err(|_| ChatFailure::storage(endpoint))?;
 
-        let (creator_did, is_inbox) = if let Some(c) = creator_did {
-            (Some(c), false)
+        let (creator_did, is_inbox, inbox_coordinator_did) = if let Some(c) = creator_did {
+            (Some(c), false, None)
         } else {
-            let sender: Option<String> = sqlx::query_scalar(
-                "SELECT sender_did FROM chat.direct_request_transport_inbox WHERE conversation_id=$1"
+            let inbox_pair: Option<(String, String)> = sqlx::query_as(
+                "SELECT sender_did, coordinator_did \
+                   FROM chat.direct_request_transport_inbox \
+                  WHERE conversation_id=$1 LIMIT 1",
             )
             .bind(conversation_id)
             .fetch_optional(pool)
             .await
             .map_err(|_| ChatFailure::storage(endpoint))?;
-            (sender, true)
+            match inbox_pair {
+                Some((sender, coordinator_did)) => (Some(sender), true, Some(coordinator_did)),
+                None => (None, true, None),
+            }
         };
 
         let Some(creator) = creator_did.as_ref() else {
@@ -177,25 +182,98 @@ async fn handle_inner(
             ));
         };
 
+        struct AcceptPairRouting {
+            is_coordinator: bool,
+            coordinator_did: String,
+            coordinator_endpoint: String,
+            sender_home: Option<crate::federation::DsEndpoint>,
+            is_sender_home: bool,
+        }
+
         let parties = [creator.as_str(), principal.did()];
-        let coord = match crate::federation::canonical_relay::resolve_pair_coordinator(
-            pool,
-            creator,
-            principal.did(),
-        )
-        .await
-        {
-            Ok(coord) => coord,
-            Err(error) => {
-                // A deleted account's declaration is typically gone: the deletion
-                // this DS holds is the final answer.
-                if party_deleted(pool, endpoint, conversation_id, parties).await? {
-                    return Err(ChatFailure::protocol(
-                        endpoint,
-                        ChatProtocolErrorCode::InvitationNotPending,
-                    ));
+        let coord = if let Some(pinned_coord_did) = inbox_coordinator_did {
+            match crate::federation::canonical_relay::resolve_recorded_coordinator(
+                pool,
+                &pinned_coord_did,
+            )
+            .await
+            {
+                Ok(recorded) => AcceptPairRouting {
+                    is_coordinator: crate::identity::dids_equivalent(
+                        &recorded.did,
+                        &crate::identity::service_did(),
+                    ),
+                    coordinator_did: recorded.did,
+                    coordinator_endpoint: recorded.endpoint,
+                    sender_home: None,
+                    is_sender_home: false,
+                },
+                Err(error) => {
+                    if party_deleted(pool, endpoint, conversation_id, parties).await? {
+                        return Err(ChatFailure::protocol(
+                            endpoint,
+                            ChatProtocolErrorCode::InvitationNotPending,
+                        ));
+                    }
+                    return Err(coordinator_failure(endpoint, "pair coordinator", &error));
                 }
-                return Err(coordinator_failure(endpoint, "pair coordinator", &error));
+            }
+        } else {
+            let pinned_generation =
+                crate::federation::canonical_relay::load_pinned_generation_pair_routing(
+                    pool,
+                    conversation_id,
+                    None,
+                )
+                .await
+                .map_err(|error| coordinator_failure(endpoint, "pair coordinator", &error))?;
+            let resolved = if let Some((low, high, pinned)) = pinned_generation {
+                if let (Some(sender_home_did), Some(recipient_home_did)) = (
+                    pinned.home_for(&low, &high, creator),
+                    pinned.home_for(&low, &high, principal.did()),
+                ) {
+                    crate::federation::canonical_relay::resolve_pinned_pair_coordinator(
+                        pool,
+                        &pinned.coordinator_did,
+                        sender_home_did,
+                        recipient_home_did,
+                    )
+                    .await
+                } else {
+                    crate::federation::canonical_relay::resolve_pair_coordinator(
+                        pool,
+                        creator,
+                        principal.did(),
+                    )
+                    .await
+                }
+            } else {
+                crate::federation::canonical_relay::resolve_pair_coordinator(
+                    pool,
+                    creator,
+                    principal.did(),
+                )
+                .await
+            };
+            match resolved {
+                Ok(coord) => AcceptPairRouting {
+                    is_coordinator: coord.is_coordinator,
+                    coordinator_endpoint: coord.coordinator_endpoint().to_owned(),
+                    coordinator_did: coord.coordinator_did,
+                    sender_home: Some(coord.sender_home),
+                    is_sender_home: coord.is_sender_home,
+                },
+                Err(error) => {
+                    // A deleted account's declaration is typically gone: the deletion
+                    // this DS holds is the final answer.
+                    if party_deleted(pool, endpoint, conversation_id, parties).await? {
+                        return Err(ChatFailure::protocol(
+                            endpoint,
+                            ChatProtocolErrorCode::InvitationNotPending,
+                        ));
+                    }
+                    return Err(coordinator_failure(endpoint, "pair coordinator", &error));
+                }
             }
         };
         if !coord.is_coordinator {
@@ -405,7 +483,7 @@ async fn handle_inner(
                 direct_request: parsed_req.clone(),
             };
             let output = crate::federation::canonical_relay::relay_acceptance_to_coordinator(
-                coord.coordinator_endpoint(),
+                &coord.coordinator_endpoint,
                 &coord.coordinator_did,
                 payload,
             )
@@ -701,6 +779,10 @@ async fn handle_inner(
             ChatFailure::storage(endpoint)
         })?;
         if !coord.is_sender_home {
+            let sender_home = coord
+                .sender_home
+                .as_ref()
+                .ok_or_else(|| ChatFailure::invariant(endpoint))?;
             let entry_row: Vec<u8> = sqlx::query_scalar(
                 "SELECT accepted_payload_bytes FROM chat.entries WHERE conversation_id=$1 AND seq=2"
             )
@@ -722,8 +804,8 @@ async fn handle_inner(
             };
             if let Err(error) =
                 crate::federation::canonical_relay::deliver_acceptance_entry_to_peer(
-                    &coord.sender_home.endpoint,
-                    &coord.sender_home.did,
+                    &sender_home.endpoint,
+                    &sender_home.did,
                     deliver_input.clone(),
                 )
                 .await
@@ -741,8 +823,8 @@ async fn handle_inner(
                      ON CONFLICT DO NOTHING",
                 )
                 .bind(format!("acceptance-delivery-{conversation_id}"))
-                .bind(&coord.sender_home.did)
-                .bind(&coord.sender_home.endpoint)
+                .bind(&sender_home.did)
+                .bind(&sender_home.endpoint)
                 .bind("blue.catbird.mlsDS.deliverAcceptanceEntry")
                 .bind(serde_json::to_vec(&deliver_input).map_err(|_| ChatFailure::invariant(endpoint))?)
                 .bind(conversation_id.to_string())

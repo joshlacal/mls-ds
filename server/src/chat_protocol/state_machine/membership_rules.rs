@@ -793,12 +793,16 @@ pub(in crate::chat_protocol::state_machine) fn reset_activation_matches_request(
                 prior,
                 retired,
                 successor,
+                new_sequencer_did,
+                new_sequencer_term,
                 ..
             }) if *kind == conversation_kind
                 && *reset_request_id == request.request_id
                 && prior == &request.bound_coordinate
                 && retired_coordinate(prior).is_ok_and(|expected| &expected == retired)
                 && reset_successor_edge(prior, successor)
+                && new_sequencer_did.is_some() == new_sequencer_term.is_some()
+                && new_sequencer_did == &request.new_sequencer_did
         )
 }
 

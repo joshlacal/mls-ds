@@ -46,7 +46,7 @@ pub fn reviewed_baseline() -> [BaselineMigration; 14] {
     ]
 }
 
-pub fn reviewed_request_migrations() -> [BaselineMigration; 77] {
+pub fn reviewed_request_migrations() -> [BaselineMigration; 79] {
     [
         baseline!(20260919000001, "direct request preparation", "20260919000001_direct_request_preparation.sql", "d4d3527aa77b8fe91d8d754f72290b682571cc6731866d72c059f10d4b2f7cf8ef629069737addeedaabd6f6eee682ca"),
         baseline!(20260919000002, "direct request publication", "20260919000002_direct_request_publication.sql", "7fda0b09fcdef20e4da2e1701f6a56c12f636f7881b46e2f6e249cb0d5fc2aa63c734dc07cbb543169398253e29cec9e"),
@@ -125,6 +125,8 @@ pub fn reviewed_request_migrations() -> [BaselineMigration; 77] {
         baseline!(20261203000003, "push recipient settlement", "20261203000003_push_recipient_settlement.sql", "39a81a1629cd30c231bf715addfa0e27261ab9d8f7e0d116e13e1f2d107eec2bda2efd2333d8239364fecd914c016725"),
         baseline!(20261210000001, "pending device expiry", "20261210000001_pending_device_expiry.sql", "3b9bc5164264293534641eac6fb5db75b498fc16c609d3d6981f5fe2de025857c571310a55f6648760145d50adc4e64d"),
         baseline!(20261214000001, "partridge cutover and trust tiers", "20261214000001_partridge_cutover_and_trust_tiers.sql", "ad8b3039abb54060adac26d1357723102b469e7842408d255a88980d0fd8493c449cca96273889d944f268ce060893c7"),
+        baseline!(20261215000001, "pin pair coordinator per generation", "20261215000001_pin_pair_coordinator_per_generation.sql", "8ec8b556847e446fb80315cfc335a0d370a5e7bce7976c91c624e2b2ceeb2fab487de00f46702376addb72576788cd3b"),
+        baseline!(20261215000002, "reset request sequencer migration", "20261215000002_reset_request_sequencer_migration.sql", "cdd829f6c5b7e6c60a25cab72a1c253b5360361bc67dc42f55094524ffc6db957b0c115296b4254621659382e0e00302"),
     ]
 }
 pub fn reviewed_auth_replay_prerequisite() -> BaselineMigration {

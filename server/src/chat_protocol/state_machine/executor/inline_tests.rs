@@ -856,6 +856,7 @@ pub(in crate::chat_protocol::state_machine::executor) mod metadata_executor_test
                     received_at,
                     expires_at,
                     status: ResetRequestStatus::Pending,
+                    new_sequencer_did: None,
                     origin: origin.clone(),
                     terminal: None,
                 };
@@ -873,6 +874,7 @@ pub(in crate::chat_protocol::state_machine::executor) mod metadata_executor_test
                     received_at: after.received_at,
                     expires_at: after.expires_at,
                     status: after.status,
+                    new_sequencer_did: None,
                     origin,
                     terminal: Some(WorkTerminalHydrationRow::Expiry(expires_at)),
                 });

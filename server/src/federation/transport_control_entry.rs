@@ -122,6 +122,32 @@ impl C33PeerHomes {
                 deleted: true,
             }));
         }
+        if let Some((low, high, pinned)) =
+            crate::federation::canonical_relay::load_pinned_generation_pair_routing(
+                pool,
+                conversation_id,
+                None,
+            )
+            .await?
+        {
+            let self_did = crate::identity::service_did_base();
+            let Some(actor_home) = pinned.home_for(&low, &high, actor) else {
+                return Err(FederationError::InvalidRequest(
+                    "control actor is not a party of the C33 pair".to_owned(),
+                ));
+            };
+            let home = pinned
+                .peer_home_for(&low, &high, actor)
+                .map(|peer_home| crate::identity::canonical_did(peer_home).to_owned())
+                .filter(|peer_home| {
+                    !crate::identity::dids_equivalent(peer_home, &self_did)
+                        && !crate::identity::dids_equivalent(actor_home, peer_home)
+                });
+            return Ok(Some(C33TransitionPeer {
+                home,
+                deleted: false,
+            }));
+        }
         let resolver = resolver(pool);
         let actor_home = resolver.resolve_authoritative_ds(actor).await?;
         let home = home_of(&resolver, &peer)
@@ -168,6 +194,15 @@ async fn home_in(
 ) -> Result<Option<String>, FederationError> {
     if crate::federation::canonical_relay::account_deleted_in(pool, conversation_id, peer).await? {
         return Ok(None);
+    }
+    if let Some(pinned_home) =
+        crate::federation::canonical_relay::pinned_direct_home_ds(pool, conversation_id, None, peer)
+            .await?
+    {
+        return Ok(
+            Some(crate::identity::canonical_did(&pinned_home).to_owned())
+                .filter(|home| !crate::identity::dids_equivalent(home, resolver.self_did())),
+        );
     }
     home_of(resolver, peer).await
 }

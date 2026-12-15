@@ -718,6 +718,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_reset_reque
     generation: i64,
     state_version: i64,
     epoch: i64,
+    historical_write_authority: Option<&HistoricalExecutionWriteAuthority>,
 ) -> Result<AppliedTransition, ExecutorError> {
     let effects = plan.effects();
     let hydration = plan.state();
@@ -773,11 +774,16 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_reset_reque
         .as_ref()
         .ok_or(ExecutorError::MissingContext("reset request row content"))?;
     // Exactly one new pending reset request in the delta.
-    if effects.reset_request_changes().len() != 1 {
-        return Err(ExecutorError::InconsistentPlan(
-            "reset request must add exactly one pending request",
-        ));
-    }
+    let added_reset_request = match effects.reset_request_changes() {
+        [change] if change.before().is_none() => change.after().ok_or(
+            ExecutorError::InconsistentPlan("reset request must add exactly one pending request"),
+        )?,
+        _ => {
+            return Err(ExecutorError::InconsistentPlan(
+                "reset request must add exactly one pending request",
+            ));
+        }
+    };
 
     // 1. Head CAS: advance the seq counter, coordinate UNCHANGED.
     transition::cas_conversation_head(
@@ -821,6 +827,9 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_reset_reque
             prior_group_context_hash: coordinate.group_context_hash().to_vec(),
             prior_confirmation_tag: coordinate.confirmation_tag().to_vec(),
             reason: row.reason.clone(),
+            new_sequencer_did: added_reset_request
+                .new_sequencer_did()
+                .map(|did| did.as_str().to_owned()),
             signed_request_bytes: row.signed_request_bytes.clone(),
             signing_transcript_bytes: row.signing_transcript_bytes.clone(),
             request_digest: row.request_digest.clone(),
@@ -840,7 +849,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_reset_reque
         &recipients,
     )
     .await?;
-    let event_positions = write_events(transaction, ctx, None).await?;
+    let event_positions = write_events(transaction, ctx, historical_write_authority).await?;
 
     Ok(AppliedTransition {
         allocated_seq: u64::try_from(seq_i64).unwrap(),

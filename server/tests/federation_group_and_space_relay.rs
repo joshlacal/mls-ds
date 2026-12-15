@@ -383,6 +383,7 @@ async fn d1_cross_server_group_relay_sequences_on_authority_and_fans_out_with_i1
         recipient_devices: vec![(fixture.recipient_did.clone(), fixture.recipient_device_id)],
         entry: relay_out.entry.clone(),
         close_authority: None,
+        migration_reset_request_entry: None,
     };
     let gap = deliver_group_entry_to_remote_home(
         &home_b_destination,

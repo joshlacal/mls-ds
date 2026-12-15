@@ -73,6 +73,214 @@ const LOCKED_PENDING_RESET_DOMAIN: &[u8] = b"CATBIRD-CHAT-LOCKED-PENDING-RESET-R
 const RESET_ADMISSION_DOMAIN: &[u8] = b"CATBIRD-CHAT-RESET-ADMISSION\0";
 const RESET_ADMITTED_MUTATION_DOMAIN: &[u8] = b"CATBIRD-CHAT-RESET-ADMITTED-MUTATION\0";
 
+/// Bounded rate-limit and cooldown policy for `blue.catbird.chat.activateReset`.
+///
+/// Both 1:1 peers and active admins can legitimately call `activateReset` to
+/// escape zero-live-device deadlocks, so the server enforces three orthogonal
+/// bounds backed by committed `chat.transitions` rows (`kind = 'resetActivation'`):
+///
+/// 1. Per-conversation minimum cooldown between consecutive activations
+///    (`convo_cooldown_secs`, default 60s).
+/// 2. Per-conversation rolling window cap (`convo_window_max` activations per
+///    `convo_window_secs`, default 3 per 3600s).
+/// 3. Per-actor rolling window cap across all conversations (`actor_window_max`
+///    activations per `actor_window_secs`, default 5 per 3600s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActivateResetRateLimit {
+    pub convo_cooldown_secs: u64,
+    pub convo_window_max: u32,
+    pub convo_window_secs: u64,
+    pub actor_window_max: u32,
+    pub actor_window_secs: u64,
+}
+
+impl Default for ActivateResetRateLimit {
+    fn default() -> Self {
+        Self {
+            convo_cooldown_secs: 60,
+            convo_window_max: 3,
+            convo_window_secs: 3_600,
+            actor_window_max: 5,
+            actor_window_secs: 3_600,
+        }
+    }
+}
+
+impl ActivateResetRateLimit {
+    /// Load policy from environment variables, falling back to safe defaults
+    /// when unset, non-numeric, or non-positive.
+    pub fn from_env() -> Self {
+        let defaults = Self::default();
+        let parse_u64 = |name: &str, default: u64| -> u64 {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(default)
+        };
+        let parse_u32 = |name: &str, default: u32| -> u32 {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(default)
+        };
+        Self {
+            convo_cooldown_secs: parse_u64(
+                "CHAT_ACTIVATE_RESET_CONVO_COOLDOWN_SECS",
+                defaults.convo_cooldown_secs,
+            ),
+            convo_window_max: parse_u32("CHAT_ACTIVATE_RESET_CONVO_MAX", defaults.convo_window_max),
+            convo_window_secs: parse_u64(
+                "CHAT_ACTIVATE_RESET_CONVO_WINDOW_SECS",
+                defaults.convo_window_secs,
+            ),
+            actor_window_max: parse_u32("CHAT_ACTIVATE_RESET_ACTOR_MAX", defaults.actor_window_max),
+            actor_window_secs: parse_u64(
+                "CHAT_ACTIVATE_RESET_ACTOR_WINDOW_SECS",
+                defaults.actor_window_secs,
+            ),
+        }
+    }
+}
+
+fn seconds_until_allowed(now: DateTime<Utc>, earliest_allowed: DateTime<Utc>) -> Option<u64> {
+    if now >= earliest_allowed {
+        return None;
+    }
+    let remaining_ms = (earliest_allowed - now).num_milliseconds();
+    if remaining_ms <= 0 {
+        return None;
+    }
+    let secs = ((remaining_ms + 999) / 1_000).max(1);
+    u64::try_from(secs).ok().or(Some(1))
+}
+
+/// Pure policy evaluation for `activateReset` rate limits.
+///
+/// `convo_recent_desc` and `actor_recent_desc` must be sorted newest-first.
+/// Returns `Err(retry_after_secs)` (always `>= 1`) when any bound is tripped.
+pub(crate) fn evaluate_activate_reset_rate_limit(
+    now: DateTime<Utc>,
+    convo_recent_desc: &[DateTime<Utc>],
+    actor_recent_desc: &[DateTime<Utc>],
+    policy: ActivateResetRateLimit,
+) -> Result<(), u64> {
+    let mut retry_after: Option<u64> = None;
+    let mut record = |secs: u64| {
+        retry_after = Some(retry_after.map_or(secs, |cur| cur.max(secs)));
+    };
+
+    if policy.convo_cooldown_secs > 0 {
+        if let Some(&most_recent) = convo_recent_desc.first() {
+            if let Ok(cooldown) = i64::try_from(policy.convo_cooldown_secs) {
+                let earliest_allowed = most_recent + Duration::seconds(cooldown);
+                if let Some(secs) = seconds_until_allowed(now, earliest_allowed) {
+                    record(secs);
+                }
+            }
+        }
+    }
+
+    if policy.convo_window_max > 0 && policy.convo_window_secs > 0 {
+        if let Ok(window_secs) = i64::try_from(policy.convo_window_secs) {
+            let cutoff = now - Duration::seconds(window_secs);
+            let in_window: Vec<DateTime<Utc>> = convo_recent_desc
+                .iter()
+                .copied()
+                .filter(|&ts| ts > cutoff)
+                .collect();
+            if in_window.len() >= policy.convo_window_max as usize {
+                let blocking = in_window[policy.convo_window_max as usize - 1];
+                let earliest_allowed = blocking + Duration::seconds(window_secs);
+                record(seconds_until_allowed(now, earliest_allowed).unwrap_or(1));
+            }
+        }
+    }
+
+    if policy.actor_window_max > 0 && policy.actor_window_secs > 0 {
+        if let Ok(window_secs) = i64::try_from(policy.actor_window_secs) {
+            let cutoff = now - Duration::seconds(window_secs);
+            let in_window: Vec<DateTime<Utc>> = actor_recent_desc
+                .iter()
+                .copied()
+                .filter(|&ts| ts > cutoff)
+                .collect();
+            if in_window.len() >= policy.actor_window_max as usize {
+                let blocking = in_window[policy.actor_window_max as usize - 1];
+                let earliest_allowed = blocking + Duration::seconds(window_secs);
+                record(seconds_until_allowed(now, earliest_allowed).unwrap_or(1));
+            }
+        }
+    }
+
+    match retry_after {
+        Some(secs) => Err(secs.max(1)),
+        None => Ok(()),
+    }
+}
+
+async fn enforce_activate_reset_rate_limit(
+    transaction: &mut Transaction<'_, Postgres>,
+    conversation_id: Uuid,
+    actor_did: &str,
+    now: DateTime<Utc>,
+    policy: ActivateResetRateLimit,
+) -> Result<(), ResetRepositoryError> {
+    let convo_lookback = policy.convo_cooldown_secs.max(policy.convo_window_secs);
+    let convo_limit = i64::from(policy.convo_window_max.max(1)) + 1;
+    let convo_recent: Vec<DateTime<Utc>> = if convo_lookback > 0 {
+        let lookback_secs = i64::try_from(convo_lookback).unwrap_or(i64::MAX / 2);
+        let cutoff = now - Duration::seconds(lookback_secs);
+        sqlx::query_scalar(
+            "SELECT accepted_at \
+               FROM chat.transitions \
+              WHERE conversation_id = $1 \
+                AND kind = 'resetActivation' \
+                AND accepted_at > $2 \
+              ORDER BY accepted_at DESC \
+              LIMIT $3",
+        )
+        .bind(conversation_id)
+        .bind(cutoff)
+        .bind(convo_limit)
+        .fetch_all(&mut **transaction)
+        .await?
+    } else {
+        Vec::new()
+    };
+
+    let actor_recent: Vec<DateTime<Utc>> =
+        if policy.actor_window_max > 0 && policy.actor_window_secs > 0 {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(format!("chat:activate_reset_actor:{actor_did}"))
+                .execute(&mut **transaction)
+                .await?;
+            let lookback_secs = i64::try_from(policy.actor_window_secs).unwrap_or(i64::MAX / 2);
+            let cutoff = now - Duration::seconds(lookback_secs);
+            let actor_limit = i64::from(policy.actor_window_max) + 1;
+            sqlx::query_scalar(
+                "SELECT accepted_at \
+                   FROM chat.transitions \
+                  WHERE actor_did = $1 \
+                    AND kind = 'resetActivation' \
+                    AND accepted_at > $2 \
+                  ORDER BY accepted_at DESC \
+                  LIMIT $3",
+            )
+            .bind(actor_did)
+            .bind(cutoff)
+            .bind(actor_limit)
+            .fetch_all(&mut **transaction)
+            .await?
+        } else {
+            Vec::new()
+        };
+
+    evaluate_activate_reset_rate_limit(now, &convo_recent, &actor_recent, policy)
+        .map_err(|retry_after_secs| ResetRepositoryError::RateLimited { retry_after_secs })
+}
+
 #[cfg(test)]
 pub(crate) struct ResetPrepareProbeForTest {
     inject_candidate_scope_drift_once: bool,
@@ -115,8 +323,16 @@ pub(crate) enum ResetRepositoryError {
     ForeignTransaction,
     UnsupportedAuthority,
     AuthorityBindingMismatch,
+    /// Caller is not an active participant of the conversation.
+    NotMember,
     /// An active participant who is not an admin tried to activate a Reset.
     AdminRequired,
+    /// Invalid or mismatched P2-5a sequencer migration target (`newSequencerDid`).
+    InvalidMigrationTarget,
+    /// Dedicated `activateReset` per-conversation or per-actor cooldown/rate limit exceeded.
+    RateLimited {
+        retry_after_secs: u64,
+    },
     TrustedInstantMismatch,
     NonCanonicalOperation,
     NonCanonicalScope,
@@ -310,6 +526,7 @@ impl ResetCanonicalResponse {
         Sha256::digest(&self.bytes).into()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn request(
         entry_json: &[u8],
         reset_request_id: Uuid,
@@ -318,24 +535,32 @@ impl ResetCanonicalResponse {
         requester_device_id: Uuid,
         prior: &PublicGroupSnapshotCoordinate,
         reason: &str,
+        new_sequencer_did: Option<&str>,
         requested_at: DateTime<Utc>,
         expires_at: DateTime<Utc>,
     ) -> Result<Self, ResetFacadeError> {
+        let mut reset_request = json!({
+            "resetRequestId": reset_request_id.hyphenated().to_string(),
+            "conversationId": conversation_id.hyphenated().to_string(),
+            "requesterDid": requester_did,
+            "requesterDeviceId": requester_device_id.hyphenated().to_string(),
+            "prior": coordinate_json(prior)?,
+            "reason": reason,
+            "status": "pending",
+            "requestedAt": canonical_datetime(requested_at),
+            "expiresAt": canonical_datetime(expires_at),
+        });
+        if let Some(target_did) = new_sequencer_did {
+            reset_request["newSequencerDid"] = json!(target_did);
+        }
         let output: chat_dto::request_reset::Output =
-            catbird_server::chat_protocol::retained_json::decode_output("blue.catbird.chat.requestReset", json!({
-                "entry": parse_json(entry_json)?,
-                "resetRequest": {
-                    "resetRequestId": reset_request_id.hyphenated().to_string(),
-                    "conversationId": conversation_id.hyphenated().to_string(),
-                    "requesterDid": requester_did,
-                    "requesterDeviceId": requester_device_id.hyphenated().to_string(),
-                    "prior": coordinate_json(prior)?,
-                    "reason": reason,
-                    "status": "pending",
-                    "requestedAt": canonical_datetime(requested_at),
-                    "expiresAt": canonical_datetime(expires_at),
-                },
-            }))
+            catbird_server::chat_protocol::retained_json::decode_output(
+                "blue.catbird.chat.requestReset",
+                json!({
+                    "entry": parse_json(entry_json)?,
+                    "resetRequest": reset_request,
+                }),
+            )
             .map_err(|error| {
                 tracing::warn!(%error, "requestReset canonical response does not decode as RequestResetOutput");
                 ResetFacadeError::InvalidCanonicalMaterial
@@ -456,6 +681,7 @@ struct PreparedResetExecutionGraph {
     artifacts: ExecutionContextArtifacts,
     response: ResetCanonicalResponse,
     sequencer_receipt: Option<(Uuid, u64, Vec<u8>)>,
+    clear_remote_group_memberships: Option<Uuid>,
 }
 
 impl PreparedResetExecutionGraph {
@@ -464,6 +690,7 @@ impl PreparedResetExecutionGraph {
         artifacts: ExecutionContextArtifacts,
         response: ResetCanonicalResponse,
         sequencer_receipt: Option<(Uuid, u64, Vec<u8>)>,
+        clear_remote_group_memberships: Option<Uuid>,
     ) -> Result<Self, ResetFacadeError> {
         let expected = match plan.effects().kind() {
             PlanKind::ResetRequest => ResetOperationEndpoint::RequestReset,
@@ -496,6 +723,7 @@ impl PreparedResetExecutionGraph {
             artifacts,
             response,
             sequencer_receipt,
+            clear_remote_group_memberships,
         })
     }
 
@@ -509,6 +737,7 @@ impl PreparedResetExecutionGraph {
             artifacts,
             response,
             sequencer_receipt,
+            clear_remote_group_memberships,
         } = self;
         let prepared =
             hydrate_execution_context(transaction, &plan, artifacts, event_scope).await?;
@@ -525,6 +754,12 @@ impl PreparedResetExecutionGraph {
                 &receipt,
             )
             .await?;
+        }
+        if let Some(conversation_id) = clear_remote_group_memberships {
+            sqlx::query("DELETE FROM chat.remote_group_memberships WHERE conversation_id = $1")
+                .bind(conversation_id)
+                .execute(&mut **transaction)
+                .await?;
         }
         Ok((applied, response))
     }
@@ -571,6 +806,7 @@ struct PendingResetRow {
     expires_at: DateTime<Utc>,
     terminal_transition_id: Option<Uuid>,
     terminal_at: Option<DateTime<Utc>>,
+    new_sequencer_did: Option<String>,
 }
 
 #[derive(Debug, FromRow)]
@@ -754,6 +990,7 @@ pub(crate) struct LockedPendingResetRequestGuard {
     requester_auth_generation: i64,
     prior: PublicGroupSnapshotCoordinate,
     reason: Box<str>,
+    new_sequencer_did: Option<Box<str>>,
     signed_request_bytes: Box<[u8]>,
     signing_transcript_bytes: Box<[u8]>,
     request_digest: [u8; 32],
@@ -790,6 +1027,10 @@ impl LockedPendingResetRequestGuard {
 
     pub(crate) fn guard_digest(&self) -> &[u8; 32] {
         &self.guard_digest
+    }
+
+    pub(crate) fn new_sequencer_did(&self) -> Option<&str> {
+        self.new_sequencer_did.as_deref()
     }
 }
 
@@ -882,6 +1123,7 @@ pub(crate) struct LockedResetActivationAuthority {
     admission_digest: [u8; 32],
     request: LockedPendingResetRequestGuard,
     terminal_packages: Vec<LockedRecoveryPackageGuard>,
+    prior_sequencer_term: i64,
 }
 
 impl LockedResetActivationAuthority {
@@ -1047,6 +1289,8 @@ struct ParsedResetAuthority {
     operation_id: Uuid,
     reset_request_id: Uuid,
     prior: PublicGroupSnapshotCoordinate,
+    new_sequencer_did: Option<String>,
+    new_sequencer_term: Option<u64>,
 }
 
 struct PreparedResetReadSet {
@@ -1066,6 +1310,7 @@ struct PreparedResetReadSet {
     scope_digest: [u8; 32],
     head_digest: [u8; 32],
     pending: Option<LockedPendingResetRequestGuard>,
+    current_sequencer_term: i64,
 }
 
 struct PreparedResetAttempt {
@@ -1084,12 +1329,23 @@ struct PreparedResetAttempt {
     scope_digest: [u8; 32],
     head_digest: [u8; 32],
     pending: Option<LockedPendingResetRequestGuard>,
+    current_sequencer_term: i64,
 }
 
+#[allow(dead_code)]
 pub(crate) async fn prepare_reset_request_authority(
     transaction: &mut Transaction<'_, Postgres>,
     prelude: PreparedBusinessPrelude,
     authority: &VerifiedSignedMutation,
+) -> Result<LockedResetRequestAuthority, ResetRepositoryError> {
+    prepare_reset_request_authority_with_self_ds(transaction, prelude, authority, None).await
+}
+
+pub(crate) async fn prepare_reset_request_authority_with_self_ds(
+    transaction: &mut Transaction<'_, Postgres>,
+    prelude: PreparedBusinessPrelude,
+    authority: &VerifiedSignedMutation,
+    self_ds_did: Option<&str>,
 ) -> Result<LockedResetRequestAuthority, ResetRepositoryError> {
     let parsed = parse_reset_authority(authority, ResetPreparationKind::Request)?;
     let prelude = prelude
@@ -1099,7 +1355,8 @@ pub(crate) async fn prepare_reset_request_authority(
             authority,
         )
         .map_err(|_| ResetRepositoryError::NonCanonicalOperation)?;
-    let prepared = prepare_reset_read_set(transaction, prelude, authority, &parsed).await?;
+    let prepared =
+        prepare_reset_read_set(transaction, prelude, authority, &parsed, self_ds_did).await?;
     finish_reset_request_authority(prepared)
 }
 
@@ -1164,14 +1421,33 @@ pub(crate) async fn prepare_reset_request_authority_with_probe_for_test(
         )
         .map_err(|_| ResetRepositoryError::NonCanonicalOperation)?;
     let prepared =
-        prepare_reset_read_set_with_probe(transaction, prelude, authority, &parsed, probe).await?;
+        prepare_reset_read_set_with_probe(transaction, prelude, authority, &parsed, None, probe)
+            .await?;
     finish_reset_request_authority(prepared)
 }
 
+#[allow(dead_code)]
 pub(crate) async fn prepare_reset_activation_authority(
     transaction: &mut Transaction<'_, Postgres>,
     prelude: PreparedBusinessPrelude,
     authority: &VerifiedSignedMutation,
+) -> Result<LockedResetActivationAuthority, ResetRepositoryError> {
+    prepare_reset_activation_authority_with_rate_limit(
+        transaction,
+        prelude,
+        authority,
+        ActivateResetRateLimit::default(),
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn prepare_reset_activation_authority_with_rate_limit(
+    transaction: &mut Transaction<'_, Postgres>,
+    prelude: PreparedBusinessPrelude,
+    authority: &VerifiedSignedMutation,
+    rate_limit: ActivateResetRateLimit,
+    self_ds_did: Option<&str>,
 ) -> Result<LockedResetActivationAuthority, ResetRepositoryError> {
     let parsed = parse_reset_authority(authority, ResetPreparationKind::Activation)?;
     let prelude = prelude
@@ -1181,7 +1457,8 @@ pub(crate) async fn prepare_reset_activation_authority(
             authority,
         )
         .map_err(|_| ResetRepositoryError::NonCanonicalOperation)?;
-    let prepared = prepare_reset_read_set(transaction, prelude, authority, &parsed).await?;
+    let prepared =
+        prepare_reset_read_set(transaction, prelude, authority, &parsed, self_ds_did).await?;
     let request = prepared
         .pending
         .ok_or(ResetRepositoryError::PendingResetNotFound)?;
@@ -1190,6 +1467,9 @@ pub(crate) async fn prepare_reset_activation_authority(
     }
     if request.prior() != &parsed.prior {
         return Err(ResetRepositoryError::PendingResetCoordinateMismatch);
+    }
+    if request.new_sequencer_did() != parsed.new_sequencer_did.as_deref() {
+        return Err(ResetRepositoryError::InvalidMigrationTarget);
     }
     if classify_pending_reset_at(prepared.trusted_instant, request.expires_at())
         == PendingResetTimeState::Expired
@@ -1210,6 +1490,15 @@ pub(crate) async fn prepare_reset_activation_authority(
             );
         }
     }
+    let conversation_id = Uuid::from_bytes(*parsed.prior.conversation_id());
+    enforce_activate_reset_rate_limit(
+        transaction,
+        conversation_id,
+        &prepared.actor_did,
+        prepared.trusted_instant,
+        rate_limit,
+    )
+    .await?;
     let admission_digest = reset_admission_digest(
         prepared.operation_id,
         &prepared.incoming_request_digest,
@@ -1240,6 +1529,7 @@ pub(crate) async fn prepare_reset_activation_authority(
         admission_digest,
         request,
         terminal_packages,
+        prior_sequencer_term: prepared.current_sequencer_term,
     })
 }
 
@@ -1458,7 +1748,8 @@ async fn lock_reset_request_replay_rows(
                prior_state_version,prior_group_id,prior_epoch,
                prior_group_context_hash,prior_confirmation_tag,reason,status,
                signed_request_bytes,signing_transcript_bytes,request_digest,
-               signature,received_at,expires_at,terminal_transition_id,terminal_at
+               signature,received_at,expires_at,terminal_transition_id,terminal_at,
+               new_sequencer_did
           FROM chat.reset_requests
          WHERE reset_request_id=$1
          FOR UPDATE
@@ -1495,11 +1786,16 @@ async fn lock_reset_request_replay_rows(
     {
         return Err(ResetFacadeError::InvalidCanonicalMaterial);
     }
-    let expected_reason = match mutation.projection() {
-        VerifiedMutationProjection::ResetRequest(value) => value.reason(),
+    let (expected_reason, expected_new_sequencer_did) = match mutation.projection() {
+        VerifiedMutationProjection::ResetRequest(value) => (
+            value.reason(),
+            value.new_sequencer_did().map(BareDid::as_str),
+        ),
         _ => return Err(ResetFacadeError::UnsupportedMutation),
     };
-    if row.reason != expected_reason {
+    if row.reason != expected_reason
+        || row.new_sequencer_did.as_deref() != expected_new_sequencer_did
+    {
         return Err(ResetFacadeError::InvalidCanonicalMaterial);
     }
     let entry = lock_reset_replay_entry(
@@ -1527,6 +1823,7 @@ async fn lock_reset_request_replay_rows(
         row.requester_device_id,
         &prior,
         &row.reason,
+        row.new_sequencer_did.as_deref(),
         row.received_at,
         row.expires_at,
     )?;
@@ -1539,6 +1836,13 @@ async fn lock_reset_request_replay_rows(
     digest.update(row.requester_auth_generation.to_be_bytes());
     digest_coordinate(&mut digest, &prior);
     digest_len(&mut digest, row.reason.as_bytes());
+    match row.new_sequencer_did.as_deref() {
+        Some(target_did) => {
+            digest.update([1]);
+            digest_len(&mut digest, target_did.as_bytes());
+        }
+        None => digest.update([0]),
+    }
     digest_len(&mut digest, row.status.as_bytes());
     digest_len(&mut digest, &row.signed_request_bytes);
     digest_len(&mut digest, &row.signing_transcript_bytes);
@@ -1630,7 +1934,8 @@ async fn lock_reset_activation_replay_rows(
                prior_state_version,prior_group_id,prior_epoch,
                prior_group_context_hash,prior_confirmation_tag,reason,status,
                signed_request_bytes,signing_transcript_bytes,request_digest,
-               signature,received_at,expires_at,terminal_transition_id,terminal_at
+               signature,received_at,expires_at,terminal_transition_id,terminal_at,
+               new_sequencer_did
           FROM chat.reset_requests
          WHERE reset_request_id=$1
          FOR UPDATE
@@ -1642,6 +1947,7 @@ async fn lock_reset_activation_replay_rows(
     .ok_or(ResetRepositoryError::PendingResetNotFound)?;
     if request.conversation_id != conversation_id
         || coordinate_from_row(&request)? != parsed.prior
+        || request.new_sequencer_did.as_deref() != parsed.new_sequencer_did.as_deref()
         || request.status != "consumed"
         || request.terminal_transition_id != Some(parsed.operation_id)
         || request.terminal_at != Some(transition.accepted_at)
@@ -1864,14 +2170,23 @@ pub(crate) async fn execute_prepared_reset(
     transaction: &mut Transaction<'_, Postgres>,
     prepared: PreparedSignedOperation,
     i13_signer: Option<&I13ReceiptSigner>,
+    activate_reset_rate_limit: ActivateResetRateLimit,
+    self_ds_did: Option<&str>,
 ) -> Result<ResetTransactionOutcome, ResetFacadeError> {
     match prepared.into_state() {
         PreparedSignedOperationState::First {
             authority,
             reservation,
-        } => execute_first_reset(transaction, authority, reservation, i13_signer)
-            .await
-            .map(ResetTransactionOutcome::First),
+        } => execute_first_reset(
+            transaction,
+            authority,
+            reservation,
+            i13_signer,
+            activate_reset_rate_limit,
+            self_ds_did,
+        )
+        .await
+        .map(ResetTransactionOutcome::First),
         PreparedSignedOperationState::Replay { authority, replay } => {
             let locked =
                 lock_signed_operation_replay_authority(transaction, authority, replay).await?;
@@ -1904,6 +2219,8 @@ async fn execute_first_reset(
     authority: VerifiedChatDeviceRequest,
     reservation: OperationReservationGuard,
     i13_signer: Option<&I13ReceiptSigner>,
+    activate_reset_rate_limit: ActivateResetRateLimit,
+    self_ds_did: Option<&str>,
 ) -> Result<AppliedResetOperation, ResetFacadeError> {
     let mutation = authority
         .mutation()
@@ -1921,12 +2238,27 @@ async fn execute_first_reset(
         prepare_identity_scope_prelude(transaction, &authority, reservation, scope).await?;
     let graph = match expected {
         ResetPreparationKind::Request => {
-            prepare_reset_request_graph(transaction, &authority, prelude, mutation, i13_signer)
-                .await?
+            prepare_reset_request_graph(
+                transaction,
+                &authority,
+                prelude,
+                mutation,
+                i13_signer,
+                self_ds_did,
+            )
+            .await?
         }
         ResetPreparationKind::Activation => {
-            prepare_reset_activation_graph(transaction, &authority, prelude, mutation, i13_signer)
-                .await?
+            prepare_reset_activation_graph(
+                transaction,
+                &authority,
+                prelude,
+                mutation,
+                i13_signer,
+                activate_reset_rate_limit,
+                self_ds_did,
+            )
+            .await?
         }
     };
     let (scope_authority, completion) = graph.1.into_execution_parts();
@@ -1949,8 +2281,11 @@ async fn prepare_reset_request_graph(
     prelude: PreparedBusinessPrelude,
     mutation: &VerifiedSignedMutation,
     i13_signer: Option<&I13ReceiptSigner>,
+    self_ds_did: Option<&str>,
 ) -> Result<(PreparedResetExecutionGraph, PreparedBusinessPrelude), ResetFacadeError> {
-    let authority = prepare_reset_request_authority(transaction, prelude, mutation).await?;
+    let authority =
+        prepare_reset_request_authority_with_self_ds(transaction, prelude, mutation, self_ds_did)
+            .await?;
     let parsed = parse_reset_authority(mutation, ResetPreparationKind::Request)?;
     let scope = authority.prelude.scope_authority();
     let verified_mutation = reverify_scope_mutation(scope, mutation)?;
@@ -2053,6 +2388,7 @@ async fn prepare_reset_request_graph(
         actor_device_id,
         &parsed.prior,
         &reason,
+        parsed.new_sequencer_did.as_deref(),
         trusted_instant,
         expires_at,
     )?;
@@ -2062,7 +2398,7 @@ async fn prepare_reset_request_graph(
         .map_err(|_| ResetFacadeError::InvalidCanonicalMaterial)?
         .map(|bytes| (conversation_id, seq, bytes));
     Ok((
-        PreparedResetExecutionGraph::new(plan, artifacts, response, receipt_row)?,
+        PreparedResetExecutionGraph::new(plan, artifacts, response, receipt_row, None)?,
         prelude,
     ))
 }
@@ -2073,8 +2409,18 @@ async fn prepare_reset_activation_graph(
     prelude: PreparedBusinessPrelude,
     mutation: &VerifiedSignedMutation,
     i13_signer: Option<&I13ReceiptSigner>,
+    activate_reset_rate_limit: ActivateResetRateLimit,
+    self_ds_did: Option<&str>,
 ) -> Result<(PreparedResetExecutionGraph, PreparedBusinessPrelude), ResetFacadeError> {
-    let authority = prepare_reset_activation_authority(transaction, prelude, mutation).await?;
+    let authority = prepare_reset_activation_authority_with_rate_limit(
+        transaction,
+        prelude,
+        mutation,
+        activate_reset_rate_limit,
+        self_ds_did,
+    )
+    .await?;
+    let prior_sequencer_term = authority.prior_sequencer_term;
     let parsed = parse_reset_authority(mutation, ResetPreparationKind::Activation)?;
     let scope = authority.prelude.scope_authority();
     let verified_mutation = reverify_scope_mutation(scope, mutation)?;
@@ -2144,7 +2490,7 @@ async fn prepare_reset_activation_graph(
         welcome_disposition_event_payloads: Vec::new(),
         is_remote: false,
         sequencer_ds: None,
-        sequencer_term: 0,
+        sequencer_term: prior_sequencer_term,
         participant_ds_dids: std::collections::HashMap::new(),
     };
     let receipt_row = control_receipt
@@ -2152,8 +2498,15 @@ async fn prepare_reset_activation_graph(
         .transpose()
         .map_err(|_| ResetFacadeError::InvalidCanonicalMaterial)?
         .map(|bytes| (conversation_id, seq, bytes));
+    let clear_remote_group_memberships = parsed.new_sequencer_did.as_ref().map(|_| conversation_id);
     Ok((
-        PreparedResetExecutionGraph::new(plan, artifacts, response, receipt_row)?,
+        PreparedResetExecutionGraph::new(
+            plan,
+            artifacts,
+            response,
+            receipt_row,
+            clear_remote_group_memberships,
+        )?,
         prelude,
     ))
 }
@@ -2219,8 +2572,9 @@ async fn prepare_reset_read_set(
     prelude: PreparedBusinessPrelude,
     authority: &VerifiedSignedMutation,
     parsed: &ParsedResetAuthority,
+    self_ds_did: Option<&str>,
 ) -> Result<PreparedResetReadSet, ResetRepositoryError> {
-    prepare_reset_read_set_inner(transaction, prelude, authority, parsed, None).await
+    prepare_reset_read_set_inner(transaction, prelude, authority, parsed, self_ds_did, None).await
 }
 
 #[cfg(not(test))]
@@ -2229,8 +2583,9 @@ async fn prepare_reset_read_set(
     prelude: PreparedBusinessPrelude,
     authority: &VerifiedSignedMutation,
     parsed: &ParsedResetAuthority,
+    self_ds_did: Option<&str>,
 ) -> Result<PreparedResetReadSet, ResetRepositoryError> {
-    prepare_reset_read_set_inner(transaction, prelude, authority, parsed).await
+    prepare_reset_read_set_inner(transaction, prelude, authority, parsed, self_ds_did).await
 }
 
 #[cfg(test)]
@@ -2239,9 +2594,18 @@ async fn prepare_reset_read_set_with_probe(
     prelude: PreparedBusinessPrelude,
     authority: &VerifiedSignedMutation,
     parsed: &ParsedResetAuthority,
+    self_ds_did: Option<&str>,
     probe: &mut ResetPrepareProbeForTest,
 ) -> Result<PreparedResetReadSet, ResetRepositoryError> {
-    prepare_reset_read_set_inner(transaction, prelude, authority, parsed, Some(probe)).await
+    prepare_reset_read_set_inner(
+        transaction,
+        prelude,
+        authority,
+        parsed,
+        self_ds_did,
+        Some(probe),
+    )
+    .await
 }
 
 async fn prepare_reset_read_set_inner(
@@ -2249,6 +2613,7 @@ async fn prepare_reset_read_set_inner(
     prelude: PreparedBusinessPrelude,
     authority: &VerifiedSignedMutation,
     parsed: &ParsedResetAuthority,
+    self_ds_did: Option<&str>,
     #[cfg(test)] mut probe: Option<&mut ResetPrepareProbeForTest>,
 ) -> Result<PreparedResetReadSet, ResetRepositoryError> {
     let conversation_id = Uuid::from_bytes(*parsed.prior.conversation_id());
@@ -2277,6 +2642,7 @@ async fn prepare_reset_read_set_inner(
             authority,
             parsed,
             conversation_id,
+            self_ds_did,
             #[cfg(test)]
             probe.as_deref_mut(),
         )
@@ -2301,6 +2667,7 @@ async fn prepare_reset_read_set_inner(
                     scope_digest: value.scope_digest,
                     head_digest: value.head_digest,
                     pending: value.pending,
+                    current_sequencer_term: value.current_sequencer_term,
                 });
             }
             Err(error)
@@ -2328,6 +2695,7 @@ async fn prepare_reset_attempt(
     authority: &VerifiedSignedMutation,
     parsed: &ParsedResetAuthority,
     conversation_id: Uuid,
+    self_ds_did: Option<&str>,
     #[cfg(test)] probe: Option<&mut ResetPrepareProbeForTest>,
 ) -> Result<PreparedResetAttempt, ResetRepositoryError> {
     let transaction_id: String = sqlx::query_scalar("SELECT txid_current()::text")
@@ -2399,14 +2767,58 @@ async fn prepare_reset_attempt(
     let actor = aggregate
         .state()
         .participant(&actor_principal)
-        .ok_or(ResetRepositoryError::AuthorityBindingMismatch)?;
+        .ok_or(ResetRepositoryError::NotMember)?;
     if !actor.is_active() {
-        return Err(ResetRepositoryError::AuthorityBindingMismatch);
+        return Err(ResetRepositoryError::NotMember);
     }
-    if matches!(parsed.kind, ResetPreparationKind::Activation)
-        && actor.role() != ParticipantRole::Admin
-    {
-        return Err(ResetRepositoryError::AdminRequired);
+    let (is_remote, current_sequencer_ds, current_sequencer_term): (bool, Option<String>, i64) =
+        sqlx::query_as(
+            "SELECT is_remote, sequencer_ds, sequencer_term \
+               FROM chat.conversations \
+              WHERE conversation_id = $1",
+        )
+        .bind(conversation_id)
+        .fetch_one(&mut **transaction)
+        .await?;
+    if let Some(target_did) = parsed.new_sequencer_did.as_deref() {
+        // Admin-signed P2-5a sequencer migration targeting this DS:
+        // 1. Target must equal this DS.
+        // 2. Conversation must currently be sequenced remotely by a different DS.
+        // 3. Actor must be an active admin (groups) or active participant (direct;
+        //    both active direct participants carry role Admin).
+        // 4. For activateReset, newSequencerTerm must equal current_sequencer_term + 1.
+        let target_is_self = self_ds_did
+            .is_some_and(|self_did| crate::identity::dids_equivalent(self_did, target_did));
+        let changing_remote_sequencer = is_remote
+            && current_sequencer_ds
+                .as_deref()
+                .is_some_and(|current| !crate::identity::dids_equivalent(current, target_did));
+        if !target_is_self || !changing_remote_sequencer {
+            return Err(ResetRepositoryError::InvalidMigrationTarget);
+        }
+        if actor.role() != ParticipantRole::Admin {
+            return Err(ResetRepositoryError::AdminRequired);
+        }
+        if matches!(parsed.kind, ResetPreparationKind::Activation) {
+            let expected_term = u64::try_from(current_sequencer_term)
+                .ok()
+                .and_then(|term| term.checked_add(1))
+                .ok_or(ResetRepositoryError::GuardInvariant)?;
+            match parsed.new_sequencer_term {
+                Some(new_term) if new_term == expected_term => {}
+                Some(_) => return Err(ResetRepositoryError::CompareAndSetConflict),
+                None => return Err(ResetRepositoryError::InvalidMigrationTarget),
+            }
+        }
+    } else {
+        if is_remote {
+            return Err(ResetRepositoryError::InvalidMigrationTarget);
+        }
+        if matches!(parsed.kind, ResetPreparationKind::Activation)
+            && actor.role() != ParticipantRole::Admin
+        {
+            return Err(ResetRepositoryError::AdminRequired);
+        }
     }
     let pending_row = load_locked_pending_row(transaction, conversation_id).await?;
     let pending = match pending_row {
@@ -2465,6 +2877,7 @@ async fn prepare_reset_attempt(
         scope_digest: *scope.scope_digest(),
         head_digest,
         pending,
+        current_sequencer_term,
     })
 }
 
@@ -2653,27 +3066,35 @@ fn parse_reset_authority(
     authority: &VerifiedSignedMutation,
     expected: ResetPreparationKind,
 ) -> Result<ParsedResetAuthority, ResetRepositoryError> {
-    let (body, reset_request_id, operation_id, prior) = match (expected, authority.projection()) {
-        (ResetPreparationKind::Request, VerifiedMutationProjection::ResetRequest(value)) => {
-            let body = value.body();
+    let (body, reset_request_id, operation_id, prior, new_sequencer_did, new_sequencer_term) =
+        match (expected, authority.projection()) {
+            (ResetPreparationKind::Request, VerifiedMutationProjection::ResetRequest(value)) => {
+                let body = value.body();
+                (
+                    body,
+                    Uuid::from_bytes(*value.reset_request_id().as_bytes()),
+                    Uuid::from_bytes(*value.reset_request_id().as_bytes()),
+                    value.prior(),
+                    value.new_sequencer_did().map(|did| did.as_str().to_owned()),
+                    None,
+                )
+            }
             (
-                body,
-                Uuid::from_bytes(*value.reset_request_id().as_bytes()),
-                Uuid::from_bytes(*value.reset_request_id().as_bytes()),
-                value.prior(),
-            )
-        }
-        (ResetPreparationKind::Activation, VerifiedMutationProjection::ResetActivation(value)) => {
-            let body = value.body();
-            (
-                body,
-                Uuid::from_bytes(*value.reset_request_id().as_bytes()),
-                Uuid::from_bytes(*value.transition_id().as_bytes()),
-                value.prior(),
-            )
-        }
-        _ => return Err(ResetRepositoryError::UnsupportedAuthority),
-    };
+                ResetPreparationKind::Activation,
+                VerifiedMutationProjection::ResetActivation(value),
+            ) => {
+                let body = value.body();
+                (
+                    body,
+                    Uuid::from_bytes(*value.reset_request_id().as_bytes()),
+                    Uuid::from_bytes(*value.transition_id().as_bytes()),
+                    value.prior(),
+                    value.new_sequencer_did().map(|did| did.as_str().to_owned()),
+                    value.new_sequencer_term(),
+                )
+            }
+            _ => return Err(ResetRepositoryError::UnsupportedAuthority),
+        };
     let idempotency_key = match body.get("idempotencyKey") {
         Some(CanonicalValueRef::Uuid(value)) => Uuid::from_bytes(*value.as_bytes()),
         _ => return Err(ResetRepositoryError::NonCanonicalOperation),
@@ -2690,6 +3111,8 @@ fn parse_reset_authority(
         operation_id,
         reset_request_id,
         prior: parse_coordinate(&prior)?,
+        new_sequencer_did,
+        new_sequencer_term,
     })
 }
 
@@ -2925,7 +3348,8 @@ async fn load_locked_pending_row(
                prior_state_version,prior_group_id,prior_epoch,
                prior_group_context_hash,prior_confirmation_tag,reason,status,
                signed_request_bytes,signing_transcript_bytes,request_digest,
-               signature,received_at,expires_at,terminal_transition_id,terminal_at
+               signature,received_at,expires_at,terminal_transition_id,terminal_at,
+               new_sequencer_did
           FROM chat.reset_requests
          WHERE conversation_id=$1 AND status='pending'
          FOR UPDATE
@@ -3040,6 +3464,7 @@ fn seal_pending_reset(
     if parsed.reset_request_id != row.reset_request_id
         || parsed.prior != prior
         || projection.reason() != row.reason
+        || projection.new_sequencer_did().map(BareDid::as_str) != row.new_sequencer_did.as_deref()
         || verified.actor_did().as_str() != row.requester_did
         || Uuid::from_bytes(*verified.actor_device_id().as_bytes()) != row.requester_device_id
         || verified.key_id().as_str() != row.requester_key_id
@@ -3127,6 +3552,7 @@ fn seal_pending_reset(
         requester_auth_generation: row.requester_auth_generation,
         prior,
         reason: row.reason.into_boxed_str(),
+        new_sequencer_did: row.new_sequencer_did.map(String::into_boxed_str),
         signed_request_bytes: row.signed_request_bytes.into_boxed_slice(),
         signing_transcript_bytes: row.signing_transcript_bytes.into_boxed_slice(),
         request_digest,
@@ -3161,7 +3587,7 @@ async fn cas_terminalize(
     let result = sqlx::query(
         r#"
         UPDATE chat.reset_requests
-           SET status=$20,terminal_transition_id=$21,terminal_at=$22
+           SET status=$21,terminal_transition_id=$22,terminal_at=$23
          WHERE reset_request_id=$1 AND conversation_id=$2
            AND requester_did=$3 AND requester_device_id=$4
            AND requester_key_id=$5 AND requester_auth_generation=$6
@@ -3172,6 +3598,7 @@ async fn cas_terminalize(
            AND signed_request_bytes=$14 AND signing_transcript_bytes=$15
            AND request_digest=$16 AND signature=$17
            AND received_at=$18 AND expires_at=$19
+           AND new_sequencer_did IS NOT DISTINCT FROM $20
            AND terminal_transition_id IS NULL AND terminal_at IS NULL
         "#,
     )
@@ -3200,6 +3627,7 @@ async fn cas_terminalize(
     .bind(guard.signature.as_slice())
     .bind(guard.received_at)
     .bind(guard.expires_at)
+    .bind(guard.new_sequencer_did.as_deref())
     .bind(status)
     .bind(transition_id)
     .bind(terminal_at)
@@ -3425,6 +3853,13 @@ fn reset_immutable_row_digest(
     digest.update(row.requester_auth_generation.to_be_bytes());
     digest_coordinate(&mut digest, prior);
     digest_len(&mut digest, row.reason.as_bytes());
+    match row.new_sequencer_did.as_deref() {
+        Some(target_did) => {
+            digest.update([1]);
+            digest_len(&mut digest, target_did.as_bytes());
+        }
+        None => digest.update([0]),
+    }
     digest_len(&mut digest, &row.signed_request_bytes);
     digest_len(&mut digest, &row.signing_transcript_bytes);
     digest_len(&mut digest, &row.request_digest);
@@ -3938,6 +4373,7 @@ pub(super) mod test_support {
             expires_at: guard.expires_at,
             terminal_transition_id: None,
             terminal_at: None,
+            new_sequencer_did: guard.new_sequencer_did.as_deref().map(str::to_owned),
         };
         guard.immutable_row_digest = reset_immutable_row_digest(&row, &guard.prior);
         guard.guard_digest = locked_pending_reset_digest(
@@ -4049,5 +4485,73 @@ mod canonical_response_tests {
         }
         serde_json::from_value::<chat_dto::ConversationCoordinates>(json)
             .expect("coordinate must decode as the generated DTO");
+    }
+
+    #[test]
+    fn activate_reset_rate_limit_enforces_cooldown_convo_window_and_actor_window() {
+        let policy = ActivateResetRateLimit {
+            convo_cooldown_secs: 60,
+            convo_window_max: 2,
+            convo_window_secs: 600,
+            actor_window_max: 3,
+            actor_window_secs: 900,
+        };
+        let t0 = DateTime::parse_from_rfc3339("2026-12-15T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // Fresh conversation and actor: allowed.
+        assert_eq!(
+            evaluate_activate_reset_rate_limit(t0, &[], &[], policy),
+            Ok(())
+        );
+
+        // Inside per-conversation cooldown (30s after t0): rejected with Retry-After = 30.
+        let t1 = t0 + Duration::seconds(30);
+        assert_eq!(
+            evaluate_activate_reset_rate_limit(t1, &[t0], &[t0], policy),
+            Err(30)
+        );
+
+        // Exactly at cooldown expiry (60s after t0): allowed.
+        let t2 = t0 + Duration::seconds(60);
+        assert_eq!(
+            evaluate_activate_reset_rate_limit(t2, &[t0], &[t0], policy),
+            Ok(())
+        );
+
+        // After 2 resets in convo (at t2 and t0), a 3rd after cooldown is still
+        // rejected by the 600s convo window until t0 + 600s.
+        let t3 = t2 + Duration::seconds(100); // t0 + 160s
+        assert_eq!(
+            evaluate_activate_reset_rate_limit(t3, &[t2, t0], &[t2, t0], policy),
+            Err(440)
+        );
+
+        // Once t0 ages out of the 600s window, only t2 remains in window -> allowed.
+        let t4 = t0 + Duration::seconds(600);
+        assert_eq!(
+            evaluate_activate_reset_rate_limit(t4, &[t2, t0], &[t2, t0], policy),
+            Ok(())
+        );
+
+        // Per-actor cap across separate conversations: convo is fresh (empty),
+        // but actor already activated 3 resets in the last 900s -> rejected until
+        // the 3rd-newest actor reset ages out.
+        let a1 = t0;
+        let a2 = t0 + Duration::seconds(100);
+        let a3 = t0 + Duration::seconds(200);
+        let check_at = t0 + Duration::seconds(350);
+        assert_eq!(
+            evaluate_activate_reset_rate_limit(check_at, &[], &[a3, a2, a1], policy),
+            Err(550)
+        );
+
+        // When both cooldown and actor window trip simultaneously, return the max Retry-After.
+        let both_at = a3 + Duration::seconds(10); // cooldown remaining = 50s, actor window remaining = 690s
+        assert_eq!(
+            evaluate_activate_reset_rate_limit(both_at, &[a3], &[a3, a2, a1], policy),
+            Err(690)
+        );
     }
 }

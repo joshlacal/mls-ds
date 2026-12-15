@@ -10,7 +10,7 @@ use crate::{
 #[allow(clippy::too_many_arguments)]
 pub(in crate::handlers::chat) async fn materialize_sender_home_published_mirror(
     pool: &DbPool,
-    coord: &crate::federation::canonical_relay::CanonicalPairCoordinator,
+    coordinator_did: &str,
     actor_did: &str,
     actor_device_id: uuid::Uuid,
     recipient_did: &str,
@@ -166,11 +166,10 @@ pub(in crate::handlers::chat) async fn materialize_sender_home_published_mirror(
             ChatFailure::protocol(endpoint, ChatProtocolErrorCode::InvalidRequest)
         })?;
     if crate::identity::canonical_did(receipt_authority_did)
-        != crate::identity::canonical_did(&coord.coordinator_did)
+        != crate::identity::canonical_did(coordinator_did)
     {
         tracing::error!(
-            "receipt authorityDid {receipt_authority_did} does not match coordinator {}",
-            coord.coordinator_did
+            "receipt authorityDid {receipt_authority_did} does not match coordinator {coordinator_did}"
         );
         return Err(ChatFailure::protocol(
             endpoint,
@@ -253,14 +252,14 @@ pub(in crate::handlers::chat) async fn materialize_sender_home_published_mirror(
         .and_then(|kid| kid.as_str())
         .ok_or_else(|| ChatFailure::protocol(endpoint, ChatProtocolErrorCode::InvalidSignature))?;
     let i13_public_key = resolver
-        .resolve_i13_receipt_key(&coord.coordinator_did, i13_key_id)
+        .resolve_i13_receipt_key(coordinator_did, i13_key_id)
         .await
         .map_err(|error| key_failure(endpoint, ChatProtocolErrorCode::InvalidSignature, error))?;
     crate::chat_protocol::direct_request_transcript::verify_direct_request_opening_receipt(
         &verified_pub,
         entry_val,
         &verified_receipt,
-        &coord.coordinator_did,
+        coordinator_did,
         &i13_public_key,
     )
     .map_err(|_| ChatFailure::protocol(endpoint, ChatProtocolErrorCode::InvalidSignature))?;
@@ -391,7 +390,7 @@ pub(in crate::handlers::chat) async fn materialize_sender_home_published_mirror(
         .bind(request_id)
         .bind(conversation_id)
         .bind(first_message_id)
-        .bind(&coord.coordinator_did)
+        .bind(coordinator_did)
         .bind(actor_did)
         .bind(actor_device_id)
         .bind(rec_did)

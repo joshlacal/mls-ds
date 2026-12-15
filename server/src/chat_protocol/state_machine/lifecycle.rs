@@ -544,6 +544,8 @@ pub(in crate::chat_protocol::state_machine) fn historical_transition_evidence(
                 manifest: parse_roster_manifest(&value.manifest())?,
                 group_info_sha256: checked_artifact_sha256(&value.genesis_group_info())?,
                 metadata: parse_metadata_snapshot(&value.metadata_snapshot())?,
+                new_sequencer_did: value.new_sequencer_did().cloned(),
+                new_sequencer_term: value.new_sequencer_term(),
             },
         ),
         VerifiedMutationProjection::LeafRecoveryFulfillment(value) => (
@@ -705,6 +707,7 @@ pub(in crate::chat_protocol::state_machine) fn historical_control_request_eviden
             value.reset_request_id(),
             RequestBodyBinding::ResetRequest {
                 prior: closed_coordinate(&value.prior())?,
+                new_sequencer_did: value.new_sequencer_did().cloned(),
             },
         ),
         VerifiedMutationProjection::LeaveRequest(value) => (

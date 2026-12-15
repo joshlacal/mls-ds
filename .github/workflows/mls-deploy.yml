@@ -35,11 +35,11 @@ env:
   # Single source for every sibling checkout below. Repin these together when
   # the candidate sibling commits are final.
   PETREL_REV: "75784f9d7a3b1219fb97143b9fca90e3ca1985f4"
-  PETREL_CATBIRD_REV: "e329c626f176a58935f67c559a2718c13e9e3de2"
+  PETREL_CATBIRD_REV: "51143a7354ce59a831a36bddab5e0fc56e2bcb23"
   # The client uses the Petrel-backed atproto-spaces compatibility crate.
-  CATBIRD_ATPROTO_REV: "4eda55e2df18f7f34a5513bfc2b5fcda632a8d64"
-  CATBIRD_MLS_REV: "1e20815ea71e93a08d5787083e06a941cb63af9c"
-  LABYRINTH_REV: "156e1a4de47a4d12f72436f71abb08dc8cb76061"
+  CATBIRD_ATPROTO_REV: "e39b06bdb7f8cb139dd7ebf9c47de6049d1c11df"
+  CATBIRD_MLS_REV: "17f7f9f56e8060113ee6da42c4fb78447cacc24c"
+  LABYRINTH_REV: "d9ca13123b900bf6e380d879424dc4bf05b14b40"
   # Bound stalls when fetching Git-pinned dependencies.
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   CARGO_NET_RETRY: "10"

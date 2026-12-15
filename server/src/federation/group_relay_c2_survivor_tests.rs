@@ -408,6 +408,7 @@ async fn c2_remote_home_refusal_keeps_only_declared_identifier_shapes() {
         recipient_devices: Vec::new(),
         entry: json!({}),
         close_authority: None,
+        migration_reset_request_entry: None,
     };
     deliver_group_entry_to_remote_home(&destination("ok"), SOURCE, HOME, SECRET, &request)
         .await
@@ -502,6 +503,7 @@ async fn c2_account_deletion_binds_both_conversation_and_sequencer() {
         recipient_devices: Vec::new(),
         entry: deletion.entry(&authority),
         close_authority: None,
+        migration_reset_request_entry: None,
     };
     let state = GroupRelayState::for_test(
         c2_lazy_pool("c2_deletion_binding"),

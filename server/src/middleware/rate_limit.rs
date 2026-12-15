@@ -322,6 +322,18 @@ fn get_endpoint_quota(endpoint: &str) -> (u32, Duration) {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(50) // Key packages replenished (per-device)
+    } else if endpoint_name == "activateReset" {
+        std::env::var("RATE_LIMIT_ACTIVATE_RESET")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(6) // Generation-bumping resets (additional DB cooldown/window enforced in handler)
+    } else if endpoint_name == "requestReset" {
+        std::env::var("RATE_LIMIT_REQUEST_RESET")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(10)
     } else if endpoint_name.contains("createConversation") {
         std::env::var("RATE_LIMIT_CREATE_CONVO")
             .ok()
@@ -670,6 +682,19 @@ mod tests {
 
         assert_eq!(limit, 10);
         assert_eq!(window, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn activate_reset_and_request_reset_have_dedicated_quotas() {
+        let (activate_limit, activate_window) =
+            get_endpoint_quota("/xrpc/blue.catbird.chat.activateReset");
+        assert_eq!(activate_limit, 6);
+        assert_eq!(activate_window, Duration::from_secs(60));
+
+        let (request_limit, request_window) =
+            get_endpoint_quota("/xrpc/blue.catbird.chat.requestReset");
+        assert_eq!(request_limit, 10);
+        assert_eq!(request_window, Duration::from_secs(60));
     }
 
     #[test]

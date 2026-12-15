@@ -686,6 +686,7 @@ fn close_request(fixture: &CleanSlateApplicationFixture, entry: Value) -> Delive
         recipient_devices: vec![(fixture.sender_did.clone(), fixture.sender_device_id)],
         entry,
         close_authority: None,
+        migration_reset_request_entry: None,
     }
 }
 
@@ -900,6 +901,7 @@ async fn account_deletion_key_outage_stays_retryable() {
         recipient_devices: Vec::new(),
         entry: deletion.entry(&authority),
         close_authority: None,
+        migration_reset_request_entry: None,
     };
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://127.0.0.1/deletion_key_outage")

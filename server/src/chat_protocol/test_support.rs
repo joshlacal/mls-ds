@@ -3196,6 +3196,8 @@ pub fn sign_reset_activation_for_test(
         actor_device_id,
         actor_key_id,
         actor_seed,
+        None,
+        None,
     )
 }
 
@@ -3219,9 +3221,41 @@ pub fn sign_direct_reset_activation_for_test(
         actor_device_id,
         actor_key_id,
         actor_seed,
+        None,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn sign_reset_activation_with_migration_for_test(
+    conversation_kind: &str,
+    reset_request_id: uuid::Uuid,
+    prior: &serde_json::Value,
+    participants: serde_json::Value,
+    origin_seq: u64,
+    actor_did: &str,
+    actor_device_id: uuid::Uuid,
+    actor_key_id: &str,
+    actor_seed: [u8; 32],
+    new_sequencer_did: Option<&str>,
+    new_sequencer_term: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    sign_reset_activation_for_test_kind(
+        conversation_kind,
+        reset_request_id,
+        prior,
+        participants,
+        origin_seq,
+        actor_did,
+        actor_device_id,
+        actor_key_id,
+        actor_seed,
+        new_sequencer_did,
+        new_sequencer_term,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sign_reset_activation_for_test_kind(
     conversation_kind: &str,
     reset_request_id: uuid::Uuid,
@@ -3232,12 +3266,14 @@ fn sign_reset_activation_for_test_kind(
     actor_device_id: uuid::Uuid,
     actor_key_id: &str,
     actor_seed: [u8; 32],
+    new_sequencer_did: Option<&str>,
+    new_sequencer_term: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use chrono::SecondsFormat;
     use sha2::{Digest as _, Sha256};
 
-    let now = chrono::Utc::now();
+    let now = crate::sim_hooks::current_utc();
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&actor_seed);
     let (group_info, group_id, _, group_context_hash, confirmation_tag) =
         application_routing_fixture::single_member_group_info(
@@ -3265,7 +3301,12 @@ fn sign_reset_activation_for_test_kind(
     retired["lifecycle"] = json!("superseded");
     let transition_id = uuid::Uuid::new_v4();
     let ciphertext = [0xb2_u8; 16];
-    let body = json!({
+    let metadata_version = generation + 1;
+    let mut nonce = [0xb1_u8; 12];
+    if generation > 1 {
+        nonce[0..8].copy_from_slice(&generation.to_be_bytes());
+    }
+    let mut body = json!({
         "$type": "blue.catbird.chat.defs#resetActivationBody",
         "signatureDomain": "CATBIRD-CHAT-RESET-ACTIVATE\u{0000}",
         "resetRequestId": reset_request_id,
@@ -3311,8 +3352,8 @@ fn sign_reset_activation_for_test_kind(
                 "confirmationTag": STANDARD.encode(confirmation_tag),
             },
             "originTransitionId": transition_id,
-            "metadataVersion": 2,
-            "nonce": STANDARD.encode([0xb1_u8; 12]),
+            "metadataVersion": metadata_version,
+            "nonce": STANDARD.encode(nonce),
             "ciphertext": STANDARD.encode(ciphertext),
             "ciphertextSha256": STANDARD.encode(Sha256::digest(ciphertext)),
             "ciphertextSize": ciphertext.len(),
@@ -3330,6 +3371,111 @@ fn sign_reset_activation_for_test_kind(
         },
         "idempotencyKey": transition_id,
         "signedAt": now.to_rfc3339_opts(SecondsFormat::Millis, true),
+    });
+    if let Some(target_did) = new_sequencer_did {
+        body["newSequencerDid"] = json!(target_did);
+    }
+    if let Some(term) = new_sequencer_term {
+        body["newSequencerTerm"] = json!(term);
+    }
+    sign_mutation_json_for_test(&body, &signing_key)
+}
+
+/// A genuinely signed single-admin `createConversation` wrapper for `conversation_id`,
+/// suitable for submitting through the production `blue.catbird.chat.createConversation` route.
+pub fn sign_group_creation_for_test(
+    conversation_id: uuid::Uuid,
+    actor_did: &str,
+    actor_device_id: uuid::Uuid,
+    actor_key_id: &str,
+    actor_seed: [u8; 32],
+) -> Result<serde_json::Value, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use chrono::SecondsFormat;
+    use sha2::{Digest as _, Sha256};
+
+    let now = crate::sim_hooks::current_utc();
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&actor_seed);
+    let (group_info, group_id, _, group_context_hash, confirmation_tag) =
+        application_routing_fixture::single_member_group_info(
+            actor_did,
+            actor_device_id,
+            &signing_key,
+            Sha256::digest(conversation_id.as_bytes()).into(),
+            now,
+        )?;
+    let transition_id = uuid::Uuid::new_v4();
+    let ciphertext = [0x99_u8; 16];
+    let body = json!({
+        "$type": "blue.catbird.chat.defs#creationBody",
+        "signatureDomain": "CATBIRD-CHAT-CREATE\u{0000}",
+        "conversationId": conversation_id,
+        "transitionId": transition_id,
+        "conversationKind": "group",
+        "absence": true,
+        "actorDid": actor_did,
+        "actorDeviceId": actor_device_id,
+        "keyId": actor_key_id,
+        "authGeneration": 1,
+        "idempotencyKey": transition_id,
+        "signedAt": now.to_rfc3339_opts(SecondsFormat::Millis, true),
+        "next": {
+            "conversationId": conversation_id,
+            "generation": 0,
+            "stateVersion": 0,
+            "groupId": STANDARD.encode(group_id),
+            "epoch": 0,
+            "groupContextHash": STANDARD.encode(group_context_hash),
+            "confirmationTag": STANDARD.encode(confirmation_tag),
+            "lifecycle": "active",
+        },
+        "manifest": {
+            "participants": [
+                {
+                    "userDid": actor_did,
+                    "status": "active",
+                    "role": "admin",
+                }
+            ],
+            "actorLeaf": {
+                "userDid": actor_did,
+                "deviceId": actor_device_id,
+                "leafOrigin": "genesis",
+            },
+        },
+        "genesisGroupInfo": {
+            "framing": "mlsMessage",
+            "contentType": "groupInfo",
+            "bytes": STANDARD.encode(&group_info),
+            "sha256": STANDARD.encode(Sha256::digest(&group_info)),
+        },
+        "metadataSnapshot": {
+            "coordinate": {
+                "conversationId": STANDARD.encode(conversation_id.as_bytes()),
+                "generation": 0,
+                "groupId": STANDARD.encode(group_id),
+                "epoch": 0,
+                "groupContextHash": STANDARD.encode(group_context_hash),
+                "confirmationTag": STANDARD.encode(confirmation_tag),
+            },
+            "originTransitionId": transition_id,
+            "metadataVersion": 1,
+            "nonce": STANDARD.encode([0x73_u8; 12]),
+            "ciphertext": STANDARD.encode(ciphertext),
+            "ciphertextSha256": STANDARD.encode(Sha256::digest(ciphertext)),
+            "ciphertextSize": ciphertext.len(),
+            "authorProof": {
+                "authorDid": actor_did,
+                "authorDeviceId": actor_device_id,
+                "authorKeyId": actor_key_id,
+                "signaturePublicKey": STANDARD.encode(signing_key.verifying_key().to_bytes()),
+                "authGenerationAtOrigin": 1,
+                "originTransitionId": transition_id,
+                "originSeq": 1,
+                "roleAtOrigin": "admin",
+                "deviceStatusAtOrigin": "active",
+            },
+        },
     });
     sign_mutation_json_for_test(&body, &signing_key)
 }
