@@ -201,11 +201,13 @@ pub fn archive_bound_application(
     });
     let aad_bytes = catbird_mls::orchestrator::canonical_application_aad_bytes(&aad)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    let plaintext = serde_json::to_vec(&PrivateMessagePlaintextEnvelope {
+    let plaintext = PrivateMessagePlaintextEnvelope {
         frame_nonce,
         canonical_payload_bytes: canonical_payload.to_vec(),
         original_sender_attestation: Some(attestation),
-    })?;
+    }
+    .to_padded_bytes()
+    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     Ok((aad, aad_bytes, plaintext))
 }
 
