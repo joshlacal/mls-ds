@@ -504,6 +504,13 @@ pub(in crate::chat_protocol::state_machine) fn plan_reset_request_inner(
     {
         return Err(StateMachineError::ResetAlreadyPending);
     }
+    let new_sequencer_did = match command.evidence.body_binding.as_ref() {
+        Some(RequestBodyBinding::ResetRequest {
+            new_sequencer_did, ..
+        }) => new_sequencer_did.clone(),
+        Some(_) => return Err(StateMachineError::InvalidTransition),
+        None => None,
+    };
     let expires_at = command.received_at.checked_add_millis(CONSENT_TTL_MILLIS)?;
     let mut state = prior.clone();
     state.reset_requests.push(ResetRequest {
@@ -513,6 +520,7 @@ pub(in crate::chat_protocol::state_machine) fn plan_reset_request_inner(
         received_at: command.received_at,
         expires_at,
         status: ResetRequestStatus::Pending,
+        new_sequencer_did,
         origin: command.evidence,
         terminal: None,
     });
@@ -585,6 +593,7 @@ pub(in crate::chat_protocol::state_machine) fn plan_reset_activation_inner(
     require_reset_activation_body(
         &command.transition,
         &command.reset_request_id,
+        request.new_sequencer_did.as_ref(),
         prior,
         &retired,
         &command.actor,

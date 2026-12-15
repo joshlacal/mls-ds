@@ -69,7 +69,13 @@ async fn handle(
     {
         return Ok(response);
     }
-    context::refuse_remote_sequencing(pool, endpoint, &admission).await?;
+    context::refuse_remote_sequencing_with_self_ds(
+        pool,
+        endpoint,
+        &admission,
+        runtime.self_ds_did().as_deref(),
+    )
+    .await?;
     execute_admitted(pool, runtime, endpoint, admission, body, None).await
 }
 
@@ -82,11 +88,20 @@ pub(super) async fn execute_admitted(
     relay_home: Option<&str>,
 ) -> Result<Response, ChatFailure> {
     let actor = admission.subject().to_owned();
+    let is_sequencer_migration = admission.reset_new_sequencer_did().is_some();
     let completed_preflight =
         crate::chat_protocol::repository::auth::preflight_completed_response(pool, &admission)
             .await
             .map_err(|error| context::auth_repository_failure(endpoint, error))?
             .is_some();
+    if !completed_preflight
+        && is_sequencer_migration
+        && endpoint == ChatEndpoint::ActivateReset
+        && runtime.i13_receipt_signer().is_none()
+    {
+        tracing::error!("Sequencer migration activateReset refused without an I13 receipt signer");
+        return Err(ChatFailure::storage(endpoint));
+    }
 
     let conversation_id = serde_json::from_slice::<serde_json::Value>(body)
         .ok()
@@ -123,11 +138,13 @@ pub(super) async fn execute_admitted(
     let prepared = prelude::prepare_signed_operation(&mut transaction, admission)
         .await
         .map_err(|error| context::operation_prelude_failure(endpoint, error))?;
+    let self_ds_did = runtime.self_ds_did();
     let outcome = reset::execute_prepared_reset(
         &mut transaction,
         prepared,
         runtime.i13_receipt_signer(),
         runtime.activate_reset_rate_limit(),
+        self_ds_did.as_deref(),
     )
     .await
     .map_err(|error| reset_failure(endpoint, error))?;
@@ -201,9 +218,10 @@ pub(super) async fn execute_admitted(
     }
     let response_value =
         serde_json::from_slice(&response_bytes).map_err(|_| ChatFailure::invariant(endpoint))?;
-    let group_fanout = crate::federation::group_fanout::prepare_group_entry_fanout(
+    let group_fanout = crate::federation::group_fanout::prepare_group_entry_fanout_for_sequencer(
         &mut transaction,
         &response_value,
+        self_ds_did.as_deref(),
     )
     .await
     .map_err(|_| ChatFailure::storage(endpoint))?;
@@ -263,6 +281,12 @@ fn reset_failure(endpoint: ChatEndpoint, error: ResetFacadeError) -> ChatFailure
         }
         E::Repository(R::NotMember) | E::StateMachine(S::NotMember) => {
             ChatFailure::protocol(endpoint, C::NotMember).with_status(StatusCode::FORBIDDEN)
+        }
+        E::Repository(R::InvalidMigrationTarget) => {
+            ChatFailure::protocol(endpoint, C::InvalidRequest)
+        }
+        E::Repository(R::AdminRequired) if endpoint == ChatEndpoint::RequestReset => {
+            ChatFailure::protocol(endpoint, C::NotAuthorized).with_status(StatusCode::FORBIDDEN)
         }
         E::Repository(R::AdminRequired) => {
             ChatFailure::protocol(endpoint, C::AdminRequired).with_status(StatusCode::FORBIDDEN)

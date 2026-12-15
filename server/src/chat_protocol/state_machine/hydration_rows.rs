@@ -162,6 +162,9 @@ impl RecoveryPlanEncoder {
         self.timestamp(value.received_at);
         self.timestamp(value.expires_at);
         self.u8(reset_request_status_code(value.status));
+        self.option(value.new_sequencer_did.as_ref(), |encoder, did| {
+            encoder.bytes(did.as_str().as_bytes())
+        });
         self.request(&value.origin);
         self.option(value.terminal.as_ref(), Self::work_terminal_hydration);
     }

@@ -1058,6 +1058,7 @@ async fn reset_request_insert_and_terminalize_are_cas_guarded() {
         prior_group_context_hash: fixture.group_context_hash.clone(),
         prior_confirmation_tag: fixture.confirmation_tag.clone(),
         reason: ResetReason::EpochDivergence,
+        new_sequencer_did: None,
         signed_request_bytes: vec![0xa2_u8; 16],
         signing_transcript_bytes: transcript.clone(),
         request_digest: Sha256::digest(&transcript).to_vec(),

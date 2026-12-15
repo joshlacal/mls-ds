@@ -111,6 +111,7 @@ async fn a_group_mirror_stores_only_its_sequencers_signed_account_deletion_verba
             recipient_devices: vec![(mirror.recipient_did.clone(), mirror.recipient_device_id)],
             entry,
             close_authority: None,
+            migration_reset_request_entry: None,
         })
         .unwrap();
         scope_sim_ds(
@@ -248,6 +249,7 @@ async fn mirror_serves_device_evidence(pad_to: usize, key_proof_len: usize) {
         recipient_devices: vec![(mirror.recipient_did.clone(), mirror.recipient_device_id)],
         entry: genuine.clone(),
         close_authority: None,
+        migration_reset_request_entry: None,
     })
     .unwrap();
     let response = scope_sim_ds(
@@ -369,6 +371,7 @@ async fn a_group_mirror_verifies_new_and_archived_deletions_after_a_key_rotation
             recipient_devices: vec![(mirror.recipient_did.clone(), mirror.recipient_device_id)],
             entry,
             close_authority: None,
+            migration_reset_request_entry: None,
         })
         .unwrap();
         scope_sim_ds(

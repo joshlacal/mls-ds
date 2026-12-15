@@ -100,14 +100,15 @@ const CANONICAL_SOURCE_LEXICON_REVISION: &str = "517014dc51bab44dc5e6db959269205
 const CANONICAL_SOURCE_CORPUS_REVISION: &str = "e3356fd4f3349de1d647e3558964d08449c03b13";
 const CANONICAL_SOURCE_LEXICON_SHA256: &str =
     "835474a7bfe8da271e7d0730108b54929b3c77b687240746105f19218b92a927";
-// The server mirror was synced to the Partridge cutover lexicon. These are the
-// `mls-deploy.yml` sibling pins the mirror matches byte for byte:
-// PetrelCatbird e329c626 and catbird-atproto 4eda55e2. The frozen
+// The server mirror was synced to the Workstream C P2-5a lexicon
+// (optional `newSequencerDid` / `newSequencerTerm` on reset schemas). These are
+// the sibling commits the mirror matches byte for byte:
+// PetrelCatbird 7b1cdaf2 and catbird-atproto bdbe34c1. The frozen
 // eleven-case fixture and its CANONICAL_* pins above are unchanged.
-const CURRENT_SOURCE_LEXICON_REVISION: &str = "e329c626f176a58935f67c559a2718c13e9e3de2";
-const CURRENT_SOURCE_CORPUS_REVISION: &str = "4eda55e2df18f7f34a5513bfc2b5fcda632a8d64";
+const CURRENT_SOURCE_LEXICON_REVISION: &str = "7b1cdaf2f385c71bab01b29a7942d2e10faeef7d";
+const CURRENT_SOURCE_CORPUS_REVISION: &str = "bdbe34c163884a471d43107b5f59c331bd55ca1b";
 const CURRENT_SOURCE_LEXICON_SHA256: &str =
-    "a2c2e24fb0b6f89a8007065fe882520f71ebf2078e67fc070a479a4b5b2610b1";
+    "ccdd7273df3b71187cb82b7f2ca3db3f92be6289fa5fddfdfd4163cf8097c55b";
 
 /// A fixed, test-only Ed25519 seed. It is not the RFC 8032 seed the existing
 /// `signedMutator` vector uses, so a case cross-wired between the two fixtures

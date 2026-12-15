@@ -863,6 +863,311 @@ async fn require_prefix_event_scope(
         .map_err(|_| RemotePrefixBootstrapError::Authority)
 }
 
+/// Atomically advance a mirrored conversation's clean graph across an
+/// admin-signed P2-5a sequencer migration (`resetRequestEntry` +
+/// `resetActivationEntry`) under the caller's already-locked transaction and
+/// event scope.
+///
+/// The caller MUST have already verified the Ed25519 signature, active admin
+/// authorization, strictly increasing term, `generation + 1`, and the new
+/// sequencer's `I13` receipt BEFORE calling this helper, and MUST have acquired
+/// `event_scope` BEFORE taking any conversation head lock.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn apply_remote_migrated_reset_clean_graph(
+    tx: &mut Transaction<'_, Postgres>,
+    conversation_id: Uuid,
+    new_sequencer_did: &str,
+    prior_sequencer_term: i64,
+    reset_request_entry_bytes: Option<&[u8]>,
+    reset_activation_entry_bytes: &[u8],
+    sequencer_receipt_bytes: &[u8],
+    event_scope: &ConversationEventLockScope,
+) -> Result<(), RemotePrefixBootstrapError> {
+    let admission_digest: [u8; 32] = {
+        let mut hasher = Sha256::new();
+        hasher.update(b"CATBIRD-CHAT-REMOTE-MIGRATION-RESET\0");
+        hasher.update(conversation_id.as_bytes());
+        hasher.update(canonical_did(new_sequencer_did).as_bytes());
+        hasher.update(reset_activation_entry_bytes);
+        hasher.finalize().into()
+    };
+
+    fn unwrap_atproto_bytes(value: &serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.len() == 1 {
+                    if let Some(serde_json::Value::String(b64)) = map.get("$bytes") {
+                        return serde_json::Value::String(b64.clone());
+                    }
+                }
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (k, v) in map {
+                    out.insert(k.clone(), unwrap_atproto_bytes(v));
+                }
+                serde_json::Value::Object(out)
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(unwrap_atproto_bytes).collect())
+            }
+            other => other.clone(),
+        }
+    }
+
+    let load_verified_entry = |entry_bytes: &[u8],
+                               signing_public_key: &[u8]|
+     -> Result<
+        (VerifiedControlEntry, [u8; 32], [u8; 32], DateTime<Utc>),
+        RemotePrefixBootstrapError,
+    > {
+        let raw: serde_json::Value = serde_json::from_slice(entry_bytes)
+            .map_err(|_| RemotePrefixBootstrapError::InvalidEvent)?;
+        let mut signed_req_val = unwrap_atproto_bytes(
+            raw.get("signedRequest")
+                .ok_or(RemotePrefixBootstrapError::InvalidEvent)?,
+        );
+        if let Some(obj) = signed_req_val.as_object_mut() {
+            obj.remove("$type");
+        }
+        let signed_request_bytes = serde_json::to_vec(&signed_req_val)
+            .map_err(|_| RemotePrefixBootstrapError::InvalidEvent)?;
+        let decoded = decode_and_verify_control_entry(entry_bytes, signing_public_key)
+            .map_err(|_| RemotePrefixBootstrapError::InvalidEvent)?;
+        let verified =
+            rebind_persisted_control_entry(decoded, &signed_request_bytes, signing_public_key)
+                .map_err(|e| {
+                    tracing::warn!(?e, "remote migration rebind failed");
+                    RemotePrefixBootstrapError::Authority
+                })?;
+        let accepted_sha256: [u8; 32] = Sha256::digest(entry_bytes).into();
+        let outer_fingerprint = *verified.outer_control_fingerprint();
+        let received_at = DateTime::parse_from_rfc3339(verified.received_at().as_str())
+            .map_err(|_| RemotePrefixBootstrapError::InvalidEvent)?
+            .with_timezone(&Utc);
+        Ok((verified, accepted_sha256, outer_fingerprint, received_at))
+    };
+
+    async fn lookup_active_signer_key(
+        tx: &mut Transaction<'_, Postgres>,
+        entry_bytes: &[u8],
+    ) -> Result<[u8; 32], RemotePrefixBootstrapError> {
+        let raw: serde_json::Value = serde_json::from_slice(entry_bytes)
+            .map_err(|_| RemotePrefixBootstrapError::InvalidEvent)?;
+        let actor_did = raw
+            .pointer("/signedRequest/body/actorDid")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(RemotePrefixBootstrapError::InvalidEvent)?;
+        let actor_device_id = raw
+            .pointer("/signedRequest/body/actorDeviceId")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or(RemotePrefixBootstrapError::InvalidEvent)?;
+        let key_id = raw
+            .pointer("/signedRequest/body/keyId")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(RemotePrefixBootstrapError::InvalidEvent)?;
+        let auth_gen = raw
+            .pointer("/signedRequest/body/authGeneration")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or(RemotePrefixBootstrapError::InvalidEvent)?;
+        let key: Option<Vec<u8>> = sqlx::query_scalar(
+            r#"
+            SELECT k.signing_public_key
+              FROM chat.devices d
+              JOIN chat.device_keys k
+                ON k.user_did = d.user_did AND k.device_id = d.device_id
+             WHERE d.user_did = $1
+               AND d.device_id = $2
+               AND k.key_id = $3
+               AND d.status = 'active'
+               AND d.revoked_at IS NULL
+               AND k.revoked_at IS NULL
+               AND d.auth_generation = $4
+               AND k.enrollment_auth_generation <= d.auth_generation
+             FOR SHARE
+            "#,
+        )
+        .bind(actor_did)
+        .bind(actor_device_id)
+        .bind(key_id)
+        .bind(auth_gen)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| RemotePrefixBootstrapError::Database)?;
+        let key = key.ok_or(RemotePrefixBootstrapError::Authority)?;
+        key.try_into()
+            .map_err(|_| RemotePrefixBootstrapError::Authority)
+    }
+
+    // 1. Optional companion `resetRequestEntry` (needed unless already present).
+    if let Some(req_bytes) = reset_request_entry_bytes {
+        let req_key = lookup_active_signer_key(tx, req_bytes).await?;
+        let (req_entry, req_sha256, req_fp, req_received_at) =
+            load_verified_entry(req_bytes, &req_key)?;
+        if req_entry.conversation_id().as_bytes() != conversation_id.as_bytes() {
+            return Err(RemotePrefixBootstrapError::InvalidEvent);
+        }
+        let locked_convo =
+            core::hydrate_locked_conversation_state(tx, conversation_id, req_received_at)
+                .await
+                .map_err(map_hydration_error)?;
+        if req_entry.seq() == locked_convo.head().next_entry_seq() {
+            let entry_id = Uuid::from_bytes(*req_entry.entry_id().as_bytes());
+            let entry_kind = req_entry.kind().type_id();
+            let hydration_auth = HydrationAuthority::from_locked_conversation(&locked_convo)
+                .map_err(|_| RemotePrefixBootstrapError::Authority)?;
+            let plan_witness = HistoricalPlanWitness::new(
+                HistoricalWriteWitness {
+                    purpose: RemotePrefixAdmissionPurpose::General,
+                },
+                entry_id,
+            );
+            let write_witness = HistoricalExecutionWriteAuthority::new(
+                HistoricalWriteWitness {
+                    purpose: RemotePrefixAdmissionPurpose::General,
+                },
+                admission_digest,
+                entry_id,
+                entry_kind,
+                req_sha256,
+                req_fp,
+            );
+            let plan = hydration_auth
+                .plan_historical_reset_request(plan_witness, &locked_convo, req_entry)
+                .map_err(|e| {
+                    tracing::warn!(?e, "remote migration req plan failed");
+                    RemotePrefixBootstrapError::Authority
+                })?;
+            let prepared = hydrate_historical_execution_context(
+                tx,
+                &plan,
+                req_bytes.to_vec(),
+                None,
+                true,
+                Some(canonical_did(new_sequencer_did).to_owned()),
+                prior_sequencer_term,
+                HashMap::new(),
+                write_witness,
+                event_scope,
+            )
+            .await
+            .map_err(|e| {
+                tracing::warn!(?e, "remote migration req hydrate failed");
+                RemotePrefixBootstrapError::Authority
+            })?;
+            apply_conversation_persistence_plan(prepared)
+                .await
+                .map_err(|e| {
+                    tracing::warn!(?e, "remote migration req apply failed");
+                    RemotePrefixBootstrapError::Authority
+                })?;
+        }
+    }
+
+    // 2. Apply `resetActivationEntry` atomically through the clean-graph executor.
+    let act_key = lookup_active_signer_key(tx, reset_activation_entry_bytes).await?;
+    let (act_entry, act_sha256, act_fp, act_received_at) =
+        load_verified_entry(reset_activation_entry_bytes, &act_key)?;
+    if act_entry.conversation_id().as_bytes() != conversation_id.as_bytes() {
+        return Err(RemotePrefixBootstrapError::InvalidEvent);
+    }
+    let group_info_bytes = match act_entry.mutation().projection() {
+        VerifiedMutationProjection::ResetActivation(value) => {
+            checked_artifact_bytes(&value.genesis_group_info())
+                .map_err(|_| RemotePrefixBootstrapError::InvalidEvent)?
+        }
+        _ => return Err(RemotePrefixBootstrapError::InvalidEvent),
+    };
+    let locked_convo =
+        core::hydrate_locked_conversation_state(tx, conversation_id, act_received_at)
+            .await
+            .map_err(map_hydration_error)?;
+    if act_entry.seq() != locked_convo.head().next_entry_seq() {
+        tracing::warn!(
+            act_seq = act_entry.seq(),
+            next_seq = locked_convo.head().next_entry_seq(),
+            "remote migration act seq mismatch"
+        );
+        return Err(RemotePrefixBootstrapError::Conflict);
+    }
+    let mut terminal_packages = Vec::new();
+    for recovery in locked_convo.state().recovery_requests() {
+        if recovery.status() == crate::chat_protocol::state_machine::RecoveryRequestStatus::Open {
+            terminal_packages.push(
+                core::hydrate_locked_reserved_recovery_package(
+                    tx,
+                    locked_convo.head(),
+                    Uuid::from_bytes(*recovery.request_id()),
+                )
+                .await
+                .map_err(|e| {
+                    tracing::warn!(?e, "remote migration recovery package hydrate failed");
+                    RemotePrefixBootstrapError::Authority
+                })?,
+            );
+        }
+    }
+    let entry_id = Uuid::from_bytes(*act_entry.entry_id().as_bytes());
+    let entry_kind = act_entry.kind().type_id();
+    let act_seq = act_entry.seq();
+    let hydration_auth = HydrationAuthority::from_locked_conversation(&locked_convo)
+        .map_err(|_| RemotePrefixBootstrapError::Authority)?;
+    let plan_witness = HistoricalPlanWitness::new(
+        HistoricalWriteWitness {
+            purpose: RemotePrefixAdmissionPurpose::General,
+        },
+        entry_id,
+    );
+    let write_witness = HistoricalExecutionWriteAuthority::new(
+        HistoricalWriteWitness {
+            purpose: RemotePrefixAdmissionPurpose::General,
+        },
+        admission_digest,
+        entry_id,
+        entry_kind,
+        act_sha256,
+        act_fp,
+    );
+    let plan = hydration_auth
+        .plan_historical_reset_activation(
+            plan_witness,
+            &locked_convo,
+            act_entry,
+            &act_key,
+            terminal_packages,
+        )
+        .map_err(|e| {
+            tracing::warn!(?e, "remote migration act plan failed");
+            RemotePrefixBootstrapError::Authority
+        })?;
+    let prepared = hydrate_historical_execution_context(
+        tx,
+        &plan,
+        reset_activation_entry_bytes.to_vec(),
+        Some(group_info_bytes),
+        true,
+        Some(canonical_did(new_sequencer_did).to_owned()),
+        prior_sequencer_term,
+        HashMap::new(),
+        write_witness,
+        event_scope,
+    )
+    .await
+    .map_err(|e| {
+        tracing::warn!(?e, "remote migration act hydrate failed");
+        RemotePrefixBootstrapError::Authority
+    })?;
+    apply_conversation_persistence_plan(prepared)
+        .await
+        .map_err(|e| {
+            tracing::warn!(?e, "remote migration act apply failed");
+            RemotePrefixBootstrapError::Authority
+        })?;
+    delivery::set_entry_sequencer_receipt(tx, conversation_id, act_seq, sequencer_receipt_bytes)
+        .await
+        .map_err(|_| RemotePrefixBootstrapError::Database)?;
+    Ok(())
+}
+
 /// Atomically apply, replay, or quarantine one sealed remote clean prefix under the caller's transaction.
 pub(crate) async fn apply_remote_clean_prefix(
     tx: &mut Transaction<'_, Postgres>,

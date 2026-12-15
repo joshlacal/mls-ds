@@ -730,6 +730,7 @@ impl HydrationAuthority {
                 value.reset_request_id(),
                 RequestBodyBinding::ResetRequest {
                     prior: closed_coordinate(&value.prior())?,
+                    new_sequencer_did: value.new_sequencer_did().cloned(),
                 },
             ),
             VerifiedMutationProjection::LeaveRequest(value) => (
@@ -750,7 +751,7 @@ impl HydrationAuthority {
         };
         if matches!(
             &body_binding,
-            RequestBodyBinding::ResetRequest { prior }
+            RequestBodyBinding::ResetRequest { prior, .. }
                 | RequestBodyBinding::LeaveRequest { prior }
                 if Some(prior) != locked.expected_prior.as_ref()
         ) {

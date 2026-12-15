@@ -723,6 +723,7 @@ pub(crate) struct NewResetRequest {
     pub(crate) prior_group_context_hash: Vec<u8>,
     pub(crate) prior_confirmation_tag: Vec<u8>,
     pub(crate) reason: ResetReason,
+    pub(crate) new_sequencer_did: Option<String>,
     pub(crate) signed_request_bytes: Vec<u8>,
     pub(crate) signing_transcript_bytes: Vec<u8>,
     pub(crate) request_digest: Vec<u8>,
@@ -743,10 +744,11 @@ pub(crate) async fn insert_reset_request(
             prior_state_version, prior_group_id, prior_epoch,
             prior_group_context_hash, prior_confirmation_tag, reason, status,
             signed_request_bytes, signing_transcript_bytes, request_digest,
-            signature, received_at, expires_at, terminal_transition_id, terminal_at
+            signature, received_at, expires_at, terminal_transition_id, terminal_at,
+            new_sequencer_did
         ) VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending',
-            $14, $15, $16, $17, $18, $19, NULL, NULL
+            $14, $15, $16, $17, $18, $19, NULL, NULL, $20
         )
         "#,
     )
@@ -769,6 +771,7 @@ pub(crate) async fn insert_reset_request(
     .bind(&request.signature)
     .bind(request.received_at)
     .bind(request.expires_at)
+    .bind(&request.new_sequencer_did)
     .execute(&mut **transaction)
     .await?;
     Ok(())
@@ -3108,6 +3111,203 @@ pub(crate) async fn cas_conversation_head(
     Ok(())
 }
 
+/// Atomic head + sequencer ownership CAS for P2-5a admin-signed `generation + 1`
+/// sequencer migration. Updates `(current_generation, current_state_version,
+/// next_entry_seq, is_remote, sequencer_ds, sequencer_term)` in a single
+/// `UPDATE` fenced by either exact `sequencer_term = expected_sequencer_term`
+/// (local takeover) or strictly increasing `sequencer_term < successor_sequencer_term`
+/// (remote mirror catch-up).
+#[derive(Clone, Debug)]
+pub(crate) struct SequencerMigrationHeadCas {
+    pub(crate) conversation_id: Uuid,
+    pub(crate) expected_generation: i64,
+    pub(crate) expected_state_version: i64,
+    pub(crate) expected_next_entry_seq: i64,
+    pub(crate) expected_sequencer_term: i64,
+    pub(crate) exact_term_cas: bool,
+    pub(crate) successor_generation: i64,
+    pub(crate) successor_state_version: i64,
+    pub(crate) successor_next_entry_seq: i64,
+    pub(crate) successor_is_remote: bool,
+    pub(crate) successor_sequencer_ds: Option<String>,
+    pub(crate) successor_sequencer_term: i64,
+}
+
+pub(crate) async fn cas_conversation_head_with_sequencer_migration(
+    transaction: &mut Transaction<'_, Postgres>,
+    cas: &SequencerMigrationHeadCas,
+) -> Result<(), TransitionRepositoryError> {
+    let result = sqlx::query(
+        r#"
+        UPDATE chat.conversations
+           SET current_generation = $7,
+               current_state_version = $8,
+               next_entry_seq = $9,
+               is_remote = $10,
+               sequencer_ds = $11,
+               sequencer_term = $12
+         WHERE conversation_id = $1
+           AND current_generation = $2
+           AND current_state_version = $3
+           AND next_entry_seq = $4
+           AND lifecycle = 'active'
+           AND (
+               ($5 AND sequencer_term = $6)
+               OR (NOT $5 AND sequencer_term < $12)
+           )
+        "#,
+    )
+    .bind(cas.conversation_id)
+    .bind(cas.expected_generation)
+    .bind(cas.expected_state_version)
+    .bind(cas.expected_next_entry_seq)
+    .bind(cas.exact_term_cas)
+    .bind(cas.expected_sequencer_term)
+    .bind(cas.successor_generation)
+    .bind(cas.successor_state_version)
+    .bind(cas.successor_next_entry_seq)
+    .bind(cas.successor_is_remote)
+    .bind(&cas.successor_sequencer_ds)
+    .bind(cas.successor_sequencer_term)
+    .execute(&mut **transaction)
+    .await?;
+
+    if result.rows_affected() != 1 {
+        return Err(TransitionRepositoryError::CompareAndSetConflict);
+    }
+    Ok(())
+}
+
+/// Derive pinned 1:1 pair routing for a migrated successor generation (`g + 1`)
+/// so `pair_coordinator_did` pins to `target_sequencer_did` while preserving
+/// both participant home DS DIDs (and keeping `pair_coordinator_did IN
+/// (direct_low_home_ds, direct_high_home_ds)` valid).
+pub(crate) async fn derive_migrated_direct_pair_routing(
+    transaction: &mut Transaction<'_, Postgres>,
+    conversation_id: Uuid,
+    prior_generation: i64,
+    target_sequencer_did: &str,
+    actor_did: &str,
+) -> Result<
+    Option<catbird_server::federation::canonical_relay::PinnedPairRouting>,
+    TransitionRepositoryError,
+> {
+    let pair: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT direct_did_low, direct_did_high \
+           FROM chat.conversations \
+          WHERE conversation_id = $1 AND kind = 'direct'",
+    )
+    .bind(conversation_id)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    let Some((Some(direct_did_low), Some(direct_did_high))) = pair else {
+        return Ok(None);
+    };
+
+    let target = target_sequencer_did
+        .split('#')
+        .next()
+        .unwrap_or(target_sequencer_did)
+        .trim_end_matches('/')
+        .to_owned();
+
+    let prior_pinned: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT direct_low_home_ds, direct_high_home_ds \
+           FROM chat.generations \
+          WHERE conversation_id = $1 AND generation <= $2 \
+          ORDER BY generation DESC \
+          LIMIT 1",
+    )
+    .bind(conversation_id)
+    .bind(prior_generation)
+    .fetch_optional(&mut **transaction)
+    .await?;
+
+    let lookup_participant_home = |raw: Option<String>| -> Option<String> {
+        raw.map(|value| {
+            value
+                .split('#')
+                .next()
+                .unwrap_or(&value)
+                .trim_end_matches('/')
+                .to_owned()
+        })
+        .filter(|value| !value.is_empty())
+    };
+
+    let participant_low: Option<String> = sqlx::query_scalar(
+        "SELECT ds_did FROM chat.participants \
+          WHERE conversation_id = $1 AND user_did = $2 \
+          ORDER BY current_membership DESC, created_at DESC LIMIT 1",
+    )
+    .bind(conversation_id)
+    .bind(&direct_did_low)
+    .fetch_optional(&mut **transaction)
+    .await?
+    .flatten();
+
+    let participant_high: Option<String> = sqlx::query_scalar(
+        "SELECT ds_did FROM chat.participants \
+          WHERE conversation_id = $1 AND user_did = $2 \
+          ORDER BY current_membership DESC, created_at DESC LIMIT 1",
+    )
+    .bind(conversation_id)
+    .bind(&direct_did_high)
+    .fetch_optional(&mut **transaction)
+    .await?
+    .flatten();
+
+    let prior_space_authority: Option<String> = sqlx::query_scalar(
+        "SELECT authority_did FROM chat.conversation_spaces \
+          WHERE conversation_id = $1 AND generation = $2 \
+          LIMIT 1",
+    )
+    .bind(conversation_id)
+    .bind(prior_generation)
+    .fetch_optional(&mut **transaction)
+    .await?;
+
+    let prior_authority = lookup_participant_home(prior_space_authority);
+    let mut low_home = prior_pinned
+        .as_ref()
+        .and_then(|(low, _)| lookup_participant_home(low.clone()))
+        .or_else(|| lookup_participant_home(participant_low))
+        .unwrap_or_else(|| {
+            if actor_did == direct_did_low {
+                target.clone()
+            } else {
+                prior_authority.clone().unwrap_or_else(|| target.clone())
+            }
+        });
+    let mut high_home = prior_pinned
+        .as_ref()
+        .and_then(|(_, high)| lookup_participant_home(high.clone()))
+        .or_else(|| lookup_participant_home(participant_high))
+        .unwrap_or_else(|| {
+            if actor_did == direct_did_high {
+                target.clone()
+            } else {
+                prior_authority.clone().unwrap_or_else(|| target.clone())
+            }
+        });
+
+    if target != low_home && target != high_home {
+        if actor_did == direct_did_low {
+            low_home = target.clone();
+        } else {
+            high_home = target.clone();
+        }
+    }
+
+    Ok(Some(
+        catbird_server::federation::canonical_relay::PinnedPairRouting {
+            coordinator_did: target,
+            direct_low_home_ds: low_home,
+            direct_high_home_ds: high_home,
+        },
+    ))
+}
+
 /// One freshly activated `chat.generations` row (creation or reset successor).
 /// The insert always writes `lifecycle = 'active'` with NULL supersede
 /// provenance; `activated_seq` equals the producing transition's entry seq and
@@ -3124,7 +3324,7 @@ pub(crate) struct NewGeneration {
     pub(crate) current_state_version: i64,
     pub(crate) activated_seq: i64,
     pub(crate) activated_at: DateTime<Utc>,
-    pub(crate) pair_routing: Option<crate::federation::canonical_relay::PinnedPairRouting>,
+    pub(crate) pair_routing: Option<catbird_server::federation::canonical_relay::PinnedPairRouting>,
 }
 
 /// `local_authority_did` is this DS's base DID, the Space authority of a local
@@ -3153,11 +3353,13 @@ pub(crate) async fn insert_generation(
         .await?;
         match inherited {
             Some((Some(coordinator_did), Some(direct_low_home_ds), Some(direct_high_home_ds))) => {
-                Some(crate::federation::canonical_relay::PinnedPairRouting {
-                    coordinator_did,
-                    direct_low_home_ds,
-                    direct_high_home_ds,
-                })
+                Some(
+                    catbird_server::federation::canonical_relay::PinnedPairRouting {
+                        coordinator_did,
+                        direct_low_home_ds,
+                        direct_high_home_ds,
+                    },
+                )
             }
             _ => None,
         }

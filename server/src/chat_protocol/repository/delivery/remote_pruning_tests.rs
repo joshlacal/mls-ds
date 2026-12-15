@@ -742,6 +742,7 @@ async fn remote_group_transport_waits_for_local_acks_as_home() {
         recipient_devices: audience,
         entry: entry.clone(),
         close_authority: None,
+        migration_reset_request_entry: None,
     };
     // Every S2S call passes the home's inbound peer policy.
     sqlx::query(

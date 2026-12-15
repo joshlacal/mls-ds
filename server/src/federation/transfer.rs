@@ -12,13 +12,13 @@ const TRANSFER_MAX_TERM_JUMP_DEFAULT: u64 = 8;
 const TRANSFER_MAX_TERM_JUMP_MAX: u64 = 1_024;
 
 #[derive(Debug, Clone, Copy)]
-struct SequencerFailoverPolicy {
+pub(crate) struct SequencerFailoverPolicy {
     min_failover_stale_secs: u64,
     max_transfer_term_jump: u64,
 }
 
 impl SequencerFailoverPolicy {
-    fn from_env() -> Self {
+    pub(crate) fn from_env() -> Self {
         Self {
             min_failover_stale_secs: parse_u64_env_clamped(
                 FAILOVER_MIN_STALE_SECS_ENV,
@@ -35,7 +35,11 @@ impl SequencerFailoverPolicy {
         }
     }
 
-    fn transfer_term_jump_allowed(&self, current_term: u64, requested_term: u64) -> bool {
+    pub(crate) fn transfer_term_jump_allowed(
+        &self,
+        current_term: u64,
+        requested_term: u64,
+    ) -> bool {
         requested_term > current_term
             && requested_term - current_term <= self.max_transfer_term_jump
     }

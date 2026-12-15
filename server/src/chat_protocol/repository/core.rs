@@ -10033,6 +10033,7 @@ pub(crate) async fn load_reset_request_hydration_rows(
         terminal_transition_id: Option<Uuid>,
         terminal_at: Option<DateTime<Utc>>,
         terminal_revocation_id: Option<Uuid>,
+        new_sequencer_did: Option<String>,
     }
 
     let rows: Vec<ResetRequestHydrationQueryRow> = sqlx::query_as(
@@ -10054,7 +10055,8 @@ pub(crate) async fn load_reset_request_hydration_rows(
             expires_at,
             terminal_transition_id,
             terminal_at,
-            terminal_revocation_id
+            terminal_revocation_id,
+            new_sequencer_did
         FROM chat.reset_requests
         WHERE conversation_id = $1
         "#,
@@ -10082,6 +10084,7 @@ pub(crate) async fn load_reset_request_hydration_rows(
         terminal_transition_id,
         terminal_at,
         terminal_revocation_id,
+        new_sequencer_did,
     } in rows
     {
         let request_id = *reset_request_id.as_bytes();
@@ -10204,6 +10207,13 @@ pub(crate) async fn load_reset_request_hydration_rows(
             ),
         };
 
+        let parsed_new_sequencer_did = match new_sequencer_did {
+            Some(raw) => {
+                Some(BareDid::parse(&raw).map_err(|_| ResetLeaveHydrationError::OutOfDomain)?)
+            }
+            None => None,
+        };
+
         requests.push(ResetRequestHydrationRow {
             request_id,
             requester,
@@ -10211,6 +10221,7 @@ pub(crate) async fn load_reset_request_hydration_rows(
             received_at: reset_leave_timestamp(received_at)?,
             expires_at: reset_leave_timestamp(expires_at)?,
             status,
+            new_sequencer_did: parsed_new_sequencer_did,
             origin,
             terminal,
         });
@@ -11139,6 +11150,9 @@ fn graph_digest_reset(digest: &mut Sha256, value: &ResetRequestHydrationRow) {
         ResetRequestStatus::Expired => 4,
         ResetRequestStatus::Revoked => 5,
     }]);
+    graph_digest_option(digest, value.new_sequencer_did.as_ref(), |digest, did| {
+        graph_digest_frame(digest, did.as_str().as_bytes())
+    });
     graph_digest_request(digest, &value.origin);
     graph_digest_option(digest, value.terminal.as_ref(), graph_digest_terminal);
 }

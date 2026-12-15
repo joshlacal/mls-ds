@@ -3196,6 +3196,8 @@ pub fn sign_reset_activation_for_test(
         actor_device_id,
         actor_key_id,
         actor_seed,
+        None,
+        None,
     )
 }
 
@@ -3219,9 +3221,41 @@ pub fn sign_direct_reset_activation_for_test(
         actor_device_id,
         actor_key_id,
         actor_seed,
+        None,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn sign_reset_activation_with_migration_for_test(
+    conversation_kind: &str,
+    reset_request_id: uuid::Uuid,
+    prior: &serde_json::Value,
+    participants: serde_json::Value,
+    origin_seq: u64,
+    actor_did: &str,
+    actor_device_id: uuid::Uuid,
+    actor_key_id: &str,
+    actor_seed: [u8; 32],
+    new_sequencer_did: Option<&str>,
+    new_sequencer_term: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    sign_reset_activation_for_test_kind(
+        conversation_kind,
+        reset_request_id,
+        prior,
+        participants,
+        origin_seq,
+        actor_did,
+        actor_device_id,
+        actor_key_id,
+        actor_seed,
+        new_sequencer_did,
+        new_sequencer_term,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sign_reset_activation_for_test_kind(
     conversation_kind: &str,
     reset_request_id: uuid::Uuid,
@@ -3232,6 +3266,8 @@ fn sign_reset_activation_for_test_kind(
     actor_device_id: uuid::Uuid,
     actor_key_id: &str,
     actor_seed: [u8; 32],
+    new_sequencer_did: Option<&str>,
+    new_sequencer_term: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use chrono::SecondsFormat;
@@ -3270,7 +3306,7 @@ fn sign_reset_activation_for_test_kind(
     if generation > 1 {
         nonce[0..8].copy_from_slice(&generation.to_be_bytes());
     }
-    let body = json!({
+    let mut body = json!({
         "$type": "blue.catbird.chat.defs#resetActivationBody",
         "signatureDomain": "CATBIRD-CHAT-RESET-ACTIVATE\u{0000}",
         "resetRequestId": reset_request_id,
@@ -3336,6 +3372,12 @@ fn sign_reset_activation_for_test_kind(
         "idempotencyKey": transition_id,
         "signedAt": now.to_rfc3339_opts(SecondsFormat::Millis, true),
     });
+    if let Some(target_did) = new_sequencer_did {
+        body["newSequencerDid"] = json!(target_did);
+    }
+    if let Some(term) = new_sequencer_term {
+        body["newSequencerTerm"] = json!(term);
+    }
     sign_mutation_json_for_test(&body, &signing_key)
 }
 

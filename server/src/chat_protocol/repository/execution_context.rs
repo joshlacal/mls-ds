@@ -2695,6 +2695,23 @@ fn canonical_historical_primary_event_payload(
         )?)),
         PlanKind::Acceptance => Ok(Some(canonical_acceptance_primary_event_payload(plan)?)),
         PlanKind::Commit => Ok(Some(canonical_recovery_primary_event_payload(plan)?)),
+        PlanKind::ResetRequest => {
+            let conversation_id = Uuid::from_bytes(*plan.state().coordinate.conversation_id());
+            let reset_request_id = match plan.effects().authority() {
+                Some(PlanAuthority::Request(evidence)) => Uuid::from_bytes(*evidence.request_id()),
+                _ => return Err(ExecutionContextHydrationError::MissingAuthority),
+            };
+            Ok(Some(super::reset::canonical_reset_requested_event_payload(
+                reset_request_id,
+                conversation_id,
+            )))
+        }
+        PlanKind::ResetActivation => {
+            let conversation_id = Uuid::from_bytes(*plan.state().coordinate.conversation_id());
+            Ok(Some(
+                super::reset::canonical_reset_activation_event_payload(conversation_id),
+            ))
+        }
         _ => Ok(None),
     }
 }

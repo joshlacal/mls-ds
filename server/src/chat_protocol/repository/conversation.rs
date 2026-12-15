@@ -598,6 +598,7 @@ struct PendingResetRow {
     reason: String,
     received_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
+    new_sequencer_did: Option<String>,
 }
 
 #[derive(Debug, FromRow)]
@@ -629,7 +630,7 @@ async fn load_pending_requests(
         r#"
         SELECT reset_request_id, requester_did, requester_device_id, prior_generation,
                prior_state_version, prior_group_id, prior_epoch, prior_group_context_hash,
-               prior_confirmation_tag, reason, received_at, expires_at
+               prior_confirmation_tag, reason, received_at, expires_at, new_sequencer_did
           FROM chat.reset_requests
          WHERE conversation_id = $1 AND status = 'pending'
          ORDER BY reset_request_id
@@ -710,6 +711,11 @@ fn reset_view(
     Ok(catbird_server::blue_catbird::chat::ResetRequestView {
         conversation_id: String::from(conversation_id.to_string()),
         expires_at: canonical_datetime(row.expires_at),
+        new_sequencer_did: row
+            .new_sequencer_did
+            .as_deref()
+            .map(requester_did)
+            .transpose()?,
         prior: checked_prior(
             conversation_id,
             row.prior_generation,
@@ -897,6 +903,7 @@ mod tests {
                         reason: "manualRecovery".to_owned(),
                         received_at: Utc::now(),
                         expires_at: Utc::now(),
+                        new_sequencer_did: None,
                     },
                     conversation_id,
                 )

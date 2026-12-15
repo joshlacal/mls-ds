@@ -275,6 +275,15 @@ pub(crate) async fn refuse_remote_sequencing(
     endpoint: ChatEndpoint,
     admission: &SignedOperationAdmission,
 ) -> Result<(), ChatFailure> {
+    refuse_remote_sequencing_with_self_ds(pool, endpoint, admission, None).await
+}
+
+pub(crate) async fn refuse_remote_sequencing_with_self_ds(
+    pool: &DbPool,
+    endpoint: ChatEndpoint,
+    admission: &SignedOperationAdmission,
+    self_ds_did: Option<&str>,
+) -> Result<(), ChatFailure> {
     let conversation_id =
         if admission.mutation_kind() == transcript::SignedMutationKind::LeafRecoveryCancellation {
             let request_id = admission
@@ -293,11 +302,11 @@ pub(crate) async fn refuse_remote_sequencing(
     let Some(conversation_id) = conversation_id else {
         return Ok(());
     };
-    let (remote, quarantined): (bool, bool) = sqlx::query_as(
+    let (remote_convo, transport_inbox, quarantined): (bool, bool, bool) = sqlx::query_as(
         "SELECT \
              EXISTS(SELECT 1 FROM chat.conversations \
-                    WHERE conversation_id=$1 AND is_remote) \
-             OR EXISTS(SELECT 1 FROM chat.direct_request_transport_inbox \
+                    WHERE conversation_id=$1 AND is_remote), \
+             EXISTS(SELECT 1 FROM chat.direct_request_transport_inbox \
                     WHERE conversation_id=$1), \
              EXISTS(SELECT 1 FROM federation_sync_state \
                     WHERE convo_id=$2 AND status='quarantined')",
@@ -313,7 +322,26 @@ pub(crate) async fn refuse_remote_sequencing(
             ChatProtocolErrorCode::StaleCoordinates,
         ));
     }
-    if remote {
+    if transport_inbox {
+        return Err(ChatFailure::protocol(
+            endpoint,
+            ChatProtocolErrorCode::ProtocolUpgradeRequired,
+        ));
+    }
+    let allows_local_migration_takeover = matches!(
+        (endpoint, admission.mutation_kind()),
+        (
+            ChatEndpoint::RequestReset,
+            transcript::SignedMutationKind::ResetRequest
+        ) | (
+            ChatEndpoint::ActivateReset,
+            transcript::SignedMutationKind::ResetActivation
+        )
+    ) && matches!(
+        (admission.reset_new_sequencer_did(), self_ds_did),
+        (Some(target), Some(self_did)) if crate::identity::dids_equivalent(target, self_did)
+    );
+    if remote_convo && !allows_local_migration_takeover {
         return Err(ChatFailure::protocol(
             endpoint,
             ChatProtocolErrorCode::ProtocolUpgradeRequired,
@@ -417,6 +445,38 @@ pub(crate) async fn try_relay_remote_lifecycle(
             endpoint,
             ChatProtocolErrorCode::StaleCoordinates,
         ));
+    }
+    if let Some(target_ds) = match (endpoint, kind) {
+        (ChatEndpoint::RequestReset, K::ResetRequest)
+        | (ChatEndpoint::ActivateReset, K::ResetActivation) => admission.reset_new_sequencer_did(),
+        _ => None,
+    } {
+        if runtime
+            .self_ds_did()
+            .as_deref()
+            .is_some_and(|self_did| crate::identity::dids_equivalent(self_did, target_ds))
+        {
+            // This DS is the explicit migration target; execute locally rather
+            // than relaying to the dead/previous sequencer.
+            return Ok(None);
+        }
+        let Some(resolver) = runtime.resolver() else {
+            return Ok(None);
+        };
+        let response = crate::federation::group_relay::relay_remote_lifecycle_operation_to_target(
+            pool,
+            resolver,
+            endpoint.nsid(),
+            admission.subject(),
+            admission.device_id(),
+            operation_id,
+            conversation_id,
+            target_ds,
+            signed_request,
+        )
+        .await
+        .map_err(|error| error.into_failure(endpoint))?;
+        return Ok(response.map(json_ok));
     }
     let Some(resolver) = runtime.resolver() else {
         return Ok(None);

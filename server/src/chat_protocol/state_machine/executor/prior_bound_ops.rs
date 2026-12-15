@@ -743,6 +743,7 @@ pub(in crate::chat_protocol::state_machine::executor) fn reset_request_identity_
         && before.bound_coordinate == after.bound_coordinate
         && before.received_at == after.received_at
         && before.expires_at == after.expires_at
+        && before.new_sequencer_did == after.new_sequencer_did
         && before.origin == after.origin
         && before.terminal.is_none()
 }

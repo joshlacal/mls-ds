@@ -275,6 +275,8 @@ pub struct DeliverGroupEntryRequest {
     pub entry: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_authority: Option<super::receipt::TerminalCloseAuthority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_reset_request_entry: Option<Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -874,6 +876,108 @@ pub(crate) async fn relay_remote_lifecycle_operation(
     Ok(Some(response))
 }
 
+/// Relay a P2-5a sequencer migration `requestReset`/`activateReset` directly to
+/// its explicit `newSequencerDid` target DS (bypassing the dead or superseded
+/// previous sequencer). Verifies locally that the conversation exists on this DS
+/// and `actor_did` is an active participant so this DS never acts as an open
+/// SSRF relay.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn relay_remote_lifecycle_operation_to_target(
+    pool: &DbPool,
+    resolver: &super::DsResolver,
+    endpoint: &str,
+    actor_did: &str,
+    actor_device_id: Uuid,
+    operation_id: Uuid,
+    conversation_id: Uuid,
+    target_ds: &str,
+    signed_request_bytes: Vec<u8>,
+) -> Result<Option<Vec<u8>>, GroupRelayError> {
+    let signed_request: Value = serde_json::from_slice(&signed_request_bytes)
+        .map_err(|error| GroupRelayError::Internal(error.to_string()))?;
+    let request_digest: [u8; 32] = Sha256::digest(&signed_request_bytes).into();
+
+    let local_convo: Option<(String, String)> =
+        sqlx::query_as("SELECT kind, lifecycle FROM chat.conversations WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|error| GroupRelayError::Internal(error.to_string()))?;
+
+    if let Some((_kind, lifecycle)) = local_convo {
+        if lifecycle != "active" {
+            return Err(GroupRelayError::Rejected(
+                crate::chat_protocol::error::ChatProtocolErrorCode::StaleCoordinates,
+            ));
+        }
+        let participant_status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM chat.participants \
+              WHERE conversation_id = $1 AND user_did = $2 AND current_membership",
+        )
+        .bind(conversation_id)
+        .bind(actor_did)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| GroupRelayError::Internal(error.to_string()))?;
+        if participant_status.as_deref() != Some("active") {
+            return Err(GroupRelayError::Rejected(
+                crate::chat_protocol::error::ChatProtocolErrorCode::NotMember,
+            ));
+        }
+    } else {
+        let remote_member_active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chat.remote_group_memberships \
+              WHERE conversation_id = $1 AND user_did = $2 AND status = 'active')",
+        )
+        .bind(conversation_id)
+        .bind(actor_did)
+        .fetch_one(pool)
+        .await
+        .map_err(|error| GroupRelayError::Internal(error.to_string()))?;
+        if !remote_member_active {
+            let rows: Vec<TransportOpeningParty> = sqlx::query_as(
+                "SELECT coordinator_did,sender_did,sender_device_id,recipient_did,recipient_device_id,status \
+                   FROM chat.direct_request_transport_inbox WHERE conversation_id=$1 ORDER BY delivery_id",
+            )
+            .bind(conversation_id)
+            .fetch_all(pool)
+            .await
+            .map_err(|error| GroupRelayError::Internal(error.to_string()))?;
+            if direct_sequence_target(&rows, actor_did, actor_device_id)?.is_none() {
+                return Err(GroupRelayError::Rejected(
+                    crate::chat_protocol::error::ChatProtocolErrorCode::ConversationNotFound,
+                ));
+            }
+        }
+    }
+
+    let response = relay_remote_signed_operation(
+        resolver,
+        target_ds,
+        endpoint,
+        actor_did,
+        actor_device_id,
+        conversation_id,
+        signed_request.clone(),
+        signed_request_bytes,
+    )
+    .await?;
+    retain_remote_lifecycle_result(
+        pool,
+        endpoint,
+        actor_did,
+        actor_device_id,
+        operation_id,
+        conversation_id,
+        target_ds,
+        &signed_request,
+        &request_digest,
+        &response,
+    )
+    .await?;
+    Ok(Some(response))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn retain_remote_lifecycle_result(
     pool: &DbPool,
@@ -1114,14 +1218,13 @@ async fn relay_remote_signed_operation(
         signed_request_bytes: Some(STANDARD.encode(signed_request_bytes)),
     };
     let secret = secret.as_deref().map(str::as_bytes).unwrap_or(&[]);
-    relay_group_mutation_bytes_to_sequencer(
-        &destination,
-        &crate::identity::service_did(),
-        sequencer,
-        secret,
-        &request,
-    )
-    .await
+    let caller_did = if resolver.self_did().is_empty() {
+        crate::identity::service_did()
+    } else {
+        resolver.self_did().to_owned()
+    };
+    relay_group_mutation_bytes_to_sequencer(&destination, &caller_did, sequencer, secret, &request)
+        .await
 }
 
 async fn remote_sequence_target(
@@ -1572,6 +1675,43 @@ async fn sequence_relayed_lifecycle(
             )
         }
     };
+    let is_local_migration = matches!(
+        endpoint,
+        crate::chat_protocol::error::ChatEndpoint::RequestReset
+            | crate::chat_protocol::error::ChatEndpoint::ActivateReset
+    ) && canonical
+        .reset_new_sequencer_did()
+        .is_some_and(|target| crate::identity::dids_equivalent(target.as_str(), &state.self_did));
+    if is_local_migration {
+        let device_staged: bool = match sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chat.devices WHERE user_did=$1 AND device_id=$2)",
+        )
+        .bind(&request.actor_did)
+        .bind(request.actor_device_id)
+        .fetch_one(&state.pool)
+        .await
+        {
+            Ok(staged) => staged,
+            Err(error) => {
+                return s2s_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "InternalServerError",
+                    error.to_string(),
+                )
+            }
+        };
+        if !device_staged {
+            let routes = std::collections::BTreeMap::from([(
+                request.actor_did.clone(),
+                Some(caller_ds.to_owned()),
+            )]);
+            if let Err(error) =
+                membership::stage_remote_group_participants(&state.pool, &routes).await
+            {
+                return membership::RelayFailure::federation(error).into_response();
+            }
+        }
+    }
     if endpoint == crate::chat_protocol::error::ChatEndpoint::RequestLeafRecovery
         && canonical.kind()
             == crate::chat_protocol::transcript::SignedMutationKind::LeafRecoveryRequest
@@ -1719,22 +1859,75 @@ async fn sequence_relayed_lifecycle(
             )
         }
     };
-    let Some((kind, false, sequencer)) = conversation else {
+    let Some((kind, is_remote, sequencer)) = conversation else {
         return s2s_err(
             StatusCode::NOT_FOUND,
             "ConversationNotFound",
             "conversation is not sequenced here",
         );
     };
-    if sequencer
-        .as_deref()
-        .is_some_and(|did| !crate::identity::dids_equivalent(did, &state.self_did))
-    {
-        return s2s_err(
-            StatusCode::FORBIDDEN,
-            "NotAuthorized",
-            "conversation names another sequencer",
-        );
+    if is_local_migration {
+        let (transport_inbox, quarantined): (bool, bool) = match sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM chat.direct_request_transport_inbox WHERE conversation_id=$1), \
+                    EXISTS(SELECT 1 FROM federation_sync_state WHERE convo_id=$2 AND status='quarantined')",
+        )
+        .bind(request.conversation_id)
+        .bind(request.conversation_id.to_string())
+        .fetch_one(&state.pool)
+        .await
+        {
+            Ok(row) => row,
+            Err(error) => {
+                return s2s_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "InternalServerError",
+                    error.to_string(),
+                )
+            }
+        };
+        if quarantined {
+            return s2s_err(
+                StatusCode::BAD_REQUEST,
+                "StaleCoordinates",
+                "conversation mirror is quarantined",
+            );
+        }
+        if transport_inbox {
+            return s2s_err(
+                StatusCode::BAD_REQUEST,
+                "ProtocolUpgradeRequired",
+                "conversation exists only in transport inbox",
+            );
+        }
+        if !is_remote
+            || sequencer
+                .as_deref()
+                .is_none_or(|did| crate::identity::dids_equivalent(did, &state.self_did))
+        {
+            return s2s_err(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "migration target is already the local sequencer",
+            );
+        }
+    } else {
+        if is_remote {
+            return s2s_err(
+                StatusCode::NOT_FOUND,
+                "ConversationNotFound",
+                "conversation is not sequenced here",
+            );
+        }
+        if sequencer
+            .as_deref()
+            .is_some_and(|did| !crate::identity::dids_equivalent(did, &state.self_did))
+        {
+            return s2s_err(
+                StatusCode::FORBIDDEN,
+                "NotAuthorized",
+                "conversation names another sequencer",
+            );
+        }
     }
     let participant: Option<(Option<String>,)> = match sqlx::query_as(
         "SELECT ds_did FROM chat.participants \
@@ -1771,6 +1964,64 @@ async fn sequence_relayed_lifecycle(
                 "NotAuthorized",
                 "caller is not the member's recorded home",
             );
+        }
+        None
+    } else if kind == "direct" && is_local_migration {
+        let caller_matches_recorded = participant_home
+            .as_deref()
+            .is_some_and(|home| crate::identity::dids_equivalent(home, caller_ds));
+        if !caller_matches_recorded {
+            let pinned_or_resolved = match super::canonical_relay::pinned_direct_home_ds(
+                &state.pool,
+                request.conversation_id,
+                None,
+                &request.actor_did,
+            )
+            .await
+            {
+                Ok(Some(home)) => home,
+                Ok(None) => {
+                    let resolver = super::resolver::DsResolver::new(
+                        state.pool.clone(),
+                        super::resolver::build_resolver_http_client(),
+                        state.self_did.clone(),
+                        crate::identity::self_endpoint(),
+                        None,
+                        300,
+                    );
+                    match resolver.resolve_authoritative_ds(&request.actor_did).await {
+                        Ok(home) => home.did,
+                        Err(error) if error.is_retryable() => {
+                            return s2s_err(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "ServiceUnavailable",
+                                error.to_string(),
+                            )
+                        }
+                        Err(error) => {
+                            return s2s_err(
+                                StatusCode::FORBIDDEN,
+                                "NotAuthorized",
+                                error.to_string(),
+                            )
+                        }
+                    }
+                }
+                Err(error) => {
+                    return s2s_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "InternalServerError",
+                        error.to_string(),
+                    )
+                }
+            };
+            if !crate::identity::dids_equivalent(&pinned_or_resolved, caller_ds) {
+                return s2s_err(
+                    StatusCode::FORBIDDEN,
+                    "NotAuthorized",
+                    "caller is not the participant's authoritative home",
+                );
+            }
         }
         None
     } else if kind == "direct" {
@@ -3045,6 +3296,26 @@ async fn handle_deliver_group_entry(
         }
     }
 
+    let is_reset_activation_migration = (entry_type
+        == Some("blue.catbird.chat.defs#resetActivationEntry")
+        || body_type == Some("blue.catbird.chat.defs#resetActivationBody"))
+        && req
+            .entry
+            .pointer("/signedRequest/body/newSequencerDid")
+            .and_then(Value::as_str)
+            .is_some();
+    if is_reset_activation_migration {
+        return Box::pin(verify_and_apply_remote_sequencer_migration(
+            &state,
+            &sequencer_ds,
+            &req,
+            &entry_bytes,
+            seq,
+            entry_id,
+        ))
+        .await;
+    }
+
     let membership_entry = matches!(
         body_type,
         Some("blue.catbird.chat.defs#creationBody")
@@ -3408,6 +3679,794 @@ async fn verify_account_deletion(
     let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&key_bytes)
         .map_err(|error| forbidden(error.to_string()))?;
     authority.verify(&key, &deletion).map_err(forbidden)
+}
+
+/// Verify and atomically ingest an admin-signed P2-5a `generation + 1`
+/// sequencer migration (`resetActivationEntry` carrying `newSequencerDid` +
+/// `newSequencerTerm` and a `sequencerReceipt` signed by `sender_ds`).
+///
+/// Fails closed with ZERO database mutation if ANY of the following fail:
+/// 1. Full `decode_and_verify_control_entry` + Ed25519 signature verification
+///    against `actorDid`'s registered active device key.
+/// 2. `actorDid` is an active admin (for groups) or active participant (for
+///    1:1 direct) in this DS's local `chat.participants`.
+/// 3. `body.newSequencerDid == Some(sender_ds)`, `body.newSequencerTerm >
+///    local_sequencer_term` within `SequencerFailoverPolicy`,
+///    `body.prior.generation == local_generation`, and
+///    `body.successor.generation == local_generation + 1`.
+/// 4. `entry.sequencerReceipt` verifies under `sender_ds`'s DID-doc
+///    `#mls-receipt-N` verifying key (`I13`).
+async fn verify_and_apply_remote_sequencer_migration(
+    state: &GroupRelayState,
+    sender_ds: &str,
+    req: &DeliverGroupEntryRequest,
+    entry_bytes: &[u8],
+    seq: i64,
+    entry_id: Uuid,
+) -> Response {
+    use sqlx::Acquire as _;
+
+    let storage = |error: sqlx::Error| {
+        s2s_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalServerError",
+            error.to_string(),
+        )
+    };
+    let sender_canonical = crate::identity::canonical_did(sender_ds).to_owned();
+
+    // Extract required fields from the outer entry before any DB writes.
+    let Some(body_new_seq_did) = req
+        .entry
+        .pointer("/signedRequest/body/newSequencerDid")
+        .and_then(Value::as_str)
+    else {
+        return s2s_err(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "migration entry missing newSequencerDid",
+        );
+    };
+    let Some(new_term_u64) = req
+        .entry
+        .pointer("/signedRequest/body/newSequencerTerm")
+        .and_then(Value::as_u64)
+        .filter(|term| *term >= 1)
+    else {
+        return s2s_err(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "migration entry missing valid newSequencerTerm",
+        );
+    };
+    let Ok(new_term_i64) = i64::try_from(new_term_u64) else {
+        return s2s_err(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "newSequencerTerm out of range",
+        );
+    };
+    let Some(actor_did) = req
+        .entry
+        .pointer("/signedRequest/body/actorDid")
+        .and_then(Value::as_str)
+    else {
+        return s2s_err(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "missing actorDid",
+        );
+    };
+    let Some(actor_device_id) = req
+        .entry
+        .pointer("/signedRequest/body/actorDeviceId")
+        .and_then(Value::as_str)
+        .and_then(|value| Uuid::parse_str(value).ok())
+    else {
+        return s2s_err(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "invalid actorDeviceId",
+        );
+    };
+    let Some(key_id) = req
+        .entry
+        .pointer("/signedRequest/body/keyId")
+        .and_then(Value::as_str)
+    else {
+        return s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", "missing keyId");
+    };
+    let Some(auth_generation) = req
+        .entry
+        .pointer("/signedRequest/body/authGeneration")
+        .and_then(Value::as_i64)
+        .filter(|value| *value >= 1)
+    else {
+        return s2s_err(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "invalid authGeneration",
+        );
+    };
+    let Some(conversation_kind) = req
+        .entry
+        .pointer("/signedRequest/body/conversationKind")
+        .and_then(Value::as_str)
+    else {
+        return s2s_err(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "missing conversationKind",
+        );
+    };
+    let Some(prior_gen) = req
+        .entry
+        .pointer("/signedRequest/body/prior/generation")
+        .and_then(Value::as_i64)
+    else {
+        return s2s_err(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "missing prior.generation",
+        );
+    };
+    let Some(successor_coord) = req.entry.pointer("/signedRequest/body/successor") else {
+        return s2s_err(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "missing successor coordinates",
+        );
+    };
+    let Some(successor_gen) = successor_coord.get("generation").and_then(Value::as_i64) else {
+        return s2s_err(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "missing successor.generation",
+        );
+    };
+
+    // Inspect local conversation head (read-only precheck).
+    let head_row: Option<(String, String, bool, Option<String>, i64, i64, bool)> =
+        match sqlx::query_as(
+            "SELECT c.kind, c.lifecycle, c.is_remote, c.sequencer_ds, c.sequencer_term, \
+                    c.current_generation, \
+                    EXISTS(SELECT 1 FROM federation_sync_state \
+                            WHERE convo_id = $2 AND status = 'quarantined') \
+               FROM chat.conversations c \
+              WHERE c.conversation_id = $1",
+        )
+        .bind(req.conversation_id)
+        .bind(req.conversation_id.to_string())
+        .fetch_optional(&state.pool)
+        .await
+        {
+            Ok(row) => row,
+            Err(error) => return storage(error),
+        };
+
+    let Some((
+        local_kind,
+        local_lifecycle,
+        local_is_remote,
+        local_sequencer_ds,
+        local_sequencer_term,
+        local_generation,
+        quarantined,
+    )) = head_row
+    else {
+        return s2s_err(
+            StatusCode::CONFLICT,
+            super::errors::PREDECESSOR_MISSING_ERROR,
+            "conversation mirror is not provisioned",
+        );
+    };
+    if quarantined {
+        return s2s_err(
+            StatusCode::BAD_REQUEST,
+            "StaleCoordinates",
+            "conversation mirror is quarantined",
+        );
+    }
+    if local_lifecycle != "active" {
+        return s2s_err(
+            StatusCode::FORBIDDEN,
+            "NotAuthorized",
+            "conversation is not active",
+        );
+    }
+
+    // Idempotent redelivery check: if this DS already ingested this exact
+    // migration entry from `sender_ds` at `new_term_i64`, succeed cleanly.
+    if local_is_remote
+        && local_sequencer_ds
+            .as_deref()
+            .is_some_and(|ds| crate::identity::dids_equivalent(ds, &sender_canonical))
+        && local_sequencer_term == new_term_i64
+    {
+        let already_stored: Result<bool, sqlx::Error> = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chat.direct_request_transport_entries \
+                            WHERE conversation_id = $1 AND seq = $2 AND entry_id = $3 AND entry_bytes = $4) \
+                 OR EXISTS(SELECT 1 FROM chat.entries \
+                            WHERE conversation_id = $1 AND seq = $2 AND entry_id = $3)",
+        )
+        .bind(req.conversation_id)
+        .bind(seq)
+        .bind(entry_id)
+        .bind(entry_bytes)
+        .fetch_one(&state.pool)
+        .await;
+        match already_stored {
+            Ok(true) => {
+                return (StatusCode::OK, Json(json!({ "accepted": true }))).into_response();
+            }
+            Ok(false) => {}
+            Err(error) => return storage(error),
+        }
+    }
+
+    // Check 3: exact target, strictly increasing term within policy, and generation + 1.
+    if !crate::identity::dids_equivalent(body_new_seq_did, &sender_canonical) {
+        return s2s_err(
+            StatusCode::FORBIDDEN,
+            "NotAuthorized",
+            "newSequencerDid does not match authenticated sender DS",
+        );
+    }
+    let Ok(local_term_u64) = u64::try_from(local_sequencer_term) else {
+        return s2s_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalServerError",
+            "negative local sequencer_term",
+        );
+    };
+    if new_term_u64 <= local_term_u64 {
+        return s2s_err(
+            StatusCode::CONFLICT,
+            "StaleCoordinates",
+            "migration newSequencerTerm is stale",
+        );
+    }
+    let failover_policy = super::transfer::SequencerFailoverPolicy::from_env();
+    if !failover_policy.transfer_term_jump_allowed(local_term_u64, new_term_u64) {
+        return s2s_err(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "migration newSequencerTerm exceeds allowed failover term jump",
+        );
+    }
+    if conversation_kind != local_kind
+        || prior_gen != local_generation
+        || successor_gen != local_generation.saturating_add(1)
+        || req.generation != successor_gen
+        || successor_coord.get("stateVersion").and_then(Value::as_i64) != Some(0)
+        || successor_coord.get("epoch").and_then(Value::as_i64) != Some(0)
+        || successor_coord.get("lifecycle").and_then(Value::as_str) != Some("active")
+    {
+        return s2s_err(
+            StatusCode::BAD_REQUEST,
+            "StaleCoordinates",
+            "migration generation or conversation coordinates do not advance strictly by +1",
+        );
+    }
+
+    // Check 2: actorDid must be an active admin (groups) or active participant (direct)
+    // in this DS's local `chat.participants`.
+    let participant: Option<(String, String)> = match sqlx::query_as(
+        "SELECT status, role FROM chat.participants \
+          WHERE conversation_id = $1 AND user_did = $2 AND current_membership",
+    )
+    .bind(req.conversation_id)
+    .bind(actor_did)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(row) => row,
+        Err(error) => return storage(error),
+    };
+    match participant {
+        Some((status, role))
+            if status == "active" && (local_kind != "group" || role == "admin") => {}
+        _ => {
+            return s2s_err(
+                StatusCode::FORBIDDEN,
+                "NotAuthorized",
+                "migration actor is not an authorized active admin/participant",
+            );
+        }
+    }
+
+    // Check 1: Full `decode_and_verify_control_entry` + Ed25519 signature verification
+    // against `actorDid`'s registered active device key.
+    let mut actor_entry_value = req.entry.clone();
+    let Some(actor_entry_obj) = actor_entry_value.as_object_mut() else {
+        return s2s_err(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "entry is not a JSON object",
+        );
+    };
+    let receipt_value = match actor_entry_obj.remove("sequencerReceipt") {
+        Some(value) => value,
+        None => {
+            return s2s_err(
+                StatusCode::FORBIDDEN,
+                "InvalidSignature",
+                "migration resetActivationEntry lacks sequencerReceipt",
+            );
+        }
+    };
+    let actor_entry_bytes = match serde_json::to_vec(&actor_entry_value) {
+        Ok(bytes) => bytes,
+        Err(error) => return s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", error.to_string()),
+    };
+
+    let local_device_key: Option<Vec<u8>> = match sqlx::query_scalar(
+        "SELECT k.signing_public_key \
+           FROM chat.devices d \
+           JOIN chat.device_keys k \
+             ON k.user_did = d.user_did AND k.device_id = d.device_id \
+          WHERE d.user_did = $1 \
+            AND d.device_id = $2 \
+            AND k.key_id = $3 \
+            AND d.status = 'active' \
+            AND d.revoked_at IS NULL \
+            AND k.revoked_at IS NULL \
+            AND d.auth_generation = $4 \
+            AND k.enrollment_auth_generation <= d.auth_generation",
+    )
+    .bind(actor_did)
+    .bind(actor_device_id)
+    .bind(key_id)
+    .bind(auth_generation)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(row) => row,
+        Err(error) => return storage(error),
+    };
+    let signing_public_key = match local_device_key {
+        Some(key) => key,
+        None => {
+            match membership::active_device_key(&state.pool, actor_did, actor_device_id, key_id)
+                .await
+            {
+                Ok((key, resolved_gen)) if resolved_gen == auth_generation => key,
+                Ok(_) => {
+                    return s2s_err(
+                        StatusCode::FORBIDDEN,
+                        "InvalidSignature",
+                        "migration actor device authGeneration mismatch",
+                    );
+                }
+                Err(error) if error.is_retryable() => {
+                    return s2s_err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "ServiceUnavailable",
+                        error.to_string(),
+                    );
+                }
+                Err(error) => {
+                    return s2s_err(StatusCode::FORBIDDEN, "InvalidSignature", error.to_string());
+                }
+            }
+        }
+    };
+    let verified_entry = match crate::chat_protocol::transcript::decode_and_verify_control_entry(
+        &actor_entry_bytes,
+        &signing_public_key,
+    ) {
+        Ok(entry) => entry,
+        Err(error) => {
+            return s2s_err(
+                StatusCode::FORBIDDEN,
+                "InvalidSignature",
+                format!("migration resetActivationEntry verification failed: {error}"),
+            );
+        }
+    };
+    if verified_entry.kind() != crate::chat_protocol::transcript::ControlEntryKind::ResetActivation
+        || verified_entry.conversation_id().as_bytes() != req.conversation_id.as_bytes()
+        || verified_entry.entry_id().as_bytes() != entry_id.as_bytes()
+        || u64::try_from(seq).ok() != Some(verified_entry.seq())
+    {
+        return s2s_err(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "migration entry header does not match verified signed body",
+        );
+    }
+    match verified_entry.mutation().projection() {
+        crate::chat_protocol::transcript::VerifiedMutationProjection::ResetActivation(act) => {
+            if act.new_sequencer_did().is_none_or(|did| {
+                !crate::identity::dids_equivalent(did.as_str(), &sender_canonical)
+            }) || act.new_sequencer_term() != Some(new_term_u64)
+            {
+                return s2s_err(
+                    StatusCode::FORBIDDEN,
+                    "NotAuthorized",
+                    "verified migration body target/term mismatch",
+                );
+            }
+        }
+        _ => {
+            return s2s_err(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "migration entry is not a resetActivationEntry",
+            );
+        }
+    }
+
+    // Check 4: Verify `sequencerReceipt` under `sender_ds`'s own DID-doc `#mls-receipt-N` key (I13).
+    let Some(receipt_kid) = receipt_value.get("kid").and_then(Value::as_str) else {
+        return s2s_err(
+            StatusCode::FORBIDDEN,
+            "InvalidSignature",
+            "migration sequencerReceipt missing kid",
+        );
+    };
+    let resolver = super::resolver::DsResolver::new(
+        state.pool.clone(),
+        super::resolver::build_resolver_http_client(),
+        state.self_did.clone(),
+        crate::identity::self_endpoint(),
+        None,
+        300,
+    );
+    let receipt_key_bytes = match resolver
+        .resolve_i13_receipt_key(&sender_canonical, receipt_kid)
+        .await
+    {
+        Ok(bytes) => bytes,
+        Err(error) if error.is_retryable() => {
+            return s2s_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ServiceUnavailable",
+                error.to_string(),
+            );
+        }
+        Err(error) => {
+            return s2s_err(StatusCode::FORBIDDEN, "InvalidSignature", error.to_string());
+        }
+    };
+    let receipt_verifying_key = match p256::ecdsa::VerifyingKey::from_sec1_bytes(&receipt_key_bytes)
+    {
+        Ok(key) => key,
+        Err(error) => {
+            return s2s_err(
+                StatusCode::FORBIDDEN,
+                "InvalidSignature",
+                format!("invalid I13 receipt key: {error}"),
+            );
+        }
+    };
+    let receipt_input = match super::receipt::I13ControlReceiptInput::from_fields(
+        verified_entry.conversation_id().as_str(),
+        verified_entry.entry_id().as_str(),
+        verified_entry.seq(),
+        verified_entry.received_at().as_str(),
+        verified_entry.mutation().actor_did().as_str(),
+        verified_entry.mutation().actor_device_id().as_str(),
+        *verified_entry.mutation().request_digest(),
+    ) {
+        Ok(input) => input,
+        Err(error) => {
+            return s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", error);
+        }
+    };
+    if let Err(error) = super::receipt::verify_control_receipt(
+        &receipt_value,
+        &receipt_verifying_key,
+        &sender_canonical,
+        &receipt_input,
+        successor_coord,
+    ) {
+        return s2s_err(
+            StatusCode::FORBIDDEN,
+            "InvalidSignature",
+            format!("migration I13 receipt verification failed: {error}"),
+        );
+    }
+
+    let sequencer_receipt_bytes = match serde_json::to_vec(&receipt_value) {
+        Ok(bytes) => bytes,
+        Err(error) => return s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", error.to_string()),
+    };
+    let stripped_req_entry_bytes: Option<Vec<u8>> = req
+        .migration_reset_request_entry
+        .as_ref()
+        .and_then(|value| {
+            let mut stripped = value.clone();
+            if let Some(obj) = stripped.as_object_mut() {
+                obj.remove("sequencerReceipt");
+            }
+            serde_json::to_vec(&stripped).ok()
+        });
+
+    let now = crate::sim_hooks::current_utc();
+    let last_digest_hex = hex::encode(Sha256::digest(entry_bytes));
+
+    // All 4 security checks passed: atomically update the local mirror.
+    let persist = async {
+        let mut tx = state.pool.begin().await?;
+        crate::chat_protocol::repository::close_terminal::lock_remote_close(
+            &mut tx,
+            req.conversation_id,
+        )
+        .await?;
+
+        // Acquire the conversation event scope BEFORE locking `chat.conversations`
+        // to preserve canonical principal -> device -> head lock order.
+        let mut seed_principals = vec![actor_did.to_owned()];
+        let mut seed_devices = vec![
+            crate::chat_protocol::repository::prelude::CanonicalDeviceIdentity::new(
+                actor_did,
+                actor_device_id,
+            ),
+        ];
+        if let Some(req_val) = req.migration_reset_request_entry.as_ref() {
+            if let (Some(req_did), Some(req_dev)) = (
+                req_val
+                    .pointer("/signedRequest/body/actorDid")
+                    .and_then(Value::as_str),
+                req_val
+                    .pointer("/signedRequest/body/actorDeviceId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| Uuid::parse_str(s).ok()),
+            ) {
+                seed_principals.push(req_did.to_owned());
+                seed_devices.push(
+                    crate::chat_protocol::repository::prelude::CanonicalDeviceIdentity::new(
+                        req_did, req_dev,
+                    ),
+                );
+            }
+        }
+        for (did, dev) in &req.recipient_devices {
+            seed_principals.push(did.clone());
+            seed_devices.push(
+                crate::chat_protocol::repository::prelude::CanonicalDeviceIdentity::new(
+                    did.clone(),
+                    *dev,
+                ),
+            );
+        }
+        let seed_scope = crate::chat_protocol::repository::prelude::CanonicalLockScope::new(
+            seed_principals,
+            seed_devices,
+        )
+        .map_err(|_| sqlx::Error::Protocol("migration lock scope non-canonical".into()))?;
+        let discovered_scope =
+            crate::chat_protocol::repository::prelude::discover_conversation_event_lock_scope(
+                &mut tx,
+                req.conversation_id,
+                &seed_scope,
+                &[],
+                false,
+            )
+            .await
+            .map_err(|e| sqlx::Error::Protocol(format!("migration scope discovery failed: {e:?}")))?;
+        let event_scope =
+            crate::chat_protocol::repository::prelude::lock_conversation_event_scope(
+                &mut tx,
+                &discovered_scope,
+            )
+            .await
+            .map_err(|e| sqlx::Error::Protocol(format!("migration scope lock failed: {e:?}")))?;
+
+        let locked_head: Option<(String, bool, Option<String>, i64, i64)> = sqlx::query_as(
+            "SELECT lifecycle, is_remote, sequencer_ds, sequencer_term, current_generation \
+               FROM chat.conversations \
+              WHERE conversation_id = $1 \
+              FOR UPDATE",
+        )
+        .bind(req.conversation_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((
+            locked_lifecycle,
+            locked_is_remote,
+            locked_seq_ds,
+            locked_seq_term,
+            locked_gen,
+        )) = locked_head
+        else {
+            return Err(sqlx::Error::Protocol("conversation vanished".into()));
+        };
+        if locked_lifecycle != "active" {
+            return Err(sqlx::Error::Protocol("conversation not active".into()));
+        }
+        if locked_is_remote
+            && locked_seq_ds
+                .as_deref()
+                .is_some_and(|ds| crate::identity::dids_equivalent(ds, &sender_canonical))
+            && locked_seq_term == new_term_i64
+        {
+            tx.commit().await?;
+            return Ok(());
+        }
+        if locked_seq_term >= new_term_i64 || locked_gen != prior_gen {
+            return Err(sqlx::Error::Protocol("stale migration term or generation".into()));
+        }
+
+        // Path 1: Try full clean-graph advancement inside a savepoint so
+        // `current_generation`, `chat.generations`, `chat.entries`, and
+        // `chat.transitions` advance atomically to `g + 1`.
+        let mut clean_graph_advanced = false;
+        {
+            let mut sp = tx.begin().await?;
+            match crate::chat_protocol::repository::remote_prefix::apply_remote_migrated_reset_clean_graph(
+                &mut sp,
+                req.conversation_id,
+                &sender_canonical,
+                locked_seq_term,
+                stripped_req_entry_bytes.as_deref(),
+                &actor_entry_bytes,
+                &sequencer_receipt_bytes,
+                &event_scope,
+            )
+            .await
+            {
+                Ok(()) => {
+                    sp.commit().await?;
+                    clean_graph_advanced = true;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        conversation_id = %crate::crypto::redact_for_log(&req.conversation_id.to_string()),
+                        ?err,
+                        "remote migration clean-graph apply fell back to transport mirror update"
+                    );
+                    sp.rollback().await?;
+                }
+            }
+        }
+
+        // Path 2 fallback: if the local clean graph was behind `prior` or lacked
+        // the companion `resetRequestEntry`, atomically flip sequencer ownership
+        // (`is_remote`, `sequencer_ds`, `sequencer_term`) while preserving DB FK
+        // invariants, and persist the verified `resetActivationEntry` in transport
+        // storage + `federation_sync_state`.
+        if !clean_graph_advanced {
+            let updated = sqlx::query(
+                "UPDATE chat.conversations \
+                    SET is_remote = TRUE, \
+                        sequencer_ds = $2, \
+                        sequencer_term = $3 \
+                  WHERE conversation_id = $1 \
+                    AND lifecycle = 'active' \
+                    AND sequencer_term < $3",
+            )
+            .bind(req.conversation_id)
+            .bind(&sender_canonical)
+            .bind(new_term_i64)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if updated != 1 {
+                return Err(sqlx::Error::Protocol(
+                    "migration fallback conversation head CAS conflict".into(),
+                ));
+            }
+        }
+
+        // Update remote-group membership index pointer to the new sequencer.
+        sqlx::query(
+            "UPDATE chat.remote_group_memberships \
+                SET sequencer_did = $2, updated_at = $3 \
+              WHERE conversation_id = $1",
+        )
+        .bind(req.conversation_id)
+        .bind(&sender_canonical)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        // Upsert healthy `federation_sync_state` for the new sequencer.
+        sqlx::query(
+            "INSERT INTO federation_sync_state \
+                (convo_id, sequencer_ds_did, sequencer_term, last_seq, last_epoch, \
+                 last_digest, last_reconciled_at, drift_count, updated_at, status) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $7, 'healthy') \
+             ON CONFLICT (convo_id, sequencer_ds_did) DO UPDATE SET \
+                sequencer_term = EXCLUDED.sequencer_term, \
+                last_seq = EXCLUDED.last_seq, \
+                last_epoch = EXCLUDED.last_epoch, \
+                last_digest = EXCLUDED.last_digest, \
+                last_reconciled_at = EXCLUDED.last_reconciled_at, \
+                updated_at = EXCLUDED.updated_at \
+             WHERE federation_sync_state.status = 'healthy'",
+        )
+        .bind(req.conversation_id.to_string())
+        .bind(&sender_canonical)
+        .bind(new_term_i64)
+        .bind(seq)
+        .bind(successor_gen)
+        .bind(&last_digest_hex)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        // Persist the receipted `resetActivationEntry` into replicated transport
+        // storage + recipient grants so local members immediately observe it via
+        // `getEntries` whether Path 1 or Path 2 ran.
+        use crate::chat_protocol::repository::delivery::{
+            insert_transport_entry, TransportEntryInsert,
+        };
+        let inserted = match insert_transport_entry(
+            &mut tx,
+            req.conversation_id,
+            seq,
+            entry_id,
+            entry_bytes,
+            now,
+        )
+        .await?
+        {
+            TransportEntryInsert::Inserted => true,
+            TransportEntryInsert::Duplicate => false,
+            TransportEntryInsert::Conflict => {
+                return Err(sqlx::Error::Protocol(
+                    "conflicting replicated migration entry".into(),
+                ));
+            }
+        };
+        if inserted {
+            let (dids, devices): (Vec<_>, Vec<_>) = req.recipient_devices.iter().cloned().unzip();
+            sqlx::query(
+                "INSERT INTO chat.group_transport_entry_recipients (conversation_id, seq, user_did, device_id) \
+                 SELECT DISTINCT $1, $2, d.user_did, d.device_id \
+                   FROM unnest($3::text[], $4::uuid[]) AS r(user_did, device_id) \
+                   JOIN chat.devices d USING (user_did, device_id) \
+                  WHERE d.status = 'active' AND d.revoked_at IS NULL \
+                    AND (EXISTS(SELECT 1 FROM chat.participants p \
+                              WHERE p.conversation_id = $1 AND p.user_did = d.user_did \
+                                AND p.current_membership AND p.status IN ('pending', 'active')) \
+                         OR EXISTS(SELECT 1 FROM chat.remote_group_memberships rm \
+                              WHERE rm.conversation_id = $1 AND rm.user_did = d.user_did \
+                                AND rm.status IN ('pending', 'active'))) \
+                    AND NOT EXISTS(SELECT 1 FROM chat.remote_group_memberships rm \
+                         WHERE rm.conversation_id = $1 AND rm.user_did = d.user_did \
+                           AND rm.status = 'removed')",
+            )
+            .bind(req.conversation_id)
+            .bind(seq)
+            .bind(&dids)
+            .bind(&devices)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await
+    }
+    .await;
+
+    if let Err(error) = persist {
+        return s2s_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalServerError",
+            error.to_string(),
+        );
+    }
+
+    if let Some(push_client) = &state.push_gateway_client {
+        let _ = push_client
+            .dispatch_for_local_recipients(
+                &state.pool,
+                &req.recipient_devices,
+                PushWakeDispatch {
+                    wake_kind: PushWakeKind::ControlTransition,
+                    conversation_id: req.conversation_id,
+                    generation: successor_gen,
+                    seq,
+                    epoch: 0,
+                    ciphertext: None,
+                },
+            )
+            .await;
+    }
+
+    (StatusCode::OK, Json(json!({ "accepted": true }))).into_response()
 }
 
 async fn verify_and_wipe_remote_closed_conversation(

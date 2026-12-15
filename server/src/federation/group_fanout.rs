@@ -129,7 +129,18 @@ pub async fn prepare_group_entry_fanout(
     tx: &mut Transaction<'_, Postgres>,
     entry_or_response: &Value,
 ) -> Result<Option<PreparedGroupEntryFanout>, String> {
-    prepare_fanout(tx, entry_or_response, None).await
+    prepare_fanout(tx, entry_or_response, None, None).await
+}
+
+/// [`prepare_group_entry_fanout`] with an explicit local sequencer DID override
+/// (used when a handler already holds its runtime's `self_ds_did`, avoiding
+/// process-global `SERVICE_DID` races during multi-DS takeover/fanout).
+pub async fn prepare_group_entry_fanout_for_sequencer(
+    tx: &mut Transaction<'_, Postgres>,
+    entry_or_response: &Value,
+    sequencer_did_override: Option<&str>,
+) -> Result<Option<PreparedGroupEntryFanout>, String> {
+    prepare_fanout(tx, entry_or_response, None, sequencer_did_override).await
 }
 
 /// [`prepare_group_entry_fanout`] for a close of a direct pair this DS
@@ -143,13 +154,14 @@ pub async fn prepare_c33_close_fanout(
     peer: &str,
     home: &str,
 ) -> Result<Option<PreparedGroupEntryFanout>, String> {
-    prepare_fanout(tx, close_response, Some((peer, home))).await
+    prepare_fanout(tx, close_response, Some((peer, home)), None).await
 }
 
 async fn prepare_fanout(
     tx: &mut Transaction<'_, Postgres>,
     entry_or_response: &Value,
     c33: Option<(&str, &str)>,
+    sequencer_did_override: Option<&str>,
 ) -> Result<Option<PreparedGroupEntryFanout>, String> {
     let raw_entry = entry_or_response
         .pointer("/result/entry")
@@ -182,11 +194,20 @@ async fn prepare_fanout(
         return Ok(None);
     }
 
-    let sequencer_did = service_did_base();
+    let sequencer_did = sequencer_did_override
+        .or_else(|| {
+            raw_entry
+                .pointer("/sequencerReceipt/sequencerDid")
+                .and_then(Value::as_str)
+        })
+        .map(|did| canonical_did(did).to_owned())
+        .filter(|did| !did.is_empty())
+        .unwrap_or_else(service_did_base);
     let generation = raw_entry
         .get("generation")
-        .or_else(|| raw_entry.pointer("/signedRequest/body/prior/generation"))
+        .or_else(|| raw_entry.pointer("/signedRequest/body/successor/generation"))
         .or_else(|| raw_entry.pointer("/next/generation"))
+        .or_else(|| raw_entry.pointer("/signedRequest/body/prior/generation"))
         .and_then(Value::as_i64)
         .unwrap_or(current_generation);
 
@@ -207,7 +228,17 @@ async fn prepare_fanout(
             .pointer("/signedRequest/body/$type")
             .and_then(Value::as_str)
             == Some("blue.catbird.chat.defs#conversationCloseBody");
-    if kind != "group" && !is_close {
+    let is_reset_activation_migration = (entry.get("$type").and_then(Value::as_str)
+        == Some("blue.catbird.chat.defs#resetActivationEntry")
+        || entry
+            .pointer("/signedRequest/body/$type")
+            .and_then(Value::as_str)
+            == Some("blue.catbird.chat.defs#resetActivationBody"))
+        && entry
+            .pointer("/signedRequest/body/newSequencerDid")
+            .and_then(Value::as_str)
+            .is_some();
+    if kind != "group" && !is_close && !is_reset_activation_migration {
         return Ok(None);
     }
     let (c33_peer, c33_home) = c33.filter(|_| kind == "direct" && is_close).unzip();
@@ -281,9 +312,83 @@ async fn prepare_fanout(
         }
     }
 
+    // For a migrated 1:1 direct conversation whose participant `ds_did` was not
+    // populated on `chat.participants`, fall back to the generation's pinned
+    // `direct_low_home_ds` / `direct_high_home_ds` so the remote peer's home DS
+    // receives the admin-signed migration entry.
+    if kind == "direct" && is_reset_activation_migration && by_ds.is_empty() {
+        let direct_rows: Vec<(String, Uuid, String)> = sqlx::query_as(
+            "SELECT er.user_did, er.device_id, \
+                    CASE WHEN er.user_did = c.direct_did_low THEN g.direct_low_home_ds \
+                         WHEN er.user_did = c.direct_did_high THEN g.direct_high_home_ds \
+                         ELSE NULL END \
+               FROM chat.entry_recipients er \
+               JOIN chat.conversations c ON c.conversation_id = er.conversation_id \
+               JOIN chat.generations g ON g.conversation_id = c.conversation_id AND g.generation = $3 \
+              WHERE er.conversation_id = $1 AND er.seq = $2 \
+                AND CASE WHEN er.user_did = c.direct_did_low THEN g.direct_low_home_ds \
+                         WHEN er.user_did = c.direct_did_high THEN g.direct_high_home_ds \
+                         ELSE NULL END IS NOT NULL \
+              ORDER BY er.user_did ASC, er.device_id ASC",
+        )
+        .bind(convo_id)
+        .bind(seq)
+        .bind(generation)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|e| format!("direct migration fanout audience query failed: {e}"))?;
+        for (user_did, device_id, raw_ds_did) in direct_rows {
+            let ds_norm = canonical_did(&raw_ds_did).to_string();
+            if ds_norm.is_empty() || dids_equivalent(&ds_norm, &sequencer_did) {
+                continue;
+            }
+            let bucket = by_ds.entry(ds_norm).or_default();
+            bucket.0.insert(user_did.clone());
+            if !bucket
+                .1
+                .iter()
+                .any(|(d, dev)| d == &user_did && *dev == device_id)
+            {
+                bucket.1.push((user_did, device_id));
+            }
+        }
+    }
+
     if by_ds.is_empty() {
         return Ok(None);
     }
+
+    // Attach the companion `resetRequestEntry` for P2-5a sequencer migration so
+    // receiving remote mirrors can atomically advance their clean graph to
+    // `generation + 1` in a single `deliverGroupEntry` transaction.
+    let migration_reset_request_entry: Option<Value> = if is_reset_activation_migration {
+        if let Some(reset_request_id) = entry
+            .pointer("/signedRequest/body/resetRequestId")
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+        {
+            let req_bytes: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT e.accepted_payload_bytes \
+                   FROM chat.reset_requests r \
+                   JOIN chat.entries e \
+                     ON e.conversation_id = r.conversation_id \
+                    AND e.entry_kind = 'blue.catbird.chat.defs#resetRequestEntry' \
+                    AND e.request_digest = r.request_digest \
+                  WHERE r.reset_request_id = $1 AND r.conversation_id = $2 \
+                  ORDER BY e.seq DESC LIMIT 1",
+            )
+            .bind(reset_request_id)
+            .bind(convo_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| format!("migration reset request lookup failed: {e}"))?;
+            req_bytes.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let stored_space_uri: Option<String> = sqlx::query_scalar(
         "SELECT space_uri FROM chat.conversation_spaces \
@@ -317,6 +422,7 @@ async fn prepare_fanout(
                 recipient_devices: devices,
                 entry: entry.clone(),
                 close_authority: None,
+                migration_reset_request_entry: migration_reset_request_entry.clone(),
             },
         })
         .collect();
