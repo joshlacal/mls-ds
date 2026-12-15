@@ -105,8 +105,8 @@ const CANONICAL_SOURCE_LEXICON_SHA256: &str =
 // the sibling commits the mirror matches byte for byte:
 // PetrelCatbird 7b1cdaf2 and catbird-atproto bdbe34c1. The frozen
 // eleven-case fixture and its CANONICAL_* pins above are unchanged.
-const CURRENT_SOURCE_LEXICON_REVISION: &str = "7b1cdaf2f385c71bab01b29a7942d2e10faeef7d";
-const CURRENT_SOURCE_CORPUS_REVISION: &str = "bdbe34c163884a471d43107b5f59c331bd55ca1b";
+const CURRENT_SOURCE_LEXICON_REVISION: &str = "51143a7354ce59a831a36bddab5e0fc56e2bcb23";
+const CURRENT_SOURCE_CORPUS_REVISION: &str = "e39b06bdb7f8cb139dd7ebf9c47de6049d1c11df";
 const CURRENT_SOURCE_LEXICON_SHA256: &str =
     "ccdd7273df3b71187cb82b7f2ca3db3f92be6289fa5fddfdfd4163cf8097c55b";
 
