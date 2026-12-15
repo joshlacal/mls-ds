@@ -80,6 +80,52 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_creation(
             }
         }
     };
+    let local_authority = crate::identity::service_did_base_opt();
+    let pair_routing = match &head_kind {
+        ConversationHeadKind::Direct {
+            direct_did_low,
+            direct_did_high,
+        } => {
+            let coord_did = if ctx.is_remote {
+                ctx.sequencer_ds.as_deref()
+            } else {
+                local_authority.as_deref()
+            };
+            let low_home = ctx
+                .participant_ds_dids
+                .get(direct_did_low)
+                .and_then(Option::as_deref)
+                .or(local_authority.as_deref());
+            let high_home = ctx
+                .participant_ds_dids
+                .get(direct_did_high)
+                .and_then(Option::as_deref)
+                .or(local_authority.as_deref());
+            match (coord_did, low_home, high_home) {
+                (Some(c), Some(l), Some(h)) => {
+                    let c = crate::identity::canonical_did(c);
+                    let l = crate::identity::canonical_did(l);
+                    let h = crate::identity::canonical_did(h);
+                    if crate::chat_protocol::is_bare_did(c)
+                        && crate::chat_protocol::is_bare_did(l)
+                        && crate::chat_protocol::is_bare_did(h)
+                        && (c == l || c == h)
+                    {
+                        Some(crate::federation::canonical_relay::PinnedPairRouting {
+                            coordinator_did: c.to_owned(),
+                            direct_low_home_ds: l.to_owned(),
+                            direct_high_home_ds: h.to_owned(),
+                        })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        ConversationHeadKind::Group => None,
+    };
+
     transition::insert_conversation_head(
         transaction,
         &transition::NewConversationHead {
@@ -108,8 +154,9 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_creation(
             current_state_version: state_version,
             activated_seq: seq_i64,
             activated_at: applied_at,
+            pair_routing,
         },
-        crate::identity::service_did_base_opt().as_deref(),
+        local_authority.as_deref(),
     )
     .await?;
 

@@ -182,6 +182,8 @@ pub const DISPOSABLE_PREFIXES: &[&str] = &[
     "chat_transfer_",
     // `tests/w2d_multidevice_pruning_and_spaces_nov12.rs`
     "chat_w2d_",
+    // `tests/workstream_c_resilience.rs`
+    "chat_wsc_resilience_",
 ];
 
 /// Prefix used by [`crate::common::setup_test_db`], the shared legacy fixture

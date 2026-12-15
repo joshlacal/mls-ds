@@ -365,10 +365,21 @@ async fn reject_prepared(
 /// group or sends the initial message independently.
 pub(crate) async fn execute_publication<T: PublicTransport>(
     tx: &mut Transaction<'_, Postgres>,
+    prepared: PreparedPublication,
+    signer: &DirectRequestReceiptSigner,
+    i13_signer: Option<&crate::federation::receipt::I13ReceiptSigner>,
+    policy: &RelationshipAuthority<T>,
+) -> Result<Vec<u8>, PublicationError> {
+    execute_publication_with_pair_routing(tx, prepared, signer, i13_signer, policy, None).await
+}
+
+pub(crate) async fn execute_publication_with_pair_routing<T: PublicTransport>(
+    tx: &mut Transaction<'_, Postgres>,
     mut prepared: PreparedPublication,
     signer: &DirectRequestReceiptSigner,
     i13_signer: Option<&crate::federation::receipt::I13ReceiptSigner>,
     policy: &RelationshipAuthority<T>,
+    pair_routing: Option<&crate::federation::canonical_relay::PinnedPairRouting>,
 ) -> Result<Vec<u8>, PublicationError> {
     let i13_signer = i13_signer.ok_or(PublicationError::Disabled)?;
     if i13_signer.sequencer_did() != signer.authority_did() {
@@ -636,8 +647,41 @@ pub(crate) async fn execute_publication<T: PublicTransport>(
         sqlx::query("INSERT INTO chat.conversations(conversation_id,kind,lifecycle,current_generation,current_state_version,next_entry_seq,direct_did_low,direct_did_high,created_at,protocol_version) VALUES($1,'direct','active',0,1,2,$2,$3,$4,'2')")
             .bind(convo).bind(low).bind(high).bind(now).execute(&mut **tx).await?;
     }
-    sqlx::query("INSERT INTO chat.generations(conversation_id,generation,group_id,lifecycle,genesis_group_info_bytes,genesis_group_info_sha256,current_state_version,activated_seq,activated_at) VALUES($1,$2,$3,'active',$4,$5,1,$6,$7)")
-        .bind(convo).bind(generation).bind(next.group_id().as_slice()).bind(&genesis_info).bind(binary(&a["genesisGroupInfo"]["sha256"])?).bind(seq).bind(now).execute(&mut **tx).await?;
+    let pinned_routing: Option<crate::federation::canonical_relay::PinnedPairRouting> =
+        if let Some(routing) = pair_routing {
+            Some(routing.clone())
+        } else if let Some(prior) = prepared.prior {
+            let inherited: Option<(Option<String>, Option<String>, Option<String>)> =
+                sqlx::query_as(
+                    "SELECT pair_coordinator_did, direct_low_home_ds, direct_high_home_ds \
+                       FROM chat.generations \
+                      WHERE conversation_id = $1 AND generation = $2",
+                )
+                .bind(convo)
+                .bind(prior.generation() as i64)
+                .fetch_optional(&mut **tx)
+                .await?;
+            match inherited {
+                Some((
+                    Some(coordinator_did),
+                    Some(direct_low_home_ds),
+                    Some(direct_high_home_ds),
+                )) => Some(crate::federation::canonical_relay::PinnedPairRouting {
+                    coordinator_did,
+                    direct_low_home_ds,
+                    direct_high_home_ds,
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+    sqlx::query("INSERT INTO chat.generations(conversation_id,generation,group_id,lifecycle,genesis_group_info_bytes,genesis_group_info_sha256,current_state_version,activated_seq,activated_at,pair_coordinator_did,direct_low_home_ds,direct_high_home_ds) VALUES($1,$2,$3,'active',$4,$5,1,$6,$7,$8,$9,$10)")
+        .bind(convo).bind(generation).bind(next.group_id().as_slice()).bind(&genesis_info).bind(binary(&a["genesisGroupInfo"]["sha256"])?).bind(seq).bind(now)
+        .bind(pinned_routing.as_ref().map(|p| p.coordinator_did.as_str()))
+        .bind(pinned_routing.as_ref().map(|p| p.direct_low_home_ds.as_str()))
+        .bind(pinned_routing.as_ref().map(|p| p.direct_high_home_ds.as_str()))
+        .execute(&mut **tx).await?;
     super::transition::register_conversation_space_if_migrated(
         &mut **tx,
         convo,

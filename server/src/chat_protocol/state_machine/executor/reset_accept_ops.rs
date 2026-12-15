@@ -322,6 +322,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_reset_activ
             current_state_version: state_version,
             activated_seq: seq_i64,
             activated_at: applied_at,
+            pair_routing: None,
         },
         crate::identity::service_did_base_opt().as_deref(),
     )

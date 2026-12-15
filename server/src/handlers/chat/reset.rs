@@ -9,7 +9,7 @@ use std::sync::Arc;
 use axum::{
     body::Bytes,
     extract::State,
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 
@@ -123,10 +123,14 @@ pub(super) async fn execute_admitted(
     let prepared = prelude::prepare_signed_operation(&mut transaction, admission)
         .await
         .map_err(|error| context::operation_prelude_failure(endpoint, error))?;
-    let outcome =
-        reset::execute_prepared_reset(&mut transaction, prepared, runtime.i13_receipt_signer())
-            .await
-            .map_err(|error| reset_failure(endpoint, error))?;
+    let outcome = reset::execute_prepared_reset(
+        &mut transaction,
+        prepared,
+        runtime.i13_receipt_signer(),
+        runtime.activate_reset_rate_limit(),
+    )
+    .await
+    .map_err(|error| reset_failure(endpoint, error))?;
 
     let mut invite_link_cancellations = None;
     let (response, response_bytes) = match outcome {
@@ -254,7 +258,15 @@ fn reset_failure(endpoint: ChatEndpoint, error: ResetFacadeError) -> ChatFailure
         ) if endpoint == ChatEndpoint::ActivateReset => {
             ChatFailure::protocol(endpoint, C::ResetRequestStale)
         }
-        E::Repository(R::AdminRequired) => ChatFailure::protocol(endpoint, C::AdminRequired),
+        E::Repository(R::RateLimited { retry_after_secs }) => {
+            ChatFailure::protocol_with_retry(endpoint, C::RateLimited, Some(retry_after_secs))
+        }
+        E::Repository(R::NotMember) | E::StateMachine(S::NotMember) => {
+            ChatFailure::protocol(endpoint, C::NotMember).with_status(StatusCode::FORBIDDEN)
+        }
+        E::Repository(R::AdminRequired) => {
+            ChatFailure::protocol(endpoint, C::AdminRequired).with_status(StatusCode::FORBIDDEN)
+        }
         E::Repository(R::PendingResetCoordinateMismatch | R::CompareAndSetConflict) => {
             ChatFailure::protocol(endpoint, C::StaleCoordinates)
         }
@@ -264,11 +276,12 @@ fn reset_failure(endpoint: ChatEndpoint, error: ResetFacadeError) -> ChatFailure
         E::StateMachine(S::CoordinateOverflow) => {
             ChatFailure::protocol(endpoint, C::CoordinateOverflow)
         }
-        E::StateMachine(S::NotMember) => ChatFailure::protocol(endpoint, C::NotMember),
         E::StateMachine(S::AdminRequired) if endpoint == ChatEndpoint::RequestReset => {
             ChatFailure::protocol(endpoint, C::NotAuthorized)
         }
-        E::StateMachine(S::AdminRequired) => ChatFailure::protocol(endpoint, C::AdminRequired),
+        E::StateMachine(S::AdminRequired) => {
+            ChatFailure::protocol(endpoint, C::AdminRequired).with_status(StatusCode::FORBIDDEN)
+        }
         E::StateMachine(S::ResetAlreadyPending) if endpoint == ChatEndpoint::RequestReset => {
             ChatFailure::protocol(endpoint, C::ResetAlreadyPending)
         }

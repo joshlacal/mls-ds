@@ -274,7 +274,39 @@ async fn finish_terminal(
     publication_digest: Option<&[u8]>,
     now: DateTime<Utc>,
 ) -> Result<Vec<u8>, DirectRequestStoreError> {
-    finish_terminal_charged(tx, lock, outcome, receipt, publication_digest, now, None).await
+    finish_terminal_charged_with_pair_routing(
+        tx,
+        lock,
+        outcome,
+        receipt,
+        publication_digest,
+        now,
+        None,
+        None,
+    )
+    .await
+}
+
+async fn finish_terminal_with_pair_routing(
+    tx: &mut Transaction<'_, Postgres>,
+    lock: LockedAttempt,
+    outcome: TerminalOutcome,
+    receipt: &[u8],
+    publication_digest: Option<&[u8]>,
+    now: DateTime<Utc>,
+    pair_routing: Option<&crate::federation::canonical_relay::PinnedAttemptPairRouting>,
+) -> Result<Vec<u8>, DirectRequestStoreError> {
+    finish_terminal_charged_with_pair_routing(
+        tx,
+        lock,
+        outcome,
+        receipt,
+        publication_digest,
+        now,
+        None,
+        pair_routing,
+    )
+    .await
 }
 
 async fn finish_terminal_charged(
@@ -285,6 +317,30 @@ async fn finish_terminal_charged(
     publication_digest: Option<&[u8]>,
     now: DateTime<Utc>,
     published_artifact_bytes: Option<i64>,
+) -> Result<Vec<u8>, DirectRequestStoreError> {
+    finish_terminal_charged_with_pair_routing(
+        tx,
+        lock,
+        outcome,
+        receipt,
+        publication_digest,
+        now,
+        published_artifact_bytes,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_terminal_charged_with_pair_routing(
+    tx: &mut Transaction<'_, Postgres>,
+    lock: LockedAttempt,
+    outcome: TerminalOutcome,
+    receipt: &[u8],
+    publication_digest: Option<&[u8]>,
+    now: DateTime<Utc>,
+    published_artifact_bytes: Option<i64>,
+    pair_routing: Option<&crate::federation::canonical_relay::PinnedAttemptPairRouting>,
 ) -> Result<Vec<u8>, DirectRequestStoreError> {
     require_transaction(tx, &lock).await?;
     if let Some(row) = &lock.row {
@@ -334,8 +390,12 @@ async fn finish_terminal_charged(
             return Err(DirectRequestStoreError::InvalidReceipt);
         }
         let i = &lock.identity;
-        sqlx::query("INSERT INTO chat.direct_request_attempts(request_id,actor_did,actor_device_id,actor_key_id,actor_auth_generation,recipient_did,prepare_digest,status,terminal_at,terminal_response,terminal_response_sha256,created_at,reserved_bytes) VALUES($1,$2,$3,$4,$5,$6,$7,$11,$8,$9,$10,$8,$12)")
-            .bind(i.request_id).bind(&i.actor_did).bind(i.actor_device_id).bind(&i.actor_key_id).bind(i.actor_auth_generation).bind(&i.recipient_did).bind(&i.prepare_digest).bind(now).bind(receipt).bind(digest).bind(outcome.as_str()).bind(charge).execute(&mut **tx).await?;
+        sqlx::query("INSERT INTO chat.direct_request_attempts(request_id,actor_did,actor_device_id,actor_key_id,actor_auth_generation,recipient_did,prepare_digest,status,terminal_at,terminal_response,terminal_response_sha256,created_at,reserved_bytes,pair_coordinator_did,sender_home_ds,recipient_home_ds) VALUES($1,$2,$3,$4,$5,$6,$7,$11,$8,$9,$10,$8,$12,$13,$14,$15)")
+            .bind(i.request_id).bind(&i.actor_did).bind(i.actor_device_id).bind(&i.actor_key_id).bind(i.actor_auth_generation).bind(&i.recipient_did).bind(&i.prepare_digest).bind(now).bind(receipt).bind(digest).bind(outcome.as_str()).bind(charge)
+            .bind(pair_routing.map(|p| p.coordinator_did.as_str()))
+            .bind(pair_routing.map(|p| p.sender_home_ds.as_str()))
+            .bind(pair_routing.map(|p| p.recipient_home_ds.as_str()))
+            .execute(&mut **tx).await?;
     }
     sqlx::query("UPDATE chat.direct_request_budget SET pending_bytes=pending_bytes+$1,retained_bytes=retained_bytes+$2 WHERE singleton")
         .bind(pending_delta).bind(retained_delta).execute(&mut **tx).await?;
@@ -419,6 +479,7 @@ async fn reserve_preparation(
     signed_response: &[u8],
     selection_digest: &[u8],
     now: DateTime<Utc>,
+    pair_routing: Option<&crate::federation::canonical_relay::PinnedAttemptPairRouting>,
 ) -> Result<Vec<u8>, DirectRequestStoreError> {
     require_transaction(tx, &lock).await?;
     if let Some(row) = &lock.row {
@@ -452,9 +513,13 @@ async fn reserve_preparation(
     if updated.rows_affected() != 1 {
         return Err(DirectRequestStoreError::QuotaExceeded);
     }
-    sqlx::query("INSERT INTO chat.direct_request_attempts(request_id,actor_did,actor_device_id,actor_key_id,actor_auth_generation,recipient_did,prepare_digest,status,prepare_response,selected_digest,prepared_at,lease_expires_at,reserved_bytes,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,'prepared',$8,$9,$10,$11,$12,$10)")
+    sqlx::query("INSERT INTO chat.direct_request_attempts(request_id,actor_did,actor_device_id,actor_key_id,actor_auth_generation,recipient_did,prepare_digest,status,prepare_response,selected_digest,prepared_at,lease_expires_at,reserved_bytes,created_at,pair_coordinator_did,sender_home_ds,recipient_home_ds) VALUES($1,$2,$3,$4,$5,$6,$7,'prepared',$8,$9,$10,$11,$12,$10,$13,$14,$15)")
         .bind(i.request_id).bind(&i.actor_did).bind(i.actor_device_id).bind(&i.actor_key_id).bind(i.actor_auth_generation).bind(&i.recipient_did).bind(&i.prepare_digest)
-        .bind(signed_response).bind(selection_digest).bind(now).bind(now+Duration::seconds(PREPARATION_TTL_SECONDS)).bind(reserved).execute(&mut **tx).await?;
+        .bind(signed_response).bind(selection_digest).bind(now).bind(now+Duration::seconds(PREPARATION_TTL_SECONDS)).bind(reserved)
+        .bind(pair_routing.map(|p| p.coordinator_did.as_str()))
+        .bind(pair_routing.map(|p| p.sender_home_ds.as_str()))
+        .bind(pair_routing.map(|p| p.recipient_home_ds.as_str()))
+        .execute(&mut **tx).await?;
     let refs = selected
         .iter()
         .map(|d| d.key_package_ref.clone())

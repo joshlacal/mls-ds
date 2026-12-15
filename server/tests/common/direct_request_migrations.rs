@@ -125,6 +125,7 @@ pub fn reviewed_request_migrations() -> [BaselineMigration; 77] {
         baseline!(20261203000003, "push recipient settlement", "20261203000003_push_recipient_settlement.sql", "39a81a1629cd30c231bf715addfa0e27261ab9d8f7e0d116e13e1f2d107eec2bda2efd2333d8239364fecd914c016725"),
         baseline!(20261210000001, "pending device expiry", "20261210000001_pending_device_expiry.sql", "3b9bc5164264293534641eac6fb5db75b498fc16c609d3d6981f5fe2de025857c571310a55f6648760145d50adc4e64d"),
         baseline!(20261214000001, "partridge cutover and trust tiers", "20261214000001_partridge_cutover_and_trust_tiers.sql", "ad8b3039abb54060adac26d1357723102b469e7842408d255a88980d0fd8493c449cca96273889d944f268ce060893c7"),
+        baseline!(20261215000001, "pin pair coordinator per generation", "20261215000001_pin_pair_coordinator_per_generation.sql", "43562897865b85120ae0b75adf412922cbe4c93687be511ee7d453462f18e2108ee3544ae70b95c999d1983638f17917"),
     ]
 }
 pub fn reviewed_auth_replay_prerequisite() -> BaselineMigration {

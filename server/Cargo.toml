@@ -272,6 +272,11 @@ name = "w2d_multidevice_pruning_and_spaces_nov12"
 path = "tests/w2d_multidevice_pruning_and_spaces_nov12.rs"
 required-features = ["test-support"]
 
+[[test]]
+name = "workstream_c_resilience"
+path = "tests/workstream_c_resilience.rs"
+required-features = ["test-support"]
+
 [features]
 default = ["namespace-bluecatbird", "server-bin"]
 namespace-bluecatbird = []

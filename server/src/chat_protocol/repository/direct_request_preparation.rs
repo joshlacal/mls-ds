@@ -824,6 +824,33 @@ pub(crate) async fn prepare_direct_request<
     // A recipient authority refusal the caller already decided (C33).
     authority_refusal: Option<DirectRequestStoreError>,
 ) -> Result<DirectRequestResult, DirectRequestStoreError> {
+    prepare_direct_request_with_pair_routing(
+        tx,
+        principal,
+        raw,
+        signer,
+        policy,
+        now,
+        authority_refusal,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_direct_request_with_pair_routing<
+    T: crate::chat_protocol::relationship_policy::PublicTransport,
+>(
+    tx: &mut Transaction<'_, Postgres>,
+    principal: &crate::auth::VerifiedServicePrincipal,
+    raw: &[u8],
+    signer: &super::direct_request_receipts::DirectRequestReceiptSigner,
+    policy: &crate::chat_protocol::relationship_policy::RelationshipAuthority<T>,
+    now: DateTime<Utc>,
+    // A recipient authority refusal the caller already decided (C33).
+    authority_refusal: Option<DirectRequestStoreError>,
+    pair_routing: Option<&crate::federation::canonical_relay::PinnedAttemptPairRouting>,
+) -> Result<DirectRequestResult, DirectRequestStoreError> {
     use crate::chat_protocol::{
         direct_request_transcript::DirectRequestKind,
         relationship_policy::{AdmissionOperation, AdmissionRequest},
@@ -878,13 +905,14 @@ pub(crate) async fn prepare_direct_request<
             serde_json::json!({}),
         )?;
         return Ok(DirectRequestResult::Terminal(
-            finish_terminal(
+            finish_terminal_with_pair_routing(
                 tx,
                 lock,
                 TerminalOutcome::Expired,
                 receipt.bytes(),
                 None,
                 now,
+                pair_routing,
             )
             .await?,
         ));
@@ -982,7 +1010,16 @@ pub(crate) async fn prepare_direct_request<
         return Err(DirectRequestStoreError::QuotaExceeded);
     }
     Ok(DirectRequestResult::Prepared(
-        reserve_preparation(tx, &lock, &selected, &response, &snapshot_digest, now).await?,
+        reserve_preparation(
+            tx,
+            &lock,
+            &selected,
+            &response,
+            &snapshot_digest,
+            now,
+            pair_routing,
+        )
+        .await?,
     ))
     }.await;
     match prepared {
@@ -1018,13 +1055,14 @@ pub(crate) async fn prepare_direct_request<
                 serde_json::json!({"code":code}),
             )?;
             Ok(DirectRequestResult::Terminal(
-                finish_terminal(
+                finish_terminal_with_pair_routing(
                     tx,
                     lock,
                     TerminalOutcome::Rejected,
                     receipt.bytes(),
                     None,
                     now,
+                    pair_routing,
                 )
                 .await?,
             ))

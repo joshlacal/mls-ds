@@ -3124,6 +3124,7 @@ pub(crate) struct NewGeneration {
     pub(crate) current_state_version: i64,
     pub(crate) activated_seq: i64,
     pub(crate) activated_at: DateTime<Utc>,
+    pub(crate) pair_routing: Option<crate::federation::canonical_relay::PinnedPairRouting>,
 }
 
 /// `local_authority_did` is this DS's base DID, the Space authority of a local
@@ -3133,15 +3134,48 @@ pub(crate) async fn insert_generation(
     generation: &NewGeneration,
     local_authority_did: Option<&str>,
 ) -> Result<(), TransitionRepositoryError> {
+    // When inserting a successor generation (e.g. `activateReset`), carry
+    // forward the prior generation's immutably pinned 1:1 pair routing unless
+    // the caller supplied explicit routing.
+    let pair_routing = if let Some(explicit) = &generation.pair_routing {
+        Some(explicit.clone())
+    } else if generation.generation > 0 {
+        let inherited: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT pair_coordinator_did, direct_low_home_ds, direct_high_home_ds \
+               FROM chat.generations \
+              WHERE conversation_id = $1 AND generation < $2 \
+              ORDER BY generation DESC \
+              LIMIT 1",
+        )
+        .bind(generation.conversation_id)
+        .bind(generation.generation)
+        .fetch_optional(&mut **transaction)
+        .await?;
+        match inherited {
+            Some((Some(coordinator_did), Some(direct_low_home_ds), Some(direct_high_home_ds))) => {
+                Some(crate::federation::canonical_relay::PinnedPairRouting {
+                    coordinator_did,
+                    direct_low_home_ds,
+                    direct_high_home_ds,
+                })
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     sqlx::query(
         r#"
         INSERT INTO chat.generations(
             conversation_id, generation, group_id, lifecycle,
             genesis_group_info_bytes, genesis_group_info_sha256,
             current_state_version, activated_seq, activated_at,
-            superseded_seq, superseded_at
+            superseded_seq, superseded_at,
+            pair_coordinator_did, direct_low_home_ds, direct_high_home_ds
         ) VALUES (
-            $1, $2, $3, 'active', $4, $5, $6, $7, $8, NULL, NULL
+            $1, $2, $3, 'active', $4, $5, $6, $7, $8, NULL, NULL,
+            $9, $10, $11
         )
         "#,
     )
@@ -3153,6 +3187,13 @@ pub(crate) async fn insert_generation(
     .bind(generation.current_state_version)
     .bind(generation.activated_seq)
     .bind(generation.activated_at)
+    .bind(pair_routing.as_ref().map(|p| p.coordinator_did.as_str()))
+    .bind(pair_routing.as_ref().map(|p| p.direct_low_home_ds.as_str()))
+    .bind(
+        pair_routing
+            .as_ref()
+            .map(|p| p.direct_high_home_ds.as_str()),
+    )
     .execute(&mut **transaction)
     .await?;
     register_conversation_space_if_migrated(

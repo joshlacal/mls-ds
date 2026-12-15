@@ -1643,25 +1643,48 @@ async fn sequence_relayed_lifecycle(
         let caller_authorized = if caller_authorized {
             true
         } else if !crate::identity::dids_equivalent(caller_ds, &state.self_did) {
-            let resolver = super::resolver::DsResolver::new(
-                state.pool.clone(),
-                super::resolver::build_resolver_http_client(),
-                state.self_did.clone(),
-                crate::identity::self_endpoint(),
+            match super::canonical_relay::pinned_direct_home_ds(
+                &state.pool,
+                request.conversation_id,
                 None,
-                300,
-            );
-            match resolver.resolve_authoritative_ds(&request.actor_did).await {
-                Ok(home) => crate::identity::dids_equivalent(&home.did, caller_ds),
-                Err(error) if error.is_retryable() => {
-                    return s2s_err(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "ServiceUnavailable",
-                        error.to_string(),
-                    )
+                &request.actor_did,
+            )
+            .await
+            {
+                Ok(Some(pinned_home)) => crate::identity::dids_equivalent(&pinned_home, caller_ds),
+                Ok(None) => {
+                    let resolver = super::resolver::DsResolver::new(
+                        state.pool.clone(),
+                        super::resolver::build_resolver_http_client(),
+                        state.self_did.clone(),
+                        crate::identity::self_endpoint(),
+                        None,
+                        300,
+                    );
+                    match resolver.resolve_authoritative_ds(&request.actor_did).await {
+                        Ok(home) => crate::identity::dids_equivalent(&home.did, caller_ds),
+                        Err(error) if error.is_retryable() => {
+                            return s2s_err(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "ServiceUnavailable",
+                                error.to_string(),
+                            )
+                        }
+                        Err(error) => {
+                            return s2s_err(
+                                StatusCode::FORBIDDEN,
+                                "NotAuthorized",
+                                error.to_string(),
+                            )
+                        }
+                    }
                 }
                 Err(error) => {
-                    return s2s_err(StatusCode::FORBIDDEN, "NotAuthorized", error.to_string())
+                    return s2s_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "InternalServerError",
+                        error.to_string(),
+                    )
                 }
             }
         } else {
@@ -1795,28 +1818,47 @@ async fn sequence_relayed_lifecycle(
                 "direct conversation is not an accepted C33 pair",
             );
         }
-        let resolver = super::resolver::DsResolver::new(
-            state.pool.clone(),
-            super::resolver::build_resolver_http_client(),
-            state.self_did.clone(),
-            crate::identity::self_endpoint(),
+        let actor_home_did = match super::canonical_relay::pinned_direct_home_ds(
+            &state.pool,
+            request.conversation_id,
             None,
-            300,
-        );
-        let actor_home = match resolver.resolve_authoritative_ds(&request.actor_did).await {
-            Ok(home) => home,
-            Err(error) if error.is_retryable() => {
+            &request.actor_did,
+        )
+        .await
+        {
+            Ok(Some(pinned_home)) => pinned_home,
+            Ok(None) => {
+                let resolver = super::resolver::DsResolver::new(
+                    state.pool.clone(),
+                    super::resolver::build_resolver_http_client(),
+                    state.self_did.clone(),
+                    crate::identity::self_endpoint(),
+                    None,
+                    300,
+                );
+                match resolver.resolve_authoritative_ds(&request.actor_did).await {
+                    Ok(home) => home.did,
+                    Err(error) if error.is_retryable() => {
+                        return s2s_err(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "ServiceUnavailable",
+                            error.to_string(),
+                        )
+                    }
+                    Err(error) => {
+                        return s2s_err(StatusCode::FORBIDDEN, "NotAuthorized", error.to_string())
+                    }
+                }
+            }
+            Err(error) => {
                 return s2s_err(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "ServiceUnavailable",
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "InternalServerError",
                     error.to_string(),
                 )
             }
-            Err(error) => {
-                return s2s_err(StatusCode::FORBIDDEN, "NotAuthorized", error.to_string())
-            }
         };
-        if !crate::identity::dids_equivalent(&actor_home.did, caller_ds) {
+        if !crate::identity::dids_equivalent(&actor_home_did, caller_ds) {
             return s2s_err(
                 StatusCode::FORBIDDEN,
                 "NotAuthorized",
@@ -1832,24 +1874,39 @@ async fn sequence_relayed_lifecycle(
         );
     };
     if let Some((key_id, generation, digest)) = recovery_authority {
-        let resolver = super::resolver::DsResolver::new(
-            state.pool.clone(),
-            super::resolver::build_resolver_http_client(),
-            state.self_did.clone(),
-            crate::identity::self_endpoint(),
+        let recovery_home_did = match super::canonical_relay::pinned_direct_home_ds(
+            &state.pool,
+            request.conversation_id,
             None,
-            300,
-        );
-        match resolver.resolve_authoritative_ds(&request.actor_did).await {
-            Ok(home) if crate::identity::dids_equivalent(&home.did, caller_ds) => {}
-            Ok(_) => {
-                return s2s_err(
-                    StatusCode::FORBIDDEN,
-                    "NotAuthorized",
-                    "caller is not the recovery device's authoritative home",
-                )
+            &request.actor_did,
+        )
+        .await
+        {
+            Ok(Some(pinned_home)) => pinned_home,
+            Ok(None) => {
+                let resolver = super::resolver::DsResolver::new(
+                    state.pool.clone(),
+                    super::resolver::build_resolver_http_client(),
+                    state.self_did.clone(),
+                    crate::identity::self_endpoint(),
+                    None,
+                    300,
+                );
+                match resolver.resolve_authoritative_ds(&request.actor_did).await {
+                    Ok(home) => home.did,
+                    Err(error) => {
+                        return membership::RelayFailure::federation(error).into_response()
+                    }
+                }
             }
             Err(error) => return membership::RelayFailure::federation(error).into_response(),
+        };
+        if !crate::identity::dids_equivalent(&recovery_home_did, caller_ds) {
+            return s2s_err(
+                StatusCode::FORBIDDEN,
+                "NotAuthorized",
+                "caller is not the recovery device's authoritative home",
+            );
         }
         if let Err(error) = membership::stage_home_package(
             state,
@@ -1948,29 +2005,49 @@ async fn sequence_relayed_group_submit_transition(
                     "direct conversation is not an accepted C33 pair",
                 ));
             }
-            let resolver = super::resolver::DsResolver::new(
-                state.pool.clone(),
-                super::resolver::build_resolver_http_client(),
-                state.self_did.clone(),
-                crate::identity::self_endpoint(),
+            let actor_home_did = match super::canonical_relay::pinned_direct_home_ds(
+                &state.pool,
+                req.conversation_id,
                 None,
-                300,
-            );
-            let actor_home = resolver
-                .resolve_authoritative_ds(body_actor)
-                .await
-                .map_err(|error| {
-                    if error.is_retryable() {
-                        s2s_err(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "ServiceUnavailable",
-                            error.to_string(),
-                        )
-                    } else {
-                        s2s_err(StatusCode::FORBIDDEN, "NotAuthorized", error.to_string())
-                    }
-                })?;
-            if !crate::identity::dids_equivalent(&actor_home.did, caller_ds) {
+                body_actor,
+            )
+            .await
+            {
+                Ok(Some(pinned_home)) => pinned_home,
+                Ok(None) => {
+                    let resolver = super::resolver::DsResolver::new(
+                        state.pool.clone(),
+                        super::resolver::build_resolver_http_client(),
+                        state.self_did.clone(),
+                        crate::identity::self_endpoint(),
+                        None,
+                        300,
+                    );
+                    resolver
+                        .resolve_authoritative_ds(body_actor)
+                        .await
+                        .map_err(|error| {
+                            if error.is_retryable() {
+                                s2s_err(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    "ServiceUnavailable",
+                                    error.to_string(),
+                                )
+                            } else {
+                                s2s_err(StatusCode::FORBIDDEN, "NotAuthorized", error.to_string())
+                            }
+                        })?
+                        .did
+                }
+                Err(error) => {
+                    return Err(s2s_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "InternalServerError",
+                        error.to_string(),
+                    ))
+                }
+            };
+            if !crate::identity::dids_equivalent(&actor_home_did, caller_ds) {
                 return Err(s2s_err(
                     StatusCode::FORBIDDEN,
                     "NotAuthorized",

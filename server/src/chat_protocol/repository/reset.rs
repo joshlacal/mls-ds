@@ -73,6 +73,214 @@ const LOCKED_PENDING_RESET_DOMAIN: &[u8] = b"CATBIRD-CHAT-LOCKED-PENDING-RESET-R
 const RESET_ADMISSION_DOMAIN: &[u8] = b"CATBIRD-CHAT-RESET-ADMISSION\0";
 const RESET_ADMITTED_MUTATION_DOMAIN: &[u8] = b"CATBIRD-CHAT-RESET-ADMITTED-MUTATION\0";
 
+/// Bounded rate-limit and cooldown policy for `blue.catbird.chat.activateReset`.
+///
+/// Both 1:1 peers and active admins can legitimately call `activateReset` to
+/// escape zero-live-device deadlocks, so the server enforces three orthogonal
+/// bounds backed by committed `chat.transitions` rows (`kind = 'resetActivation'`):
+///
+/// 1. Per-conversation minimum cooldown between consecutive activations
+///    (`convo_cooldown_secs`, default 60s).
+/// 2. Per-conversation rolling window cap (`convo_window_max` activations per
+///    `convo_window_secs`, default 3 per 3600s).
+/// 3. Per-actor rolling window cap across all conversations (`actor_window_max`
+///    activations per `actor_window_secs`, default 5 per 3600s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActivateResetRateLimit {
+    pub convo_cooldown_secs: u64,
+    pub convo_window_max: u32,
+    pub convo_window_secs: u64,
+    pub actor_window_max: u32,
+    pub actor_window_secs: u64,
+}
+
+impl Default for ActivateResetRateLimit {
+    fn default() -> Self {
+        Self {
+            convo_cooldown_secs: 60,
+            convo_window_max: 3,
+            convo_window_secs: 3_600,
+            actor_window_max: 5,
+            actor_window_secs: 3_600,
+        }
+    }
+}
+
+impl ActivateResetRateLimit {
+    /// Load policy from environment variables, falling back to safe defaults
+    /// when unset, non-numeric, or non-positive.
+    pub fn from_env() -> Self {
+        let defaults = Self::default();
+        let parse_u64 = |name: &str, default: u64| -> u64 {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(default)
+        };
+        let parse_u32 = |name: &str, default: u32| -> u32 {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(default)
+        };
+        Self {
+            convo_cooldown_secs: parse_u64(
+                "CHAT_ACTIVATE_RESET_CONVO_COOLDOWN_SECS",
+                defaults.convo_cooldown_secs,
+            ),
+            convo_window_max: parse_u32("CHAT_ACTIVATE_RESET_CONVO_MAX", defaults.convo_window_max),
+            convo_window_secs: parse_u64(
+                "CHAT_ACTIVATE_RESET_CONVO_WINDOW_SECS",
+                defaults.convo_window_secs,
+            ),
+            actor_window_max: parse_u32("CHAT_ACTIVATE_RESET_ACTOR_MAX", defaults.actor_window_max),
+            actor_window_secs: parse_u64(
+                "CHAT_ACTIVATE_RESET_ACTOR_WINDOW_SECS",
+                defaults.actor_window_secs,
+            ),
+        }
+    }
+}
+
+fn seconds_until_allowed(now: DateTime<Utc>, earliest_allowed: DateTime<Utc>) -> Option<u64> {
+    if now >= earliest_allowed {
+        return None;
+    }
+    let remaining_ms = (earliest_allowed - now).num_milliseconds();
+    if remaining_ms <= 0 {
+        return None;
+    }
+    let secs = ((remaining_ms + 999) / 1_000).max(1);
+    u64::try_from(secs).ok().or(Some(1))
+}
+
+/// Pure policy evaluation for `activateReset` rate limits.
+///
+/// `convo_recent_desc` and `actor_recent_desc` must be sorted newest-first.
+/// Returns `Err(retry_after_secs)` (always `>= 1`) when any bound is tripped.
+pub(crate) fn evaluate_activate_reset_rate_limit(
+    now: DateTime<Utc>,
+    convo_recent_desc: &[DateTime<Utc>],
+    actor_recent_desc: &[DateTime<Utc>],
+    policy: ActivateResetRateLimit,
+) -> Result<(), u64> {
+    let mut retry_after: Option<u64> = None;
+    let mut record = |secs: u64| {
+        retry_after = Some(retry_after.map_or(secs, |cur| cur.max(secs)));
+    };
+
+    if policy.convo_cooldown_secs > 0 {
+        if let Some(&most_recent) = convo_recent_desc.first() {
+            if let Ok(cooldown) = i64::try_from(policy.convo_cooldown_secs) {
+                let earliest_allowed = most_recent + Duration::seconds(cooldown);
+                if let Some(secs) = seconds_until_allowed(now, earliest_allowed) {
+                    record(secs);
+                }
+            }
+        }
+    }
+
+    if policy.convo_window_max > 0 && policy.convo_window_secs > 0 {
+        if let Ok(window_secs) = i64::try_from(policy.convo_window_secs) {
+            let cutoff = now - Duration::seconds(window_secs);
+            let in_window: Vec<DateTime<Utc>> = convo_recent_desc
+                .iter()
+                .copied()
+                .filter(|&ts| ts > cutoff)
+                .collect();
+            if in_window.len() >= policy.convo_window_max as usize {
+                let blocking = in_window[policy.convo_window_max as usize - 1];
+                let earliest_allowed = blocking + Duration::seconds(window_secs);
+                record(seconds_until_allowed(now, earliest_allowed).unwrap_or(1));
+            }
+        }
+    }
+
+    if policy.actor_window_max > 0 && policy.actor_window_secs > 0 {
+        if let Ok(window_secs) = i64::try_from(policy.actor_window_secs) {
+            let cutoff = now - Duration::seconds(window_secs);
+            let in_window: Vec<DateTime<Utc>> = actor_recent_desc
+                .iter()
+                .copied()
+                .filter(|&ts| ts > cutoff)
+                .collect();
+            if in_window.len() >= policy.actor_window_max as usize {
+                let blocking = in_window[policy.actor_window_max as usize - 1];
+                let earliest_allowed = blocking + Duration::seconds(window_secs);
+                record(seconds_until_allowed(now, earliest_allowed).unwrap_or(1));
+            }
+        }
+    }
+
+    match retry_after {
+        Some(secs) => Err(secs.max(1)),
+        None => Ok(()),
+    }
+}
+
+async fn enforce_activate_reset_rate_limit(
+    transaction: &mut Transaction<'_, Postgres>,
+    conversation_id: Uuid,
+    actor_did: &str,
+    now: DateTime<Utc>,
+    policy: ActivateResetRateLimit,
+) -> Result<(), ResetRepositoryError> {
+    let convo_lookback = policy.convo_cooldown_secs.max(policy.convo_window_secs);
+    let convo_limit = i64::from(policy.convo_window_max.max(1)) + 1;
+    let convo_recent: Vec<DateTime<Utc>> = if convo_lookback > 0 {
+        let lookback_secs = i64::try_from(convo_lookback).unwrap_or(i64::MAX / 2);
+        let cutoff = now - Duration::seconds(lookback_secs);
+        sqlx::query_scalar(
+            "SELECT accepted_at \
+               FROM chat.transitions \
+              WHERE conversation_id = $1 \
+                AND kind = 'resetActivation' \
+                AND accepted_at > $2 \
+              ORDER BY accepted_at DESC \
+              LIMIT $3",
+        )
+        .bind(conversation_id)
+        .bind(cutoff)
+        .bind(convo_limit)
+        .fetch_all(&mut **transaction)
+        .await?
+    } else {
+        Vec::new()
+    };
+
+    let actor_recent: Vec<DateTime<Utc>> =
+        if policy.actor_window_max > 0 && policy.actor_window_secs > 0 {
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(format!("chat:activate_reset_actor:{actor_did}"))
+                .execute(&mut **transaction)
+                .await?;
+            let lookback_secs = i64::try_from(policy.actor_window_secs).unwrap_or(i64::MAX / 2);
+            let cutoff = now - Duration::seconds(lookback_secs);
+            let actor_limit = i64::from(policy.actor_window_max) + 1;
+            sqlx::query_scalar(
+                "SELECT accepted_at \
+                   FROM chat.transitions \
+                  WHERE actor_did = $1 \
+                    AND kind = 'resetActivation' \
+                    AND accepted_at > $2 \
+                  ORDER BY accepted_at DESC \
+                  LIMIT $3",
+            )
+            .bind(actor_did)
+            .bind(cutoff)
+            .bind(actor_limit)
+            .fetch_all(&mut **transaction)
+            .await?
+        } else {
+            Vec::new()
+        };
+
+    evaluate_activate_reset_rate_limit(now, &convo_recent, &actor_recent, policy)
+        .map_err(|retry_after_secs| ResetRepositoryError::RateLimited { retry_after_secs })
+}
+
 #[cfg(test)]
 pub(crate) struct ResetPrepareProbeForTest {
     inject_candidate_scope_drift_once: bool,
@@ -115,8 +323,14 @@ pub(crate) enum ResetRepositoryError {
     ForeignTransaction,
     UnsupportedAuthority,
     AuthorityBindingMismatch,
+    /// Caller is not an active participant of the conversation.
+    NotMember,
     /// An active participant who is not an admin tried to activate a Reset.
     AdminRequired,
+    /// Dedicated `activateReset` per-conversation or per-actor cooldown/rate limit exceeded.
+    RateLimited {
+        retry_after_secs: u64,
+    },
     TrustedInstantMismatch,
     NonCanonicalOperation,
     NonCanonicalScope,
@@ -1168,10 +1382,26 @@ pub(crate) async fn prepare_reset_request_authority_with_probe_for_test(
     finish_reset_request_authority(prepared)
 }
 
+#[allow(dead_code)]
 pub(crate) async fn prepare_reset_activation_authority(
     transaction: &mut Transaction<'_, Postgres>,
     prelude: PreparedBusinessPrelude,
     authority: &VerifiedSignedMutation,
+) -> Result<LockedResetActivationAuthority, ResetRepositoryError> {
+    prepare_reset_activation_authority_with_rate_limit(
+        transaction,
+        prelude,
+        authority,
+        ActivateResetRateLimit::default(),
+    )
+    .await
+}
+
+pub(crate) async fn prepare_reset_activation_authority_with_rate_limit(
+    transaction: &mut Transaction<'_, Postgres>,
+    prelude: PreparedBusinessPrelude,
+    authority: &VerifiedSignedMutation,
+    rate_limit: ActivateResetRateLimit,
 ) -> Result<LockedResetActivationAuthority, ResetRepositoryError> {
     let parsed = parse_reset_authority(authority, ResetPreparationKind::Activation)?;
     let prelude = prelude
@@ -1210,6 +1440,15 @@ pub(crate) async fn prepare_reset_activation_authority(
             );
         }
     }
+    let conversation_id = Uuid::from_bytes(*parsed.prior.conversation_id());
+    enforce_activate_reset_rate_limit(
+        transaction,
+        conversation_id,
+        &prepared.actor_did,
+        prepared.trusted_instant,
+        rate_limit,
+    )
+    .await?;
     let admission_digest = reset_admission_digest(
         prepared.operation_id,
         &prepared.incoming_request_digest,
@@ -1864,14 +2103,21 @@ pub(crate) async fn execute_prepared_reset(
     transaction: &mut Transaction<'_, Postgres>,
     prepared: PreparedSignedOperation,
     i13_signer: Option<&I13ReceiptSigner>,
+    activate_reset_rate_limit: ActivateResetRateLimit,
 ) -> Result<ResetTransactionOutcome, ResetFacadeError> {
     match prepared.into_state() {
         PreparedSignedOperationState::First {
             authority,
             reservation,
-        } => execute_first_reset(transaction, authority, reservation, i13_signer)
-            .await
-            .map(ResetTransactionOutcome::First),
+        } => execute_first_reset(
+            transaction,
+            authority,
+            reservation,
+            i13_signer,
+            activate_reset_rate_limit,
+        )
+        .await
+        .map(ResetTransactionOutcome::First),
         PreparedSignedOperationState::Replay { authority, replay } => {
             let locked =
                 lock_signed_operation_replay_authority(transaction, authority, replay).await?;
@@ -1904,6 +2150,7 @@ async fn execute_first_reset(
     authority: VerifiedChatDeviceRequest,
     reservation: OperationReservationGuard,
     i13_signer: Option<&I13ReceiptSigner>,
+    activate_reset_rate_limit: ActivateResetRateLimit,
 ) -> Result<AppliedResetOperation, ResetFacadeError> {
     let mutation = authority
         .mutation()
@@ -1925,8 +2172,15 @@ async fn execute_first_reset(
                 .await?
         }
         ResetPreparationKind::Activation => {
-            prepare_reset_activation_graph(transaction, &authority, prelude, mutation, i13_signer)
-                .await?
+            prepare_reset_activation_graph(
+                transaction,
+                &authority,
+                prelude,
+                mutation,
+                i13_signer,
+                activate_reset_rate_limit,
+            )
+            .await?
         }
     };
     let (scope_authority, completion) = graph.1.into_execution_parts();
@@ -2073,8 +2327,15 @@ async fn prepare_reset_activation_graph(
     prelude: PreparedBusinessPrelude,
     mutation: &VerifiedSignedMutation,
     i13_signer: Option<&I13ReceiptSigner>,
+    activate_reset_rate_limit: ActivateResetRateLimit,
 ) -> Result<(PreparedResetExecutionGraph, PreparedBusinessPrelude), ResetFacadeError> {
-    let authority = prepare_reset_activation_authority(transaction, prelude, mutation).await?;
+    let authority = prepare_reset_activation_authority_with_rate_limit(
+        transaction,
+        prelude,
+        mutation,
+        activate_reset_rate_limit,
+    )
+    .await?;
     let parsed = parse_reset_authority(mutation, ResetPreparationKind::Activation)?;
     let scope = authority.prelude.scope_authority();
     let verified_mutation = reverify_scope_mutation(scope, mutation)?;
@@ -2399,9 +2660,9 @@ async fn prepare_reset_attempt(
     let actor = aggregate
         .state()
         .participant(&actor_principal)
-        .ok_or(ResetRepositoryError::AuthorityBindingMismatch)?;
+        .ok_or(ResetRepositoryError::NotMember)?;
     if !actor.is_active() {
-        return Err(ResetRepositoryError::AuthorityBindingMismatch);
+        return Err(ResetRepositoryError::NotMember);
     }
     if matches!(parsed.kind, ResetPreparationKind::Activation)
         && actor.role() != ParticipantRole::Admin
@@ -4049,5 +4310,73 @@ mod canonical_response_tests {
         }
         serde_json::from_value::<chat_dto::ConversationCoordinates>(json)
             .expect("coordinate must decode as the generated DTO");
+    }
+
+    #[test]
+    fn activate_reset_rate_limit_enforces_cooldown_convo_window_and_actor_window() {
+        let policy = ActivateResetRateLimit {
+            convo_cooldown_secs: 60,
+            convo_window_max: 2,
+            convo_window_secs: 600,
+            actor_window_max: 3,
+            actor_window_secs: 900,
+        };
+        let t0 = DateTime::parse_from_rfc3339("2026-12-15T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // Fresh conversation and actor: allowed.
+        assert_eq!(
+            evaluate_activate_reset_rate_limit(t0, &[], &[], policy),
+            Ok(())
+        );
+
+        // Inside per-conversation cooldown (30s after t0): rejected with Retry-After = 30.
+        let t1 = t0 + Duration::seconds(30);
+        assert_eq!(
+            evaluate_activate_reset_rate_limit(t1, &[t0], &[t0], policy),
+            Err(30)
+        );
+
+        // Exactly at cooldown expiry (60s after t0): allowed.
+        let t2 = t0 + Duration::seconds(60);
+        assert_eq!(
+            evaluate_activate_reset_rate_limit(t2, &[t0], &[t0], policy),
+            Ok(())
+        );
+
+        // After 2 resets in convo (at t2 and t0), a 3rd after cooldown is still
+        // rejected by the 600s convo window until t0 + 600s.
+        let t3 = t2 + Duration::seconds(100); // t0 + 160s
+        assert_eq!(
+            evaluate_activate_reset_rate_limit(t3, &[t2, t0], &[t2, t0], policy),
+            Err(440)
+        );
+
+        // Once t0 ages out of the 600s window, only t2 remains in window -> allowed.
+        let t4 = t0 + Duration::seconds(600);
+        assert_eq!(
+            evaluate_activate_reset_rate_limit(t4, &[t2, t0], &[t2, t0], policy),
+            Ok(())
+        );
+
+        // Per-actor cap across separate conversations: convo is fresh (empty),
+        // but actor already activated 3 resets in the last 900s -> rejected until
+        // the 3rd-newest actor reset ages out.
+        let a1 = t0;
+        let a2 = t0 + Duration::seconds(100);
+        let a3 = t0 + Duration::seconds(200);
+        let check_at = t0 + Duration::seconds(350);
+        assert_eq!(
+            evaluate_activate_reset_rate_limit(check_at, &[], &[a3, a2, a1], policy),
+            Err(550)
+        );
+
+        // When both cooldown and actor window trip simultaneously, return the max Retry-After.
+        let both_at = a3 + Duration::seconds(10); // cooldown remaining = 50s, actor window remaining = 690s
+        assert_eq!(
+            evaluate_activate_reset_rate_limit(both_at, &[a3], &[a3, a2, a1], policy),
+            Err(690)
+        );
     }
 }

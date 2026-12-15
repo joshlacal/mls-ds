@@ -602,11 +602,16 @@ impl DsResolver {
 
     /// Resolve a user's DS endpoint.
     ///
-    /// Ordering (ADR-010 D2): self → fresh cache → `#atproto_mls` DID-document
-    /// service entry → `blue.catbird.chat.declaration` repo record →
+    /// Ordering (ADR-010 D2 + P2-5a): self → fresh cache →
+    /// `blue.catbird.chat.declaration` repo record →
     /// `blue.catbird.chat.profile` legacy repo record →
     /// cache stale by at most one cache TTL → a live path's retryable failure →
     /// default DS → not found.
+    ///
+    /// User home-DS discovery never inspects a user's DID document for
+    /// `#atproto_mls`; `#atproto_mls` lives exclusively on each DS's own DID
+    /// document (resolved by [`Self::resolve_ds_did_to_endpoint`] and
+    /// [`Self::resolve_authority_ds_endpoint`]).
     ///
     /// An unexpired cache row counts as "fresh resolution" (the TTL defines
     /// freshness); expired rows are only consulted for non-authorizing routing
@@ -657,13 +662,6 @@ impl DsResolver {
 
         // A live path that could not answer now decided nothing (see `resolve`).
         let mut unavailable = None;
-
-        // `#atproto_mls` service entry in the user's DID document
-        match self.resolve_from_did_doc(user_did).await {
-            Ok(endpoint) => return Ok(endpoint),
-            Err(e) if e.is_retryable() && unavailable.is_none() => unavailable = Some(e),
-            Err(_) => {}
-        }
 
         // Declaration record (blue.catbird.chat.declaration/self)
         match self.resolve_from_declaration(user_did).await {
@@ -732,22 +730,6 @@ impl DsResolver {
         // answer: settling on the default DS would write a routing decision
         // the user's own records may contradict.
         let mut unavailable = None;
-
-        // `#atproto_mls` service entry in the user's DID document (ADR-010 D1)
-        match self.resolve_from_did_doc(user_did).await {
-            Ok(endpoint) => {
-                if let Err(e) = self.cache_mapping(user_did, &endpoint).await {
-                    return (Err(e), "hard_failure");
-                }
-                return (Ok(endpoint), "did_doc");
-            }
-            Err(e) => {
-                debug!(did = %crate::crypto::redact_for_log(user_did), error = %e, "DID-document #atproto_mls resolution failed, trying declaration record");
-                if e.is_retryable() && unavailable.is_none() {
-                    unavailable = Some(e);
-                }
-            }
-        }
 
         // Declaration record (blue.catbird.chat.declaration/self)
         match self.resolve_from_declaration(user_did).await {
@@ -1102,43 +1084,6 @@ impl DsResolver {
         .execute(&self.pool)
         .await?;
         Ok(())
-    }
-
-    /// Resolve the user's DS endpoint from the `#atproto_mls` service entry in
-    /// their DID document (ADR-010 D1).
-    ///
-    /// The service entry must have type `AtprotoMLSDeliveryService` and an
-    /// HTTPS `serviceEndpoint` (origin/base URL; clients append
-    /// `/xrpc/<nsid>`). An `#atproto_mls` entry with the wrong `type` is
-    /// logged and treated as not found.
-    async fn resolve_from_did_doc(&self, user_did: &str) -> Result<DsEndpoint, FederationError> {
-        let doc = self.fetch_did_document(user_did).await?;
-
-        let endpoint = extract_service(&doc, "atproto_mls", Some("AtprotoMLSDeliveryService"))
-            .ok_or_else(|| FederationError::ResolutionFailed {
-                did: user_did.to_string(),
-                kind: ResolutionFailureKind::ServiceMissing(
-                    "No #atproto_mls service in DID document".to_string(),
-                ),
-            })?
-            .to_string();
-
-        self.validate_remote_url(&endpoint).await?;
-
-        let ds_did = derive_ds_did_from_https_endpoint(&endpoint).ok_or_else(|| {
-            FederationError::ResolutionFailed {
-                did: user_did.to_string(),
-                kind: ResolutionFailureKind::InvalidDid(format!(
-                    "Could not derive DS DID from endpoint '{endpoint}'"
-                )),
-            }
-        })?;
-        Ok(DsEndpoint {
-            did: ds_did,
-            endpoint,
-            supported_cipher_suites: None,
-            federation_capabilities: None,
-        })
     }
 
     /// Fetch a bounded repo record from the user's PDS.
@@ -5397,5 +5342,170 @@ mod tests {
                 FederationError::Unsupported(_) | FederationError::ResolutionFailed { .. }
             )),
         }
+    }
+
+    #[cfg(feature = "sim")]
+    #[tokio::test]
+    async fn test_p2_5a_resolve_ignores_user_did_doc_atproto_mls_but_keeps_ds_did_doc() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let (pool, _db) = setup_cache_test_pool().await;
+        let self_ds = "did:web:self-ds.example.com";
+        let peer_ds = "did:web:peer-ds.example.com";
+        let peer_ds_endpoint = "https://peer-ds.example.com";
+        let pds_endpoint = "https://pds.example.com";
+        let user_only_did_doc = "did:web:alice-stale-diddoc.example.com";
+        let user_with_declaration = "did:web:bob-declared.example.com";
+
+        let peer_ds_doc = serde_json::json!({
+            "id": peer_ds,
+            "service": [{
+                "id": "#atproto_mls",
+                "type": "AtprotoMLSDeliveryService",
+                "serviceEndpoint": peer_ds_endpoint
+            }]
+        });
+        // User DID document erroneously carries `#atproto_mls`, plus a PDS with NO declaration record.
+        let alice_doc = serde_json::json!({
+            "id": user_only_did_doc,
+            "service": [
+                {
+                    "id": "#atproto_mls",
+                    "type": "AtprotoMLSDeliveryService",
+                    "serviceEndpoint": peer_ds_endpoint
+                },
+                {
+                    "id": "#atproto_pds",
+                    "type": "AtprotoPersonalDataServer",
+                    "serviceEndpoint": pds_endpoint
+                }
+            ]
+        });
+        // User DID document has only `#atproto_pds` (no `#atproto_mls`) and publishes `blue.catbird.chat.declaration/self`.
+        let bob_doc = serde_json::json!({
+            "id": user_with_declaration,
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": pds_endpoint
+            }]
+        });
+
+        let mut docs: HashMap<String, serde_json::Value> = HashMap::new();
+        docs.insert("peer-ds.example.com".to_owned(), peer_ds_doc);
+        docs.insert("alice-stale-diddoc.example.com".to_owned(), alice_doc);
+        docs.insert("bob-declared.example.com".to_owned(), bob_doc);
+        let docs = Arc::new(docs);
+
+        let http_transport: crate::sim_hooks::SimHttpTransport = Arc::new(move |req| {
+            let docs = Arc::clone(&docs);
+            Box::pin(async move {
+                let host = req.url.host_str().unwrap_or_default().to_owned();
+                let path = req.url.path().to_owned();
+                let (status, body) = if path.ends_with("/did.json") {
+                    match docs.get(&host) {
+                        Some(doc) => (200, serde_json::to_vec(doc).unwrap()),
+                        None => (404, b"{}".to_vec()),
+                    }
+                } else if path == "/xrpc/com.atproto.repo.getRecord" {
+                    let params: HashMap<String, String> = req
+                        .url
+                        .query_pairs()
+                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                        .collect();
+                    if params.get("repo").map(String::as_str) == Some(user_with_declaration)
+                        && params.get("collection").map(String::as_str)
+                            == Some("blue.catbird.chat.declaration")
+                        && params.get("rkey").map(String::as_str) == Some("self")
+                    {
+                        let record = serde_json::json!({
+                            "uri": format!("at://{user_with_declaration}/blue.catbird.chat.declaration/self"),
+                            "value": {
+                                "$type": "blue.catbird.chat.declaration",
+                                "protocolVersion": "1",
+                                "allowIncoming": "all",
+                                "deliveryService": peer_ds,
+                                "createdAt": "2026-12-15T00:00:00Z"
+                            }
+                        });
+                        (200, serde_json::to_vec(&record).unwrap())
+                    } else {
+                        (
+                            400,
+                            serde_json::to_vec(&serde_json::json!({ "error": "RecordNotFound" }))
+                                .unwrap(),
+                        )
+                    }
+                } else {
+                    (404, b"{}".to_vec())
+                };
+                Ok(http::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(body)
+                    .unwrap())
+            })
+        });
+        let dns_resolver: crate::sim_hooks::SimDnsResolver = Arc::new(|_| {
+            Ok(vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                93, 184, 216, 34,
+            ))])
+        });
+
+        let hooks = Arc::new(crate::sim_hooks::SimDsHooks {
+            service_did: self_ds.to_owned(),
+            self_endpoint: "https://self-ds.example.com".to_owned(),
+            signing_key_pem: None,
+            group_relay_hmac_secret: None,
+            http_transport,
+            dns_resolver,
+            retain_application_ciphertext: false,
+        });
+
+        crate::sim_hooks::scope_sim_ds(hooks, async move {
+            let resolver = DsResolver::new(
+                pool,
+                reqwest::Client::new(),
+                self_ds.to_owned(),
+                "https://self-ds.example.com".to_owned(),
+                None,
+                3600,
+            );
+
+            // 1. User DID-doc `#atproto_mls` MUST NOT resolve via `resolve()` or `resolve_uncached()`.
+            let (alice_res, alice_outcome) = resolver.resolve_with_outcome(user_only_did_doc).await;
+            assert!(
+                alice_res.is_err(),
+                "user DID-doc #atproto_mls must not be used for user discovery: {alice_res:?}"
+            );
+            assert_ne!(alice_outcome, "did_doc");
+            assert!(
+                resolver.resolve_uncached(user_only_did_doc).await.is_err(),
+                "resolve_uncached must also ignore user DID-doc #atproto_mls"
+            );
+
+            // 2. Valid `blue.catbird.chat.declaration/self` resolves cleanly (`outcome == "declaration"`).
+            let (bob_res, bob_outcome) = resolver.resolve_with_outcome(user_with_declaration).await;
+            assert_eq!(bob_outcome, "declaration");
+            let bob_ep = bob_res.expect("declaration resolution succeeds");
+            assert_eq!(bob_ep.did, peer_ds);
+            assert_eq!(bob_ep.endpoint, peer_ds_endpoint);
+
+            // 3. A DS's OWN DID doc `#atproto_mls` STILL resolves cleanly.
+            let ds_ep = resolver
+                .resolve_ds_did_to_endpoint(peer_ds)
+                .await
+                .expect("DS own DID-doc #atproto_mls must continue resolving");
+            assert_eq!(ds_ep, peer_ds_endpoint);
+
+            let auth_ds_ep = resolver
+                .resolve_authority_ds_endpoint(peer_ds)
+                .await
+                .expect("DS authority DID-doc #atproto_mls must continue resolving");
+            assert_eq!(auth_ds_ep.did, peer_ds);
+            assert_eq!(auth_ds_ep.endpoint, peer_ds_endpoint);
+        })
+        .await;
     }
 }

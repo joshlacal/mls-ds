@@ -1316,19 +1316,30 @@ async fn get_group_state(
             "invalid deletionsAfter",
         );
     }
-    match resolver(&state.pool)
-        .resolve_authoritative_ds(&request.actor_did)
-        .await
+    let actor_home_did = match crate::federation::canonical_relay::pinned_direct_home_ds(
+        &state.pool,
+        request.conversation_id,
+        None,
+        &request.actor_did,
+    )
+    .await
     {
-        Ok(home) if crate::identity::dids_equivalent(&home.did, &caller) => {}
-        Ok(_) => {
-            return s2s_err(
-                StatusCode::FORBIDDEN,
-                "NotAuthorized",
-                "caller is not actor's home",
-            )
-        }
+        Ok(Some(pinned_home)) => pinned_home,
+        Ok(None) => match resolver(&state.pool)
+            .resolve_authoritative_ds(&request.actor_did)
+            .await
+        {
+            Ok(home) => home.did,
+            Err(e) => return RelayFailure::federation(e).into_response(),
+        },
         Err(e) => return RelayFailure::federation(e).into_response(),
+    };
+    if !crate::identity::dids_equivalent(&actor_home_did, &caller) {
+        return s2s_err(
+            StatusCode::FORBIDDEN,
+            "NotAuthorized",
+            "caller is not actor's home",
+        );
     }
     let staged: bool = match sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM chat.devices WHERE user_did=$1 AND device_id=$2)",
@@ -1426,19 +1437,30 @@ async fn get_group_pending_welcomes(
         Ok(request) => request,
         Err(e) => return s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", e.to_string()),
     };
-    match resolver(&state.pool)
-        .resolve_authoritative_ds(&request.actor_did)
-        .await
+    let actor_home_did = match crate::federation::canonical_relay::pinned_direct_home_ds(
+        &state.pool,
+        request.conversation_id,
+        None,
+        &request.actor_did,
+    )
+    .await
     {
-        Ok(home) if crate::identity::dids_equivalent(&home.did, &caller) => {}
-        Ok(_) => {
-            return s2s_err(
-                StatusCode::FORBIDDEN,
-                "NotAuthorized",
-                "caller is not actor's home",
-            )
-        }
+        Ok(Some(pinned_home)) => pinned_home,
+        Ok(None) => match resolver(&state.pool)
+            .resolve_authoritative_ds(&request.actor_did)
+            .await
+        {
+            Ok(home) => home.did,
+            Err(e) => return RelayFailure::federation(e).into_response(),
+        },
         Err(e) => return RelayFailure::federation(e).into_response(),
+    };
+    if !crate::identity::dids_equivalent(&actor_home_did, &caller) {
+        return s2s_err(
+            StatusCode::FORBIDDEN,
+            "NotAuthorized",
+            "caller is not actor's home",
+        );
     }
     let read = async {
         let mut tx = state.pool.begin().await?;
@@ -1639,18 +1661,32 @@ pub(super) async fn prepare_first_group_recovery_device(
     validate_first_execution_signed_at(signed.signed_at(), received_at)
         .map_err(RelayFailure::denied)?;
     let destination = resolver(&state.pool);
-    let home = destination
-        .resolve_authoritative_ds(&request.actor_did)
-        .await
-        .map_err(RelayFailure::federation)?;
-    if !crate::identity::dids_equivalent(&home.did, caller)
+    let home_did = match crate::federation::canonical_relay::pinned_direct_home_ds(
+        &state.pool,
+        request.conversation_id,
+        None,
+        &request.actor_did,
+    )
+    .await
+    .map_err(RelayFailure::federation)?
+    {
+        Some(pinned_home) => pinned_home,
+        None => {
+            destination
+                .resolve_authoritative_ds(&request.actor_did)
+                .await
+                .map_err(RelayFailure::federation)?
+                .did
+        }
+    };
+    if !crate::identity::dids_equivalent(&home_did, caller)
         || crate::identity::dids_equivalent(caller, &state.self_did)
     {
         return Err(RelayFailure::denied(
             "caller is not the recovery device's authoritative home",
         ));
     }
-    let routes = BTreeMap::from([(request.actor_did.clone(), Some(home.did))]);
+    let routes = BTreeMap::from([(request.actor_did.clone(), Some(home_did))]);
     let device = remote_devices(&state.pool, &routes)
         .await
         .map_err(RelayFailure::federation)?
@@ -2268,11 +2304,26 @@ async fn get_labyrinth_directory(
                 .fetch_one(&state.pool)
                 .await
                 .map_err(RelayFailure::storage)?;
-                let actor_home = resolver
-                    .resolve_authoritative_ds(&request.actor_did)
+                let actor_home_did =
+                    match crate::federation::canonical_relay::pinned_direct_home_ds(
+                        &state.pool,
+                        conversation,
+                        None,
+                        &request.actor_did,
+                    )
                     .await
-                    .map_err(RelayFailure::federation)?;
-                if !historical_member || !crate::identity::dids_equivalent(&actor_home.did, &caller)
+                    .map_err(RelayFailure::federation)?
+                    {
+                        Some(pinned_home) => pinned_home,
+                        None => {
+                            resolver
+                                .resolve_authoritative_ds(&request.actor_did)
+                                .await
+                                .map_err(RelayFailure::federation)?
+                                .did
+                        }
+                    };
+                if !historical_member || !crate::identity::dids_equivalent(&actor_home_did, &caller)
                 {
                     return Err(RelayFailure::denied(
                         "caller has no participant authority at this conversation sequencer",
