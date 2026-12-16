@@ -1,10 +1,10 @@
 # Conversation Spaces, close, and account deletion
 
-Encrypted history archive records (`blue.catbird.partridge.batch`, `.mek`, `.authorRedaction`, and `.attachmentManifest`, cut over from `blue.catbird.labyrinth.*` in `#108`) live in each member's own repository inside the conversation's AT Protocol Space (`#atproto_spaces` PDS or `atproto-spacesd`). `mls-ds` stores zero archive ciphertext, zero batch references, and zero MEKs.
+Encrypted history archive records (`blue.catbird.partridge.batch`, `.mek`, `.authorRedaction`, and `.attachmentManifest`, cut over from `blue.catbird.labyrinth.*` in `#108`) live in each member's own repository inside the conversation's AT Protocol Space (`#atproto_spaces` PDS or `atproto-spacesd`). In that configuration, the delivery role forwards requests without storing the archive. A deployment may also run the built-in Space host. Check its storage separately.
 
-**Decoupled 5-plane architecture (`CB-44`–`CB-48`).** `mls-ds` is purely a live per-group RFC 9420 MLS sequencing relay (`I2`) and `I13` (`#mls-receipt-1`) receipt issuer:
+**Separate service roles (`CB-44`–`CB-48`).** The delivery role sequences live messages per group and issues signed receipts. The following responsibilities can run on separate hosts.
 - Encrypted archive hosting and capability enforcement live on member `#atproto_spaces` PDSes (with fallback hosting on `atproto-spacesd`).
-- History backup epoch-witness chains and `mailboxKeys` discovery live in `labyrinth-witness`.
+- The account’s personal data server publishes `mailboxKeys`. The independent `labyrinth-witness` service provides the second source for checking the directory.
 - v3 hybrid post-quantum recovery-share custody lives in `labyrinth-recovery`.
 - Earlier pre-clean-slate DS-retained batch tables (`thread_storage`, `batches`) were dropped in `20261031200001_clean_slate_spaces_only.sql` (historical notes remain in [SPACE_CONVERSATION_STORAGE_VERIFICATION.md](SPACE_CONVERSATION_STORAGE_VERIFICATION.md)), and transitional `partridge` / `space_host` compatibility mounts remaining on `mls-ds` `main` from `#108` are still used by compatible clients.
 

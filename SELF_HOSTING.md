@@ -1,8 +1,8 @@
 # Self-hosting `mls-ds`
 
-`mls-ds` (`catbird-server`) is Catbird's stateless federated RFC 9420 MLS delivery service (DS) and per-group sequencer. Each account names one home DS in its PDS record `blue.catbird.chat.declaration/self`, and that account's clients talk only to that home. Homes reach each other through authenticated server-to-server (S2S) calls under `blue.catbird.mlsDS.*`.
+`mls-ds` (`catbird-server`) is Catbird's federated RFC 9420 MLS delivery service (DS) and per-group sequencer. Each account names one home DS in its PDS record `blue.catbird.chat.declaration/self`, and clients send delivery requests to that home. Homes reach each other through authenticated server-to-server (S2S) calls under `blue.catbird.mlsDS.*`.
 
-Under the `CB-44`–`CB-48` 5-plane decoupling architecture, `mls-ds` keeps transient operational delivery and sequencing state only: it is a per-group RFC 9420 sequencing relay (`I2` gap-free `seq`) and `I13` (`#mls-receipt-1`) receipt issuer. Long-term encrypted history archives, message keys, and media live in AT Protocol Spaces (`blue.catbird.partridge.*`) on `#atproto_spaces` PDSes, while history backup epoch-witness chains, v3 recovery-share custody, and non-Spaces PDS fallback hosting can run separately in `labyrinth-witness`, `labyrinth-recovery`, and `atproto-spacesd`.
+The delivery role sequences messages per group and issues signed receipts. Dedicated services can host archive Spaces, witness directory updates and keep recovery shares. The same server binary still includes [Partridge handlers](server/src/handlers/labyrinth/) and [Space hosting](server/src/space_host/). Verify the accounts and endpoints that rely on these services before changing database retention or moving traffic. See the [storage guide](docs/SPACE_CONVERSATION_STORAGE.md).
 
 ## Status
 
