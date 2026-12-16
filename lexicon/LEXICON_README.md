@@ -1,12 +1,12 @@
 # Delivery service lexicons
 
-This directory contains local AT Protocol lexicon JSON grouped by namespace. To change an API type, start with the canonical PetrelCatbird schemas and reconcile the generated PetrelCatbird bindings and their consumers. The server imports Rust types from `petrel_catbird::generated::blue::catbird` through its [namespace facade](../server/src/blue_catbird.rs). The [CI workflow](../.github/workflows/mls-deploy.yml) pins the sibling revisions.
+This directory contains local AT Protocol lexicon JSON grouped by namespace. Canonical schema authority lives in `PetrelCatbird`: to change an API type, update the `PetrelCatbird` lexicon schemas first, regenerate `petrel-catbird`, and repin `PETREL_CATBIRD_REV` in [../.github/workflows/mls-deploy.yml](../.github/workflows/mls-deploy.yml). `catbird-server` imports generated Rust types from `petrel_catbird::generated::blue::catbird` through [`server/src/blue_catbird.rs`](../server/src/blue_catbird.rs) (see [`../codegen/README.md`](../codegen/README.md) for the standalone `mls-codegen` tool).
 
 | Directory | What it describes |
 | --- | --- |
-| [chat](blue/catbird/chat) | Client queries, procedures and the WebSocket subscription, the `authFull` permission set, plus declaration, device and device-revocation records. |
-| [labyrinth](blue/catbird/labyrinth) | Labyrinth records, Space types and service methods. The directory and recovery handlers run on the delivery service. |
-| [mlsDS](blue/catbird/mlsDS) | Federation lexicons including delivery, sequencer and peer administration methods. Additional internal federation routes are defined in the server. |
-| [bskychat](blue/catbird/bskychat) | Bluesky chat polling methods used by Nest. |
+| `chat` (`blue/catbird/chat`) | The 44 authenticated client HTTP queries and procedures in `blue.catbird.chat.authFull`, public `getInviteLinkPreview`, WebSocket `subscribeEvents`, and PDS transparency/declaration records (`declaration`, `device`, `deviceRevocation`). |
+| `mlsDS` (`blue/catbird/mlsDS`) | Server-to-server federation lexicons covering group/direct-request delivery, sequencer migration, invite-link relays, and peer administration. |
+| `bskychat` (`blue/catbird/bskychat`) | Bluesky DM polling methods used by `nest`. |
+| `labyrinth` / `partridge` | Legacy local schema copies from before the Partridge (`blue.catbird.partridge.*`, `#108`) cutover and `CB-44`–`CB-48` decoupling (history backup witness chains, recovery-share custody, and fallback Space hosting live in `labyrinth-witness`, `labyrinth-recovery`, and `atproto-spacesd`). |
 
-For the methods the delivery service actually mounts, use the [server route reference](../server/README.md#routes).
+For the exact HTTP and WebSocket surfaces `catbird-server` mounts, use the [server route reference](../server/README.md#routes).
