@@ -228,6 +228,19 @@ class TestGateTests(unittest.TestCase):
         self.assertIn("--test deterministic_server_clock_test", self.workflow)
         self.assertNotIn("continue-on-error", self.workflow)
 
+    def test_ci_checks_both_declared_and_mounted_chat_endpoints(self):
+        targets = {name for _, _, names, filters, _ in cargo_tests(self.workflow)
+                   if not filters for name in names}
+        self.assertLessEqual({"chat_protocol_error", "chat_protocol_route_inventory"}, targets)
+
+    def test_ci_verifies_clean_chat_preflight_without_rewriting_the_seal(self):
+        checks = [line for line, _, targets, filters, _ in cargo_tests(self.workflow)
+                  if "clean_chat_empty_preflight" in targets and not filters]
+        self.assertTrue(checks, "CI must exercise the full migration catalog")
+        self.assertTrue(any("--include-ignored" in line for line in checks),
+                        "reseal_clean_slate_catalog must run in check mode")
+        self.assertNotRegex(self.workflow, r"""CLEAN_CHAT_PREFLIGHT_RESEAL\s*[:=]\s*['"]?write""")
+
     def test_dec1_database_suites_are_required_with_test_support(self):
         commands = list(cargo_tests(self.workflow))
         for target in {
