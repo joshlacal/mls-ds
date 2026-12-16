@@ -1,6 +1,6 @@
 # `mls-ds` Contributor & Agent Guide
 
-`mls-ds` is Catbird's stateless federated RFC 9420 MLS delivery service and per-group sequencer on the AT Protocol.
+`mls-ds` is Catbird's federated RFC 9420 MLS delivery service and per-group sequencer on the AT Protocol.
 
 ## Version Control & Confidentiality Rules
 
@@ -12,7 +12,7 @@
 
 | Path | Crate / Binary | Role |
 |---|---|---|
-| `server/` | `catbird-server` (default workspace member) | Axum 0.8 MLS delivery service, per-group sequencer, `I13` (`#mls-receipt-1`) receipt issuer, S2S federation engine, and stateless `/rendezvous` relay. |
+| `server/` | `catbird-server` (default workspace member) | Axum 0.8 MLS delivery service, per-group sequencer, `I13` (`#mls-receipt-1`) receipt issuer, S2S federation engine, and ephemeral `/rendezvous` relay. |
 | `codegen/` | `mls-codegen` (`gen-lexicons`) | Standalone lexicon codegen tool retained for explicit local schema generation. `catbird-server` imports generated types from `petrel-catbird` (`server/src/blue_catbird.rs`). |
 | `e2e-tests/` | `mls-e2e-tests` (excluded from workspace) | Multi-device, direct-request, reset/failover, and two-node Docker federation integration tests. |
 | `e2e-birdaemon/` | `e2e-birdaemon` (excluded from workspace) | Two-home full-cutover suite exercising `BIRDaemon` against `clean_slate_federation_fixture`. |
@@ -22,7 +22,7 @@
 
 1. **Decoupled MLS Sequencing Plane (`CB-44`–`CB-48`):**
    - `mls-ds` is a live RFC 9420 sequencing relay (`I2` gap-free `seq`) and `I13` (`#mls-receipt-1`) receipt issuer. It holds zero MLS group secrets, zero message plaintext, and zero media blobs.
-   - Long-term encrypted history archives (`blue.catbird.partridge.*`) live in AT Protocol Spaces (`#atproto_spaces`). Under `CB-44`–`CB-48`, history backup epoch-witness chains, v3 recovery-share custody, and non-Spaces PDS fallback hosting belong to `labyrinth-witness`, `labyrinth-recovery`, and `atproto-spacesd` rather than `mls-ds` (any transitional `partridge` / `space_host` handlers remaining on `main` from `#108` still serve compatible clients. Do not add new backup, Space ACL, or recovery-share state to `mls-ds`).
+   - Encrypted archives live in AT Protocol Spaces. The dedicated `labyrinth-witness`, `labyrinth-recovery` and `atproto-spacesd` services handle epoch witnessing, recovery shares and fallback Space hosting. [Built-in Partridge and Space routes](server/README.md#routes) still serve compatible clients. Preserve those paths during migration and direct new backup features to the dedicated services.
 2. **Cryptographic Profile (`#108`, `#110`):**
    - OpenMLS `=0.10.0-rc.1` (`openmls_libcrux_crypto =0.5.0-rc.1`, `libcrux-kem =0.0.11`) with hybrid PQ ciphersuite `0x0010` (`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`).
    - Bounded `0xFF02` (`partridge_epoch_floor`) `LeafNode` capability floor extension (`6d157280e87a`, Workstream D §1a).

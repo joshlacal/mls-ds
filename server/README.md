@@ -6,7 +6,7 @@ The Rust/Axum delivery service and per-group RFC 9420 MLS sequencer behind `blue
 
 ## Build and run
 
-Place the pinned `Petrel` and `PetrelCatbird` checkouts (plus `labyrinth` for the current `labyrinth-protocol` dependency under `CB-44`–`CB-48`) beside this repository. Configure a development PostgreSQL 16 database before running the binary. See the [developer quickstart](../DEVELOPER_QUICKSTART.md).
+Place the pinned `Petrel` and `PetrelCatbird` checkouts (plus `labyrinth` for the current `labyrinth-protocol` dependency under `CB-44`–`CB-48`) beside this repository. Before running the binary, configure a development PostgreSQL 16 database and [service identity](../SELF_HOSTING.md#2-identity-and-keys). See the [developer quickstart](../DEVELOPER_QUICKSTART.md).
 
 From `server/` (default features `namespace-bluecatbird` and `server-bin`):
 
@@ -25,8 +25,10 @@ cargo run --locked --bin catbird-server
 |---|---|---|
 | `/health`, `/health/live`, `/health/ready` | always | Liveness and readiness probes |
 | `/metrics` | `ENABLE_METRICS` is truthy | `METRICS_TOKEN`, if set, is a required bearer token |
-| `blue.catbird.chat.*` | always | **44 authenticated HTTP XRPC endpoints** (matching `blue.catbird.chat.authFull`), plus public `getInviteLinkPreview` and WebSocket `subscribeEvents` (46 routes total); answers `CutoverRequired` until `CHAT_CUTOVER_ENABLED` is set |
+| `blue.catbird.chat.*` | always | **44 authenticated HTTP XRPC endpoints** (matching `blue.catbird.chat.authFull`), plus public `getInviteLinkPreview` and WebSocket `subscribeEvents` (46 routes total). The [route inventory](tests/chat_protocol_route_inventory.rs) records each endpoint’s response with chat disabled. |
 | `blue.catbird.mlsDS.*` | always | S2S federation transport, group invite-link / join-request relays, and peer administration |
+| `blue.catbird.partridge.*` | `PARTRIDGE_ENABLED` or `LABYRINTH_ENABLED` is truthy | [Six procedures and seven queries](src/handlers/labyrinth/mod.rs) for epoch heads, the device directory, account cleanup and recovery shares |
+| `com.atproto.space.*`, `com.atproto.memberspace.*`, `com.atproto.managedspace.*` | [Space host configuration](src/space_host/mod.rs) loads a service DID and a P-256 PKCS#8 key from `SPACE_HOST_SIGNING_KEY_PEM` or, if absent, `SIGNING_KEY_PEM` | [Built-in Space host](src/space_host/handlers.rs), separate from the two client relay procedures |
 | `/rendezvous`, `/rendezvous/{id}` | always | Unauthenticated, identity-free ephemeral pairing relay (`POST`, `GET`, `PUT` with strong `If-Match`, `DELETE`; ≤ 16 KiB opaque bytes, 180 s TTL, `ETag` `1..=3`, per-IP rate-limited) |
 | `did:web` document path | `RECEIPT_ISSUANCE_MODE=issue` | Serves `RECEIPT_DID_DOCUMENT_JSON` (`/.well-known/did.json` or `/<path>/did.json`) |
 
@@ -36,7 +38,9 @@ cargo run --locked --bin catbird-server
 
 Clients call only their home DS. Calls authenticate with an ATProto service-auth JWT for `{SERVICE_DID}#atproto_mls`: at most 60 s lifetime, exact `lxm`, unique `jti`. The public `getInviteLinkPreview` query accepts unauthenticated requests (and `OPTIONS`). The `subscribeEvents` WebSocket presents a one-use ticket from `getSubscriptionTicket`. Mutations carry the device's Ed25519 signed request; `approveDevice` enforces verified actor identity (`7515ec335989`). Device-scoped chat GETs also require the enrolled device's Ed25519 signature over the endpoint, canonical query, account DID, device ID and issuance time.
 
-Enabling chat cutover **or federation** requires a valid service signer: federation requires `SIGNING_KEY_PEM`, while chat additionally requires `RECEIPT_ISSUANCE_MODE=issue` with valid `RECEIPT_SIGNING_KEY_PEM`, `RECEIPT_VERIFICATION_METHOD`, and `RECEIPT_DID_DOCUMENT_JSON`, with the two signing keys distinct. A signer-enabled server rejects an application send without `archiveCommitment` before sequencing it, so every accepted application entry receives an `I13` receipt.
+Enabling chat cutover **or federation** requires separate service and receipt signing keys. Set `SIGNING_KEY_PEM` for the [service identity](../SELF_HOSTING.md#2-identity-and-keys) and configure `RECEIPT_ISSUANCE_MODE=issue` with valid `RECEIPT_SIGNING_KEY_PEM`, `RECEIPT_VERIFICATION_METHOD` and `RECEIPT_DID_DOCUMENT_JSON`. Chat cutover also requires the [recovery key and deletion journal](docs/recovery-shares.md#required-mounts), even if the Partridge routes are disabled.
+
+A signer-enabled server rejects an application send without `archiveCommitment` before sequencing it, so every accepted application entry receives an `I13` receipt.
 
 | Method (body limit) | Endpoints |
 |---|---|
@@ -60,7 +64,7 @@ Workstream C (`#109`) adds per-generation 1:1 Pair coordinator pinning (`2026121
 |---|---|
 | Original DS routes | POST `deliverMessage`, `deliverWelcome`, `submitCommit` (15 MiB each), `transferSequencer`; GET `fetchKeyPackage` (reserves a recovery KeyPackage for the calling DS), `getConvoDigest`, `getConvoEvents`, `healthCheck` (unauthenticated) |
 | Peer administration | GET `getFederationPeers`, `getFederationMode`; POST `upsertFederationPeer`, `deleteFederationPeer`, `setFederationMode` (callers in `FEDERATION_ADMIN_DIDS`). GET `resolveDeliveryService` (any authenticated user). |
-| Groups and cross-home effects | POST `relayGroupMutation`, `deliverGroupEntry`, `deliverTransportControlEntry` (15 MiB each); `resolveGroupDevices`; `fetchKeyPackage` (pending participant's signed acceptance or active member's signed leaf-recovery request); `getGroupConversationState`, `getGroupPendingWelcomes`, `notifyEntriesPruned` (64 KiB each); `getGroupRecoveryReadWindow` (8 KiB); `relayEntryAck`, `relayAccountDeletion` (16 KiB each) |
+| Groups and cross-home effects | POST `relayGroupMutation`, `deliverGroupEntry`, `deliverTransportControlEntry` (15 MiB each); `resolveGroupDevices`; `fetchKeyPackage` (pending participant's signed acceptance or active member's signed leaf-recovery request); `getPartridgeDirectory`, `getGroupConversationState`, `getGroupPendingWelcomes`, `notifyEntriesPruned` (64 KiB each), `getGroupRecoveryReadWindow` (8 KiB), `relayEntryAck` (16 KiB), `relayAccountDeletion` (96 KiB) |
 | Group invite links and join requests | POST `relayInviteLinkMutation`, `getGroupInviteLinks`, `getGroupJoinRequests`, `deliverJoinRequestEvent` |
 | C33 direct requests | POST `reserveRecipientBootstrap`, `releaseRecipientBootstrap`, `prepareDirectRequest`, `deliverAcceptance`, `deliverAcceptanceEntry` (64 KiB each); `publishDirectRequest`, `deliverDirectRequest` (16 MiB each); `relaySendMessage`, `deliverMessageEntry` (15 MiB each); GET `getDirectRequestOutcome` |
 
@@ -69,7 +73,8 @@ Workstream C (`#109`) adds per-generation 1:1 Pair coordinator pinning (`2026121
 | Worker | Runs when |
 |---|---|
 | Federation outbox handoff | always |
-| Outbound S2S queue and reconciliation | federation enabled and `SIGNING_KEY_PEM` set |
+| Outbound S2S queue and reconciliation | federation enabled with service authentication configured |
+| Partridge retention sweep | `PARTRIDGE_ENABLED` or `LABYRINTH_ENABLED` is truthy |
 | Expiry sweeper (active-device receipt cleanup, 72-hour acknowledgement floor, **30-day** application ciphertext ceiling, request expiry, 7-day abandoned `pending_approval` device expiry) and 60-day device dormancy plus one day for timestamp rounding | `CHAT_CUTOVER_ENABLED` |
 | Direct-request push wakes | `CHAT_REQUEST_PUSH_ENABLED` |
 | Rate-limiter, rendezvous TTL, and JTI-replay cleanup | always, periodic in-process sweep |
@@ -94,7 +99,7 @@ Workstream C (`#109`) adds per-generation 1:1 Pair coordinator pinning (`2026121
 
 ## Tests
 
-PostgreSQL 16 on `127.0.0.1:5432`, with a role that can create databases. Each test mints and drops its own database; the guarded URLs below name only the maintenance database and must match exactly.
+For the standard PostgreSQL 16 fixtures on `127.0.0.1:5432`, use the exact URLs below and a role that can create disposable databases. The catalog generator also supports a private loopback cluster as described below.
 
 | Suite | Environment |
 |---|---|
@@ -113,7 +118,31 @@ cargo test --features sim --test deterministic_server_clock_test
 cargo test --test clean_chat_empty_preflight
 ```
 
-`clean_chat_empty_preflight` runs [the generated migration check](scripts/assert_clean_chat_empty.sql). Its seal lists each accepted version and checksum. Follow the [migration guide](migrations/README.md) to check or regenerate the seal. Never hand-edit the relation or checksum arrays.
+### Verify or regenerate the migration catalog
+
+`clean_chat_empty_preflight` runs [the database check](scripts/assert_clean_chat_empty.sql) against disposable databases. The [migration guide](migrations/README.md#status) tracks the versions covered by its generated seal. Never hand-edit the relation or checksum arrays.
+
+After a migration change, use a private PostgreSQL 16 cluster with a login role that has `CREATEDB`. The first migration also expects a role named `catbird` and a database named `catbird` owned by the test login. Set `PRIVATE_TEST_DATABASE_URL` to `postgresql://<test-role>@127.0.0.1:<port>/postgres` with an explicit port of at least 1024 other than 5432. From `server/`, with the locked dependencies cached, run the [generator](tests/clean_chat_empty_preflight.rs) once to write the seal.
+
+```sh
+TEST_DATABASE_URL="${PRIVATE_TEST_DATABASE_URL:?Set the private test cluster URL}" \
+CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED=handlers-and-legacy-apis-sealed \
+CLEAN_CHAT_PREFLIGHT_RESEAL=write \
+rustup run 1.99.1 cargo test --locked --offline --test clean_chat_empty_preflight \
+  -- --ignored --exact reseal_clean_slate_catalog
+```
+
+Review the diff in `scripts/assert_clean_chat_empty.sql`. Only the generated clean-slate block should change. To check the seal and run the full suite without rewriting it, use the same cluster and run this command.
+
+```sh
+TEST_DATABASE_URL="${PRIVATE_TEST_DATABASE_URL:?Set the private test cluster URL}" \
+CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED=handlers-and-legacy-apis-sealed \
+CLEAN_CHAT_PREFLIGHT_RESEAL=check \
+rustup run 1.99.1 cargo test --locked --offline --test clean_chat_empty_preflight \
+  -- --include-ignored --test-threads=1
+```
+
+### Federation tests
 
 `../scripts/federation-hostile-test-gate.sh` runs the hostile-peer regressions (group relay security, peer policy, untrusted JWT issuers, hostile bootstrap admission, forged or mismatched receipts, untrusted-peer routing).
 

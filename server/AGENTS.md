@@ -6,7 +6,7 @@ Read the root [../AGENTS.md](../AGENTS.md) for Jujutsu (`jj`) VCS discipline, th
 
 ## Change a route
 
-Start with the relevant handler module: [client chat](src/handlers/chat/mod.rs) (44 authenticated HTTP XRPC endpoints + public `getInviteLinkPreview` + WebSocket `subscribeEvents`), [S2S federation](src/handlers/ds/mod.rs) (`blue.catbird.mlsDS.*` and group/direct-request relays in `src/main.rs`), or the stateless [`/rendezvous` relay](src/rendezvous.rs). Do not add new history-backup witness, recovery-share, or Space-ACL endpoints to `catbird-server` (`CB-44`–`CB-48`; transitional `handlers/labyrinth` and `space_host` modules on `main` are still used by compatible clients).
+Start with the relevant handler module: [client chat](src/handlers/chat/mod.rs) (44 authenticated HTTP XRPC endpoints + public `getInviteLinkPreview` + WebSocket `subscribeEvents`), [S2S federation](src/handlers/ds/mod.rs) (`blue.catbird.mlsDS.*` and group/direct-request relays in `src/main.rs`), or the ephemeral [`/rendezvous` relay](src/rendezvous.rs). Do not add new history-backup witness, recovery-share, or Space-ACL endpoints to `catbird-server` (`CB-44`–`CB-48`; transitional `handlers/labyrinth` and `space_host` modules on `main` are still used by compatible clients).
 
 Check the canonical `PetrelCatbird` lexicon, body limit (`src/lib.rs::request_body_limit`), and device-signature or service-auth contract before changing a handler. The server imports generated types through the [`PetrelCatbird` facade](src/blue_catbird.rs).
 
