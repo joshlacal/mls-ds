@@ -6,7 +6,7 @@ The Rust/Axum delivery service and per-group RFC 9420 MLS sequencer behind `blue
 
 ## Build and run
 
-Place the pinned `Petrel` and `PetrelCatbird` checkouts (plus `labyrinth` until `feat/decouple-labyrinth-mls-ds` drops the transitional `labyrinth-protocol` dependency under `CB-44`–`CB-48`) beside this repository. Configure a development PostgreSQL 16 database before running the binary. See the [developer quickstart](../DEVELOPER_QUICKSTART.md).
+Place the pinned `Petrel` and `PetrelCatbird` checkouts (plus `labyrinth` for the current `labyrinth-protocol` dependency under `CB-44`–`CB-48`) beside this repository. Configure a development PostgreSQL 16 database before running the binary. See the [developer quickstart](../DEVELOPER_QUICKSTART.md).
 
 From `server/` (default features `namespace-bluecatbird` and `server-bin`):
 
@@ -30,7 +30,7 @@ cargo run --locked --bin catbird-server
 | `/rendezvous`, `/rendezvous/{id}` | always | Unauthenticated, identity-free ephemeral pairing relay (`POST`, `GET`, `PUT` with strong `If-Match`, `DELETE`; ≤ 16 KiB opaque bytes, 180 s TTL, `ETag` `1..=3`, per-IP rate-limited) |
 | `did:web` document path | `RECEIPT_ISSUANCE_MODE=issue` | Serves `RECEIPT_DID_DOCUMENT_JSON` (`/.well-known/did.json` or `/<path>/did.json`) |
 
-> **Decoupling note (`CB-44`–`CB-48`):** `mls-ds` is strictly the live RFC 9420 MLS sequencing relay and `I13` (`#mls-receipt-1`) receipt issuer. History backup epoch-witness chains, v3 recovery-share custody, and fallback Space hosting are decoupled into `labyrinth-witness`, `labyrinth-recovery`, and `atproto-spacesd` (and member PDSes advertising `#atproto_spaces` under `blue.catbird.partridge.*`). Any transitional `blue.catbird.partridge.*` (`1.5 MiB` body cap) or `com.atproto.space.*` compatibility mounts still compiled on `main` (`b5b2de074e46` from `#108`) are retired by `feat/decouple-labyrinth-mls-ds` (`blue.catbird.labyrinth.*` is already retired).
+> **Service boundaries (`CB-44`–`CB-48`).** The standalone services can host Spaces, witness epoch heads and store recovery shares. This server still mounts [Partridge routes](src/handlers/labyrinth/mod.rs) and [Space relays](src/handlers/chat/mod.rs) and depends on `labyrinth-protocol`. Verify client discovery, fallback and migration order before retiring any of these paths.
 
 ### Client: `blue.catbird.chat.*`
 
@@ -70,7 +70,7 @@ Workstream C (`#109`) adds per-generation 1:1 Pair coordinator pinning (`2026121
 |---|---|
 | Federation outbox handoff | always |
 | Outbound S2S queue and reconciliation | federation enabled and `SIGNING_KEY_PEM` set |
-| Expiry sweeper (active-device receipt cleanup, **72-hour** application ciphertext ceiling, request expiry, 7-day abandoned `pending_approval` device expiry) and **48-hour** device dormancy | `CHAT_CUTOVER_ENABLED` |
+| Expiry sweeper (active-device receipt cleanup, 72-hour acknowledgement floor, **30-day** application ciphertext ceiling, request expiry, 7-day abandoned `pending_approval` device expiry) and 60-day device dormancy plus one day for timestamp rounding | `CHAT_CUTOVER_ENABLED` |
 | Direct-request push wakes | `CHAT_REQUEST_PUSH_ENABLED` |
 | Rate-limiter, rendezvous TTL, and JTI-replay cleanup | always, periodic in-process sweep |
 
@@ -113,7 +113,7 @@ cargo test --features sim --test deterministic_server_clock_test
 cargo test --test clean_chat_empty_preflight
 ```
 
-`clean_chat_empty_preflight` runs `scripts/assert_clean_chat_empty.sql`, which accepts only a sealed migration catalog. The generated catalog covers 159 migrations through `20261201000001`. Nine later migrations (`20261202000001` through `20261215000002`, bringing the total to 168; see steps `05`–`10` in [`../scripts/pq0010-cutover/README.md`](../scripts/pq0010-cutover/README.md)) are outside that generated seal. See `migrations/README.md` for exact versions and resealing commands. Never hand-edit the generated relation or checksum arrays.
+`clean_chat_empty_preflight` runs [the generated migration check](scripts/assert_clean_chat_empty.sql). Its seal lists each accepted version and checksum. Follow the [migration guide](migrations/README.md) to check or regenerate the seal. Never hand-edit the relation or checksum arrays.
 
 `../scripts/federation-hostile-test-gate.sh` runs the hostile-peer regressions (group relay security, peer policy, untrusted JWT issuers, hostile bootstrap admission, forged or mismatched receipts, untrusted-peer routing).
 

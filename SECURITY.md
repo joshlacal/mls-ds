@@ -3,8 +3,8 @@
 ## Security Architecture Highlights
 
 - **Memory safety:** `#![forbid(unsafe_code)]` is enforced across both workspace crates (`server/` and `codegen/`).
-- **Zero plaintext / zero group secrets:** `mls-ds` is a stateless per-group RFC 9420 sequencing relay and `I13` (`#mls-receipt-1`) receipt issuer (`CB-44`–`CB-48`), holding zero MLS epoch secrets, zero message plaintext, and zero raw APNs/FCM tokens.
-- **Post-quantum ciphersuite & leaf capability floor:** OpenMLS `0.10.0-rc.1` hybrid suite `0x0010` (`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`) with bounded `0xFF02` (`partridge_epoch_floor`) `LeafNode` capability floor extensions (`#110`) and 72-hour maximum application ciphertext retention (`I14`).
+- **Zero plaintext / zero group secrets:** `mls-ds` is a per-group RFC 9420 sequencing relay and `I13` (`#mls-receipt-1`) receipt issuer (`CB-44`–`CB-48`), holding zero MLS epoch secrets, zero message plaintext, and zero raw APNs/FCM tokens.
+- **Post-quantum ciphersuite & leaf capability floor:** OpenMLS `0.10.0-rc.1` hybrid suite `0x0010` (`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`) with bounded `0xFF02` (`partridge_epoch_floor`) `LeafNode` capability floor extensions (`#110`) and 72-hour minimum age for acknowledgement-based pruning and a 30-day application ciphertext ceiling (`I14`).
 
 ## Reporting a Vulnerability
 

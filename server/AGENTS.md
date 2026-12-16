@@ -1,12 +1,12 @@
 # Working on `catbird-server`
 
-The `catbird-server` crate (`server/`) is Catbird's stateless RFC 9420 MLS sequencing relay and `I13` (`#mls-receipt-1`) receipt issuer: it sequences encrypted chat entries, validates OpenMLS `0.10.0-rc.1` (`0x0010` `MLKEM768X25519`) public structures and bounded `0xFF02` (`partridge_epoch_floor`) `LeafNode` extensions (`#110`), and federates delivery across home servers. Clients own group secrets, while history backup witness chains, v3 recovery-share custody, and fallback Space hosting are decoupled into `labyrinth-witness`, `labyrinth-recovery`, and `atproto-spacesd` (`CB-44`–`CB-48`).
+The `catbird-server` crate (`server/`) is Catbird's RFC 9420 MLS sequencing relay and `I13` (`#mls-receipt-1`) receipt issuer: it sequences encrypted chat entries, validates OpenMLS `0.10.0-rc.1` (`0x0010` `MLKEM768X25519`) public structures and bounded `0xFF02` (`partridge_epoch_floor`) `LeafNode` extensions (`#110`), and federates delivery across home servers. Clients own group secrets, while history backup witness chains, v3 recovery-share custody, and fallback Space hosting can run separately in `labyrinth-witness`, `labyrinth-recovery`, and `atproto-spacesd` (`CB-44`–`CB-48`).
 
 Read the root [../AGENTS.md](../AGENTS.md) for Jujutsu (`jj`) VCS discipline, the `D10_CONFIDENTIALITY` gate, and `#![forbid(unsafe_code)]` rules. For a first build, follow [../DEVELOPER_QUICKSTART.md](../DEVELOPER_QUICKSTART.md).
 
 ## Change a route
 
-Start with the relevant handler module: [client chat](src/handlers/chat/mod.rs) (44 authenticated HTTP XRPC endpoints + public `getInviteLinkPreview` + WebSocket `subscribeEvents`), [S2S federation](src/handlers/ds/mod.rs) (`blue.catbird.mlsDS.*` and group/direct-request relays in `src/main.rs`), or the stateless [`/rendezvous` relay](src/rendezvous.rs). Do not add new history-backup witness, recovery-share, or Space-ACL endpoints to `catbird-server` (`CB-44`–`CB-48`; transitional `handlers/labyrinth` and `space_host` modules on `main` are slated for removal in `feat/decouple-labyrinth-mls-ds`).
+Start with the relevant handler module: [client chat](src/handlers/chat/mod.rs) (44 authenticated HTTP XRPC endpoints + public `getInviteLinkPreview` + WebSocket `subscribeEvents`), [S2S federation](src/handlers/ds/mod.rs) (`blue.catbird.mlsDS.*` and group/direct-request relays in `src/main.rs`), or the stateless [`/rendezvous` relay](src/rendezvous.rs). Do not add new history-backup witness, recovery-share, or Space-ACL endpoints to `catbird-server` (`CB-44`–`CB-48`; transitional `handlers/labyrinth` and `space_host` modules on `main` are still used by compatible clients).
 
 Check the canonical `PetrelCatbird` lexicon, body limit (`src/lib.rs::request_body_limit`), and device-signature or service-auth contract before changing a handler. The server imports generated types through the [`PetrelCatbird` facade](src/blue_catbird.rs).
 

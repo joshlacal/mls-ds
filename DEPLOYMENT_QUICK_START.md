@@ -12,7 +12,7 @@ Internet (HTTPS / WSS, TLS 1.3)
 ```
 
 - **Protocol profile:** OpenMLS `0.10.0-rc.1` with hybrid post-quantum suite `0x0010` (`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`) and bounded `0xFF02` (`partridge_epoch_floor`) `LeafNode` capability floor extension (`#110`).
-- **Scope (`CB-44`–`CB-48`):** `mls-ds` is strictly a stateless per-group RFC 9420 MLS sequencing relay (`I2`) and `I13` (`#mls-receipt-1`) receipt issuer with a **72-hour** encrypted payload ceiling and **48-hour** device dormancy window. Encrypted history archives live in AT Protocol Spaces (`blue.catbird.partridge.*`), while history backup witness chains, v3 recovery-share custody, and fallback Space hosting are separated into `labyrinth-witness`, `labyrinth-recovery`, and `atproto-spacesd`.
+- **Scope (`CB-44`–`CB-48`):** `mls-ds` is a per-group RFC 9420 MLS sequencing relay (`I2`) and `I13` (`#mls-receipt-1`) receipt issuer with a 72-hour minimum age for acknowledgement-based pruning, a 30-day ciphertext ceiling and a 60-day dormancy threshold plus one day for timestamp rounding. Encrypted history archives live in AT Protocol Spaces (`blue.catbird.partridge.*`), while history backup witness chains, v3 recovery-share custody, and fallback Space hosting can run separately in `labyrinth-witness`, `labyrinth-recovery`, and `atproto-spacesd`.
 
 ## Required Production Settings
 

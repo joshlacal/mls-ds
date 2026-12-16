@@ -6,7 +6,7 @@ Encrypted history archive records (`blue.catbird.partridge.batch`, `.mek`, `.aut
 - Encrypted archive hosting and capability enforcement live on member `#atproto_spaces` PDSes (with fallback hosting on `atproto-spacesd`).
 - History backup epoch-witness chains and `mailboxKeys` discovery live in `labyrinth-witness`.
 - v3 hybrid post-quantum recovery-share custody lives in `labyrinth-recovery`.
-- Earlier pre-clean-slate DS-retained batch tables (`thread_storage`, `batches`) were dropped in `20261031200001_clean_slate_spaces_only.sql` (historical notes remain in [SPACE_CONVERSATION_STORAGE_VERIFICATION.md](SPACE_CONVERSATION_STORAGE_VERIFICATION.md)), and transitional `partridge` / `space_host` compatibility mounts remaining on `mls-ds` `main` from `#108` are slated for removal in `feat/decouple-labyrinth-mls-ds`.
+- Earlier pre-clean-slate DS-retained batch tables (`thread_storage`, `batches`) were dropped in `20261031200001_clean_slate_spaces_only.sql` (historical notes remain in [SPACE_CONVERSATION_STORAGE_VERIFICATION.md](SPACE_CONVERSATION_STORAGE_VERIFICATION.md)), and transitional `partridge` / `space_host` compatibility mounts remaining on `mls-ds` `main` from `#108` are still used by compatible clients.
 
 ## Conversation Spaces & Home Relays
 
@@ -27,7 +27,7 @@ In the same transaction, the sequencer queues the close to every remote home: a 
 `mls-ds` holds no Space archive batches, so account deletion on the MLS sequencing plane performs three deterministic operations:
 
 - **Sequenced `accountDeletedEntry` (`I13` `#mls-receipt-1`).** In every active conversation this DS sequences where the deleted account was an active member, it sequences one `accountDeletedEntry` carrying `sequencerAuthority` — a low-S ES256 signature under the dedicated `#mls-receipt-1` key (never `#atproto`) over `catbird-mls-account-deletion-v1\0` and the length-prefixed `sequencerDid`, `conversationId`, `deletedDid`, `seq`, `entryId`, and `receivedAt`. The entry fans out over `deliverGroupEntry` (or `deliverTransportControlEntry` from a C33 Pair coordinator to the counterparty's transport-only home).
-- **Ciphertext prune.** Across every conversation this DS sequences (including ones the deleted account previously left), it prunes held application ciphertexts sent by that account while retaining `seq`, digests, and `I13` receipts, queueing signed `notifyEntriesPruned` notices to remote homes (matching the **72-hour** retention sweeper invariant).
+- **Ciphertext prune.** Across every conversation this DS sequences (including ones the deleted account previously left), it prunes held application ciphertexts sent by that account while retaining `seq`, digests, and `I13` receipts, queueing signed `notifyEntriesPruned` notices to remote homes.
 - **Relay to remote sequencers.** For group mirrors and C33 transport-only conversations sequenced elsewhere, the home queues an `#atproto`-signed `relayAccountDeletion` to the recorded sequencer, which verifies participant-home authority and sequences the `accountDeletedEntry` and prune notices identically.
 
 `getConversationState` returns `accountDeletions` from the sequencer, group mirror, or C33 transport home to any authenticated device of a current member DID so newly restored devices hide the deleted account's historical messages even after operational ciphertexts have been pruned.
@@ -36,5 +36,5 @@ In the same transaction, the sequencer queues the close to every remote home: a 
 
 - `server/tests/workstream_c_resilience.rs` (`--features test-support`): per-generation Pair coordinator pinning, `activateReset` rate limits, and `P2-5a` `newSequencerDid` sequencer migration.
 - `server/tests/federation_group_and_space_relay.rs` (`--features test-support`): group relay sequencing with `I13` receipts, remote-group inventory session rotation, and stateless Space relay header preservation / SSRF guards.
-- `server/tests/entry_payload_pruning_and_contiguity.rs` & `w2d_multidevice_pruning_and_spaces_nov12.rs` (`--features test-support`): active-device receipt pruning, 72-hour ceiling, 48-hour dormancy, and `seq` contiguity.
+- `server/tests/entry_payload_pruning_and_contiguity.rs` & `w2d_multidevice_pruning_and_spaces_nov12.rs` (`--features test-support`): active-device receipt pruning, 72-hour acknowledgement floor, 30-day ceiling, device dormancy, and `seq` contiguity.
 - `e2e-tests/tests/ipados_ios_second_device.rs`: operational close wipe, peer retrieval of signed close evidence, and byte-identical idempotent replay.
