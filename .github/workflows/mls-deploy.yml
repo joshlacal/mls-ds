@@ -213,7 +213,14 @@ jobs:
           DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
           TEST_DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
         run: |
-          cargo test --test chat_protocol_signing_domain_vectors --test chat_protocol_route_inventory --test federation_fixture_auth_profile --test chat_protocol_generated_transition_compat --features namespace-bluecatbird,server-bin,test-support
+          # The router test enumerates the server's own endpoints. Also compare
+          # that list with the lexicons so removing an active relay cannot pass.
+          cargo test --locked --features namespace-bluecatbird,server-bin,test-support \
+            --test chat_protocol_signing_domain_vectors \
+            --test chat_protocol_error \
+            --test chat_protocol_route_inventory \
+            --test federation_fixture_auth_profile \
+            --test chat_protocol_generated_transition_compat
 
       - name: Run two-node federation lifecycle
         # The BIRDaemon-driven cutover test lives in e2e-birdaemon/, so this
@@ -381,6 +388,16 @@ jobs:
           PGOPTIONS: "-c chat.operation_claim_activation_approved=handlers-and-legacy-apis-sealed"
         run: |
           sqlx migrate run
+
+      - name: Verify the clean chat migration catalog
+        working-directory: ./server
+        env:
+          TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
+          CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
+          CLEAN_CHAT_PREFLIGHT_RESEAL: "check"
+        # Each test creates an isolated database. Include the ignored catalog
+        # generator in check mode so stale checksums or relations fail CI.
+        run: cargo test --locked --test clean_chat_empty_preflight -- --include-ignored --test-threads=1
 
       - name: Run DB and relationship regression suites
         working-directory: ./server
@@ -636,7 +653,9 @@ jobs:
           docker rm "$cid" > /dev/null
           binary_sha=$(sha256sum "$RUNNER_TEMP/catbird-server" | cut -d' ' -f1)
           runtime_id=$(docker run --rm --entrypoint id "$IMAGE_REF")
-          newest=$(ls server/migrations | grep -E '^[0-9]+_.*[.]sql$' | sort | tail -n1 | cut -d_ -f1)
+          # SQLx orders versions numerically. Fail closed on an empty catalog.
+          newest=$(printf '%s\n' server/migrations/*.sql | sed -nE 's|^server/migrations/([0-9]+)_.*[.]sql$|\1|p' | sort -n | tail -n1)
+          test -n "$newest"
           mkdir -p release
           jq -n \
             --arg service mls-ds \
