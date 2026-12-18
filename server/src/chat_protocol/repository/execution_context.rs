@@ -40,7 +40,7 @@ use crate::chat_protocol::state_machine::{
     DeviceRevocationBatchPersistencePlan, EventChainCursorError, EventFanout, ExecutionActor,
     ExecutionAuthority, ExecutorError, HistoricalExecutionWriteAuthority, LeafPersistenceColumns,
     LeafRecoveryKind, LeaveRequestStatus, MetadataAuthorColumns, MetadataAvatarPersistence,
-    ParticipantRole, PlanAuthority, PlanKind, PreparedConversationExecution,
+    ParticipantRole, ParticipantStatus, PlanAuthority, PlanKind, PreparedConversationExecution,
     PreparedDeviceRevocationBatchMembers, PrincipalId, RecoveryOpenContext, RecoverySource,
     ResetRequestRow, ServerTimestamp, SpineArtifacts, WelcomeDispositionInput,
     WelcomeExpiryContext, WelcomeRejectionWork, WelcomeResponseContext, WelcomeStatus,
@@ -699,11 +699,22 @@ fn build_execution_authority(
     }
 }
 
+/// The exact MLS leaf audience of a transition, plus the active devices of
+/// participants this transition newly invites.
+///
+/// A newly invited participant has no leaf until it accepts, so the leaf
+/// audience alone never tells its running devices that an invitation exists.
+/// CHAT_PROTOCOL section 9 lets a pending participant with zero leaves receive
+/// bounded invitation control visibility, never application ciphertext. The
+/// second list is used only for the bare `conversationChangedEvent` wakeup; it
+/// grants no entry entitlement. Those devices are already locked below, because
+/// every current participant DID, pending ones included, is in `entitled_dids`.
 async fn standard_audience(
     transaction: &mut Transaction<'_, Postgres>,
     plan: &ConversationPersistencePlan,
     actor: &DeviceIdentity,
-) -> Result<Vec<DeviceIdentity>, ExecutionContextHydrationError> {
+) -> Result<(Vec<DeviceIdentity>, Vec<DeviceIdentity>), ExecutionContextHydrationError> {
+    let invited_dids = newly_invited_dids(plan)?;
     let conversation_id = Uuid::from_bytes(*plan.state().coordinate.conversation_id());
     let actor_did = device_did(actor)?;
     let actor_device_id = device_uuid(actor);
@@ -766,16 +777,43 @@ async fn standard_audience(
     .fetch_all(&mut **transaction)
     .await?;
     let mut audience = Vec::with_capacity(expected_devices.len());
+    let mut invitees = Vec::new();
     for (did, device_id, entitled) in rows {
         if !entitled {
             continue;
         }
+        let invited = invited_dids.contains(&did);
         let device = device_identity(did, device_id)?;
         if expected_devices.contains(&device) {
             audience.push(device);
+        } else if invited {
+            invitees.push(device);
         }
     }
-    Ok(audience)
+    Ok((audience, invitees))
+}
+
+/// DIDs whose participant row becomes `pending` in this transition: a new
+/// invitation, or a re-invitation of a former participant.
+fn newly_invited_dids(
+    plan: &ConversationPersistencePlan,
+) -> Result<BTreeSet<String>, ExecutionContextHydrationError> {
+    let mut dids = BTreeSet::new();
+    for change in plan.effects().participant_changes() {
+        let Some(after) = change.after() else {
+            continue;
+        };
+        let was_pending = change
+            .before()
+            .is_some_and(|before| before.status() == ParticipantStatus::Pending);
+        if after.status() != ParticipantStatus::Pending || was_pending {
+            continue;
+        }
+        let did = String::from_utf8(after.principal().as_bytes().to_vec())
+            .map_err(|_| ExecutionContextHydrationError::OutOfDomain)?;
+        dids.insert(did);
+    }
+    Ok(dids)
 }
 
 async fn historical_schedule_audience(
@@ -1879,27 +1917,26 @@ async fn hydrate_execution_context_inner_with_g6(
         plan.effects().kind(),
         PlanKind::WelcomeAcknowledgement | PlanKind::WelcomeRejection | PlanKind::WelcomeExpiry
     );
-    let (normal_audience, historical_audience) = if g6_prelude.is_some() {
+    let (normal_audience, historical_audience, invitee_audience) = if g6_prelude.is_some() {
         // G6 locked the exact device-global scope before conversation heads.
         // Device revocation is entryless and has no broad primary event, so its
         // only recipients are the pending-Welcome recipients projected below.
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     } else if plan.effects().kind() == PlanKind::Close {
         (
             Vec::new(),
             historical_schedule_audience(transaction, conversation_id, &facts.actor).await?,
+            Vec::new(),
         )
     } else if terminal_welcome {
         // A terminal Welcome event has one historical recipient fixed by the
         // locked Welcome itself. Do not relock the conversation's broad current
         // audience: `event()` below takes the exact recipient's device-global
         // serialization lock before reading its predecessor.
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     } else {
-        (
-            standard_audience(transaction, plan, &facts.actor).await?,
-            Vec::new(),
-        )
+        let (audience, invitees) = standard_audience(transaction, plan, &facts.actor).await?;
+        (audience, Vec::new(), invitees)
     };
     let actor_row = match g6_prelude {
         Some(prelude) => g6_actor(plan, &facts, prelude)?,
@@ -2029,12 +2066,24 @@ async fn hydrate_execution_context_inner_with_g6(
                     .map(|device| (device, EventEntitlementKind::HistoricalSchedule))
                     .collect()
             } else {
-                normal_audience
+                let mut recipients: Vec<_> = normal_audience
                     .iter()
                     .filter(|device| !disposition_recipients.contains(*device))
                     .cloned()
                     .map(|device| (device, EventEntitlementKind::Participant))
-                    .collect()
+                    .collect();
+                // Wake the running devices of newly invited participants, so an
+                // invitation appears without waiting for the next inventory.
+                if kind == EventKind::ConversationChanged {
+                    recipients.extend(
+                        invitee_audience
+                            .iter()
+                            .filter(|device| !disposition_recipients.contains(*device))
+                            .cloned()
+                            .map(|device| (device, EventEntitlementKind::Participant)),
+                    );
+                }
+                recipients
             };
             vec![event(transaction, kind, payload, recipients).await?]
         }
