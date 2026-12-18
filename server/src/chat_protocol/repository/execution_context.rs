@@ -742,10 +742,16 @@ async fn standard_audience(
     for (did, device_id) in current_leaves {
         expected_devices.insert(device_identity(did, device_id)?);
     }
+    // Newly invited DIDs are named explicitly: their participant rows are
+    // written by this same transition, so `chat.participants` does not list
+    // them yet when a Creation or an add runs this query.
     let audience_dids = expected_devices
         .iter()
         .map(device_did)
-        .collect::<Result<Vec<_>, _>>()?;
+        .chain(invited_dids.iter().cloned().map(Ok))
+        .collect::<Result<BTreeSet<_>, _>>()?
+        .into_iter()
+        .collect::<Vec<_>>();
     let rows: Vec<(String, Uuid, bool)> = sqlx::query_as(
         r#"
         WITH entitled_dids AS (
