@@ -707,8 +707,11 @@ fn build_execution_authority(
 /// CHAT_PROTOCOL section 9 lets a pending participant with zero leaves receive
 /// bounded invitation control visibility, never application ciphertext. The
 /// second list is used only for the bare `conversationChangedEvent` wakeup; it
-/// grants no entry entitlement. Those devices are already locked below, because
-/// every current participant DID, pending ones included, is in `entitled_dids`.
+/// grants no entry entitlement. The participant rows of newly invited DIDs are
+/// written by this same transition, so they are not yet in `chat.participants`:
+/// the invited DIDs are passed to the lock query below explicitly, and
+/// `required_conversation_event_scope` names them as prospective principals so
+/// that their devices are inside the pre-head lock-order fence.
 async fn standard_audience(
     transaction: &mut Transaction<'_, Postgres>,
     plan: &ConversationPersistencePlan,
@@ -1847,11 +1850,20 @@ async fn required_conversation_event_scope(
                 device_uuid(&leaf.device),
             ));
         }
-        plan.state()
+        // Every DID whose devices `standard_audience` row-locks must be a
+        // prospective principal here: the successor leaf owners, and the DIDs
+        // this transition newly invites. A pending invitee has no leaf until it
+        // accepts, yet `standard_audience` locks its active devices for the
+        // invitation wakeup, so leaving it out would let that lock escape the
+        // pre-head lock-order fence.
+        let mut principals = plan
+            .state()
             .leaves
             .iter()
             .map(|leaf| device_did(&leaf.device))
-            .collect::<Result<Vec<_>, _>>()?
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        principals.extend(newly_invited_dids(plan)?);
+        principals.into_iter().collect::<Vec<_>>()
     };
     let seed = CanonicalLockScope::new(Vec::new(), exact)
         .map_err(|_| ExecutionContextHydrationError::AudienceMismatch)?;
@@ -2928,6 +2940,25 @@ pub(crate) async fn hydrate_execution_context_unscoped_for_test(
         .await
         .map_err(|_| ExecutionContextHydrationError::AudienceMismatch)?;
     hydrate_execution_context_inner(transaction, plan, artifacts, &event_scope).await
+}
+
+/// cfg(test) seam over the two device sets a standard plan's hydration reads:
+/// the pre-head required event lock scope, and the `standard_audience` pair
+/// (exact leaf audience, newly invited participants' active devices). The
+/// caller names the actor because pure-planner test plans carry no signed
+/// authority. Production builds do not compile this seam.
+#[cfg(test)]
+pub(crate) async fn event_scope_and_standard_audience_for_test(
+    transaction: &mut Transaction<'_, Postgres>,
+    plan: &ConversationPersistencePlan,
+    actor: &DeviceIdentity,
+) -> Result<
+    (CanonicalLockScope, Vec<DeviceIdentity>, Vec<DeviceIdentity>),
+    ExecutionContextHydrationError,
+> {
+    let required = required_conversation_event_scope(transaction, plan, actor).await?;
+    let (audience, invitees) = standard_audience(transaction, plan, actor).await?;
+    Ok((required, audience, invitees))
 }
 
 /// Test-only constructor for exercising the exact production capsule and

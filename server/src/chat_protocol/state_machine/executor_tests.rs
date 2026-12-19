@@ -14231,6 +14231,172 @@ async fn build_policy_edge(
     (plan, ctx)
 }
 
+/// The one DID whose participant row becomes `pending` in `plan`.
+fn sole_newly_invited_did(
+    plan: &chat_protocol::state_machine::ConversationPersistencePlan,
+) -> String {
+    let invited: Vec<String> = plan
+        .effects()
+        .participant_changes()
+        .iter()
+        .filter_map(|change| match (change.before(), change.after()) {
+            (None, Some(after))
+                if after.status() == chat_protocol::state_machine::ParticipantStatus::Pending =>
+            {
+                Some(
+                    String::from_utf8(after.principal().as_bytes().to_vec())
+                        .expect("invited DID is UTF-8"),
+                )
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(invited.len(), 1, "plan invites exactly one participant");
+    invited.into_iter().next().unwrap()
+}
+
+/// Give `did` a second active device, then return the exact set of its
+/// active devices.
+async fn seed_invitee_sibling_devices(
+    pool: &PgPool,
+    did: &str,
+) -> std::collections::BTreeSet<DeviceIdentity> {
+    let _ = seed_actor(pool, did, Uuid::new_v4(), &random_ref32()).await;
+    let active: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT device_id FROM chat.devices WHERE user_did=$1 AND status='active'",
+    )
+    .bind(did)
+    .fetch_all(pool)
+    .await
+    .expect("read invitee active devices");
+    assert_eq!(active.len(), 2, "invitee has two active devices");
+    active
+        .into_iter()
+        .map(|device_id| {
+            DeviceIdentity::new(
+                PrincipalId::new(did.as_bytes().to_vec()).unwrap(),
+                *device_id.as_bytes(),
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+/// A leafless pending invitee must be a prospective principal of the
+/// required event lock scope, with every active device inside it, and those
+/// same devices, exactly, must be the invitation wakeup audience.
+#[allow(clippy::too_many_arguments)]
+fn assert_leafless_invitee_covered(
+    label: &str,
+    plan: &chat_protocol::state_machine::ConversationPersistencePlan,
+    did: &str,
+    active: &std::collections::BTreeSet<DeviceIdentity>,
+    required: &crate::chat_protocol::repository::prelude::CanonicalLockScope,
+    audience: &[DeviceIdentity],
+    invitees: &[DeviceIdentity],
+) {
+    assert!(
+        plan.state()
+            .leaves
+            .iter()
+            .all(|leaf| leaf.device.principal().as_bytes() != did.as_bytes()),
+        "{label}: the invitee has no leaf in the successor tree"
+    );
+    assert!(
+        required
+            .principals()
+            .iter()
+            .any(|principal| principal == did),
+        "{label}: required event scope names the leafless invitee as a principal"
+    );
+    for device in active {
+        assert!(
+            required.devices().iter().any(|locked| {
+                locked.did() == did && locked.device_id() == Uuid::from_bytes(*device.device_id())
+            }),
+            "{label}: required event scope holds invitee device {:?}",
+            Uuid::from_bytes(*device.device_id())
+        );
+    }
+    assert_eq!(
+        invitees
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
+        *active,
+        "{label}: the invitation audience is exactly the invitee's active devices"
+    );
+    assert!(
+        audience
+            .iter()
+            .all(|device| device.principal().as_bytes() != did.as_bytes()),
+        "{label}: a leafless invitee is never in the leaf audience"
+    );
+}
+
+/// A newly invited participant has no MLS leaf until it accepts, during a
+/// Creation and during a policy add alike. `standard_audience` still row-locks
+/// its active devices to wake them with `conversationChangedEvent`, so the
+/// pre-head required event lock scope must name it as well; otherwise those
+/// device locks escape the canonical lock-order fence.
+#[tokio::test]
+async fn leafless_invitee_devices_are_in_required_event_scope_and_invitation_audience() {
+    use crate::chat_protocol::repository::execution_context::event_scope_and_standard_audience_for_test;
+
+    let (pool, _db) = setup().await;
+
+    let fixture = build_creation(&pool, ConversationKind::Group).await;
+    let creation_invitee = sole_newly_invited_did(&fixture.plan);
+    assert_eq!(creation_invitee, fixture.bob_did);
+    let creation_active = seed_invitee_sibling_devices(&pool, &creation_invitee).await;
+    let mut tx = pool.begin().await.expect("begin Creation scope read");
+    let (required, audience, invitees) =
+        event_scope_and_standard_audience_for_test(&mut tx, &fixture.plan, &fixture.alice_id)
+            .await
+            .expect("Creation scope and audience");
+    tx.rollback().await.expect("rollback Creation scope read");
+    assert_leafless_invitee_covered(
+        "Creation",
+        &fixture.plan,
+        &creation_invitee,
+        &creation_active,
+        &required,
+        &audience,
+        &invitees,
+    );
+
+    let mut tx = pool.begin().await.expect("begin creation");
+    apply_conversation_persistence_plan_unscoped_for_test(&mut tx, &fixture.plan, &fixture.ctx)
+        .await
+        .expect("creation applies");
+    tx.commit().await.expect("creation COMMIT");
+
+    let (policy_plan, _) = build_policy_edge(&pool, &fixture, &fixture.state, 2, None).await;
+    let added_invitee = sole_newly_invited_did(&policy_plan);
+    assert_ne!(added_invitee, fixture.bob_did);
+    let added_active = seed_invitee_sibling_devices(&pool, &added_invitee).await;
+    let mut tx = pool.begin().await.expect("begin policy add scope read");
+    let (required, audience, invitees) =
+        event_scope_and_standard_audience_for_test(&mut tx, &policy_plan, &fixture.alice_id)
+            .await
+            .expect("policy add scope and audience");
+    tx.rollback().await.expect("rollback policy add scope read");
+    assert_leafless_invitee_covered(
+        "policy add",
+        &policy_plan,
+        &added_invitee,
+        &added_active,
+        &required,
+        &audience,
+        &invitees,
+    );
+    // The Creation invitee is still pending but is not newly invited by the
+    // add, so the add's invitation wakeup never names it again.
+    assert!(invitees
+        .iter()
+        .all(|device| device.principal().as_bytes() != fixture.bob_did.as_bytes()));
+}
+
 /// Build (but do not apply) a real `closeConversation` edge on top of a committed
 /// creation `fixture`. Mirrors `direct_close_commits_terminal_graph_and_reapply_conflicts`.
 async fn build_close_edge(
