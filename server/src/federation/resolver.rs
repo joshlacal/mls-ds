@@ -629,7 +629,7 @@ impl DsResolver {
             outcome = outcome,
             "DS resolution outcome"
         );
-        metrics::counter!("ds_resolve_outcome_total", 1, "outcome" => outcome);
+        metrics::counter!("ds_resolve_outcome_total", "outcome" => outcome).increment(1);
         result
     }
 

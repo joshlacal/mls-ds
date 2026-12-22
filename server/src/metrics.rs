@@ -344,8 +344,8 @@ pub async fn track_request_metrics(
     let duration = start.elapsed();
 
     // Record basic metrics
-    metrics::counter!("http_requests_total", 1);
-    metrics::histogram!("http_request_duration_seconds", duration.as_secs_f64());
+    metrics::counter!("http_requests_total").increment(1);
+    metrics::histogram!("http_request_duration_seconds").record(duration.as_secs_f64());
 
     response
 }
@@ -353,98 +353,75 @@ pub async fn track_request_metrics(
 /// Record database query metrics
 #[allow(dead_code)]
 pub fn record_db_query(_query_type: &str, duration: Duration, _success: bool) {
-    metrics::counter!("database_queries_total", 1);
-    metrics::histogram!("database_query_duration_seconds", duration.as_secs_f64());
+    metrics::counter!("database_queries_total").increment(1);
+    metrics::histogram!("database_query_duration_seconds").record(duration.as_secs_f64());
 }
 
 /// Record MLS-specific metrics
 #[allow(dead_code)]
 pub fn record_mls_message_sent() {
-    metrics::counter!("mls_messages_sent_total", 1);
+    metrics::counter!("mls_messages_sent_total").increment(1);
 }
 
 #[allow(dead_code)]
 pub fn record_mls_group_created() {
-    metrics::counter!("mls_groups_created_total", 1);
+    metrics::counter!("mls_groups_created_total").increment(1);
 }
 
 #[allow(dead_code)]
 pub fn record_mls_member_added() {
-    metrics::counter!("mls_members_added_total", 1);
+    metrics::counter!("mls_members_added_total").increment(1);
 }
 
 /// Record realtime metrics
 #[allow(dead_code)]
 pub fn record_realtime_queue_depth(_convo_id: &str, depth: i64) {
     // Avoid high-cardinality labels; record aggregate only
-    metrics::gauge!("realtime_queue_depth", depth as f64);
+    metrics::gauge!("realtime_queue_depth").set(depth as f64);
 }
 
 #[allow(dead_code)]
 pub fn record_fanout_operation(provider: &str, success: bool) {
     let status = if success { "success" } else { "error" };
-    metrics::counter!(
-        "fanout_operations_total",
-        1,
-        "provider" => provider.to_string(),
-        "status" => status.to_string()
-    );
+    metrics::counter!("fanout_operations_total", "provider" => provider.to_string(), "status" => status.to_string()).increment(1);
 }
 
 #[allow(dead_code)]
 pub fn record_envelope_write_duration(_convo_id: &str, duration: Duration) {
     // Avoid high-cardinality labels; record aggregate only
-    metrics::histogram!("envelope_write_duration_seconds", duration.as_secs_f64());
+    metrics::histogram!("envelope_write_duration_seconds").record(duration.as_secs_f64());
 }
 
 #[allow(dead_code)]
 pub fn record_cursor_operation(operation: &str, success: bool) {
     let status = if success { "success" } else { "error" };
-    metrics::counter!("cursor_operations_total", 1, "operation" => operation.to_string(), "status" => status.to_string());
+    metrics::counter!("cursor_operations_total", "operation" => operation.to_string(), "status" => status.to_string()).increment(1);
 }
 
 #[allow(dead_code)]
 pub fn record_rate_limit_drop(endpoint: &str) {
-    metrics::counter!("rate_limit_drops_total", 1, "endpoint" => endpoint.to_string());
+    metrics::counter!("rate_limit_drops_total", "endpoint" => endpoint.to_string()).increment(1);
 }
 
 #[allow(dead_code)]
 pub fn record_federation_auto_quarantine(trigger: &str) {
-    metrics::counter!(
-        "federation_auto_quarantine_total",
-        1,
-        "trigger" => trigger.to_string()
-    );
+    metrics::counter!("federation_auto_quarantine_total", "trigger" => trigger.to_string())
+        .increment(1);
 }
 
 #[allow(dead_code)]
 pub fn record_federation_rejection_reason(reason_category: &str) {
-    metrics::counter!(
-        "federation_rejections_total",
-        1,
-        "reason_category" => reason_category.to_string()
-    );
+    metrics::counter!("federation_rejections_total", "reason_category" => reason_category.to_string()).increment(1);
 }
 
 #[allow(dead_code)]
 pub fn record_federation_queue_capacity_rejection(scope: &str, risk_tier: &str) {
-    metrics::counter!(
-        "federation_queue_capacity_rejections_total",
-        1,
-        "scope" => scope.to_string(),
-        "risk_tier" => risk_tier.to_string()
-    );
+    metrics::counter!("federation_queue_capacity_rejections_total", "scope" => scope.to_string(), "risk_tier" => risk_tier.to_string()).increment(1);
 }
 
 #[allow(dead_code)]
 pub fn record_federation_risk_transition(from: &str, to: &str, status: &str) {
-    metrics::counter!(
-        "federation_risk_transitions_total",
-        1,
-        "from" => from.to_string(),
-        "to" => to.to_string(),
-        "status" => status.to_string()
-    );
+    metrics::counter!("federation_risk_transitions_total", "from" => from.to_string(), "to" => to.to_string(), "status" => status.to_string()).increment(1);
 }
 
 #[allow(dead_code)]
@@ -453,23 +430,17 @@ pub fn record_federation_trust_transition(
     from_risk_tier: &str,
     to_risk_tier: &str,
 ) {
-    metrics::counter!(
-        "federation_trust_transitions_total",
-        1,
-        "direction" => direction.to_string(),
-        "from_risk_tier" => from_risk_tier.to_string(),
-        "to_risk_tier" => to_risk_tier.to_string()
-    );
+    metrics::counter!("federation_trust_transitions_total", "direction" => direction.to_string(), "from_risk_tier" => from_risk_tier.to_string(), "to_risk_tier" => to_risk_tier.to_string()).increment(1);
 }
 
 #[allow(dead_code)]
 pub fn record_event_stream_size(size_bytes: i64) {
-    metrics::gauge!("event_stream_size_bytes", size_bytes as f64);
+    metrics::gauge!("event_stream_size_bytes").set(size_bytes as f64);
 }
 
 #[allow(dead_code)]
 pub fn record_active_sse_connections(_convo_id: &str, count: i64) {
-    metrics::gauge!("active_sse_connections", count as f64);
+    metrics::gauge!("active_sse_connections").set(count as f64);
 }
 
 /// Update system resource metrics
@@ -485,59 +456,46 @@ pub fn update_system_metrics() {
 /// Record actor spawn event
 #[allow(dead_code)]
 pub fn record_actor_spawn(actor_type: &str) {
-    metrics::counter!("actor_spawns_total", 1, "actor_type" => actor_type.to_string());
+    metrics::counter!("actor_spawns_total", "actor_type" => actor_type.to_string()).increment(1);
 }
 
 /// Record actor stop event
 #[allow(dead_code)]
 pub fn record_actor_stop(actor_type: &str, reason: &str) {
-    metrics::counter!("actor_stops_total", 1,
-        "actor_type" => actor_type.to_string(),
-        "reason" => reason.to_string()
-    );
+    metrics::counter!("actor_stops_total", "actor_type" => actor_type.to_string(), "reason" => reason.to_string()).increment(1);
 }
 
 /// Record actor restart event
 #[allow(dead_code)]
 pub fn record_actor_restart(actor_type: &str, reason: &str) {
-    metrics::counter!("actor_restarts_total", 1,
-        "actor_type" => actor_type.to_string(),
-        "reason" => reason.to_string()
-    );
+    metrics::counter!("actor_restarts_total", "actor_type" => actor_type.to_string(), "reason" => reason.to_string()).increment(1);
 }
 
 /// Record actor mailbox depth
 /// Note: convo_id removed from labels per security hardening (high cardinality)
 #[allow(dead_code)]
 pub fn record_actor_mailbox_depth(actor_type: &str, _convo_id: &str, depth: i64) {
-    metrics::gauge!("actor_mailbox_depth", depth as f64,
-        "actor_type" => actor_type.to_string()
-    );
+    metrics::gauge!("actor_mailbox_depth", "actor_type" => actor_type.to_string())
+        .set(depth as f64);
 }
 
 /// Record actor message processing duration
 #[allow(dead_code)]
 pub fn record_actor_message_duration(actor_type: &str, message_type: &str, duration: Duration) {
-    metrics::histogram!("actor_message_duration_seconds", duration.as_secs_f64(),
-        "actor_type" => actor_type.to_string(),
-        "message_type" => message_type.to_string()
-    );
+    metrics::histogram!("actor_message_duration_seconds", "actor_type" => actor_type.to_string(), "message_type" => message_type.to_string()).record(duration.as_secs_f64());
 }
 
 /// Record actor message drop event (due to full mailbox or other reasons)
 #[allow(dead_code)]
 pub fn record_actor_message_drop(actor_type: &str, reason: &str) {
-    metrics::counter!("actor_message_drops_total", 1,
-        "actor_type" => actor_type.to_string(),
-        "reason" => reason.to_string()
-    );
+    metrics::counter!("actor_message_drops_total", "actor_type" => actor_type.to_string(), "reason" => reason.to_string()).increment(1);
 }
 
 /// Record actor mailbox full event
 /// Note: convo_id removed from labels per security hardening (high cardinality)
 #[allow(dead_code)]
 pub fn record_actor_mailbox_full(_convo_id: &str) {
-    metrics::counter!("actor_mailbox_full_events_total", 1);
+    metrics::counter!("actor_mailbox_full_events_total").increment(1);
 }
 
 // ============================================================================
@@ -548,14 +506,14 @@ pub fn record_actor_mailbox_full(_convo_id: &str) {
 /// Note: convo_id removed from labels per security hardening (high cardinality)
 #[allow(dead_code)]
 pub fn record_epoch_increment(_convo_id: &str, duration: Duration) {
-    metrics::histogram!("epoch_increment_duration_seconds", duration.as_secs_f64());
+    metrics::histogram!("epoch_increment_duration_seconds").record(duration.as_secs_f64());
 }
 
 /// Record epoch conflict detection
 /// Note: convo_id removed from labels per security hardening (high cardinality)
 #[allow(dead_code)]
 pub fn record_epoch_conflict(_convo_id: &str) {
-    metrics::counter!("epoch_conflicts_total", 1);
+    metrics::counter!("epoch_conflicts_total").increment(1);
 }
 
 // ============================================================================
@@ -568,24 +526,20 @@ pub fn record_epoch_conflict(_convo_id: &str) {
 /// row existed for the request).
 #[allow(dead_code)]
 pub fn record_key_package_claim(state_after: &'static str) {
-    metrics::counter!(
-        "key_package_claim_total",
-        1,
-        "state_after" => state_after
-    );
+    metrics::counter!("key_package_claim_total", "state_after" => state_after).increment(1);
 }
 
 /// Record an exhaustion event — a claim was attempted for a DID that has zero
 /// `available` key packages (regular or last-resort).
 #[allow(dead_code)]
 pub fn record_key_package_exhaustion() {
-    metrics::counter!("key_package_exhaustion_total", 1);
+    metrics::counter!("key_package_exhaustion_total").increment(1);
 }
 
 /// Record that the claim path fell through to a last-resort key package.
 #[allow(dead_code)]
 pub fn record_key_package_last_resort_use() {
-    metrics::counter!("key_package_last_resort_use_total", 1);
+    metrics::counter!("key_package_last_resort_use_total").increment(1);
 }
 
 /// Record a getKeyPackages call flagged by the enumeration detector (N26):
@@ -593,7 +547,7 @@ pub fn record_key_package_last_resort_use() {
 /// exceeded the configured threshold. Detection-only signal.
 #[allow(dead_code)]
 pub fn record_key_package_enumeration_suspected() {
-    metrics::counter!("key_package_enumeration_suspected_total", 1);
+    metrics::counter!("key_package_enumeration_suspected_total").increment(1);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -644,12 +598,7 @@ pub fn record_device_auth_binding(
     endpoint: DeviceAuthMetricEndpoint,
     outcome: DeviceAuthMetricOutcome,
 ) {
-    metrics::counter!(
-        "device_auth_binding_requests_total",
-        1,
-        "endpoint" => endpoint.as_str(),
-        "outcome" => outcome.as_str()
-    );
+    metrics::counter!("device_auth_binding_requests_total", "endpoint" => endpoint.as_str(), "outcome" => outcome.as_str()).increment(1);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -668,11 +617,8 @@ impl DeviceAuthPolicyMetricOutcome {
 }
 
 pub fn record_device_auth_policy(outcome: DeviceAuthPolicyMetricOutcome) {
-    metrics::counter!(
-        "device_auth_policy_observations_total",
-        1,
-        "outcome" => outcome.as_str()
-    );
+    metrics::counter!("device_auth_policy_observations_total", "outcome" => outcome.as_str())
+        .increment(1);
 }
 
 #[cfg(test)]
@@ -707,6 +653,43 @@ mod tests {
             rendered.contains("key_package_enumeration_suspected_total"),
             "enumeration counter should be visible before the first detector event:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn recorded_counters_reach_the_prometheus_exporter() {
+        Lazy::force(&TEST_RECORDER);
+        super::record_federation_rejection_reason("recorder_wiring_test");
+
+        let rendered = super::render_prometheus_metrics(TEST_RECORDER.handle());
+
+        assert!(
+            rendered.contains("federation_rejections_total")
+                && rendered.contains("reason_category=\"recorder_wiring_test\""),
+            "a recorded counter should reach the Prometheus exporter:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn recorded_samples_replace_their_zero_baselines() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            super::record_key_package_claim("claimed");
+            super::record_key_package_exhaustion();
+        });
+
+        let rendered = super::render_prometheus_metrics(&recorder.handle());
+
+        for (series, value) in [
+            ("key_package_claim_total{state_after=\"claimed\"}", "1"),
+            ("key_package_claim_total{state_after=\"no_match\"}", "0"),
+            ("key_package_exhaustion_total", "1"),
+        ] {
+            let values: Vec<&str> = rendered
+                .lines()
+                .filter_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
+                .collect();
+            assert_eq!(values, [value], "series {series}:\n{rendered}");
+        }
     }
 
     #[test]
