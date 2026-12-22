@@ -1000,7 +1000,7 @@ async fn reconcile_clean_conversation(
         return Ok(());
     }
 
-    metrics::counter!("federation_reconciliation_drift_total", 1, "convo_id" => convo_id.clone());
+    metrics::counter!("federation_reconciliation_drift_total").increment(1);
 
     let mut remote_hasher = crate::handlers::ds::get_convo_digest::CleanConvoDigestHasher::new();
     let mut remote_scanned_count = 0_i64;
@@ -1267,7 +1267,7 @@ async fn reconcile_clean_conversation(
             .await
             .map_err(|e| e.to_string())?;
             tx.commit().await.map_err(|e| e.to_string())?;
-            metrics::counter!("federation_reconciliation_quarantine_total", 1, "convo_id" => convo_id.clone(), "reason" => reason.to_string());
+            metrics::counter!("federation_reconciliation_quarantine_total", "reason" => reason.to_string()).increment(1);
             Ok(())
         }
         CleanDriftDecision::ApplySuffix { after_seq } => {
@@ -1390,7 +1390,7 @@ async fn reconcile_clean_conversation(
             }
 
             tx.commit().await.map_err(|e| e.to_string())?;
-            metrics::counter!("federation_reconciliation_applied_total", 1, "convo_id" => convo_id.clone());
+            metrics::counter!("federation_reconciliation_applied_total").increment(1);
             Ok(())
         }
     }
