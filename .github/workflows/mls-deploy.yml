@@ -470,6 +470,21 @@ jobs:
             -- --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/inline-room-replay.log"
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/inline-room-replay.log"
 
+      - name: Verify device revocation with stale target state
+        working-directory: ./server
+        env:
+          TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
+          CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
+          PGUSER: anonymous
+        # A device with a key package past its lifetime, or with pending
+        # recovery work, must still be revocable. Each case mints its own
+        # fully migrated disposable database.
+        run: |
+          cargo test --locked --features test-support --lib \
+            revoking_a_device_ \
+            -- --include-ignored --test-threads=1 2>&1 | tee "$RUNNER_TEMP/revoke-stale-state.log"
+          grep -Fq "test result: ok. 4 passed; 0 failed" "$RUNNER_TEMP/revoke-stale-state.log"
+
       - name: Run moderation label tests
         working-directory: ./server
         env:
