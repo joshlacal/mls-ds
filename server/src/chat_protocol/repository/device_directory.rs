@@ -258,6 +258,11 @@ pub(crate) async fn read_device_view(
 /// revocation. The shared identity prelude already owns these row locks; the
 /// explicit `FOR UPDATE` keeps this boundary independently fail-closed and
 /// prevents a future caller from using it without that prelude.
+///
+/// The live package counts cover packages still inside their lifetime at
+/// `locked_at`: exactly the set the revocation must revoke. A package past its
+/// lifetime is retired as `expired` by the G6 pre-head stage, or stops the
+/// revocation there, so it is never part of the revoked count.
 pub(crate) async fn lock_active_revocation_device_view(
     transaction: &mut Transaction<'_, Postgres>,
     target_did: &str,
@@ -292,14 +297,16 @@ pub(crate) async fn lock_active_revocation_device_view(
                   FROM chat.key_packages kp
                  WHERE kp.owner_did=device.user_did
                    AND kp.owner_device_id=device.device_id
+                   AND kp.not_after>$3
                    AND kp.usage_scope='recovery' AND kp.status='available') AS available_package_count,
                (SELECT count(*)
                   FROM chat.key_packages kp
                  WHERE kp.owner_did=device.user_did
                    AND kp.owner_device_id=device.device_id
+                   AND kp.not_after>$3
                    AND kp.usage_scope='recovery' AND kp.status='reserved') AS reserved_package_count,
-               (SELECT count(*) FROM chat.key_packages kp WHERE kp.owner_did=device.user_did AND kp.owner_device_id=device.device_id AND kp.usage_scope='direct-request' AND kp.status='available') AS request_available_package_count,
-               (SELECT count(*) FROM chat.key_packages kp WHERE kp.owner_did=device.user_did AND kp.owner_device_id=device.device_id AND kp.usage_scope='direct-request' AND kp.status='reserved') AS request_reserved_package_count
+               (SELECT count(*) FROM chat.key_packages kp WHERE kp.owner_did=device.user_did AND kp.owner_device_id=device.device_id AND kp.not_after>$3 AND kp.usage_scope='direct-request' AND kp.status='available') AS request_available_package_count,
+               (SELECT count(*) FROM chat.key_packages kp WHERE kp.owner_did=device.user_did AND kp.owner_device_id=device.device_id AND kp.not_after>$3 AND kp.usage_scope='direct-request' AND kp.status='reserved') AS request_reserved_package_count
           FROM chat.devices device
           JOIN chat.device_keys device_key
             ON device_key.user_did=device.user_did
@@ -316,6 +323,7 @@ pub(crate) async fn lock_active_revocation_device_view(
     )
     .bind(target_did)
     .bind(target_device_id)
+    .bind(locked_at)
     .fetch_optional(&mut **transaction)
     .await?;
     let row = match row {

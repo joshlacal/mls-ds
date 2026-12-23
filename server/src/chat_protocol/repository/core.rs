@@ -1577,8 +1577,8 @@ pub(crate) enum LockedG6PreludeError {
     RecoveryRequestRequiresExpiry,
     #[error("G6 revocation requires Welcome expiry before planning")]
     WelcomeRequiresExpiry,
-    #[error("G6 revocation cannot proceed while target recovery work is pending")]
-    PendingRecoveryWorkUnsupported,
+    #[error("G6 revocation target has pending recovery work dated after the revocation")]
+    RecoveryWorkPostdatesRevocation,
     #[error("G6 revocation audience is incomplete or non-canonical")]
     AudienceMismatch,
     #[error(transparent)]
@@ -1969,9 +1969,9 @@ fn seal_locked_revocation_target_from_scope_authority(
     .ok_or(RevocationScopeHydrationError::GuardInvariant)
 }
 
-/// Lock the target's device-global recovery-work predicate before any
+/// Lock the target's device-global pending recovery work before any
 /// conversation head is acquired. The target device is already held by the
-/// shared identity scope, so an empty result remains stable against inserts
+/// shared identity scope, so the locked set remains stable against inserts
 /// that must satisfy the device foreign key.
 async fn lock_g6_revocation_global_work(
     transaction: &mut Transaction<'_, Postgres>,
@@ -1983,9 +1983,13 @@ async fn lock_g6_revocation_global_work(
     if live_transaction_id != scope.transaction_id {
         return Err(LockedG6PreludeError::PreludeBindingMismatch);
     }
-    let pending: Vec<Uuid> = sqlx::query_scalar(
+    // Pending items are locked, not refused: the batch prefix supersedes
+    // every one of them by this revocation once its row exists. A superseded
+    // item cannot end before it began, so one dated after the revocation
+    // instant is the only shape still refused.
+    let pending: Vec<DateTime<Utc>> = sqlx::query_scalar(
         r#"
-        SELECT recovery_work_id
+        SELECT created_at
           FROM chat.recovery_work_items
          WHERE recipient_did=$1
            AND recipient_device_id=$2
@@ -1998,8 +2002,11 @@ async fn lock_g6_revocation_global_work(
     .bind(scope.target_device_id)
     .fetch_all(&mut **transaction)
     .await?;
-    if !pending.is_empty() {
-        return Err(LockedG6PreludeError::PendingRecoveryWorkUnsupported);
+    if pending
+        .iter()
+        .any(|created_at| *created_at > scope.trusted_instant)
+    {
+        return Err(LockedG6PreludeError::RecoveryWorkPostdatesRevocation);
     }
     Ok(LockedG6GlobalWorkGuard {
         transaction_id: live_transaction_id,
@@ -2353,6 +2360,57 @@ struct RevocationPackageRow {
     federated: bool,
 }
 
+/// Retire one locked live package that has outlived its own lifetime as
+/// `expired` at that lifetime, and report whether it was retired.
+///
+/// Only a package no reservation holds is retired here: an unused one, a
+/// request-scope one a preparation or a keys sweep holds, or a recovery one
+/// handed to a remote DS. A package bound to an open recovery request is left
+/// alone and reported `false`: its request is overdue too, and the expiry
+/// sweeper terminalizes the request, its reservation and the package together.
+async fn expire_lapsed_revocation_package(
+    transaction: &mut Transaction<'_, Postgres>,
+    row: &RevocationPackageRow,
+) -> Result<bool, RevocationScopeHydrationError> {
+    let unreserved = matches!(
+        (
+            row.status.as_str(),
+            row.usage_scope.as_str(),
+            row.conversation_id,
+            row.request_id,
+            row.federated,
+        ),
+        ("available", _, None, None, false)
+            | ("reserved", "direct-request", None, None, false)
+            | ("reserved", "recovery", None, None, true)
+    );
+    if !unreserved {
+        return Ok(false);
+    }
+    let expired = sqlx::query(
+        r#"
+        UPDATE chat.key_packages
+           SET status='expired', terminal_at=not_after
+         WHERE key_package_ref=$1
+           AND status=$2
+           AND not_after=$3
+        "#,
+    )
+    .bind(&row.key_package_ref)
+    .bind(&row.status)
+    .bind(row.not_after)
+    .execute(&mut **transaction)
+    .await?;
+    if expired.rows_affected() != 1 {
+        return Err(RevocationScopeHydrationError::GuardInvariant);
+    }
+    Ok(true)
+}
+
+/// Lock every live package of the revocation target in canonical order. A
+/// package past its own lifetime is retired on the spot when no reservation
+/// holds it (see [`expire_lapsed_revocation_package`]); every package that
+/// remains live is sealed into a guard for the planner to revoke.
 async fn hydrate_locked_revocation_packages(
     transaction: &mut Transaction<'_, Postgres>,
     target: &LockedRevocationTargetGuard,
@@ -2408,6 +2466,13 @@ async fn hydrate_locked_revocation_packages(
     let mut guards = Vec::with_capacity(rows.len());
     for row in rows {
         if row.not_after <= target.locked_at() {
+            // A live package past its own lifetime cannot take the `revoked`
+            // edge, which must fall inside that lifetime. Nothing sweeps
+            // these rows, so retire the ones no reservation holds here; the
+            // write is the one an on-time sweep would have made.
+            if expire_lapsed_revocation_package(transaction, &row).await? {
+                continue;
+            }
             return Err(RevocationScopeHydrationError::PackageRequiresExpiry);
         }
         let key_package_ref: [u8; 32] = row

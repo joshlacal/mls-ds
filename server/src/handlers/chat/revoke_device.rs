@@ -90,6 +90,20 @@ async fn revoke(
     Ok(response)
 }
 
+/// A G6 refusal that names a transient condition rather than a broken
+/// invariant. Everything else in the prelude stays an invariant violation.
+fn awaits_retry(error: &LockedG6PreludeError) -> bool {
+    use crate::chat_protocol::repository::core::RevocationScopeHydrationError as Scope;
+    matches!(
+        error,
+        LockedG6PreludeError::DiscoveryDrift
+            | LockedG6PreludeError::RecoveryRequestRequiresExpiry
+            | LockedG6PreludeError::WelcomeRequiresExpiry
+            | LockedG6PreludeError::RecoveryWorkPostdatesRevocation
+            | LockedG6PreludeError::RevocationScope(Scope::PackageRequiresExpiry)
+    )
+}
+
 fn revocation_failure(error: DeviceRevocationFacadeError) -> ChatFailure {
     use ChatProtocolErrorCode as C;
     use DeviceRevocationFacadeError as E;
@@ -105,11 +119,18 @@ fn revocation_failure(error: DeviceRevocationFacadeError) -> ChatFailure {
         E::Conversation(
             crate::chat_protocol::repository::core::ConversationStateHydrationError::ReadSetMismatch,
         ) => ChatFailure::protocol(ENDPOINT, C::IdempotencyConflict),
-        // No declared revokeDevice code describes a transient scope race; the
-        // facade already retried, so exhaustion stays an invariant but is named.
-        E::G6Prelude(LockedG6PreludeError::DiscoveryDrift) => {
-            tracing::warn!("revokeDevice G6 scope kept drifting; retry attempts exhausted");
-            ChatFailure::invariant(ENDPOINT)
+        // Each of these decided nothing and clears on its own: the scope kept
+        // changing under the facade's own retries, or the target still holds a
+        // row the expiry sweeper terminalizes on its next cycle (an overdue
+        // recovery request with its reserved package, or an overdue Welcome).
+        // The identical request succeeds afterwards, so answer with the
+        // endpoint's declared retryable code instead of an uncoded 500.
+        E::G6Prelude(error) if awaits_retry(&error) => {
+            tracing::warn!(
+                reason = %error,
+                "revokeDevice deferred: the caller is asked to retry"
+            );
+            ChatFailure::unavailable(ENDPOINT)
         }
         E::G6Prelude(_)
         | E::Conversation(_)

@@ -34106,6 +34106,131 @@ mod historical_control_loader {
             assert_eq!(work[0].0, first_work_id);
         }
     }
+
+    // ===================================================================
+    // Device revocation after an unanswered Welcome.
+    //
+    // A Welcome nobody answered expires and leaves its recipient device a
+    // pending recovery-work item. No later transition is obliged to close
+    // that item, so revoking the device has to: the item is superseded by
+    // the revocation itself. Until the sweeper has expired the Welcome the
+    // revocation cannot be planned, and the caller is told to retry.
+    // ===================================================================
+    #[cfg(feature = "test-support")]
+    mod revocation_after_welcome_expiry {
+        use axum::http::StatusCode;
+        use chrono::{DateTime, Utc};
+        use uuid::Uuid;
+
+        use super::recovery_leg::commit_genuine_policy_acceptance_fulfillment;
+        use crate::chat_protocol::repository::{
+            expiry_sweep::{expire_due_welcome_delivery, WelcomeSweepOutcome},
+            revocation_stale_state_tests::{device_status, revoke_own_device},
+        };
+
+        /// The fixture's Welcome is already past its deadline but not yet
+        /// swept. The sweeper clears that within one cycle, so the answer is
+        /// the endpoint's retryable code and nothing is written.
+        #[tokio::test]
+        #[ignore = "requires loopback PostgreSQL and creates a private executor database"]
+        async fn revoking_a_device_before_its_overdue_welcome_is_swept_asks_for_a_retry() {
+            let (pool, _database) = crate::common::executor_seed::setup().await;
+            let graph = commit_genuine_policy_acceptance_fulfillment(&pool).await;
+            let invitee = &graph.invitee;
+
+            let (status, retry_after, body) = revoke_own_device(
+                &pool,
+                &invitee.did,
+                invitee.device_id,
+                &invitee.key_id,
+                &invitee.signing_key,
+            )
+            .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["error"], "RateLimited");
+            assert_eq!(retry_after.as_deref(), Some("5"));
+            assert_eq!(
+                device_status(&pool, &invitee.did, invitee.device_id).await,
+                "active"
+            );
+        }
+
+        #[tokio::test]
+        #[ignore = "requires loopback PostgreSQL and creates a private executor database"]
+        async fn revoking_a_device_supersedes_its_pending_recovery_work() {
+            let (pool, _database) = crate::common::executor_seed::setup().await;
+            let graph = commit_genuine_policy_acceptance_fulfillment(&pool).await;
+            let cid = Uuid::from_bytes(graph.entry.cid);
+            let welcome_id = graph.fulfillment.welcome_id;
+            let invitee = &graph.invitee;
+
+            let expires_at: DateTime<Utc> = sqlx::query_scalar(
+                "SELECT expires_at FROM chat.welcome_deliveries WHERE welcome_id = $1",
+            )
+            .bind(welcome_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the Welcome deadline");
+            let mut tx = pool.begin().await.expect("begin sweep");
+            let outcome = expire_due_welcome_delivery(&mut tx, cid, welcome_id, expires_at)
+                .await
+                .expect("the due sweep plans and executes");
+            assert_eq!(outcome, WelcomeSweepOutcome::Expired);
+            tx.commit().await.expect("commit sweep");
+            let pending: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM chat.recovery_work_items \
+                  WHERE recipient_did = $1 AND recipient_device_id = $2 AND status = 'pending'",
+            )
+            .bind(&invitee.did)
+            .bind(invitee.device_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count pending recovery work");
+            assert_eq!(pending, 1, "the expired Welcome leaves one pending item");
+
+            let (status, _, body) = revoke_own_device(
+                &pool,
+                &invitee.did,
+                invitee.device_id,
+                &invitee.key_id,
+                &invitee.signing_key,
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "revokeDevice with pending recovery work: {body}"
+            );
+            let (device, revocation_id, revoked_at): (String, Option<Uuid>, Option<DateTime<Utc>>) =
+                sqlx::query_as(
+                    "SELECT status, revocation_id, revoked_at FROM chat.devices \
+                  WHERE user_did = $1 AND device_id = $2",
+                )
+                .bind(&invitee.did)
+                .bind(invitee.device_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the revoked device");
+            assert_eq!(device, "revoked");
+            assert!(revocation_id.is_some());
+            let work: Vec<(String, Option<Uuid>, Option<Uuid>, Option<DateTime<Utc>>)> =
+                sqlx::query_as(
+                    "SELECT status, terminal_transition_id, terminal_revocation_id, terminal_at \
+                       FROM chat.recovery_work_items \
+                      WHERE recipient_did = $1 AND recipient_device_id = $2",
+                )
+                .bind(&invitee.did)
+                .bind(invitee.device_id)
+                .fetch_all(&pool)
+                .await
+                .expect("read the recovery-work items");
+            assert_eq!(
+                work,
+                vec![("superseded".to_owned(), None, revocation_id, revoked_at)],
+                "the item is closed by the revocation that removed its device"
+            );
+        }
+    }
 }
 
 // ===========================================================================
