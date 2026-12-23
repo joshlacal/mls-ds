@@ -2361,6 +2361,42 @@ pub(crate) async fn terminalize_recovery_work_item(
     Ok(())
 }
 
+/// Supersede every pending recovery work item addressed to a device that is
+/// being revoked, binding each to that revocation, and report how many moved.
+///
+/// A pending item asks for the device to be re-added after a Welcome it never
+/// answered. Revoking the device ends that request, and no other transition is
+/// obliged to close it. Like the reset-request sweep beside the revocation
+/// row, this is deliberately not a CAS on a row count: zero is the ordinary
+/// case, and the caller already holds the pending rows locked.
+pub(crate) async fn supersede_recovery_work_for_revoked_device(
+    transaction: &mut Transaction<'_, Postgres>,
+    recipient_did: &str,
+    recipient_device_id: Uuid,
+    terminal_revocation_id: Uuid,
+    terminal_at: DateTime<Utc>,
+) -> Result<u64, DeliveryRepositoryError> {
+    let result = sqlx::query(
+        r#"
+        UPDATE chat.recovery_work_items
+           SET status = 'superseded',
+               terminal_transition_id = NULL,
+               terminal_revocation_id = $3,
+               terminal_at = $4
+         WHERE recipient_did = $1
+           AND recipient_device_id = $2
+           AND status = 'pending'
+        "#,
+    )
+    .bind(recipient_did)
+    .bind(recipient_device_id)
+    .bind(terminal_revocation_id)
+    .bind(terminal_at)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 // ===========================================================================
 // Delivery read path (Task 2 Slice 4a).
 //
