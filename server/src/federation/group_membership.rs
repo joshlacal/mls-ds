@@ -123,9 +123,10 @@ async fn call_home(
     Ok(serde_json::from_slice(&response)?)
 }
 
-/// One membership call to a peer home. A closed federation gate refuses it
-/// before any resolution, DNS lookup or connection; the typed error keeps what
-/// decided nothing (`FederationError::is_retryable`) apart from a refusal.
+/// One membership call to a peer home. A closed federation gate, or a peer the
+/// policy does not admit, refuses it before any resolution, DNS lookup or
+/// connection; the typed error keeps what decided nothing
+/// (`FederationError::is_retryable`) apart from a refusal.
 async fn call_home_response(
     pool: &DbPool,
     home: &str,
@@ -142,7 +143,7 @@ async fn call_home_response_via(
     nsid: &str,
     payload: &Value,
 ) -> Result<(u16, Vec<u8>), FederationError> {
-    super::super::peer_policy::ensure_federation_open()?;
+    super::super::peer_policy::enforce_direct_call_peer_policy(pool, home).await?;
     let destination = match route_resolver {
         Some(resolver) => resolver.resolve_ds_destination(home).await?,
         None => resolver(pool).resolve_ds_destination(home).await?,
@@ -1235,7 +1236,9 @@ struct GroupStateRequest {
 /// Read a remote conversation's state from its sequencer for a local device: a
 /// remote group's, or a C33 pair's whose sender this DS homes as the pair's
 /// transport-only home, which holds no leaf authority for the peer's devices.
-/// `None` when this DS holds neither for the conversation.
+/// `None` when this DS holds neither for the conversation. A recorded
+/// conversation decides its own route; the membership index serves only a
+/// conversation with no record here.
 pub(crate) async fn try_relay_group_state(
     pool: &DbPool,
     actor_did: &str,
@@ -1258,6 +1261,7 @@ pub(crate) async fn try_relay_group_state_page(
          UNION ALL \
          SELECT sequencer_did FROM chat.remote_group_memberships \
           WHERE conversation_id=$1 AND user_did=$2 AND status IN ('pending', 'active') \
+            AND NOT EXISTS(SELECT 1 FROM chat.conversations WHERE conversation_id=$1) \
          UNION ALL \
          SELECT i.coordinator_did FROM chat.direct_request_transport_inbox i \
            JOIN chat.direct_request_outbound_routes o \
@@ -1387,6 +1391,7 @@ pub(crate) async fn try_relay_group_pending_welcomes(
          UNION ALL \
          SELECT sequencer_did FROM chat.remote_group_memberships \
           WHERE conversation_id=$1 AND user_did=$2 AND status IN ('pending', 'active') \
+            AND NOT EXISTS(SELECT 1 FROM chat.conversations WHERE conversation_id=$1) \
          LIMIT 1",
     )
     .bind(conversation_id)

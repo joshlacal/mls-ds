@@ -16,7 +16,7 @@
 | `codegen/` | `mls-codegen` (`gen-lexicons`) | Standalone lexicon codegen tool retained for explicit local schema generation. `catbird-server` imports generated types from `petrel-catbird` (`server/src/blue_catbird.rs`). |
 | `e2e-tests/` | `mls-e2e-tests` (excluded from workspace) | Multi-device, direct-request, reset/failover, and two-node Docker federation integration tests. |
 | `e2e-birdaemon/` | `e2e-birdaemon` (excluded from workspace) | Two-home full-cutover suite exercising `BIRDaemon` against `clean_slate_federation_fixture`. |
-| `scripts/pq0010-cutover/` | SQL & Python ops runners | Transactional `0x0010` clean-slate cutover scripts plus hand-run incremental migration steps `05`–`10` (`159` -> `168` migrations). |
+| `scripts/pq0010-cutover/` | SQL & Python ops runners | Transactional `0x0010` clean-slate cutover scripts plus hand-run incremental migration steps `05`–`11` (`159` -> `169` migrations). |
 
 ## Architecture & Protocol Boundaries
 

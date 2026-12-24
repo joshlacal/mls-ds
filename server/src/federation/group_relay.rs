@@ -54,9 +54,13 @@ pub(crate) use membership::{
 #[path = "remote_group_index.rs"]
 mod remote_group_index;
 pub(crate) use remote_group_index::{
-    append_relayed_inventory_items, forget_pending_welcomes,
+    append_relayed_inventory_items, conversation_accepts_sequencer, forget_pending_welcomes,
     upsert_direct_active_remote_membership, RemoteInventory,
 };
+
+#[path = "redemption_reply.rs"]
+mod redemption_reply;
+pub(crate) use redemption_reply::{verify_redemption_reply, RedemptionReply, RelayedRedemption};
 
 #[path = "invite_link_relay.rs"]
 mod invite_link_relay;

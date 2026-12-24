@@ -224,6 +224,13 @@ class TestGateTests(unittest.TestCase):
                                     f"{target} is not a test target")
                     self.assertLessEqual(required.get(target, set()), features, line)
 
+    def test_ci_type_checks_every_target(self):
+        # CI runs a chosen list of targets; this step is what compiles the rest.
+        self.assertIn(
+            "cargo check --locked --all-targets --features test-support,sim",
+            self.workflow,
+        )
+
     def test_clock_determinism_is_a_required_ci_step(self):
         self.assertIn("--test deterministic_server_clock_test", self.workflow)
         self.assertNotIn("continue-on-error", self.workflow)
@@ -576,6 +583,7 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
                 "08-apply-partridge-cutover-migration.sql",
                 "09-apply-pair-coordinator-pinning-migration.sql",
                 "10-apply-reset-sequencer-migration.sql",
+                "11-apply-import-invitation-quota-migration.sql",
             ],
         )
         for sql_file in sql_files:
@@ -683,7 +691,8 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             + list(self.EXPIRY_MIGRATIONS.values())
             + list(self.PARTRIDGE_MIGRATIONS.values())
             + list(self.PAIR_PIN_MIGRATIONS.values())
-            + list(self.RESET_MIGRATION_MIGRATIONS.values()),
+            + list(self.RESET_MIGRATION_MIGRATIONS.values())
+            + list(self.IMPORT_QUOTA_MIGRATIONS.values()),
         )
         # 04 pins 159 migrations, so the runner must finish before this step.
         self.assertNotIn("05-apply-invite-link-migrations", self.runner_py.read_text())
@@ -825,10 +834,37 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
             self.assertIn(f"'{description}'", step)
         self.assertIn("tgenabled = 'D'", step)
-        newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
-        self.assertEqual(newest, list(self.RESET_MIGRATION_MIGRATIONS.values())[-1])
+        # Step 11 starts from the state this step leaves.
+        quota_step = (
+            self.cutover_dir / "11-apply-import-invitation-quota-migration.sql"
+        ).read_text()
+        newest_here = list(self.RESET_MIGRATION_MIGRATIONS.values())[-1]
+        checksum = hashlib.sha384((SERVER / "migrations" / newest_here).read_bytes()).hexdigest()
+        self.assertIn(checksum, quota_step)
         self.assertNotIn("10-apply-reset-sequencer-migration", self.runner_py.read_text())
         self.assertNotIn("10-apply-reset-sequencer-migration", self.runner_sh.read_text())
+
+    IMPORT_QUOTA_MIGRATIONS = {
+        "20261224000001": "20261224000001_restore_historical_bootstrap_invitation_quota.sql",
+    }
+
+    def test_import_quota_migration_step_pins_real_checksums_and_stays_out_of_the_runner(self):
+        name = "11-apply-import-invitation-quota-migration.sql"
+        step = (self.cutover_dir / name).read_text()
+        self.assertIn("168 AND v_max_version = 20261215000002", step)
+        self.assertIn("169 AND v_max_version = 20261224000001", step)
+        for version, migration in self.IMPORT_QUOTA_MIGRATIONS.items():
+            checksum = hashlib.sha384((SERVER / "migrations" / migration).read_bytes()).hexdigest()
+            self.assertIn(checksum, step, migration)
+            self.assertIn(version, step, migration)
+            self.assertIn("\\ir ../../server/migrations/" + migration, step)
+            description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
+            self.assertIn(f"'{description}'", step)
+        self.assertIn("tgenabled = 'D'", step)
+        newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
+        self.assertEqual(newest, list(self.IMPORT_QUOTA_MIGRATIONS.values())[-1])
+        self.assertNotIn("11-apply-import-invitation-quota", self.runner_py.read_text())
+        self.assertNotIn("11-apply-import-invitation-quota", self.runner_sh.read_text())
 
     def _run_cutover_with_stubs(
         self,

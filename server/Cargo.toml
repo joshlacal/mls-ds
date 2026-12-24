@@ -258,6 +258,11 @@ path = "tests/federation_group_and_space_relay.rs"
 required-features = ["test-support"]
 
 [[test]]
+name = "chat_protocol_invite_links"
+path = "tests/chat_protocol_invite_links.rs"
+required-features = ["test-support"]
+
+[[test]]
 name = "federation_dispatch_pause"
 path = "tests/federation_dispatch_pause.rs"
 required-features = ["test-support"]

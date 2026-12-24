@@ -696,11 +696,47 @@ pub(crate) async fn forget_pending_welcomes(
     .map(|_| ())
 }
 
+/// Whether this server may record `sequencer_did` as the sequencer of
+/// `conversation_id`: it holds no such conversation, or it mirrors that
+/// sequencer's group. Takes the remote close lock and keeps a recorded
+/// conversation's row locked until the transaction ends, so its route cannot
+/// change before the caller's write commits. A conversation first recorded after
+/// this check still wins: every route lookup prefers it to the caller's row.
+pub(crate) async fn conversation_accepts_sequencer(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    conversation_id: Uuid,
+    sequencer_did: &str,
+) -> Result<bool, sqlx::Error> {
+    crate::chat_protocol::repository::close_terminal::lock_remote_close(
+        transaction,
+        conversation_id,
+    )
+    .await?;
+    let recorded: Option<(String, bool, Option<String>)> = sqlx::query_as(
+        "SELECT kind, is_remote, sequencer_ds FROM chat.conversations \
+          WHERE conversation_id = $1 FOR SHARE",
+    )
+    .bind(conversation_id)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    Ok(match recorded {
+        None => true,
+        Some((kind, is_remote, sequencer)) => {
+            kind == "group"
+                && is_remote
+                && sequencer
+                    .is_some_and(|did| crate::identity::dids_equivalent(&did, sequencer_did))
+        }
+    })
+}
+
 /// Atomically install or upgrade a home-DS remote group membership row after a
 /// sequencer-authenticated `redeemInviteLink` (`joinedAwaitingLeaf` /
 /// `alreadyParticipant`) or `#joinRequestEvent(approved)` handoff (`D1`).
 /// The existing row can advance only with newer sequencer evidence. A retained
 /// terminal close ends membership even after its index row has been wiped.
+/// `false`, with nothing written, when this server records the conversation
+/// under another sequencer ([`conversation_accepts_sequencer`]).
 pub(crate) async fn upsert_direct_active_remote_membership(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     conversation_id: Uuid,
@@ -709,12 +745,14 @@ pub(crate) async fn upsert_direct_active_remote_membership(
     evidence_seq: i64,
     evidence_entry_id: Uuid,
     now: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
     use crate::chat_protocol::repository::close_terminal;
 
-    close_terminal::lock_remote_close(transaction, conversation_id).await?;
+    if !conversation_accepts_sequencer(transaction, conversation_id, sequencer_did).await? {
+        return Ok(false);
+    }
     if close_terminal::has_retained_close(transaction, conversation_id).await? {
-        return Ok(());
+        return Ok(true);
     }
 
     let seq = evidence_seq.max(1);
@@ -739,7 +777,7 @@ pub(crate) async fn upsert_direct_active_remote_membership(
     .bind(now)
     .execute(&mut **transaction)
     .await?;
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]

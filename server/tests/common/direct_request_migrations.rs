@@ -46,7 +46,7 @@ pub fn reviewed_baseline() -> [BaselineMigration; 14] {
     ]
 }
 
-pub fn reviewed_request_migrations() -> [BaselineMigration; 79] {
+pub fn reviewed_request_migrations() -> [BaselineMigration; 83] {
     [
         baseline!(20260919000001, "direct request preparation", "20260919000001_direct_request_preparation.sql", "d4d3527aa77b8fe91d8d754f72290b682571cc6731866d72c059f10d4b2f7cf8ef629069737addeedaabd6f6eee682ca"),
         baseline!(20260919000002, "direct request publication", "20260919000002_direct_request_publication.sql", "7fda0b09fcdef20e4da2e1701f6a56c12f636f7881b46e2f6e249cb0d5fc2aa63c734dc07cbb543169398253e29cec9e"),
@@ -120,6 +120,9 @@ pub fn reviewed_request_migrations() -> [BaselineMigration; 79] {
         baseline!(20261124000001, "pin search path for extension calls", "20261124000001_pin_search_path_for_extension_calls.sql", "1e99dfd1a6a20377121be2484184e90ff603f50c05128d674a359398dfd37b7309f33f672ab0fe9537f13b2f67b2fd22"),
         baseline!(20261124000002, "moderation account labels", "20261124000002_moderation_account_labels.sql", "6bbf1b0980d6e6734ec35adbbfe963e452b8a886c03ffba3aa4501ed28e955b4f989de93b82df291d0e62e45c846bf69"),
         baseline!(20261125000001, "space uri at space", "20261125000001_space_uri_at_space.sql", "897c4b1ed3f5bda25a9291e8c95e9da82965e717f80a9f1a7d2afd279507e25a43c30d578365b2ee387fee73cebbeb90"),
+        baseline!(20261201000001, "pq0010 protocol capabilities", "20261201000001_pq0010_protocol_capabilities.sql", "faec94be0a67f41cfae4a3840be11180d83d571beca58241367547323d3efdec3661c5adcc70f9c674c724a5e560c377"),
+        baseline!(20261202000001, "invite links and join requests", "20261202000001_invite_links_and_join_requests.sql", "1cde0f0ebd2a82e849a3ededa15554a63dcceea35a40d1a94f2b500ed924fb7c29d0de423aa15b1a035a94e456b781f0"),
+        baseline!(20261202000003, "preserve invite delivery receipts", "20261202000003_preserve_invite_delivery_receipts.sql", "84e90b309a179758269805a50e8150f39ed9d2f2104bc34218f8f710e1cd896e3cc2df60fd3f8332e13d0cd14769af6d"),
         baseline!(20261203000001, "space grants", "20261203000001_space_grants.sql", "3272d43077e1074a8fecd073112e8d60c122edad42746c757d8d15539330f4a343808b8691f925c56379a90dcd135f53"),
         baseline!(20261203000002, "chat device origin", "20261203000002_chat_device_origin.sql", "0cf55e68f6c390451ec1197e42991faf95255e453c6cf34d3c23fafb333c9a6efec823ae004cf36b63012fffd9d7ea5c"),
         baseline!(20261203000003, "push recipient settlement", "20261203000003_push_recipient_settlement.sql", "39a81a1629cd30c231bf715addfa0e27261ab9d8f7e0d116e13e1f2d107eec2bda2efd2333d8239364fecd914c016725"),
@@ -127,6 +130,7 @@ pub fn reviewed_request_migrations() -> [BaselineMigration; 79] {
         baseline!(20261214000001, "partridge cutover and trust tiers", "20261214000001_partridge_cutover_and_trust_tiers.sql", "ad8b3039abb54060adac26d1357723102b469e7842408d255a88980d0fd8493c449cca96273889d944f268ce060893c7"),
         baseline!(20261215000001, "pin pair coordinator per generation", "20261215000001_pin_pair_coordinator_per_generation.sql", "8ec8b556847e446fb80315cfc335a0d370a5e7bce7976c91c624e2b2ceeb2fab487de00f46702376addb72576788cd3b"),
         baseline!(20261215000002, "reset request sequencer migration", "20261215000002_reset_request_sequencer_migration.sql", "cdd829f6c5b7e6c60a25cab72a1c253b5360361bc67dc42f55094524ffc6db957b0c115296b4254621659382e0e00302"),
+        baseline!(20261224000001, "restore historical bootstrap invitation quota", "20261224000001_restore_historical_bootstrap_invitation_quota.sql", "a512e32e58d75c467cbbcf1d2e87db18fc3ffe7e341d38ee4fe7ab16f14f9c24a20e04056fcf98b131a3b8bc7dcab9c2"),
     ]
 }
 pub fn reviewed_auth_replay_prerequisite() -> BaselineMigration {
