@@ -4261,6 +4261,20 @@ async fn seal_historical_prefix_for_test(
     sequencer_did: &str,
     last_seq: i64,
 ) {
+    record_historical_cutoff_for_test(tx, conversation_id, sequencer_did, last_seq).await;
+    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+        .execute(&mut **tx)
+        .await
+        .expect("sealed historical prefix satisfies deferred constraints");
+}
+
+/// Seals the prefix but leaves the deferred constraints pending.
+async fn record_historical_cutoff_for_test(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    conversation_id: Uuid,
+    sequencer_did: &str,
+    last_seq: i64,
+) {
     let sync_rows = sqlx::query(
         r#"
         INSERT INTO federation_sync_state
@@ -4290,11 +4304,6 @@ async fn seal_historical_prefix_for_test(
     .expect("seal historical prefix cutoff")
     .rows_affected();
     assert_eq!(cutoff_rows, 1);
-
-    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
-        .execute(&mut **tx)
-        .await
-        .expect("sealed historical prefix satisfies deferred constraints");
 }
 
 // 29. Historical bootstrap ignores exhausted live invitation quota and mutates zero quota rows
@@ -4516,6 +4525,186 @@ async fn historical_bootstrap_ignores_exhausted_live_invitation_quota_and_mutate
         db_err.code().as_deref(),
         Some("23514"),
         "expected SQLSTATE 23514 check violation"
+    );
+}
+
+/// Applies a remote conversation of two entries, the second inviting `bob_did`, in `tx`.
+/// `seal_first_entry` seals the imported range before the invitation arrives, so the invitation
+/// is above it; otherwise the caller decides whether to seal.
+async fn apply_remote_invitation(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    conversation_id: Uuid,
+    sequencer_did: &str,
+    bob_did: &str,
+    routes: &BTreeMap<String, Option<String>>,
+    seal_first_entry: bool,
+) {
+    let (entry, creation_event) = genuine_creation_event(
+        conversation_id,
+        sequencer_did,
+        corpus_evaluation_instant(1_000),
+    );
+    let selector =
+        RemotePrefixBootstrapSelector::new(conversation_id, sequencer_did.to_string(), 0).unwrap();
+    let coordinate = coordinate_with_conversation(
+        &genesis_coordinate(&corpus_manifest()),
+        *conversation_id.as_bytes(),
+    );
+    let (_, _, policy_event) = genuine_policy_event(
+        &entry,
+        &coordinate,
+        bob_did,
+        corpus_evaluation_instant(2_000),
+        sequencer_did,
+    );
+    test_apply_historical_creation_entry(
+        tx,
+        [0x66; 32],
+        2,
+        selector.clone(),
+        routes.clone(),
+        creation_event,
+    )
+    .await
+    .expect("apply creation");
+    if seal_first_entry {
+        record_historical_cutoff_for_test(tx, conversation_id, sequencer_did, 1).await;
+    }
+    test_apply_historical_policy_entry(tx, [0x66; 32], 2, selector, routes.clone(), policy_event)
+        .await
+        .expect("apply policy");
+}
+
+/// The import exemption needs a remote conversation whose range was sealed by the transaction that
+/// imported it. Nothing else gets a sixth pending invitation past the limit.
+#[tokio::test]
+async fn invitation_quota_exemption_cannot_be_claimed_outside_an_import() {
+    let Some((pool, _db_guard)) = setup_test_db().await else {
+        return;
+    };
+    let sequencer_did = "did:web:sequencer.catbird.blue";
+    let actor_created_at = corpus_evaluation_instant(0) - chrono::Duration::hours(1);
+    seed_protocol_instance(&pool).await;
+    let (actor, _) = genuine_creation_event(
+        Uuid::new_v4(),
+        sequencer_did,
+        corpus_evaluation_instant(1_000),
+    );
+    seed_actor_at(
+        &pool,
+        &actor.actor_did,
+        actor.actor_device_id,
+        &actor.public_key,
+        actor_created_at,
+    )
+    .await;
+    let (bob_identity, bob_did) = fresh_bob();
+    seed_actor_at(
+        &pool,
+        &bob_did,
+        Uuid::from_bytes(*bob_identity.device_id()),
+        &SigningKey::generate(&mut rand::thread_rng())
+            .verifying_key()
+            .to_bytes(),
+        actor_created_at,
+    )
+    .await;
+    let mut routes = BTreeMap::new();
+    routes.insert(actor.actor_did.clone(), None);
+    routes.insert(bob_did.clone(), None);
+
+    let mut unsealed = Uuid::nil();
+    for index in 0..5 {
+        let id = Uuid::new_v4();
+        let mut tx = pool.begin().await.unwrap();
+        apply_remote_invitation(&mut tx, id, sequencer_did, &bob_did, &routes, false).await;
+        if index == 0 {
+            unsealed = id;
+        } else {
+            seal_historical_prefix_for_test(&mut tx, id, sequencer_did, 2).await;
+        }
+        tx.commit()
+            .await
+            .expect("five live invitations are allowed");
+    }
+
+    // An ordinary invitation: the same rows, never sealed as an import.
+    let mut tx = pool.begin().await.unwrap();
+    apply_remote_invitation(
+        &mut tx,
+        Uuid::new_v4(),
+        sequencer_did,
+        &bob_did,
+        &routes,
+        false,
+    )
+    .await;
+    assert_pair_limit_refusal(&mut tx).await;
+    tx.rollback().await.unwrap();
+
+    // A new invitation in an imported conversation, after the imported range.
+    let mut tx = pool.begin().await.unwrap();
+    apply_remote_invitation(
+        &mut tx,
+        Uuid::new_v4(),
+        sequencer_did,
+        &bob_did,
+        &routes,
+        true,
+    )
+    .await;
+    assert_pair_limit_refusal(&mut tx).await;
+    tx.rollback().await.unwrap();
+
+    // A conversation this server sequences itself, even one that keeps a sealed imported range.
+    let local = Uuid::new_v4();
+    let mut tx = pool.begin().await.unwrap();
+    apply_remote_invitation(&mut tx, local, sequencer_did, &bob_did, &routes, false).await;
+    record_historical_cutoff_for_test(&mut tx, local, sequencer_did, 2).await;
+    sqlx::query(
+        "UPDATE chat.conversations SET is_remote = FALSE, sequencer_ds = NULL, \
+         sequencer_term = 1 WHERE conversation_id = $1",
+    )
+    .bind(local)
+    .execute(&mut *tx)
+    .await
+    .expect("take over sequencing");
+    assert_pair_limit_refusal(&mut tx).await;
+    tx.rollback().await.unwrap();
+
+    // A committed conversation cannot be declared an import afterwards.
+    let err = sqlx::query(
+        "UPDATE chat.conversations SET historical_bootstrap_last_seq = 2 \
+         WHERE conversation_id = $1",
+    )
+    .bind(unsealed)
+    .execute(&pool)
+    .await
+    .expect_err("sealing after the import transaction must fail");
+    assert!(
+        err.to_string().contains("birth transaction"),
+        "unexpected refusal: {err}"
+    );
+
+    // People who join through an invite link still do not spend the inviter's daily budget.
+    let definition: String = sqlx::query_scalar(
+        "SELECT pg_get_functiondef('chat.enforce_invitation_quota()'::regprocedure)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(definition.contains("t.kind IN ('creation', 'policy')"));
+}
+
+async fn assert_pair_limit_refusal(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) {
+    let err = sqlx::query("SET CONSTRAINTS chat.participants_invitation_quota_deferred IMMEDIATE")
+        .execute(&mut **tx)
+        .await
+        .expect_err("a sixth live invitation must be refused");
+    assert!(
+        err.to_string()
+            .contains("at most 5 live pending invitations"),
+        "unexpected refusal: {err}"
     );
 }
 
