@@ -377,7 +377,7 @@ DECLARE
     ];
 
     -- BEGIN GENERATED CLEAN-SLATE SEAL
-    -- 84 migrations after 20260828000005 (168 total, max 20261215000002); chat tables: 105; chat views: 2.
+    -- 85 migrations after 20260828000005 (169 total, max 20261224000001); chat tables: 105; chat views: 2.
     v_clean_slate_versions BIGINT[] := ARRAY[
         20260905000001::BIGINT,
         20260907000001::BIGINT,
@@ -462,7 +462,8 @@ DECLARE
         20261210000001::BIGINT,
         20261214000001::BIGINT,
         20261215000001::BIGINT,
-        20261215000002::BIGINT
+        20261215000002::BIGINT,
+        20261224000001::BIGINT
     ];
     v_clean_slate_descriptions TEXT[] := ARRAY[
         'chat historical recovery package mapping',
@@ -548,7 +549,8 @@ DECLARE
         'pending device expiry',
         'partridge cutover and trust tiers',
         'pin pair coordinator per generation',
-        'reset request sequencer migration'
+        'reset request sequencer migration',
+        'restore historical bootstrap invitation quota'
     ];
     v_clean_slate_checksums TEXT[] := ARRAY[
         'a66f9dc9bd5f8f1cb3da0f3ddfcb64c08fc068de39602891e584c86cdbaebd1de2d29b6bb46959155496639ad12f9c5d',
@@ -634,7 +636,8 @@ DECLARE
         '3b9bc5164264293534641eac6fb5db75b498fc16c609d3d6981f5fe2de025857c571310a55f6648760145d50adc4e64d',
         'ad8b3039abb54060adac26d1357723102b469e7842408d255a88980d0fd8493c449cca96273889d944f268ce060893c7',
         '8ec8b556847e446fb80315cfc335a0d370a5e7bce7976c91c624e2b2ceeb2fab487de00f46702376addb72576788cd3b',
-        'cdd829f6c5b7e6c60a25cab72a1c253b5360361bc67dc42f55094524ffc6db957b0c115296b4254621659382e0e00302'
+        'cdd829f6c5b7e6c60a25cab72a1c253b5360361bc67dc42f55094524ffc6db957b0c115296b4254621659382e0e00302',
+        'a512e32e58d75c467cbbcf1d2e87db18fc3ffe7e341d38ee4fe7ab16f14f9c24a20e04056fcf98b131a3b8bc7dcab9c2'
     ];
     v_clean_slate_tables TEXT[] := ARRAY[
         'account_deletion_operations',

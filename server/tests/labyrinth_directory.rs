@@ -729,28 +729,34 @@ async fn a_space_hosted_account_deletes_its_data_and_advances_floor() {
 // Device views
 // ---------------------------------------------------------------------------
 
-/// P0 S3: `getChatDeviceKeys` filters `AND d.status = 'active'` (excluding
-/// `pending_approval` and `revoked` devices) and returns UUIDv4 `deviceId`,
-/// `status`, and `verificationTier` alongside `keyId`.
+/// P0 S3: `getChatDeviceKeys` serves active devices, and revoked devices that
+/// were once approved with their `revokedAt`. A device that is or was only ever
+/// `pending_approval` or `unattested` is never served as a revoked one, because
+/// clients accept a revoked key as proof that it once held account authority.
 #[tokio::test]
-async fn chat_device_keys_exclude_pending_and_revoked_and_return_device_id() {
+async fn chat_device_keys_serve_approved_devices_and_never_unapproved_ones() {
     let env = Env::new().await;
     let alice = env.account().await;
     let second_active = env.device_for(&alice.did, random_seed()).await;
     let pending_ghost = env.pending_device_for(&alice.did, random_seed()).await;
     let revoked = env.device_for(&alice.did, random_seed()).await;
     env.revoke(&revoked).await;
+    let denied_pending = env.pending_device_for(&alice.did, random_seed()).await;
+    env.revoke(&denied_pending).await;
+    let fresh_start = env.pending_device_for(&alice.did, random_seed()).await;
+    sqlx::query("UPDATE chat.devices SET status = 'active' WHERE user_did = $1 AND device_id = $2")
+        .bind(&fresh_start.did)
+        .bind(fresh_start.device_id)
+        .execute(&env.pool)
+        .await
+        .expect("activate without verification");
+    env.revoke(&fresh_start).await;
     let reader = env.account().await;
 
     let reply = reader
         .query("getChatDeviceKeys", &[("did", alice.did.clone())])
         .await;
     let items = reply.ok()["items"].as_array().unwrap().clone();
-    assert_eq!(
-        items.len(),
-        2,
-        "only active devices (alice + second_active) must be returned; pending_approval and revoked excluded"
-    );
     let find = |key: [u8; 32]| {
         items
             .iter()
@@ -767,32 +773,80 @@ async fn chat_device_keys_exclude_pending_and_revoked_and_return_device_id() {
     assert_eq!(second_item["deviceId"], second_active.device_id.to_string());
     assert_eq!(second_item["status"], "active");
 
+    let revoked_item = find(revoked.chat_pub()).expect("approved, then revoked device present");
+    assert_eq!(revoked_item["deviceId"], revoked.device_id.to_string());
+    assert_eq!(revoked_item["status"], "revoked");
+    assert_eq!(revoked_item["verificationTier"], "verified");
     assert!(
-        find(pending_ghost.chat_pub()).is_none(),
-        "S3: pending_approval device key must never leak from getChatDeviceKeys"
-    );
-    assert!(
-        find(revoked.chat_pub()).is_none(),
-        "S3: revoked device must be excluded by AND d.status = 'active'"
+        revoked_item["revokedAt"].is_string(),
+        "a revoked key must carry its revocation time"
     );
 
-    // Paging across the two active devices.
-    let page = reader
-        .query(
-            "getChatDeviceKeys",
-            &[("did", alice.did.clone()), ("limit", "1".into())],
+    for (device, why) in [
+        (&pending_ghost, "pending_approval"),
+        (&denied_pending, "revoked while pending_approval"),
+        (&fresh_start, "revoked while unattested"),
+    ] {
+        assert!(
+            find(device.chat_pub()).is_none(),
+            "S3: a device {why} must never leak from getChatDeviceKeys"
+        );
+    }
+    assert_eq!(items.len(), 3);
+
+    // Paging across the three served devices.
+    let mut cursor: Option<String> = None;
+    let mut paged = Vec::new();
+    loop {
+        let mut params = vec![("did", alice.did.clone()), ("limit", "1".into())];
+        params.extend(cursor.take().map(|c| ("cursor", c)));
+        let page = reader.query("getChatDeviceKeys", &params).await;
+        let page_items = page.ok()["items"].as_array().unwrap();
+        assert_eq!(page_items.len(), 1);
+        paged.extend(page_items.clone());
+        match page.json.get("cursor") {
+            Some(next) => cursor = Some(next.as_str().unwrap().to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(paged, items);
+}
+
+/// Removing a device revokes it here before the backup keys rotate. Until the
+/// rotation lands, the account's latest epoch may still be the one the removed
+/// device signed, and a sibling must find that signer in the directory to
+/// continue from it.
+#[tokio::test]
+async fn revoked_signer_of_the_latest_epoch_stays_resolvable() {
+    let env = Env::new().await;
+    let signer = env.account().await;
+    let sibling = env.device_for(&signer.did, random_seed()).await;
+    let (genesis, g) = chain::epoch_public(&signer, 0, [1; 32], None, None);
+    signer
+        .call(
+            "publishEpochHead",
+            &chain::publish_input(&signer, &genesis, &g, None),
         )
+        .await
+        .ok();
+    env.revoke(&signer).await;
+
+    let head = sibling
+        .query("getEpochHead", &[("did", signer.did.clone())])
         .await;
-    assert_eq!(page.ok()["items"].as_array().unwrap().len(), 1);
-    let cursor = page.json["cursor"].as_str().unwrap().to_owned();
-    let rest = reader
-        .query(
-            "getChatDeviceKeys",
-            &[("did", alice.did.clone()), ("cursor", cursor)],
-        )
+    assert_eq!(head.ok()["epoch"], genesis);
+    let keys = sibling
+        .query("getChatDeviceKeys", &[("did", signer.did.clone())])
         .await;
-    assert_eq!(rest.ok()["items"].as_array().unwrap().len(), 1);
-    assert!(rest.json.get("cursor").is_none());
+    let signer_item = keys.ok()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| unb(&item["signingPublicKey"]) == signer.chat_pub())
+        .cloned()
+        .expect("the latest epoch's signer must stay resolvable after its revocation");
+    assert_eq!(signer_item["status"], "revoked");
+    assert!(signer_item["revokedAt"].is_string());
 }
 
 #[tokio::test]

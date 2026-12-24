@@ -237,8 +237,8 @@ pub(super) fn routes() -> Router<GroupRelayState> {
 }
 
 /// Look up the authoritative remote sequencer DID for a group conversation on
-/// this home DS, checking both the mirrored `chat.conversations` row and the
-/// immediate `chat.remote_group_memberships` index.
+/// this home DS: the `chat.conversations` row where one is recorded, otherwise
+/// the immediate `chat.remote_group_memberships` index.
 pub(crate) async fn lookup_remote_group_sequencer(
     pool: &DbPool,
     conversation_id: Uuid,
@@ -252,6 +252,7 @@ pub(crate) async fn lookup_remote_group_sequencer(
          SELECT sequencer_did FROM chat.remote_group_memberships \
           WHERE conversation_id = $1 AND user_did = $2 \
             AND status IN ('pending', 'active') \
+            AND NOT EXISTS(SELECT 1 FROM chat.conversations WHERE conversation_id = $1) \
          LIMIT 1",
     )
     .bind(conversation_id)
@@ -292,7 +293,9 @@ async fn post_s2s_json<T: Serialize>(
     lxm: &str,
     payload: &T,
 ) -> Result<Vec<u8>, GroupRelayError> {
-    super::super::peer_policy::ensure_federation_open().map_err(GroupRelayError::from_local)?;
+    super::super::peer_policy::enforce_direct_call_peer_policy(pool, target_did)
+        .await
+        .map_err(GroupRelayError::from_local)?;
     let fallback_resolver;
     let resolver = match route_resolver {
         Some(r) => r,
@@ -1066,7 +1069,7 @@ async fn apply_remote_join_request_event(
                 "approved event requires membership evidence",
             ));
         };
-        remote_group_index::upsert_direct_active_remote_membership(
+        let recorded = remote_group_index::upsert_direct_active_remote_membership(
             tx,
             request.conversation_id,
             &request.requester_did,
@@ -1077,6 +1080,13 @@ async fn apply_remote_join_request_event(
         )
         .await
         .map_err(join_request_delivery_storage)?;
+        if !recorded {
+            return Err(s2s_err(
+                StatusCode::FORBIDDEN,
+                "NotAuthorized",
+                "conversation is not sequenced by the caller",
+            ));
+        }
     }
     update_remote_join_request_status(
         &mut **tx,
