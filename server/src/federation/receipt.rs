@@ -854,6 +854,41 @@ pub(crate) fn control_receipt_coordinate<'a>(
     Ok(coordinate)
 }
 
+/// The scalar fields an I13 control receipt binds for a verified `entry`.
+pub fn control_receipt_input(
+    entry: &crate::chat_protocol::transcript::VerifiedControlEntry,
+) -> Result<I13ControlReceiptInput, String> {
+    let archive_commitment = if entry.kind()
+        == crate::chat_protocol::transcript::ControlEntryKind::InviteLinkRedemption
+    {
+        let next_cbor = match entry.server_fields().get("next") {
+            Some(crate::chat_protocol::transcript::CanonicalValueRef::Object(obj)) => {
+                obj.canonical_dag_cbor()
+            }
+            _ => {
+                return Err(
+                    "inviteLinkRedemptionEntry missing canonical serverFields.next".to_owned(),
+                )
+            }
+        };
+        crate::chat_protocol::invite_link::invite_redeem_archive_commitment(
+            entry.mutation().request_digest(),
+            &next_cbor,
+        )
+    } else {
+        *entry.mutation().request_digest()
+    };
+    I13ControlReceiptInput::from_fields(
+        entry.conversation_id().as_str(),
+        entry.entry_id().as_str(),
+        entry.seq(),
+        entry.received_at().as_str(),
+        entry.mutation().actor_did().as_str(),
+        entry.mutation().actor_device_id().as_str(),
+        archive_commitment,
+    )
+}
+
 /// Verify an I13 control receipt against the actor-signed mutation and its successor coordinate.
 pub fn verify_control_receipt(
     receipt: &Value,
@@ -1113,35 +1148,7 @@ impl I13ReceiptSigner {
         &self,
         entry: &crate::chat_protocol::transcript::VerifiedControlEntry,
     ) -> Result<I13ControlReceiptInput, String> {
-        let archive_commitment = if entry.kind()
-            == crate::chat_protocol::transcript::ControlEntryKind::InviteLinkRedemption
-        {
-            let next_cbor = match entry.server_fields().get("next") {
-                Some(crate::chat_protocol::transcript::CanonicalValueRef::Object(obj)) => {
-                    obj.canonical_dag_cbor()
-                }
-                _ => {
-                    return Err(
-                        "inviteLinkRedemptionEntry missing canonical serverFields.next".to_owned(),
-                    )
-                }
-            };
-            crate::chat_protocol::invite_link::invite_redeem_archive_commitment(
-                entry.mutation().request_digest(),
-                &next_cbor,
-            )
-        } else {
-            *entry.mutation().request_digest()
-        };
-        I13ControlReceiptInput::from_fields(
-            entry.conversation_id().as_str(),
-            entry.entry_id().as_str(),
-            entry.seq(),
-            entry.received_at().as_str(),
-            entry.mutation().actor_did().as_str(),
-            entry.mutation().actor_device_id().as_str(),
-            archive_commitment,
-        )
+        control_receipt_input(entry)
     }
 
     /// Sign one control entry from scalar coordinate fields so repository modules included by

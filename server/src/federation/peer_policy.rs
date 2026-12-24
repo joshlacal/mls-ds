@@ -620,13 +620,33 @@ pub(crate) async fn enforce_join_request_event_peer_policy(
     enforce_known_outbound_peer_policy(pool, ds_did, allow_known_pending).await
 }
 
-async fn enforce_known_outbound_peer_policy(
+/// The gate and peer policy for one synchronous call to a peer named by an
+/// invite link or a stored route. Check it before resolving the peer.
+///
+/// Open-intelligent admits any peer it has not suspended or blocked, as it does
+/// inbound, but a call never provisions a record. Every other mode needs an
+/// `allow` record.
+pub(crate) async fn enforce_direct_call_peer_policy(
     pool: &PgPool,
     ds_did: &str,
-    allow_known_pending: bool,
-) -> Result<PeerPolicy, FederationError> {
+) -> Result<(), FederationError> {
+    ensure_federation_open()?;
+    let open = matches!(FederationMode::effective(), FederationMode::OpenIntelligent);
     let ds_did = canonical_did(ds_did);
-    let row: Option<(String, Option<i32>, i32, i64, i64)> = sqlx::query_as(
+    let row = load_peer_record(pool, ds_did).await?;
+    if open && row.is_none() {
+        return Ok(());
+    }
+    evaluate_peer_record_policy(ds_did, row, open).map(|_| ())
+}
+
+type PeerRecordRow = (String, Option<i32>, i32, i64, i64);
+
+async fn load_peer_record(
+    pool: &PgPool,
+    ds_did: &str,
+) -> Result<Option<PeerRecordRow>, FederationError> {
+    sqlx::query_as(
         "SELECT status, max_requests_per_minute, trust_score, \
                  rejected_request_count, invalid_token_count \
          FROM federation_peers WHERE ds_did = $1",
@@ -634,8 +654,16 @@ async fn enforce_known_outbound_peer_policy(
     .bind(ds_did)
     .fetch_optional(pool)
     .await
-    .map_err(FederationError::Database)?;
+    .map_err(FederationError::Database)
+}
 
+async fn enforce_known_outbound_peer_policy(
+    pool: &PgPool,
+    ds_did: &str,
+    allow_known_pending: bool,
+) -> Result<PeerPolicy, FederationError> {
+    let ds_did = canonical_did(ds_did);
+    let row = load_peer_record(pool, ds_did).await?;
     evaluate_peer_record_policy(ds_did, row, allow_known_pending)
 }
 
