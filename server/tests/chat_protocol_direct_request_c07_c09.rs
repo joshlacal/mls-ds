@@ -7,7 +7,7 @@
 //! projection and concurrent barrier races) and catbird-mls
 //! `clean_chat_direct_request_c09_draft.rs` (core draft retention).
 #![allow(dead_code)]
-pub use catbird_server::{auth, chat_protocol, sim_hooks};
+pub use catbird_server::{auth, chat_protocol, federation, sim_hooks};
 #[path = "common/chat_protocol.rs"]
 pub mod chat_protocol_baseline;
 mod common {
@@ -345,9 +345,17 @@ mod repository {
             // (3) The request pool is genuinely exhausted while the recovery pool
             // remains intact: reserving the direct-request package must not fall
             // back to the recovery package on the same device.
-            reserve_preparation(&mut tx, &mixed_lock, &selected, b"resp1", &[1; 32], now)
-                .await
-                .unwrap();
+            reserve_preparation(
+                &mut tx,
+                &mixed_lock,
+                &selected,
+                b"resp1",
+                &[1; 32],
+                now,
+                None,
+            )
+            .await
+            .unwrap();
             let reserved: String =
                 sqlx::query_scalar("SELECT status FROM chat.key_packages WHERE key_package_ref=$1")
                     .bind(&mixed.key_package_ref)
@@ -619,7 +627,7 @@ mod repository {
             assert_eq!(selected1.len(), 1);
             assert_eq!(selected1[0].key_package_ref, recip_device.key_package_ref);
 
-            reserve_preparation(&mut tx, &lock1, &selected1, b"resp1", &[1; 32], now)
+            reserve_preparation(&mut tx, &lock1, &selected1, b"resp1", &[1; 32], now, None)
                 .await
                 .unwrap();
 

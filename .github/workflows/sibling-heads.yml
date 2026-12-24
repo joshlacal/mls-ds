@@ -1,0 +1,139 @@
+name: Sibling heads
+
+# mls-deploy.yml builds this repository against the sibling commits pinned in its
+# `env` block, so it cannot see a sibling's `main` moving away from this code.
+# This workflow builds and tests the same tree against each sibling's current
+# `main`, on every pull request and once a day.
+#
+# It is not a merge gate. A failure here means the tree no longer fits what the
+# siblings look like today, and the next repin in mls-deploy.yml will hit it.
+
+on:
+  pull_request:
+    branches:
+      - main
+      - staging
+  schedule:
+    - cron: '23 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sibling-heads-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_NET_RETRY: "10"
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
+  # Same reason as mls-deploy.yml: debug information exhausts the hosted runner.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  heads:
+    name: Build and test against sibling main heads
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_USER: catbird
+          POSTGRES_DB: catbird
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Reclaim runner disk for Rust test artifacts
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h /
+
+      - name: Clone sibling main heads and report drift from the pins
+        run: ./scripts/clone-sibling-heads.sh
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
+        with:
+          toolchain: 1.97.1
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          workspaces: |
+            server
+            e2e-tests
+          shared-key: sibling-heads
+
+      - name: Decide whether the lock files are enforced
+        # Both lock files are resolved against the pinned siblings. When a
+        # sibling's dependencies have moved since, --locked cannot hold here;
+        # say so and resolve afresh instead of failing before anything builds.
+        run: |
+          for crate in server e2e-tests; do
+            name=$(echo "$crate" | tr 'a-z-' 'A-Z_')_LOCKED
+            if (cd "$crate" && cargo metadata --locked --format-version 1 > /dev/null); then
+              echo "${name}=--locked" >> "$GITHUB_ENV"
+            else
+              echo "::warning::${crate}: Cargo.lock no longer matches the sibling main heads; resolving dependencies afresh."
+              echo "${name}=" >> "$GITHUB_ENV"
+            fi
+          done
+
+      - name: Type-check every server target
+        working-directory: ./server
+        run: cargo check $SERVER_LOCKED --all-targets --features test-support,sim
+
+      - name: Type-check every end-to-end target
+        working-directory: ./e2e-tests
+        run: cargo check $E2E_TESTS_LOCKED --all-targets
+
+      - name: Install sqlx-cli
+        run: cargo install sqlx-cli --no-default-features --features postgres --locked
+
+      - name: Run migrations
+        working-directory: ./server
+        env:
+          DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
+          PGOPTIONS: "-c chat.operation_claim_activation_approved=handlers-and-legacy-apis-sealed"
+        run: sqlx migrate run
+
+      # The same test commands as the `test` job in mls-deploy.yml.
+      - name: Run tests
+        working-directory: ./server
+        env:
+          DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
+          TEST_DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
+        run: cargo test $SERVER_LOCKED --bins --features namespace-bluecatbird,server-bin
+
+      - name: Run integration tests
+        working-directory: ./server
+        env:
+          DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
+          TEST_DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
+        run: |
+          cargo test $SERVER_LOCKED --features namespace-bluecatbird,server-bin,test-support \
+            --test chat_protocol_signing_domain_vectors \
+            --test chat_protocol_error \
+            --test chat_protocol_route_inventory \
+            --test federation_fixture_auth_profile \
+            --test chat_protocol_generated_transition_compat
+
+      - name: Run two-node federation lifecycle
+        working-directory: ./e2e-tests
+        run: cargo test $E2E_TESTS_LOCKED --test federation_two_node -- --ignored --test-threads=1

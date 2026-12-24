@@ -12,7 +12,7 @@
 //! capacity refusal preserving a published Welcome) are in
 //! `e2e-tests/tests/encrypted_request_c27.rs`.
 #![allow(dead_code)]
-pub use catbird_server::{auth, chat_protocol, sim_hooks};
+pub use catbird_server::{auth, chat_protocol, federation, sim_hooks};
 #[path = "common/chat_protocol.rs"]
 pub mod chat_protocol_baseline;
 mod common {
@@ -145,7 +145,16 @@ mod repository {
             let l = lock(tx, i).await?;
             let now = Utc::now();
             let selected = select_devices(tx, &l, now).await?;
-            reserve_preparation(tx, &l, &selected, snapshot, &Sha256::digest(snapshot), now).await
+            reserve_preparation(
+                tx,
+                &l,
+                &selected,
+                snapshot,
+                &Sha256::digest(snapshot),
+                now,
+                None,
+            )
+            .await
         }
         async fn prepare(tx: &mut Transaction<'_, Postgres>, i: &AttemptIdentity) -> R<Vec<u8>> {
             prepare_sized(tx, i, b"c27-signed-preparation-snapshot").await
@@ -469,7 +478,7 @@ mod repository {
             let charged: i64 = one(&mut tx, "SELECT charged_bytes FROM chat.direct_request_retained_charges WHERE request_id=$1::uuid", &unknown.request_id.to_string()).await;
             assert_eq!(charged, 2 * 16_384 + tombstone.len() as i64);
             let l = lock(&mut tx, &unknown).await.unwrap();
-            let replay = reserve_preparation(&mut tx, &l, &[], b"late", &[0; 32], Utc::now())
+            let replay = reserve_preparation(&mut tx, &l, &[], b"late", &[0; 32], Utc::now(), None)
                 .await
                 .unwrap();
             assert_eq!(replay, tombstone, "late preparation replays the tombstone");

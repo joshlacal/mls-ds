@@ -224,6 +224,13 @@ class TestGateTests(unittest.TestCase):
                                     f"{target} is not a test target")
                     self.assertLessEqual(required.get(target, set()), features, line)
 
+    def test_ci_type_checks_every_target(self):
+        # CI runs a chosen list of targets; this step is what compiles the rest.
+        self.assertIn(
+            "cargo check --locked --all-targets --features test-support,sim",
+            self.workflow,
+        )
+
     def test_clock_determinism_is_a_required_ci_step(self):
         self.assertIn("--test deterministic_server_clock_test", self.workflow)
         self.assertNotIn("continue-on-error", self.workflow)

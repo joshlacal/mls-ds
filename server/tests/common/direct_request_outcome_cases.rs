@@ -43,6 +43,7 @@ async fn cancellation_of_unknown_fences_delayed_preparation_and_publication() {
         b"must-not-prepare",
         &[0; 32],
         now + Duration::seconds(1),
+        None,
     )
     .await
     .unwrap();
@@ -60,12 +61,13 @@ async fn cancellation_of_unknown_fences_delayed_preparation_and_publication() {
     .await
     .unwrap();
     assert_eq!(replay, result);
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM chat.direct_request_selected_devices WHERE request_id=$1")
-            .bind(i.request_id)
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap();
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat.direct_request_selected_devices WHERE request_id=$1",
+    )
+    .bind(i.request_id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
     assert_eq!(count, 0);
     tx.rollback().await.unwrap();
 }
@@ -196,10 +198,17 @@ async fn delayed_prepare_waits_for_committed_cancellation_fence() {
     let mut delayed = tokio::spawn(async move {
         let mut late = pool2.begin().await.unwrap();
         let lock = test_lock(&mut late, i).await;
-        let replay =
-            reserve_preparation(&mut late, &lock, &[], b"late-prepare", &[4; 32], Utc::now())
-                .await
-                .unwrap();
+        let replay = reserve_preparation(
+            &mut late,
+            &lock,
+            &[],
+            b"late-prepare",
+            &[4; 32],
+            Utc::now(),
+            None,
+        )
+        .await
+        .unwrap();
         late.commit().await.unwrap();
         replay
     });

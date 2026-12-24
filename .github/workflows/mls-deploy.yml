@@ -160,6 +160,15 @@ jobs:
           # hides real lint regressions in the test suite.
           cargo clippy --lib --bins --features namespace-bluecatbird,server-bin
 
+      - name: Type-check every target
+        working-directory: ./server
+        # The steps below run a chosen list of test targets. Most of the others
+        # are never built here, and twelve of them stopped compiling in December
+        # 2026 without any check noticing. Type-checking all of them is cheap
+        # next to linking them, and keeps a target that CI does not run from
+        # rotting unseen.
+        run: cargo check --locked --all-targets --features test-support,sim
+
       - name: Log redaction lint
         working-directory: ./server
         run: |
