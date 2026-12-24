@@ -419,7 +419,15 @@ pub struct ChatKeyRow {
     pub verification_tier: String,
 }
 
-/// Active chat device keys of `did`, excluding `pending_approval` and revoked devices (S3).
+/// Chat device keys of `did`: active devices, and revoked devices that were once
+/// approved, which carry their revocation time.
+///
+/// A revoked device may have signed the account's latest epoch or older records,
+/// so clients need its key and `revokedAt` to check them. Clients also accept a
+/// revoked key as proof of former account authority, so a device that never held
+/// any must not appear as one (S3). Pending devices are always `unattested`, and
+/// `verified` is never downgraded, so a revoked device that is still `unattested`
+/// was never approved.
 /// The cursor is the last `keyId`.
 pub async fn chat_device_keys(
     conn: &mut PgConnection,
@@ -439,7 +447,9 @@ pub async fn chat_device_keys(
                 COALESCE(k.revoked_at, d.revoked_at), d.status, d.verification_tier \
            FROM chat.device_keys k \
            JOIN chat.devices d ON d.user_did = k.user_did AND d.device_id = k.device_id \
-          WHERE k.user_did = $1 AND d.status = 'active' AND k.key_id > $2 \
+          WHERE k.user_did = $1 AND k.key_id > $2 \
+            AND (d.status = 'active' \
+                 OR (d.status = 'revoked' AND d.verification_tier = 'verified')) \
           ORDER BY k.key_id LIMIT $3",
     )
     .bind(did)
