@@ -462,6 +462,11 @@ jobs:
             --test w2d_multidevice_pruning_and_spaces_nov12 \
             --test entry_payload_pruning_and_contiguity \
             -- --test-threads=1
+          # The background sweep deletes stored records: prove that it removes
+          # only expired ones.
+          cargo test --locked --features test-support --lib \
+            -- --test-threads=1 expiry_worker background_sweep_reaps 2>&1 | tee "$RUNNER_TEMP/expiry-sweep.log"
+          grep -Fq "test result: ok. 4 passed; 0 failed" "$RUNNER_TEMP/expiry-sweep.log"
 
       - name: Verify invitation limits and the import exemption
         working-directory: ./server

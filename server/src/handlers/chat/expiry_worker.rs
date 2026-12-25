@@ -6,6 +6,9 @@
 //!   * PENDING `chat.welcome_deliveries` past consumed KeyPackage `not_after`
 //!   * C33 direct-request preparations and published requests (`30d` expiry)
 //!   * sender-home outbound routes no pair coordinator answered (`1h`)
+//!
+//! It also deletes records nothing needs any more: one-use service-auth
+//! admissions an hour after their token expired, and expired inventory sessions.
 
 use std::{sync::Arc, time::Duration};
 
@@ -13,15 +16,22 @@ use tokio::time::interval;
 
 use super::runtime::ChatRuntime;
 use crate::chat_protocol::repository::expiry_sweep::{
-    delete_expired_remote_lifecycle_state, delete_unanswered_outbound_routes,
-    due_leaf_recovery_targets, due_welcome_delivery_targets, sweep_one_welcome,
-    WelcomeSweepOutcome,
+    delete_expired_remote_lifecycle_state, delete_expired_service_auth_admissions,
+    delete_unanswered_outbound_routes, due_leaf_recovery_targets, due_welcome_delivery_targets,
+    reclaim_expired_device_inventory_sessions, reclaim_expired_inventory_sessions,
+    sweep_one_welcome, ExpirySweepError, WelcomeSweepOutcome,
 };
 use crate::handlers::chat::recovery_scheduler::{expire_one, RecoveryExpiryServiceOutcome};
 use crate::storage::DbPool;
 
 const DEFAULT_SWEEP_INTERVAL_SECS: u64 = 60;
 const DEFAULT_SWEEP_BATCH: i64 = 128;
+/// Nearly every request records an admission, so these are deleted in larger
+/// batches than other work: at most 20,000 a cycle, each batch in its own short
+/// transaction.
+const ADMISSION_BATCH: i64 = 1_000;
+const ADMISSION_BATCHES_PER_CYCLE: usize = 20;
+const INVENTORY_SESSION_BATCH: i32 = 100;
 
 /// Sweep cadence and batch size, read once at worker start.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -348,6 +358,30 @@ pub(crate) async fn run_sweep_cycle_with_did(
         Err(error) => tracing::warn!(%error, "remote lifecycle expiry sweep failed"),
     }
 
+    match drain_expired_admissions(pool, now).await {
+        Ok(deleted) if deleted > 0 => {
+            tracing::info!(deleted, "deleted expired service-auth admissions")
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "service-auth admission sweep failed"),
+    }
+
+    match reclaim_expired_inventory_sessions(pool, INVENTORY_SESSION_BATCH).await {
+        Ok(reclaimed) if reclaimed > 0 => {
+            tracing::info!(reclaimed, "reclaimed expired inventory sessions")
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "inventory session sweep failed"),
+    }
+
+    match reclaim_expired_device_inventory_sessions(pool, INVENTORY_SESSION_BATCH).await {
+        Ok(reclaimed) if reclaimed > 0 => {
+            tracing::info!(reclaimed, "reclaimed expired own-device inventory sessions")
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "own-device inventory session sweep failed"),
+    }
+
     match crate::chat_protocol::repository::invite_links::expire_due_invite_links(
         pool,
         sequencer_did,
@@ -388,6 +422,21 @@ pub(crate) async fn run_sweep_cycle_with_did(
     }
 
     counts
+}
+
+async fn drain_expired_admissions(
+    pool: &DbPool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<u64, ExpirySweepError> {
+    let mut total = 0;
+    for _ in 0..ADMISSION_BATCHES_PER_CYCLE {
+        let deleted = delete_expired_service_auth_admissions(pool, now, ADMISSION_BATCH).await?;
+        total += deleted;
+        if deleted < ADMISSION_BATCH as u64 {
+            break;
+        }
+    }
+    Ok(total)
 }
 
 #[cfg(all(test, feature = "test-support"))]
@@ -445,5 +494,95 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(kept, [answered, younger]);
+    }
+
+    /// Record `count` accepted service-auth tokens that expired at `token_exp`,
+    /// with ids `{label}-1` to `{label}-{count}`.
+    async fn record_admissions(
+        pool: &DbPool,
+        label: &str,
+        count: i32,
+        token_exp: DateTime<Utc>,
+    ) -> Result<u64, sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO chat.service_auth_admissions (admission_id, issuer_did, endpoint_nsid, \
+                 device_id, jti_sha256, token_sha256, token_iat, token_exp, consumed_at) \
+             SELECT gen_random_uuid(), 'did:web:sender.example.com', \
+                    'blue.catbird.chat.getEntries', gen_random_uuid(), \
+                    sha256(convert_to($1 || '-' || n, 'UTF8')), \
+                    sha256(convert_to('token-' || $1 || '-' || n, 'UTF8')), \
+                    $3 - INTERVAL '60 seconds', $3, $3 - INTERVAL '59 seconds' \
+               FROM generate_series(1, $2) AS n",
+        )
+        .bind(label)
+        .bind(count)
+        .bind(token_exp)
+        .execute(pool)
+        .await
+        .map(|result| result.rows_affected())
+    }
+
+    async fn admission_expiries(pool: &DbPool) -> Vec<DateTime<Utc>> {
+        sqlx::query_scalar("SELECT token_exp FROM chat.service_auth_admissions ORDER BY token_exp")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    /// One cycle of the worker forgets a service-auth token an hour after it
+    /// expired. A younger record stays, and its token is still refused twice.
+    #[tokio::test]
+    async fn one_cycle_deletes_only_admissions_expired_for_an_hour() {
+        let database =
+            crate::common::fresh_db::fresh_fully_migrated_db("chat_expiry_worker_").await;
+        let pool = database.connect(2).await;
+        let now = DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap();
+        let hour = chrono::Duration::hours(1);
+        let just_kept = now - hour + chrono::Duration::milliseconds(1);
+        let live = now + chrono::Duration::seconds(30);
+        for (label, token_exp) in [
+            ("old", now - hour),
+            ("just-kept", just_kept),
+            ("live", live),
+        ] {
+            record_admissions(&pool, label, 1, token_exp).await.unwrap();
+        }
+
+        let clock = Arc::new(ManualDsClock::new(now));
+        let config = ChatExpirySweepConfig::default();
+        scope_ds_clock(clock, run_sweep_cycle(&pool, config)).await;
+
+        assert_eq!(admission_expiries(&pool).await, [just_kept, live]);
+        let replay = record_admissions(&pool, "live", 1, live).await.unwrap_err();
+        assert_eq!(
+            replay
+                .as_database_error()
+                .and_then(|error| error.constraint()),
+            Some("service_auth_admissions_jti_once")
+        );
+    }
+
+    /// A backlog drains over several cycles: each one deletes the oldest
+    /// records, up to its ceiling, whatever `CHAT_EXPIRY_SWEEP_BATCH` says.
+    #[tokio::test]
+    async fn a_cycle_drains_an_admission_backlog_up_to_its_ceiling() {
+        let database =
+            crate::common::fresh_db::fresh_fully_migrated_db("chat_expiry_worker_").await;
+        let pool = database.connect(2).await;
+        let now = DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap();
+        let oldest = now - chrono::Duration::days(2);
+        let newest = now - chrono::Duration::days(1);
+        record_admissions(&pool, "newest", 1, newest).await.unwrap();
+        record_admissions(&pool, "oldest", 20_000, oldest)
+            .await
+            .unwrap();
+
+        let clock = Arc::new(ManualDsClock::new(now));
+        let config = ChatExpirySweepConfig::default();
+        scope_ds_clock(clock.clone(), run_sweep_cycle(&pool, config)).await;
+        assert_eq!(admission_expiries(&pool).await, [newest]);
+
+        scope_ds_clock(clock, run_sweep_cycle(&pool, config)).await;
+        assert!(admission_expiries(&pool).await.is_empty());
     }
 }

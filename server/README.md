@@ -75,7 +75,7 @@ Workstream C (`#109`) adds per-generation 1:1 Pair coordinator pinning (`2026121
 | Federation outbox handoff | always |
 | Outbound S2S queue and reconciliation | federation enabled with service authentication configured |
 | Partridge retention sweep | `PARTRIDGE_ENABLED` or `LABYRINTH_ENABLED` is truthy |
-| Expiry sweeper (active-device receipt cleanup, 72-hour acknowledgement floor, **30-day** application ciphertext ceiling, request expiry, 7-day abandoned `pending_approval` device expiry) and 60-day device dormancy plus one day for timestamp rounding | `CHAT_CUTOVER_ENABLED` |
+| Expiry sweeper (active-device receipt cleanup, 72-hour acknowledgement floor, **30-day** application ciphertext ceiling, request expiry, 7-day abandoned `pending_approval` device expiry, one-use service-auth records an hour after the token expires, expired inventory sessions) and 60-day device dormancy plus one day for timestamp rounding | `CHAT_CUTOVER_ENABLED` |
 | Direct-request push wakes | `CHAT_REQUEST_PUSH_ENABLED` |
 | Rate-limiter, rendezvous TTL, and JTI-replay cleanup | always, periodic in-process sweep |
 
