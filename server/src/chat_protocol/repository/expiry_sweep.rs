@@ -998,6 +998,64 @@ pub async fn delete_unanswered_outbound_routes(
     Ok(result.rows_affected())
 }
 
+/// How long an accepted service-auth token is remembered after it expires. The
+/// verifier refuses an expired token outright, so the record stops mattering at
+/// `token_exp`; the hour only absorbs clock differences between server hosts.
+const SERVICE_AUTH_ADMISSION_RETENTION: chrono::Duration = chrono::Duration::hours(1);
+
+/// Delete up to `limit` one-use service-auth records, oldest first, once their
+/// token has been expired for [`SERVICE_AUTH_ADMISSION_RETENTION`]. Each record
+/// names an account, a device, an endpoint and a time, so keeping them longer
+/// would leave a history of who used chat and when.
+pub async fn delete_expired_service_auth_admissions(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    limit: i64,
+) -> Result<u64, ExpirySweepError> {
+    let result = sqlx::query(
+        "DELETE FROM chat.service_auth_admissions \
+          WHERE admission_id IN ( \
+                SELECT admission_id FROM chat.service_auth_admissions \
+                 WHERE token_exp <= $1 \
+                 ORDER BY token_exp, admission_id \
+                 LIMIT $2 \
+                   FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(now - SERVICE_AUTH_ADMISSION_RETENTION)
+    .bind(limit)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Reclaim up to `limit` expired inventory sessions of any device, with their
+/// items, tickets and receipts. The request path targets only the device that
+/// came back; leaving the target settings unset selects every device.
+pub async fn reclaim_expired_inventory_sessions(
+    pool: &PgPool,
+    limit: i32,
+) -> Result<i64, ExpirySweepError> {
+    Ok(
+        sqlx::query_scalar("SELECT chat.gc_expired_inventory_sessions($1)")
+            .bind(limit)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+/// [`reclaim_expired_inventory_sessions`] for the separate own-device lists.
+pub async fn reclaim_expired_device_inventory_sessions(
+    pool: &PgPool,
+    limit: i32,
+) -> Result<i64, ExpirySweepError> {
+    Ok(
+        sqlx::query_scalar("SELECT chat.gc_expired_device_inventory_sessions($1)")
+            .bind(limit)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
 /// Delete expired member-home recovery routes and completed lifecycle replays.
 /// Active recovery bindings use the sequencer's deadline; exact response
 /// replays use the direct API's fixed 24-hour idempotency retention.
