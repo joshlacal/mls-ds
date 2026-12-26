@@ -3286,6 +3286,7 @@ async fn execute_first_redeem_invite_link<T: PublicTransport>(
                 signature: entry.mutation().signature().to_vec(),
                 requested_at: now,
                 expires_at: recovery_expires_at,
+                admission_proof: None,
             },
         )
         .await?;
@@ -4252,6 +4253,7 @@ async fn execute_first_resolve_join_request<T: PublicTransport>(
                         signature: jr.signature.clone(),
                         requested_at: now,
                         expires_at: *recovery_expires_at,
+                        admission_proof: None,
                     },
                 )
                 .await?;
@@ -4803,8 +4805,8 @@ pub(crate) async fn query_list_own_join_requests(
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn upsert_remote_join_request(
-    pool: &PgPool,
+pub(crate) async fn upsert_remote_join_request<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
     join_request_id: Uuid,
     conversation_id: Uuid,
     sequencer_did: &str,
@@ -4834,7 +4836,7 @@ pub(crate) async fn upsert_remote_join_request(
     .bind(requested_at)
     .bind(expires_at)
     .bind(now)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(())
 }
@@ -4865,6 +4867,8 @@ pub(crate) async fn update_remote_join_request_status<'e>(
     Ok(result.rows_affected() == 1)
 }
 
+/// The sequencer that holds a requester's join request. A conversation recorded
+/// here under another route outranks the ledger row.
 pub(crate) async fn lookup_remote_join_request_sequencer(
     pool: &PgPool,
     join_request_id: Uuid,
@@ -4873,11 +4877,19 @@ pub(crate) async fn lookup_remote_join_request_sequencer(
 ) -> Result<Option<String>, InviteLinkRepositoryError> {
     let seq: Option<String> = sqlx::query_scalar(
         r#"
-        SELECT sequencer_did
-          FROM chat.remote_join_requests
-         WHERE join_request_id = $1
-           AND conversation_id = $2
-           AND requester_did = $3
+        SELECT r.sequencer_did
+          FROM chat.remote_join_requests r
+         WHERE r.join_request_id = $1
+           AND r.conversation_id = $2
+           AND r.requester_did = $3
+           AND NOT EXISTS (
+                SELECT 1
+                  FROM chat.conversations c
+                 WHERE c.conversation_id = r.conversation_id
+                   AND (NOT c.is_remote
+                        OR split_part(c.sequencer_ds, '#', 1)
+                           IS DISTINCT FROM split_part(r.sequencer_did, '#', 1))
+           )
         "#,
     )
     .bind(join_request_id)

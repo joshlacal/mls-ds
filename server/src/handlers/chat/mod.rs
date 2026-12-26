@@ -23,7 +23,7 @@ mod device_views;
 mod direct_requests;
 mod enroll_device;
 mod errors;
-mod expiry_worker;
+pub(crate) mod expiry_worker;
 mod get_device_key;
 mod get_devices;
 mod get_entries;

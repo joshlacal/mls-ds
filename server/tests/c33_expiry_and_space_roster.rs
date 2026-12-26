@@ -3,7 +3,7 @@
 //!   `chat.generations.lifecycle` and `chat.conversations.lifecycle` to `'superseded'` cleanly
 //!   through all deferred PostgreSQL triggers AND unblocks `check_pair_owner_fence` for a fresh
 //!   direct request between the same `(actor_did, recipient_did)` pair;
-//! - Option A `chat.conversation_spaces` creation on conversation creation (`at:space/{authority}/blue.catbird.labyrinth.conversation/{cid}-{gen}`)
+//! - Option A `chat.conversation_spaces` creation on conversation creation (`at:space/{authority}/blue.catbird.partridge.conversation/{cid}-{gen}`)
 //!   and participant roster status semantics (`active` vs `left` / `removed`).
 
 mod common;

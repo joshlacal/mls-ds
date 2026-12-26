@@ -2660,6 +2660,94 @@ async fn get_own_devices_polling_beyond_cap_succeeds_and_stays_bounded() {
     );
 }
 
+/// The request path reaps expired sessions only for the device that came back.
+/// The background sweep must reap them for a device that never does, and leave
+/// the sessions still in use alone.
+#[tokio::test]
+async fn background_sweep_reaps_expired_sessions_of_a_device_that_never_returns() {
+    let (pool, _guard) = executor_seed::setup().await;
+    let fence = ensure_fence(&pool).await;
+    let now = whole_second(clock_now(&pool).await);
+    let mut random = DeterministicRandom::new(0x5EE9);
+    let mut live_sessions = Vec::new();
+    let mut live_device_sessions = Vec::new();
+
+    for (created_at, live) in [
+        (now - Duration::minutes(30), false),
+        (now - Duration::minutes(1), true),
+    ] {
+        let device = seed_device_with_key(&pool, created_at - Duration::minutes(1)).await;
+        let expires_at = created_at + Duration::minutes(15);
+        // Creating this list reaps the device's expired shared sessions, so it
+        // comes before the shared session below.
+        let device_session_id = Uuid::new_v4();
+        let mut tx = pool.begin().await.expect("begin create");
+        create_device_inventory_session(
+            &mut tx,
+            CreateDeviceInventorySessionRequest {
+                device_inventory_session_id: device_session_id,
+                user_did: &device.did,
+                device_id: device.device_id,
+                jkt: Some(&device.jkt),
+                auth_generation: 1,
+                fence_revision: 0,
+                created_at,
+                expires_at,
+                subjects: vec![DeviceInventorySubject {
+                    subject_device_id: device.device_id,
+                    payload_bytes: b"own-device".to_vec(),
+                }],
+            },
+        )
+        .await
+        .expect("create the own-device session");
+        tx.commit().await.expect("commit the own-device session");
+
+        let session_id = Uuid::new_v4();
+        seed_session_via_create_shape(
+            &pool,
+            &fence,
+            &device,
+            session_id,
+            created_at,
+            expires_at,
+            &mut random,
+            &[],
+            &[],
+            &[],
+        )
+        .await;
+
+        if live {
+            live_sessions.push(session_id);
+            live_device_sessions.push(device_session_id);
+        }
+    }
+
+    use crate::handlers::chat::expiry_worker::{run_sweep_cycle, ChatExpirySweepConfig};
+    run_sweep_cycle(&pool, ChatExpirySweepConfig::default()).await;
+
+    let sessions: Vec<Uuid> =
+        sqlx::query_scalar("SELECT inventory_session_id FROM chat.inventory_sessions")
+            .fetch_all(&pool)
+            .await
+            .expect("read shared sessions");
+    let device_sessions: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT device_inventory_session_id FROM chat.device_inventory_sessions",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read own-device sessions");
+    let device_items: Vec<Uuid> =
+        sqlx::query_scalar("SELECT device_inventory_session_id FROM chat.device_inventory_items")
+            .fetch_all(&pool)
+            .await
+            .expect("read own-device items");
+    assert_eq!(sessions, live_sessions, "shared sessions");
+    assert_eq!(device_sessions, live_device_sessions, "own-device sessions");
+    assert_eq!(device_items, live_device_sessions, "own-device items");
+}
+
 #[test]
 fn terminal_seq_hints_carry_no_fingerprint() {
     // The DTOs expose a `terminal_seq` (wake/navigation) and nothing else that

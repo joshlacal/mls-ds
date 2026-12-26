@@ -117,9 +117,10 @@ async fn call_home(
     Ok(serde_json::from_slice(&response)?)
 }
 
-/// One membership call to a peer home. A closed federation gate refuses it
-/// before any resolution, DNS lookup or connection; the typed error keeps what
-/// decided nothing (`FederationError::is_retryable`) apart from a refusal.
+/// One membership call to a peer home. A closed federation gate, or a peer the
+/// policy does not admit, refuses it before any resolution, DNS lookup or
+/// connection; the typed error keeps what decided nothing
+/// (`FederationError::is_retryable`) apart from a refusal.
 async fn call_home_response(
     pool: &DbPool,
     home: &str,
@@ -136,7 +137,7 @@ async fn call_home_response_via(
     nsid: &str,
     payload: &Value,
 ) -> Result<(u16, Vec<u8>), FederationError> {
-    super::super::peer_policy::ensure_federation_open()?;
+    super::super::peer_policy::enforce_direct_call_peer_policy(pool, home).await?;
     let destination = match route_resolver {
         Some(resolver) => resolver.resolve_ds_destination(home).await?,
         None => resolver(pool).resolve_ds_destination(home).await?,
@@ -1229,7 +1230,9 @@ struct GroupStateRequest {
 /// Read a remote conversation's state from its sequencer for a local device: a
 /// remote group's, or a C33 pair's whose sender this DS homes as the pair's
 /// transport-only home, which holds no leaf authority for the peer's devices.
-/// `None` when this DS holds neither for the conversation.
+/// `None` when this DS holds neither for the conversation. A recorded
+/// conversation decides its own route; the membership index serves only a
+/// conversation with no record here.
 pub(crate) async fn try_relay_group_state(
     pool: &DbPool,
     actor_did: &str,
@@ -1252,6 +1255,7 @@ pub(crate) async fn try_relay_group_state_page(
          UNION ALL \
          SELECT sequencer_did FROM chat.remote_group_memberships \
           WHERE conversation_id=$1 AND user_did=$2 AND status IN ('pending', 'active') \
+            AND NOT EXISTS(SELECT 1 FROM chat.conversations WHERE conversation_id=$1) \
          UNION ALL \
          SELECT i.coordinator_did FROM chat.direct_request_transport_inbox i \
            JOIN chat.direct_request_outbound_routes o \
@@ -1310,19 +1314,30 @@ async fn get_group_state(
             "invalid deletionsAfter",
         );
     }
-    match resolver(&state.pool)
-        .resolve_authoritative_ds(&request.actor_did)
-        .await
+    let actor_home_did = match crate::federation::canonical_relay::pinned_direct_home_ds(
+        &state.pool,
+        request.conversation_id,
+        None,
+        &request.actor_did,
+    )
+    .await
     {
-        Ok(home) if crate::identity::dids_equivalent(&home.did, &caller) => {}
-        Ok(_) => {
-            return s2s_err(
-                StatusCode::FORBIDDEN,
-                "NotAuthorized",
-                "caller is not actor's home",
-            )
-        }
+        Ok(Some(pinned_home)) => pinned_home,
+        Ok(None) => match resolver(&state.pool)
+            .resolve_authoritative_ds(&request.actor_did)
+            .await
+        {
+            Ok(home) => home.did,
+            Err(e) => return RelayFailure::federation(e).into_response(),
+        },
         Err(e) => return RelayFailure::federation(e).into_response(),
+    };
+    if !crate::identity::dids_equivalent(&actor_home_did, &caller) {
+        return s2s_err(
+            StatusCode::FORBIDDEN,
+            "NotAuthorized",
+            "caller is not actor's home",
+        );
     }
     let staged: bool = match sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM chat.devices WHERE user_did=$1 AND device_id=$2)",
@@ -1370,6 +1385,7 @@ pub(crate) async fn try_relay_group_pending_welcomes(
          UNION ALL \
          SELECT sequencer_did FROM chat.remote_group_memberships \
           WHERE conversation_id=$1 AND user_did=$2 AND status IN ('pending', 'active') \
+            AND NOT EXISTS(SELECT 1 FROM chat.conversations WHERE conversation_id=$1) \
          LIMIT 1",
     )
     .bind(conversation_id)
@@ -1420,19 +1436,30 @@ async fn get_group_pending_welcomes(
         Ok(request) => request,
         Err(e) => return s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", e.to_string()),
     };
-    match resolver(&state.pool)
-        .resolve_authoritative_ds(&request.actor_did)
-        .await
+    let actor_home_did = match crate::federation::canonical_relay::pinned_direct_home_ds(
+        &state.pool,
+        request.conversation_id,
+        None,
+        &request.actor_did,
+    )
+    .await
     {
-        Ok(home) if crate::identity::dids_equivalent(&home.did, &caller) => {}
-        Ok(_) => {
-            return s2s_err(
-                StatusCode::FORBIDDEN,
-                "NotAuthorized",
-                "caller is not actor's home",
-            )
-        }
+        Ok(Some(pinned_home)) => pinned_home,
+        Ok(None) => match resolver(&state.pool)
+            .resolve_authoritative_ds(&request.actor_did)
+            .await
+        {
+            Ok(home) => home.did,
+            Err(e) => return RelayFailure::federation(e).into_response(),
+        },
         Err(e) => return RelayFailure::federation(e).into_response(),
+    };
+    if !crate::identity::dids_equivalent(&actor_home_did, &caller) {
+        return s2s_err(
+            StatusCode::FORBIDDEN,
+            "NotAuthorized",
+            "caller is not actor's home",
+        );
     }
     let read = async {
         let mut tx = state.pool.begin().await?;
@@ -1635,18 +1662,32 @@ pub(super) async fn prepare_first_group_recovery_device(
     validate_first_execution_signed_at(signed.signed_at(), received_at)
         .map_err(RelayFailure::denied)?;
     let destination = resolver(&state.pool);
-    let home = destination
-        .resolve_authoritative_ds(&request.actor_did)
-        .await
-        .map_err(RelayFailure::federation)?;
-    if !crate::identity::dids_equivalent(&home.did, caller)
+    let home_did = match crate::federation::canonical_relay::pinned_direct_home_ds(
+        &state.pool,
+        request.conversation_id,
+        None,
+        &request.actor_did,
+    )
+    .await
+    .map_err(RelayFailure::federation)?
+    {
+        Some(pinned_home) => pinned_home,
+        None => {
+            destination
+                .resolve_authoritative_ds(&request.actor_did)
+                .await
+                .map_err(RelayFailure::federation)?
+                .did
+        }
+    };
+    if !crate::identity::dids_equivalent(&home_did, caller)
         || crate::identity::dids_equivalent(caller, &state.self_did)
     {
         return Err(RelayFailure::denied(
             "caller is not the recovery device's authoritative home",
         ));
     }
-    let routes = BTreeMap::from([(request.actor_did.clone(), Some(home.did))]);
+    let routes = BTreeMap::from([(request.actor_did.clone(), Some(home_did))]);
     let device = remote_devices(&state.pool, &routes)
         .await
         .map_err(RelayFailure::federation)?

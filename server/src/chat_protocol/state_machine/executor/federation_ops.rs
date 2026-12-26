@@ -687,7 +687,8 @@ pub(in crate::chat_protocol::state_machine::executor) fn preflight_device_revoca
 }
 
 /// Apply the immutable/device-global prefix of a planned revocation batch:
-/// insert the revocation row, revoke the registration once, and revoke every
+/// insert the revocation row, revoke the registration once, supersede the
+/// target's pending reset requests and recovery work, and revoke every
 /// conversation-less package (available, or request-scope reserved). The
 /// caller owns the open transaction and must next hydrate + apply each
 /// conversation in the plan's canonical order.
@@ -732,6 +733,17 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_device_revo
     // After the revocation row and the revoked registration both exist, so the
     // deferred composite FK into chat.device_revocations resolves at COMMIT.
     transition::terminalize_reset_requests_for_revoked_device(
+        transaction,
+        &registration_revoke.target_did,
+        registration_revoke.target_device_id,
+        revocation_id,
+        accepted_at,
+    )
+    .await?;
+    // The G6 pre-head stage locked these rows. They are device-global: an
+    // unanswered Welcome leaves one behind whether or not its conversation
+    // still names the device, so the prefix closes them, not a member plan.
+    delivery::supersede_recovery_work_for_revoked_device(
         transaction,
         &registration_revoke.target_did,
         registration_revoke.target_device_id,

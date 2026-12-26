@@ -708,6 +708,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_conversatio
                 generation,
                 state_version,
                 epoch,
+                historical_write_authority,
             )
             .await
         }
@@ -723,6 +724,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_conversatio
                 generation,
                 state_version,
                 epoch,
+                historical_write_authority,
             )
             .await
         }

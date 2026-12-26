@@ -162,6 +162,13 @@ async fn enroll(
             signature_public_key: LexiconBytes(expected_signature_key.to_vec()),
             status: crate::atproto_conv::open_enum(enrolled_status),
             updated_at: chrono_to_datetime(trusted_at),
+            verification_tier: crate::atproto_conv::open_enum(
+                if enrolled_status == "pending_approval" {
+                    "unattested"
+                } else {
+                    "verified"
+                },
+            ),
             extra_data: None,
         };
         let output = chat_dto::enroll_device::Output { device };

@@ -460,6 +460,8 @@ pub(in crate::chat_protocol::state_machine) enum TransitionBodyBinding {
         manifest: RosterManifestBinding,
         group_info_sha256: [u8; 32],
         metadata: MetadataSnapshotBinding,
+        new_sequencer_did: Option<BareDid>,
+        new_sequencer_term: Option<u64>,
     },
     LeafRecoveryFulfillment {
         recovery_request_id: [u8; 16],
@@ -862,6 +864,7 @@ pub(in crate::chat_protocol::state_machine) enum RequestBodyBinding {
     LeafRecoveryCancellation,
     ResetRequest {
         prior: PublicGroupSnapshotCoordinate,
+        new_sequencer_did: Option<BareDid>,
     },
     LeaveRequest {
         prior: PublicGroupSnapshotCoordinate,

@@ -322,6 +322,18 @@ fn get_endpoint_quota(endpoint: &str) -> (u32, Duration) {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(50) // Key packages replenished (per-device)
+    } else if endpoint_name == "activateReset" {
+        std::env::var("RATE_LIMIT_ACTIVATE_RESET")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(6) // Generation-bumping resets (additional DB cooldown/window enforced in handler)
+    } else if endpoint_name == "requestReset" {
+        std::env::var("RATE_LIMIT_REQUEST_RESET")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(10)
     } else if endpoint_name.contains("createConversation") {
         std::env::var("RATE_LIMIT_CREATE_CONVO")
             .ok()
@@ -423,16 +435,17 @@ pub async fn rate_limit_middleware(request: Request, next: Next) -> Result<Respo
     let path = request.uri().path().to_owned();
     let client_ip = extract_client_ip(&request);
 
+    let log_path = crate::rendezvous::redact_rendezvous_path(&path);
     match IP_LIMITER.check(&client_ip) {
         Ok(()) => {
-            tracing::debug!(path = %path, "IP pre-auth rate limit passed");
+            tracing::debug!(path = %log_path, "IP pre-auth rate limit passed");
             Ok(next.run(request).await)
         }
         Err(retry_after) => {
             tracing::warn!(
                 "IP pre-auth rate limit exceeded for {}: {} (retry after {} seconds)",
                 client_ip,
-                path,
+                log_path,
                 retry_after
             );
             Ok(rate_limited_response(retry_after))
@@ -610,6 +623,19 @@ mod tests {
 
         assert_eq!(limit, 10);
         assert_eq!(window, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn activate_reset_and_request_reset_have_dedicated_quotas() {
+        let (activate_limit, activate_window) =
+            get_endpoint_quota("/xrpc/blue.catbird.chat.activateReset");
+        assert_eq!(activate_limit, 6);
+        assert_eq!(activate_window, Duration::from_secs(60));
+
+        let (request_limit, request_window) =
+            get_endpoint_quota("/xrpc/blue.catbird.chat.requestReset");
+        assert_eq!(request_limit, 10);
+        assert_eq!(request_window, Duration::from_secs(60));
     }
 
     #[test]

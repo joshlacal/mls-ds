@@ -307,6 +307,13 @@ pub(in crate::chat_protocol::state_machine) fn validate_reset_work(
             )
             .is_err()
             || require_request_prior(&request.origin, &request.bound_coordinate).is_err()
+            || matches!(
+                request.origin.body_binding.as_ref(),
+                Some(RequestBodyBinding::ResetRequest {
+                    new_sequencer_did,
+                    ..
+                }) if new_sequencer_did != &request.new_sequencer_did
+            )
         {
             return Err(StateMachineError::InvariantViolation);
         }

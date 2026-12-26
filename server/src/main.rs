@@ -1,6 +1,7 @@
 // Mirror the surviving lib.rs crate-level allows for the bin target —
 // clippy treats them as separate compilation units. See lib.rs for the full
 // rationale (each entry has a concrete TODO(phase-2.5-cleanup-*) follow-up).
+#![forbid(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::type_complexity)]
 #![allow(clippy::should_implement_trait)]
@@ -536,7 +537,8 @@ async fn cors_middleware(
 ) -> axum::response::Response {
     use tower::{Layer, Service};
 
-    if !request.uri().path().starts_with("/xrpc/") {
+    let path = request.uri().path();
+    if !path.starts_with("/xrpc/") && path != "/rendezvous" && !path.starts_with("/rendezvous/") {
         return next.run(request).await;
     }
     let is_options = request.method() == axum::http::Method::OPTIONS;
@@ -601,9 +603,12 @@ fn merge_application_routers_with_cors(
             cors_config.layer(),
             cors_middleware,
         ))
-        .layer(TraceLayer::new_for_http().make_span_with(|request: &axum::extract::Request| {
-            tracing::debug_span!("request", method = %request.method(), path = %request.uri().path())
-        }))
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|request: &axum::extract::Request| {
+                let path = catbird_server::rendezvous::redact_rendezvous_path(request.uri().path());
+                tracing::debug_span!("request", method = %request.method(), path = %path)
+            }),
+        )
 }
 
 #[tokio::main]
@@ -1227,6 +1232,15 @@ async fn main() -> anyhow::Result<()> {
     let chat_router =
         catbird_server::handlers::chat::chat_router::<AppState>().with_state(app_state.clone());
     let base_router = base_router.merge(chat_router);
+
+    let rendezvous_base_url = std::env::var("RENDEZVOUS_PUBLIC_URL")
+        .ok()
+        .or_else(|| std::env::var("PUBLIC_URL").ok());
+    let rendezvous_state = catbird_server::rendezvous::RendezvousState::new(rendezvous_base_url);
+    rendezvous_state.spawn_sweeper(std::time::Duration::from_secs(30));
+    let base_router = base_router.merge(catbird_server::rendezvous::rendezvous_router(
+        rendezvous_state,
+    ));
 
     tracing::info!(
         cors_allowed_origins = %cors_config.summary(),
@@ -2242,6 +2256,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rendezvous_route_enforces_its_own_ingress_body_limit() {
+        assert_eq!(
+            request_body_limit("/rendezvous"),
+            catbird_server::rendezvous::MAX_PAYLOAD_BYTES
+        );
+        assert_eq!(
+            request_body_limit("/rendezvous/session"),
+            catbird_server::rendezvous::MAX_PAYLOAD_BYTES
+        );
+    }
+    #[tokio::test]
     async fn federated_cors_preflight_and_responses_allow_browser_xrpc_without_credentials() {
         let base_router =
             Router::new().route("/xrpc/blue.catbird.chat.enrollDevice", post(consume_body));
@@ -2290,6 +2315,8 @@ mod tests {
         for required in [
             "authorization",
             "content-type",
+            "if-match",
+            "if-none-match",
             "catbird-chat-read",
             "catbird-chat-read-signature",
         ] {
@@ -2324,9 +2351,21 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        for required in ["retry-after", "dpop-nonce"] {
+        for required in [
+            "retry-after",
+            "etag",
+            "location",
+            "dpop-nonce",
+            "x-rendezvous-expires-in",
+        ] {
             assert!(expose_headers.split(',').any(|h| h.trim() == required));
         }
+        assert!(
+            !expose_headers
+                .split(',')
+                .any(|h| h.trim() == "atproto-space-mac"),
+            "retired Oct-29 atproto-space-mac must not be exposed"
+        );
 
         let missing_route_error = app
             .oneshot(

@@ -1573,8 +1573,14 @@ def validate_endpoint_contract(documents: dict[str, dict[str, Any]]) -> None:
     assert set(create_only_perms[0]["collection"]) == {
         "blue.catbird.chat.device",
         "blue.catbird.chat.deviceRevocation",
-        "blue.catbird.labyrinth.mailboxKeys",
     }
+    mailbox_keys_perms = [
+        p for p in auth_full_perms
+        if p.get("resource") == "repo"
+        and p.get("collection") == ["blue.catbird.partridge.mailboxKeys"]
+    ]
+    assert len(mailbox_keys_perms) == 1
+    assert set(mailbox_keys_perms[0]["action"]) == {"create", "update", "delete"}
 
 
 def validate_normative_prose() -> None:

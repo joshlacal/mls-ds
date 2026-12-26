@@ -60,6 +60,7 @@ pub(super) fn device_view_from_directory(view: &DeviceDirectoryView) -> chat_dto
         signature_public_key: Bytes(Vec::from(view.signing_public_key.clone())),
         status: crate::atproto_conv::open_enum(view.wire_status()),
         updated_at: chrono_to_datetime(view.updated_at),
+        verification_tier: crate::atproto_conv::open_enum(view.verification_tier.as_str()),
         extra_data: None,
     }
 }
@@ -81,6 +82,9 @@ pub(super) fn addressable_device_from_directory(
         device_id: device_id_string(view),
         key_id: String::from(view.key_id.as_str()),
         user_did,
+        verification_tier: Some(crate::atproto_conv::open_enum(
+            view.verification_tier.as_str(),
+        )),
         extra_data: None,
     })
 }

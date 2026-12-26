@@ -1036,7 +1036,10 @@ fn build_deterministic_scenario(t0: DateTime<Utc>) -> PreparedScenario {
     let original_sender_signature = alice
         .device_signing
         .sign(
-            &catbird_server::federation::receipt::original_sender_archive_transcript(
+            &catbird_server::federation::receipt::original_sender_archive_transcript_v2(
+                &alice.did,
+                &alice.device_id.to_string(),
+                alice.device_signing.verifying_key().as_bytes(),
                 &conversation_id.to_string(),
                 &message_id.to_string(),
                 &archive_commitment,

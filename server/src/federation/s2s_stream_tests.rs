@@ -1085,6 +1085,7 @@ impl GroupStream {
                     "seq": seq,
                 }),
                 close_authority: None,
+                migration_reset_request_entry: None,
             },
         );
         let mut tx = self.seq_pool.begin().await.unwrap();
@@ -1639,6 +1640,7 @@ impl GroupStream {
                     .collect(),
                 entry,
                 close_authority: None,
+                migration_reset_request_entry: None,
             },
         );
         let mut tx = self.seq_pool.begin().await.unwrap();

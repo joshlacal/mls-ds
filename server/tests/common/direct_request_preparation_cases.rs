@@ -159,6 +159,7 @@ async fn complete_snapshot_reserves_all_deliverable_devices_and_never_recovery_p
         b"signed-snapshot-test",
         &[9; 32],
         now,
+        None,
     )
     .await
     .unwrap();
@@ -217,7 +218,7 @@ async fn unrelated_enrollment_and_replenishment_preserve_snapshot_but_disable_in
     let lock = locked(&mut tx, i.clone()).await;
     let now = Utc::now();
     let selected = select_devices(&mut tx, &lock, now).await.unwrap();
-    reserve_preparation(&mut tx, &lock, &selected, b"snapshot", &[9; 32], now)
+    reserve_preparation(&mut tx, &lock, &selected, b"snapshot", &[9; 32], now, None)
         .await
         .unwrap();
     seed_request_device(
@@ -266,7 +267,7 @@ async fn live_device_pair_and_global_budgets_reject_without_consuming_more_packa
     let lock = locked(&mut tx, i.clone()).await;
     let now = Utc::now();
     let devices = select_devices(&mut tx, &lock, now).await.unwrap();
-    reserve_preparation(&mut tx, &lock, &devices, b"snapshot", &[9; 32], now)
+    reserve_preparation(&mut tx, &lock, &devices, b"snapshot", &[9; 32], now, None)
         .await
         .unwrap();
     let mut next = i.clone();

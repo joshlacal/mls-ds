@@ -19,14 +19,19 @@ pub fn coarse_activity_day(instant: DateTime<Utc>) -> DateTime<Utc> {
     instant.duration_trunc(Duration::days(1)).unwrap_or(instant)
 }
 
-/// The deny window: a pending device without a recovery secret may promote
-/// itself only after its sibling-visible pending notice is this many hours old.
-/// Until then any active sibling can deny it by revoking it.
+/// The deny window when all local siblings are dormant or absent: a pending
+/// device without a recovery secret may promote itself (as `unattested`) only
+/// after its sibling-visible pending notice is this many hours old.
 pub const PENDING_DEVICE_HOLD_FLOOR_HOURS: i64 = 1;
 
-/// Recovery promotion requires a fresh, device-signed action after at least
-/// one hour of sibling-visible pending status. Operators may extend the hold,
-/// but cannot shorten the security floor.
+/// The deny window when at least one active, non-dormant local sibling exists:
+/// unproven genesis ("Start fresh") requires a full 24-hour sibling-visible
+/// deny window so active siblings can detect and revoke an unauthorized device.
+pub const PENDING_DEVICE_ACTIVE_SIBLING_HOLD_FLOOR_HOURS: i64 = 24;
+
+/// Recovery promotion hold (in hours) when all local siblings are dormant or
+/// absent. Operators may extend the hold via `CHAT_PENDING_DEVICE_HOLD_HOURS`,
+/// but cannot shorten below the 1-hour security floor.
 pub fn pending_device_hold_hours() -> i64 {
     std::env::var("CHAT_PENDING_DEVICE_HOLD_HOURS")
         .ok()
@@ -35,22 +40,38 @@ pub fn pending_device_hold_hours() -> i64 {
         .unwrap_or(PENDING_DEVICE_HOLD_FLOOR_HOURS)
 }
 
+/// Recovery promotion hold (in hours) when any active, non-dormant local
+/// sibling exists. Operators may extend via
+/// `CHAT_PENDING_DEVICE_ACTIVE_SIBLING_HOLD_HOURS` (or a larger
+/// `CHAT_PENDING_DEVICE_HOLD_HOURS`), but cannot shorten below the 24-hour
+/// security floor.
+pub fn pending_device_active_sibling_hold_hours() -> i64 {
+    let base = pending_device_hold_hours().max(PENDING_DEVICE_ACTIVE_SIBLING_HOLD_FLOOR_HOURS);
+    std::env::var("CHAT_PENDING_DEVICE_ACTIVE_SIBLING_HOLD_HOURS")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| *v >= PENDING_DEVICE_ACTIVE_SIBLING_HOLD_FLOOR_HOURS)
+        .unwrap_or(base)
+        .max(base)
+}
+
 /// A `pending_approval` device that no sibling approved and that was never
 /// promoted is revoked by the expiry sweep after this many hours without
 /// activity. Pending devices do not stamp activity on authentication, so in
 /// practice the window runs from enrollment.
 pub const PENDING_DEVICE_EXPIRY_DEFAULT_HOURS: i64 = 7 * 24;
 
-/// The expiry window always leaves a full day after the recovery-promotion
+/// The expiry window always leaves a full day after the longest recovery-promotion
 /// hold, so a device can never be expired before its owner could promote it.
 pub const PENDING_DEVICE_EXPIRY_HOLD_MARGIN_HOURS: i64 = 24;
 
 /// Hours an abandoned pending device waits before the sweep revokes it, from
 /// `CHAT_PENDING_DEVICE_EXPIRY_HOURS`. A missing, unparsable or non-positive
-/// value falls back to seven days; any value is raised to the recovery hold
-/// plus one day.
+/// value falls back to seven days; any value is raised to the active-sibling
+/// recovery hold plus one day.
 pub fn pending_device_expiry_hours() -> i64 {
-    let floor = pending_device_hold_hours() + PENDING_DEVICE_EXPIRY_HOLD_MARGIN_HOURS;
+    let floor =
+        pending_device_active_sibling_hold_hours() + PENDING_DEVICE_EXPIRY_HOLD_MARGIN_HOURS;
     std::env::var("CHAT_PENDING_DEVICE_EXPIRY_HOURS")
         .ok()
         .and_then(|v| v.parse::<i64>().ok())

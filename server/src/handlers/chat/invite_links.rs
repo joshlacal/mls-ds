@@ -47,11 +47,13 @@ use crate::{
         validation::{BareDid, CanonicalHttpMethod, CanonicalUuidV4},
     },
     federation::group_relay::{
-        enqueue_join_request_events, join_request_event_deliveries, lookup_remote_group_sequencer,
-        relay_invite_link_mutation_to_sequencer, try_relay_group_invite_links,
-        try_relay_group_join_requests, upsert_direct_active_remote_membership,
-        RelayInviteLinkMutationRequest,
+        conversation_accepts_sequencer, enqueue_join_request_events, join_request_event_deliveries,
+        lookup_remote_group_sequencer, relay_invite_link_mutation_to_sequencer,
+        try_relay_group_invite_links, try_relay_group_join_requests,
+        upsert_direct_active_remote_membership, verify_redemption_reply, RedemptionReply,
+        RelayInviteLinkMutationRequest, RelayedRedemption,
     },
+    federation::peer_policy::enforce_direct_call_peer_policy,
     federation::resolver::get_or_build_pinned_client,
     middleware::rate_limit::recovery_client_ip,
     push_gateway::client::{
@@ -266,7 +268,8 @@ async fn handle_get_preview(
     let self_did = runtime_self_did(runtime);
     if let Some(target_seq) = sequencer_did.as_deref() {
         if !crate::identity::dids_equivalent(target_seq, &self_did) {
-            let bytes = proxy_remote_invite_preview(runtime, target_seq, invite_link_id).await?;
+            let bytes =
+                proxy_remote_invite_preview(pool, runtime, target_seq, invite_link_id).await?;
             return Ok(context::json_ok(bytes));
         }
     }
@@ -283,6 +286,7 @@ async fn handle_get_preview(
 }
 
 async fn proxy_remote_invite_preview(
+    pool: &DbPool,
     runtime: &ChatRuntime,
     sequencer_did: &str,
     invite_link_id: Uuid,
@@ -294,6 +298,11 @@ async fn proxy_remote_invite_preview(
             ChatProtocolErrorCode::FederationRelayUnavailable,
         ));
     };
+    enforce_direct_call_peer_policy(pool, sequencer_did)
+        .await
+        .map_err(|_| {
+            ChatFailure::protocol(ENDPOINT, ChatProtocolErrorCode::FederationRelayUnavailable)
+        })?;
     let destination = resolver
         .resolve_ds_destination_uncached(sequencer_did)
         .await
@@ -471,8 +480,39 @@ async fn handle_redeem_invite_link(
     // `chat.remote_group_memberships` / `chat.remote_join_requests` atomically.
     if !crate::identity::dids_equivalent(&sequencer_did, &self_did) {
         let now = crate::sim_hooks::current_utc();
-        let pk_b64 =
-            fetch_local_device_signing_key_b64(pool, ENDPOINT, &admission, &signed_value).await?;
+        let not_authorized =
+            || ChatFailure::protocol(ENDPOINT, ChatProtocolErrorCode::NotAuthorized);
+        let invalid = || ChatFailure::protocol(ENDPOINT, ChatProtocolErrorCode::InvalidRequest);
+        let conversation_id = extract_signed_conversation_id(&signed_value).ok_or_else(invalid)?;
+        let invite_link_id = signed_value
+            .pointer("/body/inviteLinkId")
+            .and_then(Value::as_str)
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .ok_or_else(invalid)?;
+        // Refuse a link that contradicts a conversation recorded here before
+        // the sequencer can act on it. The write below checks again.
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+        let accepted = conversation_accepts_sequencer(&mut tx, conversation_id, &sequencer_did)
+            .await
+            .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+        drop(tx);
+        if !accepted {
+            return Err(not_authorized());
+        }
+        // Without a resolver or the key that admitted this request, no answer
+        // can verify.
+        let resolver = runtime
+            .resolver()
+            .ok_or_else(|| ChatFailure::unavailable(ENDPOINT))?;
+        let pk_b64 = fetch_local_device_signing_key_b64(pool, ENDPOINT, &admission, &signed_value)
+            .await?
+            .ok_or_else(not_authorized)?;
+        let signing_key = STANDARD
+            .decode(&pk_b64)
+            .map_err(|_| ChatFailure::invariant(ENDPOINT))?;
         let relay_kp_val = match inline_kp_val {
             Some(v) => Some(v.clone()),
             None => {
@@ -523,7 +563,7 @@ async fn handle_redeem_invite_link(
             signed_request_bytes: STANDARD.encode(&signed_bytes),
             encrypted_preview: None,
             key_package: relay_kp_val,
-            actor_signing_public_key: pk_b64,
+            actor_signing_public_key: Some(pk_b64),
         };
         let bytes = relay_invite_link_mutation_to_sequencer(
             pool,
@@ -537,116 +577,78 @@ async fn handle_redeem_invite_link(
 
         let resp_val: Value =
             serde_json::from_slice(&bytes).map_err(|_| ChatFailure::invariant(ENDPOINT))?;
-        let outcome_str = resp_val.get("outcome").and_then(Value::as_str);
-        match outcome_str {
-            Some("joinedAwaitingLeaf") => {
-                let cid = resp_val
-                    .pointer("/entry/conversationId")
-                    .or_else(|| resp_val.pointer("/recovery/conversationId"))
-                    .and_then(Value::as_str)
-                    .and_then(|s| Uuid::parse_str(s).ok());
-                let seq = resp_val
-                    .pointer("/entry/seq")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(1);
-                let entry_id = resp_val
-                    .pointer("/entry/entryId")
-                    .and_then(Value::as_str)
-                    .and_then(|s| Uuid::parse_str(s).ok())
-                    .unwrap_or_else(Uuid::new_v4);
-                if let Some(cid) = cid {
-                    let mut tx = pool
-                        .begin()
+        let reply = verify_redemption_reply(
+            resolver,
+            &RelayedRedemption {
+                sequencer_did: &sequencer_did,
+                conversation_id,
+                invite_link_id,
+                signed_request: &signed_bytes,
+                signing_key: &signing_key,
+            },
+            &resp_val,
+        )
+        .await
+        .map_err(|e| e.into_failure(ENDPOINT))?;
+
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+        let recorded = match reply {
+            RedemptionReply::Joined { .. } | RedemptionReply::AlreadyParticipant => {
+                let (seq, entry_id) = match reply {
+                    RedemptionReply::Joined { seq, entry_id } => (seq, entry_id),
+                    // The answer carries no entry: any later evidence replaces this.
+                    _ => (1, Uuid::new_v4()),
+                };
+                upsert_direct_active_remote_membership(
+                    &mut tx,
+                    conversation_id,
+                    admission.subject(),
+                    &sequencer_did,
+                    seq,
+                    entry_id,
+                    now,
+                )
+                .await
+                .map_err(|_| ChatFailure::storage(ENDPOINT))?
+            }
+            RedemptionReply::JoinRequested {
+                join_request_id,
+                requested_at,
+                expires_at,
+            } => {
+                let accepted =
+                    conversation_accepts_sequencer(&mut tx, conversation_id, &sequencer_did)
                         .await
                         .map_err(|_| ChatFailure::storage(ENDPOINT))?;
-                    upsert_direct_active_remote_membership(
-                        &mut tx,
-                        cid,
-                        admission.subject(),
+                if accepted {
+                    let requested_at = requested_at.unwrap_or(now);
+                    upsert_remote_join_request(
+                        &mut *tx,
+                        join_request_id,
+                        conversation_id,
                         &sequencer_did,
-                        seq,
-                        entry_id,
+                        invite_link_id,
+                        admission.subject(),
+                        admission.device_id(),
+                        requested_at,
+                        expires_at.unwrap_or_else(|| requested_at + chrono::Duration::days(7)),
                         now,
                     )
                     .await
-                    .map_err(|_| ChatFailure::storage(ENDPOINT))?;
-                    tx.commit()
-                        .await
-                        .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+                    .map_err(|e| invite_link_failure(ENDPOINT, e))?;
                 }
+                accepted
             }
-            Some("alreadyParticipant") => {
-                if let Some(cid) = resp_val
-                    .get("conversationId")
-                    .and_then(Value::as_str)
-                    .and_then(|s| Uuid::parse_str(s).ok())
-                {
-                    let mut tx = pool
-                        .begin()
-                        .await
-                        .map_err(|_| ChatFailure::storage(ENDPOINT))?;
-                    upsert_direct_active_remote_membership(
-                        &mut tx,
-                        cid,
-                        admission.subject(),
-                        &sequencer_did,
-                        1,
-                        Uuid::new_v4(),
-                        now,
-                    )
-                    .await
-                    .map_err(|_| ChatFailure::storage(ENDPOINT))?;
-                    tx.commit()
-                        .await
-                        .map_err(|_| ChatFailure::storage(ENDPOINT))?;
-                }
-            }
-            Some("joinRequested") => {
-                if let Some(jr) = resp_val.get("joinRequest") {
-                    let jr_id = jr
-                        .get("joinRequestId")
-                        .and_then(Value::as_str)
-                        .and_then(|s| Uuid::parse_str(s).ok());
-                    let cid = jr
-                        .get("conversationId")
-                        .and_then(Value::as_str)
-                        .and_then(|s| Uuid::parse_str(s).ok());
-                    let link_id = jr
-                        .get("inviteLinkId")
-                        .and_then(Value::as_str)
-                        .and_then(|s| Uuid::parse_str(s).ok());
-                    let requested_at = jr
-                        .get("requestedAt")
-                        .and_then(Value::as_str)
-                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                        .map(|dt| dt.with_timezone(&Utc))
-                        .unwrap_or(now);
-                    let expires_at = jr
-                        .get("expiresAt")
-                        .and_then(Value::as_str)
-                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                        .map(|dt| dt.with_timezone(&Utc))
-                        .unwrap_or_else(|| requested_at + chrono::Duration::days(7));
-                    if let (Some(jr_id), Some(cid), Some(link_id)) = (jr_id, cid, link_id) {
-                        upsert_remote_join_request(
-                            pool,
-                            jr_id,
-                            cid,
-                            &sequencer_did,
-                            link_id,
-                            admission.subject(),
-                            admission.device_id(),
-                            requested_at,
-                            expires_at,
-                            now,
-                        )
-                        .await
-                        .map_err(|e| invite_link_failure(ENDPOINT, e))?;
-                    }
-                }
-            }
-            _ => {}
+        };
+        if !recorded {
+            return Err(not_authorized());
         }
+        tx.commit()
+            .await
+            .map_err(|_| ChatFailure::storage(ENDPOINT))?;
 
         return context::canonical_json_response(ENDPOINT, 200, bytes);
     }

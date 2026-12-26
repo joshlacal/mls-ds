@@ -5,7 +5,7 @@
 //! with migration 20260919000021 installed.
 
 #![allow(dead_code)]
-pub use catbird_server::{auth, chat_protocol, sim_hooks};
+pub use catbird_server::{auth, chat_protocol, federation, sim_hooks};
 #[path = "common/chat_protocol.rs"]
 pub mod chat_protocol_baseline;
 mod common {
@@ -137,7 +137,16 @@ mod repository {
             let l = lock(tx, i).await?;
             let now = Utc::now();
             let selected = select_devices(tx, &l, now).await?;
-            reserve_preparation(tx, &l, &selected, snapshot, &Sha256::digest(snapshot), now).await
+            reserve_preparation(
+                tx,
+                &l,
+                &selected,
+                snapshot,
+                &Sha256::digest(snapshot),
+                now,
+                None,
+            )
+            .await
         }
 
         async fn prepare(tx: &mut Transaction<'_, Postgres>, i: &AttemptIdentity) -> R<Vec<u8>> {
@@ -454,6 +463,7 @@ mod repository {
                 b"replay-snapshot",
                 &Sha256::digest(b"replay-snapshot"),
                 Utc::now(),
+                None,
             )
             .await;
 

@@ -405,7 +405,11 @@ impl catbird_mls::orchestrator::api_client::MLSAPIClient for CapableHostApi {
                 created_at: None,
                 updated_at: None,
                 sequencer_did: None,
-                canonical_state: Some(item.state.clone()),
+                // Compiles whether the generated list item holds the state inline or boxed;
+                // PetrelCatbird changed that between the pinned commit and main.
+                canonical_state: Some(catbird_mls::atproto::chat::defs::ConversationState::clone(
+                    &item.state,
+                )),
             });
         }
         Ok(catbird_mls::orchestrator::ConversationListPage {

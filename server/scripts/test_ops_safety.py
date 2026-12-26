@@ -224,9 +224,29 @@ class TestGateTests(unittest.TestCase):
                                     f"{target} is not a test target")
                     self.assertLessEqual(required.get(target, set()), features, line)
 
+    def test_ci_type_checks_every_target(self):
+        # CI runs a chosen list of targets; this step is what compiles the rest.
+        self.assertIn(
+            "cargo check --locked --all-targets --features test-support,sim",
+            self.workflow,
+        )
+
     def test_clock_determinism_is_a_required_ci_step(self):
         self.assertIn("--test deterministic_server_clock_test", self.workflow)
         self.assertNotIn("continue-on-error", self.workflow)
+
+    def test_ci_checks_both_declared_and_mounted_chat_endpoints(self):
+        targets = {name for _, _, names, filters, _ in cargo_tests(self.workflow)
+                   if not filters for name in names}
+        self.assertLessEqual({"chat_protocol_error", "chat_protocol_route_inventory"}, targets)
+
+    def test_ci_verifies_clean_chat_preflight_without_rewriting_the_seal(self):
+        checks = [line for line, _, targets, filters, _ in cargo_tests(self.workflow)
+                  if "clean_chat_empty_preflight" in targets and not filters]
+        self.assertTrue(checks, "CI must exercise the full migration catalog")
+        self.assertTrue(any("--include-ignored" in line for line in checks),
+                        "reseal_clean_slate_catalog must run in check mode")
+        self.assertNotRegex(self.workflow, r"""CLEAN_CHAT_PREFLIGHT_RESEAL\s*[:=]\s*['"]?write""")
 
     def test_dec1_database_suites_are_required_with_test_support(self):
         commands = list(cargo_tests(self.workflow))
@@ -558,7 +578,11 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
                 "05-apply-invite-link-migrations.sql",
                 "06-apply-security-hardening-migrations.sql",
                 "07-apply-pending-device-expiry-migration.sql",
-                "08-apply-drop-labyrinth-and-space-host-migration.sql",
+                "08-apply-partridge-cutover-migration.sql",
+                "09-apply-pair-coordinator-pinning-migration.sql",
+                "10-apply-reset-sequencer-migration.sql",
+                "11-apply-import-invitation-quota-migration.sql",
+                "12-apply-drop-labyrinth-and-space-host-migration.sql",
             ],
         )
         for sql_file in sql_files:
@@ -585,6 +609,9 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             "05-apply-invite-link-migrations.sql",
             "06-apply-security-hardening-migrations.sql",
             "07-apply-pending-device-expiry-migration.sql",
+            "08-apply-partridge-cutover-migration.sql",
+            "09-apply-pair-coordinator-pinning-migration.sql",
+            "10-apply-reset-sequencer-migration.sql",
         ):
             text = (self.cutover_dir / name).read_text()
             include = r"\ir handoff-migration-object-ownership.inc.psql"
@@ -661,6 +688,10 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             applied_here
             + list(self.HARDENING_MIGRATIONS.values())
             + list(self.EXPIRY_MIGRATIONS.values())
+            + list(self.PARTRIDGE_MIGRATIONS.values())
+            + list(self.PAIR_PIN_MIGRATIONS.values())
+            + list(self.RESET_MIGRATION_MIGRATIONS.values())
+            + list(self.IMPORT_QUOTA_MIGRATIONS.values())
             + list(self.DECOUPLING_MIGRATIONS.values()),
         )
         # 04 pins 159 migrations, so the runner must finish before this step.
@@ -722,18 +753,133 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             # sqlx derives the description from the file name.
             description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
             self.assertIn(f"'{description}'", step)
+        # Step 08 starts from the state this step leaves.
+        partridge_step = (self.cutover_dir / "08-apply-partridge-cutover-migration.sql").read_text()
+        newest_here = list(self.EXPIRY_MIGRATIONS.values())[-1]
+        checksum = hashlib.sha384((SERVER / "migrations" / newest_here).read_bytes()).hexdigest()
+        self.assertIn(checksum, partridge_step)
         self.assertNotIn("07-apply-pending-device-expiry", self.runner_py.read_text())
         self.assertNotIn("07-apply-pending-device-expiry", self.runner_sh.read_text())
 
+    PARTRIDGE_MIGRATIONS = {
+        "20261214000001": "20261214000001_partridge_cutover_and_trust_tiers.sql",
+    }
+
+    def test_partridge_cutover_migration_step_pins_real_checksums_and_stays_out_of_the_runner(self):
+        name = "08-apply-partridge-cutover-migration.sql"
+        step = (self.cutover_dir / name).read_text()
+        self.assertIn("165 AND v_max_version = 20261210000001", step)
+        self.assertIn("166 AND v_max_version = 20261214000001", step)
+        for version, migration in self.PARTRIDGE_MIGRATIONS.items():
+            # sqlx records the SHA-384 of the migration file's bytes.
+            checksum = hashlib.sha384((SERVER / "migrations" / migration).read_bytes()).hexdigest()
+            self.assertIn(checksum, step, migration)
+            self.assertIn(version, step, migration)
+            self.assertIn("\\ir ../../server/migrations/" + migration, step)
+            # sqlx derives the description from the file name.
+            description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
+            self.assertIn(f"'{description}'", step)
+        # The backfill disables triggers; the step must prove they are back.
+        self.assertIn("tgenabled = 'D'", step)
+        # Step 09 starts from the state this step leaves.
+        pair_pin_step = (self.cutover_dir / "09-apply-pair-coordinator-pinning-migration.sql").read_text()
+        newest_here = list(self.PARTRIDGE_MIGRATIONS.values())[-1]
+        checksum = hashlib.sha384((SERVER / "migrations" / newest_here).read_bytes()).hexdigest()
+        self.assertIn(checksum, pair_pin_step)
+        self.assertNotIn("08-apply-partridge-cutover", self.runner_py.read_text())
+        self.assertNotIn("08-apply-partridge-cutover", self.runner_sh.read_text())
+
+    PAIR_PIN_MIGRATIONS = {
+        "20261215000001": "20261215000001_pin_pair_coordinator_per_generation.sql",
+    }
+
+    def test_pair_coordinator_pinning_migration_step_pins_real_checksums_and_stays_out_of_the_runner(self):
+        name = "09-apply-pair-coordinator-pinning-migration.sql"
+        step = (self.cutover_dir / name).read_text()
+        self.assertIn("166 AND v_max_version = 20261214000001", step)
+        self.assertIn("167 AND v_max_version = 20261215000001", step)
+        for version, migration in self.PAIR_PIN_MIGRATIONS.items():
+            # sqlx records the SHA-384 of the migration file's bytes.
+            checksum = hashlib.sha384((SERVER / "migrations" / migration).read_bytes()).hexdigest()
+            self.assertIn(checksum, step, migration)
+            self.assertIn(version, step, migration)
+            self.assertIn("\\ir ../../server/migrations/" + migration, step)
+            # sqlx derives the description from the file name.
+            description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
+            self.assertIn(f"'{description}'", step)
+        # The backfill disables triggers; the step must prove they are back.
+        self.assertIn("tgenabled = 'D'", step)
+        # Step 10 starts from the state this step leaves.
+        reset_mig_step = (self.cutover_dir / "10-apply-reset-sequencer-migration.sql").read_text()
+        newest_here = list(self.PAIR_PIN_MIGRATIONS.values())[-1]
+        checksum = hashlib.sha384((SERVER / "migrations" / newest_here).read_bytes()).hexdigest()
+        self.assertIn(checksum, reset_mig_step)
+        self.assertNotIn("09-apply-pair-coordinator-pinning", self.runner_py.read_text())
+        self.assertNotIn("09-apply-pair-coordinator-pinning", self.runner_sh.read_text())
+
+    RESET_MIGRATION_MIGRATIONS = {
+        "20261215000002": "20261215000002_reset_request_sequencer_migration.sql",
+    }
+
+    def test_reset_sequencer_migration_step_pins_real_checksums_and_stays_out_of_the_runner(self):
+        name = "10-apply-reset-sequencer-migration.sql"
+        step = (self.cutover_dir / name).read_text()
+        self.assertIn("167 AND v_max_version = 20261215000001", step)
+        self.assertIn("168 AND v_max_version = 20261215000002", step)
+        for version, migration in self.RESET_MIGRATION_MIGRATIONS.items():
+            checksum = hashlib.sha384((SERVER / "migrations" / migration).read_bytes()).hexdigest()
+            self.assertIn(checksum, step, migration)
+            self.assertIn(version, step, migration)
+            self.assertIn("\\ir ../../server/migrations/" + migration, step)
+            description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
+            self.assertIn(f"'{description}'", step)
+        self.assertIn("tgenabled = 'D'", step)
+        # Step 11 starts from the state this step leaves.
+        quota_step = (
+            self.cutover_dir / "11-apply-import-invitation-quota-migration.sql"
+        ).read_text()
+        newest_here = list(self.RESET_MIGRATION_MIGRATIONS.values())[-1]
+        checksum = hashlib.sha384((SERVER / "migrations" / newest_here).read_bytes()).hexdigest()
+        self.assertIn(checksum, quota_step)
+        self.assertNotIn("10-apply-reset-sequencer-migration", self.runner_py.read_text())
+        self.assertNotIn("10-apply-reset-sequencer-migration", self.runner_sh.read_text())
+
+    IMPORT_QUOTA_MIGRATIONS = {
+        "20261224000001": "20261224000001_restore_historical_bootstrap_invitation_quota.sql",
+    }
+
+    def test_import_quota_migration_step_pins_real_checksums_and_stays_out_of_the_runner(self):
+        name = "11-apply-import-invitation-quota-migration.sql"
+        step = (self.cutover_dir / name).read_text()
+        self.assertIn("168 AND v_max_version = 20261215000002", step)
+        self.assertIn("169 AND v_max_version = 20261224000001", step)
+        for version, migration in self.IMPORT_QUOTA_MIGRATIONS.items():
+            checksum = hashlib.sha384((SERVER / "migrations" / migration).read_bytes()).hexdigest()
+            self.assertIn(checksum, step, migration)
+            self.assertIn(version, step, migration)
+            self.assertIn("\\ir ../../server/migrations/" + migration, step)
+            description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
+            self.assertIn(f"'{description}'", step)
+        self.assertIn("tgenabled = 'D'", step)
+        # Step 12 starts from the state this step leaves.
+        decoupling_step = (
+            self.cutover_dir / "12-apply-drop-labyrinth-and-space-host-migration.sql"
+        ).read_text()
+        newest_here = list(self.IMPORT_QUOTA_MIGRATIONS.values())[-1]
+        checksum = hashlib.sha384((SERVER / "migrations" / newest_here).read_bytes()).hexdigest()
+        self.assertIn(checksum, decoupling_step)
+        self.assertNotIn("11-apply-import-invitation-quota", self.runner_py.read_text())
+        self.assertNotIn("11-apply-import-invitation-quota", self.runner_sh.read_text())
+
     DECOUPLING_MIGRATIONS = {
-        "20261213000001": "20261213000001_drop_labyrinth_and_space_host.sql",
+        "20261226000001": "20261226000001_drop_labyrinth_and_space_host.sql",
     }
 
     def test_decoupling_migration_step_pins_real_checksums_and_stays_out_of_the_runner(self):
-        name = "08-apply-drop-labyrinth-and-space-host-migration.sql"
+        name = "12-apply-drop-labyrinth-and-space-host-migration.sql"
         step = (self.cutover_dir / name).read_text()
-        self.assertIn("165 AND v_max_version = 20261210000001", step)
-        self.assertIn("166 AND v_max_version = 20261213000001", step)
+        self.assertIn("169 AND v_max_version = 20261224000001", step)
+        self.assertIn("170 AND v_max_version = 20261226000001", step)
         for version, migration in self.DECOUPLING_MIGRATIONS.items():
             checksum = hashlib.sha384((SERVER / "migrations" / migration).read_bytes()).hexdigest()
             self.assertIn(checksum, step, migration)
@@ -741,10 +887,17 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             self.assertIn("\\ir ../../server/migrations/" + migration, step)
             description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
             self.assertIn(f"'{description}'", step)
+        rollback = self.cutover_dir / "12-restore-dropped-tables.sh"
+        self.assertEqual(subprocess.run(["bash", "-n", str(rollback)]).returncode, 0)
+        self.assertIn("--single-transaction", rollback.read_text())
+        self.assertNotIn(rollback.name, self.runner_py.read_text())
+        # Rows must be moved, or knowingly discarded, before a commit may delete them.
+        self.assertIn(r"\set pq0010_data_moved 0", step)
+        self.assertLess(step.index("Refusing to delete"), step.index(r"\ir ../../server/migrations/"))
         newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
         self.assertEqual(newest, list(self.DECOUPLING_MIGRATIONS.values())[-1])
-        self.assertNotIn("08-apply-drop-labyrinth-and-space-host", self.runner_py.read_text())
-        self.assertNotIn("08-apply-drop-labyrinth-and-space-host", self.runner_sh.read_text())
+        self.assertNotIn("12-apply-drop-labyrinth-and-space-host", self.runner_py.read_text())
+        self.assertNotIn("12-apply-drop-labyrinth-and-space-host", self.runner_sh.read_text())
 
     def _run_cutover_with_stubs(
         self,

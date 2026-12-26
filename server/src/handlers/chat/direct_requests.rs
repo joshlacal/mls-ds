@@ -319,14 +319,95 @@ async fn mutate(
         )
         .map_err(|_| failure(endpoint, DirectRequestStoreError::InvalidSignature))?;
 
-        let (coord, unresolved_recipient) =
-            crate::federation::canonical_relay::resolve_prepare_pair_coordinator(
-                pool,
-                actor_did,
-                recipient_did,
+        let pinned_attempt = crate::federation::canonical_relay::load_pinned_attempt_pair_routing(
+            pool,
+            request_id,
+            actor_did,
+            recipient_did,
+        )
+        .await
+        .map_err(|error| coordinator_failure(endpoint, error))?;
+        let (coord, unresolved_recipient) = if let Some(pinned) = pinned_attempt {
+            (
+                crate::federation::canonical_relay::resolve_pinned_pair_coordinator(
+                    pool,
+                    &pinned.coordinator_did,
+                    &pinned.sender_home_ds,
+                    &pinned.recipient_home_ds,
+                )
+                .await
+                .map_err(|error| coordinator_failure(endpoint, error))?,
+                None,
             )
+        } else {
+            let existing_route: Option<(String, uuid::Uuid, String, String)> = sqlx::query_as(
+                "SELECT actor_did, actor_device_id, recipient_did, coordinator_did \
+                   FROM chat.direct_request_outbound_routes WHERE request_id=$1",
+            )
+            .bind(request_id)
+            .fetch_optional(pool)
             .await
-            .map_err(|error| coordinator_failure(endpoint, error))?;
+            .map_err(|_| ChatFailure::storage(endpoint))?;
+            if let Some((route_actor, route_device, route_recipient, route_coord_did)) =
+                existing_route
+            {
+                if route_actor != actor_did
+                    || route_device != actor_device_id
+                    || route_recipient != recipient_did
+                {
+                    return Err(failure(endpoint, DirectRequestStoreError::IdentityConflict));
+                }
+                if !crate::identity::dids_equivalent(
+                    &route_coord_did,
+                    &crate::identity::service_did(),
+                ) {
+                    let recorded =
+                        crate::federation::canonical_relay::resolve_recorded_coordinator(
+                            pool,
+                            &route_coord_did,
+                        )
+                        .await
+                        .map_err(|error| coordinator_failure(endpoint, error))?;
+                    let self_did = crate::identity::service_did_base();
+                    let self_home = crate::federation::DsEndpoint {
+                        did: self_did,
+                        endpoint: crate::identity::self_endpoint(),
+                        supported_cipher_suites: None,
+                        federation_capabilities: Some(
+                            crate::federation::local_federation_capabilities(),
+                        ),
+                    };
+                    let coordinator_did = recorded.did.clone();
+                    (
+                        crate::federation::canonical_relay::CanonicalPairCoordinator {
+                            sender_home: self_home,
+                            recipient_home: recorded,
+                            coordinator_did,
+                            is_coordinator: false,
+                            is_sender_home: true,
+                            is_recipient_home: false,
+                        },
+                        None,
+                    )
+                } else {
+                    crate::federation::canonical_relay::resolve_prepare_pair_coordinator(
+                        pool,
+                        actor_did,
+                        recipient_did,
+                    )
+                    .await
+                    .map_err(|error| coordinator_failure(endpoint, error))?
+                }
+            } else {
+                crate::federation::canonical_relay::resolve_prepare_pair_coordinator(
+                    pool,
+                    actor_did,
+                    recipient_did,
+                )
+                .await
+                .map_err(|error| coordinator_failure(endpoint, error))?
+            }
+        };
         let authority_refusal = match unresolved_recipient {
             // This DS's own store failing while resolving the recipient's home
             // decided nothing about it, whatever its declaration says.
@@ -612,7 +693,12 @@ async fn mutate(
                             .map_err(|error| recipient_keys_failure(endpoint, error))?;
                         }
                     }
-                    let result = requests::prepare_direct_request(
+                    let attempt_pair_routing = authority_refusal.is_none().then(|| {
+                        crate::federation::canonical_relay::PinnedAttemptPairRouting::from_canonical_pair(
+                            &coord,
+                        )
+                    });
+                    let result = requests::prepare_direct_request_with_pair_routing(
                         &mut tx,
                         &principal,
                         envelope.signed_request.get().as_bytes(),
@@ -620,6 +706,7 @@ async fn mutate(
                         runtime.relationship_authority().as_ref(),
                         now,
                         authority_refusal,
+                        attempt_pair_routing.as_ref(),
                     )
                     .await
                     .map_err(|error| failure(endpoint, error))?;
@@ -797,23 +884,8 @@ pub(super) async fn outcome(
                     ChatProtocolErrorCode::NotAuthorized,
                 ));
             }
-            let coord = crate::federation::canonical_relay::resolve_pair_coordinator(
-                pool,
-                &actor_did,
-                &recipient_did,
-            )
-            .await
-            .map_err(|error| coordinator_failure(endpoint, error))?;
-            if !coord.is_sender_home || coord.is_coordinator {
+            if crate::identity::dids_equivalent(&coordinator_did, &crate::identity::service_did()) {
                 return Err(ChatFailure::invariant(endpoint));
-            }
-            if crate::identity::canonical_did(&coord.coordinator_did)
-                != crate::identity::canonical_did(&coordinator_did)
-            {
-                tracing::warn!(
-                    "Declaration rotation observed for request {request}: recorded coordinator {coordinator_did} vs live {}",
-                    coord.coordinator_did
-                );
             }
 
             // Fast local idempotent replay check: if mirror already exists on sender home
@@ -834,8 +906,15 @@ pub(super) async fn outcome(
                 )?));
             }
 
+            let recorded = crate::federation::canonical_relay::resolve_recorded_coordinator(
+                pool,
+                &coordinator_did,
+            )
+            .await
+            .map_err(|error| coordinator_failure(endpoint, error))?;
+
             let result = crate::federation::canonical_relay::relay_get_outcome(
-                coord.coordinator_endpoint(),
+                &recorded.endpoint,
                 &coordinator_did,
                 request,
                 device,
@@ -861,7 +940,7 @@ pub(super) async fn outcome(
             if is_published {
                 let receipt = crate::handlers::chat::publish_direct_request::materialize_sender_home_published_mirror(
                     pool,
-                    &coord,
+                    &coordinator_did,
                     &actor_did,
                     actor_device_id,
                     &recipient_did,

@@ -34,12 +34,12 @@ env:
   IMAGE_NAME: ${{ github.repository }}/mls-server
   # Single source for every sibling checkout below. Repin these together when
   # the candidate sibling commits are final.
-  PETREL_REV: "4d1ab9a18fc4b439fbc239d87d188369f6345d32"
-  PETREL_CATBIRD_REV: "4b1a159d9e403a8d65cbda241533a5218abcb8a8"
+  PETREL_REV: "75784f9d7a3b1219fb97143b9fca90e3ca1985f4"
+  PETREL_CATBIRD_REV: "51143a7354ce59a831a36bddab5e0fc56e2bcb23"
   # The client uses the Petrel-backed atproto-spaces compatibility crate.
-  CATBIRD_ATPROTO_REV: "b0d6a6e4a70931f60dc1a212e105a77bb26dc19c"
-  CATBIRD_MLS_REV: "63a280b27c9276f1d48f35708483e9e81c2ca1b8"
-  LABYRINTH_REV: "401ca2cff0eaae05c538e9dfa4dc15fcca5ba90c"
+  CATBIRD_ATPROTO_REV: "e39b06bdb7f8cb139dd7ebf9c47de6049d1c11df"
+  CATBIRD_MLS_REV: "17f7f9f56e8060113ee6da42c4fb78447cacc24c"
+  LABYRINTH_REV: "d9ca13123b900bf6e380d879424dc4bf05b14b40"
   # Bound stalls when fetching Git-pinned dependencies.
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   CARGO_NET_RETRY: "10"
@@ -88,7 +88,7 @@ jobs:
           df -h /
 
       - name: Clone pinned sibling repos
-        # server/ needs Petrel, PetrelCatbird, and labyrinth; e2e-tests/ also needs
+        # server/ needs Petrel and PetrelCatbird; e2e-tests/ also needs labyrinth,
         # catbird-mls and its atproto-spaces sibling. Only e2e-birdaemon/ needs
         # ../BIRDaemon, and CI does not
         # build it.
@@ -160,6 +160,15 @@ jobs:
           # hides real lint regressions in the test suite.
           cargo clippy --lib --bins --features namespace-bluecatbird,server-bin
 
+      - name: Type-check every target
+        working-directory: ./server
+        # The steps below run a chosen list of test targets. Most of the others
+        # are never built here, and twelve of them stopped compiling in December
+        # 2026 without any check noticing. Type-checking all of them is cheap
+        # next to linking them, and keeps a target that CI does not run from
+        # rotting unseen.
+        run: cargo check --locked --all-targets --features test-support,sim
+
       - name: Log redaction lint
         working-directory: ./server
         run: |
@@ -213,7 +222,14 @@ jobs:
           DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
           TEST_DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
         run: |
-          cargo test --test chat_protocol_signing_domain_vectors --test chat_protocol_route_inventory --test federation_fixture_auth_profile --test chat_protocol_generated_transition_compat --features namespace-bluecatbird,server-bin,test-support
+          # The router test enumerates the server's own endpoints. Also compare
+          # that list with the lexicons so removing an active relay cannot pass.
+          cargo test --locked --features namespace-bluecatbird,server-bin,test-support \
+            --test chat_protocol_signing_domain_vectors \
+            --test chat_protocol_error \
+            --test chat_protocol_route_inventory \
+            --test federation_fixture_auth_profile \
+            --test chat_protocol_generated_transition_compat
 
       - name: Run two-node federation lifecycle
         # The BIRDaemon-driven cutover test lives in e2e-birdaemon/, so this
@@ -382,6 +398,16 @@ jobs:
         run: |
           sqlx migrate run
 
+      - name: Verify the clean chat migration catalog
+        working-directory: ./server
+        env:
+          TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
+          CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
+          CLEAN_CHAT_PREFLIGHT_RESEAL: "check"
+        # Each test creates an isolated database. Include the ignored catalog
+        # generator in check mode so stale checksums or relations fail CI.
+        run: cargo test --locked --test clean_chat_empty_preflight -- --include-ignored --test-threads=1
+
       - name: Run DB and relationship regression suites
         working-directory: ./server
         env:
@@ -436,6 +462,23 @@ jobs:
             --test w2d_multidevice_pruning_and_spaces_nov12 \
             --test entry_payload_pruning_and_contiguity \
             -- --test-threads=1
+          # The background sweep deletes stored records: prove that it removes
+          # only expired ones.
+          cargo test --locked --features test-support --lib \
+            -- --test-threads=1 expiry_worker background_sweep_reaps 2>&1 | tee "$RUNNER_TEMP/expiry-sweep.log"
+          grep -Fq "test result: ok. 4 passed; 0 failed" "$RUNNER_TEMP/expiry-sweep.log"
+
+      - name: Verify invitation limits and the import exemption
+        working-directory: ./server
+        env:
+          TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
+          CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
+          PGUSER: anonymous
+        # A migration once dropped the import exemption while this suite was not run.
+        run: |
+          cargo test --locked --features sim,test-support \
+            --test chat_protocol_remote_prefix_bootstrap \
+            -- --test-threads=1 invitation_quota hostile_custom_guc
 
       - name: Verify inline event authority and replay
         working-directory: ./server
@@ -453,6 +496,21 @@ jobs:
             -- --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/inline-room-replay.log"
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/inline-room-replay.log"
 
+      - name: Verify device revocation with stale target state
+        working-directory: ./server
+        env:
+          TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
+          CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
+          PGUSER: anonymous
+        # A device with a key package past its lifetime, or with pending
+        # recovery work, must still be revocable. Each case mints its own
+        # fully migrated disposable database.
+        run: |
+          cargo test --locked --features test-support --lib \
+            revoking_a_device_ \
+            -- --include-ignored --test-threads=1 2>&1 | tee "$RUNNER_TEMP/revoke-stale-state.log"
+          grep -Fq "test result: ok. 4 passed; 0 failed" "$RUNNER_TEMP/revoke-stale-state.log"
+
       - name: Run moderation label tests
         working-directory: ./server
         env:
@@ -465,7 +523,7 @@ jobs:
         run: |
           cargo test --locked --features test-support --test moderation_labels -- --test-threads=1
 
-      - name: Run Labyrinth integration tests
+      - name: Run account deletion tests
         working-directory: ./server
         env:
           DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -476,7 +534,7 @@ jobs:
         # Each case mints and drops its own disposable database from the
         # reviewed TEST_DATABASE_URL, so it needs this job's trust-auth
         # service. The suites seed chat fixtures under
-        # `session_replication_role = replica` (tests/common/labyrinth_harness.rs),
+        # `session_replication_role = replica`,
         # so they need a role allowed to set that parameter: a superuser, or a
         # role granted `SET ON PARAMETER session_replication_role`. The
         # reviewed URL names no user, so this step alone connects as the
@@ -523,6 +581,24 @@ jobs:
           cargo test --locked --features sim,test-support --test chat_protocol_invite_links -- --test-threads=1
           cargo test --locked --features sim,test-support --lib direct_membership_updates_respect_sequencer_order -- --include-ignored --test-threads=1 2>&1 | tee "$RUNNER_TEMP/remote-invite-membership-order.log"
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/remote-invite-membership-order.log"
+
+      # Last on purpose: it replaces the fully migrated database that the steps
+      # above share. Repository tests validate the shared database against the
+      # reviewed clean-protocol manifest and refuse any other schema; tests that
+      # need the current schema mint their own database.
+      - name: Run the library test suite
+        working-directory: ./server
+        env:
+          TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
+          CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
+          PGOPTIONS: "-c chat.operation_claim_activation_approved=handlers-and-legacy-apis-sealed"
+          PGUSER: anonymous
+        run: |
+          psql postgresql://127.0.0.1:5432/postgres --set ON_ERROR_STOP=on \
+            --command "DROP DATABASE catbird_chat_protocol_test_20260722 WITH (FORCE)" \
+            --command "CREATE DATABASE catbird_chat_protocol_test_20260722"
+          scripts/create-reviewed-test-schema.sh "$TEST_DATABASE_URL"
+          cargo test --locked --features test-support --lib -- --test-threads=1
 
       - name: Preserve generated-transition handler receipts
         if: always()
@@ -635,7 +711,9 @@ jobs:
           docker rm "$cid" > /dev/null
           binary_sha=$(sha256sum "$RUNNER_TEMP/catbird-server" | cut -d' ' -f1)
           runtime_id=$(docker run --rm --entrypoint id "$IMAGE_REF")
-          newest=$(ls server/migrations | grep -E '^[0-9]+_.*[.]sql$' | sort | tail -n1 | cut -d_ -f1)
+          # SQLx orders versions numerically. Fail closed on an empty catalog.
+          newest=$(printf '%s\n' server/migrations/*.sql | sed -nE 's|^server/migrations/([0-9]+)_.*[.]sql$|\1|p' | sort -n | tail -n1)
+          test -n "$newest"
           mkdir -p release
           jq -n \
             --arg service mls-ds \

@@ -440,6 +440,7 @@ pub(crate) enum RecoveryRepositoryError {
     ConversationMissing,
     ConversationDrift,
     RecoveryMissing,
+    DeviceUnattested,
     PackageUnavailable,
     ReadSetMismatch,
     InvalidDurableRow,
@@ -664,7 +665,8 @@ pub(crate) const LOCK_RECOVERY_REQUEST_SQL: &str = r#"
         rr.terminal_signature,
         rr.terminal_at,
         rr.invite_link_id,
-        rr.join_request_id
+        rr.join_request_id,
+        rr.admission_proof::text AS admission_proof
     FROM chat.leaf_recovery_requests rr
     WHERE rr.recovery_request_id = $1
     FOR UPDATE OF rr
@@ -858,6 +860,8 @@ struct RecoveryRequestRow {
     invite_link_id: Option<Uuid>,
     #[sqlx(default)]
     join_request_id: Option<Uuid>,
+    #[sqlx(default)]
+    admission_proof: Option<String>,
 }
 
 #[derive(FromRow)]
@@ -2348,6 +2352,13 @@ fn leaf_recovery_response_from_rows(
                 .map_err(|_| RecoveryRepositoryError::InvalidDurableRow)?,
         )
         .map_err(|_| RecoveryRepositoryError::InvalidDurableRow)?;
+        let catbird_server::blue_catbird::chat::SignedLeafRecoveryRequestBody::LeafRecoveryRequestBody(body) =
+            &signed.body;
+        if let Some(admission_proof) = &body.admission_proof {
+            response["recovery"]["admissionProof"] =
+                catbird_server::atproto_conv::wire_json_value(admission_proof)
+                    .map_err(|_| RecoveryRepositoryError::InvalidDurableRow)?;
+        }
         response["recovery"]["signedRequest"] =
             catbird_server::atproto_conv::wire_json_value(&signed)
                 .map_err(|_| RecoveryRepositoryError::InvalidDurableRow)?;
@@ -5632,6 +5643,23 @@ pub(crate) async fn prepare_recovery_request_authority(
         },
         _ => return Err(RecoveryRepositoryError::ReadSetMismatch),
     };
+    // P0 S2: Reject `requestLeafRecovery` (`recoveryKind = "add"`) from
+    // `pending_approval` or `unattested` ("Start fresh") devices before
+    // reserving a KeyPackage or storing the request.
+    if matches!(recovery_kind, LeafRecoveryKind::Add) {
+        let device_trust: Option<(String, String)> = sqlx::query_as(
+            "SELECT status, verification_tier FROM chat.devices \
+              WHERE user_did = $1 AND device_id = $2",
+        )
+        .bind(&actor_did)
+        .bind(actor_device_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+        match device_trust {
+            Some((ref status, ref tier)) if status == "active" && tier == "verified" => {}
+            _ => return Err(RecoveryRepositoryError::DeviceUnattested),
+        }
+    }
     // Select and lock once, including recovery usage and the request's home export
     // lease. The full row and the execution guard must identify that same package.
     let execution_package = hydrate_locked_available_recovery_package(
@@ -5683,6 +5711,7 @@ pub(crate) async fn prepare_recovery_request_authority(
         signature: evidence.signature.to_vec(),
         requested_at: trusted_instant,
         expires_at,
+        admission_proof: transition::extract_admission_proof_json(&evidence.signed_request_bytes),
     };
     let reservation = NewReservation {
         recovery_request_id: request_id,
@@ -7695,6 +7724,7 @@ fn new_request_from_row(
         signature: row.signature.clone(),
         requested_at: row.requested_at,
         expires_at: row.expires_at,
+        admission_proof: row.admission_proof.clone(),
     })
 }
 

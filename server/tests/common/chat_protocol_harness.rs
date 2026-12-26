@@ -79,6 +79,12 @@ pub fn is_bare_did(value: &str) -> bool {
 pub mod snapshot {
     pub use catbird_server::chat_protocol::snapshot::*;
 }
+// `repository/recovery_erasure_read.rs` carries an inline test that seeds through the
+// server's own fixtures.
+#[cfg(feature = "test-support")]
+pub mod test_support {
+    pub use catbird_server::chat_protocol::test_support::*;
+}
 pub mod wire {
     pub use catbird_server::chat_protocol::wire::*;
 }

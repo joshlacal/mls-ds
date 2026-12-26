@@ -52,6 +52,11 @@ pub(in crate::chat_protocol::state_machine::executor) async fn write_recovery_op
             ));
         }
     };
+    let admission_proof = if source == LeafRecoverySource::RequestLeafRecovery {
+        transition::extract_admission_proof_json(&ctx.entry().signed_request_bytes)
+    } else {
+        None
+    };
     transition::insert_leaf_recovery_request(
         transaction,
         &NewLeafRecoveryRequest {
@@ -76,6 +81,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn write_recovery_op
             signature: ctx.entry().signature.clone(),
             requested_at,
             expires_at,
+            admission_proof,
         },
     )
     .await?;

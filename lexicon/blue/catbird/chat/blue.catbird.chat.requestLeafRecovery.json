@@ -93,6 +93,10 @@
         },
         {
           "name": "RateLimited"
+        },
+        {
+          "name": "DeviceUnattested",
+          "description": "Caller device is pending_approval or unattested and may not request add leaf recovery into existing conversations."
         }
       ]
     }

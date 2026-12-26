@@ -96,7 +96,7 @@ once_cell = "1.19"
 ipnet = "2.10"
 
 # Metrics
-metrics = "0.21"
+metrics = "0.22"
 metrics-exporter-prometheus = { version = "0.13", default-features = false }
 prometheus = "0.14"
 
@@ -254,6 +254,11 @@ required-features = ["sim"]
 [[test]]
 name = "w2d_multidevice_pruning_and_spaces_nov12"
 path = "tests/w2d_multidevice_pruning_and_spaces_nov12.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "workstream_c_resilience"
+path = "tests/workstream_c_resilience.rs"
 required-features = ["test-support"]
 
 [features]

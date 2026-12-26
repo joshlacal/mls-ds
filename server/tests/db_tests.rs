@@ -222,6 +222,9 @@ fn is_line_comment(line: &str) -> bool {
 /// Likewise (2026-11-07) `rollback_tests.rs`: each case resolves a fresh
 /// application `Accept`, which writes `chat.application_send_order`, a table the
 /// fixed target predates, so it now mints a private clean-protocol database.
+/// Likewise (2026-12-25) the delivery read, subscription ticket and executor
+/// tests: current writers use tables and columns the fixed target predates, so
+/// each case now mints a private fully migrated database.
 ///
 /// Each entry is `(path relative to src/, first line marker)`. Only lines at or
 /// after the first line containing the marker are exempt (`""` = whole file,
@@ -232,11 +235,8 @@ const REVIEWED_GATE_DB_TEST_EXEMPTIONS: &[(&str, &str)] = &[
         "chat_protocol/repository/conversation_substrate_tests.rs",
         "",
     ),
-    ("chat_protocol/repository/delivery/read_tests.rs", ""),
     ("chat_protocol/repository/reset/tests.rs", ""),
-    ("chat_protocol/repository/ticket/tests.rs", ""),
     ("chat_protocol/repository/transition/tests.rs", ""),
-    ("chat_protocol/state_machine/executor_tests.rs", ""),
 ];
 
 /// Splits `offenders` (`"<relative>:<line>"`) into still-failing offenders,
@@ -553,15 +553,8 @@ fn no_src_test_source_defaults_a_database_connection_to_a_hardcoded_name() {
             }
         }
     }
-    let offenders = without_reviewed_gate_db_exemptions(
-        "hardcoded-name guard",
-        &sources,
-        offenders,
-        &[
-            "chat_protocol/repository/delivery/read_tests.rs",
-            "chat_protocol/repository/ticket/tests.rs",
-        ],
-    );
+    let offenders =
+        without_reviewed_gate_db_exemptions("hardcoded-name guard", &sources, offenders, &[]);
     assert!(
         offenders.is_empty(),
         "src test sources default a database connection to a hardcoded name: \

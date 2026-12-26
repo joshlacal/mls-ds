@@ -7566,30 +7566,30 @@ mod historical_control_loader {
         // losslessly through Postgres microsecond storage). `EXPIRES_AT` is
         // exactly `LEAST(REQUESTED_AT + 5min, KP.not_after)`, the expiry the
         // deferred `assert_recovery_fulfillment_mapping` constraint requires.
-        const KP_NOT_BEFORE: &str = "2026-08-29T01:05:22.000Z";
-        const KP_NOT_AFTER: &str = "2026-08-30T01:06:22.000Z";
-        const CREATION_SIGNED_AT: &str = "2026-08-29T01:04:22.000Z";
-        const CREATION_RECEIVED_AT: &str = "2026-08-29T01:06:22.000Z";
-        const POLICY_ADD_AT: &str = "2026-08-29T02:06:22.000Z";
-        const SIGNED_AT: &str = "2026-08-29T02:06:22.500Z";
-        const REQUESTED_AT: &str = "2026-08-29T02:06:23.000Z";
-        const EXPIRES_AT: &str = "2026-08-29T02:11:23.000Z";
-        const FULFILLMENT_SIGNED_AT: &str = "2026-08-29T02:06:23.500Z";
-        const FULFILLED_AT: &str = "2026-08-29T02:06:24.000Z";
-        const GENERIC_SIGNED_AT: &str = "2026-08-29T02:06:24.500Z";
-        const GENERIC_AT: &str = "2026-08-29T02:06:25.000Z";
-        const LEAVE_SIGNED_AT: &str = "2026-08-29T02:06:25.500Z";
-        const LEAVE_AT: &str = "2026-08-29T02:06:26.000Z";
-        const LEAVE_FULFILLMENT_SIGNED_AT: &str = "2026-08-29T02:06:26.500Z";
-        const LEAVE_FULFILLED_AT: &str = "2026-08-29T02:06:27.000Z";
-        const REINVITE_AT: &str = "2026-08-29T02:06:28.000Z";
-        const REACCEPT_SIGNED_AT: &str = "2026-08-29T02:06:28.500Z";
-        const REACCEPT_AT: &str = "2026-08-29T02:06:29.000Z";
-        const REACCEPT_EXPIRES_AT: &str = "2026-08-29T02:11:29.000Z";
-        const REJOIN_SIGNED_AT: &str = "2026-08-29T02:06:29.500Z";
-        const REJOIN_AT: &str = "2026-08-29T02:06:30.000Z";
-        const ROLE_ADMIN_AT: &str = "2026-08-29T02:06:25.000Z";
-        const ROLE_MEMBER_AT: &str = "2026-08-29T02:06:26.000Z";
+        const KP_NOT_BEFORE: &str = "2026-12-01T21:58:40.000Z";
+        const KP_NOT_AFTER: &str = "2026-12-02T21:59:40.000Z";
+        const CREATION_SIGNED_AT: &str = "2026-12-01T21:57:40.000Z";
+        const CREATION_RECEIVED_AT: &str = "2026-12-01T21:59:40.000Z";
+        const POLICY_ADD_AT: &str = "2026-12-01T22:59:40.000Z";
+        const SIGNED_AT: &str = "2026-12-01T22:59:40.500Z";
+        const REQUESTED_AT: &str = "2026-12-01T22:59:41.000Z";
+        const EXPIRES_AT: &str = "2026-12-01T23:04:41.000Z";
+        const FULFILLMENT_SIGNED_AT: &str = "2026-12-01T22:59:41.500Z";
+        const FULFILLED_AT: &str = "2026-12-01T22:59:42.000Z";
+        const GENERIC_SIGNED_AT: &str = "2026-12-01T22:59:42.500Z";
+        const GENERIC_AT: &str = "2026-12-01T22:59:43.000Z";
+        const LEAVE_SIGNED_AT: &str = "2026-12-01T22:59:43.500Z";
+        const LEAVE_AT: &str = "2026-12-01T22:59:44.000Z";
+        const LEAVE_FULFILLMENT_SIGNED_AT: &str = "2026-12-01T22:59:44.500Z";
+        const LEAVE_FULFILLED_AT: &str = "2026-12-01T22:59:45.000Z";
+        const REINVITE_AT: &str = "2026-12-01T22:59:46.000Z";
+        const REACCEPT_SIGNED_AT: &str = "2026-12-01T22:59:46.500Z";
+        const REACCEPT_AT: &str = "2026-12-01T22:59:47.000Z";
+        const REACCEPT_EXPIRES_AT: &str = "2026-12-01T23:04:47.000Z";
+        const REJOIN_SIGNED_AT: &str = "2026-12-01T22:59:47.500Z";
+        const REJOIN_AT: &str = "2026-12-01T22:59:48.000Z";
+        const ROLE_ADMIN_AT: &str = "2026-12-01T22:59:43.000Z";
+        const ROLE_MEMBER_AT: &str = "2026-12-01T22:59:44.000Z";
 
         async fn g6_gate_pool(label: &str) -> PgPool {
             const FIXED_GATE_DB: &str =
@@ -34104,6 +34104,131 @@ mod historical_control_loader {
                 "the repeated sweep creates no second work item"
             );
             assert_eq!(work[0].0, first_work_id);
+        }
+    }
+
+    // ===================================================================
+    // Device revocation after an unanswered Welcome.
+    //
+    // A Welcome nobody answered expires and leaves its recipient device a
+    // pending recovery-work item. No later transition is obliged to close
+    // that item, so revoking the device has to: the item is superseded by
+    // the revocation itself. Until the sweeper has expired the Welcome the
+    // revocation cannot be planned, and the caller is told to retry.
+    // ===================================================================
+    #[cfg(feature = "test-support")]
+    mod revocation_after_welcome_expiry {
+        use axum::http::StatusCode;
+        use chrono::{DateTime, Utc};
+        use uuid::Uuid;
+
+        use super::recovery_leg::commit_genuine_policy_acceptance_fulfillment;
+        use crate::chat_protocol::repository::{
+            expiry_sweep::{expire_due_welcome_delivery, WelcomeSweepOutcome},
+            revocation_stale_state_tests::{device_status, revoke_own_device},
+        };
+
+        /// The fixture's Welcome is already past its deadline but not yet
+        /// swept. The sweeper clears that within one cycle, so the answer is
+        /// the endpoint's retryable code and nothing is written.
+        #[tokio::test]
+        #[ignore = "requires loopback PostgreSQL and creates a private executor database"]
+        async fn revoking_a_device_before_its_overdue_welcome_is_swept_asks_for_a_retry() {
+            let (pool, _database) = crate::common::executor_seed::setup().await;
+            let graph = commit_genuine_policy_acceptance_fulfillment(&pool).await;
+            let invitee = &graph.invitee;
+
+            let (status, retry_after, body) = revoke_own_device(
+                &pool,
+                &invitee.did,
+                invitee.device_id,
+                &invitee.key_id,
+                &invitee.signing_key,
+            )
+            .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["error"], "RateLimited");
+            assert_eq!(retry_after.as_deref(), Some("5"));
+            assert_eq!(
+                device_status(&pool, &invitee.did, invitee.device_id).await,
+                "active"
+            );
+        }
+
+        #[tokio::test]
+        #[ignore = "requires loopback PostgreSQL and creates a private executor database"]
+        async fn revoking_a_device_supersedes_its_pending_recovery_work() {
+            let (pool, _database) = crate::common::executor_seed::setup().await;
+            let graph = commit_genuine_policy_acceptance_fulfillment(&pool).await;
+            let cid = Uuid::from_bytes(graph.entry.cid);
+            let welcome_id = graph.fulfillment.welcome_id;
+            let invitee = &graph.invitee;
+
+            let expires_at: DateTime<Utc> = sqlx::query_scalar(
+                "SELECT expires_at FROM chat.welcome_deliveries WHERE welcome_id = $1",
+            )
+            .bind(welcome_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the Welcome deadline");
+            let mut tx = pool.begin().await.expect("begin sweep");
+            let outcome = expire_due_welcome_delivery(&mut tx, cid, welcome_id, expires_at)
+                .await
+                .expect("the due sweep plans and executes");
+            assert_eq!(outcome, WelcomeSweepOutcome::Expired);
+            tx.commit().await.expect("commit sweep");
+            let pending: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM chat.recovery_work_items \
+                  WHERE recipient_did = $1 AND recipient_device_id = $2 AND status = 'pending'",
+            )
+            .bind(&invitee.did)
+            .bind(invitee.device_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count pending recovery work");
+            assert_eq!(pending, 1, "the expired Welcome leaves one pending item");
+
+            let (status, _, body) = revoke_own_device(
+                &pool,
+                &invitee.did,
+                invitee.device_id,
+                &invitee.key_id,
+                &invitee.signing_key,
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "revokeDevice with pending recovery work: {body}"
+            );
+            let (device, revocation_id, revoked_at): (String, Option<Uuid>, Option<DateTime<Utc>>) =
+                sqlx::query_as(
+                    "SELECT status, revocation_id, revoked_at FROM chat.devices \
+                  WHERE user_did = $1 AND device_id = $2",
+                )
+                .bind(&invitee.did)
+                .bind(invitee.device_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the revoked device");
+            assert_eq!(device, "revoked");
+            assert!(revocation_id.is_some());
+            let work: Vec<(String, Option<Uuid>, Option<Uuid>, Option<DateTime<Utc>>)> =
+                sqlx::query_as(
+                    "SELECT status, terminal_transition_id, terminal_revocation_id, terminal_at \
+                       FROM chat.recovery_work_items \
+                      WHERE recipient_did = $1 AND recipient_device_id = $2",
+                )
+                .bind(&invitee.did)
+                .bind(invitee.device_id)
+                .fetch_all(&pool)
+                .await
+                .expect("read the recovery-work items");
+            assert_eq!(
+                work,
+                vec![("superseded".to_owned(), None, revocation_id, revoked_at)],
+                "the item is closed by the revocation that removed its device"
+            );
         }
     }
 }

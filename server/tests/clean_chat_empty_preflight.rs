@@ -475,10 +475,13 @@ async fn test_preflight_allows_legacy_non_uuid_rows_in_public_transport_tables()
 #[tokio::test]
 async fn test_preflight_fails_when_protocol_singleton_is_missing() {
     let (pool, _db) = setup_post_migration_db().await;
-    sqlx::query("ALTER TABLE chat.event_retention DISABLE TRIGGER ALL;")
-        .execute(&pool)
-        .await
-        .expect("disable retention trigger");
+    // Leave PostgreSQL's foreign-key triggers enabled for the unprivileged CI role.
+    sqlx::query(
+        "ALTER TABLE chat.event_retention DISABLE TRIGGER event_retention_identity_immutable;",
+    )
+    .execute(&pool)
+    .await
+    .expect("disable retention identity trigger");
     sqlx::query("DELETE FROM chat.event_retention;")
         .execute(&pool)
         .await
@@ -655,10 +658,13 @@ async fn test_preflight_fails_when_event_retention_is_unlinked() {
 #[tokio::test]
 async fn test_preflight_fails_when_event_retention_instance_id_is_null() {
     let (pool, _db) = setup_post_migration_db().await;
-    sqlx::query("ALTER TABLE chat.event_retention DISABLE TRIGGER ALL;")
-        .execute(&pool)
-        .await
-        .expect("disable trigger");
+    // Leave PostgreSQL's foreign-key triggers enabled for the unprivileged CI role.
+    sqlx::query(
+        "ALTER TABLE chat.event_retention DISABLE TRIGGER event_retention_identity_immutable;",
+    )
+    .execute(&pool)
+    .await
+    .expect("disable retention identity trigger");
     sqlx::query(
         "ALTER TABLE chat.event_retention DROP CONSTRAINT IF EXISTS event_retention_pkey CASCADE;",
     )

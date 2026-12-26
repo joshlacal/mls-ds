@@ -261,6 +261,86 @@ impl HydrationAuthority {
         )
     }
 
+    pub(in crate::chat_protocol) fn plan_historical_reset_request(
+        &self,
+        witness: HistoricalPlanWitness,
+        locked_convo: &crate::chat_protocol::repository::core::LockedConversationStateGuard,
+        entry: VerifiedControlEntry,
+    ) -> Result<ConversationPersistencePlan, StateMachineError> {
+        self.require_same_locked_conversation(locked_convo)?;
+        let evidence = self.control_request(entry)?;
+        if evidence.kind != RequestEntryKind::ResetRequest {
+            return Err(StateMachineError::InvalidHydrationAuthority);
+        }
+        let actor = evidence.actor.clone();
+        let reset_request_id = evidence.request_id;
+        let received_at = evidence.received_at;
+        let planned = plan_reset_request_inner(
+            locked_convo.state(),
+            ResetRequestCommand {
+                actor,
+                reset_request_id,
+                received_at,
+                evidence: evidence.clone(),
+            },
+        )?;
+        planned.bind_historical_control_request_authority(witness, evidence, locked_convo.head())
+    }
+
+    pub(in crate::chat_protocol) fn plan_historical_reset_activation(
+        &self,
+        witness: HistoricalPlanWitness,
+        locked_convo: &crate::chat_protocol::repository::core::LockedConversationStateGuard,
+        entry: VerifiedControlEntry,
+        actor_signature_key: &[u8; 32],
+        terminal_packages: Vec<crate::chat_protocol::repository::core::LockedRecoveryPackageGuard>,
+    ) -> Result<ConversationPersistencePlan, StateMachineError> {
+        self.require_same_locked_conversation(locked_convo)?;
+        let prior = locked_convo.state();
+        let (request_id, successor, group_info_bytes) = match entry.mutation().projection() {
+            VerifiedMutationProjection::ResetActivation(value) => (
+                *value.reset_request_id().as_bytes(),
+                closed_coordinate(&value.successor())?,
+                checked_artifact_bytes(&value.genesis_group_info())?,
+            ),
+            _ => return Err(StateMachineError::InvalidHydrationAuthority),
+        };
+        let transition = self.transition_from_control(&entry)?;
+        let actor = historical_actor(&transition)?;
+        let successor_public_state = verify_reset_successor_group_info(
+            &group_info_bytes,
+            &prior.coordinate,
+            ResetSuccessorGroupInfoExpectations {
+                coordinate: successor,
+                expected_basic_credential: &actor.basic_credential(),
+                expected_signature_key: actor_signature_key,
+                now_unix_seconds: trusted_unix_millis_to_seconds(
+                    transition.received_at.unix_millis(),
+                )
+                .ok_or(StateMachineError::InvalidServerTime)?,
+                max_wire_bytes: MAX_GROUP_INFO_WIRE_BYTES,
+                max_ratchet_tree_bytes: MAX_GROUP_INFO_WIRE_BYTES,
+                max_members: MAX_PARTICIPANTS,
+            },
+        )?;
+        let planned = plan_reset_activation_inner(
+            prior,
+            ResetActivation {
+                actor,
+                reset_request_id: request_id,
+                transition: transition.clone(),
+                successor_public_state,
+            },
+        )?;
+        planned.bind_historical_reset_activation_authority(
+            witness,
+            transition,
+            prior,
+            locked_convo.head(),
+            terminal_packages,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test_with_locked_instant(
         expected_conversation_id: [u8; 16],
@@ -477,6 +557,8 @@ impl HydrationAuthority {
                     manifest: parse_roster_manifest(&value.manifest())?,
                     group_info_sha256: checked_artifact_sha256(&value.genesis_group_info())?,
                     metadata: parse_metadata_snapshot(&value.metadata_snapshot())?,
+                    new_sequencer_did: value.new_sequencer_did().cloned(),
+                    new_sequencer_term: value.new_sequencer_term(),
                 },
             ),
             VerifiedMutationProjection::LeafRecoveryFulfillment(value) => (

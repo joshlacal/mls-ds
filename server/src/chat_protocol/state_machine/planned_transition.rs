@@ -395,6 +395,8 @@ impl TransitionEvidence {
             },
             group_info_sha256: [0u8; 32],
             metadata,
+            new_sequencer_did: None,
+            new_sequencer_term: None,
         });
         Ok(evidence)
     }

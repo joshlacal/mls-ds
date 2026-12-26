@@ -53,6 +53,254 @@ impl CanonicalPairCoordinator {
     }
 }
 
+/// Immutably pinned 1:1 direct pair routing for a `(conversation_id, generation)`.
+///
+/// Computed from `min(alice_home_ds, bob_home_ds)` at genesis ONLY and persisted
+/// immutably in `chat.generations` (`pair_coordinator_did`, `direct_low_home_ds`,
+/// `direct_high_home_ds`). Mid-generation routing reads these pinned DIDs rather
+/// than recomputing `min()` from live `blue.catbird.chat.declaration/self` records,
+/// preventing mid-generation coordinator flips or split delivery when a party
+/// changes its declared delivery service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedPairRouting {
+    pub coordinator_did: String,
+    pub direct_low_home_ds: String,
+    pub direct_high_home_ds: String,
+}
+
+impl PinnedPairRouting {
+    pub fn from_pair_homes(
+        party_a: &str,
+        party_a_home_ds: &str,
+        party_b: &str,
+        party_b_home_ds: &str,
+        coordinator_did: &str,
+    ) -> Self {
+        let a_home = canonical_did(party_a_home_ds).to_owned();
+        let b_home = canonical_did(party_b_home_ds).to_owned();
+        let (direct_low_home_ds, direct_high_home_ds) = if party_a < party_b {
+            (a_home, b_home)
+        } else {
+            (b_home, a_home)
+        };
+        Self {
+            coordinator_did: canonical_did(coordinator_did).to_owned(),
+            direct_low_home_ds,
+            direct_high_home_ds,
+        }
+    }
+
+    pub fn from_canonical_pair(
+        sender_did: &str,
+        recipient_did: &str,
+        coord: &CanonicalPairCoordinator,
+    ) -> Self {
+        Self::from_pair_homes(
+            sender_did,
+            &coord.sender_home.did,
+            recipient_did,
+            &coord.recipient_home.did,
+            &coord.coordinator_did,
+        )
+    }
+
+    pub fn home_for<'a>(
+        &'a self,
+        direct_did_low: &str,
+        direct_did_high: &str,
+        user_did: &str,
+    ) -> Option<&'a str> {
+        let user = canonical_did(user_did);
+        if user == canonical_did(direct_did_low) {
+            Some(self.direct_low_home_ds.as_str())
+        } else if user == canonical_did(direct_did_high) {
+            Some(self.direct_high_home_ds.as_str())
+        } else {
+            None
+        }
+    }
+
+    pub fn peer_home_for<'a>(
+        &'a self,
+        direct_did_low: &str,
+        direct_did_high: &str,
+        actor_did: &str,
+    ) -> Option<&'a str> {
+        let actor = canonical_did(actor_did);
+        if actor == canonical_did(direct_did_low) {
+            Some(self.direct_high_home_ds.as_str())
+        } else if actor == canonical_did(direct_did_high) {
+            Some(self.direct_low_home_ds.as_str())
+        } else {
+            None
+        }
+    }
+}
+
+/// Immutably pinned pair routing for an in-flight `chat.direct_request_attempts`
+/// row before genesis commits `chat.generations`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedAttemptPairRouting {
+    pub coordinator_did: String,
+    pub sender_home_ds: String,
+    pub recipient_home_ds: String,
+}
+
+impl PinnedAttemptPairRouting {
+    pub fn from_canonical_pair(coord: &CanonicalPairCoordinator) -> Self {
+        Self {
+            coordinator_did: canonical_did(&coord.coordinator_did).to_owned(),
+            sender_home_ds: canonical_did(&coord.sender_home.did).to_owned(),
+            recipient_home_ds: canonical_did(&coord.recipient_home.did).to_owned(),
+        }
+    }
+
+    pub fn to_generation_routing(
+        &self,
+        sender_did: &str,
+        recipient_did: &str,
+    ) -> PinnedPairRouting {
+        PinnedPairRouting::from_pair_homes(
+            sender_did,
+            &self.sender_home_ds,
+            recipient_did,
+            &self.recipient_home_ds,
+            &self.coordinator_did,
+        )
+    }
+}
+
+/// Load the immutably pinned `(direct_did_low, direct_did_high, PinnedPairRouting)`
+/// for a direct conversation's generation (defaulting to `chat.conversations.current_generation`
+/// when `generation` is `None`). Returns `Ok(None)` for groups, remote mirrors,
+/// or legacy generations created before pinning.
+pub async fn load_pinned_generation_pair_routing<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    conversation_id: Uuid,
+    generation: Option<i64>,
+) -> Result<Option<(String, String, PinnedPairRouting)>, FederationError> {
+    let row: Option<(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT c.direct_did_low, c.direct_did_high, \
+                g.pair_coordinator_did, g.direct_low_home_ds, g.direct_high_home_ds \
+           FROM chat.conversations c \
+           JOIN chat.generations g \
+             ON g.conversation_id = c.conversation_id \
+            AND g.generation = COALESCE($2, c.current_generation) \
+          WHERE c.conversation_id = $1 AND c.kind = 'direct' AND NOT c.is_remote",
+    )
+    .bind(conversation_id)
+    .bind(generation)
+    .fetch_optional(executor)
+    .await
+    .map_err(|e| FederationError::Storage(e.to_string()))?;
+
+    Ok(match row {
+        Some((
+            Some(low),
+            Some(high),
+            Some(coordinator_did),
+            Some(direct_low_home_ds),
+            Some(direct_high_home_ds),
+        )) => Some((
+            low,
+            high,
+            PinnedPairRouting {
+                coordinator_did,
+                direct_low_home_ds,
+                direct_high_home_ds,
+            },
+        )),
+        _ => None,
+    })
+}
+
+/// Load the pinned home DS for `user_did` in a local direct conversation's
+/// generation (or `current_generation` when `generation` is `None`).
+pub async fn pinned_direct_home_ds<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    conversation_id: Uuid,
+    generation: Option<i64>,
+    user_did: &str,
+) -> Result<Option<String>, FederationError> {
+    let Some((low, high, pinned)) =
+        load_pinned_generation_pair_routing(executor, conversation_id, generation).await?
+    else {
+        return Ok(None);
+    };
+    Ok(pinned.home_for(&low, &high, user_did).map(str::to_owned))
+}
+
+/// Load pinned pair routing from `chat.direct_request_attempts` for `request_id`.
+pub async fn load_pinned_attempt_pair_routing<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    request_id: Uuid,
+    actor_did: &str,
+    recipient_did: &str,
+) -> Result<Option<PinnedAttemptPairRouting>, FederationError> {
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT pair_coordinator_did, sender_home_ds, recipient_home_ds \
+           FROM chat.direct_request_attempts \
+          WHERE request_id = $1 AND actor_did = $2 AND recipient_did = $3",
+    )
+    .bind(request_id)
+    .bind(actor_did)
+    .bind(recipient_did)
+    .fetch_optional(executor)
+    .await
+    .map_err(|e| FederationError::Storage(e.to_string()))?;
+
+    Ok(match row {
+        Some((Some(coordinator_did), Some(sender_home_ds), Some(recipient_home_ds))) => {
+            Some(PinnedAttemptPairRouting {
+                coordinator_did,
+                sender_home_ds,
+                recipient_home_ds,
+            })
+        }
+        _ => None,
+    })
+}
+
+/// Resolve a [`CanonicalPairCoordinator`] directly from pinned DS DIDs without
+/// consulting live `blue.catbird.chat.declaration/self` records or recomputing `min()`.
+pub async fn resolve_pinned_pair_coordinator(
+    pool: &DbPool,
+    coordinator_did: &str,
+    sender_home_did: &str,
+    recipient_home_did: &str,
+) -> Result<CanonicalPairCoordinator, FederationError> {
+    let resolver = pair_resolver(pool);
+    let coord_did = canonical_did(coordinator_did).to_owned();
+    let sender_did = canonical_did(sender_home_did).to_owned();
+    let recipient_did = canonical_did(recipient_home_did).to_owned();
+
+    let sender_home = resolve_recorded_coordinator(pool, &sender_did).await?;
+    let recipient_home = if recipient_did == sender_did {
+        sender_home.clone()
+    } else {
+        resolve_recorded_coordinator(pool, &recipient_did).await?
+    };
+
+    let is_coordinator = resolver.is_self(&coord_did);
+    let is_sender_home = resolver.is_self(&sender_home.did);
+    let is_recipient_home = resolver.is_self(&recipient_home.did);
+
+    Ok(CanonicalPairCoordinator {
+        sender_home,
+        recipient_home,
+        coordinator_did: coord_did,
+        is_coordinator,
+        is_sender_home,
+        is_recipient_home,
+    })
+}
+
 /// Resolve the deterministic pair coordinator for a sender and recipient pair.
 pub async fn resolve_pair_coordinator(
     pool: &DbPool,
@@ -1279,20 +1527,48 @@ pub async fn local_reserve_recipient_bootstrap(
     requester_ds: &str,
     input: &ReserveRecipientBootstrapInput,
 ) -> Result<Vec<RemoteDeviceBootstrap>, FederationError> {
-    let coord = resolve_pair_coordinator(pool, &input.sender_did, &input.recipient_did).await?;
-    if !coord.is_recipient_home {
-        return Err(FederationError::Forbidden(
-            "Local node is not recipient home DS".into(),
-        ));
-    }
-    if canonical_did(&coord.coordinator_did) != canonical_did(requester_ds) {
-        return Err(FederationError::AuthFailed {
-            reason: format!(
-                "Requester {requester_ds} is not resolved coordinator {}",
-                coord.coordinator_did
-            ),
-        });
-    }
+    // If this request already has a lease pinned on this recipient home, honor
+    // the pinned coordinator on idempotent replay instead of recomputing `min()`
+    // from live declarations. Fresh genesis reservations compute `min()`.
+    let existing_lease_coord: Option<String> = sqlx::query_scalar(
+        "SELECT coordinator_did FROM chat.direct_request_remote_leases \
+          WHERE request_id = $1 AND sender_did = $2 AND recipient_did = $3 LIMIT 1",
+    )
+    .bind(input.request_id)
+    .bind(&input.sender_did)
+    .bind(&input.recipient_did)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| FederationError::Storage(e.to_string()))?;
+
+    let (coordinator_did, coordinator_endpoint) = if let Some(pinned_coord) = existing_lease_coord {
+        if canonical_did(&pinned_coord) != canonical_did(requester_ds) {
+            return Err(FederationError::AuthFailed {
+                reason: format!(
+                    "Requester {requester_ds} is not pinned lease coordinator {pinned_coord}"
+                ),
+            });
+        }
+        let ep = resolve_recorded_coordinator(pool, &pinned_coord).await?;
+        (canonical_did(&pinned_coord).to_owned(), ep.endpoint)
+    } else {
+        let coord = resolve_pair_coordinator(pool, &input.sender_did, &input.recipient_did).await?;
+        if !coord.is_recipient_home {
+            return Err(FederationError::Forbidden(
+                "Local node is not recipient home DS".into(),
+            ));
+        }
+        if canonical_did(&coord.coordinator_did) != canonical_did(requester_ds) {
+            return Err(FederationError::AuthFailed {
+                reason: format!(
+                    "Requester {requester_ds} is not resolved coordinator {}",
+                    coord.coordinator_did
+                ),
+            });
+        }
+        let endpoint = coord.coordinator_endpoint().to_owned();
+        (coord.coordinator_did, endpoint)
+    };
 
     // C33-LEASE-003: Require and independently verify actor signed prepare
     let signed_prep = input.signed_prepare.as_ref().ok_or_else(|| {
@@ -1440,7 +1716,7 @@ pub async fn local_reserve_recipient_bootstrap(
     if let Some((stored_coord, stored_sender, stored_sender_dev, stored_digest)) =
         existing_lease_meta
     {
-        if canonical_did(&stored_coord) != canonical_did(&coord.coordinator_did)
+        if canonical_did(&stored_coord) != canonical_did(&coordinator_did)
             || canonical_did(&stored_sender) != canonical_did(&input.sender_did)
             || (sender_device_id_opt.is_some()
                 && stored_sender_dev.is_some()
@@ -1579,11 +1855,11 @@ pub async fn local_reserve_recipient_bootstrap(
     .map_err(|e| FederationError::Storage(e.to_string()))?;
 
     for (exp_req_id, exp_coord_did, exp_dev_id) in expired_candidates {
-        if canonical_did(&exp_coord_did) == canonical_did(&coord.coordinator_did) {
+        if canonical_did(&exp_coord_did) == canonical_did(&coordinator_did) {
             if let Some(actor_device_id) = exp_dev_id {
                 if let Ok(outcome) = relay_get_outcome(
-                    coord.coordinator_endpoint(),
-                    &coord.coordinator_did,
+                    &coordinator_endpoint,
+                    &coordinator_did,
                     exp_req_id,
                     actor_device_id,
                 )
@@ -1621,7 +1897,7 @@ pub async fn local_reserve_recipient_bootstrap(
     let peer_unresolved: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM chat.direct_request_remote_leases WHERE coordinator_did = $1 AND status IN ('active', 'expired')"
     )
-    .bind(&coord.coordinator_did)
+    .bind(&coordinator_did)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| FederationError::Storage(e.to_string()))?;
@@ -1780,7 +2056,7 @@ pub async fn local_reserve_recipient_bootstrap(
             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', $10, $11)"
         )
         .bind(input.request_id)
-        .bind(&coord.coordinator_did)
+        .bind(&coordinator_did)
         .bind(&input.sender_did)
         .bind(&input.recipient_did)
         .bind(&key_package_ref)
@@ -1962,23 +2238,54 @@ pub async fn ingest_remote_direct_request_delivery(
         ));
     }
 
-    let coord = resolve_pair_coordinator(pool, actor_did, recipient_did).await?;
+    // Honor the coordinator pinned by the remote lease (or transport inbox on replay)
+    // instead of recomputing `min()` from live declarations mid-introduction.
+    let existing_pinned_coord: Option<String> = sqlx::query_scalar(
+        "SELECT coordinator_did FROM chat.direct_request_remote_leases \
+          WHERE request_id = $1 AND sender_did = $2 AND recipient_did = $3 \
+         UNION ALL \
+         SELECT coordinator_did FROM chat.direct_request_transport_inbox \
+          WHERE request_id = $1 AND sender_did = $2 AND recipient_did = $3 \
+         LIMIT 1",
+    )
+    .bind(input.request_id)
+    .bind(actor_did)
+    .bind(recipient_did)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| FederationError::Storage(e.to_string()))?;
 
-    if !coord.is_recipient_home {
-        return Err(FederationError::Forbidden(
-            "Local node is not recipient home DS".into(),
-        ));
-    }
-    if canonical_did(&coord.coordinator_did) != canonical_did(requester_ds)
-        || canonical_did(&input.coordinator_did) != canonical_did(requester_ds)
-    {
-        return Err(FederationError::AuthFailed {
-            reason: format!(
-                "Requester {requester_ds} is not resolved coordinator {}",
-                coord.coordinator_did
-            ),
-        });
-    }
+    let coordinator_did = if let Some(pinned_coord) = existing_pinned_coord {
+        if canonical_did(&pinned_coord) != canonical_did(requester_ds)
+            || canonical_did(&input.coordinator_did) != canonical_did(requester_ds)
+        {
+            return Err(FederationError::AuthFailed {
+                reason: format!(
+                    "Requester {requester_ds} is not pinned coordinator {pinned_coord}"
+                ),
+            });
+        }
+        canonical_did(&pinned_coord).to_owned()
+    } else {
+        let coord = resolve_pair_coordinator(pool, actor_did, recipient_did).await?;
+
+        if !coord.is_recipient_home {
+            return Err(FederationError::Forbidden(
+                "Local node is not recipient home DS".into(),
+            ));
+        }
+        if canonical_did(&coord.coordinator_did) != canonical_did(requester_ds)
+            || canonical_did(&input.coordinator_did) != canonical_did(requester_ds)
+        {
+            return Err(FederationError::AuthFailed {
+                reason: format!(
+                    "Requester {requester_ds} is not resolved coordinator {}",
+                    coord.coordinator_did
+                ),
+            });
+        }
+        coord.coordinator_did
+    };
 
     let now = crate::sim_hooks::current_utc();
 
@@ -2063,11 +2370,10 @@ pub async fn ingest_remote_direct_request_delivery(
         .ok_or_else(|| {
             FederationError::InvalidRequest("missing authorityDid in publication receipt".into())
         })?;
-    if canonical_did(receipt_authority_did) != canonical_did(&coord.coordinator_did) {
+    if canonical_did(receipt_authority_did) != canonical_did(&coordinator_did) {
         return Err(FederationError::AuthFailed {
             reason: format!(
-                "receipt authorityDid {receipt_authority_did} does not match coordinator {}",
-                coord.coordinator_did
+                "receipt authorityDid {receipt_authority_did} does not match coordinator {coordinator_did}"
             ),
         });
     }
@@ -2102,7 +2408,7 @@ pub async fn ingest_remote_direct_request_delivery(
         .and_then(|kid| kid.as_str())
         .ok_or(FederationError::InvalidProof)?;
     let i13_public_key = resolver
-        .resolve_i13_receipt_key(&coord.coordinator_did, i13_key_id)
+        .resolve_i13_receipt_key(&coordinator_did, i13_key_id)
         .await?;
 
     // 3. Verify actor signature: live PDS or commit-time proof (M-F04: HTTP before tx).
@@ -2176,7 +2482,7 @@ pub async fn ingest_remote_direct_request_delivery(
         &verified_pub,
         &input.entry,
         &verified_receipt,
-        &coord.coordinator_did,
+        &coordinator_did,
         &i13_public_key,
     )
     .map_err(|_| FederationError::InvalidProof)?;
@@ -2333,7 +2639,7 @@ pub async fn ingest_remote_direct_request_delivery(
     .bind(now)
     .bind(input.request_id)
     .bind(recipient_did)
-    .bind(&coord.coordinator_did)
+    .bind(&coordinator_did)
     .fetch_all(&mut *tx)
     .await
     .map_err(|e| FederationError::Storage(e.to_string()))?;
@@ -2413,7 +2719,7 @@ pub async fn ingest_remote_direct_request_delivery(
         .bind(input.request_id)
         .bind(input.conversation_id)
         .bind(input.first_message_id)
-        .bind(&coord.coordinator_did)
+        .bind(&coordinator_did)
         .bind(actor_did)
         .bind(sender_device_id)
         .bind(rec_did)
@@ -3084,7 +3390,19 @@ pub async fn coordinator_prepare_direct_request(
     let request_id = Uuid::parse_str(request_id_str)
         .map_err(|_| FederationError::InvalidRequest("invalid requestId".into()))?;
 
-    let coord = resolve_pair_coordinator(pool, actor_did, recipient_did).await?;
+    let coord = if let Some(pinned) =
+        load_pinned_attempt_pair_routing(pool, request_id, actor_did, recipient_did).await?
+    {
+        resolve_pinned_pair_coordinator(
+            pool,
+            &pinned.coordinator_did,
+            &pinned.sender_home_ds,
+            &pinned.recipient_home_ds,
+        )
+        .await?
+    } else {
+        resolve_pair_coordinator(pool, actor_did, recipient_did).await?
+    };
     if !coord.is_coordinator {
         return Err(FederationError::Forbidden(
             "Local node is not coordinator".into(),
@@ -3098,6 +3416,7 @@ pub async fn coordinator_prepare_direct_request(
             ),
         });
     }
+    let attempt_pair_routing = PinnedAttemptPairRouting::from_canonical_pair(&coord);
 
     let now = TrustedRequestInstant::capture()
         .map_err(|_| FederationError::Invariant("trusted instant".into()))?
@@ -3428,7 +3747,7 @@ pub async fn coordinator_prepare_direct_request(
     }
 
     let result =
-        match crate::chat_protocol::repository::direct_request_preparation::prepare_direct_request(
+        match crate::chat_protocol::repository::direct_request_preparation::prepare_direct_request_with_pair_routing(
             &mut tx,
             &principal,
             &signed_bytes,
@@ -3436,6 +3755,7 @@ pub async fn coordinator_prepare_direct_request(
             runtime.relationship_authority().as_ref(),
             now,
             None,
+            Some(&attempt_pair_routing),
         )
         .await
         {
@@ -3517,7 +3837,25 @@ pub async fn coordinator_publish_direct_request(
         .as_str()
         .ok_or_else(|| FederationError::InvalidRequest("missing recipientDid".into()))?;
 
-    let coord = resolve_pair_coordinator(pool, actor_did, recipient_did).await?;
+    let request_id_for_lookup = signed_req["body"]["requestId"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let coord = if let Some(pinned) = match request_id_for_lookup {
+        Some(req_id) => {
+            load_pinned_attempt_pair_routing(pool, req_id, actor_did, recipient_did).await?
+        }
+        None => None,
+    } {
+        resolve_pinned_pair_coordinator(
+            pool,
+            &pinned.coordinator_did,
+            &pinned.sender_home_ds,
+            &pinned.recipient_home_ds,
+        )
+        .await?
+    } else {
+        resolve_pair_coordinator(pool, actor_did, recipient_did).await?
+    };
     if !coord.is_coordinator {
         return Err(FederationError::Forbidden(
             "Local node is not coordinator".into(),
@@ -3531,6 +3869,8 @@ pub async fn coordinator_publish_direct_request(
             ),
         });
     }
+    let generation_pair_routing =
+        PinnedPairRouting::from_canonical_pair(actor_did, recipient_did, &coord);
 
     let signer = runtime
         .request_receipt_signer()
@@ -3680,12 +4020,13 @@ pub async fn coordinator_publish_direct_request(
     let receipt_bytes = match prepared {
         crate::chat_protocol::repository::direct_request_publication::PublicationPreparation::Terminal(bytes) => bytes,
         crate::chat_protocol::repository::direct_request_publication::PublicationPreparation::Ready(ready) => {
-            crate::chat_protocol::repository::direct_request_publication::execute_publication(
+            crate::chat_protocol::repository::direct_request_publication::execute_publication_with_pair_routing(
                 &mut tx,
                 *ready,
                 signer,
                 runtime.i13_receipt_signer(),
                 runtime.relationship_authority().as_ref(),
+                Some(&generation_pair_routing),
             )
             .await
             .map_err(|e| FederationError::RemoteError {
@@ -3861,7 +4202,38 @@ pub async fn coordinator_accept_direct_request(
         )));
     }
 
-    let coord = resolve_pair_coordinator(pool, &sender_did, &expected_recipient_did).await?;
+    let coord = if let Some((low, high, pinned)) =
+        load_pinned_generation_pair_routing(pool, conversation_id, None).await?
+    {
+        let sender_home_did = pinned
+            .home_for(&low, &high, &sender_did)
+            .ok_or_else(|| FederationError::Forbidden("sender does not belong to pair".into()))?;
+        let recipient_home_did = pinned
+            .home_for(&low, &high, &expected_recipient_did)
+            .ok_or_else(|| {
+                FederationError::Forbidden("recipient does not belong to pair".into())
+            })?;
+        resolve_pinned_pair_coordinator(
+            pool,
+            &pinned.coordinator_did,
+            sender_home_did,
+            recipient_home_did,
+        )
+        .await?
+    } else if let Some(pinned) =
+        load_pinned_attempt_pair_routing(pool, request_id, &sender_did, &expected_recipient_did)
+            .await?
+    {
+        resolve_pinned_pair_coordinator(
+            pool,
+            &pinned.coordinator_did,
+            &pinned.sender_home_ds,
+            &pinned.recipient_home_ds,
+        )
+        .await?
+    } else {
+        resolve_pair_coordinator(pool, &sender_did, &expected_recipient_did).await?
+    };
     if !coord.is_coordinator {
         return Err(FederationError::Forbidden(
             "Local node is not coordinator".into(),
@@ -4087,33 +4459,64 @@ pub async fn coordinator_handle_message(
         peer.unwrap_or_default()
     };
 
-    // 3. Authenticate that requester_ds is the authoritative home DS of actor_did.
-    // A peer deleted here is owed nothing and its declaration is typically gone:
-    // sequencing the pair's conversation is then this DS's evidence that it
-    // coordinates the pair, and only the actor's declared home is resolved.
-    let coord = if account_deleted_in(pool, conversation_id, &peer_did)
+    // 3. Authenticate that requester_ds is the authoritative home DS of actor_did
+    //    using the generation's immutably pinned pair routing when present.
+    //    Only legacy generations without pinned columns fall back to live declarations.
+    let prior_generation = message
+        .pointer("/body/prior/generation")
+        .and_then(Value::as_i64);
+    let peer_deleted_before_tx = account_deleted_in(pool, conversation_id, &peer_did)
         .await
-        .map_err(|e| FederationError::Storage(e.to_string()))?
-    {
-        None
-    } else {
-        let coord = resolve_pair_coordinator(pool, actor_did, &peer_did).await?;
-        if !coord.is_coordinator {
-            return Err(FederationError::Forbidden(
-                "Local node is not coordinator".into(),
-            ));
-        }
-        Some(coord)
-    };
-    let sender_home = match &coord {
-        Some(coord) => coord.sender_home.did.clone(),
-        None => {
-            pair_resolver(pool)
+        .map_err(|e| FederationError::Storage(e.to_string()))?;
+    let pinned_routing =
+        load_pinned_generation_pair_routing(pool, conversation_id, prior_generation).await?;
+    let (sender_home, resolved_peer_home): (String, Option<DsEndpoint>) =
+        if let Some((low, high, pinned)) = pinned_routing {
+            let resolver = pair_resolver(pool);
+            if !resolver.is_self(&pinned.coordinator_did) {
+                return Err(FederationError::Forbidden(
+                    "Local node is not coordinator".into(),
+                ));
+            }
+            let actor_home = pinned
+                .home_for(&low, &high, actor_did)
+                .ok_or_else(|| {
+                    FederationError::Forbidden(
+                        "actor does not belong to direct conversation".into(),
+                    )
+                })?
+                .to_owned();
+            let peer_home =
+                if peer_deleted_before_tx || !distinct_nonempty_peer(&peer_did, actor_did) {
+                    None
+                } else if let Some(peer_home_did) = pinned.home_for(&low, &high, &peer_did) {
+                    if resolver.is_self(peer_home_did) {
+                        None
+                    } else {
+                        Some(resolve_recorded_coordinator(pool, peer_home_did).await?)
+                    }
+                } else {
+                    None
+                };
+            (actor_home, peer_home)
+        } else if peer_deleted_before_tx {
+            // A peer deleted here is owed nothing and its declaration is typically gone:
+            // sequencing the pair's conversation is then this DS's evidence that it
+            // coordinates the pair, and only the actor's declared home is resolved.
+            let actor_home = pair_resolver(pool)
                 .resolve_authoritative_ds(actor_did)
                 .await?
-                .did
-        }
-    };
+                .did;
+            (actor_home, None)
+        } else {
+            let coord = resolve_pair_coordinator(pool, actor_did, &peer_did).await?;
+            if !coord.is_coordinator {
+                return Err(FederationError::Forbidden(
+                    "Local node is not coordinator".into(),
+                ));
+            }
+            (coord.sender_home.did, Some(coord.recipient_home))
+        };
     if canonical_did(&sender_home) != canonical_did(requester_ds) {
         return Err(FederationError::AuthFailed {
             reason: format!(
@@ -4271,9 +4674,8 @@ pub async fn coordinator_handle_message(
         false
     };
     let self_did = crate::identity::service_did();
-    let peer_home = coord
+    let peer_home = resolved_peer_home
         .as_ref()
-        .map(|coord| &coord.recipient_home)
         .filter(|home| deliver_to_peer && canonical_did(&home.did) != canonical_did(&self_did));
     let existing_send: Option<(String, Option<i64>, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
         "SELECT status, accepted_entry_seq, request_digest, outcome_bytes \
@@ -4878,41 +5280,81 @@ pub async fn coordinator_get_outcome(
             return Err(FederationError::NotFound("attempt not found".into()));
         }
     };
-    let coord = resolve_pair_coordinator(pool, &actor_did, &recipient_did).await;
-    let authorized = match &coord {
-        Ok(c) => {
-            canonical_did(&c.sender_home.did) == canonical_did(requester_ds)
-                || canonical_did(&c.recipient_home.did) == canonical_did(requester_ds)
-                || canonical_did(&c.coordinator_did) == canonical_did(requester_ds)
-        }
-        Err(_) => false,
-    };
-    if !authorized {
-        let http = super::resolver::build_resolver_http_client();
-        let resolver = DsResolver::with_default_endpoint(
-            pool.clone(),
-            http,
-            crate::identity::service_did(),
-            crate::identity::self_endpoint(),
-            std::env::var("DEFAULT_DS_ENDPOINT").ok(),
-            3600,
-        );
-        // Either party's declared home may read it. A home that could not be
-        // resolved now, or this database, decided nothing: that failure is the
-        // answer, never an authentication refusal.
-        let mut home_matches = false;
-        let mut undecided = None;
-        for did in [&actor_did, &recipient_did] {
-            match resolver.resolve_authoritative_ds(did).await {
-                Ok(home) => home_matches |= canonical_did(&home.did) == canonical_did(requester_ds),
-                Err(error) if error.is_retryable() => undecided = Some(error),
-                Err(_) => {}
+    let pinned_outcome_homes: Option<(String, String, String)> = {
+        let from_attempt =
+            load_pinned_attempt_pair_routing(pool, request_id, &actor_did, &recipient_did).await?;
+        if let Some(p) = from_attempt {
+            Some((p.coordinator_did, p.sender_home_ds, p.recipient_home_ds))
+        } else {
+            let from_gen: Option<(Option<String>, Option<String>, Option<String>)> =
+                sqlx::query_as(
+                    "SELECT g.pair_coordinator_did, g.direct_low_home_ds, g.direct_high_home_ds \
+                       FROM chat.direct_request_publications p \
+                       JOIN chat.generations g \
+                         ON g.conversation_id = p.conversation_id AND g.generation = p.generation \
+                      WHERE p.request_id = $1",
+                )
+                .bind(request_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| FederationError::Storage(e.to_string()))?;
+            match from_gen {
+                Some((Some(c), Some(l), Some(h))) => Some((c, l, h)),
+                _ => None,
             }
         }
-        if !home_matches {
-            return Err(undecided.unwrap_or_else(|| FederationError::AuthFailed {
-                reason: format!("Requester {requester_ds} is not authorized for outcome of request {request_id}"),
-            }));
+    };
+    if let Some((coord_did, home_a, home_b)) = pinned_outcome_homes {
+        let req_canon = canonical_did(requester_ds);
+        if req_canon != canonical_did(&coord_did)
+            && req_canon != canonical_did(&home_a)
+            && req_canon != canonical_did(&home_b)
+        {
+            return Err(FederationError::AuthFailed {
+                reason: format!(
+                    "Requester {requester_ds} is not authorized for outcome of request {request_id}"
+                ),
+            });
+        }
+    } else {
+        let coord = resolve_pair_coordinator(pool, &actor_did, &recipient_did).await;
+        let authorized = match &coord {
+            Ok(c) => {
+                canonical_did(&c.sender_home.did) == canonical_did(requester_ds)
+                    || canonical_did(&c.recipient_home.did) == canonical_did(requester_ds)
+                    || canonical_did(&c.coordinator_did) == canonical_did(requester_ds)
+            }
+            Err(_) => false,
+        };
+        if !authorized {
+            let http = super::resolver::build_resolver_http_client();
+            let resolver = DsResolver::with_default_endpoint(
+                pool.clone(),
+                http,
+                crate::identity::service_did(),
+                crate::identity::self_endpoint(),
+                std::env::var("DEFAULT_DS_ENDPOINT").ok(),
+                3600,
+            );
+            // Either party's declared home may read it. A home that could not be
+            // resolved now, or this database, decided nothing: that failure is the
+            // answer, never an authentication refusal.
+            let mut home_matches = false;
+            let mut undecided = None;
+            for did in [&actor_did, &recipient_did] {
+                match resolver.resolve_authoritative_ds(did).await {
+                    Ok(home) => {
+                        home_matches |= canonical_did(&home.did) == canonical_did(requester_ds)
+                    }
+                    Err(error) if error.is_retryable() => undecided = Some(error),
+                    Err(_) => {}
+                }
+            }
+            if !home_matches {
+                return Err(undecided.unwrap_or_else(|| FederationError::AuthFailed {
+                    reason: format!("Requester {requester_ds} is not authorized for outcome of request {request_id}"),
+                }));
+            }
         }
     }
 
@@ -5058,6 +5500,48 @@ mod tests {
             "did:plc:alice",
             true
         ));
+    }
+
+    #[test]
+    fn pinned_pair_routing_orders_low_high_and_resolves_peer_homes_deterministically() {
+        let alice = "did:plc:alice";
+        let bob = "did:plc:bob";
+        let ds_a = "did:web:a.ds.example.com#atproto_mls";
+        let ds_b = "did:web:b.ds.example.com";
+
+        // Regardless of sender/recipient argument order, direct_low_home_ds belongs to
+        // min(alice, bob) == alice and direct_high_home_ds belongs to bob.
+        let forward = PinnedPairRouting::from_pair_homes(alice, ds_b, bob, ds_a, ds_a);
+        let reverse = PinnedPairRouting::from_pair_homes(bob, ds_a, alice, ds_b, ds_a);
+        assert_eq!(forward, reverse);
+        assert_eq!(forward.coordinator_did, "did:web:a.ds.example.com");
+        assert_eq!(forward.direct_low_home_ds, "did:web:b.ds.example.com");
+        assert_eq!(forward.direct_high_home_ds, "did:web:a.ds.example.com");
+
+        assert_eq!(
+            forward.home_for(alice, bob, alice),
+            Some("did:web:b.ds.example.com")
+        );
+        assert_eq!(
+            forward.home_for(alice, bob, bob),
+            Some("did:web:a.ds.example.com")
+        );
+        assert_eq!(forward.home_for(alice, bob, "did:plc:carol"), None);
+        assert_eq!(
+            forward.peer_home_for(alice, bob, alice),
+            Some("did:web:a.ds.example.com")
+        );
+        assert_eq!(
+            forward.peer_home_for(alice, bob, bob),
+            Some("did:web:b.ds.example.com")
+        );
+
+        let attempt = PinnedAttemptPairRouting {
+            coordinator_did: "did:web:a.ds.example.com".to_owned(),
+            sender_home_ds: "did:web:b.ds.example.com".to_owned(),
+            recipient_home_ds: "did:web:a.ds.example.com".to_owned(),
+        };
+        assert_eq!(attempt.to_generation_routing(alice, bob), forward);
     }
 }
 

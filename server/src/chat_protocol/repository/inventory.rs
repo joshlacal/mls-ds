@@ -2951,6 +2951,7 @@ fn read_facade_device_view(
         signature_public_key: Bytes(Vec::from(view.signing_public_key.clone())),
         status: catbird_server::atproto_conv::open_enum(view.wire_status()),
         updated_at: crate::atproto_conv::chrono_to_datetime(view.updated_at),
+        verification_tier: catbird_server::atproto_conv::open_enum(view.verification_tier.as_str()),
         extra_data: None,
     }
 }
@@ -2978,6 +2979,9 @@ fn read_facade_addressable_device(
         device_id: String::from(view.device_id.to_string()),
         key_id: String::from(view.key_id.as_str()),
         user_did,
+        verification_tier: Some(catbird_server::atproto_conv::open_enum(
+            view.verification_tier.as_str(),
+        )),
         extra_data: None,
     })
 }

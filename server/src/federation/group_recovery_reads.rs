@@ -44,13 +44,26 @@ async fn window(State(state): State<GroupRelayState>, headers: HeaderMap, body: 
             )
         }
     };
-    match resolver(&state.pool)
-        .resolve_authoritative_ds(&request.actor_did)
-        .await
+    let actor_home_did = match crate::federation::canonical_relay::pinned_direct_home_ds(
+        &state.pool,
+        request.conversation_id,
+        None,
+        &request.actor_did,
+    )
+    .await
     {
-        Ok(home) if crate::identity::dids_equivalent(&home.did, &caller) => {}
-        Ok(_) => return RelayFailure::denied("caller is not the actor's home").into_response(),
+        Ok(Some(pinned_home)) => pinned_home,
+        Ok(None) => match resolver(&state.pool)
+            .resolve_authoritative_ds(&request.actor_did)
+            .await
+        {
+            Ok(home) => home.did,
+            Err(error) => return RelayFailure::federation(error).into_response(),
+        },
         Err(error) => return RelayFailure::federation(error).into_response(),
+    };
+    if !crate::identity::dids_equivalent(&actor_home_did, &caller) {
+        return RelayFailure::denied("caller is not the actor's home").into_response();
     }
     let post_erasure = match request.post_erasure {
         Some(page) => {

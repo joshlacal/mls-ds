@@ -1493,6 +1493,7 @@ fn extract_qualified_table(lower_trimmed: &str, prefix: &str) -> Option<String> 
         .collect();
     if token.starts_with("chat.")
         || token.starts_with("labyrinth.")
+        || token.starts_with("partridge.")
         || token.starts_with("federation.")
     {
         Some(token)
@@ -1629,7 +1630,7 @@ pub async fn audit_live_catalog_timestamp_defaults(
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(
         "SELECT table_schema, table_name, column_name, column_default \
            FROM information_schema.columns \
-          WHERE table_schema IN ('chat', 'labyrinth', 'federation') \
+          WHERE table_schema IN ('chat', 'labyrinth', 'partridge', 'federation') \
             AND column_default IS NOT NULL \
           ORDER BY table_schema ASC, table_name ASC, ordinal_position ASC",
     )

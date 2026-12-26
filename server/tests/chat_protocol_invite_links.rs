@@ -5,6 +5,9 @@
 //! `D1` cross-home S2S federation relay.
 
 mod common;
+#[cfg(feature = "sim")]
+#[path = "invite_links/remote_sequencer.rs"]
+mod remote_sequencer;
 
 use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 
@@ -2495,6 +2498,17 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
                 let held_revocation = Arc::clone(&held_revocation);
                 let revocation_attempted = Arc::clone(&revocation_attempted);
                 Box::pin(async move {
+                    if request.url.path() == catbird_server::identity::DID_WEB_WELL_KNOWN_PATH {
+                        let host = request.url.host_str().unwrap_or_default();
+                        let document = remote_sequencer::sequencer_did_document(
+                            &format!("did:web:{host}"),
+                            host,
+                        );
+                        return ::http::Response::builder()
+                            .status(StatusCode::OK)
+                            .body(serde_json::to_vec(&document).unwrap())
+                            .map_err(|error| error.to_string());
+                    }
                     if request.url.path().ends_with("deliverJoinRequestEvent") {
                         let held_request_id = *held_revocation.lock().unwrap();
                         if held_request_id.is_some_and(|id| {

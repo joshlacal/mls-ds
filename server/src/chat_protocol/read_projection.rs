@@ -2262,7 +2262,20 @@ pub(crate) fn retained_signed_leaf_recovery_request(
     // The generated closed union validates the exact $type and removes it before
     // decoding its member. Any remaining extension field is unexpected.
     let chat_dto::SignedLeafRecoveryRequestBody::LeafRecoveryRequestBody(body) = &signed.body;
-    if signed.extra_data.is_some() || body.extra_data.is_some() || body.prior.extra_data.is_some() {
+    let proof_has_extra = match &body.admission_proof {
+        Some(chat_dto::LeafRecoveryRequestBodyAdmissionProof::SiblingLeafApproval(p)) => {
+            p.extra_data.is_some()
+        }
+        Some(chat_dto::LeafRecoveryRequestBodyAdmissionProof::RecoveryChainProof(p)) => {
+            p.extra_data.is_some()
+        }
+        None => false,
+    };
+    if signed.extra_data.is_some()
+        || body.extra_data.is_some()
+        || body.prior.extra_data.is_some()
+        || proof_has_extra
+    {
         return Err(not_canonical());
     }
     // The retained bound coordinate carries the conversation's current
@@ -2595,7 +2608,7 @@ pub(crate) fn conversation_state_view(
                         })
                     },
                 ),
-                labyrinth_head: None,
+                partridge_head: None,
                 extra_data: None,
             })
             .collect(),
@@ -2685,7 +2698,19 @@ pub(crate) fn welcome_view(
 pub(crate) fn leaf_recovery_view(
     source: &RetainedLeafRecoveryProjectionSource,
 ) -> Result<chat_dto::LeafRecoveryView, ProjectionError> {
+    let admission_proof = source.signed_request.as_ref().and_then(|signed| {
+        let chat_dto::SignedLeafRecoveryRequestBody::LeafRecoveryRequestBody(body) = &signed.body;
+        body.admission_proof.as_ref().map(|proof| match proof {
+            chat_dto::LeafRecoveryRequestBodyAdmissionProof::SiblingLeafApproval(inner) => {
+                chat_dto::LeafRecoveryViewAdmissionProof::SiblingLeafApproval(inner.clone())
+            }
+            chat_dto::LeafRecoveryRequestBodyAdmissionProof::RecoveryChainProof(inner) => {
+                chat_dto::LeafRecoveryViewAdmissionProof::RecoveryChainProof(inner.clone())
+            }
+        })
+    });
     Ok(chat_dto::LeafRecoveryView {
+        admission_proof,
         bound_coordinate: conversation_coordinates_dto(&source.bound_coordinate),
         bound_generation: source.bound_generation,
         conversation_id: source.conversation_id.clone(),

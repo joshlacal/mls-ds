@@ -12,7 +12,7 @@
 //!    - Enforces DNS-pinned SSRF guard (`400 InvalidTargetEndpoint` on `169.254.169.254` / `10.0.0.1`),
 //!    - Forwards `Authorization: Atproto-Space-Credential ...`, `Atproto-Space-Audience`,
 //!      `Atproto-Space-Want-Mac`, `Signature-Input`, and `Signature` untouched,
-//!    - Preserves upstream `Atproto-Space-Mac` and exposes `Access-Control-Expose-Headers: Atproto-Space-Mac`,
+//!    - Exposes Nov-12 Space read headers without retired Oct-29 `Atproto-Space-Mac`,
 //!    - Writes ZERO rows on the home `mls-ds`!
 
 mod common;
@@ -59,7 +59,7 @@ use uuid::Uuid;
 struct CapturedUpstreamRead {
     auth: Option<String>,
     audience: Option<String>,
-    want_mac: Option<String>,
+    accept_signature: Option<String>,
     sig_input: Option<String>,
     sig: Option<String>,
     query: Option<String>,
@@ -366,6 +366,7 @@ async fn d1_cross_server_group_relay_sequences_on_authority_and_fans_out_with_i1
         recipient_devices: vec![(fixture.recipient_did.clone(), fixture.recipient_device_id)],
         entry: relay_out.entry.clone(),
         close_authority: None,
+        migration_reset_request_entry: None,
     };
     let gap = deliver_group_entry_to_remote_home(
         &home_b_destination,

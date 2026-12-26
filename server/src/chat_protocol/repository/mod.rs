@@ -231,6 +231,9 @@ mod reset_repository_tests;
 #[cfg(test)]
 #[path = "reset/wedge_tests.rs"]
 mod reset_wedge_tests;
+#[cfg(all(test, feature = "test-support"))]
+#[path = "revocation/stale_state_tests.rs"]
+pub(crate) mod revocation_stale_state_tests;
 #[cfg(test)]
 mod rollback_tests;
 #[cfg(test)]

@@ -9,8 +9,8 @@ use sha2::{Digest, Sha256};
 
 const RECEIPT_DOMAIN_V2: &[u8] = b"catbird-mls-sequencer-receipt-v2\0";
 const RECEIPT_VERIFICATION_FRAGMENT: &str = "#mls-receipt-1";
-const ORIGINAL_SENDER_ARCHIVE_DOMAIN: &[u8] = b"catbird.labyrinth.original_sender_archive.v1\0";
-pub(crate) const WRITE_DOMAIN: &[u8] = b"CATBIRD-LABYRINTH-WRITE\0";
+const ORIGINAL_SENDER_ARCHIVE_DOMAIN_V2: &[u8] = b"catbird.labyrinth.original_sender_archive.v2\0";
+pub(crate) const WRITE_DOMAIN: &[u8] = b"CATBIRD-PARTRIDGE-WRITE\0";
 pub(crate) const WRITE_SKEW_SECONDS: i64 = 300;
 const FRAME_NONCE_LEN: usize = 32;
 const ARCHIVE_COMMITMENT_LEN: usize = 32;
@@ -46,19 +46,30 @@ pub fn compute_archive_commitment(
     mac.finalize().into_bytes().into()
 }
 
-pub fn original_sender_archive_transcript(
+/// Canonical v2 original-sender archive transcript binding `(sender_did, sender_device_id,
+/// sender_transport_public_key, thread_id, message_id, archive_commitment)`.
+pub fn original_sender_archive_transcript_v2(
+    sender_did: &str,
+    sender_device_id: &str,
+    sender_transport_public_key: &[u8; 32],
     thread_id: &str,
     message_id: &str,
-    archive_commitment: &[u8; ARCHIVE_COMMITMENT_LEN],
+    archive_commitment: &[u8; 32],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(
-        ORIGINAL_SENDER_ARCHIVE_DOMAIN.len()
-            + 8
+        ORIGINAL_SENDER_ARCHIVE_DOMAIN_V2.len()
+            + 4 * 4
+            + sender_did.len()
+            + sender_device_id.len()
+            + 32
             + thread_id.len()
             + message_id.len()
-            + ARCHIVE_COMMITMENT_LEN,
+            + archive_commitment.len(),
     );
-    out.extend_from_slice(ORIGINAL_SENDER_ARCHIVE_DOMAIN);
+    out.extend_from_slice(ORIGINAL_SENDER_ARCHIVE_DOMAIN_V2);
+    push_len_prefixed(&mut out, sender_did.as_bytes());
+    push_len_prefixed(&mut out, sender_device_id.as_bytes());
+    out.extend_from_slice(sender_transport_public_key);
     push_len_prefixed(&mut out, thread_id.as_bytes());
     push_len_prefixed(&mut out, message_id.as_bytes());
     out.extend_from_slice(archive_commitment);
@@ -605,7 +616,7 @@ impl TerminalCloseAuthority {
 const ACCOUNT_DELETED_ENTRY_TYPE: &str = "blue.catbird.chat.defs#accountDeletedEntry";
 
 /// The endpoint every `actorWrite` names: the deleting device's own `deleteAccountData`.
-pub const DELETE_ACCOUNT_DATA_NSID: &str = "blue.catbird.labyrinth.deleteAccountData";
+pub const DELETE_ACCOUNT_DATA_NSID: &str = "blue.catbird.partridge.deleteAccountData";
 /// Lexicon `accountDeletionActorWrite.writeBody` maximum length.
 pub const ACTOR_WRITE_BODY_MAX_BYTES: usize = 1024;
 /// Lexicon `accountDeletionActorWrite.payloadBytes` maximum length.
@@ -637,7 +648,7 @@ pub struct AccountDeletion {
 
 /// Lexicon `blue.catbird.chat.defs#accountDeletionActorWrite`: the deleting device's
 /// exact `labyrinthWriteBody` bytes and its Ed25519 signature over
-/// `CATBIRD-LABYRINTH-WRITE\0 || writeBody`.
+/// `CATBIRD-PARTRIDGE-WRITE\0 || writeBody`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountDeletionActorWrite {
@@ -778,7 +789,7 @@ impl AccountDeletionEvidence {
             write_body.resize(pad_to, b' ');
         }
         let signature = device_key
-            .sign(&[b"CATBIRD-LABYRINTH-WRITE\0".as_slice(), &write_body].concat())
+            .sign(&[b"CATBIRD-PARTRIDGE-WRITE\0".as_slice(), &write_body].concat())
             .to_bytes()
             .to_vec();
         Self {
@@ -1101,6 +1112,41 @@ pub(crate) fn control_receipt_coordinate<'a>(
     Ok(coordinate)
 }
 
+/// The scalar fields an I13 control receipt binds for a verified `entry`.
+pub fn control_receipt_input(
+    entry: &crate::chat_protocol::transcript::VerifiedControlEntry,
+) -> Result<I13ControlReceiptInput, String> {
+    let archive_commitment = if entry.kind()
+        == crate::chat_protocol::transcript::ControlEntryKind::InviteLinkRedemption
+    {
+        let next_cbor = match entry.server_fields().get("next") {
+            Some(crate::chat_protocol::transcript::CanonicalValueRef::Object(obj)) => {
+                obj.canonical_dag_cbor()
+            }
+            _ => {
+                return Err(
+                    "inviteLinkRedemptionEntry missing canonical serverFields.next".to_owned(),
+                )
+            }
+        };
+        crate::chat_protocol::invite_link::invite_redeem_archive_commitment(
+            entry.mutation().request_digest(),
+            &next_cbor,
+        )
+    } else {
+        *entry.mutation().request_digest()
+    };
+    I13ControlReceiptInput::from_fields(
+        entry.conversation_id().as_str(),
+        entry.entry_id().as_str(),
+        entry.seq(),
+        entry.received_at().as_str(),
+        entry.mutation().actor_did().as_str(),
+        entry.mutation().actor_device_id().as_str(),
+        archive_commitment,
+    )
+}
+
 /// Verify an I13 control receipt against the actor-signed mutation and its successor coordinate.
 pub fn verify_control_receipt(
     receipt: &Value,
@@ -1353,35 +1399,7 @@ impl I13ReceiptSigner {
         &self,
         entry: &crate::chat_protocol::transcript::VerifiedControlEntry,
     ) -> Result<I13ControlReceiptInput, String> {
-        let archive_commitment = if entry.kind()
-            == crate::chat_protocol::transcript::ControlEntryKind::InviteLinkRedemption
-        {
-            let next_cbor = match entry.server_fields().get("next") {
-                Some(crate::chat_protocol::transcript::CanonicalValueRef::Object(obj)) => {
-                    obj.canonical_dag_cbor()
-                }
-                _ => {
-                    return Err(
-                        "inviteLinkRedemptionEntry missing canonical serverFields.next".to_owned(),
-                    )
-                }
-            };
-            crate::chat_protocol::invite_link::invite_redeem_archive_commitment(
-                entry.mutation().request_digest(),
-                &next_cbor,
-            )
-        } else {
-            *entry.mutation().request_digest()
-        };
-        I13ControlReceiptInput::from_fields(
-            entry.conversation_id().as_str(),
-            entry.entry_id().as_str(),
-            entry.seq(),
-            entry.received_at().as_str(),
-            entry.mutation().actor_did().as_str(),
-            entry.mutation().actor_device_id().as_str(),
-            archive_commitment,
-        )
+        control_receipt_input(entry)
     }
 
     /// Sign one control entry from scalar coordinate fields so repository modules included by
@@ -2945,7 +2963,7 @@ mod tests {
         );
         let mut other_endpoint_body: Value =
             serde_json::from_slice(&other_endpoint.actor_write.write_body).unwrap();
-        other_endpoint_body["endpointNsid"] = json!("blue.catbird.labyrinth.purgeMailbox");
+        other_endpoint_body["endpointNsid"] = json!("blue.catbird.partridge.purgeMailbox");
         let other_endpoint_body = serde_json::to_vec(&other_endpoint_body).unwrap();
         for changed in [
             reshaped(&|e| e.actor_write.signature.truncate(63)),

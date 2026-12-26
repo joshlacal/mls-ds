@@ -1018,7 +1018,7 @@ pub async fn bootstrap_remote_mailbox_from_selector(
             elapsed_ms = started_at.elapsed().as_millis(),
             "remote prefix bootstrap applied"
         );
-        metrics::counter!("federation_remote_bootstrap_applied_total", 1);
+        metrics::counter!("federation_remote_bootstrap_applied_total").increment(1);
     }
     Ok(outcome)
 }

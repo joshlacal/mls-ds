@@ -723,6 +723,7 @@ pub(crate) struct NewResetRequest {
     pub(crate) prior_group_context_hash: Vec<u8>,
     pub(crate) prior_confirmation_tag: Vec<u8>,
     pub(crate) reason: ResetReason,
+    pub(crate) new_sequencer_did: Option<String>,
     pub(crate) signed_request_bytes: Vec<u8>,
     pub(crate) signing_transcript_bytes: Vec<u8>,
     pub(crate) request_digest: Vec<u8>,
@@ -743,10 +744,11 @@ pub(crate) async fn insert_reset_request(
             prior_state_version, prior_group_id, prior_epoch,
             prior_group_context_hash, prior_confirmation_tag, reason, status,
             signed_request_bytes, signing_transcript_bytes, request_digest,
-            signature, received_at, expires_at, terminal_transition_id, terminal_at
+            signature, received_at, expires_at, terminal_transition_id, terminal_at,
+            new_sequencer_did
         ) VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending',
-            $14, $15, $16, $17, $18, $19, NULL, NULL
+            $14, $15, $16, $17, $18, $19, NULL, NULL, $20
         )
         "#,
     )
@@ -769,6 +771,7 @@ pub(crate) async fn insert_reset_request(
     .bind(&request.signature)
     .bind(request.received_at)
     .bind(request.expires_at)
+    .bind(&request.new_sequencer_did)
     .execute(&mut **transaction)
     .await?;
     Ok(())
@@ -1148,6 +1151,31 @@ pub(crate) struct NewLeafRecoveryRequest {
     pub(crate) signature: Vec<u8>,
     pub(crate) requested_at: DateTime<Utc>,
     pub(crate) expires_at: DateTime<Utc>,
+    /// Optional serialized JSON object (`blue.catbird.chat.defs#siblingLeafApproval`
+    /// or `blue.catbird.chat.defs#recoveryChainProof`) extracted from the verified
+    /// signed `requestLeafRecovery` wrapper and stored in
+    /// `chat.leaf_recovery_requests.admission_proof` (JSONB).
+    pub(crate) admission_proof: Option<String>,
+}
+
+/// Extract the optional `body.admissionProof` JSON object from a verified
+/// signed `requestLeafRecovery` wrapper for storage in
+/// `chat.leaf_recovery_requests.admission_proof` (JSONB).
+pub(crate) fn extract_admission_proof_json(signed_request_bytes: &[u8]) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_slice(signed_request_bytes).ok()?;
+    let proof = parsed.get("body")?.get("admissionProof")?;
+    if !proof.is_object() {
+        return None;
+    }
+    let proof_type = proof.get("$type").and_then(serde_json::Value::as_str)?;
+    if matches!(
+        proof_type,
+        "blue.catbird.chat.defs#siblingLeafApproval" | "blue.catbird.chat.defs#recoveryChainProof"
+    ) {
+        serde_json::to_string(proof).ok()
+    } else {
+        None
+    }
 }
 
 pub(crate) async fn insert_leaf_recovery_request(
@@ -1172,12 +1200,12 @@ pub(crate) async fn insert_leaf_recovery_request(
                 terminal_transition_id, terminal_revocation_id,
                 terminal_signed_request_bytes, terminal_signing_transcript_bytes,
                 terminal_request_digest, terminal_signature, terminal_at,
-                invite_link_id, join_request_id
+                invite_link_id, join_request_id, admission_proof
             ) VALUES (
                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
                 $16, 'open', $17, $18, $19, $20, $21, $22,
                 NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-                $23, $24
+                $23, $24, $25::jsonb
             )
             "#,
         )
@@ -1205,6 +1233,7 @@ pub(crate) async fn insert_leaf_recovery_request(
         .bind(request.expires_at)
         .bind(invite_link_id)
         .bind(join_request_id)
+        .bind(&request.admission_proof)
         .execute(&mut **transaction)
         .await?;
         return Ok(());
@@ -1221,11 +1250,13 @@ pub(crate) async fn insert_leaf_recovery_request(
             signature, requested_at, expires_at, fulfilling_transition_id,
             terminal_transition_id, terminal_revocation_id,
             terminal_signed_request_bytes, terminal_signing_transcript_bytes,
-            terminal_request_digest, terminal_signature, terminal_at
+            terminal_request_digest, terminal_signature, terminal_at,
+            admission_proof
         ) VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
             $16, 'open', $17, $18, $19, $20, $21, $22,
-            NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+            NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+            $23::jsonb
         )
         "#,
     )
@@ -1251,6 +1282,7 @@ pub(crate) async fn insert_leaf_recovery_request(
     .bind(&request.signature)
     .bind(request.requested_at)
     .bind(request.expires_at)
+    .bind(&request.admission_proof)
     .execute(&mut **transaction)
     .await?;
     Ok(())
@@ -3079,6 +3111,210 @@ pub(crate) async fn cas_conversation_head(
     Ok(())
 }
 
+/// Atomic head + sequencer ownership CAS for P2-5a admin-signed `generation + 1`
+/// sequencer migration. Updates `(current_generation, current_state_version,
+/// next_entry_seq, is_remote, sequencer_ds, sequencer_term)` in a single
+/// `UPDATE` fenced by either exact `sequencer_term = expected_sequencer_term`
+/// (local takeover) or strictly increasing `sequencer_term < successor_sequencer_term`
+/// (remote mirror catch-up).
+#[derive(Clone, Debug)]
+pub(crate) struct SequencerMigrationHeadCas {
+    pub(crate) conversation_id: Uuid,
+    pub(crate) expected_generation: i64,
+    pub(crate) expected_state_version: i64,
+    pub(crate) expected_next_entry_seq: i64,
+    pub(crate) expected_sequencer_term: i64,
+    pub(crate) exact_term_cas: bool,
+    pub(crate) successor_generation: i64,
+    pub(crate) successor_state_version: i64,
+    pub(crate) successor_next_entry_seq: i64,
+    pub(crate) successor_is_remote: bool,
+    pub(crate) successor_sequencer_ds: Option<String>,
+    pub(crate) successor_sequencer_term: i64,
+}
+
+pub(crate) async fn cas_conversation_head_with_sequencer_migration(
+    transaction: &mut Transaction<'_, Postgres>,
+    cas: &SequencerMigrationHeadCas,
+) -> Result<(), TransitionRepositoryError> {
+    let result = sqlx::query(
+        r#"
+        UPDATE chat.conversations
+           SET current_generation = $7,
+               current_state_version = $8,
+               next_entry_seq = $9,
+               is_remote = $10,
+               sequencer_ds = $11,
+               sequencer_term = $12
+         WHERE conversation_id = $1
+           AND current_generation = $2
+           AND current_state_version = $3
+           AND next_entry_seq = $4
+           AND lifecycle = 'active'
+           AND (
+               ($5 AND sequencer_term = $6)
+               OR (NOT $5 AND sequencer_term < $12)
+           )
+        "#,
+    )
+    .bind(cas.conversation_id)
+    .bind(cas.expected_generation)
+    .bind(cas.expected_state_version)
+    .bind(cas.expected_next_entry_seq)
+    .bind(cas.exact_term_cas)
+    .bind(cas.expected_sequencer_term)
+    .bind(cas.successor_generation)
+    .bind(cas.successor_state_version)
+    .bind(cas.successor_next_entry_seq)
+    .bind(cas.successor_is_remote)
+    .bind(&cas.successor_sequencer_ds)
+    .bind(cas.successor_sequencer_term)
+    .execute(&mut **transaction)
+    .await?;
+
+    if result.rows_affected() != 1 {
+        return Err(TransitionRepositoryError::CompareAndSetConflict);
+    }
+    Ok(())
+}
+
+/// Derive pinned 1:1 pair routing for a migrated successor generation (`g + 1`)
+/// so `pair_coordinator_did` pins to `target_sequencer_did` while preserving
+/// both participant home DS DIDs (and keeping `pair_coordinator_did IN
+/// (direct_low_home_ds, direct_high_home_ds)` valid).
+pub(crate) async fn derive_migrated_direct_pair_routing(
+    transaction: &mut Transaction<'_, Postgres>,
+    conversation_id: Uuid,
+    prior_generation: i64,
+    target_sequencer_did: &str,
+    actor_did: &str,
+) -> Result<
+    Option<catbird_server::federation::canonical_relay::PinnedPairRouting>,
+    TransitionRepositoryError,
+> {
+    let pair: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT direct_did_low, direct_did_high \
+           FROM chat.conversations \
+          WHERE conversation_id = $1 AND kind = 'direct'",
+    )
+    .bind(conversation_id)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    let Some((Some(direct_did_low), Some(direct_did_high))) = pair else {
+        return Ok(None);
+    };
+
+    let target = target_sequencer_did
+        .split('#')
+        .next()
+        .unwrap_or(target_sequencer_did)
+        .trim_end_matches('/')
+        .to_owned();
+
+    let prior_pinned: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT direct_low_home_ds, direct_high_home_ds \
+           FROM chat.generations \
+          WHERE conversation_id = $1 AND generation <= $2 \
+          ORDER BY generation DESC \
+          LIMIT 1",
+    )
+    .bind(conversation_id)
+    .bind(prior_generation)
+    .fetch_optional(&mut **transaction)
+    .await?;
+
+    let lookup_participant_home = |raw: Option<String>| -> Option<String> {
+        raw.map(|value| {
+            value
+                .split('#')
+                .next()
+                .unwrap_or(&value)
+                .trim_end_matches('/')
+                .to_owned()
+        })
+        .filter(|value| !value.is_empty())
+    };
+
+    let participant_low: Option<String> = sqlx::query_scalar(
+        "SELECT ds_did FROM chat.participants \
+          WHERE conversation_id = $1 AND user_did = $2 \
+          ORDER BY current_membership DESC, created_at DESC LIMIT 1",
+    )
+    .bind(conversation_id)
+    .bind(&direct_did_low)
+    .fetch_optional(&mut **transaction)
+    .await?
+    .flatten();
+
+    let participant_high: Option<String> = sqlx::query_scalar(
+        "SELECT ds_did FROM chat.participants \
+          WHERE conversation_id = $1 AND user_did = $2 \
+          ORDER BY current_membership DESC, created_at DESC LIMIT 1",
+    )
+    .bind(conversation_id)
+    .bind(&direct_did_high)
+    .fetch_optional(&mut **transaction)
+    .await?
+    .flatten();
+
+    // The delivery service that sequenced the prior generation: its pinned
+    // coordinator, then the recorded remote sequencer, else this service.
+    let prior_sequencer: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(g.pair_coordinator_did, \
+                         CASE WHEN c.is_remote THEN c.sequencer_ds END) \
+           FROM chat.generations g \
+           JOIN chat.conversations c ON c.conversation_id = g.conversation_id \
+          WHERE g.conversation_id = $1 AND g.generation = $2",
+    )
+    .bind(conversation_id)
+    .bind(prior_generation)
+    .fetch_optional(&mut **transaction)
+    .await?
+    .flatten();
+
+    let prior_authority = lookup_participant_home(
+        prior_sequencer.or_else(catbird_server::identity::service_did_base_opt),
+    );
+    let mut low_home = prior_pinned
+        .as_ref()
+        .and_then(|(low, _)| lookup_participant_home(low.clone()))
+        .or_else(|| lookup_participant_home(participant_low))
+        .unwrap_or_else(|| {
+            if actor_did == direct_did_low {
+                target.clone()
+            } else {
+                prior_authority.clone().unwrap_or_else(|| target.clone())
+            }
+        });
+    let mut high_home = prior_pinned
+        .as_ref()
+        .and_then(|(_, high)| lookup_participant_home(high.clone()))
+        .or_else(|| lookup_participant_home(participant_high))
+        .unwrap_or_else(|| {
+            if actor_did == direct_did_high {
+                target.clone()
+            } else {
+                prior_authority.clone().unwrap_or_else(|| target.clone())
+            }
+        });
+
+    if target != low_home && target != high_home {
+        if actor_did == direct_did_low {
+            low_home = target.clone();
+        } else {
+            high_home = target.clone();
+        }
+    }
+
+    Ok(Some(
+        catbird_server::federation::canonical_relay::PinnedPairRouting {
+            coordinator_did: target,
+            direct_low_home_ds: low_home,
+            direct_high_home_ds: high_home,
+        },
+    ))
+}
+
 /// One freshly activated `chat.generations` row (creation or reset successor).
 /// The insert always writes `lifecycle = 'active'` with NULL supersede
 /// provenance; `activated_seq` equals the producing transition's entry seq and
@@ -3095,21 +3331,57 @@ pub(crate) struct NewGeneration {
     pub(crate) current_state_version: i64,
     pub(crate) activated_seq: i64,
     pub(crate) activated_at: DateTime<Utc>,
+    pub(crate) pair_routing: Option<catbird_server::federation::canonical_relay::PinnedPairRouting>,
 }
 
 pub(crate) async fn insert_generation(
     transaction: &mut Transaction<'_, Postgres>,
     generation: &NewGeneration,
 ) -> Result<(), TransitionRepositoryError> {
+    // When inserting a successor generation (e.g. `activateReset`), carry
+    // forward the prior generation's immutably pinned 1:1 pair routing unless
+    // the caller supplied explicit routing.
+    let pair_routing = if let Some(explicit) = &generation.pair_routing {
+        Some(explicit.clone())
+    } else if generation.generation > 0 {
+        let inherited: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT pair_coordinator_did, direct_low_home_ds, direct_high_home_ds \
+               FROM chat.generations \
+              WHERE conversation_id = $1 AND generation < $2 \
+              ORDER BY generation DESC \
+              LIMIT 1",
+        )
+        .bind(generation.conversation_id)
+        .bind(generation.generation)
+        .fetch_optional(&mut **transaction)
+        .await?;
+        match inherited {
+            Some((Some(coordinator_did), Some(direct_low_home_ds), Some(direct_high_home_ds))) => {
+                Some(
+                    catbird_server::federation::canonical_relay::PinnedPairRouting {
+                        coordinator_did,
+                        direct_low_home_ds,
+                        direct_high_home_ds,
+                    },
+                )
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     sqlx::query(
         r#"
         INSERT INTO chat.generations(
             conversation_id, generation, group_id, lifecycle,
             genesis_group_info_bytes, genesis_group_info_sha256,
             current_state_version, activated_seq, activated_at,
-            superseded_seq, superseded_at
+            superseded_seq, superseded_at,
+            pair_coordinator_did, direct_low_home_ds, direct_high_home_ds
         ) VALUES (
-            $1, $2, $3, 'active', $4, $5, $6, $7, $8, NULL, NULL
+            $1, $2, $3, 'active', $4, $5, $6, $7, $8, NULL, NULL,
+            $9, $10, $11
         )
         "#,
     )
@@ -3121,6 +3393,13 @@ pub(crate) async fn insert_generation(
     .bind(generation.current_state_version)
     .bind(generation.activated_seq)
     .bind(generation.activated_at)
+    .bind(pair_routing.as_ref().map(|p| p.coordinator_did.as_str()))
+    .bind(pair_routing.as_ref().map(|p| p.direct_low_home_ds.as_str()))
+    .bind(
+        pair_routing
+            .as_ref()
+            .map(|p| p.direct_high_home_ds.as_str()),
+    )
     .execute(&mut **transaction)
     .await?;
     Ok(())

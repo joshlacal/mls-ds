@@ -737,6 +737,17 @@ async fn deliver_message_entry_to_remote_peers(
     .await
     .map_err(|_| ChatFailure::storage(ENDPOINT))?;
 
+    let entry_generation = entry
+        .pointer("/signedRequest/body/prior/generation")
+        .and_then(|v| v.as_i64());
+    let pinned_routing = crate::federation::canonical_relay::load_pinned_generation_pair_routing(
+        pool,
+        convo_id,
+        entry_generation,
+    )
+    .await
+    .map_err(|error| c33_failure("Failed to load pinned pair routing", &error))?;
+
     for other_did in &participants {
         if crate::identity::canonical_did(other_did) == crate::identity::canonical_did(actor_did) {
             continue;
@@ -748,29 +759,63 @@ async fn deliver_message_entry_to_remote_peers(
         {
             continue;
         }
-        let coord = crate::federation::canonical_relay::resolve_pair_coordinator(
-            pool, actor_did, other_did,
-        )
-        .await
-        .map_err(|error| match error {
-            // The send is committed: a refusal cannot undo it, so a peer that
-            // cannot be routed stays an internal failure (store and transient
-            // failures keep their class).
-            ref error if !error.is_retryable() && !matches!(error, FederationError::Storage(_)) => {
-                tracing::error!(?error, "Failed to resolve application entry peer");
-                ChatFailure::invariant(ENDPOINT)
+        let (target_endpoint, target_did) = if let Some((low, high, pinned)) =
+            pinned_routing.as_ref()
+        {
+            let self_did = crate::identity::service_did();
+            let candidate_did =
+                if crate::identity::dids_equivalent(&pinned.coordinator_did, &self_did) {
+                    pinned
+                        .home_for(low, high, other_did)
+                        .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?
+                } else {
+                    pinned.coordinator_did.as_str()
+                };
+            if crate::identity::dids_equivalent(candidate_did, &self_did) {
+                continue;
             }
-            error => c33_failure("Failed to resolve application entry peer", &error),
-        })?;
-        let (target_endpoint, target_did) = if coord.is_coordinator {
-            (
-                coord.recipient_home.endpoint.as_str(),
-                coord.recipient_home.did.as_str(),
+            let target = crate::federation::canonical_relay::resolve_recorded_coordinator(
+                pool,
+                candidate_did,
             )
+            .await
+            .map_err(|error| match error {
+                ref error
+                    if !error.is_retryable() && !matches!(error, FederationError::Storage(_)) =>
+                {
+                    tracing::error!(?error, "Failed to resolve pinned application entry peer");
+                    ChatFailure::invariant(ENDPOINT)
+                }
+                error => c33_failure("Failed to resolve pinned application entry peer", &error),
+            })?;
+            (target.endpoint, target.did)
         } else {
-            (coord.coordinator_endpoint(), coord.coordinator_did.as_str())
+            let coord = crate::federation::canonical_relay::resolve_pair_coordinator(
+                pool, actor_did, other_did,
+            )
+            .await
+            .map_err(|error| match error {
+                // The send is committed: a refusal cannot undo it, so a peer that
+                // cannot be routed stays an internal failure (store and transient
+                // failures keep their class).
+                ref error
+                    if !error.is_retryable() && !matches!(error, FederationError::Storage(_)) =>
+                {
+                    tracing::error!(?error, "Failed to resolve application entry peer");
+                    ChatFailure::invariant(ENDPOINT)
+                }
+                error => c33_failure("Failed to resolve application entry peer", &error),
+            })?;
+            if coord.is_coordinator {
+                (coord.recipient_home.endpoint, coord.recipient_home.did)
+            } else {
+                (
+                    coord.coordinator_endpoint().to_owned(),
+                    coord.coordinator_did,
+                )
+            }
         };
-        if crate::identity::canonical_did(target_did)
+        if crate::identity::canonical_did(&target_did)
             == crate::identity::canonical_did(&crate::identity::service_did())
         {
             continue;
@@ -782,8 +827,8 @@ async fn deliver_message_entry_to_remote_peers(
             entry: typed_entry,
         };
         if let Err(error) = crate::federation::canonical_relay::deliver_message_entry_to_peer(
-            target_endpoint,
-            target_did,
+            &target_endpoint,
+            &target_did,
             delivery.clone(),
         )
         .await
@@ -800,9 +845,9 @@ async fn deliver_message_entry_to_remote_peers(
                   WHERE NOT EXISTS (SELECT 1 FROM outbound_queue WHERE id = $1) \
                  ON CONFLICT DO NOTHING",
             )
-            .bind(format!("message-delivery-{entry_id}-{}", crate::identity::canonical_did(target_did)))
-            .bind(target_did)
-            .bind(target_endpoint)
+            .bind(format!("message-delivery-{entry_id}-{}", crate::identity::canonical_did(&target_did)))
+            .bind(&target_did)
+            .bind(&target_endpoint)
             .bind("blue.catbird.mlsDS.deliverMessageEntry")
             .bind(serde_json::to_vec(&delivery).map_err(|_| ChatFailure::invariant(ENDPOINT))?)
             .bind(convo_id.to_string())

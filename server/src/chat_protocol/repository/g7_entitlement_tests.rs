@@ -4465,12 +4465,17 @@ fn b_auth_read_authority_privacy_and_call_graph_guards() {
 /// The former view pin was 841fe50487 (2026-08-20); c9f01bb72 only added the
 /// generated `direct_request_key_pool: None` field. Wave-2 D-2 added
 /// `device_name`, `last_active_at`, `dormant_at`, `wire_status()` (`dormant`),
-/// and `pending_approval -> revoked` projection. Both complete files remain
-/// byte-pinned, so any further change still requires review.
+/// and `pending_approval -> revoked` projection. Partridge S2 added
+/// `verification_tier` (`verified` | `unattested`) to `DeviceDirectoryView`,
+/// `DeviceView`, and `AddressableDevice`. ec6aaa1f4 (2026-12-23) made the four
+/// package counts in `lock_active_revocation_device_view` skip packages past
+/// their lifetime at `locked_at`; row locks, joins and columns are unchanged.
+/// Both complete files remain byte-pinned, so any further change still
+/// requires review.
 const B_AUTH_DEVICE_DIRECTORY_SHA256: &str =
-    "6fdb19ec46bcde33fe7116d1e88621821d12b2be68691c1810ae3944dc992c8f";
+    "ee88a8e6c9bfcec44c0077dae352c7f5b7531d03a934a3c0b1fcda1d12d08b6c";
 const B_AUTH_DEVICE_VIEWS_SHA256: &str =
-    "a0f7a408a7fd3c7b3e545c7cee08323d9e31bbac2c354d1e0d38138a959e8be6";
+    "aa8fea23e50a248f99043e9f4585cf85bf5cd354607aaeca2a6597b6bb40cfea";
 
 // ---------------------------------------------------------------------------
 // 4-7. Ignored Tokio database cases, class `commit-write`. Task B6 runs these.

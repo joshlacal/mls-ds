@@ -441,8 +441,14 @@ async fn sequence_account_deleted_entries(
 
 /// Sequence `accountDeletedEntry(did)` in one active conversation this DS sequences where
 /// `did` still holds active membership, with `receipt_signer`'s `sequencerAuthority`, and
-/// queue its ordered delivery to every remote home in `tx`.
-pub(crate) async fn sequence_account_deleted_entry(
+/// queue its ordered delivery to every remote home in `tx`. The entry id derives from the
+/// verified operation, falling back to the original deletion instant for legacy entries.
+/// The sequencer's own `at` stamps the entry. Returns the exact signed entry it sequenced; one
+/// it owes but cannot sign is refused (`SignerUnavailable`) before any write.
+///
+/// Public only so the erasure-read test in `chat_protocol/repository/recovery_erasure_read.rs`
+/// can call it from the integration-test harness, which compiles that file in its own crate.
+pub async fn sequence_account_deleted_entry(
     tx: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
     did: &str,

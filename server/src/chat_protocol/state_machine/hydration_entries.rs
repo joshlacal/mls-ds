@@ -283,6 +283,7 @@ pub(crate) struct ResetRequest {
     pub(in crate::chat_protocol::state_machine) received_at: ServerTimestamp,
     pub(in crate::chat_protocol::state_machine) expires_at: ServerTimestamp,
     pub(in crate::chat_protocol::state_machine) status: ResetRequestStatus,
+    pub(in crate::chat_protocol::state_machine) new_sequencer_did: Option<BareDid>,
     pub(in crate::chat_protocol::state_machine) origin: RequestEvidence,
     pub(in crate::chat_protocol::state_machine) terminal: Option<WorkTerminalEvidence>,
 }
@@ -294,6 +295,10 @@ impl ResetRequest {
 
     pub(crate) fn expires_at(&self) -> &ServerTimestamp {
         &self.expires_at
+    }
+
+    pub(crate) fn new_sequencer_did(&self) -> Option<&BareDid> {
+        self.new_sequencer_did.as_ref()
     }
 }
 
@@ -592,6 +597,7 @@ pub(crate) struct ResetRequestHydrationRow {
     pub(crate) received_at: ServerTimestamp,
     pub(crate) expires_at: ServerTimestamp,
     pub(crate) status: ResetRequestStatus,
+    pub(crate) new_sequencer_did: Option<BareDid>,
     pub(crate) origin: RequestEvidence,
     pub(crate) terminal: Option<WorkTerminalHydrationRow>,
 }

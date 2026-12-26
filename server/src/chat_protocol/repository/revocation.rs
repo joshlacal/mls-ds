@@ -372,6 +372,9 @@ impl CanonicalDeviceRevocationResponse {
                 signature_public_key: Bytes(Vec::from(device.signing_public_key.clone())),
                 status: catbird_server::atproto_conv::open_enum(device.status.as_str()),
                 updated_at: crate::atproto_conv::chrono_to_datetime(device.updated_at),
+                verification_tier: catbird_server::atproto_conv::open_enum(
+                    device.verification_tier.as_str(),
+                ),
                 extra_data: None,
             },
         };
@@ -663,6 +666,7 @@ struct RevokedTargetPostStateRow {
     enrollment_auth_generation: i64,
     dpop_jkt: Option<String>,
     status: String,
+    verification_tier: String,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     last_active_at: DateTime<Utc>,
@@ -877,6 +881,7 @@ async fn prepare_device_revocation_replay(
                device_key.enrollment_auth_generation,
                device.dpop_jkt,
                device.status,
+               device.verification_tier,
                device.created_at,
                device.updated_at,
                device.last_active_at,
@@ -987,6 +992,7 @@ async fn prepare_device_revocation_replay(
         auth_generation: target.auth_generation,
         dpop_jkt: target.dpop_jkt,
         status: target.status,
+        verification_tier: target.verification_tier,
         created_at: target.created_at,
         updated_at: target.updated_at,
         last_active_at: target.last_active_at,

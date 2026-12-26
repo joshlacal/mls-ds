@@ -556,22 +556,35 @@ async fn participant_home(
     };
     Ok(match ds_did {
         Some(ds_did) => crate::identity::canonical_did(&ds_did).to_owned(),
-        // A C33 coordinator records no participant home; the pair's authority
-        // is the user's declared DS, exactly as the C33 relay resolves it.
+        // A C33 coordinator records no participant home; use the generation's
+        // immutably pinned home DS, falling back to the user's declared DS only
+        // for legacy unpinned generations.
         None if kind == "direct" => {
-            let resolver = crate::federation::resolver::DsResolver::new(
-                state.pool.clone(),
-                crate::federation::resolver::build_resolver_http_client(),
-                state.self_did.clone(),
-                crate::identity::self_endpoint(),
+            if let Some(pinned_home) = crate::federation::canonical_relay::pinned_direct_home_ds(
+                &state.pool,
+                conversation_id,
                 None,
-                300,
-            );
-            let home = resolver
-                .resolve_authoritative_ds(user_did)
-                .await
-                .map_err(authority_lookup_failure)?;
-            crate::identity::canonical_did(&home.did).to_owned()
+                user_did,
+            )
+            .await
+            .map_err(authority_lookup_failure)?
+            {
+                crate::identity::canonical_did(&pinned_home).to_owned()
+            } else {
+                let resolver = crate::federation::resolver::DsResolver::new(
+                    state.pool.clone(),
+                    crate::federation::resolver::build_resolver_http_client(),
+                    state.self_did.clone(),
+                    crate::identity::self_endpoint(),
+                    None,
+                    300,
+                );
+                let home = resolver
+                    .resolve_authoritative_ds(user_did)
+                    .await
+                    .map_err(authority_lookup_failure)?;
+                crate::identity::canonical_did(&home.did).to_owned()
+            }
         }
         None => state.self_did.clone(),
     })

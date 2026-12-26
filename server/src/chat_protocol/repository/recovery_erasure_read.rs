@@ -313,7 +313,9 @@ impl Page {
     }
 }
 
-#[cfg(all(test, feature = "sim"))]
+// Also compiled by the integration-test harness, which mounts this file and reaches the
+// server's fixtures through its `test-support` feature.
+#[cfg(all(test, feature = "sim", feature = "test-support"))]
 mod tests {
     use super::*;
     use crate::chat_protocol::test_support::seed_clean_slate_application_fixture;

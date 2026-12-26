@@ -99,6 +99,31 @@ impl PlannedTransition {
         planned.into_historical_persistence_plan(witness)
     }
 
+    pub(in crate::chat_protocol) fn bind_historical_control_request_authority(
+        self,
+        witness: HistoricalPlanWitness,
+        evidence: RequestEvidence,
+        head: &LockedConversationHeadGuard,
+    ) -> Result<ConversationPersistencePlan, StateMachineError> {
+        let locked_at = ServerTimestamp::from_unix_millis(head.locked_at().timestamp_millis())?;
+        self.bind_control_request_authority(evidence, head, head.transaction_id(), locked_at)?
+            .into_historical_persistence_plan(witness)
+    }
+
+    pub(in crate::chat_protocol) fn bind_historical_reset_activation_authority(
+        self,
+        witness: HistoricalPlanWitness,
+        evidence: TransitionEvidence,
+        prior: &ConversationState,
+        head: &LockedConversationHeadGuard,
+        terminal_packages: Vec<crate::chat_protocol::repository::core::LockedRecoveryPackageGuard>,
+    ) -> Result<ConversationPersistencePlan, StateMachineError> {
+        let locked_at = ServerTimestamp::from_unix_millis(head.locked_at().timestamp_millis())?;
+        self.bind_transition_authority(evidence, head, head.transaction_id(), locked_at)?
+            .bind_terminal_package_guards(prior, terminal_packages, head.transaction_id())?
+            .into_historical_persistence_plan(witness)
+    }
+
     pub(in crate::chat_protocol) fn into_historical_persistence_plan(
         self,
         witness: HistoricalPlanWitness,

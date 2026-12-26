@@ -654,6 +654,7 @@ pub(crate) fn hydrate_conversation_state(
                 received_at: row.received_at,
                 expires_at: row.expires_at,
                 status: row.status,
+                new_sequencer_did: row.new_sequencer_did,
                 origin: row.origin,
                 terminal: row.terminal.map(work_terminal_from_hydration),
             })
@@ -829,6 +830,7 @@ impl ConversationStateHydration {
                     received_at: row.received_at,
                     expires_at: row.expires_at,
                     status: row.status,
+                    new_sequencer_did: row.new_sequencer_did,
                     origin: row.origin,
                     terminal: row.terminal.map(work_terminal_to_hydration),
                 })

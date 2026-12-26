@@ -2962,8 +2962,12 @@ fn make_message_body_with_coordinates(
 ) -> (Value, Vec<u8>) {
     let msg_bytes = vec![0x31u8; 8];
     let archive_commitment: [u8; 32] = Sha256::digest(&msg_bytes).into();
+    let transport_pubkey = actor.signing_key.verifying_key().to_bytes();
     let archive_transcript =
-        catbird_server::federation::receipt::original_sender_archive_transcript(
+        catbird_server::federation::receipt::original_sender_archive_transcript_v2(
+            &actor.did,
+            &actor.device_id.to_string(),
+            &transport_pubkey,
             &convo_id.to_string(),
             &message_id.to_string(),
             &archive_commitment,

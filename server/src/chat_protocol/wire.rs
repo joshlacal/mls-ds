@@ -35,7 +35,7 @@ use super::snapshot::{
     decode_public_group_snapshot, encode_public_group_snapshot,
     expected_update_path_ciphertext_counts, public_group_snapshot_binding,
     PublicGroupSnapshotBinding, PublicGroupSnapshotCoordinate, PublicGroupSnapshotLifecycle,
-    PublicGroupState,
+    PublicGroupState, MAX_PROTOCOL_INTEGER,
 };
 use super::{xwing_kem_output_is_valid, xwing_public_key_is_valid};
 
@@ -56,6 +56,17 @@ pub const XWING_CIPHERSUITE: Ciphersuite = CLEAN_CIPHERSUITE;
 const MLS_1_0_WIRE_VALUE: u16 = 1;
 const CLEAN_GROUP_ID_BYTES: usize = 32;
 const XWING_HASH_BYTES: usize = 32;
+
+/// RFC 9420 private-use LeafNode extension type carrying the Partridge epoch floor
+/// (Workstream D §1a; `0xFF01` is invite-link Welcome attestation, `0xFF00` is retired).
+pub const PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE: u16 = 0xFF02;
+/// Wire format version for the `0xFF02` `partridge_epoch_floor` LeafNode extension.
+pub const PARTRIDGE_EPOCH_FLOOR_EXTENSION_VERSION: u16 = 1;
+/// Exact fixed binary payload length (big-endian) for the `0xFF02`
+/// `partridge_epoch_floor` LeafNode extension:
+/// `version: u16` (2) || `partridge_genesis_id: [u8; 16]` (16) ||
+/// `epoch_floor: u64` (8) || `epoch_pk_hash: [u8; 32]` (32).
+pub const PARTRIDGE_EPOCH_FLOOR_EXTENSION_LEN: usize = 58;
 
 /// KeyPackages are bounded before any TLS decoder can allocate.
 pub const MAX_KEY_PACKAGE_WIRE_BYTES: usize = 64 * 1024;
@@ -679,6 +690,10 @@ pub enum WireValidationError {
     UnsupportedCapabilities,
     #[error("KeyPackage contains unsupported extensions")]
     UnsupportedExtensions,
+    #[error(
+        "LeafNode 0xFF02 partridge_epoch_floor extension payload is malformed or out of range"
+    )]
+    InvalidPartridgeEpochFloorExtension,
     #[error("KeyPackage init key and leaf encryption key are not distinct")]
     ReusedEncryptionKey,
     #[error("XWing HPKE public key is malformed, noncanonical, or unusable")]
@@ -807,19 +822,62 @@ fn validate_clean_leaf_profile_with_max(
     Ok(lifetime)
 }
 
+/// Validate the exact 58-byte big-endian payload of a `0xFF02`
+/// `partridge_epoch_floor` LeafNode extension:
+/// - `[0..2]`: `version: u16` == `1`
+/// - `[2..18]`: `partridge_genesis_id: [u8; 16]`
+/// - `[18..26]`: `epoch_floor: u64` in `0..=MAX_PROTOCOL_INTEGER` (`9_007_199_254_740_991`)
+/// - `[26..58]`: `epoch_pk_hash: [u8; 32]`
+pub fn validate_partridge_epoch_floor_extension_bytes(
+    bytes: &[u8],
+) -> Result<(), WireValidationError> {
+    if bytes.len() != PARTRIDGE_EPOCH_FLOOR_EXTENSION_LEN {
+        return Err(WireValidationError::InvalidPartridgeEpochFloorExtension);
+    }
+    let version = u16::from_be_bytes([bytes[0], bytes[1]]);
+    if version != PARTRIDGE_EPOCH_FLOOR_EXTENSION_VERSION {
+        return Err(WireValidationError::InvalidPartridgeEpochFloorExtension);
+    }
+    let epoch_floor = u64::from_be_bytes([
+        bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23], bytes[24], bytes[25],
+    ]);
+    if epoch_floor > MAX_PROTOCOL_INTEGER {
+        return Err(WireValidationError::InvalidPartridgeEpochFloorExtension);
+    }
+    Ok(())
+}
+
+fn validate_clean_leaf_extensions(
+    capability_extensions: &[u16],
+    leaf_extensions: &[WireExtension],
+) -> Result<(), WireValidationError> {
+    let has_partridge_capability = match capability_extensions {
+        [] => false,
+        [PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE] => true,
+        _ => return Err(WireValidationError::UnsupportedCapabilities),
+    };
+    match leaf_extensions {
+        [] => Ok(()),
+        [extension] if extension.extension_type == PARTRIDGE_EPOCH_FLOOR_EXTENSION_TYPE => {
+            if !has_partridge_capability {
+                return Err(WireValidationError::UnsupportedCapabilities);
+            }
+            validate_partridge_epoch_floor_extension_bytes(extension.extension_data.as_slice())
+        }
+        _ => Err(WireValidationError::UnsupportedExtensions),
+    }
+}
+
 fn validate_clean_leaf_shape(leaf: &WireLeafNode) -> Result<(), WireValidationError> {
     let capabilities = &leaf.payload.capabilities;
     if capabilities.versions != [MLS_1_0_WIRE_VALUE]
         || capabilities.ciphersuites != [XWING_CIPHERSUITE as u16]
-        || !capabilities.extensions.is_empty()
         || !capabilities.proposals.is_empty()
         || capabilities.credentials != [BASIC_CREDENTIAL_TYPE]
     {
         return Err(WireValidationError::UnsupportedCapabilities);
     }
-    if !leaf.payload.extensions.is_empty() {
-        return Err(WireValidationError::UnsupportedExtensions);
-    }
+    validate_clean_leaf_extensions(&capabilities.extensions, &leaf.payload.extensions)?;
     validate_xwing_public_key(leaf.payload.encryption_key.as_slice())?;
     Ok(())
 }

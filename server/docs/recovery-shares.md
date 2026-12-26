@@ -1,5 +1,7 @@
 # Erasable Labyrinth recovery shares
 
+> `labyrinth-recovery` now stores these shares. `catbird-server` no longer reads the key or the journal. This page describes the last server versions that did, for the data move and for rolling back to one of them. Keep the key and the journal until the old tables are gone and the move is verified.
+
 The delivery service stores one 32-byte share per recovery method. PostgreSQL
 holds only AES-256-GCM ciphertext under a separately mounted key-encryption
 key (KEK). A successful fetch returns a fresh HPKE ciphertext sealed to the

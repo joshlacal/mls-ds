@@ -6,10 +6,8 @@
 //! 2. `chat` contains zero server-blob tables (`chat.blobs`, `chat.blob_bindings`,
 //!    `chat.blob_upload_tickets`, `chat.blob_usage`), drops raw `push_token` columns from
 //!    `chat.devices`, and caps `chat.metadata_snapshots` at `<= 16 KiB` (`1A`), while carrying
-//!    `chat.device_entry_acks`, `chat.conversation_spaces`, `chat.conversation_space_syncers`,
-//!    `chat.space_credential_jtis`, `chat.space_delegation_jtis`, and `chat.push_gateway_bindings`.
-//! 3. `labyrinth` contains strictly `epoch_heads`, `epoch_head_floors`, and `operations`
-//!    (zero mailbox, thread, MEK, attachment, ORF, or virtual-device tables).
+//!    `chat.device_entry_acks` and `chat.push_gateway_bindings`, and zero Space tables.
+//! 3. The `partridge` and `labyrinth` schemas do not exist.
 //! 4. `chat.wipe_closed_conversation_operational_rows` refuses `active` conversations (`23514`)
 //!    and completely wipes operational rows for a closed/superseded conversation across `chat.*`.
 //! 5. `Cargo.toml` carries zero `aws-sdk-s3`, `aws-config`, `a2`, or `ractor` dependencies.
@@ -106,15 +104,17 @@ async fn catalog_enforces_clean_slate_spaces_only_data_line() {
         );
     }
 
-    let labyrinth_schema_exists: bool =
-        sqlx::query_scalar("SELECT to_regnamespace('labyrinth') IS NOT NULL")
+    for dropped_schema in ["partridge", "labyrinth"] {
+        let exists: bool = sqlx::query_scalar("SELECT to_regnamespace($1) IS NOT NULL")
+            .bind(dropped_schema)
             .fetch_one(&pool)
             .await
-            .expect("check labyrinth schema dropped");
-    assert!(
-        !labyrinth_schema_exists,
-        "labyrinth schema must be dropped after decoupling"
-    );
+            .expect("check dropped backup schema");
+        assert!(
+            !exists,
+            "schema {dropped_schema} must be dropped after decoupling"
+        );
+    }
 
     let cargo_toml = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read server/Cargo.toml");

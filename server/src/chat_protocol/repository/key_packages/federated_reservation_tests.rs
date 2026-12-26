@@ -20,15 +20,15 @@ const REQUESTER: &str = "did:web:fetching-ds.example.com";
 
 // The revocation regression drives the HTTP harness, which needs test-support.
 #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
-struct Owner {
-    did: String,
-    device_id: Uuid,
-    key_id: String,
-    signing_key: SigningKey,
-    signing_public_key: Vec<u8>,
+pub(super) struct Owner {
+    pub(super) did: String,
+    pub(super) device_id: Uuid,
+    pub(super) key_id: String,
+    pub(super) signing_key: SigningKey,
+    pub(super) signing_public_key: Vec<u8>,
 }
 
-async fn seed_owner_with_packages(pool: &PgPool, count: usize) -> Owner {
+pub(super) async fn seed_owner_with_packages(pool: &PgPool, count: usize) -> Owner {
     let now = clock_now(pool).await;
     let did = format!("did:web:kp-{}.example.com", Uuid::new_v4().simple());
     let device_id = Uuid::new_v4();
@@ -64,7 +64,7 @@ async fn seed_owner_with_packages(pool: &PgPool, count: usize) -> Owner {
     }
 }
 
-async fn fetch(
+pub(super) async fn fetch(
     pool: PgPool,
     owner_did: String,
     signing_public_key: Vec<u8>,

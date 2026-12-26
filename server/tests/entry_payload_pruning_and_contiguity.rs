@@ -5,7 +5,7 @@
 //!   device ACK accounting, `chat.entries` + `chat.message_sends` ciphertext pruning with strict
 //!   `seq` contiguity, and `payloadPruned: true` + `sequencerReceipt` preservation on `getEntries`;
 //! - 60-day `mark_inactive_devices` dormancy sweep and 30-day hard ceiling payload pruning sweep;
-//! - `blue.catbird.labyrinth.deleteAccountData` sequencing `accountDeletedEntry` across active
+//! - `blue.catbird.partridge.deleteAccountData` sequencing `accountDeletedEntry` across active
 //!   conversations while preserving sibling non-deleted leaves' recovery eligibility.
 
 mod common;

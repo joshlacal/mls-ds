@@ -915,7 +915,7 @@ pub(in crate::chat_protocol::state_machine) fn require_request_prior(
 ) -> Result<(), StateMachineError> {
     let bound_prior = match evidence.body_binding.as_ref() {
         Some(RequestBodyBinding::LeafRecoveryRequest { prior, .. })
-        | Some(RequestBodyBinding::ResetRequest { prior })
+        | Some(RequestBodyBinding::ResetRequest { prior, .. })
         | Some(RequestBodyBinding::LeaveRequest { prior }) => Some(prior),
         Some(_) => return Err(StateMachineError::InvalidTransition),
         None => None,

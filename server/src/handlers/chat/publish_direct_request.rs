@@ -104,13 +104,69 @@ async fn inner(
         ));
     }
 
-    let coord = crate::federation::canonical_relay::resolve_pair_coordinator(
+    let request_id = parsed_req["body"]["requestId"]
+        .as_str()
+        .and_then(|s| uuid::Uuid::parse_str(s).ok())
+        .ok_or_else(|| ChatFailure::protocol(endpoint, ChatProtocolErrorCode::InvalidRequest))?;
+
+    let existing_route: Option<(String, uuid::Uuid, String, String)> = sqlx::query_as(
+        "SELECT actor_did, actor_device_id, recipient_did, coordinator_did \
+           FROM chat.direct_request_outbound_routes WHERE request_id=$1",
+    )
+    .bind(request_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| ChatFailure::storage(endpoint))?;
+    if let Some((route_actor, route_device, route_recipient, route_coord_did)) = existing_route {
+        if route_actor == actor_did
+            && route_device == actor_device_id
+            && route_recipient == recipient_did
+            && !crate::identity::dids_equivalent(&route_coord_did, &crate::identity::service_did())
+        {
+            let recorded = crate::federation::canonical_relay::resolve_recorded_coordinator(
+                pool,
+                &route_coord_did,
+            )
+            .await
+            .map_err(|error| lookup_failure(error, DirectRequestStoreError::PolicyDenied))?;
+            return relay_and_materialize_publish(
+                pool,
+                &recorded.endpoint,
+                &route_coord_did,
+                actor_did,
+                actor_device_id,
+                recipient_did,
+                request_id,
+                &parsed_req,
+                now,
+                endpoint,
+            )
+            .await;
+        }
+    }
+
+    let pinned_attempt = crate::federation::canonical_relay::load_pinned_attempt_pair_routing(
         pool,
+        request_id,
         actor_did,
         recipient_did,
     )
     .await
     .map_err(|error| lookup_failure(error, DirectRequestStoreError::PolicyDenied))?;
+    let coord = if let Some(pinned) = pinned_attempt {
+        crate::federation::canonical_relay::resolve_pinned_pair_coordinator(
+            pool,
+            &pinned.coordinator_did,
+            &pinned.sender_home_ds,
+            &pinned.recipient_home_ds,
+        )
+        .await
+        .map_err(|error| lookup_failure(error, DirectRequestStoreError::PolicyDenied))?
+    } else {
+        crate::federation::canonical_relay::resolve_pair_coordinator(pool, actor_did, recipient_did)
+            .await
+            .map_err(|error| lookup_failure(error, DirectRequestStoreError::PolicyDenied))?
+    };
     if !coord.is_sender_home {
         return Err(ChatFailure::protocol(
             endpoint,
@@ -118,140 +174,19 @@ async fn inner(
         ));
     }
     if !coord.is_coordinator {
-        let request_id = parsed_req["body"]["requestId"]
-            .as_str()
-            .and_then(|s| uuid::Uuid::parse_str(s).ok())
-            .ok_or_else(|| {
-                ChatFailure::protocol(endpoint, ChatProtocolErrorCode::InvalidRequest)
-            })?;
-
-        // Fast local idempotent replay check. A mirror whose opening ciphertext was
-        // pruned (O7) keeps only its signed publication's digest to compare.
-        type MirrorReplay = (Vec<u8>, Option<Vec<u8>>, Vec<u8>);
-        let existing: Option<MirrorReplay> = sqlx::query_as(
-            "SELECT publication_receipt, signed_publication, signed_publication_sha256 \
-             FROM chat.direct_request_transport_inbox \
-             WHERE request_id=$1 AND sender_did=$2 AND sender_device_id=$3 \
-             LIMIT 1",
-        )
-        .bind(request_id)
-        .bind(actor_did)
-        .bind(actor_device_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|_| ChatFailure::storage(endpoint))?;
-        if let Some((receipt_bytes, signed_bytes, signed_sha256)) = existing {
-            let same = match signed_bytes {
-                Some(signed_bytes) => {
-                    serde_json::from_slice::<serde_json::Value>(&signed_bytes)
-                        .map_err(|_| ChatFailure::invariant(endpoint))?
-                        == parsed_req
-                }
-                None => {
-                    use sha2::Digest as _;
-                    sha2::Sha256::digest(
-                        serde_json::to_vec(&parsed_req)
-                            .map_err(|_| ChatFailure::invariant(endpoint))?,
-                    )
-                    .as_slice()
-                        == signed_sha256.as_slice()
-                }
-            };
-            if !same {
-                return Err(ChatFailure::protocol(
-                    endpoint,
-                    ChatProtocolErrorCode::IdempotencyConflict,
-                ));
-            }
-            return Ok(context::json_ok(super::direct_requests::output(
-                crate::chat_protocol::repository::direct_request_preparation::DirectRequestResult::Terminal(receipt_bytes),
-                endpoint,
-            )?));
-        }
-
-        let relayed = crate::federation::canonical_relay::relay_publish_direct_request(
-            &coord.coordinator_endpoint(),
-            &coord.coordinator_did,
-            &parsed_req,
-        )
-        .await;
-        // Only a coordinator's answer records the route: answered, it binds the
-        // pair permanently. Not reaching it decided nothing here; a coordinator
-        // that did apply a timed-out relay replays its receipt to the identical
-        // retry.
-        if let Err(error) = &relayed {
-            if error.is_retryable() {
-                return Err(super::direct_requests::unavailable(endpoint, error));
-            }
-        }
-
-        sqlx::query(
-            "INSERT INTO chat.direct_request_outbound_routes \
-                (request_id, actor_did, actor_device_id, recipient_did, coordinator_did, created_at, answered_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $6) \
-             ON CONFLICT (request_id) DO UPDATE \
-                SET answered_at=COALESCE(chat.direct_request_outbound_routes.answered_at, EXCLUDED.answered_at), \
-                    binding_expires_at=NULL \
-             WHERE chat.direct_request_outbound_routes.actor_did=EXCLUDED.actor_did \
-               AND chat.direct_request_outbound_routes.actor_device_id=EXCLUDED.actor_device_id \
-               AND chat.direct_request_outbound_routes.recipient_did=EXCLUDED.recipient_did \
-               AND chat.direct_request_outbound_routes.coordinator_did=EXCLUDED.coordinator_did",
-        )
-        .bind(request_id)
-        .bind(actor_did)
-        .bind(actor_device_id)
-        .bind(recipient_did)
-        .bind(&coord.coordinator_did)
-        .bind(crate::sim_hooks::current_utc())
-        .execute(pool)
-        .await
-        .map_err(|_| ChatFailure::storage(endpoint))?;
-
-        let relayed = relayed.map_err(|e| {
-            tracing::error!("relay_publish_direct_request failed: {e:?}");
-            failure(PublicationError::Store(crate::chat_protocol::repository::direct_request_preparation::DirectRequestStoreError::PolicyDenied))
-        })?;
-
-        let receipt_val = relayed.get("outcome").unwrap_or(&relayed);
-        let receipt_type = receipt_val
-            .pointer("/receipt/$type")
-            .or_else(|| receipt_val.pointer("/body/receipt/$type"))
-            .or_else(|| receipt_val.get("$type"))
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        let is_published = receipt_type == "blue.catbird.chat.defs#directRequestPublishedReceipt"
-            || (receipt_type == "blue.catbird.chat.defs#signedDirectRequestReceipt"
-                && receipt_val
-                    .pointer("/receipt/$type")
-                    .and_then(|v| v.as_str())
-                    == Some("blue.catbird.chat.defs#directRequestPublishedReceipt"));
-
-        if !is_published {
-            // A non-published outcome (e.g. rejection) has no published conversation.
-            // Return the relayed receipt without writing phantom transport rows.
-            let bytes =
-                serde_json::to_vec(&relayed).map_err(|_| ChatFailure::invariant(endpoint))?;
-            return Ok(context::json_ok(bytes));
-        }
-
-        let receipt = materialize_sender_home_published_mirror(
+        return relay_and_materialize_publish(
             pool,
-            &coord,
+            coord.coordinator_endpoint(),
+            &coord.coordinator_did,
             actor_did,
             actor_device_id,
             recipient_did,
             request_id,
-            receipt_val,
-            relayed.get("entry"),
-            Some(&parsed_req),
+            &parsed_req,
             now,
             endpoint,
         )
-        .await?;
-
-        let resp_bytes = serde_json::to_vec(&serde_json::json!({ "outcome": receipt }))
-            .map_err(|_| ChatFailure::invariant(endpoint))?;
-        return Ok(context::json_ok(resp_bytes));
+        .await;
     }
 
     // M-F04 + C33-AUTH-002: Resolve actor and recipient PDS device keys BEFORE opening PostgreSQL transaction
@@ -307,9 +242,6 @@ async fn inner(
         ChatFailure::storage(endpoint)
     })?;
 
-    let request_id =
-        uuid::Uuid::parse_str(parsed_req["body"]["requestId"].as_str().unwrap_or_default())
-            .unwrap_or_default();
     let conversation_id = uuid::Uuid::parse_str(
         parsed_req["body"]["conversationId"]
             .as_str()
@@ -378,17 +310,25 @@ async fn inner(
     )
     .await
     .map_err(failure)?;
+    let pair_routing = crate::federation::canonical_relay::PinnedPairRouting::from_canonical_pair(
+        actor_did,
+        recipient_did,
+        &coord,
+    );
     let bytes = match prepared {
         PublicationPreparation::Terminal(bytes) => bytes,
-        PublicationPreparation::Ready(prepared) => direct_request_publication::execute_publication(
-            &mut tx,
-            *prepared,
-            signer,
-            runtime.i13_receipt_signer(),
-            runtime.relationship_authority().as_ref(),
-        )
-        .await
-        .map_err(failure)?,
+        PublicationPreparation::Ready(prepared) => {
+            direct_request_publication::execute_publication_with_pair_routing(
+                &mut tx,
+                *prepared,
+                signer,
+                runtime.i13_receipt_signer(),
+                runtime.relationship_authority().as_ref(),
+                Some(&pair_routing),
+            )
+            .await
+            .map_err(failure)?
+        }
     };
     let mut receipt: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|_| ChatFailure::invariant(endpoint))?;
@@ -494,6 +434,150 @@ async fn inner(
     }
 
     Ok(context::json_ok(response))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay_and_materialize_publish(
+    pool: &DbPool,
+    coordinator_endpoint: &str,
+    coordinator_did: &str,
+    actor_did: &str,
+    actor_device_id: uuid::Uuid,
+    recipient_did: &str,
+    request_id: uuid::Uuid,
+    parsed_req: &serde_json::Value,
+    now: chrono::DateTime<chrono::Utc>,
+    endpoint: ChatEndpoint,
+) -> Result<Response, ChatFailure> {
+    // Fast local idempotent replay check. A mirror whose opening ciphertext was
+    // pruned (O7) keeps only its signed publication's digest to compare.
+    type MirrorReplay = (Vec<u8>, Option<Vec<u8>>, Vec<u8>);
+    let existing: Option<MirrorReplay> = sqlx::query_as(
+        "SELECT publication_receipt, signed_publication, signed_publication_sha256 \
+         FROM chat.direct_request_transport_inbox \
+         WHERE request_id=$1 AND sender_did=$2 AND sender_device_id=$3 \
+         LIMIT 1",
+    )
+    .bind(request_id)
+    .bind(actor_did)
+    .bind(actor_device_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| ChatFailure::storage(endpoint))?;
+    if let Some((receipt_bytes, signed_bytes, signed_sha256)) = existing {
+        let same = match signed_bytes {
+            Some(signed_bytes) => {
+                &serde_json::from_slice::<serde_json::Value>(&signed_bytes)
+                    .map_err(|_| ChatFailure::invariant(endpoint))?
+                    == parsed_req
+            }
+            None => {
+                use sha2::Digest as _;
+                sha2::Sha256::digest(
+                    serde_json::to_vec(parsed_req).map_err(|_| ChatFailure::invariant(endpoint))?,
+                )
+                .as_slice()
+                    == signed_sha256.as_slice()
+            }
+        };
+        if !same {
+            return Err(ChatFailure::protocol(
+                endpoint,
+                ChatProtocolErrorCode::IdempotencyConflict,
+            ));
+        }
+        return Ok(context::json_ok(super::direct_requests::output(
+            crate::chat_protocol::repository::direct_request_preparation::DirectRequestResult::Terminal(
+                receipt_bytes,
+            ),
+            endpoint,
+        )?));
+    }
+
+    let relayed = crate::federation::canonical_relay::relay_publish_direct_request(
+        coordinator_endpoint,
+        coordinator_did,
+        parsed_req,
+    )
+    .await;
+    // Only a coordinator's answer records the route: answered, it binds the
+    // pair permanently. Not reaching it decided nothing here; a coordinator
+    // that did apply a timed-out relay replays its receipt to the identical
+    // retry.
+    if let Err(error) = &relayed {
+        if error.is_retryable() {
+            return Err(super::direct_requests::unavailable(endpoint, error));
+        }
+    }
+
+    sqlx::query(
+        "INSERT INTO chat.direct_request_outbound_routes \
+            (request_id, actor_did, actor_device_id, recipient_did, coordinator_did, created_at, answered_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $6) \
+         ON CONFLICT (request_id) DO UPDATE \
+            SET answered_at=COALESCE(chat.direct_request_outbound_routes.answered_at, EXCLUDED.answered_at), \
+                binding_expires_at=NULL \
+         WHERE chat.direct_request_outbound_routes.actor_did=EXCLUDED.actor_did \
+           AND chat.direct_request_outbound_routes.actor_device_id=EXCLUDED.actor_device_id \
+           AND chat.direct_request_outbound_routes.recipient_did=EXCLUDED.recipient_did \
+           AND chat.direct_request_outbound_routes.coordinator_did=EXCLUDED.coordinator_did",
+    )
+    .bind(request_id)
+    .bind(actor_did)
+    .bind(actor_device_id)
+    .bind(recipient_did)
+    .bind(coordinator_did)
+    .bind(crate::sim_hooks::current_utc())
+    .execute(pool)
+    .await
+    .map_err(|_| ChatFailure::storage(endpoint))?;
+
+    let relayed = relayed.map_err(|e| {
+        tracing::error!("relay_publish_direct_request failed: {e:?}");
+        failure(PublicationError::Store(
+            crate::chat_protocol::repository::direct_request_preparation::DirectRequestStoreError::PolicyDenied,
+        ))
+    })?;
+
+    let receipt_val = relayed.get("outcome").unwrap_or(&relayed);
+    let receipt_type = receipt_val
+        .pointer("/receipt/$type")
+        .or_else(|| receipt_val.pointer("/body/receipt/$type"))
+        .or_else(|| receipt_val.get("$type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let is_published = receipt_type == "blue.catbird.chat.defs#directRequestPublishedReceipt"
+        || (receipt_type == "blue.catbird.chat.defs#signedDirectRequestReceipt"
+            && receipt_val
+                .pointer("/receipt/$type")
+                .and_then(|v| v.as_str())
+                == Some("blue.catbird.chat.defs#directRequestPublishedReceipt"));
+
+    if !is_published {
+        // A non-published outcome (e.g. rejection) has no published conversation.
+        // Return the relayed receipt without writing phantom transport rows.
+        let bytes = serde_json::to_vec(&relayed).map_err(|_| ChatFailure::invariant(endpoint))?;
+        return Ok(context::json_ok(bytes));
+    }
+
+    let receipt = materialize_sender_home_published_mirror(
+        pool,
+        coordinator_did,
+        actor_did,
+        actor_device_id,
+        recipient_did,
+        request_id,
+        receipt_val,
+        relayed.get("entry"),
+        Some(parsed_req),
+        now,
+        endpoint,
+    )
+    .await?;
+
+    let resp_bytes = serde_json::to_vec(&serde_json::json!({ "outcome": receipt }))
+        .map_err(|_| ChatFailure::invariant(endpoint))?;
+    Ok(context::json_ok(resp_bytes))
 }
 #[path = "publish_direct_request_mirror.rs"]
 mod sender_mirror;
