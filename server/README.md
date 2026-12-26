@@ -106,6 +106,8 @@ For the standard PostgreSQL 16 fixtures on `127.0.0.1:5432`, use the exact URLs 
 | Disposable full-catalog tests (lib and most integration targets) | `TEST_DATABASE_URL=postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722` and `CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED=handlers-and-legacy-apis-sealed` |
 | Direct-request suites sharing `tests/common/direct_request_migrations.rs` | `REQUEST_TEST_DATABASE_URL=postgresql://127.0.0.1:5432/catbird_direct_requests_test_20260919` |
 
+The library tests check `catbird_chat_protocol_test_20260722` against a reviewed list of migrations and refuse a newer schema. To create it, run `createdb catbird_chat_protocol_test_20260722` and then `scripts/create-reviewed-test-schema.sh postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722`. Run the whole library suite with `cargo test --locked --features test-support --lib -- --test-threads=1`, as CI does.
+
 Feature gates: `test-support` is required by the fixture binaries (`federation_fixture`, `encrypted_request_server_fixture`, `clean_slate_federation_fixture`) and by integration targets including `workstream_c_resilience`, `federation_group_and_space_relay`, `chat_protocol_federation_routing`, `chat_protocol_federation_router`, `chat_protocol_federation_outbox_retry`, `chat_protocol_remote_prefix_bootstrap`, `federation_fixture_cli`, `federation_fixture_auth_profile`, `w2d_multidevice_pruning_and_spaces_nov12`, `entry_payload_pruning_and_contiguity`, `c33_expiry_and_space_roster`, `gate8_security_suite`, and `push_gateway_and_ssrf`. `deterministic_server_clock_test` requires `sim`.
 
 ```sh

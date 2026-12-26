@@ -1119,36 +1119,49 @@ fn test_router(cutover_enabled: bool) -> Router {
     })
 }
 
-fn is_get_endpoint(endpoint: ChatEndpoint) -> bool {
-    matches!(
-        endpoint,
-        ChatEndpoint::GetConversationState
-            | ChatEndpoint::GetConversations
-            | ChatEndpoint::GetDeviceKey
-            | ChatEndpoint::GetDevices
-            | ChatEndpoint::GetDirectRequestOutcome
-            | ChatEndpoint::GetEntries
-            | ChatEndpoint::GetLeafRecoveryInbox
-            | ChatEndpoint::GetOwnDevices
-            | ChatEndpoint::GetPendingWelcomes
-            | ChatEndpoint::SubscribeEvents
-    )
+/// The HTTP method each chat endpoint's published schema calls for, keyed by
+/// NSID. Reading the schemas keeps this list from falling behind the router.
+fn published_endpoint_methods() -> std::collections::BTreeMap<String, &'static str> {
+    let directory =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../lexicon/blue/catbird/chat");
+    std::fs::read_dir(&directory)
+        .unwrap_or_else(|error| panic!("read {}: {error}", directory.display()))
+        .filter_map(|entry| {
+            let path = entry.expect("lexicon directory entry").path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                return None;
+            }
+            let bytes = std::fs::read(&path)
+                .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+            let lexicon: Value = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()));
+            let method = match lexicon["defs"]["main"]["type"].as_str()? {
+                "query" | "subscription" => "GET",
+                "procedure" => "POST",
+                _ => return None,
+            };
+            let nsid = lexicon["id"].as_str().expect("lexicon id").to_owned();
+            Some((nsid, method))
+        })
+        .collect()
+}
+
+#[test]
+fn challenge_4_endpoint_inventory_matches_published_schemas() {
+    let endpoints: std::collections::BTreeSet<String> = ChatEndpoint::ALL
+        .iter()
+        .map(|endpoint| endpoint.nsid().to_owned())
+        .collect();
+    let published: std::collections::BTreeSet<String> =
+        published_endpoint_methods().into_keys().collect();
+    assert_eq!(endpoints, published);
 }
 
 #[tokio::test]
-async fn challenge_4_all_32_endpoints_cutover_disabled_rejection() {
-    assert_eq!(
-        ChatEndpoint::ALL.len(),
-        37,
-        "Must contain exactly 37 endpoints"
-    );
-
+async fn challenge_4_all_endpoints_cutover_disabled_rejection() {
+    let methods = published_endpoint_methods();
     for endpoint in ChatEndpoint::ALL {
-        let method = if is_get_endpoint(*endpoint) {
-            "GET"
-        } else {
-            "POST"
-        };
+        let method = methods[endpoint.nsid()];
         let body = if *endpoint == ChatEndpoint::GetSubscriptionTicket {
             Body::from(
                 r#"{"inventorySessionId":"00000000-0000-4000-8000-000000000001","eventCursor":"route-test"}"#,
@@ -1167,10 +1180,18 @@ async fn challenge_4_all_32_endpoints_cutover_disabled_rejection() {
             .oneshot(request)
             .await
             .expect("route response");
+        // The public invite preview has no CutoverRequired in its published
+        // error set; it reports the service as unavailable instead.
+        let is_public_preview = *endpoint == ChatEndpoint::GetInviteLinkPreview;
+        let expected_status = if is_public_preview {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::BAD_REQUEST
+        };
         assert_eq!(
             response.status(),
-            StatusCode::BAD_REQUEST,
-            "Endpoint {} must return 400 Bad Request when cutover is disabled",
+            expected_status,
+            "Endpoint {} must return {expected_status} when cutover is disabled",
             endpoint.nsid()
         );
 
@@ -1190,6 +1211,8 @@ async fn challenge_4_all_32_endpoints_cutover_disabled_rejection() {
         // cutover-gated first.
         let expected_error = if *endpoint == ChatEndpoint::AcceptConversation {
             "InvalidRequest"
+        } else if is_public_preview {
+            "FederationRelayUnavailable"
         } else {
             "CutoverRequired"
         };
@@ -1204,10 +1227,11 @@ async fn challenge_4_all_32_endpoints_cutover_disabled_rejection() {
 }
 
 #[tokio::test]
-async fn challenge_4_all_32_endpoints_method_enforcement() {
+async fn challenge_4_all_endpoints_method_enforcement() {
+    let methods = published_endpoint_methods();
     for endpoint in ChatEndpoint::ALL {
         // Send opposite method
-        let wrong_method = if is_get_endpoint(*endpoint) {
+        let wrong_method = if methods[endpoint.nsid()] == "GET" {
             "POST"
         } else {
             "GET"

@@ -10,17 +10,13 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-async fn test_pool(max_connections: u32) -> PgPool {
-    let url = std::env::var("REQUEST_TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("TEST_DATABASE_URL"))
-        .unwrap_or_else(|_| {
-            "postgresql://127.0.0.1:5432/catbird_direct_requests_test_20260919".to_string()
-        });
-    sqlx::postgres::PgPoolOptions::new()
-        .max_connections(max_connections)
-        .connect(&url)
-        .await
-        .expect("connect test db")
+/// A private, fully migrated database. The delivery code uses tables that the
+/// shared historical test database predates. Keep the guard bound for the
+/// whole test: dropping it drops the database.
+async fn test_pool(max_connections: u32) -> (PgPool, crate::common::fresh_db::DisposableDatabase) {
+    let database = crate::common::fresh_db::fresh_fully_migrated_db("chat_freshdb_").await;
+    let pool = database.connect(max_connections).await;
+    (pool, database)
 }
 
 const COMMIT_ENTRY_KIND: &str = "blue.catbird.chat.defs#commitEntry";
@@ -511,7 +507,7 @@ fn load_contract_vectors() -> Value {
 /// scalars. The control projection is rejected on an application row.
 #[tokio::test]
 async fn application_projection_returns_exactly_the_five_golden_fields() {
-    let pool = test_pool(4).await;
+    let (pool, _database) = test_pool(4).await;
     let fixture = seed_fixture(&pool).await;
     let vectors = load_contract_vectors();
     let golden = &vectors["applicationEntryFingerprint"];
@@ -593,7 +589,7 @@ async fn application_projection_returns_exactly_the_five_golden_fields() {
 /// control row.
 #[tokio::test]
 async fn thirteen_control_projections_preserve_serverfields_and_golden_fingerprint() {
-    let pool = test_pool(4).await;
+    let (pool, _database) = test_pool(4).await;
     let fixture = seed_fixture(&pool).await;
     let vectors = load_contract_vectors();
     let cases = vectors["controlEntryFingerprints"]["cases"]
@@ -697,7 +693,7 @@ async fn thirteen_control_projections_preserve_serverfields_and_golden_fingerpri
 /// distinction.)
 #[tokio::test]
 async fn control_projection_is_one_field_sensitive_through_delivery() {
-    let pool = test_pool(4).await;
+    let (pool, _database) = test_pool(4).await;
     let fixture = seed_fixture(&pool).await;
     let received_at = clock_now(&pool).await;
 
@@ -807,7 +803,7 @@ async fn control_projection_is_one_field_sensitive_through_delivery() {
 /// creation control at seq 1 is unentitled to the caller and never surfaces.
 #[tokio::test]
 async fn get_entries_is_gap_safe_and_hides_unentitled_rows() {
-    let pool = test_pool(4).await;
+    let (pool, _database) = test_pool(4).await;
     let fixture = seed_fixture(&pool).await;
     let now = clock_now(&pool).await;
 
@@ -959,7 +955,7 @@ async fn get_entries_is_gap_safe_and_hides_unentitled_rows() {
 /// application entry.
 #[tokio::test]
 async fn application_visibility_binds_one_device_sibling_sees_control_only() {
-    let pool = test_pool(4).await;
+    let (pool, _database) = test_pool(4).await;
     let fixture = seed_fixture(&pool).await;
     let sibling_device = seed_sibling_device(&pool, &fixture.actor_did).await;
     let now = clock_now(&pool).await;
@@ -1048,7 +1044,7 @@ async fn application_visibility_binds_one_device_sibling_sees_control_only() {
 /// gets nothing.
 #[tokio::test]
 async fn interval_read_opening_binding_all_or_none_close_and_former_device_row() {
-    let pool = test_pool(4).await;
+    let (pool, _database) = test_pool(4).await;
     let fixture = seed_fixture(&pool).await;
     let sibling_device = seed_sibling_device(&pool, &fixture.actor_did).await;
     let leaf_period_id = leaf_period_of(&pool, fixture.conversation_id).await;
@@ -1199,7 +1195,7 @@ async fn interval_read_opening_binding_all_or_none_close_and_former_device_row()
 /// exists.
 #[tokio::test]
 async fn schedule_terminal_proof_is_exact_device_zero_or_one() {
-    let pool = test_pool(4).await;
+    let (pool, _database) = test_pool(4).await;
     let fixture = seed_fixture(&pool).await;
     let sibling_device = seed_sibling_device(&pool, &fixture.actor_did).await;
     let proof_transition = creation_transition_of(&pool, fixture.conversation_id).await;
@@ -1294,7 +1290,7 @@ async fn schedule_terminal_proof_is_exact_device_zero_or_one() {
 /// what the caller can see. It advances as entries are appended.
 #[tokio::test]
 async fn snapshot_seq_is_next_entry_seq_minus_one_not_an_entry_cursor() {
-    let pool = test_pool(4).await;
+    let (pool, _database) = test_pool(4).await;
     let fixture = seed_fixture(&pool).await;
     let now = clock_now(&pool).await;
 

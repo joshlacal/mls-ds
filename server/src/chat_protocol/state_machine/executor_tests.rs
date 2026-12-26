@@ -92,20 +92,6 @@ async fn build_creation(pool: &PgPool, kind: ConversationKind) -> CreationApply 
     build_creation_with_invitee(pool, kind, bob_id, bob_did, random_ref32().to_vec()).await
 }
 
-/// Connect to the already-provisioned clean-chat database without creating,
-/// dropping, or migrating any database. Task 4 H2-pre runs only against this
-/// explicitly gated accumulated-row fixture.
-async fn existing_executor_pool() -> PgPool {
-    let database_url = std::env::var("TEST_DATABASE_URL")
-        .expect("TEST_DATABASE_URL must name the existing clean-chat test database");
-    common::chat_protocol::validate_repository_test_target(&database_url)
-        .await
-        .expect("unsafe TEST_DATABASE_URL for policy ChangeRole executor test");
-    PgPool::connect(&database_url)
-        .await
-        .expect("connect to existing clean-chat test database")
-}
-
 /// Pre-clean any leftover ACTIVE direct conversation for the fixed corpus pair
 /// so the `conversations_active_direct_pair_uq` does not collide across runs.
 async fn preclean_direct_pair(pool: &PgPool, did_a: &str, did_b: &str) {
@@ -1095,7 +1081,7 @@ async fn group_policy_add_participant_commits_state_version_plus_one() {
 
 #[tokio::test]
 async fn signed_policy_change_role_commits_exact_active_participant_update() {
-    let pool = existing_executor_pool().await;
+    let (pool, _db) = setup().await;
     let accepted = commit_accepted_group(&pool).await;
     let fixture = &accepted.fixture;
     let prior = &accepted.state;
@@ -13074,8 +13060,9 @@ async fn fresh_pre_v4_upgrade_db() -> (PgPool, FreshDbGuard) {
             .unwrap_or_else(|error| panic!("commit {filename}: {error}"));
     }
     // These tests freeze the Welcome-provenance boundary, not later unrelated
-    // routing columns. Current writers still need their additive routing shape
-    // to create the historical rows that the frozen upgrade exercises.
+    // columns. Current writers still need their additive routing and admission
+    // proof shape to create the historical rows that the frozen upgrade
+    // exercises.
     sqlx::query(
         "ALTER TABLE chat.conversations \
          ADD COLUMN is_remote BOOLEAN NOT NULL DEFAULT FALSE, \
@@ -13089,6 +13076,19 @@ async fn fresh_pre_v4_upgrade_db() -> (PgPool, FreshDbGuard) {
         .execute(&pool)
         .await
         .expect("add current participant routing writer column");
+    sqlx::query(
+        "ALTER TABLE chat.generations \
+         ADD COLUMN pair_coordinator_did TEXT, \
+         ADD COLUMN direct_low_home_ds TEXT, \
+         ADD COLUMN direct_high_home_ds TEXT",
+    )
+    .execute(&pool)
+    .await
+    .expect("add current generation routing writer columns");
+    sqlx::query("ALTER TABLE chat.leaf_recovery_requests ADD COLUMN admission_proof JSONB")
+        .execute(&pool)
+        .await
+        .expect("add current leaf-recovery admission proof writer column");
     (pool, guard)
 }
 
