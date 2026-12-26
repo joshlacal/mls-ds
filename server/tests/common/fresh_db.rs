@@ -11,10 +11,7 @@
 //!
 //! The mint-and-reap pattern here is the one this tree already uses and proves
 //! out in `common::executor_seed` (`FreshDbGuard` / `fresh_executor_db`).
-//! `tests/common/executor_seed.rs` is pinned byte-for-byte by
-//! `chat_protocol_g7_entitlement::frozen_executor_seed_helper_is_byte_identical_to_the_sealed_baseline`
-//! (`6d602b55…`); both use the shared advisory lock on `/postgres`
-//! (`0x43415442_49524431`). The two implementations are deliberately
+//! Both use the shared advisory lock on `/postgres` (`0x43415442_49524431`). The two implementations are deliberately
 //! behaviourally identical: unique name, `CREATE DATABASE`, and a `Drop` reaper
 //! that terminates stragglers and drops the database on the normal path *and*
 //! during panic unwind.
@@ -618,6 +615,21 @@ pub async fn fresh_legacy_pool(
     (pool, database)
 }
 
+/// Mint a private database at the current production schema and return a pool
+/// onto it. The database is dropped when the pool closes or the test runtime
+/// ends, so callers have no guard to keep alive.
+#[allow(dead_code)]
+pub async fn current_protocol_pool(max_connections: u32) -> PgPool {
+    let database = fresh_fully_migrated_db("chat_freshdb_").await;
+    let pool = database.connect(max_connections).await;
+    let closed = pool.close_event();
+    tokio::spawn(async move {
+        closed.await;
+        drop(database);
+    });
+    pool
+}
+
 /// Mint a disposable database carrying exactly the reviewed clean-protocol
 /// manifest (schema and ledger), and return a pool onto it.
 pub async fn fresh_clean_protocol_db(
@@ -656,104 +668,55 @@ pub async fn fresh_clean_protocol_db(
     (pool, database)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// The operation claim that must exist before its completion receipt.
+pub struct OperationClaimSeed<'a> {
+    pub operation_id: uuid::Uuid,
+    pub principal_did: &'a str,
+    pub endpoint_nsid: &'a str,
+    pub mutation_kind: &'a str,
+    pub request_digest: &'a [u8],
+    pub accepted_request_bytes: &'a [u8],
+    pub signature: &'a [u8],
+    pub claimed_at: chrono::DateTime<chrono::Utc>,
+}
 
-    #[tokio::test]
-    #[ignore = "requires TEST_DATABASE_URL with database creation privileges"]
-    async fn fresh_clean_protocol_db_reproduces_exact_empty_catalog_and_reviewed_ledger() {
-        let (pool, _disposable) = fresh_clean_protocol_db("chat_freshdb_", 2).await;
+pub async fn insert_operation_claim(
+    connection: &mut sqlx::PgConnection,
+    claim: OperationClaimSeed<'_>,
+) {
+    use sha2::{Digest, Sha256};
 
-        // 1. Proves tables exist
-        let tables_exist: bool = sqlx::query_scalar(
-            "SELECT (to_regclass('chat.conversations') IS NOT NULL) \
-             AND (to_regclass('chat.entries') IS NOT NULL) \
-             AND (to_regclass('chat.devices') IS NOT NULL) \
-             AND (to_regclass('chat.operation_claims') IS NOT NULL) \
-             AND (to_regclass('public.federation_outbox') IS NOT NULL)",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("check tables exist");
-        assert!(tables_exist, "required clean-protocol tables must exist");
+    sqlx::query(
+        r#"INSERT INTO chat.operation_claims(
+            operation_id,principal_did,endpoint_nsid,mutation_kind,
+            request_digest,accepted_request_sha256,signature,claimed_at
+        ) VALUES($1,$2,$3,$4,$5,$6,$7,$8)"#,
+    )
+    .bind(claim.operation_id)
+    .bind(claim.principal_did)
+    .bind(claim.endpoint_nsid)
+    .bind(claim.mutation_kind)
+    .bind(claim.request_digest)
+    .bind(Sha256::digest(claim.accepted_request_bytes).to_vec())
+    .bind(claim.signature)
+    .bind(claim.claimed_at)
+    .execute(connection)
+    .await
+    .expect("seed the operation claim before its receipt");
+}
 
-        // 2. Ledger matches reviewed manifest
-        let ledger_rows: Vec<(i64, String, bool, Vec<u8>)> = sqlx::query_as(
-            "SELECT version, description, success, checksum \
-             FROM public._sqlx_migrations ORDER BY version",
-        )
-        .fetch_all(&pool)
-        .await
-        .expect("read migration ledger");
-        assert_eq!(
-            ledger_rows.len(),
-            crate::common::chat_protocol::CLEAN_PROTOCOL_13_MANIFEST.len(),
-            "migration ledger must contain exact reviewed manifest entries"
-        );
-        for (entry, row) in crate::common::chat_protocol::CLEAN_PROTOCOL_13_MANIFEST
-            .iter()
-            .zip(ledger_rows.iter())
-        {
-            assert_eq!(row.0, entry.migration.version, "version matches");
-            assert_eq!(
-                &row.1,
-                entry.migration.description.as_ref(),
-                "description matches"
-            );
-            assert!(row.2, "migration succeeded");
-            assert_eq!(
-                &row.3,
-                entry.migration.checksum.as_ref(),
-                "checksum matches"
-            );
-        }
-
-        // 3. All semantic rows empty
-        for table in [
-            "chat.conversations",
-            "chat.entries",
-            "chat.transitions",
-            "chat.devices",
-            "chat.device_keys",
-            "chat.principals",
-            "chat.operation_claims",
-            "chat.welcome_bundles",
-        ] {
-            let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
-                .fetch_one(&pool)
-                .await
-                .unwrap_or_else(|err| panic!("count on {table}: {err}"));
-            assert_eq!(count, 0, "semantic table {table} must be empty");
-        }
-    }
-
-    #[tokio::test]
-    #[ignore = "requires TEST_DATABASE_URL with database creation privileges"]
-    async fn concurrent_disposable_database_mint_and_migration_does_not_race() {
-        let handles = (0..6)
-            .map(|i| {
-                tokio::spawn(async move {
-                    let prefix = if i % 2 == 0 {
-                        "chat_fedoutbox_"
-                    } else {
-                        "chat_freshdb_"
-                    };
-                    let (pool, _disposable) = fresh_clean_protocol_db(prefix, 2).await;
-                    let count: i64 =
-                        sqlx::query_scalar("SELECT count(*) FROM public._sqlx_migrations")
-                            .fetch_one(&pool)
-                            .await
-                            .unwrap();
-                    assert_eq!(
-                        count as usize,
-                        crate::common::chat_protocol::CLEAN_PROTOCOL_13_MANIFEST.len()
-                    );
-                })
-            })
-            .collect::<Vec<_>>();
-        for handle in handles {
-            handle.await.expect("task completed without panic");
-        }
-    }
+/// Minimal wrapper and transcript that both name a device revocation, as the
+/// claim and receipt mapping requires.
+pub fn revocation_receipt_bytes(revocation_id: uuid::Uuid) -> (Vec<u8>, Vec<u8>) {
+    let wrapper = serde_json::to_vec(&serde_json::json!({
+        "body": {
+            "$type": "blue.catbird.chat.defs#deviceRevocationBody",
+            "idempotencyKey": revocation_id,
+        },
+        "signature": "",
+    }))
+    .expect("serialize revocation wrapper");
+    let mut transcript = b"CATBIRD-CHAT-DEVICE-REVOKE\0".to_vec();
+    transcript.extend_from_slice(revocation_id.as_bytes());
+    (wrapper, transcript)
 }

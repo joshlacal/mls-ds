@@ -279,16 +279,16 @@ async fn mirror_serves_device_evidence(pad_to: usize, key_proof_len: usize) {
     let mut tx = pool.begin().await.unwrap();
     let loaded = load_account_deletions(&mut tx, cid).await.unwrap();
     tx.rollback().await.unwrap();
-    let mut union_entry = serde_json::to_value(&loaded[0]).unwrap();
-    union_entry["$type"] = json!("blue.catbird.chat.defs#accountDeletedEntry");
-    assert_eq!(
-        AccountDeletion::from_entry(&union_entry)
-            .unwrap()
-            .0
-            .evidence,
-        Some(device_evidence),
-        "served byte for byte"
-    );
+    // The generated type leaves out base64 padding, so compare the decoded bytes.
+    let loaded = serde_json::to_value(&loaded[0]).unwrap();
+    let served_evidence: crate::federation::receipt::AccountDeletionEvidence =
+        serde_json::from_value(json!({
+            "actorWrite": loaded["actorWrite"],
+            "keyProof": loaded["keyProof"],
+            "revocationProof": loaded["revocationProof"],
+        }))
+        .unwrap();
+    assert_eq!(served_evidence, device_evidence, "served byte for byte");
 }
 
 #[tokio::test]

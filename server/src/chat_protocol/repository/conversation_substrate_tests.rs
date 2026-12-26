@@ -8,6 +8,11 @@ mod chat_protocol {
     pub(super) use crate::chat_protocol::*;
 }
 
+/// Seed the corpus conversation: ALICE plus a member with a pending Welcome.
+pub(super) async fn seed_corpus_graph_with_pending_welcome(pool: &PgPool) {
+    historical_control_loader::recovery_leg::seed_corpus_graph_with_pending_welcome(pool).await;
+}
+
 mod welcome_terminal_facade_contract {
     use super::chat_protocol::repository::welcome_terminal::{
         classify_welcome_terminal, WelcomeEndpoint, WelcomeTerminalClass, WelcomeTerminalDecision,
@@ -771,9 +776,8 @@ async fn clock_now_millis(pool: &PgPool) -> DateTime<Utc> {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated append-only gate database"]
 async fn g6_invitation_quota_hydrates_all_three_authoritative_dimensions() {
-    let pool = common::chat_protocol::setup_chat_protocol_db(4).await;
+    let pool = common::fresh_db::current_protocol_pool(4).await;
     let inviter = random_plc_did();
     let mut recipients = vec![random_plc_did(), random_plc_did()];
     recipients.sort();
@@ -828,9 +832,8 @@ async fn g6_invitation_quota_hydrates_all_three_authoritative_dimensions() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated append-only gate database"]
 async fn g6_invitation_quota_allows_an_exact_empty_recipient_scope() {
-    let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+    let pool = common::fresh_db::current_protocol_pool(2).await;
     let inviter = random_plc_did();
     let at = clock_now_millis(&pool).await;
     sqlx::query("INSERT INTO chat.principals(user_did,created_at) VALUES($1,$2)")
@@ -852,12 +855,58 @@ async fn g6_invitation_quota_allows_an_exact_empty_recipient_scope() {
         .expect("rollback inviter-only quota proof");
 }
 
+/// Quota counts an invitation through the Creation that issued it, so seed both.
+async fn insert_quota_creation_transition(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    transition_id: Uuid,
+    conversation_id: Uuid,
+    inviter: &str,
+    inviter_device: Uuid,
+    at: DateTime<Utc>,
+) {
+    let key: Vec<u8> = Sha256::digest(inviter_device.as_bytes()).to_vec();
+    sqlx::query(
+        r#"INSERT INTO chat.device_keys(
+            user_did,device_id,key_id,signing_public_key,enrollment_auth_generation,created_at
+        ) SELECT $1,$2,chat.ed25519_key_id($3),$3,1,$4
+           WHERE NOT EXISTS (
+               SELECT 1 FROM chat.device_keys WHERE user_did=$1 AND device_id=$2)"#,
+    )
+    .bind(inviter)
+    .bind(inviter_device)
+    .bind(key)
+    .bind(at)
+    .execute(&mut **tx)
+    .await
+    .expect("ensure quota inviter key");
+    sqlx::query(
+        r#"INSERT INTO chat.transitions(
+            transition_id,conversation_id,kind,actor_did,actor_device_id,actor_key_id,
+            actor_auth_generation,actor_role,actor_device_status,signed_request_bytes,
+            unsigned_projection_bytes,signing_transcript_bytes,request_digest,signature,
+            next_generation,next_state_version,metadata_snapshot_id,entry_seq,accepted_at
+        ) SELECT $1,$2,'creation',$3,$4,key_id,1,'admin','active',$5,$5,$5,$6,$7,0,0,$8,1,$9
+            FROM chat.device_keys WHERE user_did=$3 AND device_id=$4"#,
+    )
+    .bind(transition_id)
+    .bind(conversation_id)
+    .bind(inviter)
+    .bind(inviter_device)
+    .bind(vec![7_u8; 8])
+    .bind(Sha256::digest([7_u8; 8]).to_vec())
+    .bind(vec![10_u8; 64])
+    .bind(Uuid::new_v4())
+    .bind(at)
+    .execute(&mut **tx)
+    .await
+    .expect("insert rollback-only inviting transition");
+}
+
 #[tokio::test]
-#[ignore = "requires the dedicated append-only gate database"]
 async fn g6_invitation_quota_uses_the_trigger_transaction_window_not_trusted_request_time() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 
-    let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+    let pool = common::fresh_db::current_protocol_pool(2).await;
     let inviter = random_plc_did();
     let recipients = [random_plc_did(), random_plc_did()];
     let seeded_at = clock_now_millis(&pool).await;
@@ -911,6 +960,15 @@ async fn g6_invitation_quota_uses_the_trigger_transaction_window_not_trusted_req
         .execute(&mut *tx)
         .await
         .expect("insert rollback-only quota conversation");
+        insert_quota_creation_transition(
+            &mut tx,
+            transition_id,
+            conversation_id,
+            &inviter,
+            inviter_device,
+            created_at,
+        )
+        .await;
         sqlx::query(
             r#"INSERT INTO chat.participants(
                 participant_period_id,conversation_id,user_did,status,role,
@@ -949,14 +1007,13 @@ async fn g6_invitation_quota_uses_the_trigger_transaction_window_not_trusted_req
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated append-only gate database"]
 async fn g6_locked_creation_rejects_a_control_entry_from_another_trusted_instant() {
     use chat_protocol::state_machine::{HydrationAuthority, StateMachineError};
     use chat_protocol::transcript::{
         decode_and_verify_control_entry, rebind_persisted_control_entry,
     };
 
-    let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+    let pool = common::fresh_db::current_protocol_pool(2).await;
     let conversation_id = Uuid::new_v4();
     let fresh = historical_control_loader::recovery_leg::build_fresh_add_crypto_fixture_for_gate(
         conversation_id,
@@ -1360,9 +1417,8 @@ async fn commit_coherent_group_creation(
 /// `chat.conversations` head columns + the current `chat.generation_states`
 /// crypto columns, with `next_entry_seq` from the head and lifecycle exact-mapped.
 #[tokio::test]
-#[ignore = "requires the dedicated gate database"]
 async fn existing_head_hydrates_the_exact_current_coordinate() {
-    let pool = common::chat_protocol::setup_chat_protocol_db(4).await;
+    let pool = common::fresh_db::current_protocol_pool(4).await;
     let base = seed_base(&pool).await;
     let locked_at = clock_now_millis(&pool).await;
 
@@ -1397,9 +1453,8 @@ async fn existing_head_hydrates_the_exact_current_coordinate() {
 /// Absence is fail-closed: no `chat.conversations` row yields `ConversationMissing`,
 /// never a fabricated head.
 #[tokio::test]
-#[ignore = "requires the dedicated gate database"]
 async fn absent_conversation_head_is_conversation_missing() {
-    let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+    let pool = common::fresh_db::current_protocol_pool(2).await;
     let locked_at = clock_now_millis(&pool).await;
 
     let mut tx = pool.begin().await.expect("begin");
@@ -1417,9 +1472,8 @@ async fn absent_conversation_head_is_conversation_missing() {
 /// BLOCKS until the first transaction releases the row lock, then completes. There
 /// is no lock-free hydration path.
 #[tokio::test]
-#[ignore = "requires the dedicated gate database"]
 async fn concurrent_head_hydration_blocks_on_for_update() {
-    let pool = common::chat_protocol::setup_chat_protocol_db(4).await;
+    let pool = common::fresh_db::current_protocol_pool(4).await;
     let base = seed_base(&pool).await;
     let conversation_id = base.conversation_id;
 
@@ -1488,9 +1542,8 @@ fn canonical_pair(a: &str, b: &str) -> (String, String) {
 
 /// No active direct conversation for the pair → `Absent`, under the principals lock.
 #[tokio::test]
-#[ignore = "requires the dedicated gate database"]
 async fn direct_lookup_absent_when_no_active_direct_conversation() {
-    let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+    let pool = common::fresh_db::current_protocol_pool(2).await;
     let (low, high) = canonical_pair(&random_plc_did(), &random_plc_did());
     seed_principal(&pool, &low).await;
     seed_principal(&pool, &high).await;
@@ -1509,9 +1562,8 @@ async fn direct_lookup_absent_when_no_active_direct_conversation() {
 
 /// A non-canonical pair (low !< high) is rejected before any DB access.
 #[tokio::test]
-#[ignore = "requires the dedicated gate database"]
 async fn direct_lookup_rejects_non_canonical_pair() {
-    let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+    let pool = common::fresh_db::current_protocol_pool(2).await;
     let did = random_plc_did();
     let locked_at = clock_now_millis(&pool).await;
 
@@ -1529,9 +1581,8 @@ async fn direct_lookup_rejects_non_canonical_pair() {
 /// the canonical pair is a real serialization point — a second lookup on the same
 /// pair BLOCKS until the first transaction releases the principal-row locks.
 #[tokio::test]
-#[ignore = "requires the dedicated gate database"]
 async fn direct_lookup_blocks_on_principals_pair_for_update() {
-    let pool = common::chat_protocol::setup_chat_protocol_db(4).await;
+    let pool = common::fresh_db::current_protocol_pool(4).await;
     let (low, high) = canonical_pair(&random_plc_did(), &random_plc_did());
     seed_principal(&pool, &low).await;
     seed_principal(&pool, &high).await;
@@ -1569,9 +1620,8 @@ async fn direct_lookup_blocks_on_principals_pair_for_update() {
 /// The creation/absence head witnesses an absent conversation id and mints the
 /// `prior=None`, `next_entry_seq=1` creation head.
 #[tokio::test]
-#[ignore = "requires the dedicated gate database"]
 async fn creation_head_hydrates_absent_conversation() {
-    let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+    let pool = common::fresh_db::current_protocol_pool(2).await;
     let conversation_id = Uuid::new_v4();
     let locked_at = clock_now_millis(&pool).await;
 
@@ -1595,9 +1645,8 @@ async fn creation_head_hydrates_absent_conversation() {
 /// racing fresh creates is the executor's INSERT: the `chat.conversations` PK and
 /// the `conversations_active_direct_pair_uq` partial unique index.)
 #[tokio::test]
-#[ignore = "requires the dedicated gate database"]
 async fn creation_head_rejects_existing_conversation_id() {
-    let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+    let pool = common::fresh_db::current_protocol_pool(2).await;
     let base = seed_base(&pool).await;
     let locked_at = clock_now_millis(&pool).await;
 
@@ -1861,9 +1910,8 @@ async fn commit_coherent_direct_creation(
 /// An ACTIVE direct conversation for the pair → `Existing` carrying that
 /// conversation's current coordinate (lifecycle Active) and a non-zero head digest.
 #[tokio::test]
-#[ignore = "requires the dedicated gate database"]
 async fn direct_lookup_existing_returns_active_direct_coordinate() {
-    let pool = common::chat_protocol::setup_chat_protocol_db(4).await;
+    let pool = common::fresh_db::current_protocol_pool(4).await;
     let (creator, creator_device_id, creator_key_id) = seed_actor(&pool).await;
     let creator_public_key: Vec<u8> =
         sqlx::query_scalar("SELECT signing_public_key FROM chat.device_keys WHERE key_id=$1")
@@ -1918,9 +1966,8 @@ async fn direct_lookup_existing_returns_active_direct_coordinate() {
 /// blob verbatim, re-decodes the canonical tree summary, and mints a non-zero
 /// transaction-local generation-row digest.
 #[tokio::test]
-#[ignore = "requires the dedicated gate database"]
 async fn public_state_hydrates_the_current_generation_witness() {
-    let pool = common::chat_protocol::setup_chat_protocol_db(4).await;
+    let pool = common::fresh_db::current_protocol_pool(4).await;
     let base = seed_base(&pool).await;
     let (expected_snapshot, expected_snapshot_sha) = canonical_snapshot();
     let (expected_tree_bytes, expected_tree_sha) = canonical_tree_summary();
@@ -1977,9 +2024,8 @@ async fn public_state_hydrates_the_current_generation_witness() {
 /// Absence is fail-closed: no `chat.conversations` row yields `ConversationMissing`,
 /// never a fabricated public-state witness.
 #[tokio::test]
-#[ignore = "requires the dedicated gate database"]
 async fn absent_conversation_public_state_is_conversation_missing() {
-    let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+    let pool = common::fresh_db::current_protocol_pool(2).await;
     let locked_at = clock_now_millis(&pool).await;
 
     let mut tx = pool.begin().await.expect("begin");
@@ -1998,9 +2044,8 @@ async fn absent_conversation_public_state_is_conversation_missing() {
 /// the first releases the row lock, then completes. There is no lock-free
 /// hydration path.
 #[tokio::test]
-#[ignore = "requires the dedicated gate database"]
 async fn concurrent_public_state_hydration_blocks_on_for_update() {
-    let pool = common::chat_protocol::setup_chat_protocol_db(4).await;
+    let pool = common::fresh_db::current_protocol_pool(4).await;
     let base = seed_base(&pool).await;
     let conversation_id = base.conversation_id;
 
@@ -2040,9 +2085,8 @@ async fn concurrent_public_state_hydration_blocks_on_for_update() {
 /// Fail-closed: a stored tree summary that is not the exact canonical encoding is
 /// rejected even when its own digest column is self-consistent.
 #[tokio::test]
-#[ignore = "requires the dedicated gate database"]
 async fn public_state_non_canonical_tree_summary_fails_closed() {
-    let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+    let pool = common::fresh_db::current_protocol_pool(2).await;
     let (snapshot, snapshot_sha) = canonical_snapshot();
     let non_canonical_tree = vec![0x6_u8; 8];
     let self_consistent_sha: [u8; 32] = Sha256::digest(&non_canonical_tree).into();
@@ -4033,15 +4077,8 @@ mod historical_control_loader {
     }
 
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn active_conversation_hydrates_zero_terminal_proofs() {
-        let database_url = std::env::var("TEST_DATABASE_URL")
-            .expect("TEST_DATABASE_URL must name the existing gate database");
-        common::chat_protocol::validate_chat_protocol_database_url(Some(&database_url))
-            .expect("unsafe TEST_DATABASE_URL for terminal-proof hydration");
-        let pool = PgPool::connect(&database_url)
-            .await
-            .expect("connect to existing gate database");
+        let pool = common::fresh_db::current_protocol_pool(4).await;
         let cid = Uuid::new_v4();
         let entry = build_real_creation_entry(*cid.as_bytes());
         seed_real_creation_graph(&pool, &entry).await;
@@ -4061,7 +4098,6 @@ mod historical_control_loader {
     }
 
     #[tokio::test]
-    #[ignore = "requires loopback PostgreSQL and creates a private executor database"]
     async fn corpus_bound_creation_fixture_hydrates_through_the_production_aggregate() {
         let (pool, _database) = crate::common::executor_seed::setup().await;
         let cid = Uuid::new_v4();
@@ -4180,7 +4216,6 @@ mod historical_control_loader {
     }
 
     #[tokio::test]
-    #[ignore = "requires loopback PostgreSQL and creates a private executor database"]
     async fn shared_genuine_group_pending_fixture_hydrates_the_signed_invitation_relationship() {
         let fixture = crate::common::executor_seed::private_genuine_group_pending_graph().await;
         let locked_at: DateTime<Utc> =
@@ -4235,7 +4270,6 @@ mod historical_control_loader {
     }
 
     #[tokio::test]
-    #[ignore = "requires loopback PostgreSQL and creates a private executor database"]
     async fn shared_genuine_direct_pending_fixture_hydrates_exact_two_admin_roster() {
         let fixture = crate::common::executor_seed::private_genuine_direct_pending_graph().await;
         let locked_at: DateTime<Utc> =
@@ -4275,7 +4309,6 @@ mod historical_control_loader {
     }
 
     #[tokio::test]
-    #[ignore = "requires loopback PostgreSQL and creates a private executor database"]
     async fn shared_genuine_removal_fixture_hydrates_finite_terminal_interval() {
         let fixture = crate::common::executor_seed::private_genuine_removal_graph().await;
         let locked_at: DateTime<Utc> =
@@ -4348,7 +4381,6 @@ mod historical_control_loader {
     }
 
     #[tokio::test]
-    #[ignore = "requires loopback PostgreSQL and creates a private executor database"]
     async fn shared_genuine_reset_fixture_retires_old_leaf_and_hydrates_successor() {
         let fixture = crate::common::executor_seed::private_genuine_reset_graph().await;
         let locked_at: DateTime<Utc> =
@@ -4439,7 +4471,6 @@ mod historical_control_loader {
     }
 
     #[tokio::test]
-    #[ignore = "requires loopback PostgreSQL and creates a private executor database"]
     async fn shared_genuine_terminal_close_fixture_hydrates_exact_schedule_proof() {
         let fixture = crate::common::executor_seed::private_genuine_terminal_close_graph().await;
         let locked_at: DateTime<Utc> =
@@ -5000,15 +5031,8 @@ mod historical_control_loader {
     }
 
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn terminal_aggregate_hydrates_genuine_committed_close_graph() {
-        let database_url = std::env::var("TEST_DATABASE_URL")
-            .expect("TEST_DATABASE_URL must name the existing gate database");
-        common::chat_protocol::validate_chat_protocol_database_url(Some(&database_url))
-            .expect("unsafe TEST_DATABASE_URL for terminal aggregate proof");
-        let pool = PgPool::connect(&database_url)
-            .await
-            .expect("connect to existing gate database");
+        let pool = common::fresh_db::current_protocol_pool(4).await;
         let cid = commit_genuine_terminal_conversation(&pool).await;
         let committed_lifecycle: (String, String) = sqlx::query_as(
             r#"
@@ -5158,15 +5182,8 @@ mod historical_control_loader {
     }
 
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn active_locked_aggregate_hydrates_genuine_creation_graph() {
-        let database_url = std::env::var("TEST_DATABASE_URL")
-            .expect("TEST_DATABASE_URL must name the existing gate database");
-        common::chat_protocol::validate_chat_protocol_database_url(Some(&database_url))
-            .expect("unsafe TEST_DATABASE_URL for active aggregate");
-        let pool = PgPool::connect(&database_url)
-            .await
-            .expect("connect to existing gate database");
+        let pool = common::fresh_db::current_protocol_pool(4).await;
         let cid = Uuid::new_v4();
         let template = crate::common::frozen_public_state::restore_genesis();
         let coordinate = crate::chat_protocol::snapshot::PublicGroupSnapshotCoordinate::new(
@@ -5284,15 +5301,8 @@ mod historical_control_loader {
     }
 
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn active_locked_aggregate_serializes_on_the_conversation_head() {
-        let database_url = std::env::var("TEST_DATABASE_URL")
-            .expect("TEST_DATABASE_URL must name the existing gate database");
-        common::chat_protocol::validate_chat_protocol_database_url(Some(&database_url))
-            .expect("unsafe TEST_DATABASE_URL for active aggregate");
-        let pool = PgPool::connect(&database_url)
-            .await
-            .expect("connect to existing gate database");
+        let pool = common::fresh_db::current_protocol_pool(4).await;
         let cid = Uuid::new_v4();
         let template = crate::common::frozen_public_state::restore_genesis();
         let coordinate = crate::chat_protocol::snapshot::PublicGroupSnapshotCoordinate::new(
@@ -5345,15 +5355,8 @@ mod historical_control_loader {
     }
 
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn public_state_under_head_uses_no_second_conversation_lock() {
-        let database_url = std::env::var("TEST_DATABASE_URL")
-            .expect("TEST_DATABASE_URL must name the existing gate database");
-        common::chat_protocol::validate_chat_protocol_database_url(Some(&database_url))
-            .expect("unsafe TEST_DATABASE_URL for single-lock proof");
-        let pool = PgPool::connect(&database_url)
-            .await
-            .expect("connect to existing gate database");
+        let pool = common::fresh_db::current_protocol_pool(4).await;
         let cid = Uuid::new_v4();
         let template = crate::common::frozen_public_state::restore_genesis();
         let coordinate = crate::chat_protocol::snapshot::PublicGroupSnapshotCoordinate::new(
@@ -5730,9 +5733,8 @@ mod historical_control_loader {
     /// The loader reads the durable entry + JOINed key and re-verifies through the
     /// crypto seam; its output byte-equals the in-memory path over the same bytes.
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn loader_reproduces_in_memory_historical_control_evidence() {
-        let pool = common::chat_protocol::setup_chat_protocol_db(4).await;
+        let pool = common::fresh_db::current_protocol_pool(4).await;
         let cid = Uuid::new_v4();
         let entry = build_real_creation_entry(*cid.as_bytes());
         let transition_id = seed_real_creation_graph(&pool, &entry).await;
@@ -5760,9 +5762,8 @@ mod historical_control_loader {
     /// A transition id with no durable entry fails closed with `EntryMissing`,
     /// never a fabricated evidence value.
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn loader_absent_entry_fails_closed() {
-        let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+        let pool = common::fresh_db::current_protocol_pool(2).await;
         let cid = Uuid::new_v4();
         let entry = build_real_creation_entry(*cid.as_bytes());
         let _seeded = seed_real_creation_graph(&pool, &entry).await;
@@ -5799,9 +5800,8 @@ mod historical_control_loader {
     /// role established by creation (`role_producer == None`), no invitation, no
     /// acceptance.
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn participant_leg_hydrates_the_genesis_admin() {
-        let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+        let pool = common::fresh_db::current_protocol_pool(2).await;
         let cid = Uuid::new_v4();
         let entry = build_real_creation_entry(*cid.as_bytes());
         let _creation = seed_real_creation_graph(&pool, &entry).await;
@@ -5851,9 +5851,8 @@ mod historical_control_loader {
     /// conversation_id, which the authority requires to equal the locked one.
     /// Fails closed with `InvalidProvenance` (never coerced into evidence).
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn participant_leg_fails_closed_when_provenance_binds_a_foreign_conversation() {
-        let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+        let pool = common::fresh_db::current_protocol_pool(2).await;
         let cid = Uuid::new_v4();
         let entry = build_real_creation_entry(*cid.as_bytes());
         let _creation = seed_real_creation_graph(&pool, &entry).await;
@@ -5889,9 +5888,8 @@ mod historical_control_loader {
     /// (`end == None`). The opening evidence byte-equals the directly loaded
     /// historical control transition.
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn interval_leg_hydrates_the_genesis_creation_interval() {
-        let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+        let pool = common::fresh_db::current_protocol_pool(2).await;
         let cid = Uuid::new_v4();
         let entry = build_real_creation_entry(*cid.as_bytes());
         let creation = seed_real_creation_graph(&pool, &entry).await;
@@ -5941,9 +5939,8 @@ mod historical_control_loader {
     /// conversation_id, which the authority requires to equal the locked one.
     /// Fails closed with `InvalidProvenance` (never coerced into evidence).
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn interval_leg_fails_closed_when_opening_provenance_binds_a_foreign_conversation() {
-        let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+        let pool = common::fresh_db::current_protocol_pool(2).await;
         let cid = Uuid::new_v4();
         let entry = build_real_creation_entry(*cid.as_bytes());
         let _creation = seed_real_creation_graph(&pool, &entry).await;
@@ -5984,9 +5981,8 @@ mod historical_control_loader {
     /// genesis seed that is the creation transition; the evidence byte-equals the
     /// directly loaded historical control transition (same loader atom, same key).
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn producer_leg_hydrates_the_genesis_creation_transition() {
-        let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+        let pool = common::fresh_db::current_protocol_pool(2).await;
         let cid = Uuid::new_v4();
         let entry = build_real_creation_entry(*cid.as_bytes());
         let creation = seed_real_creation_graph(&pool, &entry).await;
@@ -6015,9 +6011,8 @@ mod historical_control_loader {
     /// conversation_id, which the authority requires to equal the locked one.
     /// Fails closed with `InvalidProvenance`.
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn producer_leg_fails_closed_when_authority_binds_a_foreign_conversation() {
-        let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+        let pool = common::fresh_db::current_protocol_pool(2).await;
         let cid = Uuid::new_v4();
         let entry = build_real_creation_entry(*cid.as_bytes());
         let _creation = seed_real_creation_graph(&pool, &entry).await;
@@ -6038,9 +6033,8 @@ mod historical_control_loader {
     /// A conversation id with no row (hence no current generation-state) fails
     /// closed with `ConversationMissing`, never a fabricated producer.
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn producer_leg_fails_closed_when_conversation_is_absent() {
-        let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+        let pool = common::fresh_db::current_protocol_pool(2).await;
         let cid = Uuid::new_v4();
         let entry = build_real_creation_entry(*cid.as_bytes());
         let _creation = seed_real_creation_graph(&pool, &entry).await;
@@ -6088,9 +6082,8 @@ mod historical_control_loader {
     /// control transition and the leg's metadata byte-equals that transition's
     /// body metadata (`metadata_version == 1`).
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn metadata_leg_hydrates_the_genesis_creation_metadata() {
-        let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+        let pool = common::fresh_db::current_protocol_pool(2).await;
         let cid = Uuid::new_v4();
         let entry = build_real_creation_entry(*cid.as_bytes());
         let creation = seed_real_creation_graph(&pool, &entry).await;
@@ -6136,9 +6129,8 @@ mod historical_control_loader {
     /// conversation_id, which the authority requires to equal the locked one.
     /// Fails closed with `InvalidProvenance`.
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn metadata_leg_fails_closed_when_authority_binds_a_foreign_conversation() {
-        let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+        let pool = common::fresh_db::current_protocol_pool(2).await;
         let cid = Uuid::new_v4();
         let entry = build_real_creation_entry(*cid.as_bytes());
         let _creation = seed_real_creation_graph(&pool, &entry).await;
@@ -6160,9 +6152,8 @@ mod historical_control_loader {
     /// fabricated binding or producer. An existing conversation with no
     /// same-generation candidate is instead fail-closed by the selector.
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn metadata_leg_returns_none_only_when_the_conversation_is_absent() {
-        let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+        let pool = common::fresh_db::current_protocol_pool(2).await;
         let cid = Uuid::new_v4();
         let entry = build_real_creation_entry(*cid.as_bytes());
         let _creation = seed_real_creation_graph(&pool, &entry).await;
@@ -6621,7 +6612,7 @@ mod historical_control_loader {
         };
         use crate::chat_protocol::repository::execution_context::{
             apply_device_revocation_batch_sequential,
-            apply_device_revocation_batch_unscoped_for_test,
+            apply_device_revocation_batch_unscoped_for_test, hydrate_execution_context,
             hydrate_execution_context_unscoped_for_test, prepare_device_revocation_batch_execution,
             prepare_device_revocation_batch_execution_from_contexts_for_test,
             validate_g6_prelude_binding, ConversationExecutionArtifacts,
@@ -7590,20 +7581,15 @@ mod historical_control_loader {
         const ROLE_ADMIN_AT: &str = "2026-12-01T22:59:43.000Z";
         const ROLE_MEMBER_AT: &str = "2026-12-01T22:59:44.000Z";
 
-        async fn g6_gate_pool(label: &str) -> PgPool {
-            const FIXED_GATE_DB: &str =
-                "postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722";
-            let database_url = std::env::var("TEST_DATABASE_URL")
-                .expect("TEST_DATABASE_URL must name the existing gate database");
-            assert_eq!(
-                database_url, FIXED_GATE_DB,
-                "G6 {label} may write only its dedicated append-only database"
-            );
-            common::chat_protocol::validate_chat_protocol_database_url(Some(&database_url))
-                .unwrap_or_else(|_| panic!("unsafe TEST_DATABASE_URL for G6 {label}"));
-            PgPool::connect(&database_url)
-                .await
-                .unwrap_or_else(|error| panic!("connect to G6 gate database for {label}: {error}"))
+        /// Explicit local routes: a participant missing here is refused.
+        fn local_routes<'a>(
+            dids: impl IntoIterator<Item = &'a String>,
+        ) -> std::collections::HashMap<String, Option<String>> {
+            dids.into_iter().map(|did| (did.clone(), None)).collect()
+        }
+
+        async fn g6_gate_pool() -> PgPool {
+            common::fresh_db::current_protocol_pool(4).await
         }
 
         const BOB_SIGNING_SEED: [u8; 32] = [
@@ -7613,15 +7599,8 @@ mod historical_control_loader {
         ];
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn genuine_multi_participant_policy_role_aggregate_seal() {
-            let database_url = std::env::var("TEST_DATABASE_URL")
-                .expect("TEST_DATABASE_URL must name the existing gate database");
-            common::chat_protocol::validate_chat_protocol_database_url(Some(&database_url))
-                .expect("unsafe TEST_DATABASE_URL for genuine role aggregate");
-            let pool = PgPool::connect(&database_url)
-                .await
-                .expect("connect to existing gate database");
+            let pool = common::fresh_db::current_protocol_pool(4).await;
 
             let corpus_key_package_ref = validate_exact_corpus_recovery_artifacts();
             let manifest = corpus_manifest();
@@ -8312,9 +8291,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_entry_bearing_executor_rejects_entryless_authority_before_writes() {
-            let pool = g6_gate_pool("entry-bearing authority proof").await;
+            let pool = g6_gate_pool().await;
             let (graph, fixture) = g6_revocation_preflight_fixture(&pool).await;
             let (plan, context) = g6_policy_plan(&graph, &fixture.conversation_state);
             let cid = Uuid::from_bytes(graph.entry.cid);
@@ -8352,9 +8330,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_revocation_batch_preflight_rejects_control_authority_before_writes() {
-            let pool = g6_gate_pool("batch authority proof").await;
+            let pool = g6_gate_pool().await;
             let (_, fixture) = g6_revocation_preflight_fixture(&pool).await;
             let batch = fixture.batch(Vec::new(), vec![fixture.conversation_plan.clone()]);
             let mut context = fixture.context.clone();
@@ -8377,9 +8354,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_revocation_batch_preflight_rejects_wrong_count_before_writes() {
-            let pool = g6_gate_pool("batch count proof").await;
+            let pool = g6_gate_pool().await;
             let (_, fixture) = g6_revocation_preflight_fixture(&pool).await;
             let (available_ref, binding) = append_g6_available_package(&pool, &fixture).await;
             let batch = fixture.batch(vec![binding], vec![fixture.conversation_plan.clone()]);
@@ -8399,9 +8375,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_revocation_batch_preflight_rejects_wrong_id_before_writes() {
-            let pool = g6_gate_pool("batch identity proof").await;
+            let pool = g6_gate_pool().await;
             let (_, fixture) = g6_revocation_preflight_fixture(&pool).await;
             let batch = fixture.batch(Vec::new(), vec![fixture.conversation_plan.clone()]);
             let mut context = fixture.context.clone();
@@ -8426,9 +8401,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_revocation_batch_preflight_rejects_wrong_kind_before_writes() {
-            let pool = g6_gate_pool("batch plan-kind proof").await;
+            let pool = g6_gate_pool().await;
             let (graph, fixture) = g6_revocation_preflight_fixture(&pool).await;
             let (policy_plan, mut context) = g6_policy_plan(&graph, &fixture.conversation_state);
             context.authority = ExecutionAuthority::Entryless {
@@ -8455,9 +8429,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_sequential_revocation_chains_same_device_welcome_events() {
-            let pool = g6_gate_pool("sequential predecessor-chain proof").await;
+            let pool = g6_gate_pool().await;
             let first_invitee = unique_acceptance_invitee();
             let second_invitee = same_device_invitee(&first_invitee, Uuid::new_v4());
 
@@ -8907,9 +8880,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_sequential_revocation_rejects_later_invalid_authority_before_any_write() {
-            let pool = g6_gate_pool("sequential authority preflight proof").await;
+            let pool = g6_gate_pool().await;
             let first_invitee = unique_acceptance_invitee();
             let second_invitee = same_device_invitee(&first_invitee, Uuid::new_v4());
             let first_graph = commit_genuine_policy_acceptance_fulfillment_at_for_invitee(
@@ -9084,9 +9056,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_sequential_revocation_rejects_missing_duplicate_and_extra_artifacts() {
-            let pool = g6_gate_pool("sequential artifact-set preflight").await;
+            let pool = g6_gate_pool().await;
             let (_, fixture) = g6_revocation_preflight_fixture(&pool).await;
             let (available_ref, _) = append_g6_available_package(&pool, &fixture).await;
             let cid = Uuid::from_bytes(
@@ -9193,21 +9164,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_actor_role_is_locked_predecessor_role_during_self_demotion() {
-            const FIXED_GATE_DB: &str =
-                "postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722";
-            let database_url = std::env::var("TEST_DATABASE_URL")
-                .expect("TEST_DATABASE_URL must name the existing gate database");
-            assert_eq!(
-                database_url, FIXED_GATE_DB,
-                "G6 actor-role proof may write only its dedicated append-only database"
-            );
-            common::chat_protocol::validate_chat_protocol_database_url(Some(&database_url))
-                .expect("unsafe TEST_DATABASE_URL for G6 actor-role proof");
-            let pool = PgPool::connect(&database_url)
-                .await
-                .expect("connect to existing G6 gate database");
+            let pool = common::fresh_db::current_protocol_pool(4).await;
 
             let graph = commit_genuine_policy_acceptance_fulfillment_at(
                 &pool,
@@ -9443,9 +9401,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_prepared_executor_cancel_and_panic_drop_savepoint_before_outer_reuse() {
-            let pool = g6_gate_pool("prepared executor cancellation and panic atomicity").await;
+            let pool = g6_gate_pool().await;
             let graph = commit_genuine_policy_acceptance_fulfillment_at(
                 &pool,
                 Uuid::new_v4(),
@@ -9562,9 +9519,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_welcome_expiry_rejects_caller_supplied_event_payload() {
-            let pool = g6_gate_pool("Welcome-expiry server-owned payload RED").await;
+            let pool = g6_gate_pool().await;
             let graph = commit_genuine_policy_acceptance_fulfillment_at(
                 &pool,
                 Uuid::new_v4(),
@@ -9599,9 +9555,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_welcome_expiry_facade_requires_same_transaction() {
-            let pool = g6_gate_pool("Welcome-expiry same-transaction proof").await;
+            let pool = g6_gate_pool().await;
             let graph = commit_genuine_policy_acceptance_fulfillment_at(
                 &pool,
                 Uuid::new_v4(),
@@ -9649,9 +9604,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_facade_retains_canonical_device_lock_until_transaction_ends() {
-            let pool = g6_gate_pool("facade device-lock retention proof").await;
+            let pool = g6_gate_pool().await;
             let graph = commit_genuine_policy_acceptance_fulfillment_at(
                 &pool,
                 Uuid::new_v4(),
@@ -9733,21 +9687,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn terminal_family_b_fulfilled_leave_and_later_rejoin() {
-            const FIXED_GATE_DB: &str =
-                "postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722";
-            let database_url = std::env::var("TEST_DATABASE_URL")
-                .expect("TEST_DATABASE_URL must name the existing gate database");
-            assert_eq!(
-                database_url, FIXED_GATE_DB,
-                "terminal-family B may write only its dedicated append-only database"
-            );
-            common::chat_protocol::validate_chat_protocol_database_url(Some(&database_url))
-                .expect("unsafe TEST_DATABASE_URL for terminal-family B");
-            let pool = PgPool::connect(&database_url)
-                .await
-                .expect("connect to existing terminal-family B database");
+            let pool = common::fresh_db::current_protocol_pool(4).await;
             let manifest = corpus_manifest();
             let cid = Uuid::parse_str(manifest["identifiers"]["conversationId"].as_str().unwrap())
                 .unwrap();
@@ -11320,6 +11261,7 @@ mod historical_control_loader {
         fn add_pending_invitee_to_creation(
             mut entry: RealCreationEntry,
             invitee: &AcceptanceInvitee,
+            role: &str,
         ) -> RealCreationEntry {
             let mut wrapper: Value =
                 serde_json::from_slice(&entry.raw_wrapper).expect("parse Creation wrapper");
@@ -11333,7 +11275,7 @@ mod historical_control_loader {
                 .push(json!({
                     "userDid": &invitee.did,
                     "status": "pending",
-                    "role": "member",
+                    "role": role,
                     "invitationProvenance": {
                         "invitationTransitionId": transition_id,
                         "invitedByDid": &entry.actor_did,
@@ -12022,8 +11964,11 @@ mod historical_control_loader {
             .fetch_all(&mut **tx)
             .await
             .expect("project exact Creation entry audience");
+            // A pending invitee is woken by the event but has no entry access
+            // until it accepts and gains a leaf (CHAT_PROTOCOL section 9).
             let expected_entry_recipients = expected_audience
                 .iter()
+                .filter(|(did, _)| *did == leaf_did)
                 .map(|(did, device_id)| (did.clone(), *device_id, "control".to_owned()))
                 .collect::<Vec<_>>();
             assert_eq!(entry_recipients, expected_entry_recipients);
@@ -12214,7 +12159,6 @@ mod historical_control_loader {
             for table in [
                 "application_intervals",
                 "application_schedule_terminal_proofs",
-                "blob_bindings",
                 "entry_recipients",
                 "inventory_conversation_items",
                 "welcome_bundles",
@@ -12310,7 +12254,6 @@ mod historical_control_loader {
             for table in [
                 "application_intervals",
                 "application_schedule_terminal_proofs",
-                "blob_bindings",
                 "entry_recipients",
                 "inventory_conversation_items",
                 "welcome_bundles",
@@ -12503,6 +12446,15 @@ mod historical_control_loader {
             .execute(&mut **tx)
             .await
             .expect("insert rollback-only quota conversation");
+            super::super::insert_quota_creation_transition(
+                tx,
+                transition_id,
+                conversation_id,
+                inviter,
+                inviter_device,
+                at,
+            )
+            .await;
             sqlx::query(
                 r#"INSERT INTO chat.participants(
                     participant_period_id,conversation_id,user_did,status,role,
@@ -12769,9 +12721,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_full_production_creation_path_applies_then_rolls_back_without_residue() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(6).await;
+            let pool = common::fresh_db::current_protocol_pool(6).await;
             let trusted_at: DateTime<Utc> =
                 sqlx::query_scalar("SELECT date_trunc('milliseconds', clock_timestamp())")
                     .fetch_one(&pool)
@@ -13025,7 +12976,7 @@ mod historical_control_loader {
                     is_remote: false,
                     sequencer_ds: None,
                     sequencer_term: 0,
-                    participant_ds_dids: std::collections::HashMap::new(),
+                    participant_ds_dids: local_routes([&entry.actor_did]),
                 },
             )
             .await
@@ -13398,7 +13349,7 @@ mod historical_control_loader {
                     is_remote: false,
                     sequencer_ds: None,
                     sequencer_term: 0,
-                    participant_ds_dids: std::collections::HashMap::new(),
+                    participant_ds_dids: local_routes([&entry.actor_did, &invitee.did]),
                 },
             )
             .await
@@ -13710,7 +13661,9 @@ mod historical_control_loader {
             .fetch_all(&mut *tx)
             .await
             .expect("project independent Policy entry audience");
-            let expected_policy_entry_audience = expected_audience
+            // This Policy invites nobody, so only the creator's leaf hears of it.
+            let leaf_audience = [(entry.actor_did.clone(), entry.actor_device_id)];
+            let expected_policy_entry_audience = leaf_audience
                 .iter()
                 .map(|(did, device)| (did.clone(), *device, "control".to_owned()))
                 .collect::<Vec<_>>();
@@ -13730,7 +13683,7 @@ mod historical_control_loader {
             .fetch_all(&mut *tx)
             .await
             .expect("project independent Policy event audience");
-            let expected_policy_event_audience = expected_audience
+            let expected_policy_event_audience = leaf_audience
                 .iter()
                 .map(|(did, device)| {
                     (
@@ -13801,7 +13754,7 @@ mod historical_control_loader {
                     (
                         non_add_context.events[0].event_id,
                         "conversationChanged".to_owned(),
-                        2,
+                        1,
                         1,
                     ),
                 ],
@@ -14299,15 +14252,15 @@ mod historical_control_loader {
                     ),
                 "second-response negatives require an Acknowledgement or Rejection terminal winner"
             );
-            let pool = common::chat_protocol::setup_chat_protocol_db(6).await;
+            let pool = common::fresh_db::current_protocol_pool(6).await;
             let sampled_at: DateTime<Utc> =
                 sqlx::query_scalar("SELECT date_trunc('second', clock_timestamp())")
                     .fetch_one(&pool)
                     .await
                     .expect("sample lifecycle trusted instant");
             // The Reset matrix deliberately builds one leaf whose `not_before`
-            // equals the locked protocol instant so the production verifier
-            // rejects that strict lower-bound equality. OpenMLS also validates
+            // is one second after the locked protocol instant so the production
+            // verifier rejects it as not yet valid. OpenMLS also validates
             // the same leaf against `SystemTime::now()` while importing the
             // fixture GroupInfo. Keep the protocol clock ten seconds behind the
             // sampled PostgreSQL wall clock so the leaf is current for the
@@ -14350,8 +14303,19 @@ mod historical_control_loader {
             );
             let decoy = unique_acceptance_invitee();
             let lock_decoy = unique_acceptance_invitee();
-            let entry = add_pending_invitee_to_creation(entry, &invitee);
-            let entry = add_pending_invitee_to_creation(entry, &decoy);
+            // Only an admin may request a group Reset; group Creation forbids
+            // non-member pending invitees, so the delegated run promotes the
+            // active invitee to admin through a genuine Policy transition
+            // right after Fulfillment.
+            let invitee_role = if delegated_reset_request {
+                "admin"
+            } else {
+                "member"
+            };
+            let delegated_offset: i64 = if delegated_reset_request { 1 } else { 0 };
+            let delegated_offset_u64: u64 = if delegated_reset_request { 1 } else { 0 };
+            let entry = add_pending_invitee_to_creation(entry, &invitee, "member");
+            let entry = add_pending_invitee_to_creation(entry, &decoy, "member");
             let creation_transition_id = Uuid::parse_str(
                 serde_json::from_slice::<Value>(&entry.raw_wrapper)
                     .expect("parse lifecycle Creation")["body"]["transitionId"]
@@ -14470,6 +14434,25 @@ mod historical_control_loader {
                     .expect("Welcome terminal time canonical"),
                 )
             });
+            let promote_at = trusted_at + chrono::Duration::milliseconds(500);
+            let promote_text = promote_at.to_rfc3339_opts(SecondsFormat::Millis, true);
+            let promote_policy = delegated_reset_request.then(|| {
+                genuine_policy_control(
+                    &entry,
+                    committed.coordinate(),
+                    5,
+                    &promote_text,
+                    vec![GenuinePolicyChange::ChangeRole(
+                        &invitee.did,
+                        ParticipantRole::Admin,
+                    )],
+                )
+            });
+            let promote_state = delegated_reset_request.then(|| rebound_state(&committed, 4));
+            let reset_base_coordinate = promote_state
+                .as_ref()
+                .map(|state| state.coordinate())
+                .unwrap_or_else(|| committed.coordinate());
             let prior_bound_recovery_at = trusted_at + chrono::Duration::seconds(1);
             let prior_bound_recovery_text =
                 prior_bound_recovery_at.to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -14480,7 +14463,7 @@ mod historical_control_loader {
             let prior_bound_recovery_request = build_signed_recovery_request_at(
                 &entry,
                 prior_bound_recovery_request_id,
-                committed.coordinate(),
+                reset_base_coordinate,
                 &prior_bound_recovery_signed_text,
             );
             let (prior_bound_key_package_ref, prior_bound_key_package_wrapper) =
@@ -14520,11 +14503,11 @@ mod historical_control_loader {
                 reset_request_signer,
                 SignedMutationKind::ResetRequest,
                 RESET_ENTRY_KIND,
-                5,
+                5 + delegated_offset_u64,
                 Uuid::new_v4(),
                 &reset_request_text,
                 &reset_request_signed_text,
-                Some(committed.coordinate()),
+                Some(reset_base_coordinate),
             );
             let mut reset_participants = vec![
                 json!({
@@ -14534,7 +14517,7 @@ mod historical_control_loader {
                 }),
                 json!({
                     "userDid": invitee.did,
-                    "role": "member",
+                    "role": invitee_role,
                     "status": "active",
                     "invitationProvenance": {
                         "invitedByDid": entry.actor_did,
@@ -14553,16 +14536,16 @@ mod historical_control_loader {
             let reset_activation = build_real_reset_activation(
                 &entry,
                 reset_request.request_id,
-                committed.coordinate(),
-                6,
+                reset_base_coordinate,
+                6 + delegated_offset_u64,
                 Value::Array(reset_participants.clone()),
                 reset_activation_at,
             );
             let non_admin_reset_activation = build_real_reset_activation(
                 &delegated_reset_request_entry,
                 reset_request.request_id,
-                committed.coordinate(),
-                6,
+                reset_base_coordinate,
+                6 + delegated_offset_u64,
                 Value::Array(reset_participants),
                 reset_activation_at,
             );
@@ -14571,6 +14554,9 @@ mod historical_control_loader {
             );
             let policy_trusted = TrustedRequestInstant::from_canonical_for_test(
                 CanonicalTimestamp::parse(&trusted_text).expect("Policy time canonical"),
+            );
+            let promote_trusted = TrustedRequestInstant::from_canonical_for_test(
+                CanonicalTimestamp::parse(&promote_text).expect("promote Policy time canonical"),
             );
             let acceptance_trusted = TrustedRequestInstant::from_canonical_for_test(
                 CanonicalTimestamp::parse(&trusted_text).expect("Acceptance time canonical"),
@@ -15140,6 +15126,34 @@ mod historical_control_loader {
             } else {
                 None
             };
+            let promote_request = if let Some(promote) = promote_policy.as_ref() {
+                Some(
+                    match authorize_signed_request(
+                        &pool,
+                        crate::chat_protocol::dpop::repository_test_evidence::ordinary_device_with_binding(
+                            Uuid::new_v4(),
+                            Uuid::new_v4().as_bytes()[..12].try_into().unwrap(),
+                            "blue.catbird.chat.submitTransition",
+                            &promote_text,
+                            &entry.actor_did,
+                            entry.actor_device_id,
+                            &actor_jkt,
+                        ),
+                        decode_canonical_signed_mutation(&promote.entry.signed_request_bytes)
+                            .expect("promote Policy canonical for authorization"),
+                    )
+                    .await
+                    .expect("authorize delegated admin promotion Policy")
+                    {
+                        AuthorizationOutcome::FirstExecution(authority) => authority,
+                        AuthorizationOutcome::CompletedReplay(_) => {
+                            panic!("fresh promote Policy replayed")
+                        }
+                    },
+                )
+            } else {
+                None
+            };
             let prior_bound_recovery_authority = match authorize_signed_request(
                 &pool,
                 crate::chat_protocol::dpop::repository_test_evidence::ordinary_device_with_binding(
@@ -15304,7 +15318,7 @@ mod historical_control_loader {
                     is_remote: false,
                     sequencer_ds: None,
                     sequencer_term: 0,
-                    participant_ds_dids: std::collections::HashMap::new(),
+                    participant_ds_dids: local_routes([&entry.actor_did, &invitee.did, &decoy.did]),
                 },
             )
             .await
@@ -15377,7 +15391,7 @@ mod historical_control_loader {
                     is_remote: false,
                     sequencer_ds: None,
                     sequencer_term: 0,
-                    participant_ds_dids: std::collections::HashMap::new(),
+                    participant_ds_dids: local_routes([&entry.actor_did, &invitee.did, &decoy.did]),
                 },
             )
             .await
@@ -15843,39 +15857,39 @@ mod historical_control_loader {
             .await
             .expect("read complete exact Acceptance durable graph");
             assert!(acceptance_graph_exact);
-            let acceptance_total_cardinality: bool = sqlx::query_scalar(
-                r#"SELECT
-                    (SELECT count(*) FROM chat.conversations WHERE conversation_id=$1)=1
-                    AND (SELECT count(*) FROM chat.generations WHERE conversation_id=$1)=1
-                    AND (SELECT count(*) FROM chat.generation_states WHERE conversation_id=$1)=3
-                    AND (SELECT count(*) FROM chat.transitions WHERE conversation_id=$1)=3
-                    AND (SELECT count(*) FROM chat.entries WHERE conversation_id=$1)=3
-                    AND (SELECT count(*) FROM chat.metadata_snapshots WHERE conversation_id=$1)=1
-                    AND (SELECT count(*) FROM chat.participants WHERE conversation_id=$1)=3
-                    AND (SELECT count(*) FROM chat.participants
-                          WHERE conversation_id=$1 AND current_membership)=2
-                    AND (SELECT count(*) FROM chat.member_devices WHERE conversation_id=$1)=1
-                    AND (SELECT count(*) FROM chat.application_intervals
-                          WHERE conversation_id=$1)=1
-                    AND (SELECT count(*) FROM chat.leaf_recovery_requests
-                          WHERE conversation_id=$1)=1
-                    AND (SELECT count(*) FROM chat.key_package_reservations
-                          WHERE conversation_id=$1)=1
-                    AND (SELECT count(*) FROM chat.welcome_bundles
-                          WHERE conversation_id=$1)=0
-                    AND (SELECT count(*) FROM chat.entry_recipients
-                          WHERE conversation_id=$1)=8
-                    AND (SELECT count(*) FROM chat.events event
+            let acceptance_counts: Vec<i64> = sqlx::query_scalar(
+                r#"SELECT ARRAY[
+                    (SELECT count(*) FROM chat.conversations WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.generations WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.generation_states WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.transitions WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.entries WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.metadata_snapshots WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.participants WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.participants
+                          WHERE conversation_id=$1 AND current_membership),
+                    (SELECT count(*) FROM chat.member_devices WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.application_intervals
+                          WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.leaf_recovery_requests
+                          WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.key_package_reservations
+                          WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.welcome_bundles
+                          WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.entry_recipients
+                          WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.events event
                           WHERE event.protocol_instance_id=$2
-                            AND position($3::bytea IN event.payload_bytes)>0)=3
-                    AND (SELECT count(*) FROM chat.event_recipients recipient
+                            AND position($3::bytea IN event.payload_bytes)>0),
+                    (SELECT count(*) FROM chat.event_recipients recipient
                           JOIN chat.events event USING(event_position)
                           WHERE event.protocol_instance_id=$2
-                            AND position($3::bytea IN event.payload_bytes)>0)=8
-                    AND (SELECT count(*) FROM chat.outbox outbox
+                            AND position($3::bytea IN event.payload_bytes)>0),
+                    (SELECT count(*) FROM chat.outbox outbox
                           JOIN chat.events event USING(event_position)
                           WHERE event.protocol_instance_id=$2
-                            AND position($3::bytea IN event.payload_bytes)>0)=3"#,
+                            AND position($3::bytea IN event.payload_bytes)>0)]"#,
             )
             .bind(conversation_id)
             .bind(protocol_instance_id)
@@ -15883,7 +15897,12 @@ mod historical_control_loader {
             .fetch_one(&mut *tx)
             .await
             .expect("read exact total Acceptance cardinalities");
-            assert!(acceptance_total_cardinality);
+            // In query order. Entries reach leaves only: the creator alone for the
+            // first three. The Creation event also wakes both pending invitees.
+            assert_eq!(
+                acceptance_counts,
+                [1, 1, 3, 3, 3, 1, 3, 2, 1, 1, 1, 1, 0, 3, 3, 5, 3]
+            );
 
             sqlx::query("SET CONSTRAINTS ALL DEFERRED")
                 .execute(&mut *tx)
@@ -16672,58 +16691,58 @@ mod historical_control_loader {
             .await
             .expect("read exact participant-leaf-interval chain");
             assert!(exact_period_chain);
-            let fulfillment_total_cardinality: bool = sqlx::query_scalar(
-                r#"SELECT
-                    (SELECT count(*) FROM chat.conversations WHERE conversation_id=$1)=1
-                    AND (SELECT count(*) FROM chat.generations WHERE conversation_id=$1)=1
-                    AND (SELECT count(*) FROM chat.generation_states WHERE conversation_id=$1)=4
-                    AND (SELECT count(*) FROM chat.transitions WHERE conversation_id=$1)=4
-                    AND (SELECT count(*) FROM chat.entries WHERE conversation_id=$1)=4
-                    AND (SELECT count(*) FROM chat.metadata_snapshots WHERE conversation_id=$1)=2
-                    AND (SELECT count(*) FROM chat.participants WHERE conversation_id=$1)=3
-                    AND (SELECT count(*) FROM chat.participants
-                          WHERE conversation_id=$1 AND current_membership)=2
-                    AND (SELECT count(*) FROM chat.member_devices WHERE conversation_id=$1)=2
-                    AND (SELECT count(*) FROM chat.member_devices
-                          WHERE conversation_id=$1 AND active)=2
-                    AND (SELECT count(*) FROM chat.application_intervals
-                          WHERE conversation_id=$1)=2
-                    AND (SELECT count(*) FROM chat.application_intervals
-                          WHERE conversation_id=$1 AND terminal_seq IS NULL)=2
-                    AND (SELECT count(*) FROM chat.leaf_recovery_requests
-                          WHERE conversation_id=$1)=1
-                    AND (SELECT count(*) FROM chat.key_package_reservations
-                          WHERE conversation_id=$1)=1
-                    AND (SELECT count(*) FROM chat.key_packages
-                          WHERE owner_did=$2 AND owner_device_id=$3)=1
-                    AND (SELECT count(*) FROM chat.welcome_bundles
-                          WHERE conversation_id=$1)=1
-                    AND (SELECT count(*) FROM chat.welcome_deliveries delivery
+            let fulfillment_counts: Vec<i64> = sqlx::query_scalar(
+                r#"SELECT ARRAY[
+                    (SELECT count(*) FROM chat.conversations WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.generations WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.generation_states WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.transitions WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.entries WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.metadata_snapshots WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.participants WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.participants
+                          WHERE conversation_id=$1 AND current_membership),
+                    (SELECT count(*) FROM chat.member_devices WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.member_devices
+                          WHERE conversation_id=$1 AND active),
+                    (SELECT count(*) FROM chat.application_intervals
+                          WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.application_intervals
+                          WHERE conversation_id=$1 AND terminal_seq IS NULL),
+                    (SELECT count(*) FROM chat.leaf_recovery_requests
+                          WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.key_package_reservations
+                          WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.key_packages
+                          WHERE owner_did=$2 AND owner_device_id=$3),
+                    (SELECT count(*) FROM chat.welcome_bundles
+                          WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.welcome_deliveries delivery
                           JOIN chat.welcome_bundles bundle USING(welcome_id)
-                          WHERE bundle.conversation_id=$1)=1
-                    AND (SELECT count(*) FROM chat.entry_recipients
-                          WHERE conversation_id=$1)=10
-                    AND (SELECT count(*) FROM chat.events event
+                          WHERE bundle.conversation_id=$1),
+                    (SELECT count(*) FROM chat.entry_recipients
+                          WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.events event
                           WHERE event.protocol_instance_id=$4
-                            AND position($5::bytea IN event.payload_bytes)>0)=4
-                    AND (SELECT count(*) FROM chat.event_recipients recipient
+                            AND position($5::bytea IN event.payload_bytes)>0),
+                    (SELECT count(*) FROM chat.event_recipients recipient
                           JOIN chat.events event USING(event_position)
                           WHERE event.protocol_instance_id=$4
-                            AND position($5::bytea IN event.payload_bytes)>0)=10
-                    AND (SELECT count(*) FROM chat.outbox outbox
+                            AND position($5::bytea IN event.payload_bytes)>0),
+                    (SELECT count(*) FROM chat.outbox outbox
                           JOIN chat.events event USING(event_position)
                           WHERE event.protocol_instance_id=$4
-                            AND position($5::bytea IN event.payload_bytes)>0)=4
-                    AND (SELECT count(*) FROM chat.reset_requests WHERE conversation_id=$1)=0
-                    AND (SELECT count(*) FROM chat.leave_requests WHERE conversation_id=$1)=0
-                    AND (SELECT count(*) FROM chat.application_schedule_terminal_proofs
-                          WHERE conversation_id=$1)=0
-                    AND (SELECT count(*) FROM chat.welcome_dispositions disposition
+                            AND position($5::bytea IN event.payload_bytes)>0),
+                    (SELECT count(*) FROM chat.reset_requests WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.leave_requests WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.application_schedule_terminal_proofs
+                          WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.welcome_dispositions disposition
                           JOIN chat.welcome_bundles bundle USING(welcome_id)
-                          WHERE bundle.conversation_id=$1)=0
-                    AND (SELECT count(*) FROM chat.recovery_work_items
-                          WHERE conversation_id=$1)=0
-                    AND (SELECT count(*) FROM chat.message_sends WHERE conversation_id=$1)=0"#,
+                          WHERE bundle.conversation_id=$1),
+                    (SELECT count(*) FROM chat.recovery_work_items
+                          WHERE conversation_id=$1),
+                    (SELECT count(*) FROM chat.message_sends WHERE conversation_id=$1)]"#,
             )
             .bind(conversation_id)
             .bind(&invitee.did)
@@ -16733,7 +16752,11 @@ mod historical_control_loader {
             .fetch_one(&mut *tx)
             .await
             .expect("read exact total Fulfillment cardinalities");
-            assert!(fulfillment_total_cardinality);
+            // In query order.
+            assert_eq!(
+                fulfillment_counts,
+                [1, 1, 4, 4, 4, 2, 3, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 5, 4, 7, 4, 0, 0, 0, 0, 0, 0]
+            );
 
             let mut participant_set: Vec<(String, String, String, bool)> = sqlx::query_as(
                 "SELECT user_did,status,role,current_membership \
@@ -16910,13 +16933,13 @@ mod historical_control_loader {
                     (
                         policy_payload.clone(),
                         "conversationChanged".to_owned(),
-                        3,
+                        1,
                         1,
                     ),
                     (
                         acceptance_payload.clone(),
                         "conversationChanged".to_owned(),
-                        2,
+                        1,
                         1,
                     ),
                     (
@@ -16977,30 +17000,9 @@ mod historical_control_loader {
                     Some(creation_payload.clone()),
                 ),
                 (
-                    policy_payload.clone(),
-                    invitee.did.clone(),
-                    invitee.device_id,
-                    "participant".to_owned(),
-                    Some(creation_payload.clone()),
-                ),
-                (
-                    policy_payload.clone(),
-                    decoy.did.clone(),
-                    decoy.device_id,
-                    "participant".to_owned(),
-                    Some(creation_payload.clone()),
-                ),
-                (
                     acceptance_payload.clone(),
                     entry.actor_did.clone(),
                     entry.actor_device_id,
-                    "participant".to_owned(),
-                    Some(policy_payload.clone()),
-                ),
-                (
-                    acceptance_payload.clone(),
-                    invitee.did.clone(),
-                    invitee.device_id,
                     "participant".to_owned(),
                     Some(policy_payload.clone()),
                 ),
@@ -17011,12 +17013,13 @@ mod historical_control_loader {
                     "participant".to_owned(),
                     Some(acceptance_payload.clone()),
                 ),
+                // Nothing reached the invitee between its invitation and its leaf.
                 (
                     fulfillment_payload.clone(),
                     invitee.did.clone(),
                     invitee.device_id,
                     "participant".to_owned(),
-                    Some(acceptance_payload.clone()),
+                    Some(creation_payload.clone()),
                 ),
             ];
             unfiltered_recipients.sort();
@@ -17128,8 +17131,8 @@ mod historical_control_loader {
                     .await;
                     assert_eq!(
                         baseline.len(),
-                        29,
-                        "the negative matrix must seal all 29 durable families"
+                        28,
+                        "the negative matrix must seal all 28 durable families"
                     );
                     for case in cases {
                         match case.expected_stage {
@@ -17229,7 +17232,7 @@ mod historical_control_loader {
                         .await;
                         assert_eq!(
                             after, baseline,
-                            "{} must leave all 29 durable families byte-identical",
+                            "{} must leave all 28 durable families byte-identical",
                             case.label
                         );
                     }
@@ -17898,7 +17901,29 @@ mod historical_control_loader {
                     // rolls back without leaking any partial row).
                     {
                         let mut foreign_tx = pool.begin().await.expect("begin foreign tx");
-                        let foreign_result = hydrate_execution_context_unscoped_for_test(
+                        let foreign_did = unique_acceptance_invitee().did;
+                        sqlx::query(
+                            "INSERT INTO chat.principals(user_did,created_at) VALUES($1,$2)",
+                        )
+                        .bind(&foreign_did)
+                        .bind(trusted_at)
+                        .execute(&mut *foreign_tx)
+                        .await
+                        .expect("insert isolated foreign scope principal");
+                        let foreign_scope_spec =
+                            crate::chat_protocol::repository::prelude::CanonicalLockScope::new(
+                                vec![foreign_did],
+                                Vec::new(),
+                            )
+                            .expect("isolated foreign lock scope");
+                        let foreign_scope =
+                            crate::chat_protocol::repository::prelude::lock_conversation_event_scope(
+                                &mut foreign_tx,
+                                &foreign_scope_spec,
+                            )
+                            .await
+                            .expect("bind isolated foreign event scope");
+                        let foreign_result = hydrate_execution_context(
                             &mut foreign_tx,
                             &exec_plan,
                             ExecutionContextArtifacts {
@@ -17911,14 +17936,16 @@ mod historical_control_loader {
                                 sequencer_term: 0,
                                 participant_ds_dids: std::collections::HashMap::new(),
                             },
+                            &foreign_scope,
                         )
                         .await;
+                        let foreign_error = foreign_result.err();
                         assert!(
                             matches!(
-                                foreign_result,
-                                Err(ExecutionContextHydrationError::AuthorityMismatch)
+                                foreign_error,
+                                Some(ExecutionContextHydrationError::AuthorityMismatch)
                             ),
-                            "foreign transaction must fail hydrate context: {foreign_result:?}"
+                            "foreign transaction must fail hydrate context: {foreign_error:?}"
                         );
                         foreign_tx
                             .rollback()
@@ -18191,7 +18218,7 @@ mod historical_control_loader {
                     .await;
                     assert_eq!(
                         stale_post, stale_baseline,
-                        "stale rehydrated context leaves all 29 durable families byte-identical"
+                        "stale rehydrated context leaves all 28 durable families byte-identical"
                     );
                 }
 
@@ -18873,6 +18900,95 @@ mod historical_control_loader {
             };
             let reset_contexts = if include_reset {
                 Some(Box::pin(async {
+                let promote_context = if let (Some(promote), Some(promote_request)) =
+                    (promote_policy.as_ref(), promote_request.as_ref())
+                {
+                    let locked_for_promote =
+                        hydrate_locked_conversation_state(&mut tx, conversation_id, promote_at)
+                            .await
+                            .expect("lock post-Fulfillment graph for delegated admin promotion");
+                    let promote_hydration =
+                        HydrationAuthority::from_locked_conversation(&locked_for_promote)
+                            .expect("mint delegated admin promotion authority");
+                    let promote_business = test_recheck_business_authority(&mut tx, promote_request)
+                        .await
+                        .expect("recheck delegated admin promotion authority");
+                    let promote_registration = promote_hydration
+                        .locked_registration_from_guard(promote_business)
+                        .expect("seal delegated admin promotion registration");
+                    let promote_quota =
+                        hydrate_locked_invitation_quota(&mut tx, &entry.actor_did, &[], promote_at)
+                            .await
+                            .expect("lock empty quota for delegated admin promotion");
+                    let promote_guard = seal_non_add_policy_no_pending_admission(
+                        &locked_for_promote,
+                        &promote_quota,
+                        &promote_registration,
+                    )
+                    .expect("seal non-add delegated admin promotion");
+                    let promote_verified = decode_and_verify_control_entry(
+                        &promote.entry.accepted_payload_bytes,
+                        &entry.public_key,
+                    )
+                    .expect("verify delegated admin promotion");
+                    let promote_verified = rebind_persisted_control_entry(
+                        promote_verified,
+                        &promote.entry.signed_request_bytes,
+                        &entry.public_key,
+                    )
+                    .expect("rebind delegated admin promotion");
+                    let promote_plan = promote_hydration
+                        .plan_policy_without_pending_admission(
+                            &locked_for_promote,
+                            promote_verified,
+                            &promote_registration,
+                            Vec::new(),
+                            promote_quota,
+                            promote_guard,
+                            &promote_trusted,
+                        )
+                        .expect("plan delegated admin promotion")
+                        .into_persistence_plan()
+                        .expect("seal delegated admin promotion plan");
+                    let promote_context = hydrate_execution_context_unscoped_for_test(
+                        &mut tx,
+                        &promote_plan,
+                        ExecutionContextArtifacts {
+                            accepted_control_entry_bytes: Some(
+                                promote.entry.accepted_payload_bytes.clone(),
+                            ),
+                            genesis_group_info_bytes: None,
+                            primary_event_payload: Some(
+                                format!("g6-lifecycle-promote-{conversation_id}").into_bytes(),
+                            ),
+                            welcome_disposition_event_payloads: Vec::new(),
+                            is_remote: false,
+                            sequencer_ds: None,
+                            sequencer_term: 0,
+                            participant_ds_dids: local_routes([&entry.actor_did, &invitee.did]),
+                        },
+                    )
+                    .await
+                    .expect("hydrate delegated admin promotion context");
+                    sqlx::query("SET CONSTRAINTS ALL DEFERRED")
+                        .execute(&mut *tx)
+                        .await
+                        .expect("defer constraints for delegated admin promotion");
+                    apply_conversation_persistence_plan_unscoped_for_test(
+                        &mut tx,
+                        &promote_plan,
+                        &promote_context,
+                    )
+                    .await
+                    .expect("apply delegated admin promotion");
+                    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+                        .execute(&mut *tx)
+                        .await
+                        .expect("force delegated admin promotion constraints");
+                    Some(promote_context)
+                } else {
+                    None
+                };
                 sqlx::query("SET CONSTRAINTS ALL DEFERRED")
                     .execute(&mut *tx)
                     .await
@@ -18931,7 +19047,7 @@ mod historical_control_loader {
                     entry.actor_device_id,
                     &entry.actor_key_id,
                     1,
-                    *committed.coordinate(),
+                    *reset_base_coordinate,
                 )
                 .await
                 .expect("lock exact prior-bound available package");
@@ -19027,7 +19143,7 @@ mod historical_control_loader {
                 .expect("lock exact post-Fulfillment graph for ResetRequest");
                 assert_eq!(
                     locked_fulfillment.state().coordinate(),
-                    committed.coordinate()
+                    reset_base_coordinate
                 );
                 let prior_reset_spine: (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, i64) =
                     sqlx::query_as(
@@ -19035,9 +19151,10 @@ mod historical_control_loader {
                                   tree_summary_bytes,tree_summary_sha256,leaf_count
                              FROM chat.generation_states
                             WHERE conversation_id=$1 AND generation=0
-                              AND state_version=3 AND lifecycle='active'"#,
+                              AND state_version=$2 AND lifecycle='active'"#,
                     )
                     .bind(conversation_id)
+                    .bind(3 + delegated_offset)
                     .fetch_one(&mut *tx)
                     .await
                     .expect("read exact active spine before Reset");
@@ -19124,6 +19241,9 @@ mod historical_control_loader {
                 let reset_activation_registration = reset_activation_hydration
                     .locked_registration_from_guard(reset_activation_business)
                     .expect("seal lifecycle ResetActivation registration");
+                // The delegated requester is an admin, so only the other run has a
+                // plain member to refuse.
+                if !delegated_reset_request {
                 let non_admin_hydration =
                     HydrationAuthority::from_locked_conversation(&locked_reset_request)
                         .expect("mint non-admin ResetActivation authority");
@@ -19180,6 +19300,7 @@ mod historical_control_loader {
                     after_non_admin, before_non_admin,
                     "genuine non-admin ResetActivation changed durable rows"
                 );
+                }
                 let mut invalid_group_info = reset_activation.group_info.clone();
                 let invalid_group_info_last = invalid_group_info.len() - 1;
                 invalid_group_info[invalid_group_info_last] ^= 1;
@@ -19206,8 +19327,8 @@ mod historical_control_loader {
                 let credential_group_info = build_real_reset_activation(
                     &credential_entry,
                     reset_request.request_id,
-                    committed.coordinate(),
-                    6,
+                    reset_base_coordinate,
+                    6 + delegated_offset_u64,
                     singleton_manifest(&credential_entry),
                     reset_activation_at,
                 );
@@ -19244,8 +19365,8 @@ mod historical_control_loader {
                 let signature_group_info = build_real_reset_activation(
                     &signature_entry,
                     reset_request.request_id,
-                    committed.coordinate(),
-                    6,
+                    reset_base_coordinate,
+                    6 + delegated_offset_u64,
                     singleton_manifest(&signature_entry),
                     reset_activation_at,
                 );
@@ -19254,11 +19375,11 @@ mod historical_control_loader {
                 let lifetime_group_info = build_real_reset_activation_with_lifetime_for_test(
                     &entry,
                     reset_request.request_id,
-                    committed.coordinate(),
-                    6,
+                    reset_base_coordinate,
+                    6 + delegated_offset_u64,
                     singleton_manifest(&entry),
                     reset_activation_at,
-                    reset_received_unix,
+                    reset_received_unix + 1,
                     reset_received_unix + 3_600,
                     reset_received_unix + 1,
                 );
@@ -19308,7 +19429,7 @@ mod historical_control_loader {
                     (
                         "retired coordinate mismatch",
                         mutate_real_reset_activation(&entry, &reset_activation, |body| {
-                            body["retired"]["stateVersion"] = json!(5);
+                            body["retired"]["stateVersion"] = json!(5 + delegated_offset_u64);
                         }),
                     ),
                     (
@@ -19552,7 +19673,27 @@ mod historical_control_loader {
                     .begin()
                     .await
                     .expect("begin second-transaction Reset context negative");
-                let second_transaction_error = hydrate_execution_context_unscoped_for_test(
+                let second_did = unique_acceptance_invitee().did;
+                sqlx::query("INSERT INTO chat.principals(user_did,created_at) VALUES($1,$2)")
+                    .bind(&second_did)
+                    .bind(trusted_at)
+                    .execute(&mut *second_tx)
+                    .await
+                    .expect("insert isolated second-transaction scope principal");
+                let second_scope_spec =
+                    crate::chat_protocol::repository::prelude::CanonicalLockScope::new(
+                        vec![second_did],
+                        Vec::new(),
+                    )
+                    .expect("isolated second-transaction lock scope");
+                let second_scope =
+                    crate::chat_protocol::repository::prelude::lock_conversation_event_scope(
+                        &mut second_tx,
+                        &second_scope_spec,
+                    )
+                    .await
+                    .expect("bind isolated second-transaction event scope");
+                let second_transaction_error = hydrate_execution_context(
                     &mut second_tx,
                     &reset_activation_plan,
                     ExecutionContextArtifacts {
@@ -19564,14 +19705,16 @@ mod historical_control_loader {
                             format!("g6-reset-activation-{conversation_id}").into_bytes(),
                         ),
                         welcome_disposition_event_payloads: Vec::new(),
-            is_remote: false,
-            sequencer_ds: None,
-            sequencer_term: 0,
-            participant_ds_dids: std::collections::HashMap::new(),
-        },
+                        is_remote: false,
+                        sequencer_ds: None,
+                        sequencer_term: 0,
+                        participant_ds_dids: std::collections::HashMap::new(),
+                    },
+                    &second_scope,
                 )
                 .await
-                .expect_err("second transaction cannot hydrate a sealed Reset plan");
+                .err()
+                .expect("second transaction cannot hydrate a sealed Reset plan");
                 assert!(matches!(
                     second_transaction_error,
                     ExecutionContextHydrationError::AuthorityMismatch
@@ -19631,7 +19774,10 @@ mod historical_control_loader {
                 .fetch_one(&mut *tx)
                 .await
                 .expect("read head after drifted package-guard rejection");
-                assert_eq!(head_after_drifted_package_guard, (0, 3, 6));
+                assert_eq!(
+                    head_after_drifted_package_guard,
+                    (0, 3 + delegated_offset, 6 + delegated_offset)
+                );
                 let after_drifted_package_guard = g6_lifecycle_durable_snapshot(
                     &mut tx,
                     conversation_id,
@@ -19644,6 +19790,7 @@ mod historical_control_loader {
                     after_drifted_package_guard, before_drifted_package_guard,
                     "drifted Reset package guard changed durable rows before rejection"
                 );
+                if !delegated_reset_request {
                 let malformed_reset_plan = reset_activation_plan
                     .clone()
                     .with_welcome_supersession_corrupted_for_test();
@@ -19674,7 +19821,10 @@ mod historical_control_loader {
                 .fetch_one(&mut *tx)
                 .await
                 .expect("read head after malformed Reset rejection");
-                assert_eq!(head_after_malformed_reset, (0, 3, 6));
+                assert_eq!(
+                    head_after_malformed_reset,
+                    (0, 3 + delegated_offset, 6 + delegated_offset)
+                );
                 let after_malformed_reset = g6_lifecycle_durable_snapshot(
                     &mut tx,
                     conversation_id,
@@ -19687,6 +19837,7 @@ mod historical_control_loader {
                     after_malformed_reset, before_malformed_reset,
                     "malformed Reset plan changed durable rows before rejection"
                 );
+                }
 
                 let malformed_interval_plan = reset_activation_plan
                     .clone()
@@ -19718,7 +19869,10 @@ mod historical_control_loader {
                 .fetch_one(&mut *tx)
                 .await
                 .expect("read head after malformed Reset interval rejection");
-                assert_eq!(head_after_malformed_interval, (0, 3, 6));
+                assert_eq!(
+                    head_after_malformed_interval,
+                    (0, 3 + delegated_offset, 6 + delegated_offset)
+                );
                 let after_malformed_interval = g6_lifecycle_durable_snapshot(
                     &mut tx,
                     conversation_id,
@@ -19752,7 +19906,7 @@ mod historical_control_loader {
                 .fetch_one(&mut *tx)
                 .await
                 .expect("read exact Reset successor head");
-                assert_eq!(reset_head, (1, 0, 7));
+                assert_eq!(reset_head, (1, 0, 7 + delegated_offset));
                 let reset_request_terminal: (String, Option<Uuid>, Option<DateTime<Utc>>) =
                     sqlx::query_as(
                         r#"SELECT status,terminal_transition_id,terminal_at
@@ -19779,7 +19933,7 @@ mod historical_control_loader {
                             AND request.requester_key_id=$5
                             AND request.requester_auth_generation=1
                             AND request.prior_generation=0
-                            AND request.prior_state_version=3
+                            AND request.prior_state_version=$17
                             AND request.prior_group_id=$6
                             AND request.prior_epoch=$7
                             AND request.prior_group_context_hash=$8
@@ -19814,6 +19968,7 @@ mod historical_control_loader {
                 .bind(reset_request_at)
                 .bind(reset_activation.transition_id)
                 .bind(reset_activation_at)
+                .bind(3 + delegated_offset)
                 .fetch_one(&mut *tx)
                 .await
                 .expect("read exact signed ResetRequest projection");
@@ -19832,7 +19987,7 @@ mod historical_control_loader {
                             AND request.requester_auth_generation=1
                             AND request.recovery_kind='replace'
                             AND request.source='requestLeafRecovery'
-                            AND request.bound_state_version=3
+                            AND request.bound_state_version=$23
                             AND request.bound_group_id=$6
                             AND request.bound_epoch=$7
                             AND request.bound_group_context_hash=$8
@@ -19870,7 +20025,7 @@ mod historical_control_loader {
                             AND reservation.requester_auth_generation=1
                             AND reservation.recipient_did=$3
                             AND reservation.recipient_device_id=$4
-                            AND reservation.bound_state_version=3
+                            AND reservation.bound_state_version=$23
                             AND reservation.bound_group_id=$6
                             AND reservation.bound_epoch=$7
                             AND reservation.bound_group_context_hash=$8
@@ -19936,6 +20091,7 @@ mod historical_control_loader {
                 )
                 .bind(package_not_before)
                 .bind(trusted_at)
+                .bind(3 + delegated_offset)
                 .fetch_one(&mut *tx)
                 .await
                 .expect("read exact Reset recovery request/reservation/package release graph");
@@ -19963,7 +20119,7 @@ mod historical_control_loader {
                             AND leaf.join_key_package_ref IS NULL
                             AND leaf.joined_state_version=0
                             AND leaf.joined_transition_id=$6
-                            AND leaf.joined_seq=6
+                            AND leaf.joined_seq=$8
                             AND leaf.removed_state_version IS NULL
                             AND leaf.removed_transition_id IS NULL
                             AND leaf.removed_seq IS NULL
@@ -19982,6 +20138,7 @@ mod historical_control_loader {
                 .bind(&entry.actor_key_id)
                 .bind(reset_activation.transition_id)
                 .bind(reset_activation_at)
+                .bind(6 + delegated_offset)
                 .fetch_one(&mut *tx)
                 .await
                 .expect("read exact Reset successor leaf provenance");
@@ -20011,7 +20168,7 @@ mod historical_control_loader {
                             AND metadata.author_key_id=$10
                             AND metadata.author_public_key=$11
                             AND metadata.author_auth_generation=1
-                            AND metadata.author_origin_seq=6
+                            AND metadata.author_origin_seq=$13
                             AND metadata.author_role='admin'
                             AND metadata.author_device_status='active'
                             AND metadata.created_at=$12)
@@ -20043,6 +20200,7 @@ mod historical_control_loader {
                 .bind(&entry.actor_key_id)
                 .bind(&entry.public_key)
                 .bind(reset_activation_at)
+                .bind(6 + delegated_offset)
                 .fetch_one(&mut *tx)
                 .await
                 .expect("read exact Reset signed metadata replacement");
@@ -20067,11 +20225,12 @@ mod historical_control_loader {
                               tree_summary_bytes,tree_summary_sha256,leaf_count
                          FROM chat.generation_states
                         WHERE conversation_id=$1
-                          AND ((generation=0 AND state_version=4)
+                          AND ((generation=0 AND state_version=$2)
                             OR (generation=1 AND state_version=0))
                         ORDER BY generation,state_version"#,
                 )
                 .bind(conversation_id)
+                .bind(4 + delegated_offset)
                 .fetch_all(&mut *tx)
                 .await
                 .expect("read exact Reset two-spine rows");
@@ -20121,8 +20280,8 @@ mod historical_control_loader {
                         (SELECT count(*)=1 AND bool_and(
                             generation.group_id=$2
                             AND generation.lifecycle='superseded'
-                            AND generation.current_state_version=4
-                            AND generation.superseded_seq=6
+                            AND generation.current_state_version=$15
+                            AND generation.superseded_seq=$16
                             AND generation.superseded_at=$3)
                            FROM chat.generations generation
                           WHERE generation.conversation_id=$1
@@ -20134,7 +20293,7 @@ mod historical_control_loader {
                             AND generation.genesis_group_info_bytes=$5
                             AND generation.genesis_group_info_sha256=digest($5::bytea,'sha256')
                             AND generation.current_state_version=0
-                            AND generation.activated_seq=6
+                            AND generation.activated_seq=$16
                             AND generation.activated_at=$3
                             AND generation.superseded_seq IS NULL
                             AND generation.superseded_at IS NULL)
@@ -20153,7 +20312,7 @@ mod historical_control_loader {
                             AND state.created_at=$3)
                            FROM chat.generation_states state
                           WHERE state.conversation_id=$1
-                            AND state.generation=0 AND state.state_version=4)
+                            AND state.generation=0 AND state.state_version=$15)
                         AND
                         (SELECT count(*)=1 AND bool_and(
                             state.group_id=$4
@@ -20205,6 +20364,8 @@ mod historical_control_loader {
                 .bind(reset_activation.successor_public_state.snapshot())
                 .bind(expected_successor_tree.bytes())
                 .bind(expected_successor_tree.sha256().to_vec())
+                .bind(4 + delegated_offset)
+                .bind(6 + delegated_offset)
                 .fetch_one(&mut *tx)
                 .await
                 .expect("read exact Reset generations and full two-spine graph");
@@ -20236,39 +20397,47 @@ mod historical_control_loader {
                 .fetch_all(&mut *tx)
                 .await
                 .expect("read complete Reset state set");
+                let mut expected_durable_reset_states = vec![
+                    (0, 0, "active".to_owned(), "creation".to_owned()),
+                    (0, 1, "active".to_owned(), "policy".to_owned()),
+                    (
+                        0,
+                        2,
+                        "active".to_owned(),
+                        "acceptConversation".to_owned(),
+                    ),
+                    (0, 3, "active".to_owned(), "commit".to_owned()),
+                ];
+                if delegated_reset_request {
+                    expected_durable_reset_states.push((
+                        0,
+                        4,
+                        "active".to_owned(),
+                        "policy".to_owned(),
+                    ));
+                }
+                expected_durable_reset_states.push((
+                    0,
+                    4 + delegated_offset,
+                    "superseded".to_owned(),
+                    "resetRetirement".to_owned(),
+                ));
+                expected_durable_reset_states.push((
+                    1,
+                    0,
+                    "active".to_owned(),
+                    "resetSuccessor".to_owned(),
+                ));
                 assert_eq!(
                     durable_reset_states,
-                    vec![
-                        (0, 0, "active".to_owned(), "creation".to_owned()),
-                        (0, 1, "active".to_owned(), "policy".to_owned()),
-                        (
-                            0,
-                            2,
-                            "active".to_owned(),
-                            "acceptConversation".to_owned(),
-                        ),
-                        (0, 3, "active".to_owned(), "commit".to_owned()),
-                        (
-                            0,
-                            4,
-                            "superseded".to_owned(),
-                            "resetRetirement".to_owned(),
-                        ),
-                        (
-                            1,
-                            0,
-                            "active".to_owned(),
-                            "resetSuccessor".to_owned(),
-                        ),
-                    ],
+                    expected_durable_reset_states,
                     "Reset must create exactly the retirement and successor spines"
                 );
-                let expected_reset_request_role =
-                    if delegated_reset_request { "member" } else { "admin" };
+                let expected_reset_request_role = "admin";
                 let reset_request_entry_exact: bool = sqlx::query_scalar(
                     r#"SELECT count(*)=1 AND bool_and(
                             entry.entry_id=$3
-                            AND entry.seq=5
+                            AND entry.seq=$19
                             AND entry.entry_kind='blue.catbird.chat.defs#resetRequestEntry'
                             AND entry.accepted_payload_bytes=$4
                             AND entry.accepted_payload_sha256=digest($4::bytea,'sha256')
@@ -20332,7 +20501,7 @@ mod historical_control_loader {
                          ON key.user_did=entry.actor_did
                         AND key.device_id=entry.actor_device_id
                         AND key.key_id=entry.actor_key_id
-                      WHERE entry.conversation_id=$1 AND entry.seq=5"#,
+                      WHERE entry.conversation_id=$1 AND entry.seq=$19"#,
                 )
                 .bind(conversation_id)
                 .bind(Uuid::from_bytes(reset_request.request_id))
@@ -20352,6 +20521,7 @@ mod historical_control_loader {
                 .bind(reset_activation_at)
                 .bind(expected_reset_request_role)
                 .bind(&reset_request_signer.public_key)
+                .bind(5 + delegated_offset)
                 .fetch_one(&mut *tx)
                 .await
                 .expect("read complete ResetRequest entry/projection/actor provenance");
@@ -20361,10 +20531,11 @@ mod historical_control_loader {
                 );
                 let persisted_reset_request_wrapper: Vec<u8> = sqlx::query_scalar(
                     "SELECT signed_request_bytes FROM chat.entries \
-                      WHERE conversation_id=$1 AND seq=5 AND entry_id=$2",
+                      WHERE conversation_id=$1 AND seq=$3 AND entry_id=$2",
                 )
                 .bind(conversation_id)
                 .bind(reset_request.entry_id)
+                .bind(5 + delegated_offset)
                 .fetch_one(&mut *tx)
                 .await
                 .expect("read persisted ResetRequest wrapper for canonical projection proof");
@@ -20414,24 +20585,24 @@ mod historical_control_loader {
                             AND transition.request_digest=$6
                             AND transition.signature=$7
                             AND transition.prior_generation=0
-                            AND transition.prior_state_version=3
+                            AND transition.prior_state_version=$17
                             AND transition.next_generation=1
                             AND transition.next_state_version=0
                             AND transition.retired_generation=0
-                            AND transition.retired_state_version=4
+                            AND transition.retired_state_version=$18
                             AND transition.successor_generation=1
                             AND transition.successor_state_version=0
                             AND transition.reset_request_id=$16
                             AND transition.close_transition_id IS NULL
                             AND transition.metadata_snapshot_id=metadata.metadata_snapshot_id
-                            AND transition.entry_seq=6
+                            AND transition.entry_seq=$19
                             AND transition.accepted_at=$13)
                        FROM chat.entries entry
                        JOIN chat.transitions transition
                          ON transition.transition_id=entry.transition_id
                        JOIN chat.metadata_snapshots metadata
                          ON metadata.metadata_snapshot_id=transition.metadata_snapshot_id
-                      WHERE entry.conversation_id=$1 AND entry.seq=6
+                      WHERE entry.conversation_id=$1 AND entry.seq=$19
                         AND transition.transition_id=$2"#,
                 )
                 .bind(conversation_id)
@@ -20450,6 +20621,9 @@ mod historical_control_loader {
                 .bind(&reset_activation.canonical_projection)
                 .bind(&reset_activation.signing_transcript)
                 .bind(Uuid::from_bytes(reset_request.request_id))
+                .bind(3 + delegated_offset)
+                .bind(4 + delegated_offset)
+                .bind(6 + delegated_offset)
                 .fetch_one(&mut *tx)
                 .await
                 .expect("read full ResetActivation entry/transition/metadata identity");
@@ -20487,7 +20661,7 @@ mod historical_control_loader {
                             generation: 0,
                             active: false,
                             start_seq: 1,
-                            terminal_seq: Some(6),
+                            terminal_seq: Some(6 + delegated_offset),
                             opening_kind: "creation".to_owned(),
                             closing_kind: Some("reset".to_owned()),
                         },
@@ -20495,20 +20669,29 @@ mod historical_control_loader {
                             generation: 0,
                             active: false,
                             start_seq: 4,
-                            terminal_seq: Some(6),
+                            terminal_seq: Some(6 + delegated_offset),
                             opening_kind: "add".to_owned(),
                             closing_kind: Some("reset".to_owned()),
                         },
                         DurableResetInterval {
                             generation: 1,
                             active: true,
-                            start_seq: 6,
+                            start_seq: 6 + delegated_offset,
                             terminal_seq: None,
                             opening_kind: "reset".to_owned(),
                             closing_kind: None,
                         },
                     ]
                 );
+                let invitee_role_transition_id = promote_policy
+                    .as_ref()
+                    .map(|policy| policy.transition_id)
+                    .unwrap_or(creation_transition_id);
+                let invitee_role_changed_at = if delegated_reset_request {
+                    promote_at
+                } else {
+                    trusted_at
+                };
                 let reset_participants_leaves_intervals_exact: bool = sqlx::query_scalar(
                     r#"SELECT
                         (SELECT count(*)=3
@@ -20527,8 +20710,8 @@ mod historical_control_loader {
                                   AND removing_seq IS NULL AND removed_at IS NULL
                                   AND created_at=$7)=1
                             AND count(*) FILTER (
-                                WHERE user_did=$3 AND status='active' AND role='member'
-                                  AND role_transition_id=$11 AND role_changed_at=$7
+                                WHERE user_did=$3 AND status='active' AND role=$35
+                                  AND role_transition_id=$36 AND role_changed_at=$37
                                   AND created_by_did=$2 AND created_by_device_id=$10
                                   AND invitation_transition_id=$11
                                   AND invitation_entry_id=$28 AND invited_at=$7
@@ -20569,8 +20752,8 @@ mod historical_control_loader {
                                   AND join_key_package_ref IS NULL
                                   AND joined_state_version=0
                                   AND joined_transition_id=$11 AND joined_seq=1
-                                  AND removed_state_version=4
-                                  AND removed_transition_id=$8 AND removed_seq=6
+                                  AND removed_state_version=$38
+                                  AND removed_transition_id=$8 AND removed_seq=$39
                                   AND removed_at=$9 AND NOT active AND created_at=$7)=1
                             AND count(*) FILTER (
                                 WHERE participant_period_id=(
@@ -20584,8 +20767,8 @@ mod historical_control_loader {
                                   AND join_key_package_ref=$34
                                   AND joined_state_version=3
                                   AND joined_transition_id=$19 AND joined_seq=4
-                                  AND removed_state_version=4
-                                  AND removed_transition_id=$8 AND removed_seq=6
+                                  AND removed_state_version=$38
+                                  AND removed_transition_id=$8 AND removed_seq=$39
                                   AND removed_at=$9 AND NOT active AND created_at=$7)=1
                            FROM chat.member_devices
                           WHERE conversation_id=$1 AND generation=0)
@@ -20607,8 +20790,8 @@ mod historical_control_loader {
                                 SELECT leaf_period_id FROM chat.member_devices
                                  WHERE conversation_id=$1 AND generation=0
                                    AND user_did=$2 AND device_id=$10)
-                            AND terminal_seq=6
-                            AND closing_state_version=4
+                            AND terminal_seq=$39
+                            AND closing_state_version=$38
                             AND closing_transition_id=$8
                             AND closing_outer_entry_fingerprint=$17
                             AND closing_kind='reset'
@@ -20635,8 +20818,8 @@ mod historical_control_loader {
                                 SELECT leaf_period_id FROM chat.member_devices
                                  WHERE conversation_id=$1 AND generation=0
                                    AND user_did=$3 AND device_id=$18)
-                            AND terminal_seq=6
-                            AND closing_state_version=4
+                            AND terminal_seq=$39
+                            AND closing_state_version=$38
                             AND closing_transition_id=$8
                             AND closing_outer_entry_fingerprint=$17
                             AND closing_kind='reset'
@@ -20650,7 +20833,7 @@ mod historical_control_loader {
                             recipient_did=$2
                             AND recipient_device_id=$10
                             AND membership_interval_id=$8
-                            AND start_seq=6
+                            AND start_seq=$39
                             AND opening_kind='reset'
                             AND opening_transition_id=$8
                             AND opening_outer_entry_fingerprint=$17
@@ -20726,6 +20909,11 @@ mod historical_control_loader {
                 .bind(invitee.signing_key.verifying_key().as_bytes().as_slice())
                 .bind(&invitee.key_id)
                 .bind(key_package_ref.to_vec())
+                .bind(invitee_role)
+                .bind(invitee_role_transition_id)
+                .bind(invitee_role_changed_at)
+                .bind(4 + delegated_offset)
+                .bind(6 + delegated_offset)
                 .fetch_one(&mut *tx)
                 .await
                 .expect("read exact Reset participants/leaves/interval evidence graph");
@@ -20735,10 +20923,11 @@ mod historical_control_loader {
                 );
                 let reset_entry_recipient_count: i64 = sqlx::query_scalar(
                     r#"SELECT count(*) FROM chat.entry_recipients
-                        WHERE conversation_id=$1 AND seq=6
+                        WHERE conversation_id=$1 AND seq=$2
                           AND entitlement_kind='intervalClose'"#,
                 )
                 .bind(conversation_id)
+                .bind(6 + delegated_offset)
                 .fetch_one(&mut *tx)
                 .await
                 .expect("count exact Reset closed-interval audience");
@@ -20762,7 +20951,7 @@ mod historical_control_loader {
                 .fetch_one(&mut *tx)
                 .await
                 .expect("read exact Reset delivery graph");
-                assert_eq!(reset_delivery_counts, (1, 1, 1));
+                assert_eq!(reset_delivery_counts, (1, 1 + delegated_offset, 1));
                 let welcome_disposition: (
                     String,
                     Option<Uuid>,
@@ -20789,12 +20978,26 @@ mod historical_control_loader {
                 .fetch_one(&mut *tx)
                 .await
                 .expect("read exact Reset Welcome disposition graph");
+                let expected_welcome_terminal_transition_id = promote_policy
+                    .as_ref()
+                    .map(|policy| policy.transition_id)
+                    .unwrap_or(reset_activation.transition_id);
+                let expected_welcome_terminal_at = if delegated_reset_request {
+                    promote_at
+                } else {
+                    reset_activation_at
+                };
+                let expected_welcome_disposition_predecessor = if delegated_reset_request {
+                    format!("g6-lifecycle-fulfillment-{conversation_id}").into_bytes()
+                } else {
+                    format!("g6-reset-request-{conversation_id}").into_bytes()
+                };
                 assert_eq!(
                     welcome_disposition,
                     (
                         "superseded".to_owned(),
-                        Some(reset_activation.transition_id),
-                        reset_activation_at,
+                        Some(expected_welcome_terminal_transition_id),
+                        expected_welcome_terminal_at,
                         "welcomeDisposition".to_owned(),
                         1,
                         1,
@@ -20837,13 +21040,11 @@ mod historical_control_loader {
                              ON predecessor.event_position=recipient.audience_predecessor_position
                           WHERE event.payload_bytes=$2)
                         AND
-                        (SELECT count(*)=1 AND bool_and(
+                        (SELECT count(*)=$16 AND bool_and(
                             event.event_kind='conversationChanged'
                             AND event.payload_sha256=digest($11::bytea,'sha256')
                             AND event.created_at=$12
                             AND event.protocol_instance_id=$6
-                            AND recipient.user_did=$7
-                            AND recipient.device_id=$8
                             AND recipient.entitlement_kind='participant'
                             AND predecessor.payload_bytes=$2
                             AND outbox.work_kind='stream'
@@ -20854,6 +21055,12 @@ mod historical_control_loader {
                             AND outbox.lease_expires_at IS NULL
                             AND outbox.delivered_at IS NULL
                             AND outbox.created_at=$12)
+                            AND count(*) FILTER (
+                                WHERE recipient.user_did=$7
+                                  AND recipient.device_id=$8)=1
+                            AND count(*) FILTER (
+                                WHERE recipient.user_did=$9
+                                  AND recipient.device_id=$10)=$17
                            FROM chat.events event
                            JOIN chat.event_recipients recipient USING(event_position)
                            JOIN chat.events predecessor
@@ -20865,20 +21072,20 @@ mod historical_control_loader {
                         (SELECT count(*)=1 AND bool_and(
                             event.event_kind='welcomeDisposition'
                             AND event.payload_sha256=digest($13::bytea,'sha256')
-                            AND event.created_at=$12
+                            AND event.created_at=$14
                             AND event.protocol_instance_id=$6
                             AND recipient.user_did=$9
                             AND recipient.device_id=$10
                             AND recipient.entitlement_kind='welcome'
-                            AND predecessor.payload_bytes=$2
+                            AND predecessor.payload_bytes=$15
                             AND outbox.work_kind='stream'
                             AND outbox.status='pending'
                             AND outbox.attempt_count=0
-                            AND outbox.next_attempt_at=$12
+                            AND outbox.next_attempt_at=$14
                             AND outbox.lease_owner IS NULL
                             AND outbox.lease_expires_at IS NULL
                             AND outbox.delivered_at IS NULL
-                            AND outbox.created_at=$12)
+                            AND outbox.created_at=$14)
                            FROM chat.events event
                            JOIN chat.event_recipients recipient USING(event_position)
                            JOIN chat.events predecessor
@@ -20903,6 +21110,10 @@ mod historical_control_loader {
                     fulfillment.welcome_id,
                     "superseded",
                 ))
+                .bind(expected_welcome_terminal_at)
+                .bind(expected_welcome_disposition_predecessor)
+                .bind(1 + delegated_offset)
+                .bind(delegated_offset)
                 .fetch_one(&mut *tx)
                 .await
                 .expect("read exact Reset request/activation/Welcome event graph");
@@ -20919,8 +21130,6 @@ mod historical_control_loader {
                          WHERE conversation_id=$1 AND terminal_seq IS NULL
                         UNION ALL SELECT 'application_schedule_terminal_proofs',count(*)
                           FROM chat.application_schedule_terminal_proofs WHERE conversation_id=$1
-                        UNION ALL SELECT 'blob_bindings',count(*)
-                          FROM chat.blob_bindings WHERE conversation_id=$1
                         UNION ALL SELECT 'conversations',count(*)
                           FROM chat.conversations WHERE conversation_id=$1
                         UNION ALL SELECT 'entries',count(*)
@@ -21028,13 +21237,12 @@ mod historical_control_loader {
                         ("application_intervals".to_owned(), 3),
                         ("application_intervals.open".to_owned(), 1),
                         ("application_schedule_terminal_proofs".to_owned(), 0),
-                        ("blob_bindings".to_owned(), 0),
                         ("conversations".to_owned(), 1),
-                        ("entries".to_owned(), 6),
-                        ("entry_recipients".to_owned(), 14),
-                        ("event_recipients".to_owned(), 16),
-                        ("events".to_owned(), 8),
-                        ("generation_states".to_owned(), 6),
+                        ("entries".to_owned(), 6 + delegated_offset),
+                        ("entry_recipients".to_owned(), 9 + 2 * delegated_offset),
+                        ("event_recipients".to_owned(), 13 + 2 * delegated_offset),
+                        ("events".to_owned(), 8 + delegated_offset),
+                        ("generation_states".to_owned(), 6 + delegated_offset),
                         ("generations".to_owned(), 2),
                         ("inventory_conversation_items".to_owned(), 0),
                         ("key_package_reservations".to_owned(), 2),
@@ -21045,19 +21253,19 @@ mod historical_control_loader {
                         ("member_devices.active".to_owned(), 1),
                         ("message_sends".to_owned(), 0),
                         ("metadata_snapshots".to_owned(), 3),
-                        ("outbox".to_owned(), 8),
+                        ("outbox".to_owned(), 8 + delegated_offset),
                         ("participants".to_owned(), 3),
                         ("participants.current".to_owned(), 2),
                         ("recovery_work_items".to_owned(), 0),
                         ("reset_requests".to_owned(), 1),
-                        ("transitions".to_owned(), 5),
+                        ("transitions".to_owned(), 5 + delegated_offset),
                         ("welcome_bundles".to_owned(), 1),
                         ("welcome_deliveries".to_owned(), 1),
                         ("welcome_dispositions".to_owned(), 1),
                     ],
                     "Reset terminal inventory must enumerate every CID-scoped durable family with no extra rows"
                 );
-                    (reset_request_context, reset_activation_context)
+                    (promote_context, reset_request_context, reset_activation_context)
                 })
                 .await)
             } else {
@@ -21075,7 +21283,12 @@ mod historical_control_loader {
             if let Some(context) = &welcome_terminal_context {
                 assert_zero_g6_creation_residue(&pool, conversation_id, context).await;
             }
-            if let Some((reset_request_context, reset_activation_context)) = &reset_contexts {
+            if let Some((promote_context, reset_request_context, reset_activation_context)) =
+                &reset_contexts
+            {
+                if let Some(context) = promote_context {
+                    assert_zero_g6_creation_residue(&pool, conversation_id, context).await;
+                }
                 assert_zero_g6_creation_residue(&pool, conversation_id, reset_request_context)
                     .await;
                 assert_zero_g6_creation_residue(&pool, conversation_id, reset_activation_context)
@@ -21105,13 +21318,11 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_welcome_terminal_facade_is_production_reachable() {
             let _production_facade = lock_welcome_terminal;
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_recovery_lifecycle_uses_locked_production_planners_and_executor() {
             Box::pin(
                 run_g6_recovery_lifecycle_uses_locked_production_planners_and_executor(
@@ -21257,62 +21468,52 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_welcome_acknowledgement_uses_locked_production_terminal_lifecycle() {
             Box::pin(run_g6_welcome_acknowledgement_terminal_lifecycle()).await;
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_welcome_rejection_uses_locked_production_terminal_lifecycle() {
             Box::pin(run_g6_welcome_rejection_terminal_lifecycle()).await;
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_due_welcome_uses_locked_production_expiry_lifecycle() {
             Box::pin(run_g6_due_welcome_expiry_terminal_lifecycle()).await;
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_terminal_replay_classification_is_exact() {
             Box::pin(run_g6_terminal_replay_classification()).await;
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_welcome_terminal_prewrite_rejects_malformed_authority_and_context() {
             Box::pin(run_g6_welcome_terminal_prewrite_negatives()).await;
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_welcome_terminal_executor_prewrite_rejects_sealed_cas_and_context_drift() {
             Box::pin(run_g6_welcome_terminal_executor_prewrite_negatives()).await;
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_welcome_terminal_executor_prewrite_rejects_malformed_rejection_work() {
             Box::pin(run_g6_welcome_terminal_executor_prewrite_rejects_malformed_rejection_work())
                 .await;
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_welcome_terminal_second_response_after_winner_is_rejected() {
             Box::pin(run_g6_welcome_terminal_second_response_after_winner_negatives()).await;
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_welcome_terminal_hydration_locks_only_the_exact_historical_recipient() {
             Box::pin(run_g6_welcome_terminal_uses_only_exact_recipient_lock()).await;
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
         async fn g6_reset_lifecycle_uses_locked_production_planners_and_executor() {
             Box::pin(
                 run_g6_recovery_lifecycle_uses_locked_production_planners_and_executor(
@@ -21323,8 +21524,7 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated append-only gate database"]
-        async fn g6_delegated_reset_request_uses_member_requester_and_admin_activator() {
+        async fn g6_delegated_reset_request_uses_one_admin_to_request_and_another_to_activate() {
             Box::pin(
                 run_g6_recovery_lifecycle_uses_locked_production_planners_and_executor(
                     true, true, None, false, false, false, false,
@@ -22199,18 +22399,18 @@ mod historical_control_loader {
         }
 
         fn build_signed_recovery_revocation(
-            entry: &RealCreationEntry,
+            actor_did: &str,
+            actor: &welcome_leg::RevokingDevice,
             target_device_id: Uuid,
         ) -> (Uuid, SignedRecoveryRequest) {
             let revocation_id = Uuid::new_v4();
-            let signing_key = entry.signing_key();
             let kind = SignedMutationKind::DeviceRevocation;
             let body = json!({
                 "$type": kind.type_id(),
                 "signatureDomain": String::from_utf8(kind.domain().to_vec()).unwrap(),
-                "actorDid": entry.actor_did,
-                "actorDeviceId": entry.actor_device_id.hyphenated().to_string(),
-                "keyId": entry.actor_key_id,
+                "actorDid": actor_did,
+                "actorDeviceId": actor.device_id.hyphenated().to_string(),
+                "keyId": actor.key_id,
                 "authGeneration": 1,
                 "targetDeviceId": target_device_id.hyphenated().to_string(),
                 "targetAuthGeneration": 1,
@@ -22222,11 +22422,14 @@ mod historical_control_loader {
             let canonical = decode_canonical_signed_mutation(&unsigned)
                 .expect("Recovery revocation canonicalizes");
             let signing_transcript = canonical.transcript_bytes().to_vec();
-            let signature = signing_key.sign(&signing_transcript).to_bytes();
+            let signature = actor.signing_key.sign(&signing_transcript).to_bytes();
             wrapper["signature"] = Value::String(STANDARD.encode(signature));
             let raw_wrapper = serde_json::to_vec(&wrapper).unwrap();
-            decode_and_verify_signed_mutation(&raw_wrapper, &entry.public_key)
-                .expect("Recovery revocation verifies");
+            decode_and_verify_signed_mutation(
+                &raw_wrapper,
+                actor.signing_key.verifying_key().as_bytes(),
+            )
+            .expect("Recovery revocation verifies");
             (
                 revocation_id,
                 SignedRecoveryRequest {
@@ -22432,9 +22635,9 @@ mod historical_control_loader {
                 producer,
                 KP_NOT_AFTER,
                 Some(&coordinate),
-                "2026-07-27T04:06:10.500Z",
-                "2026-07-27T04:06:11.000Z",
-                "2026-07-27T04:11:11.000Z",
+                "2026-12-01T23:06:10.500Z",
+                "2026-12-01T23:06:11.000Z",
+                "2026-12-01T23:11:11.000Z",
             )
             .await
         }
@@ -22489,6 +22692,9 @@ mod historical_control_loader {
             .await
             .expect("creator leaf period");
 
+            // A package needs at least 600 s of life when it is published.
+            let package_created_at = instant(requested_at)
+                .min(instant(package_not_after) - chrono::Duration::seconds(600));
             let mut tx = pool.begin().await.expect("begin recovery pair");
             sqlx::query(
                 r#"INSERT INTO chat.key_packages(
@@ -22506,7 +22712,7 @@ mod historical_control_loader {
             .bind(&entry.actor_key_id)
             .bind(instant(KP_NOT_BEFORE))
             .bind(instant(package_not_after))
-            .bind(instant(requested_at))
+            .bind(package_created_at)
             .execute(&mut *tx)
             .await
             .expect("insert key package");
@@ -22690,9 +22896,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn available_recovery_package_hydrates_real_crypto_and_holds_package_lock() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(4).await;
+            let pool = common::fresh_db::current_protocol_pool(4).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             seed_real_creation_graph(&pool, &entry).await;
@@ -22771,9 +22976,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn available_recovery_package_rejects_submillisecond_lifetime_alias() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             seed_real_creation_graph(&pool, &entry).await;
@@ -22825,9 +23029,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn available_recovery_package_never_selects_a_future_upload() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             seed_real_creation_graph(&pool, &entry).await;
@@ -22882,9 +23085,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn reserved_recovery_package_reverifies_work_and_holds_both_row_locks() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(4).await;
+            let pool = common::fresh_db::current_protocol_pool(4).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             let seed = seed_real_crypto_recovery_pair(&pool, &entry).await;
@@ -22991,65 +23193,23 @@ mod historical_control_loader {
             );
             let public_state = ActivePublicState::for_test(&template, coordinate);
             let creation =
-                super::seed_real_creation_graph_with_public_state(pool, &entry, &public_state)
-                    .await;
+                crate::common::executor_seed::seed_genuine_creation_graph_with_pending_invitee(
+                    pool,
+                    &entry,
+                    &public_state,
+                    None,
+                    &crate::common::executor_seed::PendingCreationInvitee::from_signing_key(
+                        invitee.did.clone(),
+                        invitee.device_id,
+                        invitee.participant_period_id,
+                        &invitee.signing_key,
+                    ),
+                )
+                .await
+                .creation_transition_id;
             let acceptance = build_real_acceptance_entry(&entry, &invitee, creation);
-            let creation_at: DateTime<Utc> = sqlx::query_scalar(
-                "SELECT accepted_at FROM chat.transitions WHERE transition_id=$1",
-            )
-            .bind(creation)
-            .fetch_one(pool)
-            .await
-            .expect("creation accepted time");
             let accepted_at = instant(REQUESTED_AT);
             let mut tx = pool.begin().await.expect("begin acceptance graph");
-            sqlx::query("INSERT INTO chat.principals(user_did,created_at) VALUES($1,$2)")
-                .bind(&invitee.did)
-                .bind(creation_at)
-                .execute(&mut *tx)
-                .await
-                .expect("insert invitee principal");
-            sqlx::query(
-                "INSERT INTO chat.devices(user_did,device_id,device_name,status,dpop_jkt,auth_generation,capabilities,created_at,updated_at) \
-                 VALUES($1,$2,'acceptance-invitee','active',$3,1,chat.protocol_capabilities(),$4,$4)",
-            )
-            .bind(&invitee.did)
-            .bind(invitee.device_id)
-            .bind(&invitee.key_id)
-            .bind(creation_at)
-            .execute(&mut *tx)
-            .await
-            .expect("insert invitee device");
-            sqlx::query(
-                "INSERT INTO chat.device_keys(user_did,device_id,key_id,signing_public_key,enrollment_auth_generation,created_at) \
-                 VALUES($1,$2,$3,$4,1,$5)",
-            )
-            .bind(&invitee.did)
-            .bind(invitee.device_id)
-            .bind(&invitee.key_id)
-            .bind(invitee.signing_key.verifying_key().to_bytes().to_vec())
-            .bind(creation_at)
-            .execute(&mut *tx)
-            .await
-            .expect("insert invitee key");
-            sqlx::query(
-                r#"INSERT INTO chat.participants(
-                    participant_period_id,conversation_id,user_did,status,role,role_transition_id,
-                    role_changed_at,created_by_did,created_by_device_id,invitation_transition_id,
-                    invitation_entry_id,invited_at,current_membership,created_at
-                ) VALUES($1,$2,$3,'pending','member',$4,$5,$6,$7,$4,$8,$5,true,$5)"#,
-            )
-            .bind(invitee.participant_period_id)
-            .bind(cid)
-            .bind(&invitee.did)
-            .bind(creation)
-            .bind(creation_at)
-            .bind(&entry.actor_did)
-            .bind(entry.actor_device_id)
-            .bind(entry.entry_id)
-            .execute(&mut *tx)
-            .await
-            .expect("insert pending invitee");
 
             #[allow(clippy::type_complexity)]
             let spine: (
@@ -24210,6 +24370,10 @@ mod historical_control_loader {
             fulfillment
         }
 
+        pub(crate) async fn seed_corpus_graph_with_pending_welcome(pool: &PgPool) {
+            commit_genuine_policy_acceptance_fulfillment(pool).await;
+        }
+
         pub(super) async fn commit_genuine_policy_acceptance_fulfillment(
             pool: &PgPool,
         ) -> GenuinePolicyRoleGraph {
@@ -24887,15 +25051,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn active_locked_aggregate_hydrates_genuine_acceptance_recovery_graph() {
-            let database_url = std::env::var("TEST_DATABASE_URL")
-                .expect("TEST_DATABASE_URL must name the existing gate database");
-            common::chat_protocol::validate_chat_protocol_database_url(Some(&database_url))
-                .expect("unsafe TEST_DATABASE_URL for active aggregate");
-            let pool = PgPool::connect(&database_url)
-                .await
-                .expect("connect to existing gate database");
+            let pool = common::fresh_db::current_protocol_pool(4).await;
             let (entry, invitee, acceptance) = commit_real_acceptance_recovery(&pool).await;
             let cid = Uuid::from_bytes(entry.cid);
             let locked_at: DateTime<Utc> =
@@ -24929,15 +25086,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn typed_active_graph_digest_changes_for_provenance_and_recovery_identity() {
-            let database_url = std::env::var("TEST_DATABASE_URL")
-                .expect("TEST_DATABASE_URL must name the existing gate database");
-            common::chat_protocol::validate_chat_protocol_database_url(Some(&database_url))
-                .expect("unsafe TEST_DATABASE_URL for graph-digest proof");
-            let pool = PgPool::connect(&database_url)
-                .await
-                .expect("connect to existing gate database");
+            let pool = common::fresh_db::current_protocol_pool(4).await;
             let (entry, invitee, _) = commit_real_acceptance_recovery(&pool).await;
             let cid = Uuid::from_bytes(entry.cid);
             let rows = load_acceptance_aggregate(&pool, &entry).await;
@@ -25633,9 +25783,8 @@ mod historical_control_loader {
         /// the exact same re-verified leafRecovery transition in a fresh
         /// transaction. This catches the current unsupported-terminal branch.
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn recovery_pair_hydrates_the_fulfilled_transition_terminal() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             let seed = seed_recovery_pair(&pool, &entry, "requestLeafRecovery").await;
@@ -25942,9 +26091,8 @@ mod historical_control_loader {
         /// authority fails at terminal evidence reconstruction, before the
         /// request origin can be accepted under that authority.
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn recovery_pair_rejects_foreign_fulfillment_evidence_as_invalid_terminal() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             let seed = seed_recovery_pair(&pool, &entry, "requestLeafRecovery").await;
@@ -25966,8 +26114,8 @@ mod historical_control_loader {
         mod welcome_leg {
             use super::*;
 
-            const WELCOME_TERMINAL_AT: &str = "2030-01-01T00:10:00.000Z";
-            const LATER_TRANSITION_AT: &str = "2030-01-01T00:02:00.000Z";
+            const WELCOME_TERMINAL_AT: &str = "2026-12-01T23:10:00.000Z";
+            const LATER_TRANSITION_AT: &str = "2026-12-01T23:02:00.000Z";
 
             #[derive(Clone, Copy, Debug)]
             enum AggregateWelcomeArm {
@@ -25994,10 +26142,10 @@ mod historical_control_loader {
                 signature: Vec<u8>,
             }
 
-            struct WelcomeRevocationActor {
-                device_id: Uuid,
-                key_id: String,
-                signing_key: SigningKey,
+            pub(super) struct RevokingDevice {
+                pub(super) device_id: Uuid,
+                pub(super) key_id: String,
+                pub(super) signing_key: SigningKey,
             }
 
             struct RealLaterCommitEntry {
@@ -26015,7 +26163,7 @@ mod historical_control_loader {
 
             fn build_signed_welcome_revocation(
                 entry: &RealCreationEntry,
-                actor: &WelcomeRevocationActor,
+                actor: &RevokingDevice,
             ) -> SignedWelcomeRevocation {
                 let revocation_id = Uuid::new_v4();
                 let body = json!({
@@ -26030,7 +26178,7 @@ mod historical_control_loader {
                     "targetDeviceId": entry.actor_device_id.hyphenated().to_string(),
                     "targetAuthGeneration": 1,
                     "idempotencyKey": revocation_id.hyphenated().to_string(),
-                    "signedAt": "2030-01-01T00:09:59.000Z",
+                    "signedAt": "2026-12-01T23:09:59.000Z",
                 });
                 let mut wrapper = json!({ "body": body, "signature": STANDARD.encode([0_u8; 64]) });
                 let unsigned = serde_json::to_vec(&wrapper).unwrap();
@@ -26049,17 +26197,15 @@ mod historical_control_loader {
                 }
             }
 
-            async fn seed_welcome_revocation_actor(
-                pool: &PgPool,
-                entry: &RealCreationEntry,
-            ) -> WelcomeRevocationActor {
+            /// A second device of `did`: only the account itself may revoke its devices.
+            pub(super) async fn seed_revoking_device(pool: &PgPool, did: &str) -> RevokingDevice {
                 let device_id = Uuid::new_v4();
                 let signing_seed: [u8; 32] = Sha256::digest(device_id.as_bytes()).into();
                 let signing_key = SigningKey::from_bytes(&signing_seed);
                 let public_key = signing_key.verifying_key().to_bytes();
                 let key_id = ed25519_key_id(&public_key).unwrap().as_str().to_owned();
                 let dpop_jkt = URL_SAFE_NO_PAD.encode(Sha256::digest(device_id.as_bytes()));
-                let created_at = instant("2029-12-31T23:58:00.000Z");
+                let created_at = instant("2026-12-01T22:58:00.000Z");
                 let mut tx = pool.begin().await.expect("begin revocation actor");
                 sqlx::query(
                     r#"INSERT INTO chat.devices(
@@ -26068,7 +26214,7 @@ mod historical_control_loader {
                     ) VALUES($1,$2,'welcome-revocation-actor','active',$3,1,
                         chat.protocol_capabilities(),$4,$4)"#,
                 )
-                .bind(&entry.actor_did)
+                .bind(did)
                 .bind(device_id)
                 .bind(dpop_jkt)
                 .bind(created_at)
@@ -26081,7 +26227,7 @@ mod historical_control_loader {
                         enrollment_auth_generation,created_at
                     ) VALUES($1,$2,$3,$4,1,$5)"#,
                 )
-                .bind(&entry.actor_did)
+                .bind(did)
                 .bind(device_id)
                 .bind(&key_id)
                 .bind(public_key.to_vec())
@@ -26090,7 +26236,7 @@ mod historical_control_loader {
                 .await
                 .expect("insert Welcome revocation actor key");
                 tx.commit().await.expect("commit Welcome revocation actor");
-                WelcomeRevocationActor {
+                RevokingDevice {
                     device_id,
                     key_id,
                     signing_key,
@@ -26101,11 +26247,11 @@ mod historical_control_loader {
                 pool: &PgPool,
                 entry: &RealCreationEntry,
                 fulfillment: &RealLeafRecoveryFulfillmentEntry,
-                actor: &WelcomeRevocationActor,
+                actor: &RevokingDevice,
                 revocation: &SignedWelcomeRevocation,
             ) {
                 let terminal_at = instant(WELCOME_TERMINAL_AT);
-                let signed_at = instant("2030-01-01T00:09:59.000Z");
+                let signed_at = instant("2026-12-01T23:09:59.000Z");
                 let response_bytes = b"welcome-revocation-ok".to_vec();
                 let mut tx = pool.begin().await.expect("begin Welcome revocation graph");
                 sqlx::query(
@@ -26154,6 +26300,20 @@ mod historical_control_loader {
                 .execute(&mut *tx)
                 .await
                 .expect("revoke Welcome recipient key");
+                crate::common::fresh_db::insert_operation_claim(
+                    &mut tx,
+                    crate::common::fresh_db::OperationClaimSeed {
+                        operation_id: revocation.revocation_id,
+                        principal_did: &entry.actor_did,
+                        endpoint_nsid: "blue.catbird.chat.revokeDevice",
+                        mutation_kind: "blue.catbird.chat.defs#deviceRevocationBody",
+                        request_digest: &revocation.request_digest,
+                        accepted_request_bytes: &revocation.raw_wrapper,
+                        signature: &revocation.signature,
+                        claimed_at: terminal_at,
+                    },
+                )
+                .await;
                 sqlx::query(
                     r#"INSERT INTO chat.idempotency_records(
                         principal_did,endpoint_nsid,operation_id,request_digest,
@@ -26390,7 +26550,7 @@ mod historical_control_loader {
                     "keyId": entry.actor_key_id,
                     "authGeneration": 1,
                     "idempotencyKey": Uuid::new_v4().hyphenated().to_string(),
-                    "signedAt": "2030-01-01T00:09:59.000Z",
+                    "signedAt": "2026-12-01T23:09:59.000Z",
                     "welcomeId": fulfillment.welcome_id.hyphenated().to_string(),
                     "coordinates": next_coordinate_json(entry.cid),
                     "transitionSeq": 2,
@@ -26503,7 +26663,7 @@ mod historical_control_loader {
                         },
                     },
                     "idempotencyKey": Uuid::new_v4().hyphenated().to_string(),
-                    "signedAt": "2030-01-01T00:01:59.000Z",
+                    "signedAt": "2026-12-01T23:01:59.000Z",
                 });
                 let mut wrapper = json!({ "body": body, "signature": STANDARD.encode([0_u8; 64]) });
                 let unsigned = serde_json::to_vec(&wrapper).unwrap();
@@ -27049,7 +27209,7 @@ mod historical_control_loader {
                         .await;
                     }
                     AggregateWelcomeArm::RevocationSuperseded => {
-                        let actor = seed_welcome_revocation_actor(pool, &entry).await;
+                        let actor = seed_revoking_device(pool, &entry.actor_did).await;
                         let revocation = build_signed_welcome_revocation(&entry, &actor);
                         commit_welcome_revocation_supersession(
                             pool,
@@ -27157,7 +27317,7 @@ mod historical_control_loader {
 
             #[test]
             fn welcome_terminal_selector_requires_exact_status_and_direct_cause() {
-                let terminal_at = instant("2030-01-01T00:10:00.000Z");
+                let terminal_at = instant("2026-12-01T23:10:00.000Z");
                 let other_at = instant("2030-01-01T00:10:01.000Z");
                 let expires_at = instant("2030-01-01T01:00:00.000Z");
                 let transition_id = Uuid::new_v4();
@@ -27331,9 +27491,8 @@ mod historical_control_loader {
             /// loader test fail. Every expected value is hand-derived from the
             /// committed fixture rather than from the loader under test.
             #[tokio::test]
-            #[ignore = "requires the dedicated gate database"]
             async fn empty_and_pending_welcome_rows_hydrate_exact_bundle() {
-                let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+                let pool = common::fresh_db::current_protocol_pool(2).await;
 
                 let empty_cid = Uuid::new_v4();
                 let empty_entry = build_real_creation_entry(*empty_cid.as_bytes());
@@ -27402,9 +27561,8 @@ mod historical_control_loader {
             }
 
             #[tokio::test]
-            #[ignore = "requires the dedicated gate database"]
             async fn signed_acknowledgement_and_rejection_hydrate_request_terminals() {
-                let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+                let pool = common::fresh_db::current_protocol_pool(2).await;
                 for (kind, expected_status) in [
                     (
                         SignedMutationKind::WelcomeAcknowledgement,
@@ -27467,9 +27625,8 @@ mod historical_control_loader {
             }
 
             #[tokio::test]
-            #[ignore = "requires the dedicated gate database"]
             async fn signed_welcome_terminal_rejects_wrong_kind_and_signature_tamper() {
-                let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+                let pool = common::fresh_db::current_protocol_pool(2).await;
                 for tamper_signature in [false, true] {
                     let cid = Uuid::new_v4();
                     let entry = build_real_creation_entry(*cid.as_bytes());
@@ -27513,9 +27670,8 @@ mod historical_control_loader {
             }
 
             #[tokio::test]
-            #[ignore = "requires the dedicated gate database"]
             async fn signed_rejection_reason_must_equal_the_durable_reason() {
-                let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+                let pool = common::fresh_db::current_protocol_pool(2).await;
                 let cid = Uuid::new_v4();
                 let entry = build_real_creation_entry(*cid.as_bytes());
                 let seed = seed_recovery_pair(&pool, &entry, "requestLeafRecovery").await;
@@ -27552,9 +27708,8 @@ mod historical_control_loader {
             }
 
             #[tokio::test]
-            #[ignore = "requires the dedicated gate database"]
             async fn expired_welcome_hydrates_exact_expiry_terminal() {
-                let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+                let pool = common::fresh_db::current_protocol_pool(2).await;
                 let cid = Uuid::new_v4();
                 let entry = build_real_creation_entry(*cid.as_bytes());
                 let seed = seed_recovery_pair(&pool, &entry, "requestLeafRecovery").await;
@@ -27583,9 +27738,8 @@ mod historical_control_loader {
             }
 
             #[tokio::test]
-            #[ignore = "requires the dedicated gate database"]
             async fn transition_supersession_uses_only_the_direct_transition_cause() {
-                let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+                let pool = common::fresh_db::current_protocol_pool(2).await;
                 let cid = Uuid::new_v4();
                 let entry = build_real_creation_entry(*cid.as_bytes());
                 let seed = seed_recovery_pair(&pool, &entry, "requestLeafRecovery").await;
@@ -27622,15 +27776,14 @@ mod historical_control_loader {
             }
 
             #[tokio::test]
-            #[ignore = "requires the dedicated gate database"]
             async fn revocation_supersession_uses_only_the_direct_revocation_cause() {
-                let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+                let pool = common::fresh_db::current_protocol_pool(2).await;
                 let cid = Uuid::new_v4();
                 let entry = build_real_creation_entry(*cid.as_bytes());
                 let seed = seed_recovery_pair(&pool, &entry, "requestLeafRecovery").await;
                 let fulfillment = build_real_leaf_recovery_fulfillment_entry(&entry, &seed);
                 commit_recovery_fulfillment_graph(&pool, &entry, &seed, &fulfillment).await;
-                let actor = seed_welcome_revocation_actor(&pool, &entry).await;
+                let actor = seed_revoking_device(&pool, &entry.actor_did).await;
                 let revocation = build_signed_welcome_revocation(&entry, &actor);
                 commit_welcome_revocation_supersession(
                     &pool,
@@ -27678,9 +27831,8 @@ mod historical_control_loader {
             }
 
             #[tokio::test]
-            #[ignore = "requires the dedicated gate database"]
             async fn aggregate_hydration_validates_every_welcome_arm_and_rejects_spliced_work() {
-                let pool = common::chat_protocol::setup_chat_protocol_db(4).await;
+                let pool = common::fresh_db::current_protocol_pool(4).await;
 
                 for arm in [
                     AggregateWelcomeArm::Pending,
@@ -28071,9 +28223,8 @@ mod historical_control_loader {
         /// request's `key_package_ref` + `package_not_after`, and the request origin
         /// re-mints byte-equal to the direct in-memory signed-path re-hydration.
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn recovery_pair_hydrates_the_open_request() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             let seed = seed_recovery_pair(&pool, &entry, "requestLeafRecovery").await;
@@ -28314,15 +28465,15 @@ mod historical_control_loader {
 
         async fn commit_revocation_superseded_recovery_fixture(
             pool: &PgPool,
-            entry: &RealCreationEntry,
             seed: &RecoverySeed,
             target_did: &str,
             target_device_id: Uuid,
         ) -> Uuid {
             let terminal_at = instant(FULFILLED_AT);
             let signed_at = instant(FULFILLMENT_SIGNED_AT);
+            let actor = welcome_leg::seed_revoking_device(pool, target_did).await;
             let (revocation_id, revocation) =
-                build_signed_recovery_revocation(entry, target_device_id);
+                build_signed_recovery_revocation(target_did, &actor, target_device_id);
             let request_id = Uuid::from_bytes(seed.request_id);
             let mut tx = pool
                 .begin()
@@ -28332,9 +28483,9 @@ mod historical_control_loader {
                 &mut tx,
                 &NewDeviceRevocation {
                     revocation_id,
-                    actor_did: entry.actor_did.clone(),
-                    actor_device_id: entry.actor_device_id,
-                    actor_key_id: entry.actor_key_id.clone(),
+                    actor_did: target_did.to_owned(),
+                    actor_device_id: actor.device_id,
+                    actor_key_id: actor.key_id.clone(),
                     actor_auth_generation: 1,
                     target_did: target_did.to_owned(),
                     target_device_id,
@@ -28399,12 +28550,26 @@ mod historical_control_loader {
             let historical_jkt: String = sqlx::query_scalar(
                 "SELECT dpop_jkt FROM chat.devices WHERE user_did=$1 AND device_id=$2",
             )
-            .bind(&entry.actor_did)
-            .bind(entry.actor_device_id)
+            .bind(target_did)
+            .bind(actor.device_id)
             .fetch_one(&mut *tx)
             .await
             .expect("load revocation actor historical JKT");
             let response_bytes = b"recovery-revocation-terminal-fixture".to_vec();
+            crate::common::fresh_db::insert_operation_claim(
+                &mut tx,
+                crate::common::fresh_db::OperationClaimSeed {
+                    operation_id: revocation_id,
+                    principal_did: target_did,
+                    endpoint_nsid: "blue.catbird.chat.revokeDevice",
+                    mutation_kind: "blue.catbird.chat.defs#deviceRevocationBody",
+                    request_digest: &revocation.request_digest,
+                    accepted_request_bytes: &revocation.raw_wrapper,
+                    signature: &revocation.signature,
+                    claimed_at: terminal_at,
+                },
+            )
+            .await;
             sqlx::query(
                 r#"INSERT INTO chat.idempotency_records(
                     principal_did,endpoint_nsid,operation_id,request_digest,
@@ -28414,7 +28579,7 @@ mod historical_control_loader {
                 ) VALUES($1,'blue.catbird.chat.revokeDevice',$2,$3,$4,$5,$6,200,
                     $7,$8,NULL,$9,NULL,$10)"#,
             )
-            .bind(&entry.actor_did)
+            .bind(target_did)
             .bind(revocation_id)
             .bind(&revocation.request_digest)
             .bind(&revocation.raw_wrapper)
@@ -28487,9 +28652,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn recovery_cancelled_released_available_hydrates_with_unrelated_open_work() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             let entry = build_real_creation_entry(*Uuid::new_v4().as_bytes());
             let seed = seed_recovery_pair(&pool, &entry, "requestLeafRecovery").await;
             commit_cancelled_recovery_fixture(&pool, &entry, &seed).await;
@@ -28503,9 +28667,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn recovery_expired_expired_available_hydrates_with_unrelated_open_work() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             let entry = build_real_creation_entry(*Uuid::new_v4().as_bytes());
             let seed = seed_recovery_pair(&pool, &entry, "requestLeafRecovery").await;
             commit_expired_recovery_fixture(&pool, &seed, false).await;
@@ -28519,9 +28682,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn recovery_expired_expired_expired_at_package_lifetime_hydrates() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             let entry = build_real_creation_entry(*Uuid::new_v4().as_bytes());
             let seed = seed_recovery_pair_expiring_with_package(&pool, &entry).await;
             commit_expired_recovery_fixture(&pool, &seed, true).await;
@@ -28535,9 +28697,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn recovery_superseded_by_transition_released_available_hydrates() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             let entry = build_real_creation_entry(*Uuid::new_v4().as_bytes());
             let seed = seed_recovery_pair(&pool, &entry, "requestLeafRecovery").await;
             let _transition_id =
@@ -28552,9 +28713,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn recovery_superseded_by_revocation_released_revoked_hydrates() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             let (entry, invitee, acceptance) = commit_real_acceptance_recovery(&pool).await;
             let unrelated = seed_current_coordinate_recovery_pair(&pool, &entry).await;
             let seed = RecoverySeed {
@@ -28566,7 +28726,6 @@ mod historical_control_loader {
             };
             let revocation_id = commit_revocation_superseded_recovery_fixture(
                 &pool,
-                &entry,
                 &seed,
                 &invitee.did,
                 invitee.device_id,
@@ -28612,9 +28771,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn recovery_pair_hydrates_the_genuine_acceptance_origin() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             let (entry, invitee, acceptance) = commit_real_acceptance_recovery(&pool).await;
             let cid = Uuid::from_bytes(entry.cid);
             let authority =
@@ -28968,9 +29126,8 @@ mod historical_control_loader {
         /// conversation id mismatches, so the origin re-verification rejects it
         /// (`InvalidProvenance`) — never a fabricated origin.
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn recovery_pair_fails_closed_when_authority_binds_a_foreign_conversation() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             let _seed = seed_recovery_pair(&pool, &entry, "requestLeafRecovery").await;
@@ -28995,9 +29152,17 @@ mod historical_control_loader {
         /// candidate and fails closed rather than being mis-minted as either
         /// origin variant.
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn recovery_pair_fails_closed_on_accept_conversation_source() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
+            // The database refuses this row too. Drop that check in this
+            // private database to prove the loader refuses it on its own.
+            sqlx::query(
+                "ALTER TABLE chat.leaf_recovery_requests \
+                 DROP CONSTRAINT leaf_recovery_requests_kind_shape_check",
+            )
+            .execute(&pool)
+            .await
+            .expect("drop the database check in front of the loader");
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             let _seed = seed_recovery_pair(&pool, &entry, "acceptConversation").await;
@@ -31306,9 +31471,8 @@ mod historical_control_loader {
         /// byte-equal to the direct in-memory control-path re-hydration, bound to
         /// the genesis active coordinate, terminal `None`.
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn reset_request_leg_hydrates_the_pending_request() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             let request = seed_control_request(
@@ -31350,9 +31514,8 @@ mod historical_control_loader {
         /// shape and re-enters as `Expiry(expires_at)`, never as inferred
         /// transition evidence.
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn reset_request_leg_hydrates_the_committed_expiry_terminal() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             let request = seed_control_request(
@@ -31403,15 +31566,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn reset_request_leg_hydrates_genuine_consumed_activation() {
-            let database_url = std::env::var("TEST_DATABASE_URL")
-                .expect("TEST_DATABASE_URL must name the existing gate database");
-            common::chat_protocol::validate_chat_protocol_database_url(Some(&database_url))
-                .expect("unsafe TEST_DATABASE_URL for reset-consumption proof");
-            let pool = PgPool::connect(&database_url)
-                .await
-                .expect("connect to existing gate database without lifecycle operations");
+            let pool = common::fresh_db::current_protocol_pool(4).await;
 
             let request_at = DateTime::<Utc>::from_timestamp_millis(Utc::now().timestamp_millis())
                 .expect("current request instant");
@@ -31780,9 +31936,8 @@ mod historical_control_loader {
         /// The pending leave request hydrates the same way through the leave table +
         /// `leaveRequestEntry` origin.
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn leave_request_leg_hydrates_the_pending_request() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             let request = seed_control_request(
@@ -31821,9 +31976,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn leave_request_leg_hydrates_the_committed_expiry_terminal() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             let request = seed_control_request(
@@ -31874,9 +32028,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn reset_and_leave_stale_loaders_use_the_exact_committed_transition() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             for (kind, entry_kind) in [
                 (SignedMutationKind::ResetRequest, RESET_ENTRY_KIND),
                 (SignedMutationKind::LeaveRequest, LEAVE_ENTRY_KIND),
@@ -31921,9 +32074,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn stale_aggregate_rejects_wrong_prior_sequence_and_ttl_for_both_families() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             for (kind, entry_kind) in [
                 (SignedMutationKind::ResetRequest, RESET_ENTRY_KIND),
                 (SignedMutationKind::LeaveRequest, LEAVE_ENTRY_KIND),
@@ -32043,9 +32195,8 @@ mod historical_control_loader {
         /// the otherwise-valid aggregate. Listed-removal validation alone is not
         /// enough authority to mark the leave fulfilled.
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn fulfilled_leave_rejects_a_retained_requester_leaf() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             let request = seed_control_request(
@@ -32156,9 +32307,8 @@ mod historical_control_loader {
         /// conversation: the located origin entry's own conversation id mismatches
         /// at re-verification (`InvalidOrigin`) — never a fabricated origin.
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn reset_request_leg_fails_closed_when_authority_binds_a_foreign_conversation() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             let _request = seed_control_request(
@@ -32184,9 +32334,8 @@ mod historical_control_loader {
         /// A conversation with no reset/leave requests hydrates an EMPTY collection
         /// (not an error) — the natural no-pending case.
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn reset_and_leave_legs_hydrate_empty_when_no_requests() {
-            let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool = common::fresh_db::current_protocol_pool(2).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             seed_real_creation_graph(&pool, &entry).await;
@@ -32653,6 +32802,20 @@ mod historical_control_loader {
             .expect("production registration revoke writer");
 
             let response_bytes = b"terminal-family-revoke-ok".to_vec();
+            crate::common::fresh_db::insert_operation_claim(
+                &mut tx,
+                crate::common::fresh_db::OperationClaimSeed {
+                    operation_id: revocation.revocation_id,
+                    principal_did: &entry.actor_did,
+                    endpoint_nsid: "blue.catbird.chat.revokeDevice",
+                    mutation_kind: "blue.catbird.chat.defs#deviceRevocationBody",
+                    request_digest: &revocation.request_digest,
+                    accepted_request_bytes: &revocation.raw_wrapper,
+                    signature: &revocation.signature,
+                    claimed_at: accepted_at,
+                },
+            )
+            .await;
             sqlx::query(
                 r#"INSERT INTO chat.idempotency_records(
                     principal_did,endpoint_nsid,operation_id,request_digest,
@@ -32681,9 +32844,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn device_revocation_terminal_reconstructs_the_exact_verified_row() {
-            let pool: PgPool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool: PgPool = common::fresh_db::current_protocol_pool(2).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             seed_real_creation_graph(&pool, &entry).await;
@@ -32729,9 +32891,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn device_revocation_terminal_fails_closed_on_stored_signature_tamper() {
-            let pool: PgPool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool: PgPool = common::fresh_db::current_protocol_pool(2).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             seed_real_creation_graph(&pool, &entry).await;
@@ -32770,9 +32931,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn device_revocation_terminal_fails_closed_on_durable_generation_tamper() {
-            let pool: PgPool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool: PgPool = common::fresh_db::current_protocol_pool(2).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             seed_real_creation_graph(&pool, &entry).await;
@@ -32809,9 +32969,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn transition_terminal_reconstructs_only_the_exact_verified_transition() {
-            let pool: PgPool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool: PgPool = common::fresh_db::current_protocol_pool(2).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             let transition_id = seed_real_creation_graph(&pool, &entry).await;
@@ -32846,9 +33005,8 @@ mod historical_control_loader {
         /// and entry columns use X while the genuinely signed control body attests
         /// Y; the shared atom must reject that mismatch after re-verification.
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn transition_terminal_rejects_committed_durable_id_signed_as_another_transition() {
-            let pool: PgPool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool: PgPool = common::fresh_db::current_protocol_pool(2).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             let signed_transition_id = super::signed_creation_transition_id(&entry);
@@ -32885,9 +33043,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn expiry_terminal_preserves_only_the_typed_timestamp_arm() {
-            let pool: PgPool = common::chat_protocol::setup_chat_protocol_db(1).await;
+            let pool: PgPool = common::fresh_db::current_protocol_pool(1).await;
             let cid = Uuid::new_v4();
             let authority = HistoricalRehydrationAuthority::new(*cid.as_bytes(), 2).unwrap();
             let terminal_at = instant(ACCEPTED_AT);
@@ -32917,9 +33074,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn control_request_terminal_uses_the_control_verifier_for_reset_and_leave() {
-            let pool: PgPool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool: PgPool = common::fresh_db::current_protocol_pool(2).await;
             for (signed_kind, request_kind, entry_kind) in [
                 (
                     SignedMutationKind::ResetRequest,
@@ -32969,11 +33125,10 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn leave_cancellation_terminal_uses_the_control_entry_verifier() {
             const CANCELLATION_ENTRY_KIND: &str = "blue.catbird.chat.defs#leaveCancellationEntry";
 
-            let pool: PgPool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool: PgPool = common::fresh_db::current_protocol_pool(2).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             let leave = seed_control_request(
@@ -33150,10 +33305,9 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn cancelled_leave_aggregate_isolates_target_sequence_ttl_kind_and_principal() {
             const CANCELLATION_ENTRY_KIND: &str = "blue.catbird.chat.defs#leaveCancellationEntry";
-            let pool: PgPool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool: PgPool = common::fresh_db::current_protocol_pool(2).await;
 
             // Wrong target is commit-valid: DDL maps actor/digest/time but cannot
             // inspect the genuinely signed cancellation body's leaveRequestId.
@@ -33482,10 +33636,9 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn cancelled_leave_loader_rejects_committed_time_digest_and_signed_bytes_drift() {
             const CANCELLATION_ENTRY_KIND: &str = "blue.catbird.chat.defs#leaveCancellationEntry";
-            let pool: PgPool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool: PgPool = common::fresh_db::current_protocol_pool(2).await;
 
             // The mapper compares terminal_at to the entry column, not the signed
             // outer envelope. Commit a different column/terminal instant; fresh
@@ -33646,15 +33799,22 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn signed_request_terminal_uses_the_signed_verifier_for_recovery_and_welcome() {
-            let pool: PgPool = common::chat_protocol::setup_chat_protocol_db(1).await;
+            let pool: PgPool = common::fresh_db::current_protocol_pool(1).await;
             let cid = Uuid::new_v4();
             let signing_key = SigningKey::from_bytes(&[0x42; 32]);
             let verifying_key = signing_key.verifying_key().to_bytes();
             let actor = sample_actor();
             let coordinate = sample_coordinate(*cid.as_bytes());
-            let append = HydrationAuthority::new(*cid.as_bytes()).unwrap();
+            let append = HydrationAuthority::for_test_with_locked(
+                *cid.as_bytes(),
+                "tx-test".into(),
+                Some(coordinate),
+                1,
+                ServerTimestamp::from_trusted_request_instant(&trusted_received_at()).unwrap(),
+                [0x11; 32],
+            )
+            .unwrap();
             let historical = HistoricalRehydrationAuthority::new(*cid.as_bytes(), 2).unwrap();
 
             for (kind, raw) in [
@@ -33707,9 +33867,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn request_terminal_fails_closed_on_mismatched_path_or_signed_kind() {
-            let pool: PgPool = common::chat_protocol::setup_chat_protocol_db(1).await;
+            let pool: PgPool = common::fresh_db::current_protocol_pool(1).await;
             let cid = Uuid::new_v4();
             let signing_key = SigningKey::from_bytes(&[0x42; 32]);
             let verifying_key = signing_key.verifying_key().to_bytes();
@@ -33795,9 +33954,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn signed_request_terminal_fails_closed_on_durable_digest_tamper() {
-            let pool: PgPool = common::chat_protocol::setup_chat_protocol_db(1).await;
+            let pool: PgPool = common::fresh_db::current_protocol_pool(1).await;
             let cid = Uuid::new_v4();
             let signing_key = SigningKey::from_bytes(&[0x42; 32]);
             let verifying_key = signing_key.verifying_key().to_bytes();
@@ -33842,9 +34000,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn signed_request_terminal_fails_closed_on_foreign_conversation_binding() {
-            let pool: PgPool = common::chat_protocol::setup_chat_protocol_db(1).await;
+            let pool: PgPool = common::fresh_db::current_protocol_pool(1).await;
             let signed_conversation_id = Uuid::new_v4();
             let foreign_conversation_id = Uuid::new_v4();
             let signing_key = SigningKey::from_bytes(&[0x42; 32]);
@@ -33907,9 +34064,8 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires the dedicated gate database"]
         async fn terminal_lookup_fails_closed_on_missing_or_wrong_conversation_evidence() {
-            let pool: PgPool = common::chat_protocol::setup_chat_protocol_db(2).await;
+            let pool: PgPool = common::fresh_db::current_protocol_pool(2).await;
             let cid = Uuid::new_v4();
             let entry = build_real_creation_entry(*cid.as_bytes());
             let transition_id = seed_real_creation_graph(&pool, &entry).await;
@@ -34016,7 +34172,6 @@ mod historical_control_loader {
         /// and neither the delivery row nor its recovery-work projection
         /// changes.
         #[tokio::test]
-        #[ignore = "requires loopback PostgreSQL and creates a private executor database"]
         async fn a_not_yet_due_welcome_delivery_is_not_swept() {
             let (pool, _database) = crate::common::executor_seed::setup().await;
             let graph = commit_genuine_policy_acceptance_fulfillment(&pool).await;
@@ -34056,7 +34211,6 @@ mod historical_control_loader {
         /// delivery again is a no-op: it is retained terminal and no second
         /// work item appears.
         #[tokio::test]
-        #[ignore = "requires loopback PostgreSQL and creates a private executor database"]
         async fn a_due_welcome_delivery_is_swept_exactly_once() {
             let (pool, _database) = crate::common::executor_seed::setup().await;
             let graph = commit_genuine_policy_acceptance_fulfillment(&pool).await;
@@ -34145,7 +34299,6 @@ mod historical_control_loader {
         /// swept. The sweeper clears that within one cycle, so the answer is
         /// the endpoint's retryable code and nothing is written.
         #[tokio::test]
-        #[ignore = "requires loopback PostgreSQL and creates a private executor database"]
         async fn revoking_a_device_before_its_overdue_welcome_is_swept_asks_for_a_retry() {
             let (pool, _database) = crate::common::executor_seed::setup().await;
             let graph = commit_genuine_policy_acceptance_fulfillment(&pool).await;
@@ -34169,7 +34322,6 @@ mod historical_control_loader {
         }
 
         #[tokio::test]
-        #[ignore = "requires loopback PostgreSQL and creates a private executor database"]
         async fn revoking_a_device_supersedes_its_pending_recovery_work() {
             let (pool, _database) = crate::common::executor_seed::setup().await;
             let graph = commit_genuine_policy_acceptance_fulfillment(&pool).await;
@@ -34331,9 +34483,8 @@ mod leaf_hydration_leg {
     /// (crypto verbatim), bound to the durable member_devices device identity,
     /// with the genesis `join_key_package_ref` absent.
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn leaf_leg_hydrates_the_genesis_leaf_from_the_tree_summary() {
-        let pool = common::chat_protocol::setup_chat_protocol_db(4).await;
+        let pool = common::fresh_db::current_protocol_pool(4).await;
         let group = seed_coherent_leaf_group(&pool).await;
         let locked_at = clock_now_millis(&pool).await;
 
@@ -34382,9 +34533,8 @@ mod leaf_hydration_leg {
     /// `TreeMismatch` rather than laundering a leaf whose durable binding and
     /// authenticated tree disagree.
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn leaf_leg_fails_closed_when_tree_summary_disagrees_with_member_devices() {
-        let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+        let pool = common::fresh_db::current_protocol_pool(2).await;
         let base = seed_base(&pool).await;
         let locked_at = clock_now_millis(&pool).await;
 
@@ -34888,9 +35038,8 @@ mod real_tree_genesis_seed {
     /// `ActivePublicState` from the frozen corpus snapshot — structural decode,
     /// no lifetime reprocessing — bound to the seeded genesis coordinate.
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn snapshot_leg_reloads_a_real_active_public_state_from_the_corpus_genesis() {
-        let pool = common::chat_protocol::setup_chat_protocol_db(4).await;
+        let pool = common::fresh_db::current_protocol_pool(4).await;
         let (member_did, member_device, leaf_key) = corpus_leaf_identity();
         let genesis = commit_real_tree_genesis(&pool, &member_did, member_device, &leaf_key).await;
         let locked_at = clock_now_millis(&pool).await;
@@ -34935,9 +35084,8 @@ mod real_tree_genesis_seed {
     /// leaf from the REAL authenticated tree summary — crypto carried verbatim
     /// from the corpus tree, bound to the durable member-device identity.
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn leaf_leg_hydrates_the_corpus_genesis_leaf_from_the_real_tree() {
-        let pool = common::chat_protocol::setup_chat_protocol_db(4).await;
+        let pool = common::fresh_db::current_protocol_pool(4).await;
         let (member_did, member_device, leaf_key) = corpus_leaf_identity();
         let genesis = commit_real_tree_genesis(&pool, &member_did, member_device, &leaf_key).await;
         let locked_at = clock_now_millis(&pool).await;
@@ -34988,9 +35136,8 @@ mod real_tree_genesis_seed {
     /// carries a signature key that DISAGREES with the real authenticated tree
     /// leaf, the leg refuses to launder the mismatch and errors `TreeMismatch`.
     #[tokio::test]
-    #[ignore = "requires the dedicated gate database"]
     async fn leaf_leg_fails_closed_when_member_key_disagrees_with_the_real_tree() {
-        let pool = common::chat_protocol::setup_chat_protocol_db(2).await;
+        let pool = common::fresh_db::current_protocol_pool(2).await;
         // The real corpus tree leaf carries alice's credential + MLS key; seed a
         // membership row for a DIFFERENT device identity + key, so the durable
         // binding disagrees with the authenticated real tree leaf on both the
@@ -35070,7 +35217,6 @@ mod chat_expiry_sweep_enumeration {
     /// terminal row is not sweepable work, so the sweeper can never re-drive a
     /// request some other path already resolved.
     #[tokio::test]
-    #[ignore = "requires loopback PostgreSQL and creates a private executor database"]
     async fn due_leaf_recovery_enumeration_never_returns_a_terminal_request() {
         let (pool, _database) = crate::common::executor_seed::setup().await;
         let scenario = crate::common::executor_seed::run_fulfillment_scenario(&pool).await;

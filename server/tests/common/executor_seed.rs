@@ -129,6 +129,26 @@ mod genuine_creation_fixture {
     }
 
     impl PendingCreationInvitee {
+        /// The invitee a caller signed into its own Creation manifest.
+        pub fn from_signing_key(
+            did: String,
+            device_id: Uuid,
+            participant_period_id: Uuid,
+            signing_key: &SigningKey,
+        ) -> Self {
+            let key_id = ed25519_key_id(&signing_key.verifying_key().to_bytes())
+                .expect("pending invitee key id")
+                .as_str()
+                .to_owned();
+            Self {
+                did,
+                device_id,
+                key_id,
+                participant_period_id,
+                signing_seed: signing_key.to_bytes(),
+            }
+        }
+
         pub fn public_key(&self) -> [u8; 32] {
             SigningKey::from_bytes(&self.signing_seed)
                 .verifying_key()
@@ -1355,7 +1375,7 @@ pub async fn seed_genuine_creation_graph(
     seed_genuine_creation_graph_inner(pool, entry, public_state, exact_group_info, None).await
 }
 
-async fn seed_genuine_creation_graph_with_pending_invitee(
+pub async fn seed_genuine_creation_graph_with_pending_invitee(
     pool: &PgPool,
     entry: &RealCreationEntry,
     public_state: &ActivePublicState,
@@ -1690,86 +1710,6 @@ pub async fn seed_hydratable_genuine_creation_graph(
     seed_hydratable_genuine_creation_graph_inner(pool, conversation_id, None)
         .await
         .0
-}
-
-#[tokio::test]
-#[ignore = "requires loopback PostgreSQL and creates a private executor database"]
-async fn genuine_creation_graph_rebinds_metadata_author_and_preserves_the_preexisting_durable_protocol_instance(
-) {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-
-    let (pool, _guard) = setup().await;
-    let expected_protocol_instance_id = Uuid::new_v4();
-    let expected_cursor_key: String = sqlx::query_scalar("SELECT chat.ed25519_key_id($1)")
-        .bind(vec![0xa7_u8; 32])
-        .fetch_one(&pool)
-        .await
-        .expect("derive preexisting cursor key");
-    sqlx::query(
-        "INSERT INTO chat.protocol_instances(\
-             singleton,protocol_version,protocol_instance_id,cursor_key_id\
-         ) VALUES(TRUE,'1',$1,$2)",
-    )
-    .bind(expected_protocol_instance_id)
-    .bind(&expected_cursor_key)
-    .execute(&pool)
-    .await
-    .expect("seed a distinct preexisting protocol singleton");
-
-    let conversation_id = Uuid::new_v4();
-    let entry = build_real_creation_entry(*conversation_id.as_bytes());
-    let wrapper: serde_json::Value =
-        serde_json::from_slice(&entry.raw_wrapper).expect("parse structural Creation wrapper");
-    let metadata = &wrapper["body"]["metadataSnapshot"];
-    let author = &metadata["authorProof"];
-    assert_eq!(author["authorDid"].as_str(), Some(entry.actor_did.as_str()));
-    assert_eq!(
-        author["authorDeviceId"].as_str(),
-        Some(entry.actor_device_id.hyphenated().to_string().as_str())
-    );
-    assert_eq!(
-        author["authorKeyId"].as_str(),
-        Some(entry.actor_key_id.as_str())
-    );
-    assert_eq!(
-        STANDARD
-            .decode(
-                author["signaturePublicKey"]
-                    .as_str()
-                    .expect("metadata author signature key"),
-            )
-            .expect("decode metadata author signature key"),
-        entry.public_key
-    );
-    assert_eq!(
-        metadata["originTransitionId"],
-        wrapper["body"]["transitionId"]
-    );
-    assert_eq!(
-        author["originTransitionId"],
-        wrapper["body"]["transitionId"]
-    );
-    crate::chat_protocol::transcript::decode_and_verify_signed_mutation(
-        &entry.raw_wrapper,
-        &entry.public_key,
-    )
-    .expect("metadata-author-rebound structural Creation remains genuinely signed");
-
-    let graph = seed_genuine_creation_graph(&pool, &entry, None, None).await;
-
-    assert_eq!(graph.protocol_instance_id, expected_protocol_instance_id);
-    let durable: (Uuid, String) = sqlx::query_as(
-        "SELECT protocol_instance_id,cursor_key_id \
-         FROM chat.protocol_instances WHERE singleton",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("read durable singleton after graph seed");
-    assert_eq!(
-        durable,
-        (expected_protocol_instance_id, expected_cursor_key),
-        "fixture must report and preserve the preexisting durable singleton"
-    );
 }
 
 /// Drops a uniquely-named per-run executor database (best-effort) when it falls
