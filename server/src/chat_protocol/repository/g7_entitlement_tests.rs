@@ -4467,10 +4467,13 @@ fn b_auth_read_authority_privacy_and_call_graph_guards() {
 /// `device_name`, `last_active_at`, `dormant_at`, `wire_status()` (`dormant`),
 /// and `pending_approval -> revoked` projection. Partridge S2 added
 /// `verification_tier` (`verified` | `unattested`) to `DeviceDirectoryView`,
-/// `DeviceView`, and `AddressableDevice`. Both complete files remain
-/// byte-pinned, so any further change still requires review.
+/// `DeviceView`, and `AddressableDevice`. ec6aaa1f4 (2026-12-23) made the four
+/// package counts in `lock_active_revocation_device_view` skip packages past
+/// their lifetime at `locked_at`; row locks, joins and columns are unchanged.
+/// Both complete files remain byte-pinned, so any further change still
+/// requires review.
 const B_AUTH_DEVICE_DIRECTORY_SHA256: &str =
-    "f19517f4a4c8b47c70e73e08ac4e058278a07622137aee398ec59d9ec27d3f1a";
+    "ee88a8e6c9bfcec44c0077dae352c7f5b7531d03a934a3c0b1fcda1d12d08b6c";
 const B_AUTH_DEVICE_VIEWS_SHA256: &str =
     "aa8fea23e50a248f99043e9f4585cf85bf5cd354607aaeca2a6597b6bb40cfea";
 

@@ -7566,30 +7566,30 @@ mod historical_control_loader {
         // losslessly through Postgres microsecond storage). `EXPIRES_AT` is
         // exactly `LEAST(REQUESTED_AT + 5min, KP.not_after)`, the expiry the
         // deferred `assert_recovery_fulfillment_mapping` constraint requires.
-        const KP_NOT_BEFORE: &str = "2026-08-29T01:05:22.000Z";
-        const KP_NOT_AFTER: &str = "2026-08-30T01:06:22.000Z";
-        const CREATION_SIGNED_AT: &str = "2026-08-29T01:04:22.000Z";
-        const CREATION_RECEIVED_AT: &str = "2026-08-29T01:06:22.000Z";
-        const POLICY_ADD_AT: &str = "2026-08-29T02:06:22.000Z";
-        const SIGNED_AT: &str = "2026-08-29T02:06:22.500Z";
-        const REQUESTED_AT: &str = "2026-08-29T02:06:23.000Z";
-        const EXPIRES_AT: &str = "2026-08-29T02:11:23.000Z";
-        const FULFILLMENT_SIGNED_AT: &str = "2026-08-29T02:06:23.500Z";
-        const FULFILLED_AT: &str = "2026-08-29T02:06:24.000Z";
-        const GENERIC_SIGNED_AT: &str = "2026-08-29T02:06:24.500Z";
-        const GENERIC_AT: &str = "2026-08-29T02:06:25.000Z";
-        const LEAVE_SIGNED_AT: &str = "2026-08-29T02:06:25.500Z";
-        const LEAVE_AT: &str = "2026-08-29T02:06:26.000Z";
-        const LEAVE_FULFILLMENT_SIGNED_AT: &str = "2026-08-29T02:06:26.500Z";
-        const LEAVE_FULFILLED_AT: &str = "2026-08-29T02:06:27.000Z";
-        const REINVITE_AT: &str = "2026-08-29T02:06:28.000Z";
-        const REACCEPT_SIGNED_AT: &str = "2026-08-29T02:06:28.500Z";
-        const REACCEPT_AT: &str = "2026-08-29T02:06:29.000Z";
-        const REACCEPT_EXPIRES_AT: &str = "2026-08-29T02:11:29.000Z";
-        const REJOIN_SIGNED_AT: &str = "2026-08-29T02:06:29.500Z";
-        const REJOIN_AT: &str = "2026-08-29T02:06:30.000Z";
-        const ROLE_ADMIN_AT: &str = "2026-08-29T02:06:25.000Z";
-        const ROLE_MEMBER_AT: &str = "2026-08-29T02:06:26.000Z";
+        const KP_NOT_BEFORE: &str = "2026-12-01T21:58:40.000Z";
+        const KP_NOT_AFTER: &str = "2026-12-02T21:59:40.000Z";
+        const CREATION_SIGNED_AT: &str = "2026-12-01T21:57:40.000Z";
+        const CREATION_RECEIVED_AT: &str = "2026-12-01T21:59:40.000Z";
+        const POLICY_ADD_AT: &str = "2026-12-01T22:59:40.000Z";
+        const SIGNED_AT: &str = "2026-12-01T22:59:40.500Z";
+        const REQUESTED_AT: &str = "2026-12-01T22:59:41.000Z";
+        const EXPIRES_AT: &str = "2026-12-01T23:04:41.000Z";
+        const FULFILLMENT_SIGNED_AT: &str = "2026-12-01T22:59:41.500Z";
+        const FULFILLED_AT: &str = "2026-12-01T22:59:42.000Z";
+        const GENERIC_SIGNED_AT: &str = "2026-12-01T22:59:42.500Z";
+        const GENERIC_AT: &str = "2026-12-01T22:59:43.000Z";
+        const LEAVE_SIGNED_AT: &str = "2026-12-01T22:59:43.500Z";
+        const LEAVE_AT: &str = "2026-12-01T22:59:44.000Z";
+        const LEAVE_FULFILLMENT_SIGNED_AT: &str = "2026-12-01T22:59:44.500Z";
+        const LEAVE_FULFILLED_AT: &str = "2026-12-01T22:59:45.000Z";
+        const REINVITE_AT: &str = "2026-12-01T22:59:46.000Z";
+        const REACCEPT_SIGNED_AT: &str = "2026-12-01T22:59:46.500Z";
+        const REACCEPT_AT: &str = "2026-12-01T22:59:47.000Z";
+        const REACCEPT_EXPIRES_AT: &str = "2026-12-01T23:04:47.000Z";
+        const REJOIN_SIGNED_AT: &str = "2026-12-01T22:59:47.500Z";
+        const REJOIN_AT: &str = "2026-12-01T22:59:48.000Z";
+        const ROLE_ADMIN_AT: &str = "2026-12-01T22:59:43.000Z";
+        const ROLE_MEMBER_AT: &str = "2026-12-01T22:59:44.000Z";
 
         async fn g6_gate_pool(label: &str) -> PgPool {
             const FIXED_GATE_DB: &str =

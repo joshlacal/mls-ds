@@ -769,16 +769,13 @@ mod tests {
 
     #[test]
     fn matches_chat_invite_link_v1_golden_vectors() {
-        let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../docs/generated-artifacts/chat-invite-link-v1/manifest.json");
-        let raw = std::fs::read_to_string(&manifest_path).unwrap_or_else(|e| {
-            panic!(
-                "failed to read golden manifest {}: {e}",
-                manifest_path.display()
-            )
-        });
-        let manifest: serde_json::Value =
-            serde_json::from_str(&raw).expect("golden manifest must be valid JSON");
+        // A copy of the shared chat-invite-link-v1 vectors, which the client
+        // implementations are checked against too. It is kept in this
+        // repository so that the test runs in a standalone checkout.
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/chat_invite_link_v1_vectors.json"
+        ))
+        .expect("golden manifest must be valid JSON");
 
         // 1. HKDF vectors
         for v in manifest["hkdfVectors"].as_array().unwrap() {

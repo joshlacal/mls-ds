@@ -7,17 +7,13 @@ use zeroize::Zeroizing;
 mod http_acceptance;
 use http_acceptance as http;
 
-async fn test_pool(max_connections: u32) -> PgPool {
-    let url = std::env::var("REQUEST_TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("TEST_DATABASE_URL"))
-        .unwrap_or_else(|_| {
-            "postgresql://127.0.0.1:5432/catbird_direct_requests_test_20260919".to_string()
-        });
-    sqlx::postgres::PgPoolOptions::new()
-        .max_connections(max_connections)
-        .connect(&url)
-        .await
-        .expect("connect test db")
+/// A private, fully migrated database. The ticket code uses tables that the
+/// shared historical test database predates. Keep the guard bound for the
+/// whole test: dropping it drops the database.
+async fn test_pool(max_connections: u32) -> (PgPool, crate::common::fresh_db::DisposableDatabase) {
+    let database = crate::common::fresh_db::fresh_fully_migrated_db("chat_freshdb_").await;
+    let pool = database.connect(max_connections).await;
+    (pool, database)
 }
 
 #[test]
@@ -486,7 +482,7 @@ fn mint_request(
 
 #[tokio::test]
 async fn mint_binds_the_session_fence_and_ticket_is_consumable_once() {
-    let pool = test_pool(3).await;
+    let (pool, _database) = test_pool(3).await;
     let now = clock_now(&pool).await;
     let device = seed_device(&pool, now - Duration::seconds(200)).await;
     let session = seed_session(
@@ -555,7 +551,7 @@ async fn mint_binds_the_session_fence_and_ticket_is_consumable_once() {
 
 #[tokio::test]
 async fn retention_floor_cannot_advance_beneath_a_live_ticket_session() {
-    let pool = test_pool(3).await;
+    let (pool, _database) = test_pool(3).await;
     let now = clock_now(&pool).await;
     let device = seed_device(&pool, now - Duration::seconds(200)).await;
     let session = seed_session(
@@ -598,7 +594,7 @@ async fn retention_floor_cannot_advance_beneath_a_live_ticket_session() {
 
 #[tokio::test]
 async fn snapshot_cursor_receipt_is_persisted_with_exact_session_authority() {
-    let pool = test_pool(2).await;
+    let (pool, _database) = test_pool(2).await;
     let now = clock_now(&pool).await;
     let device = seed_device(&pool, now - Duration::seconds(200)).await;
     let session = seed_session(
@@ -660,7 +656,7 @@ async fn snapshot_cursor_receipt_is_persisted_with_exact_session_authority() {
 
 #[tokio::test]
 async fn idle_subscription_revalidation_stops_after_exact_device_revocation() {
-    let pool = test_pool(3).await;
+    let (pool, _database) = test_pool(3).await;
     let now = clock_now(&pool).await;
     let device = seed_device(&pool, now - Duration::seconds(200)).await;
     let session = seed_session(
@@ -724,7 +720,7 @@ async fn idle_subscription_revalidation_stops_after_exact_device_revocation() {
 
 #[tokio::test]
 async fn mint_rejects_incomplete_session() {
-    let pool = test_pool(2).await;
+    let (pool, _database) = test_pool(2).await;
     let now = clock_now(&pool).await;
     let device = seed_device(&pool, now - Duration::seconds(200)).await;
     let session = seed_session(
@@ -756,7 +752,7 @@ async fn mint_rejects_incomplete_session() {
 
 #[tokio::test]
 async fn mint_rejects_cursor_that_does_not_match_the_session() {
-    let pool = test_pool(2).await;
+    let (pool, _database) = test_pool(2).await;
     let now = clock_now(&pool).await;
     let device = seed_device(&pool, now - Duration::seconds(200)).await;
     let session = seed_session(
@@ -788,7 +784,7 @@ async fn mint_rejects_cursor_that_does_not_match_the_session() {
 
 #[tokio::test]
 async fn consume_rejects_an_expired_ticket() {
-    let pool = test_pool(2).await;
+    let (pool, _database) = test_pool(2).await;
     let now = clock_now(&pool).await;
     let device = seed_device(&pool, now - Duration::seconds(400)).await;
     // A session window entirely in the past so the ticket can be minted expired.
@@ -834,7 +830,7 @@ async fn consume_rejects_an_expired_ticket() {
 
 #[tokio::test]
 async fn concurrent_consumes_never_double_claim() {
-    let pool = test_pool(4).await;
+    let (pool, _database) = test_pool(4).await;
     let now = clock_now(&pool).await;
     let device = seed_device(&pool, now - Duration::seconds(200)).await;
     let session = seed_session(
@@ -906,7 +902,7 @@ async fn concurrent_consumes_never_double_claim() {
 
 #[tokio::test]
 async fn consume_serializes_with_exact_device_revocation() {
-    let pool = test_pool(3).await;
+    let (pool, _database) = test_pool(3).await;
     let now = clock_now(&pool).await;
     let device = seed_device(&pool, now - Duration::seconds(200)).await;
     let session = seed_session(
@@ -986,7 +982,7 @@ async fn consume_serializes_with_exact_device_revocation() {
 
 #[tokio::test]
 async fn http_subscription_ticket_mints_once_consumes_once_and_denies_foreign_device() {
-    let pool = test_pool(4).await;
+    let (pool, _database) = test_pool(4).await;
     http::ensure_fence(&pool).await;
     let owner = http::seed_device(&pool).await;
     let foreign = http::seed_device(&pool).await;
@@ -1097,7 +1093,7 @@ async fn http_subscription_ticket_mints_once_consumes_once_and_denies_foreign_de
 
 #[tokio::test]
 async fn subscription_ticket_mints_when_session_created_at_is_in_the_future() {
-    let pool = test_pool(4).await;
+    let (pool, _database) = test_pool(4).await;
     http::ensure_fence(&pool).await;
     let owner = http::seed_device(&pool).await;
     let db_now = clock_now(&pool).await;

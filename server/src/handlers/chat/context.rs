@@ -908,7 +908,7 @@ mod tests {
         // 3c. An operator takedown -> AccountTakedown (403)
         let failure = service_auth_failure(endpoint, AuthError::AccountTakendown);
         assert_eq!(failure.code(), Some(ChatProtocolErrorCode::AccountTakedown));
-        assert_eq!(failure.into_response().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(failure.into_response().status(), StatusCode::FORBIDDEN);
 
         // 4. All other variants -> NotAuthorized (401)
         let not_authorized_variants = vec![

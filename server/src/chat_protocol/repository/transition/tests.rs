@@ -455,6 +455,14 @@ async fn existing_chat_protocol_db() -> PgPool {
         .expect("connect to existing clean-chat test database")
 }
 
+/// A private, fully migrated database, for writers that use columns the shared
+/// historical database predates. Keep the guard bound for the whole test.
+async fn migrated_db() -> (PgPool, crate::common::fresh_db::DisposableDatabase) {
+    let database = crate::common::fresh_db::fresh_fully_migrated_db("chat_freshdb_").await;
+    let pool = database.connect(4).await;
+    (pool, database)
+}
+
 // ===========================================================================
 // Family 1 — participants.
 // ===========================================================================
@@ -1037,7 +1045,7 @@ async fn transition_and_generation_state_spine_rows_persist_faithfully() {
 
 #[tokio::test]
 async fn reset_request_insert_and_terminalize_are_cas_guarded() {
-    let pool = crate::common::chat_protocol::setup_chat_protocol_db(4).await;
+    let (pool, _database) = migrated_db().await;
     let fixture = seed_fixture(&pool).await;
 
     let reset_request_id = Uuid::new_v4();
@@ -1351,7 +1359,7 @@ async fn key_package_status_cas_is_guarded_and_faithful() {
 
 #[tokio::test]
 async fn recovery_request_and_reservation_insert_shapes_are_faithful() {
-    let pool = crate::common::chat_protocol::setup_chat_protocol_db(4).await;
+    let (pool, _database) = migrated_db().await;
     let fixture = seed_fixture(&pool).await;
 
     let recovery_request_id = Uuid::new_v4();
@@ -2028,7 +2036,7 @@ async fn seed_welcome_delivery_prereqs(
 
 #[tokio::test]
 async fn welcome_delivery_insert_and_primary_key_constraint_are_faithful() {
-    let pool = crate::common::chat_protocol::setup_chat_protocol_db(4).await;
+    let (pool, _database) = migrated_db().await;
     let fixture = seed_fixture(&pool).await;
     let now = clock_now(&pool).await;
 
@@ -2094,7 +2102,7 @@ async fn welcome_delivery_insert_and_primary_key_constraint_are_faithful() {
 
 #[tokio::test]
 async fn welcome_supersession_disposition_persists_exact_exclusive_source_id() {
-    let pool = crate::common::chat_protocol::setup_chat_protocol_db(4).await;
+    let (pool, _database) = migrated_db().await;
     let fixture = seed_fixture(&pool).await;
     let now = clock_now(&pool).await;
     // `welcome_dispositions_event_position_uq` is UNIQUE over the whole table,
