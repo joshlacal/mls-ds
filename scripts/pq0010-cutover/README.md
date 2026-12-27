@@ -28,6 +28,7 @@ Catbird Chat is cutting over from the interim OpenMLS 0.9 post-quantum cipher su
 | `09-apply-pair-coordinator-pinning-migration.sql` | `catbird_mls` | Run by hand after step 08, and only before deploying an image containing Workstream C P0-2/P1-3 (generation-pinned 1:1 pair coordinator & peer home DS columns on `chat.generations`/`chat.direct_request_attempts` plus `activateReset` rate-limit indexes). Applies `20261215000001_pin_pair_coordinator_per_generation.sql` and records its sqlx SHA-384 checksum, taking the database from 166 to 167 migrations. Read-only preflight by default. |
 | `10-apply-reset-sequencer-migration.sql` | `catbird_mls` | Run by hand after step 09, and only before deploying an image containing Workstream C P2-5a (optional immutable `new_sequencer_did` column on `chat.reset_requests` and local-takeover preservation of `historical_bootstrap_last_seq`). Applies `20261215000002_reset_request_sequencer_migration.sql` and records its sqlx SHA-384 checksum, taking the database from 167 to 168 migrations. Read-only preflight by default. |
 | `11-apply-import-invitation-quota-migration.sql` | `catbird_mls` | Run by hand after step 10, and only before deploying an image that contains the import invitation-limit repair. Applies `20261224000001_restore_historical_bootstrap_invitation_quota.sql` (replaces one function; no table or row changes) and records its sqlx SHA-384 checksum, taking the database from 168 to 169 migrations. Read-only preflight by default. |
+| `11b-apply-account-deletion-records-migration.sql` | `catbird_mls` | Run by hand after step 11, and only before deploying an image that serves `blue.catbird.chat.deleteAccountData`. Applies `20261225000001_chat_account_deletion_records.sql` (adds two chat tables and copies the run-once deletion guards into one of them; existing tables are unchanged) and records its sqlx SHA-384 checksum, taking the database from 169 to 170 migrations. Read-only preflight by default. |
 | `run_pq0010_cutover.py` / `run-pq0010-cutover.sh` | All 3 DBs + Valkey DB 1 | Orchestrates `--dry-run` (`ROLLBACK`) or `--execute-pq0010-cutover` (`BGSAVE`, `pg_dump -Fc` + `pg_restore --list`, systemd quiesce check, `COMMIT`, post-cutover gate, and pre/post `nest` Valkey + Postgres session assertions). |
 | `purge_test_pds_spaces.py` | Swan / PDSes | **Gap 5** allowlist-gated read-only inventory (`--dry-run`) and authenticated XRPC cleanup (`--execute`) of test `blue.catbird.circle*` / `blue.catbird.labyrinth.*` Spaces and `blue.catbird.labyrinth.mailboxKeys` records (never touching non-Catbird Spaces or logging out `nest` sessions). |
 
@@ -157,6 +158,17 @@ sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -d catbird_mls 
   -f ./scripts/pq0010-cutover/11-apply-import-invitation-quota-migration.sql
 sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -v pq0010_commit=1 -d catbird_mls \
   -f ./scripts/pq0010-cutover/11-apply-import-invitation-quota-migration.sql
+```
+
+### 11. Step 11b: Account deletion records in the chat schema
+
+`11b-apply-account-deletion-records-migration.sql` follows the same rules as steps 06..11. Run it only when an image that serves `blue.catbird.chat.deleteAccountData` is about to be deployed, after step 11 has committed. It applies `20261225000001_chat_account_deletion_records.sql` in one transaction and records its sqlx SHA-384 checksum, taking the database from 169 to 170 migrations. It accepts only those two states. The image that is already running keeps working, because it never reads the new tables. Preflight first, then commit:
+
+```bash
+sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -d catbird_mls \
+  -f ./scripts/pq0010-cutover/11b-apply-account-deletion-records-migration.sql
+sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -v pq0010_commit=1 -d catbird_mls \
+  -f ./scripts/pq0010-cutover/11b-apply-account-deletion-records-migration.sql
 ```
 
 ## Partial Cutover Recovery

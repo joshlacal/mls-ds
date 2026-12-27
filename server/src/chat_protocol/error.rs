@@ -175,6 +175,11 @@ define_error_codes!(
     JoinRequestNotFound,
     NotAllowedByInviteLink,
     RemovedFromConversation,
+    PeerErasurePending,
+    PeerErasureUnverified,
+    PeerHomeUnavailable,
+    ServiceUnavailable,
+    SignerUnavailable,
 );
 
 impl ChatProtocolErrorCode {
@@ -900,6 +905,22 @@ define_endpoint_contracts!(
         RateLimited,
         ProtocolUpgradeRequired,
         DeviceBindingMismatch,
+    ]),
+    DeleteAccountData => ("blue.catbird.chat.deleteAccountData", [
+        AccountSessionExpired,
+        AccountTakedown,
+        CutoverRequired,
+        DeviceRevoked,
+        IdempotencyConflict,
+        InvalidRequest,
+        InvalidSignature,
+        NotAuthorized,
+        PeerErasurePending,
+        PeerErasureUnverified,
+        PeerHomeUnavailable,
+        RateLimited,
+        ServiceUnavailable,
+        SignerUnavailable,
     ]),
     ApproveDevice => ("blue.catbird.chat.approveDevice", [
         AccountSessionExpired,
