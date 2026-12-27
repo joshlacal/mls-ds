@@ -10,10 +10,10 @@ mls-ds no longer contains the Partridge handlers (`blue.catbird.partridge.*`), t
 
 The change comes in two parts, so that the server can switch over while its old tables are still in place:
 
-1. **This change** removes the code. It adds no migration and leaves the `partridge` schema and the Space tables as they are, unused.
-2. **A later change** drops those tables, after the server has run without them for a while. Do not merge it before then.
+1. **[Pull request 107](https://github.com/joshlacal/mls-ds/pull/107)** removes the code. It adds no migration and leaves the `partridge` schema and the Space tables as they are, unused.
+2. **`20261226000001_drop_labyrinth_and_space_host.sql`** drops those tables. See [Dropping the old tables](#dropping-the-old-tables).
 
-Merging publishes an image and does not deploy it. The production deploy check compares only migrations, so it would let this image through at any time. Once this is on main, every later mls-ds image leaves out backups and Spaces too, including one built for an unrelated fix. Do not merge until the list below is done.
+Merging publishes an image and does not deploy it. The production deploy check compares only migrations, so it would let an image with only the first part through at any time. Once that part is on main, every later mls-ds image leaves out backups and Spaces too, including one built for an unrelated fix. Do not merge it until the list below is done.
 
 ## Before the merge
 
@@ -31,7 +31,7 @@ Merging publishes an image and does not deploy it. The production deploy check c
 
 ## Moving the data
 
-Count the rows in each old table first, so the copies can be compared.
+Run the read-only form of [step 12](../scripts/pq0010-cutover/README.md#11-step-12-drop-the-partridge-and-space-host-tables) first. It prints the number of rows in each old table, so the copies can be compared.
 
 - **Recovery shares** (`partridge.recovery_shares`). The recovery service uses the same storage encryption, so rows can be copied if it is given the same key file, the same key ID and the erasure journal. Copy the journal first, so that an erased share can't return. No import tool exists yet.
 - **Epoch heads.** The witness checks each head and signs it with its own key. Heads have to be published to it again, in order, from the first epoch. No import tool exists yet.
@@ -50,6 +50,8 @@ If the old backups are not worth keeping, clearing them replaces all three moves
 The old server's cleanup of expired recovery shares and Space credentials stops with it. The rows left behind are not used, but they stay until the tables are dropped, so do not leave that step open for long.
 
 ## Going back
+
+These steps apply until step 12 commits. After that, follow [Going back after the drop](#going-back-after-the-drop) first.
 
 Start the previous image. Its tables are still there. Messages sent in the meantime stay. Backups written only to the new services are not copied back.
 
@@ -72,3 +74,21 @@ CROSS JOIN LATERAL (
 WHERE a.did <> ''
 ON CONFLICT (conversation_id, generation) DO NOTHING;
 ```
+
+## Dropping the old tables
+
+Merge this part only when all of these hold:
+
+- The first part has run in production without trouble, and going back to the previous image is no longer expected.
+- The data has been moved and checked, or you have decided to clear it.
+- A fresh `pg_dump -Fc` of `catbird_mls` has been restored into a scratch database and checked.
+
+The production deploy check refuses an image whose newest migration has not been applied. After this part is merged, every later mls-ds image waits for step 12, including unrelated fixes, so plan to run step 12 soon after the merge. A self-hosted or development server without `SKIP_MIGRATIONS=1` runs the migration, and so deletes the old tables, the first time it starts the new image. Take a dump first.
+
+1. Stop `catbird-mls-server.service` and take the dump.
+2. Apply [step 12](../scripts/pq0010-cutover/README.md#11-step-12-drop-the-partridge-and-space-host-tables), read-only first. It prints how many rows each table would lose.
+3. Start the server again. Either image works: the one from the first part never reads these tables.
+
+### Going back after the drop
+
+Stop the server, run `12-restore-dropped-tables.sh` with the dump, add the missing Space rows as described in [Going back](#going-back), and start the previous image. Messages sent in the meantime stay. Backups written only to the new services are not copied back.

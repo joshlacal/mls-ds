@@ -377,7 +377,7 @@ DECLARE
     ];
 
     -- BEGIN GENERATED CLEAN-SLATE SEAL
-    -- 85 migrations after 20260828000005 (169 total, max 20261224000001); chat tables: 105; chat views: 2.
+    -- 86 migrations after 20260828000005 (170 total, max 20261226000001); chat tables: 97; chat views: 1.
     v_clean_slate_versions BIGINT[] := ARRAY[
         20260905000001::BIGINT,
         20260907000001::BIGINT,
@@ -463,7 +463,8 @@ DECLARE
         20261214000001::BIGINT,
         20261215000001::BIGINT,
         20261215000002::BIGINT,
-        20261224000001::BIGINT
+        20261224000001::BIGINT,
+        20261226000001::BIGINT
     ];
     v_clean_slate_descriptions TEXT[] := ARRAY[
         'chat historical recovery package mapping',
@@ -550,7 +551,8 @@ DECLARE
         'partridge cutover and trust tiers',
         'pin pair coordinator per generation',
         'reset request sequencer migration',
-        'restore historical bootstrap invitation quota'
+        'restore historical bootstrap invitation quota',
+        'drop labyrinth and space host'
     ];
     v_clean_slate_checksums TEXT[] := ARRAY[
         'a66f9dc9bd5f8f1cb3da0f3ddfcb64c08fc068de39602891e584c86cdbaebd1de2d29b6bb46959155496639ad12f9c5d',
@@ -637,7 +639,8 @@ DECLARE
         'ad8b3039abb54060adac26d1357723102b469e7842408d255a88980d0fd8493c449cca96273889d944f268ce060893c7',
         '8ec8b556847e446fb80315cfc335a0d370a5e7bce7976c91c624e2b2ceeb2fab487de00f46702376addb72576788cd3b',
         'cdd829f6c5b7e6c60a25cab72a1c253b5360361bc67dc42f55094524ffc6db957b0c115296b4254621659382e0e00302',
-        'a512e32e58d75c467cbbcf1d2e87db18fc3ffe7e341d38ee4fe7ab16f14f9c24a20e04056fcf98b131a3b8bc7dcab9c2'
+        'a512e32e58d75c467cbbcf1d2e87db18fc3ffe7e341d38ee4fe7ab16f14f9c24a20e04056fcf98b131a3b8bc7dcab9c2',
+        'ce3f3841ca391916f82e184fe34e217c7c81a54c015cdcfa79b0e173ba68ea565d118c750e343f7dea57c1aed18e9b3d'
     ];
     v_clean_slate_tables TEXT[] := ARRAY[
         'account_deletion_operations',
@@ -647,11 +650,6 @@ DECLARE
         'chat_invite_links',
         'chat_join_requests',
         'conversation_close_terminal_entries',
-        'conversation_space_records',
-        'conversation_space_subscribers',
-        'conversation_space_syncers',
-        'conversation_space_writers',
-        'conversation_spaces',
         'conversations',
         'device_approvals',
         'device_entry_acks',
@@ -714,7 +712,6 @@ DECLARE
         'key_packages',
         'leaf_recovery_requests',
         'leave_requests',
-        'managed_space_members',
         'member_devices',
         'message_sends',
         'metadata_snapshots',
@@ -738,8 +735,6 @@ DECLARE
         'remote_lifecycle_recovery_bindings',
         'reset_requests',
         'service_auth_admissions',
-        'space_credential_jtis',
-        'space_delegation_jtis',
         'subscription_tickets',
         'transitions',
         'welcome_bundles',
@@ -747,7 +742,6 @@ DECLARE
         'welcome_dispositions'
     ];
     v_clean_slate_views TEXT[] := ARRAY[
-        'authorized_space_subscribers',
         'direct_request_effective_budget'
     ];
     -- END GENERATED CLEAN-SLATE SEAL
