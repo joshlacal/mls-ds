@@ -237,7 +237,10 @@ async fn send(
                         {
                             Ok(out) => out,
                             Err(error) => {
-                                if matches!(error, GroupRelayError::Unavailable(_)) {
+                                // Only invalidate the cached destination on transport failures;
+                                // HTTP 5xx/429 responses (e.g. quarantine or relationship outages)
+                                // came from a reachable sequencer and must not mutate `ds_endpoints`.
+                                if error.is_destination_transport_failure() {
                                     resolver.invalidate_ds_destination(seq_ds).await;
                                 }
                                 tracing::warn!(?error, "relayed group sendMessage failed");

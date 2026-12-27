@@ -601,6 +601,16 @@ impl GroupRelayError {
         }
     }
 
+    /// Whether this error represents a transport-level failure reaching the remote
+    /// sequencer (rather than an HTTP 5xx/429 response returned by a reachable
+    /// sequencer), warranting invalidation of the cached DS destination.
+    pub(crate) fn is_destination_transport_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::Unavailable(reason) if reason.starts_with("relayGroupMutation POST failed:")
+        )
+    }
+
     /// A rejection keeps the sequencer's code; unavailability maps to the
     /// endpoint's declared retryable code; this DS failing is storage.
     pub(crate) fn into_failure(
@@ -5306,6 +5316,10 @@ mod tests {
                 matches!(failure, GroupRelayError::Unavailable(_)),
                 "{status}: {failure:?}"
             );
+            assert!(
+                !failure.is_destination_transport_failure(),
+                "HTTP {status} from a reachable sequencer must not invalidate its cached destination"
+            );
             let response = failure
                 .into_failure(ChatEndpoint::SubmitTransition)
                 .into_response();
@@ -5318,6 +5332,16 @@ mod tests {
                 Some("5")
             );
         }
+        assert!(
+            GroupRelayError::Unavailable(
+                "relayGroupMutation POST failed: connection refused".to_owned()
+            )
+            .is_destination_transport_failure(),
+            "transport POST failure should invalidate cached sequencer destination"
+        );
+        assert!(
+            !GroupRelayError::Internal("db error".to_owned()).is_destination_transport_failure()
+        );
         assert!(matches!(
             GroupRelayError::from_response(403, br#"{"error":"NotAuthorized"}"#),
             GroupRelayError::Rejected(ChatProtocolErrorCode::NotAuthorized)
