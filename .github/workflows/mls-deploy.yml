@@ -192,6 +192,9 @@ jobs:
           ./server/scripts/check_deploy_policy.sh
           ./server/scripts/check_chat_production_proof_policy.sh
 
+      - name: Repository hygiene lint
+        run: python3 server/scripts/check_repo_hygiene.py
+
       - name: Verify operations script safety
         # The local-only database reset guard, migration-log redaction, this
         # workflow's test targets and features, and the federation compose fixtures.
