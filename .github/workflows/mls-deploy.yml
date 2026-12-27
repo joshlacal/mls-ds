@@ -127,7 +127,9 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: server
+          workspaces: |
+            server
+            e2e-tests
 
       - name: Install ripgrep (required by static policy lint scripts)
         run: sudo apt-get install -y ripgrep
@@ -246,10 +248,30 @@ jobs:
             --test federation_fixture_auth_profile \
             --test chat_protocol_generated_transition_compat
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build federation-test Docker image
+        uses: docker/build-push-action@14487ce63c7a62a4a324b0bfb37086795e31c6c1 # v6.14.0
+        with:
+          context: .
+          file: ./server/Dockerfile
+          target: federation-test
+          build-contexts: |
+            petrel=../Petrel/rust
+            petrel-catbird=../PetrelCatbird/rust/petrel-catbird
+            labyrinth-protocol=../labyrinth/labyrinth-protocol
+          tags: mls-ds-federation-test:ci
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
       - name: Run two-node federation lifecycle
         # The BIRDaemon-driven cutover test lives in e2e-birdaemon/, so this
         # crate builds without a BIRDaemon checkout.
         working-directory: ./e2e-tests
+        env:
+          FEDERATION_TEST_IMAGE: mls-ds-federation-test:ci
         run: cargo test --locked --test federation_two_node -- --ignored --test-threads=1
 
   # N33: the `#[ignore]`-gated DB regressions in `db_tests` and the handler,
@@ -343,7 +365,7 @@ jobs:
           CLEAN_CHAT_PREFLIGHT_RESEAL: "check"
         # Each test creates an isolated database. Include the ignored catalog
         # generator in check mode so stale checksums or relations fail CI.
-        run: cargo test --locked --test clean_chat_empty_preflight -- --include-ignored --test-threads=1
+        run: cargo test --locked --features sim,test-support --test clean_chat_empty_preflight -- --include-ignored --test-threads=1
 
       - name: Run DB and relationship regression suites
         working-directory: ./server
@@ -359,28 +381,11 @@ jobs:
         # execution keeps the gate deterministic. The exact-filter output checks
         # keep a misspelled relationship test name from becoming a zero-test pass.
         run: |
-          cargo test --test db_tests -- --include-ignored --test-threads=1
-          cargo test --locked --lib chat_protocol::repository::relationship_repository_tests::repository_callers_answer_a_live_source_outage_as_unavailable -- --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/relationship-outage.log"
+          cargo test --locked --features sim,test-support --test db_tests -- --include-ignored --test-threads=1
+          cargo test --locked --features sim,test-support --lib chat_protocol::repository::relationship_repository_tests::repository_callers_answer_a_live_source_outage_as_unavailable -- --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/relationship-outage.log"
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/relationship-outage.log"
-          cargo test --locked --lib chat_protocol::repository::relationship_repository_tests::policy_verifiers_keep_allow_block_and_store_failure_distinct -- --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/relationship-verdicts.log"
+          cargo test --locked --features sim,test-support --lib chat_protocol::repository::relationship_repository_tests::policy_verifiers_keep_allow_block_and_store_failure_distinct -- --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/relationship-verdicts.log"
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/relationship-verdicts.log"
-
-      - name: Run authenticated handler regressions
-        working-directory: ./server
-        env:
-          DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
-          TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
-          CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
-          SERVICE_DID: did:web:chat.catbird.blue
-          RUST_LOG: info
-          CATBIRD_GENERATED_TRANSITION_ARTIFACT_DIR: ${{ runner.temp }}/generated-transition-handlers
-        run: |
-          cargo test --locked --no-default-features --features test-support --test chat_protocol_generated_transition_migration -- --test-threads=1
-          cargo test --locked --no-default-features --features test-support --test chat_send_message_routing -- --test-threads=1
-          # This Rust-producer handler regression is portable to Linux. Its
-          # separate dynamic Swift-producer companion is verified on macOS;
-          # frozen Swift serializer products run in the required pure target.
-          cargo test --locked --no-default-features --features test-support --test chat_protocol_create_conversation_handlers generated_transition_handlers_preserve_raw_persistence_replay_and_canonical_reads -- --include-ignored --exact --test-threads=1
 
       - name: Run pruning and Nov-12 Spaces regressions
         working-directory: ./server
@@ -395,13 +400,13 @@ jobs:
         # superuser selected by PGUSER. Serialize each binary's tests because
         # they deliberately vary process-wide service identity settings.
         run: |
-          cargo test --locked --features test-support \
+          cargo test --locked --features sim,test-support \
             --test w2d_multidevice_pruning_and_spaces_nov12 \
             --test entry_payload_pruning_and_contiguity \
             -- --test-threads=1
           # The background sweep deletes stored records: prove that it removes
           # only expired ones.
-          cargo test --locked --features test-support --lib \
+          cargo test --locked --features sim,test-support --lib \
             -- --test-threads=1 expiry_worker background_sweep_reaps 2>&1 | tee "$RUNNER_TEMP/expiry-sweep.log"
           grep -Fq "test result: ok. 4 passed; 0 failed" "$RUNNER_TEMP/expiry-sweep.log"
 
@@ -424,11 +429,11 @@ jobs:
           CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
           PGUSER: anonymous
         run: |
-          cargo test --locked --features test-support --lib \
+          cargo test --locked --features sim,test-support --lib \
             chat_protocol::repository::g7_entitlement_tests::subscription_inline_rooms_require_a_current_exact_leaf_after_reset \
             -- --ignored --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/inline-room-scope.log"
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/inline-room-scope.log"
-          cargo test --locked --features test-support --test chat_latency_bench \
+          cargo test --locked --features sim,test-support --test chat_latency_bench \
             bench_mls_ds_http_send_message_and_get_entries_e2e \
             -- --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/inline-room-replay.log"
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/inline-room-replay.log"
@@ -443,7 +448,7 @@ jobs:
         # recovery work, must still be revocable. Each case mints its own
         # fully migrated disposable database.
         run: |
-          cargo test --locked --features test-support --lib \
+          cargo test --locked --features sim,test-support --lib \
             revoking_a_device_ \
             -- --include-ignored --test-threads=1 2>&1 | tee "$RUNNER_TEMP/revoke-stale-state.log"
           grep -Fq "test result: ok. 4 passed; 0 failed" "$RUNNER_TEMP/revoke-stale-state.log"
@@ -458,7 +463,7 @@ jobs:
           PGUSER: anonymous
         # Each case mints and drops its own fully migrated disposable database.
         run: |
-          cargo test --locked --features test-support --test moderation_labels -- --test-threads=1
+          cargo test --locked --features sim,test-support --test moderation_labels -- --test-threads=1
 
       - name: Run Labyrinth integration tests
         working-directory: ./server
@@ -483,7 +488,7 @@ jobs:
         # their own. Serialize tests because the harness varies process-wide
         # cutover configuration while constructing runtimes.
         run: |
-          cargo test --locked --features test-support --test labyrinth_directory --test labyrinth_retention --test labyrinth_recovery_shares --test labyrinth_account_deletion -- --test-threads=1
+          cargo test --locked --features sim,test-support --test labyrinth_directory --test labyrinth_retention --test labyrinth_recovery_shares --test labyrinth_account_deletion -- --test-threads=1
 
       - name: Run deterministic clock and federated send regressions
         working-directory: ./server
@@ -519,6 +524,23 @@ jobs:
           cargo test --locked --features sim,test-support --lib direct_membership_updates_respect_sequencer_order -- --include-ignored --test-threads=1 2>&1 | tee "$RUNNER_TEMP/remote-invite-membership-order.log"
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/remote-invite-membership-order.log"
 
+      - name: Run authenticated handler regressions
+        working-directory: ./server
+        env:
+          DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
+          TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
+          CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
+          SERVICE_DID: did:web:chat.catbird.blue
+          RUST_LOG: info
+          CATBIRD_GENERATED_TRANSITION_ARTIFACT_DIR: ${{ runner.temp }}/generated-transition-handlers
+        run: |
+          cargo test --locked --no-default-features --features test-support --test chat_protocol_generated_transition_migration -- --test-threads=1
+          cargo test --locked --no-default-features --features test-support --test chat_send_message_routing -- --test-threads=1
+          # This Rust-producer handler regression is portable to Linux. Its
+          # separate dynamic Swift-producer companion is verified on macOS;
+          # frozen Swift serializer products run in the required pure target.
+          cargo test --locked --no-default-features --features test-support --test chat_protocol_create_conversation_handlers generated_transition_handlers_preserve_raw_persistence_replay_and_canonical_reads -- --include-ignored --exact --test-threads=1
+
       # Last on purpose: it replaces the fully migrated database that the steps
       # above share. Repository tests validate the shared database against the
       # reviewed clean-protocol manifest and refuse any other schema; tests that
@@ -535,7 +557,7 @@ jobs:
             --command "DROP DATABASE catbird_chat_protocol_test_20260722 WITH (FORCE)" \
             --command "CREATE DATABASE catbird_chat_protocol_test_20260722"
           scripts/create-reviewed-test-schema.sh "$TEST_DATABASE_URL"
-          cargo test --locked --features test-support --lib -- --test-threads=1
+          cargo test --locked --features sim,test-support --lib -- --test-threads=1
 
       - name: Preserve generated-transition handler receipts
         if: always()

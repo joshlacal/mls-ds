@@ -1,38 +1,72 @@
 # syntax=docker/dockerfile:1.19
 
-# ---------- builder ----------
-FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
+# ---------- chef ----------
+FROM rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS chef
 
 WORKDIR /build
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    cargo install cargo-chef --locked --version 0.1.79
+
+# ---------- planner ----------
+FROM chef AS planner
 
 COPY --from=petrel --exclude=target / /Petrel/rust
 COPY --from=petrel-catbird --exclude=target / /PetrelCatbird/rust/petrel-catbird
 # server/Cargo.toml: labyrinth-protocol = { path = "../../labyrinth/labyrinth-protocol" }
 COPY --from=labyrinth-protocol / /labyrinth/labyrinth-protocol
 
-# Cache dependencies by copying manifests first
-COPY Cargo.toml Cargo.lock* ./
-COPY server/Cargo.toml server/Cargo.toml
-RUN mkdir -p server/src \
-    && echo "fn main() {}" > server/src/main.rs \
-    && echo "" > server/src/lib.rs \
-    && (cargo build --locked --release -p catbird-server 2>/dev/null || true) \
-    && cargo clean --release -p catbird-server \
-    && rm -rf server/src
+COPY Cargo.toml Cargo.lock ./
+COPY .cargo .cargo
+COPY server server
+COPY e2e-tests/support e2e-tests/support
+RUN cargo chef prepare --recipe-path recipe.json
 
-# Copy source and build for real
+# ---------- cacher ----------
+FROM chef AS cacher
+
+COPY --from=petrel --exclude=target / /Petrel/rust
+COPY --from=petrel-catbird --exclude=target / /PetrelCatbird/rust/petrel-catbird
+COPY --from=labyrinth-protocol / /labyrinth/labyrinth-protocol
+
+COPY --from=planner /build/recipe.json recipe.json
+COPY .cargo .cargo
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    cargo chef cook --release --locked --package catbird-server --recipe-path recipe.json
+
+# ---------- builder ----------
+FROM cacher AS builder
+
+COPY Cargo.toml Cargo.lock ./
 COPY server server
 COPY lexicon lexicon
-# server/Cargo.toml declares the encrypted-request fixture bin at
-# ../e2e-tests/support/encrypted_request_server_fixture.rs; cargo resolves every
-# declared target path even when it is not built.
+# server/Cargo.toml declares fixture bins under ../e2e-tests/support/;
+# cargo resolves every declared target path even when it is not built.
 COPY e2e-tests e2e-tests
-RUN cargo build --locked --release -p catbird-server
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=mls-ds-builder-target,target=/build/target,from=cacher,source=/build/target,sharing=locked \
+    cargo build --locked --release -p catbird-server \
+    && mkdir -p /build/out \
+    && cp /build/target/release/catbird-server /build/out/catbird-server
 
 # ---------- federation-builder (test-only builder) ----------
-FROM builder AS federation-builder
+FROM cacher AS federation-builder
 
-RUN cargo build --locked --release -p catbird-server --features test-support --bin federation_fixture --bin provision_recovery_journal --bin catbird-server
+COPY Cargo.toml Cargo.lock ./
+COPY server server
+COPY lexicon lexicon
+COPY e2e-tests e2e-tests
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=mls-ds-federation-target,target=/build/target,from=cacher,source=/build/target,sharing=locked \
+    cargo build --locked --release -p catbird-server --features test-support --bin federation_fixture --bin provision_recovery_journal --bin catbird-server \
+    && mkdir -p /build/out \
+    && cp /build/target/release/catbird-server /build/out/catbird-server \
+    && cp /build/target/release/federation_fixture /build/out/federation_fixture \
+    && cp /build/target/release/provision_recovery_journal /build/out/provision_recovery_journal
 
 # ---------- runtime-base ----------
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime-base
@@ -43,8 +77,7 @@ RUN apt-get update \
     ca-certificates libssl3 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /build/target/release/catbird-server /usr/local/bin/catbird-server
-COPY --from=builder /build/server/migrations /app/migrations
+COPY server/migrations /app/migrations
 
 RUN groupadd --system catbird && useradd --system --gid catbird --home-dir /app --shell /usr/sbin/nologin catbird \
     && chown -R catbird:catbird /app
@@ -63,9 +96,9 @@ USER root
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=federation-builder /build/target/release/catbird-server /usr/local/bin/catbird-server
-COPY --from=federation-builder /build/target/release/federation_fixture /usr/local/bin/federation_fixture
-COPY --from=federation-builder /build/target/release/provision_recovery_journal /usr/local/bin/provision_recovery_journal
+COPY --from=federation-builder /build/out/catbird-server /usr/local/bin/catbird-server
+COPY --from=federation-builder /build/out/federation_fixture /usr/local/bin/federation_fixture
+COPY --from=federation-builder /build/out/provision_recovery_journal /usr/local/bin/provision_recovery_journal
 COPY e2e-tests/fixtures /app/fixtures
 RUN chown -R catbird:catbird /app/fixtures /usr/local/bin/federation_fixture
 
@@ -73,3 +106,5 @@ USER catbird
 
 # ---------- runtime (production default final stage) ----------
 FROM runtime-base AS runtime
+
+COPY --from=builder /build/out/catbird-server /usr/local/bin/catbird-server
