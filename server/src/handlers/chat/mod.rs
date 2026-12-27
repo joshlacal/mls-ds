@@ -19,6 +19,7 @@ mod approve_device;
 mod context;
 mod conversation_state;
 mod create_conversation;
+mod delete_account_data;
 mod device_views;
 mod direct_requests;
 mod enroll_device;
@@ -293,6 +294,7 @@ fn is_implemented(endpoint: ChatEndpoint) -> bool {
             | ChatEndpoint::ActivateReset
             | ChatEndpoint::ApproveDevice
             | ChatEndpoint::RevokeDevice
+            | ChatEndpoint::DeleteAccountData
             | ChatEndpoint::AcknowledgeWelcome
             | ChatEndpoint::RejectWelcome
             | ChatEndpoint::RequestLeafRecovery
@@ -390,6 +392,10 @@ where
         .route(
             &xrpc_path(ChatEndpoint::RevokeDevice),
             spost(revoke_device::handle),
+        )
+        .route(
+            &xrpc_path(ChatEndpoint::DeleteAccountData),
+            spost(delete_account_data::handle).layer(DefaultBodyLimit::max(65_536)),
         )
         .route(
             &xrpc_path(ChatEndpoint::ApproveDevice),

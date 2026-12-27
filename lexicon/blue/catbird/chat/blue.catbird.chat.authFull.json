@@ -23,6 +23,7 @@
             "blue.catbird.chat.closeConversation",
             "blue.catbird.chat.createConversation",
             "blue.catbird.chat.createInviteLink",
+            "blue.catbird.chat.deleteAccountData",
             "blue.catbird.chat.enrollDevice",
             "blue.catbird.chat.getConversationState",
             "blue.catbird.chat.getConversations",

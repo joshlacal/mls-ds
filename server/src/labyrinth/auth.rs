@@ -33,6 +33,7 @@ use uuid::Uuid;
 use super::error::{LabyrinthError, LabyrinthResult};
 use super::read_auth::{self, ReadProof};
 use crate::auth::AuthError;
+use crate::federation::receipt::CHAT_DELETE_ACCOUNT_DATA_NSID;
 use crate::storage::DbPool;
 
 /// Header carrying `base64url(partridgeWriteBody JSON)`.
@@ -760,6 +761,8 @@ async fn begin_write_with_pending(
     })))
 }
 
+/// The stored response of a completed operation. Both tables are read, so one
+/// `operationId` cannot be used once under each name of account deletion.
 async fn completed_operation(
     conn: &mut PgConnection,
     did: &str,
@@ -769,7 +772,12 @@ async fn completed_operation(
     let row: Option<(String, Vec<u8>, Uuid, Vec<u8>)> = sqlx::query_as(
         "SELECT endpoint_nsid, payload_sha256, actor_device_id, response \
            FROM partridge.operations \
-          WHERE owner_did = $1 AND operation_id = $2",
+          WHERE owner_did = $1 AND operation_id = $2 \
+         UNION ALL \
+         SELECT endpoint_nsid, payload_sha256, actor_device_id, response \
+           FROM chat.account_deletion_receipts \
+          WHERE owner_did = $1 AND operation_id = $2 \
+          LIMIT 1",
     )
     .bind(did)
     .bind(write.operation_id.as_slice())
@@ -835,21 +843,28 @@ impl RequestTx {
     /// the same operation that committed first wins; its response replays.
     pub async fn finish_write(mut self, response: Vec<u8>) -> LabyrinthResult<Vec<u8>> {
         let write = self.write.take().ok_or_else(LabyrinthError::internal)?;
-        let inserted = sqlx::query(
+        // The operation lock taken by `begin_write` covers both tables.
+        let insert = if write.endpoint_nsid == CHAT_DELETE_ACCOUNT_DATA_NSID {
+            "INSERT INTO chat.account_deletion_receipts \
+               (owner_did, operation_id, endpoint_nsid, payload_sha256, actor_device_id, \
+                response, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING"
+        } else {
             "INSERT INTO partridge.operations \
                (owner_did, operation_id, endpoint_nsid, payload_sha256, actor_device_id, \
                 response, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
-        )
-        .bind(&self.caller.did)
-        .bind(write.operation_id.as_slice())
-        .bind(&write.endpoint_nsid)
-        .bind(write.payload_sha256.as_slice())
-        .bind(self.caller.device_id)
-        .bind(&response)
-        .bind(self.instant)
-        .execute(&mut *self.tx)
-        .await?;
+             VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING"
+        };
+        let inserted = sqlx::query(insert)
+            .bind(&self.caller.did)
+            .bind(write.operation_id.as_slice())
+            .bind(&write.endpoint_nsid)
+            .bind(write.payload_sha256.as_slice())
+            .bind(self.caller.device_id)
+            .bind(&response)
+            .bind(self.instant)
+            .execute(&mut *self.tx)
+            .await?;
         if inserted.rows_affected() == 1 {
             self.tx.commit().await?;
             return Ok(response);
