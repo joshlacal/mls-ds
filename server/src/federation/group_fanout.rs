@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
+use futures::stream::{self, StreamExt};
 use serde_json::{json, Value};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
@@ -685,23 +686,35 @@ impl PreparedGroupEntryFanout {
         };
         let eff_resolver = resolver.or(owned_resolver.as_ref()).expect("resolver");
         let secret = configured_group_relay_hmac_secret().unwrap_or_default();
+        let concurrency = super::fanout_concurrency();
+        let sequencer_did = self.sequencer_did;
 
         let mut first_err: Option<String> = None;
-        for target in &self.targets {
-            let home = canonical_did(&target.remote_home_did);
-            let conversation_id = target.request.conversation_id.to_string();
-            let stream = StreamHead {
-                convo_id: &conversation_id,
-                target_ds_did: home,
-                method: DELIVER_GROUP_ENTRY_NSID,
-            };
-            if let Err(error) =
-                drain_stream(pool, eff_resolver, &self.sequencer_did, &secret, stream).await
-            {
+        let mut results = stream::iter(self.targets)
+            .map(|target| {
+                let sequencer_did = &sequencer_did;
+                let secret = &secret;
+                async move {
+                    let home = canonical_did(&target.remote_home_did).to_string();
+                    let conversation_id = target.request.conversation_id.to_string();
+                    let stream = StreamHead {
+                        convo_id: &conversation_id,
+                        target_ds_did: &home,
+                        method: DELIVER_GROUP_ENTRY_NSID,
+                    };
+                    let outcome =
+                        drain_stream(pool, eff_resolver, sequencer_did, secret, stream).await;
+                    (home, conversation_id, outcome)
+                }
+            })
+            .buffer_unordered(concurrency);
+
+        while let Some((home, conversation_id, outcome)) = results.next().await {
+            if let Err(error) = outcome {
                 let error = report_drain_error(error);
                 tracing::warn!(
                     remote_home_did = %home,
-                    conversation_id = %crate::crypto::redact_for_log(&conversation_id.to_string()),
+                    conversation_id = %crate::crypto::redact_for_log(&conversation_id),
                     %error,
                     "deliverGroupEntry fan-out failed"
                 );
@@ -735,16 +748,27 @@ async fn drain_stream(
         .pop()
     {
         let sent = match serde_json::from_slice::<DeliverGroupEntryRequest>(&item.payload) {
-            Ok(request) => match resolver.resolve_ds_destination_uncached(home).await {
+            Ok(request) => match resolver.resolve_ds_destination(home).await {
                 Ok(dest) => {
-                    deliver_group_entry_to_remote_home(
+                    let result = deliver_group_entry_to_remote_home(
                         &dest,
                         sequencer_did,
                         home,
                         secret.as_bytes(),
                         &request,
                     )
-                    .await
+                    .await;
+                    if let Err(ref err) = result {
+                        if matches!(
+                            err,
+                            OutboundError::ConnectionFailed { .. }
+                                | OutboundError::RequestFailed { .. }
+                                | OutboundError::Timeout { .. }
+                        ) {
+                            resolver.invalidate_ds_destination(home).await;
+                        }
+                    }
+                    result
                 }
                 Err(err) => Err(OutboundQueue::outbound_error_from_federation_error(
                     &err, home,

@@ -166,6 +166,20 @@ impl RepositoryAuthorityReceipt {
         self.replay_ids
     }
 
+    fn clone_for_rolled_back_retry(&self) -> Self {
+        Self {
+            replay_ids: self.replay_ids,
+            class: self.class,
+            operation_id: self.operation_id,
+            locked_did: self.locked_did.clone(),
+            locked_device_id: self.locked_device_id,
+            locked_jkt: self.locked_jkt.clone(),
+            locked_auth_generation: self.locked_auth_generation,
+            locked_key_id: self.locked_key_id.clone(),
+            locked_signing_key_sha256: self.locked_signing_key_sha256,
+        }
+    }
+
     pub(crate) fn class(&self) -> RepositoryAuthorityClass {
         self.class
     }
@@ -463,6 +477,32 @@ impl SignedOperationAdmission {
             .map_err(AuthRepositoryError::from)
     }
 
+    pub(crate) fn join_request_id(&self) -> Result<Uuid, AuthRepositoryError> {
+        self.canonical
+            .join_request_id()
+            .map(|id| Uuid::from_bytes(*id.as_bytes()))
+            .map_err(AuthRepositoryError::from)
+    }
+
+    pub(crate) fn creation_conversation_kind(&self) -> Result<&str, AuthRepositoryError> {
+        self.canonical
+            .creation_conversation_kind()
+            .map_err(AuthRepositoryError::from)
+    }
+
+    /// Replicate this already-replay-consumed admission solely when retrying
+    /// after a rolled-back transaction (for example, on `StaleOrMissingProjection`)
+    /// so handlers never re-invoke `admit_signed_operation_only` and double-consume
+    /// the one-shot `auth_jti_nonce` / DPoP replay set.
+    pub(crate) fn clone_for_rolled_back_retry(&self) -> Self {
+        Self {
+            pre_replay: self.pre_replay.clone_for_rolled_back_retry(),
+            canonical: self.canonical.clone_for_rolled_back_retry(),
+            signing_public_key: self.signing_public_key.clone(),
+            receipt: self.receipt.clone_for_rolled_back_retry(),
+        }
+    }
+
     pub(super) fn signing_public_key(&self) -> &[u8] {
         &self.signing_public_key
     }
@@ -513,6 +553,28 @@ impl SignedOperationAdmission {
         })
     }
 }
+
+/// Hint for skipping relationship prefetch only. A pruned send retains its
+/// receipt without response bytes. The locked prelude must still verify the
+/// request and decide whether to replay the entry or reject a conflict.
+pub(crate) async fn preflight_completed_operation_exists(
+    pool: &PgPool,
+    admission: &SignedOperationAdmission,
+) -> Result<bool, AuthRepositoryError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM chat.idempotency_records
+              WHERE principal_did = $1 AND endpoint_nsid = $2 AND operation_id = $3
+         )",
+    )
+    .bind(admission.pre_replay.subject().as_str())
+    .bind(admission.pre_replay.endpoint().as_str())
+    .bind(admission.operation_id()?)
+    .fetch_one(pool)
+    .await
+    .map_err(AuthRepositoryError::from)
+}
+
 /// Read a completed response before opening the business transaction.
 /// This is an optimization only; the canonical prelude repeats the check
 /// while holding the operation lock and remains authoritative.

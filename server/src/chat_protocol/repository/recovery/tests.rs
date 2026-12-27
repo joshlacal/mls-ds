@@ -69,9 +69,7 @@ fn recovery_business_lock_scope_never_performs_live_relationship_transport() {
         "the decision must be minted while loading the exact persisted fallback"
     );
     assert_eq!(
-        source
-            .matches("load_fallback_relationship_projection(")
-            .count(),
+        source.matches("load_transition_projection(").count(),
         2,
         "request and fulfillment must each load their scope-specific frozen fallback"
     );

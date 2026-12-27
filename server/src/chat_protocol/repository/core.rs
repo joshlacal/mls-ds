@@ -4587,26 +4587,35 @@ pub(crate) async fn hydrate_locked_invitation_quota(
     .await?;
     let inviter_recent_24h = quota_count(inviter_recent_24h)?;
 
-    let mut recipient_facts = Vec::with_capacity(new_recipient_dids.len());
-    for recipient_did in new_recipient_dids {
-        let (pair_live, recipient_live): (i64, i64) = sqlx::query_as(
-            "SELECT \
-               (SELECT count(*) FROM chat.participants \
-                 WHERE created_by_did=$1 AND user_did=$2 \
-                   AND current_membership AND status='pending'), \
-               (SELECT count(*) FROM chat.participants \
-                 WHERE user_did=$2 AND current_membership AND status='pending')",
+    let recipient_facts = if new_recipient_dids.is_empty() {
+        Vec::new()
+    } else {
+        let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT u.recipient_did, \
+                    count(p.participant_period_id) FILTER (WHERE p.created_by_did = $1) AS pair_live, \
+                    count(p.participant_period_id) AS recipient_live \
+               FROM unnest($2::text[]) WITH ORDINALITY AS u(recipient_did, ord) \
+               LEFT JOIN chat.participants p \
+                 ON p.user_did = u.recipient_did \
+                AND p.current_membership \
+                AND p.status = 'pending' \
+              GROUP BY u.ord, u.recipient_did \
+              ORDER BY u.ord",
         )
         .bind(inviter_did)
-        .bind(recipient_did)
-        .fetch_one(&mut **transaction)
+        .bind(new_recipient_dids)
+        .fetch_all(&mut **transaction)
         .await?;
-        recipient_facts.push(LockedInvitationQuotaRecipientFact {
-            recipient_did: recipient_did.clone(),
-            pair_live: quota_count(pair_live)?,
-            recipient_live: quota_count(recipient_live)?,
-        });
-    }
+        let mut facts = Vec::with_capacity(rows.len());
+        for (recipient_did, pair_live, recipient_live) in rows {
+            facts.push(LockedInvitationQuotaRecipientFact {
+                recipient_did,
+                pair_live: quota_count(pair_live)?,
+                recipient_live: quota_count(recipient_live)?,
+            });
+        }
+        facts
+    };
 
     let durable_row_digest = invitation_quota_guard_digest(
         &transaction_id,

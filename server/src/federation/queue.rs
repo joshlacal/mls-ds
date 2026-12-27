@@ -634,11 +634,15 @@ impl OutboundQueue {
             return Ok(0);
         }
         let _ = self.reclaim_stuck_in_flight().await;
+        use futures::StreamExt;
         let items = self.claim_due_batch(10).await?;
         let count = items.len();
-        for item in &items {
-            self.process_item(item, outbound, auth_sign).await;
-        }
+        let concurrency = super::queue_concurrency();
+        futures::stream::iter(items)
+            .for_each_concurrent(Some(concurrency), |item| async move {
+                self.process_item(&item, outbound, auth_sign).await;
+            })
+            .await;
         Ok(count)
     }
 
@@ -1845,6 +1849,12 @@ pub(crate) async fn schedule_item_retry(
     Ok(result.rows_affected() > 0)
 }
 
+/// Shared by direct admission and the durable outbox worker. Both count
+/// pending rows in the same outbound queue.
+pub(crate) fn outbound_peer_lock_key(canonical_did: &str) -> String {
+    format!("federation-outbound-peer:{canonical_did}")
+}
+
 /// Enqueue a C33 delivery item within an existing PostgreSQL transaction.
 ///
 /// Enforces:
@@ -1876,7 +1886,7 @@ pub async fn enqueue_c33_in_tx(
     let canonical_target_ds_did = canonical_did(target_ds_did).to_string();
     let policy = peer_policy::enforce_outbound_peer_policy_tx(tx, &canonical_target_ds_did).await?;
     // Peer-scoped advisory transaction lock to serialize queue operations for this peer
-    let lock_key = format!("federation-outbound-peer:{canonical_target_ds_did}");
+    let lock_key = outbound_peer_lock_key(&canonical_target_ds_did);
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(&lock_key)
         .execute(&mut **tx)
@@ -2448,17 +2458,15 @@ pub async fn enforce_pending_caps_with_pool(
     .await
 }
 
-pub(crate) async fn enforce_pending_caps_with_executor<'e, E>(
-    executor: E,
+pub(crate) fn check_pending_caps_counts(
     target_ds_did: &str,
     convo_id: &str,
     policy: &peer_policy::PeerPolicy,
     per_peer_pending_cap: i64,
     per_convo_peer_pending_cap: i64,
-) -> Result<(), FederationError>
-where
-    E: sqlx::Executor<'e, Database = Postgres>,
-{
+    peer_pending: i64,
+    convo_peer_pending: i64,
+) -> Result<(), FederationError> {
     let cap_ratio = policy
         .configured_max_requests_per_minute
         .zip(policy.max_requests_per_minute)
@@ -2476,17 +2484,6 @@ where
         .floor()
         .max(1.0) as i64;
 
-    let (peer_pending, convo_peer_pending): (i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*)::BIGINT AS peer_pending, \
-                COUNT(*) FILTER (WHERE convo_id = $2)::BIGINT AS convo_peer_pending \
-         FROM outbound_queue \
-         WHERE status = 'pending' AND target_ds_did = $1",
-    )
-    .bind(target_ds_did)
-    .bind(convo_id)
-    .fetch_one(executor)
-    .await
-    .map_err(FederationError::Database)?;
     if peer_pending >= adaptive_peer_cap {
         crate::metrics::record_federation_queue_capacity_rejection(
             "peer",
@@ -2562,6 +2559,40 @@ where
     }
 
     Ok(())
+}
+
+pub(crate) async fn enforce_pending_caps_with_executor<'e, E>(
+    executor: E,
+    target_ds_did: &str,
+    convo_id: &str,
+    policy: &peer_policy::PeerPolicy,
+    per_peer_pending_cap: i64,
+    per_convo_peer_pending_cap: i64,
+) -> Result<(), FederationError>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
+    let (peer_pending, convo_peer_pending): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*)::BIGINT AS peer_pending, \
+                COUNT(*) FILTER (WHERE convo_id = $2)::BIGINT AS convo_peer_pending \
+         FROM outbound_queue \
+         WHERE status = 'pending' AND target_ds_did = $1",
+    )
+    .bind(target_ds_did)
+    .bind(convo_id)
+    .fetch_one(executor)
+    .await
+    .map_err(FederationError::Database)?;
+
+    check_pending_caps_counts(
+        target_ds_did,
+        convo_id,
+        policy,
+        per_peer_pending_cap,
+        per_convo_peer_pending_cap,
+        peer_pending,
+        convo_peer_pending,
+    )
 }
 
 #[cfg(test)]

@@ -273,6 +273,7 @@ pub(crate) async fn execute_prepared_creation<T: PublicTransport>(
     relationship_authority: &RelationshipAuthority<T>,
     i13_signer: Option<&I13ReceiptSigner>,
     routing: Option<crate::chat_protocol::federation_routing::ConversationRoutingIntent>,
+    relationship_prefetch: Result<(), RelationshipRepositoryError>,
 ) -> Result<CreationTransactionOutcome, CreationFacadeError> {
     match prepared.into_state() {
         PreparedSignedOperationState::First {
@@ -286,6 +287,7 @@ pub(crate) async fn execute_prepared_creation<T: PublicTransport>(
                 relationship_authority,
                 i13_signer,
                 routing,
+                relationship_prefetch,
             )
             .await
         }
@@ -316,6 +318,7 @@ async fn execute_first_creation<T: PublicTransport>(
     relationship_authority: &RelationshipAuthority<T>,
     i13_signer: Option<&I13ReceiptSigner>,
     routing: Option<crate::chat_protocol::federation_routing::ConversationRoutingIntent>,
+    relationship_prefetch: Result<(), RelationshipRepositoryError>,
 ) -> Result<CreationTransactionOutcome, CreationFacadeError> {
     let mutation = authority
         .mutation()
@@ -474,6 +477,7 @@ async fn execute_first_creation<T: PublicTransport>(
             &trusted_now,
         )?
     } else {
+        relationship_prefetch?;
         let fallback = if kind == "direct" {
             seal_direct_creation_fallback_scope(
                 &head,
@@ -489,7 +493,9 @@ async fn execute_first_creation<T: PublicTransport>(
         let (relationship, decision) =
             load_fallback_relationship_projection(transaction, fallback, relationship_authority)
                 .await?
-                .ok_or(CreationFacadeError::InvalidCanonicalMaterial)?;
+                .ok_or(CreationFacadeError::Relationship(
+                    RelationshipRepositoryError::StaleOrMissingProjection,
+                ))?;
         hydration.plan_creation(
             entry,
             &registration,
@@ -1075,6 +1081,17 @@ mod tests {
     #[tokio::test]
     async fn direct_dedup_member_caller_returns_existing_conversation_and_preserves_wire_contract()
     {
+        check_existing_pair_for_member(Ok(())).await;
+    }
+
+    #[tokio::test]
+    async fn direct_dedup_member_result_precedes_failed_relationship_lookup() {
+        check_existing_pair_for_member(Err(RelationshipRepositoryError::Unavailable)).await;
+    }
+
+    async fn check_existing_pair_for_member(
+        relationship_prefetch: Result<(), RelationshipRepositoryError>,
+    ) {
         let (pool, _db) = test_pool().await;
         let mut tx = pool.begin().await.expect("begin transaction");
         let trusted_at: DateTime<Utc> =
@@ -1112,9 +1129,16 @@ mod tests {
         let rel_auth = ProductionRelationshipAuthority::from_startup_guard(guard);
 
         let prepared = PreparedSignedOperation::first_for_test(request, reservation);
-        let outcome = execute_prepared_creation(&mut tx, prepared, &rel_auth, None, None)
-            .await
-            .expect("member creation on existing direct conversation must succeed");
+        let outcome = execute_prepared_creation(
+            &mut tx,
+            prepared,
+            &rel_auth,
+            None,
+            None,
+            relationship_prefetch,
+        )
+        .await
+        .expect("member creation on existing direct conversation must succeed");
 
         // 1. Assert status is HTTP 200
         assert_eq!(outcome.status(), 200);
@@ -1211,6 +1235,17 @@ mod tests {
     #[tokio::test]
     async fn direct_dedup_non_member_caller_rejects_with_conversation_already_exists_and_no_mutation(
     ) {
+        check_existing_pair_for_non_member(Ok(())).await;
+    }
+
+    #[tokio::test]
+    async fn direct_dedup_non_member_result_precedes_failed_relationship_lookup() {
+        check_existing_pair_for_non_member(Err(RelationshipRepositoryError::Unavailable)).await;
+    }
+
+    async fn check_existing_pair_for_non_member(
+        relationship_prefetch: Result<(), RelationshipRepositoryError>,
+    ) {
         let (pool, _db) = test_pool().await;
         let mut tx = pool.begin().await.expect("begin transaction");
         let trusted_at: DateTime<Utc> =
@@ -1276,9 +1311,16 @@ mod tests {
         let rel_auth = ProductionRelationshipAuthority::from_startup_guard(guard);
 
         let prepared = PreparedSignedOperation::first_for_test(request, reservation);
-        let err = execute_prepared_creation(&mut tx, prepared, &rel_auth, None, None)
-            .await
-            .expect_err("non-member creation on existing direct conversation must be rejected");
+        let err = execute_prepared_creation(
+            &mut tx,
+            prepared,
+            &rel_auth,
+            None,
+            None,
+            relationship_prefetch,
+        )
+        .await
+        .expect_err("non-member creation on existing direct conversation must be rejected");
 
         // 1. Assert repository-level error
         assert!(

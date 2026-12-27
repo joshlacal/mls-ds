@@ -1845,6 +1845,7 @@ pub struct RelationshipProjection {
     config_fingerprint: [u8; 32],
     source_identity: [u8; 32],
     projection_revision: u64,
+    #[allow(dead_code)] // Read by unit-test-only export_persisted() helper.
     persistence_authority: ProjectionPersistenceAuthority,
     source_call_count: u64,
     started_at: DateTime<Utc>,
@@ -2200,6 +2201,13 @@ impl RelationshipProjection {
         self.evidence_digest
     }
 
+    pub(crate) fn has_block(&self) -> bool {
+        self.graph_batches
+            .iter()
+            .flat_map(|batch| &batch.relationships)
+            .any(GraphRelation::is_blocked)
+    }
+
     fn integrity_valid(&self) -> bool {
         uuid_is_canonical_v4(self.projection_id)
             && relationship_operation_scope_matches(self.operation_scope, &self.scope)
@@ -2222,6 +2230,7 @@ impl RelationshipProjection {
             && self.evidence_digest == relationship_evidence_digest(self)
     }
 
+    #[allow(dead_code)] // Exercised by unit tests in relationship_policy/tests.rs and relationship/tests.rs.
     pub(crate) fn export_persisted<T: PublicTransport>(
         &self,
         authority: &RelationshipAuthority<T>,
@@ -2366,6 +2375,13 @@ impl TrafficProjection {
     #[allow(dead_code)]
     pub fn evidence_digest(&self) -> [u8; 32] {
         self.evidence_digest
+    }
+
+    pub(crate) fn has_block(&self) -> bool {
+        self.graph_batches
+            .iter()
+            .flat_map(|batch| &batch.relationships)
+            .any(GraphRelation::is_blocked)
     }
 
     fn integrity_valid(&self) -> bool {

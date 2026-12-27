@@ -1358,3 +1358,96 @@ async fn snapshot_seq_is_next_entry_seq_minus_one_not_an_entry_cursor() {
 
     tx.rollback().await.expect("rollback snapshot tx");
 }
+
+/// A device shares one predecessor chain across message and invite events.
+/// Force both writers to start before either commits, then check both orders.
+#[tokio::test]
+async fn message_and_invite_writers_read_the_tail_after_the_device_lock_wait() {
+    use super::invite_links::{emit_join_request_event_to_devices, JoinRequestEventKind};
+
+    let (pool, _database) = test_pool(3).await;
+    let fixture = seed_fixture(&pool).await;
+    sqlx::query(
+        "INSERT INTO chat.protocol_instances(singleton,protocol_instance_id,cursor_key_id) \
+         VALUES(true,$1,chat.ed25519_key_id($2)) ON CONFLICT DO NOTHING",
+    )
+    .bind(Uuid::new_v4())
+    .bind(vec![0x51_u8; 32])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let at = clock_now(&pool).await;
+    let append = async |tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, invite: bool| {
+        if invite {
+            let actor = (fixture.actor_did.clone(), fixture.actor_device_id);
+            let missing = (fixture.actor_did.clone(), Uuid::new_v4());
+            emit_join_request_event_to_devices(
+                tx,
+                JoinRequestEventKind::Requested,
+                fixture.conversation_id,
+                "did:web:sequencer.example",
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                &fixture.actor_did,
+                vec![actor.clone(), missing, actor],
+                at,
+            )
+            .await
+            .expect("append invitation event")
+            .expect("the actor's device is present")
+        } else {
+            append_message_available_event(tx, fixture.conversation_id, 0, 1, at)
+                .await
+                .expect("append message event")
+        }
+    };
+
+    for invite_first in [false, true] {
+        let mut first = pool.begin().await.unwrap();
+        let mut second = pool.begin().await.unwrap();
+        let owner: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *first)
+            .await
+            .unwrap();
+        let waiter: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *second)
+            .await
+            .unwrap();
+        let prior = append(&mut first, invite_first).await;
+        let release_after_wait = async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !sqlx::query_scalar::<_, bool>("SELECT $1 = ANY(pg_blocking_pids($2))")
+                    .bind(owner)
+                    .bind(waiter)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the second writer must wait for the first writer's device lock");
+            first.commit().await.unwrap();
+        };
+        let (_, next) = tokio::join!(release_after_wait, append(&mut second, !invite_first));
+        let recipients: Vec<(String, Uuid, Option<i64>)> = sqlx::query_as(
+            "SELECT user_did, device_id, audience_predecessor_position \
+             FROM chat.event_recipients WHERE event_position=$1",
+        )
+        .bind(next)
+        .fetch_all(&mut *second)
+        .await
+        .unwrap();
+        assert_eq!(
+            recipients,
+            vec![(
+                fixture.actor_did.clone(),
+                fixture.actor_device_id,
+                Some(prior)
+            )]
+        );
+        second.commit().await.expect("valid committed event chain");
+    }
+    pool.close().await;
+}

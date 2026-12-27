@@ -61,7 +61,7 @@ multibase = "0.9"
 cid = { version = "0.11", features = ["serde"] }
 
 # Auth/JWT
-jsonwebtoken = "9"
+jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 
 # Petrel Rust (ATProto types, lexicon runtime, Spaces). Sibling path deps:
 # CI checks out joshlacal/Petrel and joshlacal/PetrelCatbird next to this repo.

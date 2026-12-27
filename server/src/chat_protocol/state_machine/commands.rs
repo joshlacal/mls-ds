@@ -292,6 +292,82 @@ impl ConversationPersistencePlan {
     /// guards. This additive seam lets genuine, cryptographically reverified
     /// authority exercise the production ExecutionContext facade without
     /// widening or changing any production constructor.
+    pub(crate) fn for_test_batch_hydration(
+        conversation_id: [u8; 16],
+        kind: PlanKind,
+        participants: Vec<PrincipalId>,
+        closed_intervals: Vec<DeviceIdentity>,
+        closing_participants: Vec<PrincipalId>,
+    ) -> Self {
+        let coordinate = PublicGroupSnapshotCoordinate::new(
+            conversation_id,
+            0,
+            0,
+            [0x11; 32],
+            0,
+            [0x22; 32],
+            [0x33; 32],
+            crate::chat_protocol::snapshot::PublicGroupSnapshotLifecycle::Active,
+        );
+        let producer = TransitionEvidence::for_test_at(
+            1,
+            *uuid::Uuid::new_v4().as_bytes(),
+            [0x55; 32],
+            ServerTimestamp::from_unix_millis(1_700_000_000_000).expect("valid timestamp"),
+        )
+        .expect("valid producer");
+        let mut effects = TransitionEffects::new(kind);
+        effects.closed_intervals = closed_intervals;
+        effects.participant_changes = closing_participants
+            .into_iter()
+            .map(|principal| StateChange {
+                before: Some(ParticipantRecord {
+                    principal,
+                    status: ParticipantStatus::Active,
+                    role: ParticipantRole::Member,
+                    role_producer: None,
+                    invitation: None,
+                    acceptance: None,
+                }),
+                after: None,
+            })
+            .collect();
+        let state = ConversationStateHydration {
+            kind: ConversationKind::Group,
+            coordinate,
+            producer,
+            public_state: None,
+            metadata: None,
+            metadata_producer: None,
+            participants: participants
+                .into_iter()
+                .map(|principal| ParticipantHydrationRow {
+                    principal,
+                    status: ParticipantStatus::Active,
+                    role: ParticipantRole::Member,
+                    role_producer: None,
+                    invitation: None,
+                    acceptance: None,
+                })
+                .collect(),
+            leaves: Vec::new(),
+            intervals: Vec::new(),
+            terminal_proofs: Vec::new(),
+            recovery_requests: Vec::new(),
+            recovery_reservations: Vec::new(),
+            reset_requests: Vec::new(),
+            leave_requests: Vec::new(),
+            welcomes: Vec::new(),
+        };
+        Self {
+            expected_prior: None,
+            retired_coordinate: None,
+            successor_coordinate: Some(coordinate),
+            state,
+            effects,
+        }
+    }
+
     pub(crate) fn with_execution_context_authority_for_test(
         mut self,
         authority: PlanAuthority,
