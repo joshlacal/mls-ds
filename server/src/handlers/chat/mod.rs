@@ -20,6 +20,7 @@ mod context;
 mod conversation_state;
 mod create_conversation;
 mod delete_account_data;
+#[allow(dead_code, clippy::useless_conversion)]
 mod device_views;
 mod direct_requests;
 mod enroll_device;

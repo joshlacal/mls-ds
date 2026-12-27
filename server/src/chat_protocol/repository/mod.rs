@@ -40,10 +40,10 @@ pub(crate) mod device_approval;
 #[cfg(any(test, feature = "test-support"))]
 pub mod device_approval;
 
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports, clippy::manual_is_multiple_of)]
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod device_directory;
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports, clippy::manual_is_multiple_of)]
 #[cfg(any(test, feature = "test-support"))]
 pub mod device_directory;
 

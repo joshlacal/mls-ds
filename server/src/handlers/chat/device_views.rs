@@ -27,14 +27,13 @@ use super::errors::ChatFailure;
 
 /// The canonical hyphenated lowercase UUID string for a device id.
 fn device_id_string(view: &DeviceDirectoryView) -> String {
-    view.device_id.to_string()
+    String::from(view.device_id.to_string())
 }
 
 /// Decode the pinned capability JSON into the generated `deviceCapability` DTO.
 /// A decode failure is a stored-shape invariant break (the column is
 /// DDL-pinned to `chat.protocol_capabilities()`), surfaced as an internal
 /// invariant violation with no wire vocabulary.
-#[allow(dead_code)]
 fn decode_capability(
     view: &DeviceDirectoryView,
     endpoint: ChatEndpoint,
@@ -58,7 +57,7 @@ pub(super) fn device_view_from_directory(view: &DeviceDirectoryView) -> chat_dto
         key_id: String::from(view.key_id.as_str()),
         last_active_at: Some(chrono_to_datetime(view.last_active_at)),
         reserved_package_count: view.reserved_package_count,
-        signature_public_key: Bytes(view.signing_public_key.clone()),
+        signature_public_key: Bytes(Vec::from(view.signing_public_key.clone())),
         status: crate::atproto_conv::open_enum(view.wire_status()),
         updated_at: chrono_to_datetime(view.updated_at),
         verification_tier: crate::atproto_conv::open_enum(view.verification_tier.as_str()),
@@ -69,7 +68,6 @@ pub(super) fn device_view_from_directory(view: &DeviceDirectoryView) -> chat_dto
 /// Build the `addressableDevice` projection for one enriched directory row
 /// (getDevices). Carries the key identity, the decoded pinned capability, and the
 /// live available-package count.
-#[allow(dead_code)]
 pub(super) fn addressable_device_from_directory(
     view: &DeviceDirectoryView,
     user_did: &str,
@@ -92,7 +90,6 @@ pub(super) fn addressable_device_from_directory(
 }
 
 /// Wrap a `deviceView` as an `ownDeviceView` (getOwnDevices fence item).
-#[allow(dead_code)]
 pub(super) fn own_device_view(device: chat_dto::DeviceView) -> chat_dto::OwnDeviceView {
     chat_dto::OwnDeviceView {
         direct_request_key_pool: None,
@@ -200,13 +197,11 @@ pub(super) fn directory_failure(
 /// `SnapshotConflict` is surfaced to the caller so the OQ-8 whole-call retry can
 /// re-run; `RequestTooBroad` is a malformed request; every other fault is an
 /// internal storage/invariant failure carrying no wire vocabulary.
-#[allow(dead_code)]
 pub(super) enum InventoryFailure {
     Retryable,
     Terminal(ChatFailure),
 }
 
-#[allow(dead_code)]
 pub(super) fn inventory_failure(
     endpoint: ChatEndpoint,
     error: InventoryRepositoryError,
