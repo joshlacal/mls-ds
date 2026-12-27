@@ -29,6 +29,10 @@ on:
       - 'docker-compose.federation.yml'
   workflow_dispatch:
 
+concurrency:
+  group: mls-deploy-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}/mls-server
@@ -616,6 +620,7 @@ jobs:
     # job is meant for push-to-main/staging deploys, not PR validation.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write
@@ -765,6 +770,7 @@ jobs:
     name: Security Scanning
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       packages: read
