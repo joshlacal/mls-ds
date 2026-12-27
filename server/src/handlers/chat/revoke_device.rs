@@ -83,7 +83,11 @@ async fn revoke(
         .await
         .map_err(|_| ChatFailure::storage(ENDPOINT))?;
     if let Some((did, device_id)) = revoked_ws_target {
-        runtime.disconnect_device_ws(&did, device_id);
+        runtime.disconnect_device_ws(
+            &did,
+            device_id,
+            super::runtime::WsCloseReason::DeviceRevoked,
+        );
         runtime.spawn_post_commit_device_revoked(pool, &did);
         runtime.notify_events();
     }

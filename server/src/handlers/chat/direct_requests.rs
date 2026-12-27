@@ -643,11 +643,53 @@ async fn mutate(
                 None
             };
 
-            let operation = async {
+            let mut authority_refusal = match authority_refusal {
+                Some(refusal) => Some(refusal),
+                None if !has_existing_attempt => {
+                    requests::preflight_recipient_chat_authority(
+                        runtime.relationship_authority().as_ref(),
+                        recipient_did,
+                    )
+                    .await
+                }
+                None => None,
+            };
+
+            let mut operation = Err(ChatFailure::unavailable(endpoint));
+            for attempt in 0..2 {
+                let mut prefetch_failure = None;
+                if !has_existing_attempt && authority_refusal.is_none() {
+                    if let Err(error) =
+                        crate::chat_protocol::repository::relationship::prefetch_direct_request_preparation_projection(
+                            pool,
+                            actor_did,
+                            recipient_did,
+                            runtime.relationship_authority().as_ref(),
+                        )
+                        .await
+                    {
+                        use crate::chat_protocol::repository::relationship::RelationshipRepositoryError as R;
+                        match error {
+                            R::Database(_) => {
+                                prefetch_failure = Some(ChatFailure::storage(endpoint));
+                            }
+                            R::Unavailable | R::StaleOrMissingProjection => {
+                                prefetch_failure = Some(unavailable(endpoint, &error));
+                            }
+                            R::Blocked
+                            | R::InvalidAuthorityConfiguration(_)
+                            | R::InvalidProjection => {
+                                authority_refusal = Some(DirectRequestStoreError::PolicyDenied);
+                            }
+                        }
+                    }
+                }
+
                 let mut tx = pool
                     .begin()
                     .await
                     .map_err(|_| ChatFailure::storage(endpoint))?;
+                let mut retry_stale = false;
                 let prepared = async {
                     let (p1, p2) = if actor_did <= recipient_did {
                         (actor_did, recipient_did)
@@ -681,6 +723,11 @@ async fn mutate(
                     .await
                     .map_err(|_| ChatFailure::storage(endpoint))?;
                     if !existing {
+                        // The pair lock decides whether this is a new attempt.
+                        // An identical prepare may have completed during prefetch.
+                        if let Some(failure) = prefetch_failure {
+                            return Err(failure);
+                        }
                         if let Some((devices, authorized_keys)) = remote_bootstrap.as_ref() {
                             crate::federation::canonical_relay::stage_remote_recipient_devices(
                                 &mut tx,
@@ -698,18 +745,34 @@ async fn mutate(
                             &coord,
                         )
                     });
-                    let result = requests::prepare_direct_request_with_pair_routing(
+                    let refusal_for_attempt = authority_refusal.as_ref().map(|err| match err {
+                        DirectRequestStoreError::Unavailable => {
+                            DirectRequestStoreError::Unavailable
+                        }
+                        DirectRequestStoreError::RecipientAuthorityUnsupported => {
+                            DirectRequestStoreError::RecipientAuthorityUnsupported
+                        }
+                        _ => DirectRequestStoreError::PolicyDenied,
+                    });
+                    let result = match requests::prepare_direct_request_with_pair_routing(
                         &mut tx,
                         &principal,
                         envelope.signed_request.get().as_bytes(),
                         signer,
                         runtime.relationship_authority().as_ref(),
                         now,
-                        authority_refusal,
+                        refusal_for_attempt,
                         attempt_pair_routing.as_ref(),
                     )
                     .await
-                    .map_err(|error| failure(endpoint, error))?;
+                    {
+                        Ok(result) => result,
+                        Err(DirectRequestStoreError::Unavailable) if attempt == 0 => {
+                            retry_stale = true;
+                            return Err(failure(endpoint, DirectRequestStoreError::Unavailable));
+                        }
+                        Err(error) => return Err(failure(endpoint, error)),
+                    };
                     let release_remote = !matches!(&result, DirectRequestResult::Prepared(_));
                     let bytes = output(result, endpoint)?;
                     Ok::<_, ChatFailure>((bytes, release_remote))
@@ -720,17 +783,21 @@ async fn mutate(
                         tx.commit()
                             .await
                             .map_err(|_| ChatFailure::storage(endpoint))?;
-                        Ok(result)
+                        operation = Ok(result);
+                        break;
                     }
                     Err(error) => {
                         tx.rollback()
                             .await
                             .map_err(|_| ChatFailure::storage(endpoint))?;
-                        Err(error)
+                        if retry_stale {
+                            continue;
+                        }
+                        operation = Err(error);
+                        break;
                     }
                 }
             }
-            .await;
 
             // A concurrent Prepared replay shares the same idempotent remote lease.
             // Only terminal outcomes or refused new attempts release it, after tx
