@@ -240,6 +240,7 @@ pub(super) async fn run_control_close_historical_scope(pool: &PgPool) -> Result<
             None,
             None,
             crate::chat_protocol::repository::submit_transition::RemoteCommitPreflightOutcome::NotRemoteOrDeferred,
+            Ok(None),
         )
         .await
         .map_err(|e| format!("execute real signed Remove: {e:?}"))?;
@@ -280,6 +281,7 @@ pub(super) async fn run_control_close_historical_scope(pool: &PgPool) -> Result<
             None,
             None,
             crate::chat_protocol::repository::submit_transition::RemoteCommitPreflightOutcome::NotRemoteOrDeferred,
+            Ok(None),
         )
         .await
         .map_err(|e| format!("execute later signed policy: {e:?}"))?;
