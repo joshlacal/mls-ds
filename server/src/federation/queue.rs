@@ -1838,6 +1838,12 @@ pub(crate) async fn schedule_item_retry(
     Ok(result.rows_affected() > 0)
 }
 
+/// Shared by direct admission and the durable outbox worker. Both count
+/// pending rows in the same outbound queue.
+pub(crate) fn outbound_peer_lock_key(canonical_did: &str) -> String {
+    format!("federation-outbound-peer:{canonical_did}")
+}
+
 /// Enqueue a C33 delivery item within an existing PostgreSQL transaction.
 ///
 /// Enforces:
@@ -1868,7 +1874,7 @@ pub async fn enqueue_c33_in_tx(
     let canonical_target_ds_did = canonical_did(target_ds_did).to_string();
     let policy = peer_policy::enforce_outbound_peer_policy_tx(tx, &canonical_target_ds_did).await?;
     // Peer-scoped advisory transaction lock to serialize queue operations for this peer
-    let lock_key = format!("federation-outbound-peer:{canonical_target_ds_did}");
+    let lock_key = outbound_peer_lock_key(&canonical_target_ds_did);
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(&lock_key)
         .execute(&mut **tx)

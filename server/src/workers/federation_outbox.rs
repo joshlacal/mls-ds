@@ -210,6 +210,35 @@ struct BatchHandoffOutcome<'a> {
     rejected: Vec<(&'a FederationOutboxRow, FederationError)>,
 }
 
+/// After the policy locks and before counting pending rows, reserve capacity
+/// accounting for each peer through commit. A busy peer must not delay other
+/// peers in this batch. Take the same transaction locks as enqueue_c33_in_tx.
+async fn try_lock_outbound_peers(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    allowed_dids: &[String],
+) -> Result<HashSet<String>, sqlx::Error> {
+    if allowed_dids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let keys: Vec<String> = allowed_dids
+        .iter()
+        .map(|did| crate::federation::queue::outbound_peer_lock_key(did))
+        .collect();
+    let locked: Vec<String> = sqlx::query_scalar(
+        "SELECT p.did FROM unnest($1::text[], $2::text[]) AS p(did, lock_key) \
+         WHERE pg_try_advisory_xact_lock(hashtextextended(p.lock_key, 0))",
+    )
+    .bind(allowed_dids)
+    .bind(&keys)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(locked.into_iter().collect())
+}
+
+fn peer_admission_busy() -> FederationError {
+    FederationError::Database(sqlx::Error::Protocol("outbound peer admission busy".into()))
+}
+
 async fn handoff_batch_to_outbound_queue_with_caps<'a>(
     pool: &PgPool,
     rows: &'a [FederationOutboxRow],
@@ -254,11 +283,14 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
 
     // 3. Load current pending counts for allowed peers and conversations once,
     //    then track in-memory increments as rows are accepted in claimed order.
-    let allowed_dids: Vec<String> = sorted_dids
+    let mut allowed_dids: Vec<String> = sorted_dids
         .iter()
         .filter(|did| matches!(peer_policies.get(*did), Some(Ok(_))))
         .cloned()
         .collect();
+
+    let locked_peers = try_lock_outbound_peers(&mut tx, &allowed_dids).await?;
+    allowed_dids.retain(|did| locked_peers.contains(did));
 
     let mut peer_counts: HashMap<String, i64> = HashMap::new();
     let mut convo_peer_counts: HashMap<(String, String), i64> = HashMap::new();
@@ -284,7 +316,7 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
                 continue;
             }
             let did = canonical_did(&row.target_service_did).to_string();
-            if matches!(peer_policies.get(&did), Some(Ok(_)))
+            if locked_peers.contains(&did)
                 && seen_pairs.insert((did.clone(), row.conversation_id.clone()))
             {
                 pair_dids.push(did);
@@ -366,6 +398,11 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
                 continue;
             }
         };
+
+        if !locked_peers.contains(&canonical_target_ds_did) {
+            rejected.push((row, peer_admission_busy()));
+            continue;
+        }
 
         // Welcome is the ordering fence for this direct stream. Let its one
         // stable outbox row cross a full pending cap; otherwise the rows held
@@ -633,6 +670,13 @@ pub async fn handoff_to_outbound_queue(
             &canonical_target_ds_did,
         )
         .await?;
+
+        if !try_lock_outbound_peers(&mut tx, std::slice::from_ref(&canonical_target_ds_did))
+            .await?
+            .contains(&canonical_target_ds_did)
+        {
+            return Err(peer_admission_busy());
+        }
 
         // Welcome is the ordering fence for this direct stream. Let its one
         // stable outbox row cross a full pending cap; otherwise the rows held
@@ -907,6 +951,120 @@ mod tests {
         .await;
     }
 
+    async fn wait_for_source_lock(pool: &PgPool, blocker: i32) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(blocker)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the worker must wait on the rival's source row");
+    }
+
+    #[tokio::test]
+    async fn concurrent_batches_share_capacity_without_stalling_an_unrelated_peer() {
+        let (pool, _db) = fresh_db::fresh_legacy_pool("fed_queue_", 3, 1).await;
+        let t0 = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let clock = Arc::new(ManualDsClock::new(t0));
+        scope_ds_clock(clock.clone(), async {
+            sqlx::query(
+                "INSERT INTO federation_peers (ds_did, status, trust_score, max_requests_per_minute, created_at, updated_at) \
+                 VALUES ('did:web:peer.example.com', 'allow', 1000, 60, $1, $1), \
+                        ('did:web:unrelated.example.com', 'allow', 1000, 60, $1, $1)",
+            )
+            .bind(t0)
+            .execute(&pool)
+            .await
+            .unwrap();
+            for id in ["job-a", "job-b", "job-c", "job-d", "job-e"] {
+                insert_job(&pool, id, t0).await;
+            }
+            sqlx::query(
+                "UPDATE federation_outbox SET target_service_did = 'did:web:unrelated.example.com' \
+                 WHERE id = 'job-e'",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            // Stop A just after counting capacity, before either of its two
+            // jobs is visible in outbound_queue. B competes for the same two
+            // slots and also has work for another peer.
+            let first = claim_due_rows(&pool, 2).await.unwrap();
+            let mut fence = pool.begin().await.unwrap();
+            let blocker: i32 = sqlx::query_scalar(
+                "SELECT pg_backend_pid() FROM federation_outbox WHERE id = 'job-a' FOR UPDATE",
+            )
+            .fetch_one(&mut *fence)
+            .await
+            .unwrap();
+            let compete = async {
+                wait_for_source_lock(&pool, blocker).await;
+                let count = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    process_federation_outbox_tick_with_caps(&pool, 3, 2, 2),
+                )
+                .await
+                .expect("a busy peer must not block the rest of the batch")
+                .unwrap();
+                assert_eq!(count, 3);
+                fence.commit().await.unwrap();
+            };
+            let handoff = handoff_batch_to_outbound_queue_with_caps(&pool, &first, 2, 2);
+            let (outcome, ()) = tokio::join!(handoff, compete);
+            assert_eq!(outcome.unwrap().accepted.len(), 2);
+            let enqueued: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM outbound_queue WHERE status = 'pending' ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(enqueued, ["job-a", "job-b", "job-e"]);
+            let retryable: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM federation_outbox \
+                 WHERE status='pending' AND attempts=1 AND next_attempt_at > $1 ORDER BY id",
+            )
+            .bind(t0)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(retryable, ["job-c", "job-d"]);
+
+            // Free the first peer's capacity. Both deferred jobs are admitted
+            // on retry, without duplicating the other peer's accepted job.
+            sqlx::query("UPDATE outbound_queue SET status='delivered' WHERE id IN ('job-a', 'job-b')")
+                .execute(&pool)
+                .await
+                .unwrap();
+            clock.advance(chrono::TimeDelta::minutes(1));
+            assert_eq!(
+                process_federation_outbox_tick_with_caps(&pool, 3, 2, 2)
+                    .await
+                    .unwrap(),
+                2
+            );
+            let pending: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM outbound_queue WHERE status = 'pending' ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(pending, ["job-c", "job-d", "job-e"]);
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn batch_rechecks_ownership_and_expiry_after_waiting_for_claim_locks() {
         let (pool, _db) = fresh_db::fresh_legacy_pool("fed_queue_", 3, 1).await;
@@ -945,24 +1103,7 @@ mod tests {
             .await
             .unwrap();
             let release = async {
-                tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                    loop {
-                        let waiting: bool = sqlx::query_scalar(
-                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                             WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
-                        )
-                        .bind(blocker)
-                        .fetch_one(&pool)
-                        .await
-                        .unwrap();
-                        if waiting {
-                            break;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .expect("the worker must wait on the rival's source row");
+                wait_for_source_lock(&pool, blocker).await;
                 clock.advance(wait);
                 rival.commit().await.unwrap();
             };
