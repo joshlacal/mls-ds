@@ -365,14 +365,15 @@ fn build_pinned_client(target: &ResolvedRelayEndpoint) -> Result<reqwest::Client
     if let Some(existing) = PINNED_SPACE_RELAY_CLIENTS.get(&cache_key) {
         return Ok(existing.clone());
     }
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .tcp_nodelay(true)
-        .pool_max_idle_per_host(32)
-        .timeout(Duration::from_secs(15))
-        .resolve_to_addrs(&cache_key.0, &cache_key.1)
-        .build()
-        .map_err(|e| SpaceRelayError::UpstreamUnavailable(e.to_string()))?;
+    let client = crate::push_gateway::ssrf::pinned_http_client_builder(
+        &cache_key.0,
+        &cache_key.1,
+        Duration::from_secs(15),
+    )
+    .tcp_nodelay(true)
+    .pool_max_idle_per_host(32)
+    .build()
+    .map_err(|e| SpaceRelayError::UpstreamUnavailable(e.to_string()))?;
     if PINNED_SPACE_RELAY_CLIENTS.len() >= PINNED_SPACE_CLIENTS_MAX {
         PINNED_SPACE_RELAY_CLIENTS.clear();
     }
@@ -3671,6 +3672,24 @@ mod tests {
         .unwrap();
         assert_eq!(output.credential, jwt);
         assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn pinned_space_read_relay_client_ignores_env_proxies() {
+        let host = "space-relay-proxy-test.example";
+        crate::push_gateway::ssrf::test_support::assert_pinned_client_ignores_env_proxies(
+            host,
+            |target_addr| {
+                let target = ResolvedRelayEndpoint {
+                    base_url: format!("https://{host}"),
+                    host: host.to_string(),
+                    pinned_addrs: vec![target_addr],
+                    is_test_override: false,
+                };
+                build_pinned_client(&target).expect("build pinned space read relay client")
+            },
+        )
+        .await;
     }
 }
 

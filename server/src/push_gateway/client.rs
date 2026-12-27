@@ -57,6 +57,19 @@ fn hex_lower(bytes: &[u8]) -> String {
 /// Covers database reads, DNS, transport, and binding cleanup for one recipient.
 pub(crate) const PUSH_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 
+async fn build_pinned_push_gateway_client(
+    validated: &ValidatedGatewayTarget,
+) -> Result<reqwest::Client, PushDispatchError> {
+    crate::federation::resolver::get_or_build_pinned_client(
+        &validated.host,
+        &validated.pinned_addrs,
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    )
+    .await
+    .map_err(|e| PushDispatchError::Unavailable(e.to_string()))
+}
+
 async fn resolve_gateway_target(url: String) -> Result<ValidatedGatewayTarget, PushDispatchError> {
     #[cfg(feature = "sim")]
     let sim = crate::sim_hooks::active_sim_ds();
@@ -339,14 +352,7 @@ impl PushGatewayClient {
                 })
                 .clone()
         } else {
-            crate::federation::resolver::get_or_build_pinned_client(
-                &validated.host,
-                &validated.pinned_addrs,
-                Duration::from_secs(5),
-                Duration::from_secs(10),
-            )
-            .await
-            .map_err(|e| PushDispatchError::Unavailable(e.to_string()))?
+            build_pinned_push_gateway_client(&validated).await?
         };
 
         let req_body = Deliver {
@@ -778,5 +784,27 @@ mod tests {
         assert_eq!(claims["htm"], "POST");
         assert_eq!(claims["htu"], gateway_url);
         assert_eq!(claims["body_sha256"], expected_sha);
+    }
+
+    #[tokio::test]
+    async fn pinned_push_gateway_client_ignores_env_proxies() {
+        let host = "push-gateway-proxy-test.example";
+        crate::push_gateway::ssrf::test_support::assert_pinned_client_ignores_env_proxies(
+            host,
+            |target_addr| {
+                let effective_url =
+                    format!("https://{host}{}", super::super::ssrf::PUSH_DELIVER_PATH);
+                let validated = ValidatedGatewayTarget {
+                    url: url::Url::parse(&effective_url).unwrap(),
+                    host: host.to_string(),
+                    pinned_addrs: vec![target_addr],
+                    effective_url,
+                    is_test_override: false,
+                };
+                futures::executor::block_on(build_pinned_push_gateway_client(&validated))
+                    .expect("build pinned push gateway client")
+            },
+        )
+        .await;
     }
 }
