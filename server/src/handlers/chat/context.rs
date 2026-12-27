@@ -90,10 +90,9 @@ fn service_auth_failure(endpoint: ChatEndpoint, error: AuthError) -> ChatFailure
         AuthError::TokenExpired => {
             ChatFailure::protocol(endpoint, ChatProtocolErrorCode::AccountSessionExpired)
         }
-        AuthError::RateLimitExceeded { retry_after_secs } => ChatFailure::protocol_with_retry(
+        AuthError::RateLimitExceeded { retry_after_secs } => ChatFailure::rate_limited(
             endpoint,
-            ChatProtocolErrorCode::RateLimited,
-            Some(retry_after_secs),
+            std::num::NonZeroU64::new(retry_after_secs.max(1)).unwrap_or(std::num::NonZeroU64::MIN),
         ),
         AuthError::Internal(_) => ChatFailure::storage(endpoint),
         // The operator took this account down in Ozone.
@@ -104,6 +103,28 @@ fn service_auth_failure(endpoint: ChatEndpoint, error: AuthError) -> ChatFailure
         AuthError::DidResolutionUnavailable(_) => ChatFailure::unavailable(endpoint),
         _ => ChatFailure::protocol(endpoint, ChatProtocolErrorCode::NotAuthorized),
     }
+}
+
+/// Classify a `COMMIT` error from `enrollDevice` / `approveDevice`: the
+/// deferred `devices_active_limit_deferred` trigger raises SQLSTATE `23514`
+/// with `'active device limit exceeded'` when `active_count > 20`. Any other
+/// database error stays an opaque `StorageFailure` (HTTP 500).
+pub(crate) fn device_limit_or_storage_failure(
+    endpoint: ChatEndpoint,
+    error: sqlx::Error,
+) -> ChatFailure {
+    if is_active_device_limit_error(&error) {
+        ChatFailure::protocol(endpoint, ChatProtocolErrorCode::DeviceLimitReached)
+    } else {
+        ChatFailure::storage(endpoint)
+    }
+}
+
+fn is_active_device_limit_error(error: &sqlx::Error) -> bool {
+    error.as_database_error().is_some_and(|dbe| {
+        dbe.code().as_deref() == Some("23514")
+            && dbe.message().contains("active device limit exceeded")
+    })
 }
 
 /// Extract the exact wire bytes of the `signedRequest` field, preserving them
@@ -1046,5 +1067,80 @@ mod tests {
             &serde_json::to_vec(&unknown).unwrap()
         ));
         assert!(!is_retired_0x004d_enrollment_capability(b"not-json"));
+    }
+
+    #[derive(Debug)]
+    struct FakeDbError {
+        code: &'static str,
+        message: &'static str,
+    }
+
+    impl std::fmt::Display for FakeDbError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.message)
+        }
+    }
+
+    impl std::error::Error for FakeDbError {}
+
+    impl sqlx::error::DatabaseError for FakeDbError {
+        fn message(&self) -> &str {
+            self.message
+        }
+
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(std::borrow::Cow::Borrowed(self.code))
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::CheckViolation
+        }
+    }
+
+    #[tokio::test]
+    async fn active_device_limit_commit_error_maps_to_400_device_limit_reached() {
+        for endpoint in [ChatEndpoint::EnrollDevice, ChatEndpoint::ApproveDevice] {
+            let db_err = sqlx::Error::Database(Box::new(FakeDbError {
+                code: "23514",
+                message: "active device limit exceeded",
+            }));
+            let failure = device_limit_or_storage_failure(endpoint, db_err);
+            assert_eq!(
+                failure.code(),
+                Some(ChatProtocolErrorCode::DeviceLimitReached),
+                "endpoint {} should classify 23514 active device limit as DeviceLimitReached",
+                endpoint.nsid()
+            );
+            let resp = failure.into_response();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["error"], "DeviceLimitReached");
+
+            let other_check = sqlx::Error::Database(Box::new(FakeDbError {
+                code: "23514",
+                message: "some other check constraint",
+            }));
+            let storage = device_limit_or_storage_failure(endpoint, other_check);
+            assert_eq!(storage.code(), None);
+            assert_eq!(
+                storage.into_response().status(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+        }
     }
 }

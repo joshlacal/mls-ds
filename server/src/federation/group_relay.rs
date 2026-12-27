@@ -604,6 +604,16 @@ impl GroupRelayError {
         }
     }
 
+    /// Whether this error represents a transport-level failure reaching the remote
+    /// sequencer (rather than an HTTP 5xx/429 response returned by a reachable
+    /// sequencer), warranting invalidation of the cached DS destination.
+    pub(crate) fn is_destination_transport_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::Unavailable(reason) if reason.starts_with("relayGroupMutation POST failed:")
+        )
+    }
+
     /// A rejection keeps the sequencer's code; unavailability maps to the
     /// endpoint's declared retryable code; this DS failing is storage.
     pub(crate) fn into_failure(
@@ -2348,7 +2358,23 @@ async fn sequence_relayed_group_submit_transition(
         )
     })?;
     let add_principals = canonical.policy_addition_dids().unwrap_or_default();
-    let routing_intent = if !add_principals.is_empty() {
+    let has_existing_claim: bool = match canonical.operation_id() {
+        Ok(op_id) => sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chat.operation_claims WHERE operation_id = $1)",
+        )
+        .bind(Uuid::from_bytes(*op_id.as_bytes()))
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|e| {
+            s2s_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                e.to_string(),
+            )
+        })?,
+        Err(_) => false,
+    };
+    let routing_intent = if !has_existing_claim && !add_principals.is_empty() {
         let http = super::resolver::build_resolver_http_client();
         let resolver = super::resolver::DsResolver::new(
             state.pool.clone(),
@@ -2392,62 +2418,96 @@ async fn sequence_relayed_group_submit_transition(
             e,
         )
     })?;
-    let mut tx = state.pool.begin().await.map_err(|e| {
-        s2s_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        )
-    })?;
-    let out_bytes =
-        crate::chat_protocol::repository::federation::sequence_relayed_group_transition(
-            &mut tx,
-            caller_ds,
+    let mut retried_projection = false;
+    let (mut tx, out_bytes) = loop {
+        let prefetched_pending_add = if !has_existing_claim && !add_principals.is_empty() {
+            crate::chat_protocol::repository::relationship::collect_conversation_pending_add_projection(
+            &state.pool,
             req.conversation_id,
-            signed_bytes,
-            routing_intent,
+            &req.actor_did,
+            &add_principals,
             relationship_authority.as_ref(),
-            state.i13_receipt_signer(),
         )
         .await
-        .map_err(|err| match err {
-            super::errors::FederationError::CommitConflict { .. }
-            | super::errors::FederationError::DeliveryConflict { .. }
-            | super::errors::FederationError::SequenceConflict { .. } => {
-                s2s_err(StatusCode::CONFLICT, "StaleCoordinates", err.to_string())
-            }
-            super::errors::FederationError::UnauthorizedParticipantDs { .. }
-            | super::errors::FederationError::AuthFailed { .. } => {
-                s2s_err(StatusCode::FORBIDDEN, "NotAuthorized", err.to_string())
-            }
-            super::errors::FederationError::ConversationNotFound { .. } => s2s_err(
-                StatusCode::NOT_FOUND,
-                "ConversationNotFound",
-                err.to_string(),
-            ),
-            // This store failing decided nothing: a 5xx keeps the caller's
-            // answer retryable, where a 4xx would be its client's terminal one.
-            super::errors::FederationError::Database(_) => s2s_err(
+        } else {
+            Ok(None)
+        };
+        let mut tx = state.pool.begin().await.map_err(|e| {
+            s2s_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "InternalServerError",
-                err.to_string(),
-            ),
-            // The new member's relationship source could not answer now, as
-            // this sequencer's own authority being unavailable above.
-            super::errors::FederationError::RelationshipPolicyUnavailable { .. } => s2s_err(
+                e.to_string(),
+            )
+        })?;
+        let outcome =
+            crate::chat_protocol::repository::federation::sequence_relayed_group_transition(
+                &mut tx,
+                caller_ds,
+                req.conversation_id,
+                &signed_bytes,
+                routing_intent.clone(),
+                relationship_authority.as_ref(),
+                prefetched_pending_add,
+                state.i13_receipt_signer(),
+            )
+            .await
+            .map_err(|err| match err {
+                super::errors::FederationError::CommitConflict { .. }
+                | super::errors::FederationError::DeliveryConflict { .. }
+                | super::errors::FederationError::SequenceConflict { .. } => {
+                    s2s_err(StatusCode::CONFLICT, "StaleCoordinates", err.to_string())
+                }
+                super::errors::FederationError::UnauthorizedParticipantDs { .. }
+                | super::errors::FederationError::AuthFailed { .. } => {
+                    s2s_err(StatusCode::FORBIDDEN, "NotAuthorized", err.to_string())
+                }
+                super::errors::FederationError::ConversationNotFound { .. } => s2s_err(
+                    StatusCode::NOT_FOUND,
+                    "ConversationNotFound",
+                    err.to_string(),
+                ),
+                // This store failing decided nothing: a 5xx keeps the caller's
+                // answer retryable, where a 4xx would be its client's terminal one.
+                super::errors::FederationError::Database(_) => s2s_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "InternalServerError",
+                    err.to_string(),
+                ),
+                // The new member's relationship source could not answer now, as
+                // this sequencer's own authority being unavailable above.
+                super::errors::FederationError::RelationshipPolicyUnavailable { .. } => s2s_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "RelationshipPolicyUnavailable",
+                    err.to_string(),
+                ),
+                // A relationship policy refusal, as the local transition answers
+                // it: neither an invalid request nor an authentication failure.
+                super::errors::FederationError::BlockedRelationship => s2s_err(
+                    StatusCode::BAD_REQUEST,
+                    "BlockedRelationship",
+                    "BlockedRelationship",
+                ),
+                other => s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", other.to_string()),
+            })?;
+        if let Some(bytes) = outcome {
+            break (tx, bytes);
+        }
+        tx.rollback().await.map_err(|e| {
+            s2s_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                e.to_string(),
+            )
+        })?;
+        if retried_projection {
+            return Err(s2s_err(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "RelationshipPolicyUnavailable",
-                err.to_string(),
-            ),
-            // A relationship policy refusal, as the local transition answers
-            // it: neither an invalid request nor an authentication failure.
-            super::errors::FederationError::BlockedRelationship => s2s_err(
-                StatusCode::BAD_REQUEST,
-                "BlockedRelationship",
-                "BlockedRelationship",
-            ),
-            other => s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", other.to_string()),
-        })?;
+                "stale or missing relationship projection",
+            ));
+        }
+        retried_projection = true;
+    };
     let out_val: Value = serde_json::from_slice(&out_bytes).map_err(|e| {
         s2s_err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2522,7 +2582,9 @@ fn relayed_traffic_failure(
     use crate::chat_protocol::repository::message_delivery::MessageDeliveryError as E;
     let (status, code) = match error {
         E::BlockedRelationship => (StatusCode::BAD_REQUEST, "BlockedRelationship"),
-        E::RelationshipSourceUnavailable | E::RelationshipPolicyUnavailable => (
+        E::RelationshipSourceUnavailable
+        | E::RelationshipPolicyUnavailable
+        | E::StaleRelationshipProjection => (
             StatusCode::SERVICE_UNAVAILABLE,
             "RelationshipPolicyUnavailable",
         ),
@@ -2532,6 +2594,103 @@ fn relayed_traffic_failure(
         }
     };
     s2s_err(status, code, code)
+}
+
+/// Lock-free precheck confirming a relayed group application send is a genuinely
+/// new, caller-home-authorized, validly signed send before performing outbound
+/// relationship prefetch. Replays, conflicts, unauthorized callers, and invalid
+/// signatures skip prefetch so they neither invoke external sources nor persist
+/// relationship snapshots before the locked transaction rejects or replays them.
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+async fn should_prefetch_relayed_group_application_send(
+    pool: &DbPool,
+    caller_ds: &str,
+    conversation_id: Uuid,
+    actor_did: &str,
+    actor_device_id: Uuid,
+    key_id: &str,
+    message_id: Uuid,
+    signed_request: &Value,
+) -> Result<bool, Response> {
+    let existing_send: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM chat.message_sends WHERE conversation_id = $1 AND message_id = $2)",
+    )
+    .bind(conversation_id)
+    .bind(message_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| {
+        s2s_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalServerError",
+            e.to_string(),
+        )
+    })?;
+    if existing_send {
+        return Ok(false);
+    }
+    type RelayPrefetchAuthRow = (bool, String, String, Option<String>, Vec<u8>, i64);
+    let auth_row: Option<RelayPrefetchAuthRow> = sqlx::query_as(
+        "SELECT c.is_remote, c.lifecycle, c.kind, p.ds_did, k.signing_public_key, d.auth_generation \
+           FROM chat.conversations c \
+           JOIN chat.participants p \
+             ON p.conversation_id = c.conversation_id AND p.user_did = $2 \
+            AND p.current_membership AND p.status = 'active' \
+           JOIN chat.member_devices m \
+             ON m.conversation_id = c.conversation_id AND m.user_did = p.user_did \
+            AND m.generation = c.current_generation AND m.device_id = $3 AND m.active \
+           JOIN chat.devices d ON d.user_did = m.user_did AND d.device_id = m.device_id \
+           JOIN chat.device_keys k ON k.user_did = d.user_did AND k.device_id = d.device_id \
+          WHERE c.conversation_id = $1 \
+            AND d.status = 'active' AND d.revoked_at IS NULL \
+            AND k.key_id = $4 AND k.revoked_at IS NULL \
+            AND k.enrollment_auth_generation <= d.auth_generation \
+            AND NOT EXISTS (SELECT 1 FROM chat.device_keys newer \
+                 WHERE newer.user_did = d.user_did AND newer.device_id = d.device_id \
+                   AND newer.enrollment_auth_generation <= d.auth_generation \
+                   AND newer.enrollment_auth_generation > k.enrollment_auth_generation)",
+    )
+    .bind(conversation_id)
+    .bind(actor_did)
+    .bind(actor_device_id)
+    .bind(key_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| {
+        s2s_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalServerError",
+            e.to_string(),
+        )
+    })?;
+    let Some((is_remote, lifecycle, kind, actor_home, signing_public_key, auth_generation)) =
+        auth_row
+    else {
+        return Ok(false);
+    };
+    if is_remote
+        || lifecycle != "active"
+        || kind != "group"
+        || actor_home
+            .as_deref()
+            .is_none_or(|home| !crate::identity::dids_equivalent(home, caller_ds))
+    {
+        return Ok(false);
+    }
+    let Ok(signed_bytes) = serde_json::to_vec(signed_request) else {
+        return Ok(false);
+    };
+    let Ok(verified) = crate::chat_protocol::transcript::decode_and_verify_signed_mutation(
+        &signed_bytes,
+        &signing_public_key,
+    ) else {
+        return Ok(false);
+    };
+    Ok(verified.auth_generation() == auth_generation as u64
+        && matches!(
+            verified.projection(),
+            crate::chat_protocol::transcript::VerifiedMutationProjection::ApplicationSend(_)
+        ))
 }
 
 #[allow(clippy::result_large_err)]
@@ -2580,16 +2739,49 @@ async fn sequence_relayed_group_application_send(
         ));
     }
 
-    let mut tx = state.pool.begin().await.map_err(|e| {
+    let relationship_authority = state.relationship_authority().map_err(|error| {
+        tracing::error!(%error, "relayed send relationship authority unavailable");
         s2s_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "RelationshipPolicyUnavailable",
+            "RelationshipPolicyUnavailable",
         )
     })?;
+    for attempt in 0..2 {
+        let should_prefetch = should_prefetch_relayed_group_application_send(
+            &state.pool,
+            caller_ds,
+            conversation_id,
+            actor_did,
+            actor_device_id,
+            key_id,
+            message_id,
+            &req.signed_request,
+        )
+        .await?;
 
-    let head_row = sqlx::query(
-        "SELECT c.next_entry_seq, c.current_generation, c.current_state_version, \
+        let traffic_prefetch = if should_prefetch {
+            crate::chat_protocol::repository::relationship::prefetch_conversation_traffic_projection(
+                &state.pool,
+                conversation_id,
+                actor_did,
+                relationship_authority.as_ref(),
+            )
+            .await
+        } else {
+            Ok(None)
+        };
+
+        let mut tx = state.pool.begin().await.map_err(|e| {
+            s2s_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                e.to_string(),
+            )
+        })?;
+
+        let head_row = sqlx::query(
+            "SELECT c.next_entry_seq, c.current_generation, c.current_state_version, \
                 g.group_id, s.epoch, s.group_context_hash, s.confirmation_tag, \
                 c.lifecycle, c.kind, c.is_remote \
            FROM chat.conversations c \
@@ -2600,37 +2792,37 @@ async fn sequence_relayed_group_application_send(
             AND s.generation = c.current_generation \
             AND s.state_version = c.current_state_version \
           WHERE c.conversation_id = $1 FOR UPDATE",
-    )
-    .bind(conversation_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|e| {
-        s2s_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
         )
-    })?
-    .ok_or_else(|| {
-        s2s_err(
-            StatusCode::NOT_FOUND,
-            "ConversationNotFound",
-            "conversation not found",
-        )
-    })?;
+        .bind(conversation_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| {
+            s2s_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                e.to_string(),
+            )
+        })?
+        .ok_or_else(|| {
+            s2s_err(
+                StatusCode::NOT_FOUND,
+                "ConversationNotFound",
+                "conversation not found",
+            )
+        })?;
 
-    let is_remote: bool = head_row.try_get("is_remote").unwrap_or(true);
-    let lifecycle: String = head_row.try_get("lifecycle").unwrap_or_default();
-    let kind: String = head_row.try_get("kind").unwrap_or_default();
-    if is_remote || lifecycle != "active" || kind != "group" {
-        return Err(s2s_err(
-            StatusCode::UNAUTHORIZED,
-            "NotAuthorized",
-            "local DS is not the active sequencer for this conversation",
-        ));
-    }
-    let key_row: Option<(Option<String>, Vec<u8>, i64)> = sqlx::query_as(
-        "SELECT p.ds_did, k.signing_public_key, d.auth_generation \
+        let is_remote: bool = head_row.try_get("is_remote").unwrap_or(true);
+        let lifecycle: String = head_row.try_get("lifecycle").unwrap_or_default();
+        let kind: String = head_row.try_get("kind").unwrap_or_default();
+        if is_remote || lifecycle != "active" || kind != "group" {
+            return Err(s2s_err(
+                StatusCode::UNAUTHORIZED,
+                "NotAuthorized",
+                "local DS is not the active sequencer for this conversation",
+            ));
+        }
+        let key_row: Option<(Option<String>, Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT p.ds_did, k.signing_public_key, d.auth_generation \
            FROM chat.participants p \
            JOIN chat.conversations c USING (conversation_id) \
            JOIN chat.member_devices m \
@@ -2648,279 +2840,284 @@ async fn sequence_relayed_group_application_send(
                    AND newer.enrollment_auth_generation <= d.auth_generation \
                    AND newer.enrollment_auth_generation > k.enrollment_auth_generation) \
           FOR SHARE OF p, m, d, k",
-    )
-    .bind(conversation_id)
-    .bind(actor_did)
-    .bind(actor_device_id)
-    .bind(key_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|error| {
-        s2s_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            error.to_string(),
         )
-    })?;
-    let Some((actor_home, signing_public_key, auth_generation)) = key_row else {
-        return Err(s2s_err(
-            StatusCode::FORBIDDEN,
-            "NotAuthorized",
-            "actor is not an active group leaf with a current signing key",
-        ));
-    };
-    if actor_home
-        .as_deref()
-        .is_none_or(|home| !crate::identity::dids_equivalent(home, caller_ds))
-    {
-        return Err(s2s_err(
-            StatusCode::FORBIDDEN,
-            "NotAuthorized",
-            "caller is not the participant's home DS",
-        ));
-    }
+        .bind(conversation_id)
+        .bind(actor_did)
+        .bind(actor_device_id)
+        .bind(key_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| {
+            s2s_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                error.to_string(),
+            )
+        })?;
+        let Some((actor_home, signing_public_key, auth_generation)) = key_row else {
+            return Err(s2s_err(
+                StatusCode::FORBIDDEN,
+                "NotAuthorized",
+                "actor is not an active group leaf with a current signing key",
+            ));
+        };
+        if actor_home
+            .as_deref()
+            .is_none_or(|home| !crate::identity::dids_equivalent(home, caller_ds))
+        {
+            return Err(s2s_err(
+                StatusCode::FORBIDDEN,
+                "NotAuthorized",
+                "caller is not the participant's home DS",
+            ));
+        }
 
-    let signed_bytes = serde_json::to_vec(&req.signed_request)
-        .map_err(|e| s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", e.to_string()))?;
-    let verified = crate::chat_protocol::transcript::decode_and_verify_signed_mutation(
-        &signed_bytes,
-        &signing_public_key,
-    )
-    .map_err(|e| {
-        s2s_err(
-            StatusCode::UNAUTHORIZED,
-            "InvalidSignature",
-            format!("{e:?}"),
+        let signed_bytes = serde_json::to_vec(&req.signed_request)
+            .map_err(|e| s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", e.to_string()))?;
+        let verified = crate::chat_protocol::transcript::decode_and_verify_signed_mutation(
+            &signed_bytes,
+            &signing_public_key,
         )
-    })?;
-    if verified.auth_generation() != auth_generation as u64 {
-        return Err(s2s_err(
-            StatusCode::FORBIDDEN,
-            "NotAuthorized",
-            "signed mutation does not match the current device generation",
-        ));
-    }
+        .map_err(|e| {
+            s2s_err(
+                StatusCode::UNAUTHORIZED,
+                "InvalidSignature",
+                format!("{e:?}"),
+            )
+        })?;
+        if verified.auth_generation() != auth_generation as u64 {
+            return Err(s2s_err(
+                StatusCode::FORBIDDEN,
+                "NotAuthorized",
+                "signed mutation does not match the current device generation",
+            ));
+        }
 
-    let projection = match verified.projection() {
-        crate::chat_protocol::transcript::VerifiedMutationProjection::ApplicationSend(p) => p,
-        _ => {
+        let projection = match verified.projection() {
+            crate::chat_protocol::transcript::VerifiedMutationProjection::ApplicationSend(p) => p,
+            _ => {
+                return Err(s2s_err(
+                    StatusCode::BAD_REQUEST,
+                    "InvalidRequest",
+                    "mutation is not applicationSendBody",
+                ))
+            }
+        };
+        if !matches!(
+            projection.prior().get("conversationId"),
+            Some(crate::chat_protocol::transcript::CanonicalValueRef::Uuid(value))
+                if value.as_bytes() == conversation_id.as_bytes()
+        ) {
             return Err(s2s_err(
                 StatusCode::BAD_REQUEST,
                 "InvalidRequest",
-                "mutation is not applicationSendBody",
-            ))
-        }
-    };
-    if !matches!(
-        projection.prior().get("conversationId"),
-        Some(crate::chat_protocol::transcript::CanonicalValueRef::Uuid(value))
-            if value.as_bytes() == conversation_id.as_bytes()
-    ) {
-        return Err(s2s_err(
-            StatusCode::BAD_REQUEST,
-            "InvalidRequest",
-            "signed application conversationId mismatch",
-        ));
-    }
-
-    let app_msg = projection.application_message();
-    let msg_bytes = match app_msg.get("bytes") {
-        Some(crate::chat_protocol::transcript::CanonicalValueRef::Bytes(b)) => b.to_vec(),
-        _ => {
-            return Err(s2s_err(
-                StatusCode::BAD_REQUEST,
-                "InvalidApplicationMessage",
-                "missing applicationMessage.bytes",
-            ))
-        }
-    };
-    let msg_sha256: [u8; 32] = match app_msg.get("sha256") {
-        Some(crate::chat_protocol::transcript::CanonicalValueRef::Bytes(b)) if b.len() == 32 => {
-            b.try_into().unwrap()
-        }
-        _ => {
-            return Err(s2s_err(
-                StatusCode::BAD_REQUEST,
-                "InvalidApplicationMessage",
-                "missing applicationMessage.sha256",
-            ))
-        }
-    };
-    if Sha256::digest(&msg_bytes).as_slice() != msg_sha256.as_slice() {
-        return Err(s2s_err(
-            StatusCode::BAD_REQUEST,
-            "InvalidApplicationMessage",
-            "applicationMessage sha256 mismatch",
-        ));
-    }
-
-    // Idempotent replay check
-    let existing_send: Option<(String, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
-        "SELECT status, request_digest, outcome_bytes \
-           FROM chat.message_sends \
-          WHERE conversation_id = $1 AND message_id = $2",
-    )
-    .bind(conversation_id)
-    .bind(message_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|e| {
-        s2s_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        )
-    })?;
-
-    if let Some((status, stored_digest, outcome_bytes)) = existing_send {
-        if stored_digest != verified.request_digest() {
-            return Err(s2s_err(
-                StatusCode::CONFLICT,
-                "IdempotencyConflict",
-                "message_id digest conflict",
+                "signed application conversationId mismatch",
             ));
         }
-        if status == "accepted" {
-            // A pruned send (O7) replays as its entry exactly as `getEntries`
-            // serves it, `payloadPruned`: the accepted outcome, with no
-            // ciphertext left to fan out.
-            let Some(outcome_bytes) = outcome_bytes else {
-                let entry = crate::chat_protocol::repository::entry_read::sent_application_entry(
-                    &mut tx,
-                    conversation_id,
-                    message_id,
-                    &stored_digest,
-                )
-                .await
-                .map_err(|e| {
+
+        let app_msg = projection.application_message();
+        let msg_bytes = match app_msg.get("bytes") {
+            Some(crate::chat_protocol::transcript::CanonicalValueRef::Bytes(b)) => b.to_vec(),
+            _ => {
+                return Err(s2s_err(
+                    StatusCode::BAD_REQUEST,
+                    "InvalidApplicationMessage",
+                    "missing applicationMessage.bytes",
+                ))
+            }
+        };
+        let msg_sha256: [u8; 32] = match app_msg.get("sha256") {
+            Some(crate::chat_protocol::transcript::CanonicalValueRef::Bytes(b))
+                if b.len() == 32 =>
+            {
+                b.try_into().unwrap()
+            }
+            _ => {
+                return Err(s2s_err(
+                    StatusCode::BAD_REQUEST,
+                    "InvalidApplicationMessage",
+                    "missing applicationMessage.sha256",
+                ))
+            }
+        };
+        if Sha256::digest(&msg_bytes).as_slice() != msg_sha256.as_slice() {
+            return Err(s2s_err(
+                StatusCode::BAD_REQUEST,
+                "InvalidApplicationMessage",
+                "applicationMessage sha256 mismatch",
+            ));
+        }
+
+        // Idempotent replay check
+        let existing_send: Option<(String, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT status, request_digest, outcome_bytes \
+           FROM chat.message_sends \
+          WHERE conversation_id = $1 AND message_id = $2",
+        )
+        .bind(conversation_id)
+        .bind(message_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| {
+            s2s_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                e.to_string(),
+            )
+        })?;
+
+        if let Some((status, stored_digest, outcome_bytes)) = existing_send {
+            if stored_digest != verified.request_digest() {
+                return Err(s2s_err(
+                    StatusCode::CONFLICT,
+                    "IdempotencyConflict",
+                    "message_id digest conflict",
+                ));
+            }
+            if status == "accepted" {
+                // A pruned send (O7) replays as its entry exactly as `getEntries`
+                // serves it, `payloadPruned`: the accepted outcome, with no
+                // ciphertext left to fan out.
+                let Some(outcome_bytes) = outcome_bytes else {
+                    let entry =
+                        crate::chat_protocol::repository::entry_read::sent_application_entry(
+                            &mut tx,
+                            conversation_id,
+                            message_id,
+                            &stored_digest,
+                        )
+                        .await
+                        .map_err(|e| {
+                            s2s_err(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "InternalServerError",
+                                e.to_string(),
+                            )
+                        })?
+                        .ok_or_else(|| {
+                            s2s_err(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "InternalServerError",
+                                "accepted message entry is missing",
+                            )
+                        })?;
+                    return Ok(RelayGroupMutationOutput {
+                        entry,
+                        coordinates: None,
+                        welcomes: None,
+                    });
+                };
+                let resp_val: Value = serde_json::from_slice(&outcome_bytes).map_err(|e| {
                     s2s_err(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "InternalServerError",
                         e.to_string(),
                     )
-                })?
-                .ok_or_else(|| {
+                })?;
+                let replay_entry = resp_val["entry"].clone();
+                let prepared_fanout =
+                    super::group_fanout::prepare_group_entry_fanout(&mut tx, &replay_entry)
+                        .await
+                        .map_err(|e| {
+                            s2s_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e)
+                        })?;
+                tx.commit().await.map_err(|e| {
                     s2s_err(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "InternalServerError",
-                        "accepted message entry is missing",
+                        e.to_string(),
                     )
                 })?;
+                if let Some(fanout) = prepared_fanout {
+                    let _ = fanout.deliver(&state.pool, None).await;
+                }
                 return Ok(RelayGroupMutationOutput {
-                    entry,
+                    entry: replay_entry,
                     coordinates: None,
                     welcomes: None,
                 });
-            };
-            let resp_val: Value = serde_json::from_slice(&outcome_bytes).map_err(|e| {
-                s2s_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "InternalServerError",
-                    e.to_string(),
-                )
-            })?;
-            let replay_entry = resp_val["entry"].clone();
-            let prepared_fanout =
-                super::group_fanout::prepare_group_entry_fanout(&mut tx, &replay_entry)
-                    .await
-                    .map_err(|e| {
-                        s2s_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e)
-                    })?;
-            tx.commit().await.map_err(|e| {
-                s2s_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "InternalServerError",
-                    e.to_string(),
-                )
-            })?;
-            if let Some(fanout) = prepared_fanout {
-                let _ = fanout.deliver(&state.pool, None).await;
             }
-            return Ok(RelayGroupMutationOutput {
-                entry: replay_entry,
-                coordinates: None,
-                welcomes: None,
-            });
         }
-    }
 
-    let head_generation: i64 = head_row.try_get("current_generation").unwrap();
-    let head_state_version: i64 = head_row.try_get("current_state_version").unwrap();
-    let head_group_id: Vec<u8> = head_row.try_get("group_id").unwrap();
-    let head_epoch: i64 = head_row.try_get("epoch").unwrap();
-    let head_gch: Vec<u8> = head_row.try_get("group_context_hash").unwrap();
-    let head_confirm_tag: Vec<u8> = head_row.try_get("confirmation_tag").unwrap();
-    let next_seq: i64 = head_row.try_get("next_entry_seq").unwrap();
+        let head_generation: i64 = head_row.try_get("current_generation").unwrap();
+        let head_state_version: i64 = head_row.try_get("current_state_version").unwrap();
+        let head_group_id: Vec<u8> = head_row.try_get("group_id").unwrap();
+        let head_epoch: i64 = head_row.try_get("epoch").unwrap();
+        let head_gch: Vec<u8> = head_row.try_get("group_context_hash").unwrap();
+        let head_confirm_tag: Vec<u8> = head_row.try_get("confirmation_tag").unwrap();
+        let next_seq: i64 = head_row.try_get("next_entry_seq").unwrap();
 
-    let prior = projection.prior();
-    let prior_gen = match prior.get("generation") {
-        Some(crate::chat_protocol::transcript::CanonicalValueRef::Integer(v)) => {
-            i64::try_from(v).ok()
+        let prior = projection.prior();
+        let prior_gen = match prior.get("generation") {
+            Some(crate::chat_protocol::transcript::CanonicalValueRef::Integer(v)) => {
+                i64::try_from(v).ok()
+            }
+            _ => None,
+        };
+        let prior_ver = match prior.get("stateVersion") {
+            Some(crate::chat_protocol::transcript::CanonicalValueRef::Integer(v)) => {
+                i64::try_from(v).ok()
+            }
+            _ => None,
+        };
+        let prior_epoch = match prior.get("epoch") {
+            Some(crate::chat_protocol::transcript::CanonicalValueRef::Integer(v)) => {
+                i64::try_from(v).ok()
+            }
+            _ => None,
+        };
+        let prior_group_id = match prior.get("groupId") {
+            Some(crate::chat_protocol::transcript::CanonicalValueRef::Bytes(v)) => Some(v),
+            _ => None,
+        };
+        let prior_gch = match prior.get("groupContextHash") {
+            Some(crate::chat_protocol::transcript::CanonicalValueRef::Bytes(v)) => Some(v),
+            _ => None,
+        };
+        let prior_tag = match prior.get("confirmationTag") {
+            Some(crate::chat_protocol::transcript::CanonicalValueRef::Bytes(v)) => Some(v),
+            _ => None,
+        };
+        if prior_gen != Some(head_generation)
+            || prior_ver != Some(head_state_version)
+            || prior_epoch != Some(head_epoch)
+            || prior_group_id != Some(head_group_id.as_slice())
+            || prior_gch != Some(head_gch.as_slice())
+            || prior_tag != Some(head_confirm_tag.as_slice())
+        {
+            return Err(s2s_err(
+                StatusCode::CONFLICT,
+                "StaleCoordinates",
+                "group coordinates stale",
+            ));
         }
-        _ => None,
-    };
-    let prior_ver = match prior.get("stateVersion") {
-        Some(crate::chat_protocol::transcript::CanonicalValueRef::Integer(v)) => {
-            i64::try_from(v).ok()
-        }
-        _ => None,
-    };
-    let prior_epoch = match prior.get("epoch") {
-        Some(crate::chat_protocol::transcript::CanonicalValueRef::Integer(v)) => {
-            i64::try_from(v).ok()
-        }
-        _ => None,
-    };
-    let prior_group_id = match prior.get("groupId") {
-        Some(crate::chat_protocol::transcript::CanonicalValueRef::Bytes(v)) => Some(v),
-        _ => None,
-    };
-    let prior_gch = match prior.get("groupContextHash") {
-        Some(crate::chat_protocol::transcript::CanonicalValueRef::Bytes(v)) => Some(v),
-        _ => None,
-    };
-    let prior_tag = match prior.get("confirmationTag") {
-        Some(crate::chat_protocol::transcript::CanonicalValueRef::Bytes(v)) => Some(v),
-        _ => None,
-    };
-    if prior_gen != Some(head_generation)
-        || prior_ver != Some(head_state_version)
-        || prior_epoch != Some(head_epoch)
-        || prior_group_id != Some(head_group_id.as_slice())
-        || prior_gch != Some(head_gch.as_slice())
-        || prior_tag != Some(head_confirm_tag.as_slice())
-    {
-        return Err(s2s_err(
-            StatusCode::CONFLICT,
-            "StaleCoordinates",
-            "group coordinates stale",
-        ));
-    }
-    let send_counter = i64::try_from(projection.send_counter()).map_err(|_| {
-        s2s_err(
-            StatusCode::BAD_REQUEST,
-            "InvalidRequest",
-            "invalid sendCounter",
-        )
-    })?;
-
-    let trusted_instant = crate::chat_protocol::validation::TrustedRequestInstant::capture()
-        .map_err(|_| {
+        let send_counter = i64::try_from(projection.send_counter()).map_err(|_| {
             s2s_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                "instant",
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "invalid sendCounter",
             )
         })?;
-    let trusted_now = trusted_instant.datetime();
-    let canonical_now_str = trusted_now.to_rfc3339_opts(SecondsFormat::Millis, true);
 
-    let entry_id = crate::sim_hooks::mint_entry_uuid_v4(
-        b"mlsDS.relayGroupMutation",
-        &[conversation_id.as_bytes(), &signed_bytes],
-    );
-    let entry_id_str = entry_id.to_string();
-    let canon_entry_id = crate::chat_protocol::validation::CanonicalUuidV4::parse(&entry_id_str)
+        let trusted_instant = crate::chat_protocol::validation::TrustedRequestInstant::capture()
+            .map_err(|_| {
+                s2s_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "InternalServerError",
+                    "instant",
+                )
+            })?;
+        let trusted_now = trusted_instant.datetime();
+        let canonical_now_str = trusted_now.to_rfc3339_opts(SecondsFormat::Millis, true);
+
+        let entry_id = crate::sim_hooks::mint_entry_uuid_v4(
+            b"mlsDS.relayGroupMutation",
+            &[conversation_id.as_bytes(), &signed_bytes],
+        );
+        let entry_id_str = entry_id.to_string();
+        let canon_entry_id = crate::chat_protocol::validation::CanonicalUuidV4::parse(
+            &entry_id_str,
+        )
         .map_err(|_| {
             s2s_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2928,214 +3125,175 @@ async fn sequence_relayed_group_application_send(
                 "entry_id",
             )
         })?;
-    let canon_convo_id =
-        crate::chat_protocol::validation::CanonicalUuidV4::parse(&conversation_id.to_string())
+        let canon_convo_id =
+            crate::chat_protocol::validation::CanonicalUuidV4::parse(&conversation_id.to_string())
+                .map_err(|_| {
+                    s2s_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "InternalServerError",
+                        "convo_id",
+                    )
+                })?;
+
+        // The traffic relationship check a local send runs, for the actor this
+        // verified signature and home binding admitted, under this transaction's
+        // head and device locks; nothing is written before it passes.
+        use crate::chat_protocol::repository::message_delivery::{
+            require_relayed_traffic_policy, MessageDeliveryError,
+        };
+        match require_relayed_traffic_policy(
+            &mut tx,
+            conversation_id,
+            caller_ds,
+            &verified,
+            message_id,
+            entry_id,
+            &signed_bytes,
+            trusted_now,
+            relationship_authority.as_ref(),
+            traffic_prefetch,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(MessageDeliveryError::StaleRelationshipProjection) if attempt == 0 => {
+                let _ = tx.rollback().await;
+                continue;
+            }
+            Err(error) => return Err(relayed_traffic_failure(error)),
+        }
+
+        let archive = crate::chat_protocol::transcript::verify_application_archive_attestation(
+            projection.aad(),
+            actor_did,
+            actor_device_id,
+            &signing_public_key,
+            conversation_id,
+            message_id,
+        )
+        .map_err(|error| {
+            s2s_err(
+                StatusCode::BAD_REQUEST,
+                "InvalidApplicationMessage",
+                error.to_string(),
+            )
+        })?;
+
+        let entry_product = crate::chat_protocol::transcript::build_verified_application_entry(
+            verified,
+            canon_entry_id,
+            canon_convo_id,
+            next_seq as u64,
+            &trusted_instant,
+        )
+        .map_err(|e| s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", format!("{e:?}")))?;
+
+        let accepted_payload_bytes = entry_product.canonical_entry_bytes().to_vec();
+        let accepted_payload_sha256 = entry_product.accepted_payload_sha256().to_vec();
+        let request_digest = entry_product.mutation().request_digest().to_vec();
+        let signature = entry_product.mutation().signature().to_vec();
+        let fingerprint = entry_product.outer_application_fingerprint().to_vec();
+        let server_fields = serde_ipld_dagcbor::to_vec(&BTreeMap::<String, String>::new())
             .map_err(|_| {
                 s2s_err(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "InternalServerError",
-                    "convo_id",
+                    "cbor",
                 )
             })?;
 
-    // The traffic relationship check a local send runs, for the actor this
-    // verified signature and home binding admitted, under this transaction's
-    // head and device locks; nothing is written before it passes.
-    let relationship_authority = state.relationship_authority().map_err(|error| {
-        tracing::error!(%error, "relayed send relationship authority unavailable");
-        s2s_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "RelationshipPolicyUnavailable",
-            "RelationshipPolicyUnavailable",
-        )
-    })?;
-    crate::chat_protocol::repository::message_delivery::require_relayed_traffic_policy(
-        &mut tx,
-        conversation_id,
-        caller_ds,
-        &verified,
-        message_id,
-        entry_id,
-        &signed_bytes,
-        trusted_now,
-        relationship_authority.as_ref(),
-    )
-    .await
-    .map_err(relayed_traffic_failure)?;
-
-    let archive = crate::chat_protocol::transcript::verify_application_archive_attestation(
-        projection.aad(),
-        actor_did,
-        actor_device_id,
-        &signing_public_key,
-        conversation_id,
-        message_id,
-    )
-    .map_err(|error| {
-        s2s_err(
-            StatusCode::BAD_REQUEST,
-            "InvalidApplicationMessage",
-            error.to_string(),
-        )
-    })?;
-
-    let entry_product = crate::chat_protocol::transcript::build_verified_application_entry(
-        verified,
-        canon_entry_id,
-        canon_convo_id,
-        next_seq as u64,
-        &trusted_instant,
-    )
-    .map_err(|e| s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", format!("{e:?}")))?;
-
-    let accepted_payload_bytes = entry_product.canonical_entry_bytes().to_vec();
-    let accepted_payload_sha256 = entry_product.accepted_payload_sha256().to_vec();
-    let request_digest = entry_product.mutation().request_digest().to_vec();
-    let signature = entry_product.mutation().signature().to_vec();
-    let fingerprint = entry_product.outer_application_fingerprint().to_vec();
-    let server_fields =
-        serde_ipld_dagcbor::to_vec(&BTreeMap::<String, String>::new()).map_err(|_| {
-            s2s_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                "cbor",
-            )
-        })?;
-
-    let receipt_json = match (archive, state.i13_receipt_signer.as_ref()) {
-        (Some(archive), Some(signer)) => {
-            let signed_rcpt = signer
-                .sign_application_receipt(
-                    &conversation_id.to_string(),
-                    &head_group_id,
-                    head_epoch as u64,
+        let receipt_json = match (archive, state.i13_receipt_signer.as_ref()) {
+            (Some(archive), Some(signer)) => {
+                let signed_rcpt = signer
+                    .sign_application_receipt(
+                        &conversation_id.to_string(),
+                        &head_group_id,
+                        head_epoch as u64,
+                        actor_did,
+                        &actor_device_id.to_string(),
+                        &entry_id_str,
+                        archive.commitment(),
+                        next_seq as u64,
+                        trusted_now.timestamp_millis(),
+                    )
+                    .map_err(|e| {
+                        s2s_err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "InternalServerError",
+                            e.to_string(),
+                        )
+                    })?;
+                Some(I13ReceiptSigner::receipt_wire_json(
+                    &signed_rcpt,
+                    head_generation as u64,
                     actor_did,
                     &actor_device_id.to_string(),
-                    &entry_id_str,
-                    archive.commitment(),
-                    next_seq as u64,
-                    trusted_now.timestamp_millis(),
-                )
-                .map_err(|e| {
-                    s2s_err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "InternalServerError",
-                        e.to_string(),
-                    )
-                })?;
-            Some(I13ReceiptSigner::receipt_wire_json(
-                &signed_rcpt,
-                head_generation as u64,
-                actor_did,
-                &actor_device_id.to_string(),
-            ))
+                ))
+            }
+            (None, Some(_)) => {
+                return Err(s2s_err(
+                    StatusCode::BAD_REQUEST,
+                    "InvalidApplicationMessage",
+                    "archive commitment required",
+                ))
+            }
+            (_, None) => None,
+        };
+
+        let mut entry_json = json!({
+            "$type": "blue.catbird.chat.defs#applicationEntry",
+            "entryId": entry_id_str,
+            "conversationId": conversation_id.to_string(),
+            "seq": next_seq,
+            "signedRequest": req.signed_request,
+            "receivedAt": canonical_now_str,
+        });
+        if let Some(ref rcpt) = receipt_json {
+            entry_json["sequencerReceipt"] = rcpt.clone();
         }
-        (None, Some(_)) => {
-            return Err(s2s_err(
-                StatusCode::BAD_REQUEST,
-                "InvalidApplicationMessage",
-                "archive commitment required",
-            ))
-        }
-        (_, None) => None,
-    };
-
-    let mut entry_json = json!({
-        "$type": "blue.catbird.chat.defs#applicationEntry",
-        "entryId": entry_id_str,
-        "conversationId": conversation_id.to_string(),
-        "seq": next_seq,
-        "signedRequest": req.signed_request,
-        "receivedAt": canonical_now_str,
-    });
-    if let Some(ref rcpt) = receipt_json {
-        entry_json["sequencerReceipt"] = rcpt.clone();
-    }
-    let outcome_json = json!({ "entry": entry_json });
-    let outcome_bytes = serde_json::to_vec(&outcome_json).map_err(|e| {
-        s2s_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        )
-    })?;
-
-    let append_entry = crate::chat_protocol::repository::delivery::AppendEntry {
-        conversation_id,
-        entry_id,
-        entry_kind: "blue.catbird.chat.defs#applicationEntry".to_string(),
-        accepted_payload_bytes,
-        accepted_payload_sha256,
-        signed_request_bytes: signed_bytes,
-        request_digest,
-        signature,
-        server_fields_bytes: server_fields,
-        outer_entry_fingerprint: fingerprint,
-        actor_did: actor_did.to_string(),
-        actor_device_id,
-        actor_key_id: key_id.to_string(),
-        actor_auth_generation: auth_generation,
-        generation: Some(head_generation),
-        state_version: Some(head_state_version),
-        transition_id: None,
-        message_id: Some(message_id),
-        received_at: trusted_now,
-    };
-
-    let app_send = crate::chat_protocol::repository::delivery::ApplicationSend {
-        entry: append_entry,
-        signing_transcript_bytes: entry_product.mutation().transcript_bytes().to_vec(),
-        outcome_bytes,
-        epoch: head_epoch,
-        send_counter,
-    };
-
-    let send_outcome = crate::chat_protocol::repository::delivery::resolve_application_send(
-        &mut tx,
-        &app_send,
-        crate::chat_protocol::repository::delivery::ApplicationSendDisposition::Accept,
-    )
-    .await
-    .map_err(|e| {
-        s2s_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            format!("{e:?}"),
-        )
-    })?;
-
-    let seq = match send_outcome {
-        crate::chat_protocol::repository::delivery::ApplicationSendOutcome::Accepted { seq } => seq,
-        crate::chat_protocol::repository::delivery::ApplicationSendOutcome::Stale => {
-            return Err(s2s_err(
-                StatusCode::CONFLICT,
-                "StaleCoordinates",
-                "stale application coordinates",
-            ));
-        }
-        // The member's home answers its client this declared code.
-        crate::chat_protocol::repository::delivery::ApplicationSendOutcome::StaleSend => {
-            return Err(s2s_err(
-                StatusCode::CONFLICT,
-                "StaleSend",
-                "send is not newer than the device's last accepted send",
-            ));
-        }
-    };
-
-    if let Some(ref rcpt) = receipt_json {
-        let rcpt_bytes = serde_json::to_vec(rcpt).map_err(|e| {
+        let outcome_json = json!({ "entry": entry_json });
+        let outcome_bytes = serde_json::to_vec(&outcome_json).map_err(|e| {
             s2s_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "InternalServerError",
                 e.to_string(),
             )
         })?;
-        crate::chat_protocol::repository::delivery::set_entry_sequencer_receipt(
-            &mut tx,
+
+        let append_entry = crate::chat_protocol::repository::delivery::AppendEntry {
             conversation_id,
-            seq as u64,
-            &rcpt_bytes,
+            entry_id,
+            entry_kind: "blue.catbird.chat.defs#applicationEntry".to_string(),
+            accepted_payload_bytes,
+            accepted_payload_sha256,
+            signed_request_bytes: signed_bytes,
+            request_digest,
+            signature,
+            server_fields_bytes: server_fields,
+            outer_entry_fingerprint: fingerprint,
+            actor_did: actor_did.to_string(),
+            actor_device_id,
+            actor_key_id: key_id.to_string(),
+            actor_auth_generation: auth_generation,
+            generation: Some(head_generation),
+            state_version: Some(head_state_version),
+            transition_id: None,
+            message_id: Some(message_id),
+            received_at: trusted_now,
+        };
+
+        let app_send = crate::chat_protocol::repository::delivery::ApplicationSend {
+            entry: append_entry,
+            signing_transcript_bytes: entry_product.mutation().transcript_bytes().to_vec(),
+            outcome_bytes,
+            epoch: head_epoch,
+            send_counter,
+        };
+
+        let send_outcome = crate::chat_protocol::repository::delivery::resolve_application_send(
+            &mut tx,
+            &app_send,
+            crate::chat_protocol::repository::delivery::ApplicationSendDisposition::Accept,
         )
         .await
         .map_err(|e| {
@@ -3145,52 +3303,102 @@ async fn sequence_relayed_group_application_send(
                 format!("{e:?}"),
             )
         })?;
-    }
 
-    let _ = crate::chat_protocol::repository::message_event::append_message_available_event(
-        &mut tx,
-        conversation_id,
-        0,
-        seq,
-        trusted_now,
-    )
-    .await;
+        let seq = match send_outcome {
+            crate::chat_protocol::repository::delivery::ApplicationSendOutcome::Accepted {
+                seq,
+            } => seq,
+            crate::chat_protocol::repository::delivery::ApplicationSendOutcome::Stale => {
+                return Err(s2s_err(
+                    StatusCode::CONFLICT,
+                    "StaleCoordinates",
+                    "stale application coordinates",
+                ));
+            }
+            // The member's home answers its client this declared code.
+            crate::chat_protocol::repository::delivery::ApplicationSendOutcome::StaleSend => {
+                return Err(s2s_err(
+                    StatusCode::CONFLICT,
+                    "StaleSend",
+                    "send is not newer than the device's last accepted send",
+                ));
+            }
+        };
 
-    entry_json["seq"] = json!(seq);
-    let prepared_fanout = super::group_fanout::prepare_group_entry_fanout(&mut tx, &entry_json)
-        .await
-        .map_err(|e| s2s_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e))?;
-    let local_wake = match &state.push_gateway_client {
-        Some(_) => crate::push_gateway::client::prepare_local_entry_wake(&mut tx, &entry_json)
-            .await
-            .map_err(|e| {
+        if let Some(ref rcpt) = receipt_json {
+            let rcpt_bytes = serde_json::to_vec(rcpt).map_err(|e| {
                 s2s_err(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "InternalServerError",
                     e.to_string(),
                 )
-            })?,
-        None => None,
-    };
-    tx.commit().await.map_err(|e| {
-        s2s_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        )
-    })?;
-    if let Some(fanout) = prepared_fanout {
-        let _ = fanout.deliver(&state.pool, None).await;
-    }
-    if let (Some(wake), Some(client)) = (local_wake, &state.push_gateway_client) {
-        let _ = wake.dispatch(&state.pool, client).await;
-    }
+            })?;
+            crate::chat_protocol::repository::delivery::set_entry_sequencer_receipt(
+                &mut tx,
+                conversation_id,
+                seq as u64,
+                &rcpt_bytes,
+            )
+            .await
+            .map_err(|e| {
+                s2s_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "InternalServerError",
+                    format!("{e:?}"),
+                )
+            })?;
+        }
 
-    Ok(RelayGroupMutationOutput {
-        entry: entry_json,
-        coordinates: None,
-        welcomes: None,
-    })
+        let _ = crate::chat_protocol::repository::message_event::append_message_available_event(
+            &mut tx,
+            conversation_id,
+            0,
+            seq,
+            trusted_now,
+        )
+        .await;
+
+        entry_json["seq"] = json!(seq);
+        let prepared_fanout = super::group_fanout::prepare_group_entry_fanout(&mut tx, &entry_json)
+            .await
+            .map_err(|e| s2s_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e))?;
+        let local_wake = match &state.push_gateway_client {
+            Some(_) => crate::push_gateway::client::prepare_local_entry_wake(&mut tx, &entry_json)
+                .await
+                .map_err(|e| {
+                    s2s_err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "InternalServerError",
+                        e.to_string(),
+                    )
+                })?,
+            None => None,
+        };
+        tx.commit().await.map_err(|e| {
+            s2s_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                e.to_string(),
+            )
+        })?;
+        if let Some(fanout) = prepared_fanout {
+            let _ = fanout.deliver(&state.pool, None).await;
+        }
+        if let (Some(wake), Some(client)) = (local_wake, &state.push_gateway_client) {
+            let _ = wake.dispatch(&state.pool, client).await;
+        }
+
+        return Ok(RelayGroupMutationOutput {
+            entry: entry_json,
+            coordinates: None,
+            welcomes: None,
+        });
+    }
+    Err(s2s_err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "RelationshipPolicyUnavailable",
+        "RelationshipPolicyUnavailable",
+    ))
 }
 
 async fn handle_deliver_group_entry(
@@ -5121,6 +5329,10 @@ mod tests {
                 matches!(failure, GroupRelayError::Unavailable(_)),
                 "{status}: {failure:?}"
             );
+            assert!(
+                !failure.is_destination_transport_failure(),
+                "HTTP {status} from a reachable sequencer must not invalidate its cached destination"
+            );
             let response = failure
                 .into_failure(ChatEndpoint::SubmitTransition)
                 .into_response();
@@ -5133,6 +5345,16 @@ mod tests {
                 Some("5")
             );
         }
+        assert!(
+            GroupRelayError::Unavailable(
+                "relayGroupMutation POST failed: connection refused".to_owned()
+            )
+            .is_destination_transport_failure(),
+            "transport POST failure should invalidate cached sequencer destination"
+        );
+        assert!(
+            !GroupRelayError::Internal("db error".to_owned()).is_destination_transport_failure()
+        );
         assert!(matches!(
             GroupRelayError::from_response(403, br#"{"error":"NotAuthorized"}"#),
             GroupRelayError::Rejected(ChatProtocolErrorCode::NotAuthorized)

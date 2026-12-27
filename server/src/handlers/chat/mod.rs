@@ -53,7 +53,7 @@ pub use errors::ChatFailure;
 pub use expiry_worker::{run_chat_expiry_sweeper, ChatExpirySweepConfig};
 #[cfg(feature = "test-support")]
 pub use runtime::install_test_https_relationship_resolver;
-pub use runtime::ChatRuntime;
+pub use runtime::{ChatRuntime, WsCloseReason};
 pub use subscribe_events::{parse_query as parse_subscribe_events_query, SubscribeEventsQuery};
 
 pub(crate) use accept_conversation::execute_admitted as execute_federated_group_acceptance;

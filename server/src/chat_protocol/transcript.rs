@@ -1245,6 +1245,13 @@ impl CanonicalSignedMutation {
         }
     }
 
+    /// Replicate an already-verified canonical mutation solely when retrying
+    /// after a rolled-back transaction (for example, on `StaleOrMissingProjection`).
+    /// `CanonicalSignedMutation` intentionally remains `!Clone`.
+    pub(crate) fn clone_for_rolled_back_retry(&self) -> Self {
+        self.clone_for_verified_cache()
+    }
+
     pub fn kind(&self) -> SignedMutationKind {
         self.kind
     }
@@ -1339,6 +1346,21 @@ impl CanonicalSignedMutation {
         match self.body.get("recoveryRequestId") {
             Some(DagValue::Uuid(value)) => Ok(value),
             _ => Err(AuthPrimitiveError::invalid("recoveryRequestId")),
+        }
+    }
+
+    pub fn join_request_id(&self) -> Result<&CanonicalUuidV4, AuthPrimitiveError> {
+        if !matches!(
+            self.kind,
+            SignedMutationKind::JoinRequestApprove
+                | SignedMutationKind::JoinRequestReject
+                | SignedMutationKind::JoinRequestWithdraw
+        ) {
+            return Err(AuthPrimitiveError::invalid("join request mutation kind"));
+        }
+        match self.body.get("joinRequestId") {
+            Some(DagValue::Uuid(value)) => Ok(value),
+            _ => Err(AuthPrimitiveError::invalid("joinRequestId")),
         }
     }
 
@@ -2898,6 +2920,13 @@ impl VerifiedEnrollmentBody {
         self.verified
             .accepted_wrapper_bytes()
             .expect("enrollment evidence is decoded from an exact signed wrapper")
+    }
+
+    pub(crate) fn clone_for_rolled_back_retry(&self) -> Self {
+        Self {
+            verified: self.verified.clone_for_verified_cache(),
+            signing_key_sha256: self.signing_key_sha256,
+        }
     }
 }
 
@@ -4926,8 +4955,12 @@ fn signed_body_conversation_id(
     ) {
         return Ok(body_uuid(&canonical.body, "conversationId"));
     }
-    let prior = value_map(map_value(&canonical.body, "prior")?)?;
-    value_uuid(map_value(prior, "conversationId")?)
+    let coordinate_field = match canonical.kind() {
+        SignedMutationKind::Typing => "coordinates",
+        _ => "prior",
+    };
+    let coordinates = value_map(map_value(&canonical.body, coordinate_field)?)?;
+    value_uuid(map_value(coordinates, "conversationId")?)
 }
 
 impl VerifiedControlEntry {

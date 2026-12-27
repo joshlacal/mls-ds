@@ -687,6 +687,66 @@ pub(crate) async fn enforce_outbound_peer_policy_tx(
     evaluate_peer_record_policy(ds_did, row, false)
 }
 
+/// Lock and evaluate outbound peer policies for a batch of canonical DIDs in
+/// ascending `ds_did` order (`ORDER BY ds_did FOR SHARE`) to avoid lock-order
+/// deadlocks across concurrent outbox workers.
+pub(crate) async fn enforce_outbound_peer_policies_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    sorted_canonical_dids: &[String],
+) -> Result<std::collections::HashMap<String, Result<PeerPolicy, FederationError>>, FederationError>
+{
+    let mut results = std::collections::HashMap::with_capacity(sorted_canonical_dids.len());
+    if sorted_canonical_dids.is_empty() {
+        return Ok(results);
+    }
+
+    let rows: Vec<(String, String, Option<i32>, i32, i64, i64)> = sqlx::query_as(
+        "SELECT ds_did, status, max_requests_per_minute, trust_score, \
+                 rejected_request_count, invalid_token_count \
+         FROM federation_peers \
+         WHERE ds_did = ANY($1::text[]) \
+         ORDER BY ds_did \
+         FOR SHARE",
+    )
+    .bind(sorted_canonical_dids)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(FederationError::Database)?;
+
+    let mut by_did: std::collections::HashMap<String, PeerRecordRow> =
+        std::collections::HashMap::with_capacity(rows.len());
+    for (
+        ds_did,
+        status,
+        max_requests_per_minute,
+        trust_score,
+        rejected_request_count,
+        invalid_token_count,
+    ) in rows
+    {
+        by_did.insert(
+            ds_did,
+            (
+                status,
+                max_requests_per_minute,
+                trust_score,
+                rejected_request_count,
+                invalid_token_count,
+            ),
+        );
+    }
+
+    for ds_did in sorted_canonical_dids {
+        let row = by_did.remove(ds_did);
+        results.insert(
+            ds_did.clone(),
+            evaluate_peer_record_policy(ds_did, row, false),
+        );
+    }
+
+    Ok(results)
+}
+
 pub async fn record_success(pool: &PgPool, ds_did: &str) {
     let ds_did = canonical_did(ds_did);
     let thresholds = auto_suspend_thresholds();

@@ -881,25 +881,42 @@ async fn closing_leaf_periods(
             devices.insert(before.device().clone());
         }
     }
-    let mut periods = Vec::with_capacity(devices.len());
-    for device in devices {
-        let period: Uuid = sqlx::query_scalar(
-            r#"
-            SELECT leaf_period_id
-              FROM chat.member_devices
-             WHERE conversation_id=$1 AND user_did=$2 AND device_id=$3 AND active
-             FOR SHARE
-            "#,
-        )
-        .bind(conversation_id)
-        .bind(device_did(&device)?)
-        .bind(device_uuid(&device))
-        .fetch_optional(&mut **transaction)
-        .await?
-        .ok_or(ExecutionContextHydrationError::PeriodMismatch)?;
-        periods.push((device, period));
+    if devices.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(periods)
+    let ordered_devices: Vec<DeviceIdentity> = devices.into_iter().collect();
+    let mut dids = Vec::with_capacity(ordered_devices.len());
+    let mut device_ids = Vec::with_capacity(ordered_devices.len());
+    for device in &ordered_devices {
+        dids.push(device_did(device)?);
+        device_ids.push(device_uuid(device));
+    }
+    let period_ids: Vec<Uuid> = sqlx::query_scalar(
+        r#"
+        WITH input AS (
+            SELECT u.ord, u.user_did, u.device_id
+              FROM unnest($2::text[], $3::uuid[]) WITH ORDINALITY AS u(user_did, device_id, ord)
+        )
+        SELECT md.leaf_period_id
+          FROM input i
+          JOIN chat.member_devices md
+            ON md.conversation_id = $1
+           AND md.user_did = i.user_did
+           AND md.device_id = i.device_id
+           AND md.active
+         ORDER BY i.ord
+           FOR SHARE OF md
+        "#,
+    )
+    .bind(conversation_id)
+    .bind(&dids)
+    .bind(&device_ids)
+    .fetch_all(&mut **transaction)
+    .await?;
+    if period_ids.len() != ordered_devices.len() {
+        return Err(ExecutionContextHydrationError::PeriodMismatch);
+    }
+    Ok(ordered_devices.into_iter().zip(period_ids).collect())
 }
 
 async fn closing_participant_periods(
@@ -907,30 +924,48 @@ async fn closing_participant_periods(
     plan: &ConversationPersistencePlan,
 ) -> Result<Vec<(PrincipalId, Uuid)>, ExecutionContextHydrationError> {
     let conversation_id = Uuid::from_bytes(*plan.state().coordinate.conversation_id());
-    let mut periods = Vec::new();
+    let mut principals = Vec::new();
     for change in plan.effects().participant_changes() {
         let (Some(before), None) = (change.before(), change.after()) else {
             continue;
         };
         let did = String::from_utf8(before.principal().as_bytes().to_vec())
             .map_err(|_| ExecutionContextHydrationError::OutOfDomain)?;
-        let period_id: Option<Uuid> = sqlx::query_scalar(
-            r#"
-            SELECT participant_period_id
-              FROM chat.participants
-             WHERE conversation_id=$1 AND user_did=$2 AND current_membership
-             FOR SHARE
-            "#,
-        )
-        .bind(conversation_id)
-        .bind(&did)
-        .fetch_optional(&mut **transaction)
-        .await?;
-        let period_id = period_id.ok_or(ExecutionContextHydrationError::PeriodMismatch)?;
-        periods.push((before.principal().clone(), period_id));
+        principals.push((before.principal().clone(), did));
     }
-    periods.sort_by(|left, right| left.0.cmp(&right.0));
-    Ok(periods)
+    if principals.is_empty() {
+        return Ok(Vec::new());
+    }
+    principals.sort_by(|left, right| left.0.cmp(&right.0));
+    let dids: Vec<&str> = principals.iter().map(|(_, did)| did.as_str()).collect();
+    let period_ids: Vec<Uuid> = sqlx::query_scalar(
+        r#"
+        WITH input AS (
+            SELECT u.ord, u.user_did
+              FROM unnest($2::text[]) WITH ORDINALITY AS u(user_did, ord)
+        )
+        SELECT p.participant_period_id
+          FROM input i
+          JOIN chat.participants p
+            ON p.conversation_id = $1
+           AND p.user_did = i.user_did
+           AND p.current_membership
+         ORDER BY i.ord
+           FOR SHARE OF p
+        "#,
+    )
+    .bind(conversation_id)
+    .bind(&dids)
+    .fetch_all(&mut **transaction)
+    .await?;
+    if period_ids.len() != principals.len() {
+        return Err(ExecutionContextHydrationError::PeriodMismatch);
+    }
+    Ok(principals
+        .into_iter()
+        .zip(period_ids)
+        .map(|((principal, _), period_id)| (principal, period_id))
+        .collect())
 }
 
 async fn participant_period_ids(
@@ -970,34 +1005,51 @@ async fn participant_period_ids(
         }
         return Ok(ids);
     }
+    if plan.state().participants.is_empty() {
+        return Ok(Vec::new());
+    }
     let conversation_id = Uuid::from_bytes(*plan.state().coordinate.conversation_id());
-    let mut ids = Vec::with_capacity(plan.state().participants.len());
+    let mut dids = Vec::with_capacity(plan.state().participants.len());
     for participant in &plan.state().participants {
         let did = String::from_utf8(participant.principal.as_bytes().to_vec())
             .map_err(|_| ExecutionContextHydrationError::OutOfDomain)?;
-        let existing: Option<Uuid> = sqlx::query_scalar(
-            r#"
-            SELECT participant_period_id
-              FROM chat.participants
-             WHERE conversation_id=$1 AND user_did=$2 AND (current_membership OR status = 'pending')
-             FOR SHARE
-            "#,
-        )
-        .bind(conversation_id)
-        .bind(&did)
-        .fetch_optional(&mut **transaction)
-        .await?;
-        let id = existing.unwrap_or_else(|| match historical_source_entry_id {
-            Some(source_entry_id) => derive_bootstrap_local_id(
-                conversation_id,
-                source_entry_id,
-                BootstrapLocalIdLabel::ParticipantPeriod,
-                did.as_bytes(),
-            ),
-            None => Uuid::new_v4(),
-        });
-        ids.push(id);
+        dids.push(did);
     }
+    // Removed invitations retain status 'pending'. Only current_membership
+    // identifies the unique period for a principal, including live invitations.
+    let existing_rows: Vec<(String, Uuid)> = sqlx::query_as(
+        r#"
+        SELECT user_did, participant_period_id
+          FROM chat.participants
+         WHERE conversation_id = $1
+           AND user_did = ANY($2::text[])
+           AND current_membership
+         ORDER BY user_did
+           FOR SHARE
+        "#,
+    )
+    .bind(conversation_id)
+    .bind(&dids)
+    .fetch_all(&mut **transaction)
+    .await?;
+    let existing_by_did: std::collections::HashMap<String, Uuid> =
+        existing_rows.into_iter().collect();
+    let ids =
+        dids.into_iter()
+            .map(|did| {
+                existing_by_did.get(&did).copied().unwrap_or_else(|| {
+                    match historical_source_entry_id {
+                        Some(source_entry_id) => derive_bootstrap_local_id(
+                            conversation_id,
+                            source_entry_id,
+                            BootstrapLocalIdLabel::ParticipantPeriod,
+                            did.as_bytes(),
+                        ),
+                        None => Uuid::new_v4(),
+                    }
+                })
+            })
+            .collect();
     Ok(ids)
 }
 
@@ -1595,23 +1647,6 @@ fn canonical_submit_transition_primary_event_payload(
     }
 }
 
-async fn predecessor(
-    transaction: &mut Transaction<'_, Postgres>,
-    device: &DeviceIdentity,
-) -> Result<Option<i64>, ExecutionContextHydrationError> {
-    Ok(sqlx::query_scalar(
-        r#"
-        SELECT max(event_position)
-          FROM chat.event_recipients
-         WHERE user_did=$1 AND device_id=$2
-        "#,
-    )
-    .bind(device_did(device)?)
-    .bind(device_uuid(device))
-    .fetch_one(&mut **transaction)
-    .await?)
-}
-
 async fn event(
     transaction: &mut Transaction<'_, Postgres>,
     kind: EventKind,
@@ -1626,21 +1661,59 @@ async fn event(
     if canonical.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return Err(ExecutionContextHydrationError::AudienceMismatch);
     }
-    let mut with_predecessors = Vec::with_capacity(canonical.len());
-    for (device, entitlement) in canonical {
-        // The event chain is device-global, not conversation-local. Lock the
-        // exact device row in canonical order before reading its predecessor so
-        // concurrent events in different conversations cannot both select the
-        // same chain tail.
-        sqlx::query("SELECT 1 FROM chat.devices WHERE user_did=$1 AND device_id=$2 FOR UPDATE")
-            .bind(device_did(&device)?)
-            .bind(device_uuid(&device))
-            .fetch_optional(&mut **transaction)
-            .await?
-            .ok_or(ExecutionContextHydrationError::AudienceMismatch)?;
-        let prior = predecessor(transaction, &device).await?;
-        with_predecessors.push((device, entitlement, prior));
-    }
+    let with_predecessors = if canonical.is_empty() {
+        Vec::new()
+    } else {
+        let mut dids = Vec::with_capacity(canonical.len());
+        let mut device_ids = Vec::with_capacity(canonical.len());
+        for (device, _) in &canonical {
+            dids.push(device_did(device)?);
+            device_ids.push(device_uuid(device));
+        }
+        // The event chain is device-global, not conversation-local. Lock all
+        // exact device rows in canonical order first, then read each device's
+        // predecessor in a second statement: at READ COMMITTED a single
+        // statement keeps its pre-wait snapshot while blocking on FOR UPDATE,
+        // which would miss an event committed by the previous lock holder.
+        let locked: Vec<(String, Uuid)> = sqlx::query_as(
+            r#"
+            SELECT d.user_did, d.device_id
+              FROM unnest($1::text[], $2::uuid[]) WITH ORDINALITY AS u(user_did, device_id, ord)
+              JOIN chat.devices d
+                ON d.user_did = u.user_did AND d.device_id = u.device_id
+             ORDER BY u.ord
+               FOR UPDATE OF d
+            "#,
+        )
+        .bind(&dids)
+        .bind(&device_ids)
+        .fetch_all(&mut **transaction)
+        .await?;
+        if locked.len() != canonical.len() {
+            return Err(ExecutionContextHydrationError::AudienceMismatch);
+        }
+        let predecessors: Vec<Option<i64>> = sqlx::query_scalar(
+            r#"
+            SELECT (SELECT max(er.event_position)
+                      FROM chat.event_recipients er
+                     WHERE er.user_did = u.user_did AND er.device_id = u.device_id) AS predecessor
+              FROM unnest($1::text[], $2::uuid[]) WITH ORDINALITY AS u(user_did, device_id, ord)
+             ORDER BY u.ord
+            "#,
+        )
+        .bind(&dids)
+        .bind(&device_ids)
+        .fetch_all(&mut **transaction)
+        .await?;
+        if predecessors.len() != canonical.len() {
+            return Err(ExecutionContextHydrationError::AudienceMismatch);
+        }
+        canonical
+            .into_iter()
+            .zip(predecessors)
+            .map(|((device, entitlement), prior)| (device, entitlement, prior))
+            .collect()
+    };
     Ok(EventFanout {
         event_id: Uuid::new_v4(),
         event_kind: kind,
@@ -1761,7 +1834,7 @@ async fn recovery_open(
                 r#"
                 SELECT participant_period_id
                   FROM chat.participants
-                 WHERE conversation_id=$1 AND user_did=$2 AND (current_membership OR status = 'pending')
+                 WHERE conversation_id=$1 AND user_did=$2 AND current_membership AND status = 'pending'
                  FOR SHARE
                 "#,
             )
@@ -2925,6 +2998,41 @@ pub(crate) async fn apply_prepared_welcome_terminal_execution(
 ) -> Result<AppliedTransition, ExecutorError> {
     crate::chat_protocol::state_machine::executor::apply_conversation_persistence_plan(prepared)
         .await
+}
+
+#[cfg(test)]
+pub(super) async fn event_for_test(
+    transaction: &mut Transaction<'_, Postgres>,
+    kind: EventKind,
+    payload: Vec<u8>,
+    recipients: Vec<(DeviceIdentity, EventEntitlementKind)>,
+) -> Result<EventFanout, ExecutionContextHydrationError> {
+    event(transaction, kind, payload, recipients).await
+}
+
+#[cfg(test)]
+pub(super) async fn closing_leaf_periods_for_test(
+    transaction: &mut Transaction<'_, Postgres>,
+    plan: &ConversationPersistencePlan,
+) -> Result<Vec<(DeviceIdentity, Uuid)>, ExecutionContextHydrationError> {
+    closing_leaf_periods(transaction, plan).await
+}
+
+#[cfg(test)]
+pub(super) async fn closing_participant_periods_for_test(
+    transaction: &mut Transaction<'_, Postgres>,
+    plan: &ConversationPersistencePlan,
+) -> Result<Vec<(PrincipalId, Uuid)>, ExecutionContextHydrationError> {
+    closing_participant_periods(transaction, plan).await
+}
+
+#[cfg(test)]
+pub(super) async fn participant_period_ids_for_test(
+    transaction: &mut Transaction<'_, Postgres>,
+    plan: &ConversationPersistencePlan,
+    historical_source_entry_id: Option<Uuid>,
+) -> Result<Vec<Uuid>, ExecutionContextHydrationError> {
+    participant_period_ids(transaction, plan, historical_source_entry_id).await
 }
 
 /// cfg(test) mutation harnesses retain raw contexts so they can corrupt one

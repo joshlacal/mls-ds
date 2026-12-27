@@ -36,6 +36,26 @@ pub const MAX_WS_PER_DEVICE: usize = 4;
 pub const MAX_WS_PER_DID: usize = 16;
 pub const MAX_WS_GLOBAL: usize = 8_192;
 
+/// Typed reason for server-initiated WebSocket eviction on `subscribeEvents`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsCloseReason {
+    /// The device was explicitly revoked (`revokeDevice`).
+    DeviceRevoked,
+    /// A pending device expired without approval.
+    DeviceExpired,
+}
+
+impl WsCloseReason {
+    /// RFC 6455 close code (4000-4999 private application range) and short
+    /// UTF-8 reason string.
+    pub fn close_code_and_reason(self) -> (u16, &'static str) {
+        match self {
+            Self::DeviceRevoked => (4001, "DeviceRevoked"),
+            Self::DeviceExpired => (4002, "DeviceExpired"),
+        }
+    }
+}
+
 #[derive(Default)]
 struct WsRegistryState {
     total: usize,
@@ -43,7 +63,7 @@ struct WsRegistryState {
     #[allow(clippy::type_complexity)]
     per_device: std::collections::HashMap<
         (String, uuid::Uuid),
-        Vec<(u64, tokio::sync::watch::Sender<bool>)>,
+        Vec<(u64, tokio::sync::watch::Sender<Option<WsCloseReason>>)>,
     >,
     next_conn_id: u64,
 }
@@ -54,15 +74,19 @@ pub struct WsSlotGuard {
     did: String,
     device_id: uuid::Uuid,
     conn_id: u64,
-    cancel_rx: tokio::sync::watch::Receiver<bool>,
+    cancel_rx: tokio::sync::watch::Receiver<Option<WsCloseReason>>,
 }
 
 impl WsSlotGuard {
-    pub async fn cancelled(&mut self) {
-        if *self.cancel_rx.borrow() {
-            return;
+    pub async fn cancelled(&mut self) -> WsCloseReason {
+        loop {
+            if let Some(reason) = *self.cancel_rx.borrow() {
+                return reason;
+            }
+            if self.cancel_rx.changed().await.is_err() {
+                return WsCloseReason::DeviceRevoked;
+            }
         }
-        let _ = self.cancel_rx.changed().await;
     }
 }
 
@@ -697,7 +721,7 @@ impl ChatRuntime {
         *guard.per_did.entry(did.to_owned()).or_insert(0) += 1;
         guard.next_conn_id += 1;
         let conn_id = guard.next_conn_id;
-        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
         guard
             .per_device
             .entry(key)
@@ -712,14 +736,20 @@ impl ChatRuntime {
         })
     }
 
-    /// Evict all active WebSocket connections for `(did, device_id)` (`M-F08`).
-    pub fn disconnect_device_ws(&self, did: &str, device_id: uuid::Uuid) -> usize {
+    /// Evict all active WebSocket connections for `(did, device_id)` (`M-F08`)
+    /// with a typed close reason.
+    pub fn disconnect_device_ws(
+        &self,
+        did: &str,
+        device_id: uuid::Uuid,
+        reason: WsCloseReason,
+    ) -> usize {
         let guard = self.ws_registry.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entries) = guard.per_device.get(&(did.to_owned(), device_id)) else {
             return 0;
         };
         for (_, tx) in entries {
-            let _ = tx.send(true);
+            let _ = tx.send(Some(reason));
         }
         entries.len()
     }
@@ -1289,4 +1319,45 @@ fn parse_subscription_endpoint(raw: &str) -> Result<String, String> {
 
 fn require_var(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|_| format!("{name} must be configured"))
+}
+
+#[cfg(test)]
+mod ws_lifecycle_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn disconnect_device_ws_delivers_typed_close_reasons() {
+        let runtime = ChatRuntime::from_env(Arc::new(SseState::new(16))).unwrap();
+        let did = "did:plc:ws-close-reason-test";
+        let dev_revoked = uuid::Uuid::new_v4();
+        let dev_expired = uuid::Uuid::new_v4();
+
+        let mut guard_revoked = runtime
+            .acquire_ws_slot(did, dev_revoked)
+            .expect("slot for revoked device");
+        let mut guard_expired = runtime
+            .acquire_ws_slot(did, dev_expired)
+            .expect("slot for expired device");
+
+        assert_eq!(
+            runtime.disconnect_device_ws(did, dev_revoked, WsCloseReason::DeviceRevoked),
+            1
+        );
+        assert_eq!(
+            runtime.disconnect_device_ws(did, dev_expired, WsCloseReason::DeviceExpired),
+            1
+        );
+
+        let revoked_reason = guard_revoked.cancelled().await;
+        assert_eq!(revoked_reason, WsCloseReason::DeviceRevoked);
+        let (revoked_code, revoked_text) = revoked_reason.close_code_and_reason();
+        assert_eq!(revoked_code, 4001);
+        assert!(!revoked_text.is_empty());
+
+        let expired_reason = guard_expired.cancelled().await;
+        assert_eq!(expired_reason, WsCloseReason::DeviceExpired);
+        let (expired_code, expired_text) = expired_reason.close_code_and_reason();
+        assert_eq!(expired_code, 4002);
+        assert!(!expired_text.is_empty());
+    }
 }
