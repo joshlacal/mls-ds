@@ -107,9 +107,6 @@ shipping_paths=(
   "$REPO_DIR/deploy.sh"
   "$SERVER_DIR/Dockerfile"
   "$SERVER_DIR/catbird-mls-server.service"
-  "$SERVER_DIR/deploy-update.sh"
-  "$SERVER_DIR/deploy.sh"
-  "$SERVER_DIR/scripts/deploy.sh"
 )
 
 existing_shipping_paths=()

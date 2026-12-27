@@ -6,11 +6,11 @@ This directory contains utility scripts for managing the MLS server.
 
 ## Deployment Scripts
 
-### `deploy.sh` - Deploy to Production
-Builds and deploys the server with optional environment configuration.
+### `../../deploy.sh` - Deploy to Production
+Canonical host deployment script at the repository root (also invoked by `make deploy`). Builds the release binary, stops the service for migrations, runs migrations, and restarts the service.
 
 ```bash
-./scripts/deploy.sh [environment]
+../deploy.sh
 ```
 
 ### `rollback.sh` - Rollback Deployment
