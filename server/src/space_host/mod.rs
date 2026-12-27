@@ -21,14 +21,16 @@ mod wire;
 #[cfg(feature = "test-support")]
 pub use wire::add_inventory_entry;
 
+#[cfg(any(test, feature = "test-support"))]
+use std::{collections::HashMap, sync::RwLock};
 use std::{
-    collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, RwLock,
+        Arc,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use axum::Router;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -50,6 +52,114 @@ use crate::util::outbound_body::{decode_json_bounded, ResponseBodyBudget, DID_DO
 pub use handlers::space_host_router;
 
 const SPACE_IDENTITY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// TTL for SpaceHost DID and OAuth client attestation key caches.
+pub const SPACE_CACHE_TTL: Duration = Duration::from_secs(300);
+/// Maximum accepted byte length for a bare DID cache key.
+pub const MAX_CACHE_DID_LEN: usize = 2048;
+/// Maximum accepted byte length for an OAuth `client_id` cache key component.
+pub const MAX_CACHE_CLIENT_ID_LEN: usize = 2048;
+/// Maximum accepted byte length for an OAuth client JWK `kid` cache key component.
+pub const MAX_CACHE_KID_LEN: usize = 256;
+
+pub const DEFAULT_DID_CACHE_MAX_CAPACITY: u64 = 10_000;
+pub const DEFAULT_CLIENT_KEY_CACHE_MAX_CAPACITY: u64 = 10_000;
+pub const DEFAULT_MAX_WRITER_RECORDS: u64 = 4_096;
+pub const DEFAULT_MAX_WRITER_BYTES: u64 = 32 * 1024 * 1024;
+pub const DEFAULT_MAX_SPACE_RECORDS: u64 = 16_384;
+pub const DEFAULT_MAX_SPACE_BYTES: u64 = 128 * 1024 * 1024;
+pub const DEFAULT_MAX_EXPORT_CONCURRENCY: usize = 4;
+pub const DEFAULT_MAX_EXPORT_RECORDS: u64 = 4_096;
+pub const DEFAULT_MAX_EXPORT_BYTES: u64 = 32 * 1024 * 1024;
+
+fn env_positive_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default)
+}
+
+fn env_positive_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default)
+}
+
+/// Configurable cache bounds, hosted write quotas, and repository export caps for [`SpaceHostRuntime`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpaceHostLimits {
+    pub did_cache_max_capacity: u64,
+    pub client_key_cache_max_capacity: u64,
+    pub max_writer_records: u64,
+    pub max_writer_bytes: u64,
+    pub max_space_records: u64,
+    pub max_space_bytes: u64,
+    pub max_export_concurrency: usize,
+    pub max_export_records: u64,
+    pub max_export_bytes: u64,
+}
+
+impl Default for SpaceHostLimits {
+    fn default() -> Self {
+        Self {
+            did_cache_max_capacity: DEFAULT_DID_CACHE_MAX_CAPACITY,
+            client_key_cache_max_capacity: DEFAULT_CLIENT_KEY_CACHE_MAX_CAPACITY,
+            max_writer_records: DEFAULT_MAX_WRITER_RECORDS,
+            max_writer_bytes: DEFAULT_MAX_WRITER_BYTES,
+            max_space_records: DEFAULT_MAX_SPACE_RECORDS,
+            max_space_bytes: DEFAULT_MAX_SPACE_BYTES,
+            max_export_concurrency: DEFAULT_MAX_EXPORT_CONCURRENCY,
+            max_export_records: DEFAULT_MAX_EXPORT_RECORDS,
+            max_export_bytes: DEFAULT_MAX_EXPORT_BYTES,
+        }
+    }
+}
+
+impl SpaceHostLimits {
+    pub fn from_env() -> Self {
+        Self {
+            did_cache_max_capacity: env_positive_u64(
+                "SPACE_HOST_DID_CACHE_MAX_CAPACITY",
+                DEFAULT_DID_CACHE_MAX_CAPACITY,
+            ),
+            client_key_cache_max_capacity: env_positive_u64(
+                "SPACE_HOST_CLIENT_KEY_CACHE_MAX_CAPACITY",
+                DEFAULT_CLIENT_KEY_CACHE_MAX_CAPACITY,
+            ),
+            max_writer_records: env_positive_u64(
+                "SPACE_HOST_MAX_WRITER_RECORDS",
+                DEFAULT_MAX_WRITER_RECORDS,
+            ),
+            max_writer_bytes: env_positive_u64(
+                "SPACE_HOST_MAX_WRITER_BYTES",
+                DEFAULT_MAX_WRITER_BYTES,
+            ),
+            max_space_records: env_positive_u64(
+                "SPACE_HOST_MAX_SPACE_RECORDS",
+                DEFAULT_MAX_SPACE_RECORDS,
+            ),
+            max_space_bytes: env_positive_u64(
+                "SPACE_HOST_MAX_SPACE_BYTES",
+                DEFAULT_MAX_SPACE_BYTES,
+            ),
+            max_export_concurrency: env_positive_usize(
+                "SPACE_HOST_MAX_EXPORT_CONCURRENCY",
+                DEFAULT_MAX_EXPORT_CONCURRENCY,
+            ),
+            max_export_records: env_positive_u64(
+                "SPACE_HOST_MAX_EXPORT_RECORDS",
+                DEFAULT_MAX_EXPORT_RECORDS,
+            ),
+            max_export_bytes: env_positive_u64(
+                "SPACE_HOST_MAX_EXPORT_BYTES",
+                DEFAULT_MAX_EXPORT_BYTES,
+            ),
+        }
+    }
+}
 
 async fn fetch_space_identity_json(
     request: reqwest::RequestBuilder,
@@ -83,6 +193,7 @@ pub struct SpaceHostConfig {
     authority_verifying_key: SpaceVerifyingKey,
     kem_key: P256SecretKey,
     inventory_cursor_key: [u8; 32],
+    limits: SpaceHostLimits,
 }
 
 impl SpaceHostConfig {
@@ -100,11 +211,21 @@ impl SpaceHostConfig {
             authority_verifying_key,
             kem_key,
             inventory_cursor_key,
+            limits: SpaceHostLimits::default(),
         }
     }
 
     pub fn for_test(authority_did: String, signing_key: P256SigningKey) -> Self {
         Self::new(authority_did, signing_key)
+    }
+
+    pub fn with_limits(mut self, limits: SpaceHostLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn limits(&self) -> SpaceHostLimits {
+        self.limits
     }
 
     pub fn from_env() -> Option<Self> {
@@ -114,7 +235,7 @@ impl SpaceHostConfig {
             .or_else(|_| std::env::var("SIGNING_KEY_PEM"))
             .ok()?;
         let signing_key = P256SigningKey::from_pkcs8_pem(&pem).ok()?;
-        Some(Self::new(authority_did, signing_key))
+        Some(Self::new(authority_did, signing_key).with_limits(SpaceHostLimits::from_env()))
     }
 }
 
@@ -122,7 +243,6 @@ impl SpaceHostConfig {
 struct CachedDidEntry {
     verifying_key: SpaceVerifyingKey,
     endpoint_url: String,
-    fetched_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -137,8 +257,9 @@ pub struct SpaceHostRuntime {
     config: SpaceHostConfig,
     clock: Arc<dyn crate::sim_hooks::DsClock>,
     tid_counter: AtomicU64,
-    did_cache: RwLock<HashMap<String, CachedDidEntry>>,
-    client_key_cache: RwLock<HashMap<String, (SpaceVerifyingKey, Instant)>>,
+    did_cache: moka::sync::Cache<String, CachedDidEntry>,
+    client_key_cache: moka::sync::Cache<String, SpaceVerifyingKey>,
+    export_semaphore: Arc<Semaphore>,
     #[cfg(any(test, feature = "test-support"))]
     test_did_overrides: RwLock<HashMap<String, (SpaceVerifyingKey, String)>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -147,18 +268,37 @@ pub struct SpaceHostRuntime {
 
 impl SpaceHostRuntime {
     pub fn new(pool: DbPool, config: SpaceHostConfig) -> Self {
+        let limits = config.limits;
+        let did_cache = moka::sync::Cache::builder()
+            .max_capacity(limits.did_cache_max_capacity)
+            .time_to_live(SPACE_CACHE_TTL)
+            .build();
+        let client_key_cache = moka::sync::Cache::builder()
+            .max_capacity(limits.client_key_cache_max_capacity)
+            .time_to_live(SPACE_CACHE_TTL)
+            .build();
+        let export_semaphore = Arc::new(Semaphore::new(limits.max_export_concurrency));
         Self {
             pool,
             config,
             clock: Arc::new(crate::sim_hooks::SystemDsClock),
             tid_counter: AtomicU64::new(0),
-            did_cache: RwLock::new(HashMap::new()),
-            client_key_cache: RwLock::new(HashMap::new()),
+            did_cache,
+            client_key_cache,
+            export_semaphore,
             #[cfg(any(test, feature = "test-support"))]
             test_did_overrides: RwLock::new(HashMap::new()),
             #[cfg(any(test, feature = "test-support"))]
             test_client_keys: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn limits(&self) -> SpaceHostLimits {
+        self.config.limits
+    }
+
+    pub fn try_acquire_export_permit(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.export_semaphore).try_acquire_owned().ok()
     }
 
     /// Set the clock scoped across every request served by [`space_host_router`].
@@ -350,6 +490,11 @@ impl SpaceHostRuntime {
         force_refresh: bool,
     ) -> Result<(SpaceVerifyingKey, String, bool), SpaceError> {
         let bare_did = crate::identity::canonical_did(did_or_ref).to_string();
+        if bare_did.len() > MAX_CACHE_DID_LEN || did_or_ref.len() > MAX_CACHE_DID_LEN + 256 {
+            return Err(SpaceError::InvalidDid(
+                "DID exceeds maximum allowed length".into(),
+            ));
+        }
         if bare_did == self.config.authority_did {
             #[cfg(feature = "sim")]
             if let Some(hooks) = crate::sim_hooks::active_sim_ds() {
@@ -381,35 +526,41 @@ impl SpaceHostRuntime {
                     .is_deterministic()
                     .then(|| Arc::clone(&self.clock))
             });
-        if !force_refresh {
+        if force_refresh {
             if let Some(clock) = &sim_clock {
-                let cached = clock
+                if let Some(cache) = clock
                     .simulation_counters()
                     .expect("deterministic clocks own simulation counters")
                     .space_did_cache
-                    .read()
+                    .write()
                     .unwrap_or_else(|e| e.into_inner())
-                    .get(self.authority_did())
-                    .and_then(|cache| cache.get(&bare_did))
-                    .cloned();
-                if let Some(cached) = cached {
-                    if (clock.now_utc() - cached.fetched_at)
-                        .to_std()
-                        .is_ok_and(|age| age < Duration::from_secs(300))
-                    {
-                        return Ok((cached.verifying_key, cached.endpoint_url, false));
-                    }
+                    .get_mut(self.authority_did())
+                {
+                    cache.remove(&bare_did);
                 }
-            } else if let Some(cached) = self
-                .did_cache
+            } else {
+                self.did_cache.invalidate(&bare_did);
+            }
+        } else if let Some(clock) = &sim_clock {
+            let cached = clock
+                .simulation_counters()
+                .expect("deterministic clocks own simulation counters")
+                .space_did_cache
                 .read()
-                .ok()
-                .and_then(|c| c.get(&bare_did).cloned())
-            {
-                if cached.fetched_at.elapsed() < Duration::from_secs(300) {
+                .unwrap_or_else(|e| e.into_inner())
+                .get(self.authority_did())
+                .and_then(|cache| cache.get(&bare_did))
+                .cloned();
+            if let Some(cached) = cached {
+                if (clock.now_utc() - cached.fetched_at)
+                    .to_std()
+                    .is_ok_and(|age| age < SPACE_CACHE_TTL)
+                {
                     return Ok((cached.verifying_key, cached.endpoint_url, false));
                 }
             }
+        } else if let Some(cached) = self.did_cache.get(&bare_did) {
+            return Ok((cached.verifying_key, cached.endpoint_url, false));
         }
 
         let doc_url = if bare_did.starts_with("did:plc:") {
@@ -453,29 +604,50 @@ impl SpaceHostRuntime {
             .unwrap_or_default();
 
         if let Some(clock) = sim_clock {
-            clock
+            let now = clock.now_utc();
+            let max_cap =
+                usize::try_from(self.config.limits.did_cache_max_capacity).unwrap_or(usize::MAX);
+            let mut root = clock
                 .simulation_counters()
                 .expect("deterministic clocks own simulation counters")
                 .space_did_cache
                 .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(self.authority_did().to_string())
-                .or_default()
-                .insert(
+                .unwrap_or_else(|e| e.into_inner());
+            let cache = root.entry(self.authority_did().to_string()).or_default();
+            if max_cap > 0 && !cache.contains_key(&bare_did) && cache.len() >= max_cap {
+                cache.retain(|_, entry| {
+                    (now - entry.fetched_at)
+                        .to_std()
+                        .is_ok_and(|age| age < SPACE_CACHE_TTL)
+                });
+                if cache.len() >= max_cap {
+                    if let Some(oldest_key) = cache
+                        .iter()
+                        .min_by(|(k1, v1), (k2, v2)| {
+                            v1.fetched_at.cmp(&v2.fetched_at).then_with(|| k1.cmp(k2))
+                        })
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.remove(&oldest_key);
+                    }
+                }
+            }
+            if max_cap > 0 {
+                cache.insert(
                     bare_did,
                     SimCachedDidEntry {
                         verifying_key: vk.clone(),
                         endpoint_url: ep.clone(),
-                        fetched_at: clock.now_utc(),
+                        fetched_at: now,
                     },
                 );
-        } else if let Ok(mut guard) = self.did_cache.write() {
-            guard.insert(
+            }
+        } else {
+            self.did_cache.insert(
                 bare_did,
                 CachedDidEntry {
                     verifying_key: vk.clone(),
                     endpoint_url: ep.clone(),
-                    fetched_at: Instant::now(),
                 },
             );
         }
@@ -488,6 +660,16 @@ impl SpaceHostRuntime {
         kid: &str,
         force_refresh: bool,
     ) -> Result<SpaceVerifyingKey, SpaceError> {
+        if client_id_url.len() > MAX_CACHE_CLIENT_ID_LEN {
+            return Err(SpaceError::Unauthorized(
+                "client_id exceeds maximum allowed length".into(),
+            ));
+        }
+        if kid.len() > MAX_CACHE_KID_LEN {
+            return Err(SpaceError::Unauthorized(
+                "client attestation kid exceeds maximum allowed length".into(),
+            ));
+        }
         let cache_key = format!("{client_id_url}#{kid}");
 
         #[cfg(any(test, feature = "test-support"))]
@@ -500,17 +682,10 @@ impl SpaceHostRuntime {
             return Ok(vk);
         }
 
-        if !force_refresh {
-            if let Some((vk, fetched_at)) = self
-                .client_key_cache
-                .read()
-                .ok()
-                .and_then(|m| m.get(&cache_key).cloned())
-            {
-                if fetched_at.elapsed() < Duration::from_secs(300) {
-                    return Ok(vk);
-                }
-            }
+        if force_refresh {
+            self.client_key_cache.invalidate(&cache_key);
+        } else if let Some(vk) = self.client_key_cache.get(&cache_key) {
+            return Ok(vk);
         }
 
         let allow_loopback = revocation_fanout::allow_loopback_space_endpoint(client_id_url);
@@ -580,9 +755,7 @@ impl SpaceHostRuntime {
         };
 
         let vk = extract_client_jwk_verifying_key(&keys_val, kid)?;
-        if let Ok(mut guard) = self.client_key_cache.write() {
-            guard.insert(cache_key, (vk.clone(), Instant::now()));
-        }
+        self.client_key_cache.insert(cache_key, vk.clone());
         Ok(vk)
     }
 
@@ -1011,6 +1184,164 @@ mod tests {
         let (first, second) = tokio::join!(spawn_run(5), spawn_run(7));
         first.unwrap();
         second.unwrap();
-        assert!(runtime.did_cache.read().unwrap().is_empty());
+        runtime.did_cache.run_pending_tasks();
+        assert_eq!(runtime.did_cache.entry_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn did_and_client_key_caches_evict_above_max_capacity() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1/unused_space_cache_bounds_test")
+            .unwrap();
+        let limits = SpaceHostLimits {
+            did_cache_max_capacity: 8,
+            client_key_cache_max_capacity: 6,
+            ..SpaceHostLimits::default()
+        };
+        let runtime = SpaceHostRuntime::new(
+            pool,
+            SpaceHostConfig::new(
+                "did:web:authority.example".to_string(),
+                P256SigningKey::from_slice(&[9; 32]).unwrap(),
+            )
+            .with_limits(limits),
+        );
+        let vk = runtime.authority_verifying_key();
+
+        for i in 0..64 {
+            runtime.did_cache.insert(
+                format!("did:web:flood-{i}.example"),
+                CachedDidEntry {
+                    verifying_key: vk.clone(),
+                    endpoint_url: format!("https://flood-{i}.example"),
+                },
+            );
+        }
+        runtime.did_cache.run_pending_tasks();
+        assert!(
+            runtime.did_cache.entry_count() <= limits.did_cache_max_capacity,
+            "did_cache entry_count {} exceeded cap {}",
+            runtime.did_cache.entry_count(),
+            limits.did_cache_max_capacity
+        );
+
+        for i in 0..48 {
+            runtime.client_key_cache.insert(
+                format!("https://client-{i}.example/metadata.json#kid-{i}"),
+                vk.clone(),
+            );
+        }
+        runtime.client_key_cache.run_pending_tasks();
+        assert!(
+            runtime.client_key_cache.entry_count() <= limits.client_key_cache_max_capacity,
+            "client_key_cache entry_count {} exceeded cap {}",
+            runtime.client_key_cache.entry_count(),
+            limits.client_key_cache_max_capacity
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_cache_keys_are_rejected_before_insertion() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1/unused_space_oversized_key_test")
+            .unwrap();
+        let runtime = SpaceHostRuntime::new(
+            pool,
+            SpaceHostConfig::new(
+                "did:web:authority.example".to_string(),
+                P256SigningKey::from_slice(&[11; 32]).unwrap(),
+            ),
+        );
+
+        let long_did = format!("did:web:{}.example", "a".repeat(MAX_CACHE_DID_LEN));
+        let did_err = runtime
+            .resolve_did_entry(&long_did, false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(did_err, SpaceError::InvalidDid(_)),
+            "expected InvalidDid, got {did_err:?}"
+        );
+
+        let long_client_id = format!(
+            "https://{}.example/client-metadata.json",
+            "b".repeat(MAX_CACHE_CLIENT_ID_LEN)
+        );
+        let client_err = runtime
+            .resolve_client_attestation_key(&long_client_id, "kid-1", false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(client_err, SpaceError::Unauthorized(_)),
+            "expected Unauthorized for long client_id, got {client_err:?}"
+        );
+
+        let long_kid = "k".repeat(MAX_CACHE_KID_LEN + 1);
+        let kid_err = runtime
+            .resolve_client_attestation_key(
+                "https://client.example/client-metadata.json",
+                &long_kid,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(kid_err, SpaceError::Unauthorized(_)),
+            "expected Unauthorized for long kid, got {kid_err:?}"
+        );
+
+        runtime.did_cache.run_pending_tasks();
+        runtime.client_key_cache.run_pending_tasks();
+        assert_eq!(runtime.did_cache.entry_count(), 0);
+        assert_eq!(runtime.client_key_cache.entry_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn force_refresh_invalidates_cached_did_and_client_keys() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1/unused_space_refresh_test")
+            .unwrap();
+        let runtime = SpaceHostRuntime::new(
+            pool,
+            SpaceHostConfig::new(
+                "did:web:authority.example".to_string(),
+                P256SigningKey::from_slice(&[13; 32]).unwrap(),
+            ),
+        );
+        let vk = runtime.authority_verifying_key();
+
+        let invalid_did = "did:unknown:stale-entry";
+        runtime.did_cache.insert(
+            invalid_did.to_string(),
+            CachedDidEntry {
+                verifying_key: vk.clone(),
+                endpoint_url: "https://stale.example".to_string(),
+            },
+        );
+        let (_, ep, _) = runtime.resolve_did_entry(invalid_did, false).await.unwrap();
+        assert_eq!(ep, "https://stale.example");
+
+        let refresh_err = runtime
+            .resolve_did_entry(invalid_did, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(refresh_err, SpaceError::InvalidDid(_)));
+        assert!(runtime.did_cache.get(invalid_did).is_none());
+
+        let invalid_client_id = "not-a-valid-https-url";
+        let kid = "kid-stale";
+        let cache_key = format!("{invalid_client_id}#{kid}");
+        runtime.client_key_cache.insert(cache_key.clone(), vk);
+        assert!(runtime
+            .resolve_client_attestation_key(invalid_client_id, kid, false)
+            .await
+            .is_ok());
+
+        let client_refresh_err = runtime
+            .resolve_client_attestation_key(invalid_client_id, kid, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(client_refresh_err, SpaceError::Unauthorized(_)));
+        assert!(runtime.client_key_cache.get(&cache_key).is_none());
     }
 }
