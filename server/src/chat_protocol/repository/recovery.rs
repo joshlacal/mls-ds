@@ -400,6 +400,7 @@ pub(crate) fn classify_locked_recovery(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cancellation_actor_matches_requester(
     actor_did: &str,
     actor_device_id: Uuid,
@@ -1738,12 +1739,14 @@ pub(crate) struct RecoveryClassifiedTerminalOutcome {
     error: RecoveryClientTerminalError,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RecoveryCancellationRead {
     Execute(RecoveryCancellationAuthority),
     DueForExpiry(RecoveryCancellationDueForExpiry),
     Classified(RecoveryCancellationRetained),
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RecoveryFulfillmentRead {
     Execute(RecoveryFulfillmentAuthority),
     DueForExpiry(RecoveryFulfillmentDueForExpiry),
@@ -1755,6 +1758,7 @@ pub(crate) struct RecoverySchedulerRetainedTerminal {
     _classification: RecoveryTerminalClassification,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RecoverySchedulerExpiryRead {
     Authority(RecoverySchedulerExpiryAuthority),
     Retained(RecoverySchedulerRetainedTerminal),
@@ -1960,9 +1964,7 @@ impl RecoveryReplayPostStateProof {
             || !matches!(expected_status, 200 | 400)
             || expected_response_sha256 == [0; 32]
             || durable_graph_digests.is_empty()
-            || durable_graph_digests
-                .iter()
-                .any(|digest| *digest == [0; 32])
+            || durable_graph_digests.contains(&[0; 32])
         {
             return Err(RecoveryRepositoryError::AuthorityBindingMismatch);
         }
@@ -2468,6 +2470,7 @@ pub(crate) struct PreparedRecoveryMutation {
     completion: RecoveryCompletion,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum RecoveryGraphPrewriteOrigin {
     Client {
         witness: RecoveryPreludePrewriteWitness,
@@ -7564,7 +7567,7 @@ async fn validate_client_context(
     context: &RecoveryAuthorityContext,
 ) -> Result<(), RecoveryRepositoryError> {
     let transaction_id = live_transaction_id(transaction).await?;
-    if transaction_id != &*context.transaction_id
+    if transaction_id != *context.transaction_id
         || !context
             .aggregate_cross_binding
             .validates(&context.aggregate, &context.head)
@@ -8170,7 +8173,7 @@ fn bytes32(value: &[u8]) -> Result<[u8; 32], RecoveryRepositoryError> {
 }
 
 fn whole_millis(value: DateTime<Utc>) -> bool {
-    value.timestamp_millis() >= 0 && value.timestamp_subsec_nanos() % 1_000_000 == 0
+    value.timestamp_millis() >= 0 && value.timestamp_subsec_nanos().is_multiple_of(1_000_000)
 }
 
 fn safe_nonnegative(value: i64) -> bool {

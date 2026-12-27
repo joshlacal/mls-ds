@@ -49,6 +49,7 @@ pub(crate) enum PreludeError {
     #[error("a required device key row is missing")]
     MissingDeviceKey,
     #[error("the locked actor no longer matches request authority")]
+    #[allow(dead_code)]
     AuthorityBindingMismatch,
     #[error("operation ID is already bound to different immutable material")]
     OperationIdConflict,
@@ -555,26 +556,31 @@ pub(crate) fn endpoint_has_operation_claim(endpoint: &str) -> bool {
     )
 }
 
+#[allow(dead_code)]
 pub(crate) enum OperationArbitration {
     Replay(ReplayCandidate),
     First(OperationReservationGuard),
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PreparedEnrollmentOperation {
     First(PreparedEnrollmentBootstrapPrelude),
     Replay(CompletedIdempotentResponse),
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PreparedReplenishmentOperation {
     First(PreparedReplenishmentPrelude),
     Replay(CompletedIdempotentResponse),
 }
 
+#[allow(clippy::large_enum_variant, dead_code)]
 pub(crate) enum PreparedBlobOperation {
     First(PreparedBlobPrelude),
     Replay(CompletedIdempotentResponse),
 }
 
+#[allow(dead_code)]
 pub(crate) struct PreparedBlobPrelude {
     authority: VerifiedChatDeviceRequest,
     business: PreparedBusinessPrelude,
@@ -609,6 +615,7 @@ pub(crate) struct OperationReplayGuard {
     binding: OperationClaimBinding,
 }
 
+#[allow(dead_code)]
 pub(crate) struct ReplayCandidate {
     transaction_id: String,
     binding: OperationClaimBinding,
@@ -733,7 +740,6 @@ impl LockedSignedOperationReplayAuthority {
 /// replay. Every payload has a private constructor in the endpoint repository;
 /// sibling modules cannot implement an open proof contract or synthesize one
 /// from loose request facts.
-
 pub(in crate::chat_protocol::repository) enum SignedOperationReplayPostStateProof {
     ResetRequest(reset::ResetReplayPostStateProof),
     ResetActivation(reset::ResetReplayPostStateProof),
@@ -1089,6 +1095,7 @@ impl PreparedTypingOperation {
     }
 }
 
+#[allow(dead_code)]
 impl PreparedChatOperation {
     pub(crate) fn authority(&self) -> &VerifiedChatDeviceRequest {
         &self.authority
@@ -1109,6 +1116,7 @@ impl PreparedChatOperation {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PreparedChatAdmission {
     First(PreparedChatOperation),
     Replay(CompletedIdempotentResponse),
@@ -1224,6 +1232,7 @@ impl EnrollmentBootstrapEffectAuthority<'_> {
     pub(crate) fn trusted_instant(&self) -> DateTime<Utc> {
         self.scope.trusted_instant()
     }
+    #[allow(dead_code)]
     pub(crate) fn current_jkt(&self) -> Option<&str> {
         self.authority.dpop_jkt().map(|k| k.as_str())
     }
@@ -1499,6 +1508,7 @@ pub(in crate::chat_protocol::repository) enum RecoveryPreludePersistenceMode {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub(in crate::chat_protocol::repository) enum RecoveryPreludeClientExpiryError {
     CancellationConflict,
     RecoveryNotFound,
@@ -2362,6 +2372,7 @@ impl PreparedBusinessPrelude {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) async fn arbitrate_operation(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
@@ -2718,6 +2729,7 @@ pub(crate) async fn prepare_typing_admission(
     })
 }
 
+#[allow(dead_code)]
 pub(crate) async fn prepare_blob_operation(
     transaction: &mut Transaction<'_, Postgres>,
     admission: auth::SignedOperationAdmission,
@@ -2757,6 +2769,7 @@ pub(crate) async fn prepare_blob_operation(
     }
 }
 
+#[allow(dead_code)]
 impl PreparedBlobPrelude {
     pub(crate) fn authority(&self) -> &VerifiedChatDeviceRequest {
         &self.authority
@@ -3094,6 +3107,7 @@ pub(crate) async fn prepare_identity_scope_prelude(
     })
 }
 
+#[allow(dead_code)]
 pub(crate) async fn validate_replay(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
@@ -3390,6 +3404,7 @@ async fn validate_bootstrap_completion(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bootstrap_completion_digest(
     transaction_id: &str,
     binding: &OperationClaimBinding,

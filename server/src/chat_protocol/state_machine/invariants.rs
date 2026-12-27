@@ -398,12 +398,11 @@ pub(in crate::chat_protocol::state_machine) fn require_commit_manifest(
                 .ok_or(StateMachineError::InvalidWelcomeMapping)?;
             let c_pc = manifest.participant_changes.is_empty();
             let c_adds_len = adds.len() == 1;
-            let c_adds_tgt = adds.get(0).map(|a| a.0 == target).unwrap_or(false);
-            let c_adds_req = adds
-                .get(0)
+            let c_adds_tgt = adds.first().map(|a| a.0 == target).unwrap_or(false);
+            let c_adds_req = adds.first()
                 .map(|a| a.1 == recovery_request_id)
                 .unwrap_or(false);
-            let c_adds_kp = adds.get(0).map(|a| a.2 == key_package_ref).unwrap_or(false);
+            let c_adds_kp = adds.first().map(|a| a.2 == key_package_ref).unwrap_or(false);
             let c_m_req = manifest.leaf_recovery_request_id.as_ref() == Some(recovery_request_id);
             let c_w_id = &signed_welcome.welcome_id == welcome_id;
             let c_w_rcp = &signed_welcome.recipient == target;

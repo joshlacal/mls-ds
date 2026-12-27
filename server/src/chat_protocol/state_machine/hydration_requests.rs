@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 use super::*;
 
+#[allow(dead_code)]
 impl ConversationState {
     pub(crate) fn kind(&self) -> ConversationKind {
         self.kind

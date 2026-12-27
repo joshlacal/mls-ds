@@ -138,7 +138,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_device_revo
 
     // 5. No control entry (internal op) -> no entry recipients; only events.
     let event_positions =
-        write_events_with_cursor(transaction, ctx, event_cursor.as_deref_mut(), None).await?;
+        write_events_with_cursor(transaction, ctx, event_cursor, None).await?;
 
     Ok(AppliedTransition {
         // No control entry / seq was allocated; echo the unchanged counter.

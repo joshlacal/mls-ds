@@ -10,7 +10,7 @@ use super::resolver::{
     get_or_build_pinned_client, resolve_and_pin_destination, validate_endpoint_url,
 };
 use crate::util::outbound_body::{
-    collect_bounded, decode_json_bounded, summarize_error_body, OutboundBodyError,
+    collect_bounded, decode_json_bounded, OutboundBodyError,
     ResponseBodyBudget, SanitizedErrorSummary, ERROR_RESPONSE_MAX_BYTES,
     ORDINARY_DS_CONTROL_MAX_BYTES,
 };
@@ -21,6 +21,7 @@ use super::resolver::ValidatedRemoteDestination;
 
 /// HTTP client for outbound DS-to-DS calls.
 pub struct OutboundClient {
+    #[allow(dead_code)]
     http: Client,
     connect_timeout: Duration,
     request_timeout: Duration,

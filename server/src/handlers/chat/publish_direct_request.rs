@@ -20,7 +20,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::Engine;
-use sha2::{Digest, Sha256};
+use sha2::Digest;
 use std::sync::Arc;
 
 pub(super) async fn handle(

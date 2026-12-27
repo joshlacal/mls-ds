@@ -107,10 +107,12 @@ pub(crate) struct RevocationPackageCasBinding {
     pub(in crate::chat_protocol::state_machine) locked_row_digest: [u8; 32],
 }
 
+#[allow(dead_code)]
 impl RevocationPackageCasBinding {
     pub(crate) fn transaction_id(&self) -> &str {
         &self.transaction_id
     }
+    #[allow(dead_code)]
     pub(crate) fn target(&self) -> &DeviceIdentity {
         &self.target
     }
@@ -216,7 +218,9 @@ pub(crate) struct InvitationQuotaRecipientCasFact {
     pub(in crate::chat_protocol::state_machine) recipient_limit: u64,
 }
 
+#[allow(dead_code)]
 impl InvitationQuotaRecipientCasFact {
+    #[allow(dead_code)]
     pub(crate) fn recipient(&self) -> &PrincipalId {
         &self.recipient
     }
@@ -254,10 +258,12 @@ pub(crate) struct InvitationQuotaCasBinding {
     pub(in crate::chat_protocol::state_machine) locked_row_digest: [u8; 32],
 }
 
+#[allow(dead_code)]
 impl InvitationQuotaCasBinding {
     pub(crate) fn transaction_id(&self) -> &str {
         &self.transaction_id
     }
+    #[allow(dead_code)]
     pub(crate) fn inviter(&self) -> &PrincipalId {
         &self.inviter
     }
@@ -509,6 +515,7 @@ impl WelcomeExpiryAuthority {
     }
 }
 
+#[allow(dead_code)]
 impl RevocationTargetCasBinding {
     pub(crate) fn transaction_id(&self) -> &str {
         &self.transaction_id
@@ -568,10 +575,12 @@ impl RevocationTargetCasBinding {
     }
 }
 
+#[allow(dead_code)]
 impl RecoveryPackageCasBinding {
     pub(crate) fn transaction_id(&self) -> &str {
         &self.transaction_id
     }
+    #[allow(dead_code)]
     pub(crate) fn conversation_id(&self) -> &[u8; 16] {
         &self.conversation_id
     }
@@ -641,6 +650,7 @@ pub(crate) struct StateChange<T> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PlanAuthority {
     Transition(TransitionEvidence),
     Request(RequestEvidence),
@@ -710,6 +720,7 @@ impl<T> StateChange<T> {
         self.after.as_ref()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn into_parts(self) -> (Option<T>, Option<T>) {
         (self.before, self.after)
     }
@@ -733,6 +744,7 @@ pub(crate) struct StateCounts {
 }
 
 impl StateCounts {
+    #[allow(dead_code)]
     pub(crate) fn participants(&self) -> usize {
         self.participants
     }

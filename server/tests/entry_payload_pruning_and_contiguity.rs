@@ -607,7 +607,7 @@ async fn delete_account_data_sequences_account_deleted_entry_in_active_conversat
 
     // Invoke deleteAccountData for sender_did via labyrinth retention repo
     let deleted_seqs =
-        catbird_server::labyrinth::repo::retention::delete_account_data_with_conversations(
+        catbird_server::account_erasure::delete_account_data_with_conversations(
             &pool,
             &fixture.sender_did,
             Utc::now(),

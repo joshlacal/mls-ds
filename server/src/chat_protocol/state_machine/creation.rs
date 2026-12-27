@@ -319,6 +319,7 @@ impl LeafRecord {
         &self.device
     }
 
+    #[allow(dead_code)]
     pub(crate) fn leaf_index(&self) -> u32 {
         self.leaf_index
     }
@@ -359,6 +360,7 @@ pub(crate) struct AuthenticatedEntryEvidence {
     pub(in crate::chat_protocol::state_machine) transcript_bytes: Vec<u8>,
 }
 
+#[allow(dead_code)]
 impl AuthenticatedEntryEvidence {
     pub(crate) fn kind(&self) -> SignedMutationKind {
         self.kind
@@ -635,6 +637,7 @@ pub(crate) struct MetadataAvatarDescriptorBinding {
     pub(in crate::chat_protocol::state_machine) digest: [u8; 32],
 }
 
+#[allow(dead_code)]
 impl MetadataAvatarDescriptorBinding {
     pub(crate) fn blob_id(&self) -> &[u8; 16] {
         &self.blob_id

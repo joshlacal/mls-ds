@@ -28,7 +28,7 @@ use crate::chat_protocol::{
         CanonicalControlServerFields, CanonicalValueRef, ClosedObjectRef, ControlEntryKind,
         SignedMutationKind, VerifiedMutationProjection, VerifiedSignedMutation,
     },
-    validation::{CanonicalTimestamp, CanonicalUuidV4, TrustedRequestInstant},
+    validation::{CanonicalUuidV4, TrustedRequestInstant},
 };
 use crate::federation::receipt::{I13ControlReceiptInput, I13ReceiptSigner};
 
@@ -71,6 +71,7 @@ pub(crate) enum SubmitTransitionFacadeError {
     InvalidCanonicalMaterial,
     CandidateScopeDrift,
     Prelude(PreludeError),
+    #[allow(dead_code)]
     Primitive(AuthPrimitiveError),
     StateMachine(StateMachineError),
     Conversation(ConversationStateHydrationError),
@@ -78,9 +79,11 @@ pub(crate) enum SubmitTransitionFacadeError {
     InvitationQuota(InvitationQuotaHydrationError),
     Relationship(RelationshipRepositoryError),
     ExecutionContext(ExecutionContextHydrationError),
+    #[allow(dead_code)]
     Executor(ExecutorError),
     Database(sqlx::Error),
     Federation(crate::federation::FederationError),
+    #[allow(dead_code)]
     Delivery(super::delivery::DeliveryRepositoryError),
 }
 
@@ -266,6 +269,7 @@ fn bind_bytes(digest: &mut Sha256, bytes: &[u8]) {
 pub(crate) struct SubmitTransitionTransactionOutcome {
     status: i32,
     response_bytes: Box<[u8]>,
+    #[allow(dead_code)]
     event_position: Option<i64>,
 }
 
@@ -278,6 +282,7 @@ impl SubmitTransitionTransactionOutcome {
         &self.response_bytes
     }
 
+    #[allow(dead_code)]
     pub(crate) fn event_position(&self) -> Option<i64> {
         self.event_position
     }
@@ -307,6 +312,7 @@ pub(crate) struct ParsedSubmitTransition {
 }
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RemoteCommitPreflightOutcome {
     Disabled,
     NotRemoteOrDeferred,
@@ -354,6 +360,7 @@ pub(crate) async fn preflight_remote_commit(
     }
 
     let conversation_id = Uuid::from_bytes(*parsed.prior.conversation_id());
+    #[allow(clippy::type_complexity)]
     let convo_row: Option<(bool, Option<String>, i64, i64, i64, i64, bool)> = sqlx::query_as(
         "SELECT c.is_remote, c.sequencer_ds, c.sequencer_term, c.next_entry_seq, \
                 c.current_generation, c.current_state_version, \
@@ -533,7 +540,7 @@ async fn execute_first_submit_transition<T: PublicTransport>(
     // deterministic instant; the envelope carries it as receivedAt and the
     // sequencer consumes it as its trusted instant. Non-remote conversations
     // keep the captured admission instant.
-    let is_remote = convo_row.as_ref().map_or(false, |(r, _, _)| *r);
+    let is_remote = convo_row.as_ref().is_some_and(|(r, _, _)| *r);
     let effective_instant = if is_remote {
         TrustedRequestInstant::from_canonical(mutation.signed_at().clone())
     } else {
@@ -735,7 +742,7 @@ async fn execute_first_submit_transition<T: PublicTransport>(
             return Err(SubmitTransitionFacadeError::InvalidCanonicalMaterial);
         }
         crate::federation::queue::store_federation_receipt_conn(
-            &mut **transaction,
+            transaction,
             &verified.output.receipt,
             &verified.federation_response_bytes,
         )
@@ -1234,6 +1241,7 @@ fn canonical_new_pending_welcomes(
             .then_with(|| left.key_package_ref().cmp(right.key_package_ref()))
             .then_with(|| left.welcome_id().cmp(right.welcome_id()))
     });
+    #[allow(clippy::type_complexity)]
     let mut prior_key: Option<(Vec<u8>, [u8; 16], [u8; 32], [u8; 16])> = None;
     let mut result = Vec::with_capacity(welcomes.len());
     for welcome in welcomes {
@@ -1695,7 +1703,7 @@ fn replay_successor_coordinate(
         || row.snapshot_sha256.len() != 32
         || row.tree_summary_sha256.len() != 32
         || !(1..=100).contains(&row.leaf_count)
-        || row.created_at.timestamp_subsec_nanos() % 1_000_000 != 0
+        || !row.created_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
     {
         return Err(SubmitTransitionFacadeError::InvalidCanonicalMaterial);
     }

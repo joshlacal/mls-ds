@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Row, Transaction};
 use std::sync::Arc;
-use tracing::{debug, error, info, warn};
+use tracing::warn;
 use uuid::Uuid;
 
 /// Deterministic pair coordinator calculation.
@@ -179,6 +179,7 @@ pub async fn load_pinned_generation_pair_routing<'e>(
     conversation_id: Uuid,
     generation: Option<i64>,
 ) -> Result<Option<(String, String, PinnedPairRouting)>, FederationError> {
+    #[allow(clippy::type_complexity)]
     let row: Option<(
         Option<String>,
         Option<String>,
@@ -1680,6 +1681,7 @@ pub async fn local_reserve_recipient_bootstrap(
     )
     .await?
     {
+        #[allow(clippy::collapsible_match)]
         if let PairFenceConflict::ForeignCoordinator {
             coordinator_did, ..
         } = conflict
@@ -1701,6 +1703,7 @@ pub async fn local_reserve_recipient_bootstrap(
     .await
     .map_err(|e| FederationError::Storage(e.to_string()))?;
     // C33-LEASE-003: Immutable exact request identity and digest check on replay
+    #[allow(clippy::type_complexity)]
     let existing_lease_meta: Option<(String, String, Option<Uuid>, Option<Vec<u8>>)> =
         sqlx::query_as(
             "SELECT coordinator_did, sender_did, sender_device_id, prepare_digest \
@@ -2062,7 +2065,7 @@ pub async fn local_reserve_recipient_bootstrap(
         .bind(&key_package_ref)
         .bind(owner_device_id)
         .bind(sender_device_id_opt)
-        .bind(&sender_signing_key_bytes)
+        .bind(sender_signing_key_bytes)
         .bind(&prepare_digest_bytes)
         .bind(now)
         .bind(lease_expires_at)
@@ -2425,6 +2428,7 @@ pub async fn ingest_remote_direct_request_delivery(
         None => {
             // Finding C33-AUTH-002: If actor rotated their device key after commit,
             // query the PDS-verified sender signing key retained in the remote lease
+            #[allow(clippy::type_complexity)]
             let lease_key_row: Option<(Vec<u8>, Option<Uuid>, Option<Vec<u8>>)> = sqlx::query_as(
                 "SELECT sender_signing_key, sender_device_id, prepare_digest \
                  FROM chat.direct_request_remote_leases \
@@ -3277,6 +3281,7 @@ pub async fn ingest_remote_message_entry(
     }
     let mut before = seq;
     let predecessor_prior = loop {
+        #[allow(clippy::type_complexity)]
         let stored: Option<(i64, Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
             "SELECT s.seq, COALESCE(t.entry_bytes, e.accepted_payload_bytes), \
                     (to_jsonb(t)->>'application_metadata_bytes')::bytea \
@@ -4052,7 +4057,7 @@ pub async fn coordinator_publish_direct_request(
 
     let (entry_val, opening_pruned) =
         crate::chat_protocol::repository::direct_request_opening::coordinator_opening_response(
-            &mut *tx, request_id,
+            &mut tx, request_id,
         )
         .await
         .map_err(|e| FederationError::Storage(e.to_string()))?
@@ -4677,6 +4682,7 @@ pub async fn coordinator_handle_message(
     let peer_home = resolved_peer_home
         .as_ref()
         .filter(|home| deliver_to_peer && canonical_did(&home.did) != canonical_did(&self_did));
+    #[allow(clippy::type_complexity)]
     let existing_send: Option<(String, Option<i64>, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
         "SELECT status, accepted_entry_seq, request_digest, outcome_bytes \
          FROM chat.message_sends \
@@ -5226,6 +5232,7 @@ pub async fn coordinator_get_outcome(
         Some((a, r)) => (a, r),
         None => {
             // Coordinator pre-commit crash or cancelled intent: check durable reservation intent
+            #[allow(clippy::type_complexity)]
             let intent: Option<(String, Option<Uuid>, String, String, String, DateTime<Utc>)> = sqlx::query_as(
                 "SELECT actor_did, actor_device_id, recipient_did, recipient_ds_did, status, created_at \
                  FROM chat.direct_request_reservation_intents \

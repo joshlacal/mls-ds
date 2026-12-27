@@ -67,7 +67,7 @@ async fn deletion_cut(
             if marker.key_proof.is_none() || marker.revocation_proof.is_none() {
                 return Err(Failure::NotEntitled);
             }
-            let proof: crate::labyrinth::auth::WriteBodyWire =
+            let proof: crate::account_erasure::WriteBodyWire =
                 serde_json::from_slice(&wire.write_body.0).map_err(|_| Failure::NotEntitled)?;
             if !crate::federation::receipt::is_delete_account_data_nsid(&proof.endpoint_nsid)
                 || Uuid::parse_str(&proof.actor_device_id).map_err(|_| Failure::NotEntitled)?
@@ -254,6 +254,7 @@ impl Page {
             return Err(Failure::NotEntitled);
         }
         let seqs: Vec<_> = self.allowed.iter().map(|g| g.seq).collect();
+        #[allow(clippy::type_complexity)]
         let rows:Vec<(i64,Uuid,Vec<u8>,Option<Vec<u8>>)>=sqlx::query_as(
             "SELECT seq,entry_id,entry_bytes,pruned_entry_bytes FROM chat.direct_request_transport_entries \
              WHERE conversation_id=$1 AND seq=ANY($2) ORDER BY seq"
@@ -323,7 +324,7 @@ mod tests {
     use crate::federation::{
         receipt::I13ReceiptSigner, space_read_relay::test_car_builder::deletion_evidence,
     };
-    use crate::labyrinth::repo::retention::sequence_account_deleted_entry;
+    use crate::account_erasure::sequence_account_deleted_entry;
 
     #[tokio::test]
     async fn surviving_device_pages_only_its_erasure_controls_and_new_signed_entries() {

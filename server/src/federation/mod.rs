@@ -29,11 +29,7 @@ pub use bootstrap::{
     RemotePrefixBootstrapError, RemotePrefixBootstrapSelector, VerifiedRemotePrefixAdmission,
 };
 #[cfg(not(any(test, feature = "test-support", feature = "sim")))]
-pub(crate) use bootstrap::{
-    bootstrap_remote_mailbox_from_selector, compute_bootstrap_advisory_lock_key,
-    fetch_remote_prefix_admission, QuarantineReason, RemotePrefixApplyOutcome,
-    RemotePrefixBootstrapError, RemotePrefixBootstrapSelector, VerifiedRemotePrefixAdmission,
-};
+pub(crate) use bootstrap::RemotePrefixApplyOutcome;
 pub use canonical_relay::*;
 pub use commit_submitter::*;
 pub use declaration_client::{DeviceRecord, DeviceRecordClient, DeviceRecordValue, MLSChatPolicy};
@@ -68,6 +64,7 @@ impl FederationMode {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "off" | "disabled" => Self::Off,

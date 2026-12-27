@@ -123,6 +123,7 @@ pub(crate) fn signed_request_bytes(
     Ok(envelope.signed_request.get().as_bytes().to_vec())
 }
 
+#[allow(dead_code)]
 pub(crate) fn actor_device_id_from_query(
     query: Option<&str>,
     endpoint: ChatEndpoint,

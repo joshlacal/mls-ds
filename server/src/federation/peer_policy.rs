@@ -12,6 +12,7 @@ pub enum PeerStatus {
 }
 
 impl PeerStatus {
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(status: &str) -> Option<Self> {
         match status {
             "pending" => Some(Self::Pending),
@@ -41,6 +42,7 @@ pub enum RiskTier {
 }
 
 impl RiskTier {
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "low" => Some(Self::Low),

@@ -60,13 +60,16 @@ pub(crate) enum ExecutorError {
     /// The plan carried a non-empty effect family this executor does not yet
     /// persist. Emitted as a HARD error rather than silently dropped, so a
     /// future planner change cannot lose writes. Carries the family name.
+    #[allow(dead_code)]
     UnsupportedEffect(&'static str),
     /// The plan was internally inconsistent for the executor's contract
     /// (e.g. a creation plan without a head CAS binding or without the
     /// required metadata snapshot). Never a silent skip.
+    #[allow(dead_code)]
     InconsistentPlan(&'static str),
     /// An `ExecutionContext` input required for a row was absent (e.g. no
     /// leaf-auth-generation for an opened leaf).
+    #[allow(dead_code)]
     MissingContext(&'static str),
     /// A protocol integer or timestamp fell outside the safe `i64` range.
     /// The repository plan omitted the routing authority for a participant.
@@ -84,10 +87,12 @@ pub(crate) enum ExecutorError {
     /// The operation failed and its savepoint rollback also failed. The
     /// caller must treat the outer transaction as fatal.
     SavepointRollback {
+        #[allow(dead_code)]
         operation: Box<ExecutorError>,
         rollback: sqlx::Error,
     },
     /// Symbolic revocation event schedule or predecessor-chain drift.
+    #[allow(dead_code)]
     EventChain(EventChainCursorError),
     /// Execution context hydration encountered a database error.
     HydrationDatabase(sqlx::Error),

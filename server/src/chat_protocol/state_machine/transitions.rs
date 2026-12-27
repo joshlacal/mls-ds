@@ -93,6 +93,7 @@ impl DeviceRevocationEvidence {
     }
 }
 
+#[allow(dead_code)]
 impl RequestEvidence {
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
@@ -390,6 +391,7 @@ pub(in crate::chat_protocol) struct PlannedRecoveryMutation {
 }
 
 impl PlannedRecoveryMutation {
+    #[allow(clippy::type_complexity)]
     pub(in crate::chat_protocol) fn into_parts(
         self,
     ) -> (

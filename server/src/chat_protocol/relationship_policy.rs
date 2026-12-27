@@ -25,8 +25,9 @@ use url::Url;
 use uuid::Uuid;
 
 use self::outbound_body::{collect_bounded, ResponseBodyBudget};
-use super::validation::TrustedRequestInstant;
 
+#[cfg(test)]
+use super::validation::TrustedRequestInstant;
 use super::repository::relationship::RelationshipAuthorityStartupGuard;
 
 pub(crate) use super::repository::core::AllocatedProjectionRevisionGuard;
@@ -90,6 +91,7 @@ pub struct PlannerCapacityProof {
     max_traffic_graph_calls: usize,
 }
 
+#[allow(dead_code)]
 impl PlannerCapacityProof {
     pub fn roster_sizes_verified(&self) -> usize {
         self.roster_sizes_verified
@@ -167,9 +169,11 @@ pub struct RelationshipPolicyConfig {
     admission_source_capacity: usize,
     traffic_graph_capacity: usize,
     fingerprint: [u8; 32],
+    #[allow(dead_code)]
     readiness: RelationshipAuthorityReadiness,
 }
 
+#[allow(dead_code)]
 impl RelationshipPolicyConfig {
     fn validate_and_build(
         input: RelationshipPolicyConfigInput,
@@ -680,6 +684,7 @@ impl PublicResponse {
         Self { status, body }
     }
 
+    #[allow(dead_code)]
     pub fn json(status: u16, value: Value) -> Self {
         Self::new(
             status,
@@ -693,6 +698,7 @@ pub enum TransportError {
     InvalidRequest,
     UnsafeDestination,
     DnsCapacity,
+    #[allow(dead_code)]
     DnsRebinding,
     Redirect,
     Deadline,
@@ -920,6 +926,7 @@ pub struct PinnedDestination {
 }
 
 impl PinnedDestination {
+    #[allow(dead_code)]
     pub fn addresses(&self) -> &[SocketAddr] {
         &self.addresses
     }
@@ -1274,6 +1281,7 @@ struct ResolvedPdsService {
     origin: CanonicalOrigin,
 }
 
+#[allow(dead_code)]
 pub fn parse_did_document(
     expected_did: &str,
     bytes: &[u8],
@@ -1352,6 +1360,7 @@ pub struct DeclarationRecord {
     cid: Option<String>,
 }
 
+#[allow(dead_code)]
 impl DeclarationRecord {
     pub fn incoming(&self) -> IncomingPolicy {
         self.incoming
@@ -1835,6 +1844,7 @@ pub struct TrafficProjection {
     config_fingerprint: [u8; 32],
     source_identity: [u8; 32],
     projection_revision: u64,
+    #[allow(dead_code)]
     persistence_authority: ProjectionPersistenceAuthority,
     source_call_count: u64,
     started_at: DateTime<Utc>,
@@ -2078,6 +2088,7 @@ impl_sealed_projection_test_access!(
 #[cfg(test)]
 impl_sealed_projection_test_access!(SealedTrafficProjection, PersistedTrafficProjection);
 
+#[allow(dead_code)]
 impl ProjectionRefreshFailure {
     fn new(started_at: DateTime<Utc>, failure_count: usize) -> Self {
         Self {
@@ -2110,7 +2121,9 @@ impl ProjectionRefreshFailure {
     }
 }
 
+#[allow(dead_code)]
 impl RelationshipProjection {
+    #[allow(dead_code)]
     pub fn projection_id(&self) -> Uuid {
         self.projection_id
     }
@@ -2266,7 +2279,9 @@ impl RelationshipProjection {
     }
 }
 
+#[allow(dead_code)]
 impl TrafficProjection {
+    #[allow(dead_code)]
     pub fn projection_id(&self) -> Uuid {
         self.projection_id
     }
@@ -3126,6 +3141,7 @@ pub(crate) type ProductionRelationshipAuthority =
 /// Stops compiling a production build if another transport leaks out of its
 /// feature gate.
 #[cfg(not(any(test, feature = "test-support", feature = "sim")))]
+#[allow(dead_code)]
 fn production_relationship_transport_is_only_public(transport: &ProductionRelationshipTransport) {
     match transport {
         ProductionRelationshipTransport::Public(_) => {}
@@ -3516,6 +3532,10 @@ impl ProductionRelationshipAuthority {
     /// The offline allow-all authority a deterministic simulation clock runs
     /// against. Always `None` in production builds.
     pub(crate) fn for_deterministic_clock(
+        #[cfg_attr(
+            not(any(test, feature = "test-support", feature = "sim")),
+            allow(unused_variables)
+        )]
         clock: &dyn crate::sim_hooks::DsClock,
     ) -> Option<Result<Self, RelationshipPolicyConfigError>> {
         #[cfg(any(test, feature = "test-support", feature = "sim"))]
@@ -4020,6 +4040,7 @@ async fn collect_traffic_projection_with_kind<T: PublicTransport, C: ProjectionC
     Ok(projection)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn collect_graph_evidence<T: PublicTransport, C: ProjectionClock>(
     source: &RelationshipAuthority<T>,
     clock: &C,
@@ -4819,10 +4840,7 @@ fn block_projection_fence_valid_at<T: PublicTransport>(
                     .zip(&evidence.relationships)
                     .all(|(target, row)| row.actor == request.actor && row.target == *target)
         });
-    if !valid || kinds.len() > 1 || (!plan.requests.is_empty() && kinds.len() != 1) {
-        return false;
-    }
-    true
+    !(!valid || kinds.len() > 1 || (!plan.requests.is_empty() && kinds.len() != 1))
 }
 
 pub fn consume_traffic_projection<T: PublicTransport>(
@@ -4923,10 +4941,7 @@ fn traffic_projection_fence_valid_at<T: PublicTransport>(
                     .zip(&evidence.relationships)
                     .all(|(target, row)| row.actor == request.actor && row.target == *target)
         });
-    if !valid || (kinds.len() > 1) {
-        return false;
-    }
-    true
+    !(!valid || (kinds.len() > 1))
 }
 
 #[cfg(test)]

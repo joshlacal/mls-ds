@@ -242,6 +242,7 @@ pub async fn run_chat_expiry_sweeper(pool: DbPool, runtime: Arc<ChatRuntime>) {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) async fn run_sweep_cycle(
     pool: &DbPool,
     config: ChatExpirySweepConfig,

@@ -21,6 +21,7 @@ pub(crate) struct FederatedOperationAdmission {
     pub(in crate::chat_protocol::state_machine) durable_row_digest: [u8; 32],
 }
 
+#[allow(dead_code)]
 impl FederatedOperationAdmission {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn seal(
@@ -53,7 +54,7 @@ impl FederatedOperationAdmission {
         let mut digest = Sha256::new();
         digest.update(b"CATBIRD-CHAT-REPOSITORY-AUTHORITY-GUARD\0");
         digest.update(*conversation_id.as_bytes());
-        digest.update((actor_did.as_str().as_bytes().len() as u64).to_be_bytes());
+        digest.update((actor_did.as_str().len() as u64).to_be_bytes());
         digest.update(actor_did.as_str().as_bytes());
         digest.update(*actor_device_id.as_bytes());
         digest.update(key_id);
@@ -91,6 +92,7 @@ impl FederatedOperationAdmission {
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn delivery_id(&self) -> Uuid {
         self.delivery_id
     }
@@ -685,6 +687,7 @@ pub(in crate::chat_protocol::state_machine) fn uuid_from_test_byte(byte: u8) -> 
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub(in crate::chat_protocol::state_machine) enum WorkTerminalEvidence {
     Transition(TransitionEvidence),
     Request(RequestEvidence),
@@ -789,8 +792,7 @@ pub(in crate::chat_protocol::state_machine) fn validate_request_evidence(
         })
         || (evidence.authority.is_some()
             && if is_control {
-                durable_control_request_row_digest(evidence)
-                    .map_or(true, |digest| evidence.durable_row_digest != digest)
+                durable_control_request_row_digest(evidence) != Ok(evidence.durable_row_digest)
             } else {
                 evidence.durable_row_digest != durable_signed_request_evidence_digest(evidence)
             })

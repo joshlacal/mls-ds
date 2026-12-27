@@ -743,6 +743,7 @@ impl PlannedTransition {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum CreationDecision {
     Create(PlannedTransition),
     ExistingDirect {

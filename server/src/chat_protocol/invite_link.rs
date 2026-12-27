@@ -7,6 +7,8 @@
 //! cross-language golden test vectors (`chat-invite-link-v1/manifest.json`)
 //! identically to Rust/Swift/TypeScript clients.
 
+
+#[cfg(test)]
 use std::collections::BTreeMap;
 
 use aes_gcm::{

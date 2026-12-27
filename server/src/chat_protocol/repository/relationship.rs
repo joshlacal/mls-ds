@@ -199,6 +199,7 @@ pub(crate) struct LockedNoPendingAdmissionGuard {
     durable_read_set_digest: [u8; 32],
 }
 
+#[allow(dead_code)]
 impl LockedNoPendingAdmissionGuard {
     pub(crate) fn transaction_id(&self) -> &str {
         &self.transaction_id
@@ -318,6 +319,7 @@ impl TrustedRelationshipPersistenceInstant {
     }
 }
 
+#[allow(dead_code)]
 const TEST_AUTHENTICATED_ACTOR_DIGEST: [u8; 32] = [0x11; 32];
 impl TrustedRelationshipDecisionInstant {
     #[cfg(test)]
@@ -1417,6 +1419,7 @@ pub(crate) async fn observe_locked_relationship_decision(
 }
 
 /// Traffic equivalent of `observe_locked_relationship_decision`.
+#[allow(dead_code)]
 pub(crate) async fn observe_locked_traffic_decision(
     transaction: &mut Transaction<'_, Postgres>,
     locked_scope: LockedTrafficFallbackScope,
@@ -1733,6 +1736,7 @@ pub(crate) fn consume_locked_creation_projection<T: PublicTransport>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn consume_locked_pending_add_projection<T: PublicTransport>(
     projection: &RelationshipProjection,
     decision_guard: &LockedRelationshipDecisionGuard,
@@ -2318,8 +2322,8 @@ fn validate_snapshot_for_insert(
         || configuration_fingerprint != &fixed.fingerprint()
         || completed_at < started_at
         || completed_at - started_at > chrono::TimeDelta::seconds(30)
-        || started_at.timestamp_subsec_nanos() % 1_000 != 0
-        || completed_at.timestamp_subsec_nanos() % 1_000 != 0
+        || !started_at.timestamp_subsec_nanos().is_multiple_of(1_000)
+        || !completed_at.timestamp_subsec_nanos().is_multiple_of(1_000)
     {
         return Err(RelationshipRepositoryError::InvalidProjection);
     }

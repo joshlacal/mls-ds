@@ -17,8 +17,11 @@ use std::time::Duration;
 
 use crate::auth::{enforce_standard, resolve_authenticated_principal, AtProtoClaims};
 
+#[allow(dead_code)]
 const IDEMPOTENCY_KEY_HEADER: &str = "Idempotency-Key";
+#[allow(dead_code)]
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
+#[allow(dead_code)]
 const MAX_CACHEABLE_RESPONSE_BYTES: usize = 256 * 1024;
 
 #[derive(Clone)]
@@ -48,6 +51,7 @@ fn should_apply(endpoint: &str, method: &Method) -> bool {
     false
 }
 
+#[allow(dead_code)]
 fn extract_optional_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, StatusCode> {
     let Some(raw) = headers.get(IDEMPOTENCY_KEY_HEADER) else {
         return Ok(None);
@@ -61,6 +65,7 @@ fn extract_optional_idempotency_key(headers: &HeaderMap) -> Result<Option<String
     Ok(Some(key.to_string()))
 }
 
+#[allow(dead_code)]
 fn resolve_cache_principal(
     claims: &AtProtoClaims,
     endpoint_nsid: &str,
@@ -70,6 +75,7 @@ fn resolve_cache_principal(
     resolve_authenticated_principal(claims, trusted_gateway_dids)
 }
 
+#[allow(dead_code)]
 fn bounded_response_length(response: &Response) -> Option<usize> {
     let hinted_length = usize::try_from(response.body().size_hint().upper()?).ok()?;
     let declared_length = response

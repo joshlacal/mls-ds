@@ -9,8 +9,10 @@ use crate::chat_protocol::{
     transcript::{decode_canonical_signed_mutation, VerifiedMutationProjection},
     validation::{BareDid, CanonicalHttpMethod, CanonicalUuidV4, TrustedRequestInstant},
 };
+#[cfg(feature = "compat-servers")]
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
+#[cfg(feature = "compat-servers")]
 use sha2::Digest as _;
 use sqlx::{Postgres, Transaction};
 
@@ -20,8 +22,10 @@ pub(crate) use recovery_reads::{recovery_window_for_home, try_relay_recovery_ent
 
 const DIRECTORY_NSID: &str = "blue.catbird.mlsDS.resolveGroupDevices";
 const PACKAGE_NSID: &str = "blue.catbird.mlsDS.fetchKeyPackage";
+#[allow(dead_code)]
 const LABYRINTH_DIRECTORY_NSID: &str = "blue.catbird.mlsDS.getPartridgeDirectory";
 const GROUP_STATE_NSID: &str = "blue.catbird.mlsDS.getGroupConversationState";
+#[allow(dead_code)]
 const LABYRINTH_MEMBER_DEVICES_ENDPOINT: &str = "blue.catbird.partridge.getMemberDevices";
 const GROUP_WELCOMES_NSID: &str = "blue.catbird.mlsDS.getGroupPendingWelcomes";
 
@@ -60,7 +64,7 @@ struct GroupPackage {
 }
 
 pub(super) fn routes() -> Router<GroupRelayState> {
-    Router::new()
+    let router = Router::new()
         .merge(recovery_reads::route())
         .route(
             "/xrpc/blue.catbird.mlsDS.resolveGroupDevices",
@@ -70,11 +74,13 @@ pub(super) fn routes() -> Router<GroupRelayState> {
             "/xrpc/blue.catbird.mlsDS.fetchKeyPackage",
             post(ClockScoped(fetch_package))
                 .layer(DefaultBodyLimit::max(SINGLE_MLS_ARTIFACT_BODY_LIMIT_BYTES)),
-        )
-        .route(
-            "/xrpc/blue.catbird.mlsDS.getPartridgeDirectory",
-            post(ClockScoped(get_labyrinth_directory)).layer(DefaultBodyLimit::max(65_536)),
-        )
+        );
+    #[cfg(feature = "compat-servers")]
+    let router = router.route(
+        "/xrpc/blue.catbird.mlsDS.getPartridgeDirectory",
+        post(ClockScoped(get_labyrinth_directory)).layer(DefaultBodyLimit::max(65_536)),
+    );
+    router
         .route(
             "/xrpc/blue.catbird.mlsDS.getGroupConversationState",
             post(ClockScoped(get_group_state)).layer(DefaultBodyLimit::max(65_536)),
@@ -401,6 +407,7 @@ pub(crate) async fn stage_verified_remote_device(
                 "remote directory cannot rebind a locally enrolled device",
             ));
         }
+        #[allow(clippy::type_complexity)]
         let key: Option<(String, Vec<u8>, i64, Option<DateTime<Utc>>)> = sqlx::query_as(
             "SELECT key_id,signing_public_key,enrollment_auth_generation,revoked_at \
              FROM chat.device_keys WHERE user_did=$1 AND device_id=$2 \
@@ -637,6 +644,7 @@ async fn export_package(
             .map_err(RelayFailure::denied)?;
         }
     }
+    #[allow(clippy::type_complexity)]
     let candidate: Option<(Vec<u8>, Vec<u8>, DateTime<Utc>, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
         "SELECT kp.key_package_ref,kp.wrapper_bytes,kp.created_at,kp.not_before,kp.not_after FROM chat.key_packages kp \
           LEFT JOIN chat.group_key_package_exports e USING(key_package_ref) \
@@ -987,6 +995,7 @@ pub(super) enum RelayFailure {
     /// step; retrying cannot change that.
     Denied(String),
     /// The authoritative sequencer has no such conversation.
+    #[allow(dead_code)]
     NotFound(String),
     /// A declared clean-chat protocol error the client must see.
     Protocol(ChatProtocolErrorCode),
@@ -1001,6 +1010,7 @@ impl RelayFailure {
         Self::Denied(error.to_string())
     }
 
+    #[allow(dead_code)]
     fn not_found(error: impl std::fmt::Display) -> Self {
         Self::NotFound(error.to_string())
     }
@@ -1895,9 +1905,13 @@ pub(super) async fn stage_home_package(
     Ok(())
 }
 
+#[cfg(feature = "compat-servers")]
+mod labyrinth_directory_compat {
+    use super::*;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct LabyrinthDirectoryRequest {
+pub(super) struct LabyrinthDirectoryRequest {
     endpoint: String,
     query: String,
     actor_did: String,
@@ -2032,7 +2046,7 @@ fn decode_member_devices_relay(
 
 pub(crate) async fn try_relay_labyrinth_member_devices(
     pool: &DbPool,
-    resolver: Option<&super::super::resolver::DsResolver>,
+    resolver: Option<&crate::federation::resolver::DsResolver>,
     admission: &crate::labyrinth::auth::Admission,
     conversation_id: Uuid,
     subject_did: &str,
@@ -2048,8 +2062,8 @@ pub(crate) async fn try_relay_labyrinth_member_devices(
     if crate::identity::dids_equivalent(&sequencer, resolver.self_did()) {
         return Ok(None);
     }
-    super::super::peer_policy::ensure_federation_open().map_err(labyrinth_relay_failure)?;
-    super::super::peer_policy::enforce_outbound_peer_policy(pool, &sequencer)
+    crate::federation::peer_policy::ensure_federation_open().map_err(labyrinth_relay_failure)?;
+    crate::federation::peer_policy::enforce_outbound_peer_policy(pool, &sequencer)
         .await
         .map_err(labyrinth_relay_failure)?;
     crate::labyrinth::auth::begin_read(pool, admission.clone())
@@ -2101,7 +2115,7 @@ pub(crate) async fn try_relay_labyrinth_member_devices(
 
 pub(crate) async fn try_relay_labyrinth_directory(
     pool: &DbPool,
-    resolver: Option<&super::super::resolver::DsResolver>,
+    resolver: Option<&crate::federation::resolver::DsResolver>,
     admission: &crate::labyrinth::auth::Admission,
     target_did: &str,
     endpoint: &str,
@@ -2127,7 +2141,7 @@ pub(crate) async fn try_relay_labyrinth_directory(
     if crate::identity::dids_equivalent(&target.did, resolver.self_did()) {
         return Ok(None);
     }
-    super::super::peer_policy::enforce_outbound_peer_policy(pool, &target.did)
+    crate::federation::peer_policy::enforce_outbound_peer_policy(pool, &target.did)
         .await
         .map_err(labyrinth_relay_failure)?;
     // Recheck the home device, then release its connection and lock before S2S.
@@ -2200,7 +2214,7 @@ fn labyrinth_peer_failure(status: u16, body: &[u8]) -> crate::labyrinth::error::
     )
 }
 
-async fn get_labyrinth_directory(
+pub(super) async fn get_labyrinth_directory(
     State(state): State<GroupRelayState>,
     headers: HeaderMap,
     body: Bytes,
@@ -2445,8 +2459,16 @@ async fn get_labyrinth_directory(
         Err(error) => error.into_response(),
     }
 }
+}
 
-#[cfg(test)]
+#[cfg(feature = "compat-servers")]
+pub(crate) use labyrinth_directory_compat::{
+    try_relay_labyrinth_directory, try_relay_labyrinth_member_devices,
+};
+#[cfg(feature = "compat-servers")]
+use labyrinth_directory_compat::get_labyrinth_directory;
+
+#[cfg(all(test, feature = "compat-servers"))]
 mod labyrinth_relay_tests {
     use super::*;
     use crate::federation::errors::ResolutionFailureKind;
@@ -3022,6 +3044,6 @@ mod reenrollment_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compat-servers"))]
 #[path = "group_membership_c2_unit_tests.rs"]
 mod c2_unit_tests;

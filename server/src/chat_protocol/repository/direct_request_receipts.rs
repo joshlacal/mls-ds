@@ -1,8 +1,10 @@
 // Dedicated protocol-two receipt authority. Never signs with service-auth or
 // cursor keys, never trusts a public key supplied by a receipt.
+#[cfg(test)]
+use super::super::direct_request_transcript::direct_request_receipt_key_id;
 use super::super::direct_request_transcript::{
-    direct_request_preparation_signing_bytes, direct_request_receipt_key_id,
-    direct_request_receipt_key_id_for_authority, direct_request_signing_bytes, DirectRequestKind,
+    direct_request_preparation_signing_bytes, direct_request_receipt_key_id_for_authority,
+    direct_request_signing_bytes, DirectRequestKind,
 };
 use p256::{
     ecdsa::{signature::Signer, Signature, SigningKey, VerifyingKey},

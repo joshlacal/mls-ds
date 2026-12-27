@@ -274,6 +274,7 @@ pub struct VerifiedGroupInfo {
     conversation_id: String,
     actor_did: String,
     actor_device_id: String,
+    #[allow(dead_code)]
     device_dpop_jkt: String,
     device_auth_generation: i64,
 }
@@ -293,6 +294,7 @@ impl std::fmt::Debug for VerifiedGroupInfo {
     }
 }
 
+#[allow(dead_code)]
 impl VerifiedGroupInfo {
     pub fn canonical_bytes(&self) -> &[u8] {
         self.authenticated.canonical_bytes()
@@ -447,7 +449,7 @@ struct ActiveVerificationGuard;
 impl ActiveVerificationGuard {
     fn acquire(maximum: usize) -> Result<Self, GroupInfoVerificationError> {
         ACTIVE_VERIFICATIONS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                 (active < maximum).then_some(active + 1)
             })
             .map_err(|_| GroupInfoVerificationError::ConcurrencyBudgetExceeded)?;

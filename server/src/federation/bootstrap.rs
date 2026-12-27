@@ -259,10 +259,12 @@ pub struct VerifiedRemotePrefixAdmission {
     events: Vec<StrictCleanRemoteEvent>,
     participant_routes: BTreeMap<String, Option<String>>,
     canonical_material_bytes: usize,
+    #[allow(dead_code)]
     page_count: usize,
     purpose: RemotePrefixAdmissionPurpose,
 }
 
+#[allow(dead_code)]
 impl VerifiedRemotePrefixAdmission {
     pub fn conversation_id(&self) -> Uuid {
         self.selector.conversation_id()
@@ -307,6 +309,7 @@ impl VerifiedRemotePrefixAdmission {
         &self.participant_routes
     }
 
+    #[allow(clippy::type_complexity)]
     pub(crate) fn into_parts(
         self,
     ) -> (
@@ -537,7 +540,7 @@ pub async fn bind_direct_welcome_admission(
         .collect();
     if participant_dids.len() != 2
         || participants.len() != 2
-        || !participants.contains(&canonical_did(binding.recipient_did).to_string())
+        || !participants.contains(canonical_did(binding.recipient_did))
         || canonical_did(creation.actor_did().as_str()) == canonical_did(binding.recipient_did)
     {
         return Err(RemotePrefixBootstrapError::Authority);
@@ -969,6 +972,7 @@ pub async fn fetch_remote_prefix_admission(
 }
 
 /// Execute live fetch and atomic bootstrap for one remote clean mailbox from a selector.
+#[allow(dead_code)]
 pub async fn bootstrap_remote_mailbox_from_selector(
     pool: &PgPool,
     resolver: &DsResolver,

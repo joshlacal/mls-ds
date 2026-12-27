@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 use super::*;
 
+#[allow(dead_code)]
 impl TransitionEffects {
     pub(in crate::chat_protocol::state_machine) fn new(kind: PlanKind) -> Self {
         Self {
@@ -499,6 +500,7 @@ impl DeviceRevocationBatchPersistencePlan {
     pub(crate) fn conversations(&self) -> &[ConversationPersistencePlan] {
         &self.conversations
     }
+    #[allow(dead_code)]
     pub(crate) fn into_parts(
         self,
     ) -> (
@@ -645,6 +647,7 @@ pub(in crate::chat_protocol::state_machine) fn recovery_plan_class_code(
     }
 }
 
+#[allow(clippy::redundant_guards)]
 pub(in crate::chat_protocol::state_machine) fn classify_recovery_plan_shape(
     plan: &ConversationPersistencePlan,
     accepted_control_entry_bytes: Option<&[u8]>,

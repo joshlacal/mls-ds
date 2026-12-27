@@ -38,6 +38,7 @@ const MAX_PROTOCOL_INTEGER: u64 = 9_007_199_254_740_991;
 pub(crate) const MAX_INVENTORY_PAGE_ITEMS: u64 = 100;
 
 #[derive(Debug, Error)]
+#[allow(dead_code)]
 pub(crate) enum InventoryRepositoryError {
     #[error("inventory session was not found")]
     SessionNotFound,
@@ -140,13 +141,16 @@ impl PartialEq for InventoryRepositoryError {
 impl Eq for InventoryRepositoryError {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub(crate) struct InventoryCompletionEvidence {
     complete: bool,
     item_count: Option<u64>,
     items_sha256: Option<[u8; 32]>,
 }
 
+#[allow(dead_code)]
 impl InventoryCompletionEvidence {
+    #[allow(dead_code)]
     pub(crate) const fn incomplete() -> Self {
         Self {
             complete: false,
@@ -214,6 +218,7 @@ impl InventoryCompletionEvidence {
 /// hash row, current active device/key, protocol singleton, retention floor,
 /// and current event head have all been locked in one PostgreSQL transaction.
 #[derive(Debug)]
+#[allow(dead_code)]
 pub(crate) struct LockedInventorySessionGuard {
     transaction_id: String,
     inventory_session_id: Uuid,
@@ -294,6 +299,7 @@ impl LockedInventoryCursorEvidence {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 struct InventorySessionLockMaterial {
     transaction_id: String,
     inventory_session_id: Uuid,
@@ -330,6 +336,7 @@ struct InventorySessionLockMaterial {
 }
 
 impl LockedInventorySessionGuard {
+    #[allow(dead_code)]
     fn from_locked_material(
         codec: &CursorCodec,
         material: InventorySessionLockMaterial,
@@ -502,6 +509,7 @@ impl LockedInventorySessionGuard {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 pub(crate) struct InventoryPageReadAuthority {
     session: LockedInventorySessionGuard,
     domain: InventoryPageDomain,
@@ -511,6 +519,7 @@ pub(crate) struct InventoryPageReadAuthority {
     page_binding: InventoryPageBinding,
 }
 
+#[allow(dead_code)]
 impl InventoryPageReadAuthority {
     pub(crate) fn inventory_session_id(&self) -> Uuid {
         self.session.inventory_session_id
@@ -564,6 +573,7 @@ impl InventoryPageReadAuthority {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 pub(crate) struct InventoryPageCompletionAuthority {
     session: LockedInventorySessionGuard,
     domain: InventoryPageDomain,
@@ -573,6 +583,7 @@ pub(crate) struct InventoryPageCompletionAuthority {
 }
 
 impl InventoryPageCompletionAuthority {
+    #[allow(dead_code)]
     fn new(
         page: InventoryPageReadAuthority,
         transaction_id: &str,
@@ -611,6 +622,7 @@ impl InventoryPageCompletionAuthority {
 }
 
 #[derive(Debug, FromRow)]
+#[allow(dead_code)]
 struct InventorySessionRow {
     inventory_session_id: Uuid,
     token_hash: Vec<u8>,
@@ -635,6 +647,7 @@ struct InventorySessionRow {
 }
 
 #[derive(Debug, FromRow)]
+#[allow(dead_code)]
 struct ActiveDeviceKeyRow {
     device_status: String,
     current_dpop_jkt: Option<String>,
@@ -655,10 +668,12 @@ struct ProtocolInstanceRow {
 #[derive(Debug, FromRow)]
 struct EventRetentionRow {
     retained_floor: i64,
+    #[allow(dead_code)]
     retention_updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, FromRow)]
+#[allow(dead_code)]
 struct HeadEventRow {
     head_event_position: i64,
     head_event_id: Uuid,
@@ -668,6 +683,7 @@ struct HeadEventRow {
 
 /// Selects and locks the exact session identified by the authenticated locator,
 /// then locks every current authority/fence row needed for phase-two checking.
+#[allow(dead_code)]
 pub(crate) async fn lock_inventory_session(
     transaction: &mut Transaction<'_, Postgres>,
     locator: &InventoryPageLocator,
@@ -865,6 +881,7 @@ struct InventoryMaterializationDigestRow {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 pub(crate) struct InventoryPageItem {
     ordinal: u64,
     item_key_bytes: Vec<u8>,
@@ -872,6 +889,7 @@ pub(crate) struct InventoryPageItem {
     payload_sha256: [u8; 32],
 }
 
+#[allow(dead_code)]
 impl InventoryPageItem {
     pub(crate) fn ordinal(&self) -> u64 {
         self.ordinal
@@ -916,6 +934,7 @@ impl InventoryPageItem {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 pub(crate) struct InventoryPageContinuationAuthority {
     session: LockedInventorySessionGuard,
     page_binding: InventoryPageBinding,
@@ -925,12 +944,14 @@ pub(crate) struct InventoryPageContinuationAuthority {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 pub(crate) struct InventoryPageBatch {
     items: Vec<InventoryPageItem>,
     continuation: Option<InventoryPageContinuationAuthority>,
     completion: Option<InventoryPageCompletionAuthority>,
 }
 
+#[allow(dead_code)]
 impl InventoryPageBatch {
     pub(crate) fn items(&self) -> &[InventoryPageItem] {
         &self.items
@@ -954,6 +975,7 @@ impl InventoryPageBatch {
 /// Consumes page-read authority in the same transaction that locked the
 /// session. The cursor boundary is checked against the exact retained item
 /// before any subsequent item is returned.
+#[allow(dead_code)]
 pub(crate) async fn read_inventory_page(
     transaction: &mut Transaction<'_, Postgres>,
     authority: InventoryPageReadAuthority,
@@ -1050,6 +1072,7 @@ pub(crate) async fn read_inventory_page(
     }
 }
 
+#[allow(dead_code)]
 async fn current_transaction_id(
     transaction: &mut Transaction<'_, Postgres>,
 ) -> Result<String, InventoryRepositoryError> {
@@ -1058,6 +1081,7 @@ async fn current_transaction_id(
         .await?)
 }
 
+#[allow(dead_code)]
 async fn fetch_boundary_item(
     transaction: &mut Transaction<'_, Postgres>,
     domain: InventoryPageDomain,
@@ -1084,6 +1108,7 @@ async fn fetch_boundary_item(
         .await?)
 }
 
+#[allow(dead_code)]
 async fn fetch_inventory_items_after(
     transaction: &mut Transaction<'_, Postgres>,
     domain: InventoryPageDomain,
@@ -1114,6 +1139,7 @@ async fn fetch_inventory_items_after(
         .await?)
 }
 
+#[allow(dead_code)]
 async fn read_materialization_digest(
     transaction: &mut Transaction<'_, Postgres>,
     domain: InventoryPageDomain,
@@ -1271,6 +1297,7 @@ pub(crate) fn lock_inventory_session_for_test(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 fn locked_inventory_session_digest(
     transaction_id: &str,
     inventory_session_id: Uuid,
@@ -1332,19 +1359,23 @@ fn locked_inventory_session_digest(
     digest.finalize().into()
 }
 
+#[allow(dead_code)]
 fn update_text(digest: &mut Sha256, value: &str) {
     update_bytes(digest, value.as_bytes());
 }
 
+#[allow(dead_code)]
 fn update_bytes(digest: &mut Sha256, value: &[u8]) {
     digest.update((value.len() as u64).to_be_bytes());
     digest.update(value);
 }
 
+#[allow(dead_code)]
 fn update_datetime(digest: &mut Sha256, value: DateTime<Utc>) {
     digest.update(value.timestamp_micros().to_be_bytes());
 }
 
+#[allow(dead_code)]
 fn update_completion(digest: &mut Sha256, evidence: InventoryCompletionEvidence) {
     digest.update([u8::from(evidence.complete)]);
     match evidence.item_count {
@@ -1357,6 +1388,7 @@ fn update_completion(digest: &mut Sha256, evidence: InventoryCompletionEvidence)
     update_optional_hash(digest, evidence.items_sha256);
 }
 
+#[allow(dead_code)]
 fn update_optional_uuid(digest: &mut Sha256, value: Option<Uuid>) {
     match value {
         Some(value) => {
@@ -1367,6 +1399,7 @@ fn update_optional_uuid(digest: &mut Sha256, value: Option<Uuid>) {
     }
 }
 
+#[allow(dead_code)]
 fn update_optional_hash(digest: &mut Sha256, value: Option<[u8; 32]>) {
     match value {
         Some(value) => {
@@ -1377,6 +1410,7 @@ fn update_optional_hash(digest: &mut Sha256, value: Option<[u8; 32]>) {
     }
 }
 
+#[allow(dead_code)]
 fn update_optional_datetime(digest: &mut Sha256, value: Option<DateTime<Utc>>) {
     match value {
         Some(value) => {
@@ -1407,6 +1441,7 @@ fn unix_seconds(value: DateTime<Utc>) -> Option<u64> {
         .filter(|value| *value <= MAX_PROTOCOL_INTEGER)
 }
 
+#[allow(dead_code)]
 fn canonical_transaction_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 20
@@ -1444,6 +1479,7 @@ pub(crate) const MAX_GET_DEVICES_TOTAL: usize = 100;
 /// identity columns; the wire `deviceView` shaping (and any capability
 /// projection) is a later adapter concern.
 #[derive(Clone, Debug, sqlx::FromRow)]
+#[allow(dead_code)]
 pub(crate) struct DeviceView {
     pub(crate) user_did: String,
     pub(crate) device_id: Uuid,
@@ -1779,7 +1815,7 @@ pub(crate) async fn create_inventory_session(
     .bind(protocol.protocol_instance_id)
     .bind(&protocol.cursor_key_id)
     .bind(i64::try_from(retained_floor).map_err(|_| InventoryRepositoryError::DurableRowInvalid)?)
-    .bind(&sealed_cursor.nonce)
+    .bind(sealed_cursor.nonce)
     .bind(&sealed_cursor.ciphertext)
     .execute(&mut **transaction)
     .await?;
@@ -1878,6 +1914,7 @@ pub(crate) async fn create_inventory_session(
     //     require.
     let mut conversation_ordinal: i64 = 0;
     let mut conversation_items = Vec::with_capacity(authorities.len());
+    #[allow(clippy::explicit_counter_loop)]
     for authority in authorities.iter() {
         let source =
             conversation_projection_source(transaction, authority, &user_did, device_id).await?;
@@ -2128,6 +2165,7 @@ pub(crate) async fn create_inventory_session(
     .await?;
     let mut recovery_items = Vec::with_capacity(recovery_entries.len());
     let mut recovery_ordinal: i64 = 0;
+    #[allow(clippy::explicit_counter_loop)]
     for entry in recovery_entries {
         let dto = super::super::read_projection::leaf_recovery_inbox_item(entry.input)
             .map_err(InventoryRepositoryError::Projection)?;
@@ -2592,6 +2630,7 @@ pub(crate) async fn create_device_inventory_session(
 /// Tombstone hint: the terminal seq at which a conversation the device is being
 /// woken about was closed. Carries no close proof and no outer fingerprint.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub(crate) struct TombstoneTerminalHint {
     pub(crate) conversation_id: Uuid,
     pub(crate) terminal_seq: u64,
@@ -2599,6 +2638,7 @@ pub(crate) struct TombstoneTerminalHint {
 
 /// Event hint: a navigation pointer to the terminal seq an event references.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub(crate) struct EventTerminalHint {
     pub(crate) conversation_id: Uuid,
     pub(crate) terminal_seq: u64,
@@ -2608,6 +2648,7 @@ pub(crate) struct EventTerminalHint {
 /// inventory page. Wake/navigation only — the exact proof stays in the retained
 /// per-device materialization, not this summary.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub(crate) struct InventorySummaryTerminalHint {
     pub(crate) conversation_id: Uuid,
     pub(crate) terminal_seq: u64,
@@ -2616,6 +2657,7 @@ pub(crate) struct InventorySummaryTerminalHint {
 /// Interval-summary hint: the terminal seq that closed (or already-closed) an
 /// application interval a summary refers to. Carries no outer fingerprint.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub(crate) struct IntervalSummaryTerminalHint {
     pub(crate) conversation_id: Uuid,
     pub(crate) terminal_seq: u64,
@@ -2942,13 +2984,13 @@ fn read_facade_device_view(
         auth_generation: view.auth_generation,
         available_package_count: view.available_package_count,
         created_at: crate::atproto_conv::chrono_to_datetime(view.created_at),
-        device_id: String::from(view.device_id.to_string()),
+        device_id: view.device_id.to_string(),
         device_name: Some(String::from(view.device_name.as_str())),
         dormant_at: view.dormant_at.map(crate::atproto_conv::chrono_to_datetime),
         key_id: String::from(view.key_id.as_str()),
         last_active_at: Some(crate::atproto_conv::chrono_to_datetime(view.last_active_at)),
         reserved_package_count: view.reserved_package_count,
-        signature_public_key: Bytes(Vec::from(view.signing_public_key.clone())),
+        signature_public_key: Bytes(view.signing_public_key.clone()),
         status: catbird_server::atproto_conv::open_enum(view.wire_status()),
         updated_at: crate::atproto_conv::chrono_to_datetime(view.updated_at),
         verification_tier: catbird_server::atproto_conv::open_enum(view.verification_tier.as_str()),
@@ -2976,7 +3018,7 @@ fn read_facade_addressable_device(
     Ok(catbird_server::blue_catbird::chat::AddressableDevice {
         available_package_count: view.available_package_count,
         capability: Box::new(capability),
-        device_id: String::from(view.device_id.to_string()),
+        device_id: view.device_id.to_string(),
         key_id: String::from(view.key_id.as_str()),
         user_did,
         verification_tier: Some(catbird_server::atproto_conv::open_enum(
@@ -3728,7 +3770,6 @@ fn canonical_datetime(value: DateTime<Utc>) -> String {
 }
 
 /// The checked cipher-suite constant of the sealed protocol (single value).
-
 const INVENTORY_CIPHER_SUITE_V1: &str = crate::chat_protocol::wire::CLEAN_CIPHERSUITE_NAME;
 /// The generated key-package artifact framing/content-type constants (single
 /// value; no durable columns carry them).
@@ -4382,6 +4423,7 @@ async fn page_items_digest(
 /// The served page receipt row (all columns), used by the boundary lookups and
 /// the deterministic replay path.
 #[derive(Debug, FromRow)]
+#[allow(dead_code)]
 struct ServedPageReceiptRow {
     page_receipt_id: Uuid,
     request_cursor_hash: Option<Vec<u8>>,
@@ -4636,7 +4678,7 @@ fn mint_and_seal_successor(
     let token = mint_capability_token(random).map_err(InventoryRepositoryError::SecureRandom)?;
     let hash = token.lookup_hash();
     let after_ordinal = after_ordinal
-        .map(|ordinal| u64::try_from(ordinal))
+        .map(u64::try_from)
         .transpose()
         .map_err(|_| InventoryRepositoryError::InvalidMaterialization)?;
     let binding = page_receipt_binding(
@@ -4690,8 +4732,7 @@ fn verify_presented_successor(
         unix_seconds(receipt.expires_at).ok_or(SealerError::InvalidField)?,
         receipt
             .after_ordinal
-            .map(|ordinal| u64::try_from(ordinal).ok())
-            .flatten(),
+            .and_then(|ordinal| u64::try_from(ordinal).ok()),
         Some(successor_hash),
     )
     .map_err(InventoryRepositoryError::Sealer)?;
@@ -4974,8 +5015,7 @@ async fn replay_served_receipt(
                 unix_seconds(receipt.expires_at).ok_or(SealerError::InvalidField)?,
                 receipt
                     .after_ordinal
-                    .map(|ordinal| u64::try_from(ordinal).ok())
-                    .flatten(),
+                    .and_then(|ordinal| u64::try_from(ordinal).ok()),
                 Some(successor_hash),
             )
             .map_err(InventoryRepositoryError::Sealer)?;
@@ -5144,6 +5184,7 @@ async fn create_inventory_snapshot_attempt(
     if let Some(capability) = expected_inventory_session_capability {
         let inventory_session_id =
             inventory_session_id_for_capability(transaction, &device, capability).await?;
+        #[allow(clippy::useless_conversion)]
         return prepare_initial_inventory_page(
             transaction,
             Some(device.into()),
@@ -5296,6 +5337,7 @@ async fn create_inventory_snapshot_attempt(
         Some(device)
     };
 
+    #[allow(clippy::useless_conversion)]
     prepare_initial_inventory_page(
         transaction,
         device.map(Into::into),
@@ -5462,6 +5504,7 @@ pub(crate) async fn continue_inventory_page_for_admission(
         )
         .await
         .map_err(InventoryRepositoryError::ReadAuthority)?;
+        #[allow(clippy::useless_conversion)]
         match complete_inventory_page(
             &mut transaction,
             device.into(),
@@ -5898,7 +5941,6 @@ async fn conversation_arm_columns(
 /// generation state + producing transition seq, current participants, active
 /// leaves, and the current metadata snapshot. Any missing/extra field or a
 /// state without its metadata snapshot fails before materialization.
-
 pub(crate) async fn load_conversation_state_source(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -6534,6 +6576,7 @@ struct ConversationStateSourceRow {
     state_epoch: i64,
     state_group_context_hash: Vec<u8>,
     state_confirmation_tag: Vec<u8>,
+    #[allow(dead_code)]
     producing_transition_id: Uuid,
     snapshot_seq: i64,
 }
@@ -7010,8 +7053,8 @@ async fn retained_recovery_inbox_entries(
                     .terminal_at
                     .ok_or(InventoryRepositoryError::DurableRowInvalid)?;
                 RetainedRecoveryWorkTerminal::CompletedByTransition {
-                    terminal_transition_id: String::from(terminal_transition_id.to_string()),
-                    terminal_at: String::from(canonical_datetime(terminal_at)),
+                    terminal_transition_id: terminal_transition_id.to_string(),
+                    terminal_at: canonical_datetime(terminal_at),
                 }
             }
             "superseded" => {
@@ -7021,19 +7064,15 @@ async fn retained_recovery_inbox_entries(
                 match row.terminal_revocation_id {
                     Some(terminal_revocation_id) => {
                         RetainedRecoveryWorkTerminal::SupersededByRevocation {
-                            terminal_revocation_id: String::from(
-                                terminal_revocation_id.to_string(),
-                            ),
-                            terminal_at: String::from(canonical_datetime(terminal_at)),
+                            terminal_revocation_id: terminal_revocation_id.to_string(),
+                            terminal_at: canonical_datetime(terminal_at),
                         }
                     }
                     None => RetainedRecoveryWorkTerminal::SupersededByTransition {
-                        terminal_transition_id: String::from(
-                            row.terminal_transition_id
+                        terminal_transition_id: row.terminal_transition_id
                                 .ok_or(InventoryRepositoryError::DurableRowInvalid)?
                                 .to_string(),
-                        ),
-                        terminal_at: String::from(canonical_datetime(terminal_at)),
+                        terminal_at: canonical_datetime(terminal_at),
                     },
                 }
             }
@@ -7076,6 +7115,7 @@ async fn retained_recovery_inbox_entries(
 }
 
 #[derive(Debug, FromRow)]
+#[allow(dead_code)]
 struct LeafRecoverySourceRow {
     recovery_request_id: Uuid,
     conversation_id: Uuid,
@@ -7342,9 +7382,9 @@ pub(crate) async fn read_device_key_for_admission(
     }
     let output = catbird_server::blue_catbird::chat::get_device_key::Output {
         owner_did: petrel_core::Did::parse(owner).map_err(|_| DeviceKeyReadError::Invariant)?,
-        device_id: String::from(device.to_string()),
+        device_id: device.to_string(),
         key_id: String::from(key_id),
-        signature_public_key: petrel_core::Bytes(Vec::from(public_key)),
+        signature_public_key: petrel_core::Bytes(public_key),
     };
     let response = catbird_server::atproto_conv::wire_json_bytes(&output)
         .map_err(|_| DeviceKeyReadError::Invariant)?;

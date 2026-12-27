@@ -500,6 +500,7 @@ pub(crate) struct AppliedWelcomeMutation {
     pub(crate) response: WelcomeCanonicalResponse,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum WelcomeTerminalTransactionOutcome {
     Prepared(PreparedWelcomeMutation),
     Classified {

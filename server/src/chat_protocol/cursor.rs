@@ -15,26 +15,39 @@ use zeroize::Zeroizing;
 use super::repository::inventory::LockedInventoryCursorEvidence;
 use super::validation::{BareDid, KeyThumbprint};
 
+#[allow(dead_code)]
 type HmacSha256 = Hmac<Sha256>;
 
 pub(super) const MAX_OPAQUE_CURSOR_ASCII_BYTES: usize = 512;
 
+#[allow(dead_code)]
 const MAGIC: &[u8; 4] = b"CBCC";
+#[allow(dead_code)]
 const WIRE_VERSION: u8 = 1;
+#[allow(dead_code)]
 const EVENT_DOMAIN: u8 = 1;
+#[allow(dead_code)]
 const INVENTORY_SESSION_DOMAIN: u8 = 2;
+#[allow(dead_code)]
 const INVENTORY_CONVERSATIONS_DOMAIN: u8 = 3;
+#[allow(dead_code)]
 const INVENTORY_WELCOMES_DOMAIN: u8 = 4;
+#[allow(dead_code)]
 const INVENTORY_RECOVERY_DOMAIN: u8 = 5;
+#[allow(dead_code)]
 const OWN_DEVICE_DOMAIN: u8 = 6;
+#[allow(dead_code)]
 const MAC_BYTES: usize = 32;
+#[allow(dead_code)]
 const HEADER_BYTES: usize = MAGIC.len() + 1 + 1 + 16 + 32 + 8 + 8;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub(crate) enum CursorCodecError {
     InvalidConfiguration,
     InvalidEncoding,
+    #[allow(dead_code)]
     InvalidField,
     TooLong,
     AuthenticationFailed,
@@ -76,13 +89,16 @@ impl fmt::Display for CursorCodecError {
 
 impl Error for CursorCodecError {}
 
+#[allow(dead_code)]
 pub(crate) struct CursorCodec {
     protocol_instance: Uuid,
     key_id: [u8; 32],
     secret: Zeroizing<[u8; 32]>,
 }
 
+#[allow(dead_code)]
 impl CursorCodec {
+    #[allow(dead_code)]
     pub(crate) fn new(
         protocol_instance: Uuid,
         key_id: &str,
@@ -213,6 +229,7 @@ impl CursorCodec {
         Ok(InventorySessionToken(encoded.to_owned()))
     }
 
+    #[allow(private_interfaces)]
     pub(crate) fn verify_event_cursor(
         &self,
         encoded: &str,
@@ -855,7 +872,9 @@ pub(crate) struct DeviceCursorBinding {
     jkt_hash: [u8; 32],
 }
 
+#[allow(dead_code)]
 impl DeviceCursorBinding {
+    #[allow(dead_code)]
     pub(crate) fn new(
         did: &BareDid,
         device_id: Uuid,
@@ -893,7 +912,9 @@ pub(crate) struct InventorySessionBinding {
     expires_at: u64,
 }
 
+#[allow(dead_code)]
 impl InventorySessionBinding {
+    #[allow(dead_code)]
     fn new(
         device: DeviceCursorBinding,
         session_id: Uuid,
@@ -931,6 +952,7 @@ pub(crate) enum InventoryPageDomain {
 }
 
 impl InventoryPageDomain {
+    #[allow(dead_code)]
     const fn wire_domain(self) -> u8 {
         match self {
             Self::Conversations => INVENTORY_CONVERSATIONS_DOMAIN,
@@ -941,6 +963,7 @@ impl InventoryPageDomain {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub(crate) struct InventoryPageBinding {
     session_binding: InventorySessionBinding,
     inventory_session: InventorySessionToken,
@@ -955,6 +978,7 @@ pub(crate) struct InventoryPageBinding {
 }
 
 impl InventoryPageBinding {
+    #[allow(dead_code)]
     fn new(
         session_binding: &InventorySessionBinding,
         inventory_session: &InventorySessionToken,
@@ -978,6 +1002,7 @@ impl InventoryPageBinding {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub(crate) struct OwnDeviceCursorBinding {
     device: DeviceCursorBinding,
     device_inventory_session_id: Uuid,
@@ -986,7 +1011,9 @@ pub(crate) struct OwnDeviceCursorBinding {
     expires_at: u64,
 }
 
+#[allow(dead_code)]
 impl OwnDeviceCursorBinding {
+    #[allow(dead_code)]
     pub(crate) fn new(
         device: DeviceCursorBinding,
         device_inventory_session_id: Uuid,
@@ -1014,7 +1041,9 @@ impl OwnDeviceCursorBinding {
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct EventCursor(String);
 
+#[allow(dead_code)]
 impl EventCursor {
+    #[allow(dead_code)]
     fn from_body(bytes: Vec<u8>) -> Result<Self, CursorCodecError> {
         let encoded = URL_SAFE_NO_PAD.encode(bytes);
         if encoded.len() > MAX_OPAQUE_CURSOR_ASCII_BYTES {
@@ -1041,9 +1070,12 @@ impl fmt::Debug for EventCursor {
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct InventorySessionToken(String);
 
+#[allow(dead_code)]
 pub(crate) type InventorySessionId = InventorySessionToken;
 
+#[allow(dead_code)]
 impl InventorySessionToken {
+    #[allow(dead_code)]
     fn from_body(bytes: Vec<u8>) -> Result<Self, CursorCodecError> {
         let encoded = URL_SAFE_NO_PAD.encode(bytes);
         if encoded.len() > MAX_OPAQUE_CURSOR_ASCII_BYTES {
@@ -1068,9 +1100,12 @@ impl fmt::Debug for InventorySessionToken {
 }
 
 #[derive(Clone, Eq, PartialEq)]
+#[allow(dead_code)]
 pub(super) struct InventoryPageCursor(String);
 
+#[allow(dead_code)]
 impl InventoryPageCursor {
+    #[allow(dead_code)]
     fn from_body(bytes: Vec<u8>) -> Result<Self, CursorCodecError> {
         let encoded = URL_SAFE_NO_PAD.encode(bytes);
         if encoded.len() > MAX_OPAQUE_CURSOR_ASCII_BYTES {
@@ -1091,9 +1126,12 @@ impl fmt::Debug for InventoryPageCursor {
 }
 
 #[derive(Clone, Eq, PartialEq)]
+#[allow(dead_code)]
 pub(crate) struct OwnDeviceCursor(String);
 
+#[allow(dead_code)]
 impl OwnDeviceCursor {
+    #[allow(dead_code)]
     fn from_body(bytes: Vec<u8>) -> Result<Self, CursorCodecError> {
         let encoded = URL_SAFE_NO_PAD.encode(bytes);
         if encoded.len() > MAX_OPAQUE_CURSOR_ASCII_BYTES {
@@ -1114,12 +1152,14 @@ impl fmt::Debug for OwnDeviceCursor {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub(super) struct VerifiedEventCursor {
     position: u64,
     retained_floor: u64,
     expires_at: u64,
 }
 
+#[allow(dead_code)]
 impl VerifiedEventCursor {
     pub(super) const fn position(self) -> u64 {
         self.position
@@ -1135,6 +1175,7 @@ impl VerifiedEventCursor {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub(super) struct VerifiedInventorySession {
     session_id: Uuid,
     snapshot_event_position: u64,
@@ -1142,6 +1183,7 @@ pub(super) struct VerifiedInventorySession {
     expires_at: u64,
 }
 
+#[allow(dead_code)]
 impl VerifiedInventorySession {
     pub(super) const fn session_id(self) -> Uuid {
         self.session_id
@@ -1165,6 +1207,7 @@ impl VerifiedInventorySession {
 /// or event-fence authority. The token hash selects one durable session row;
 /// authorization is completed only against that row's locked binding.
 #[derive(Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub(crate) struct InventoryPageLocator {
     domain: InventoryPageDomain,
     session_token_hash: [u8; 32],
@@ -1172,6 +1215,7 @@ pub(crate) struct InventoryPageLocator {
     expires_at: u64,
 }
 
+#[allow(dead_code)]
 impl InventoryPageLocator {
     pub(crate) const fn session_token_hash(&self) -> [u8; 32] {
         self.session_token_hash
@@ -1183,6 +1227,7 @@ impl InventoryPageLocator {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub(crate) struct VerifiedInventoryPageCursor {
     domain: InventoryPageDomain,
     last_ordinal: u64,
@@ -1191,11 +1236,13 @@ pub(crate) struct VerifiedInventoryPageCursor {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 pub(crate) struct LockedInventoryPageVerification {
     pub(crate) verified: VerifiedInventoryPageCursor,
     pub(crate) binding: InventoryPageBinding,
 }
 
+#[allow(dead_code)]
 impl VerifiedInventoryPageCursor {
     pub(crate) const fn domain(self) -> InventoryPageDomain {
         self.domain
@@ -1215,6 +1262,7 @@ impl VerifiedInventoryPageCursor {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub(crate) struct VerifiedOwnDeviceCursor {
     device_inventory_session_id: Uuid,
     fence_revision: u64,
@@ -1223,6 +1271,7 @@ pub(crate) struct VerifiedOwnDeviceCursor {
     expires_at: u64,
 }
 
+#[allow(dead_code)]
 impl VerifiedOwnDeviceCursor {
     pub(crate) const fn device_inventory_session_id(self) -> Uuid {
         self.device_inventory_session_id
@@ -1245,6 +1294,7 @@ impl VerifiedOwnDeviceCursor {
     }
 }
 
+#[allow(dead_code)]
 struct DecodedDeviceBinding {
     did_hash: [u8; 32],
     device_id: Uuid,
@@ -1252,7 +1302,9 @@ struct DecodedDeviceBinding {
     jkt_hash: [u8; 32],
 }
 
+#[allow(dead_code)]
 impl DecodedDeviceBinding {
+    #[allow(dead_code)]
     fn read(reader: &mut Reader<'_>) -> Result<Self, CursorCodecError> {
         let value = Self {
             did_hash: reader.take_array::<32>()?,
@@ -1272,6 +1324,7 @@ impl DecodedDeviceBinding {
     }
 }
 
+#[allow(dead_code)]
 struct VerifiedEnvelope {
     body: Vec<u8>,
     payload: Vec<u8>,
@@ -1279,12 +1332,15 @@ struct VerifiedEnvelope {
     expires_at: u64,
 }
 
+#[allow(dead_code)]
 struct Reader<'a> {
     bytes: &'a [u8],
     offset: usize,
 }
 
+#[allow(dead_code)]
 impl<'a> Reader<'a> {
+    #[allow(dead_code)]
     const fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, offset: 0 }
     }
@@ -1329,6 +1385,7 @@ impl<'a> Reader<'a> {
     }
 }
 
+#[allow(dead_code)]
 fn decode_cursor(encoded: &str) -> Result<Vec<u8>, CursorCodecError> {
     if encoded.len() > MAX_OPAQUE_CURSOR_ASCII_BYTES {
         return Err(CursorCodecError::TooLong);
@@ -1345,6 +1402,7 @@ fn decode_cursor(encoded: &str) -> Result<Vec<u8>, CursorCodecError> {
     Ok(decoded)
 }
 
+#[allow(dead_code)]
 fn persisted_encoded_with_digest(
     persisted_bytes: &[u8],
     expected_sha256: [u8; 32],
@@ -1362,6 +1420,7 @@ fn persisted_encoded_with_digest(
     Ok(encoded)
 }
 
+#[allow(dead_code)]
 pub(crate) fn opaque_binding_hash(bytes: &[u8]) -> Result<[u8; 32], CursorCodecError> {
     if bytes.is_empty() || bytes.len() > MAX_OPAQUE_CURSOR_ASCII_BYTES {
         return Err(CursorCodecError::InvalidField);
@@ -1369,6 +1428,7 @@ pub(crate) fn opaque_binding_hash(bytes: &[u8]) -> Result<[u8; 32], CursorCodecE
     Ok(Sha256::digest(bytes).into())
 }
 
+#[allow(dead_code)]
 pub(crate) fn inventory_item_key_hash(
     domain: InventoryPageDomain,
     item_key: &[u8],
@@ -1376,6 +1436,7 @@ pub(crate) fn inventory_item_key_hash(
     bounded_domain_hash(b"CBCC-INVENTORY-ITEM\0", domain, item_key, 1, 512)
 }
 
+#[allow(dead_code)]
 fn inventory_filter_hash(
     domain: InventoryPageDomain,
     canonical_filter: &[u8],
@@ -1389,6 +1450,7 @@ fn inventory_filter_hash(
     )
 }
 
+#[allow(dead_code)]
 fn bounded_domain_hash(
     label: &[u8],
     domain: InventoryPageDomain,
@@ -1408,6 +1470,7 @@ fn bounded_domain_hash(
     Ok(digest.finalize().into())
 }
 
+#[allow(dead_code)]
 fn exact_identity_hash(label: &[u8], value: &[u8]) -> Result<[u8; 32], CursorCodecError> {
     let length = u16::try_from(value.len()).map_err(|_| CursorCodecError::InvalidField)?;
     let mut digest = Sha256::new();
@@ -1417,14 +1480,17 @@ fn exact_identity_hash(label: &[u8], value: &[u8]) -> Result<[u8; 32], CursorCod
     Ok(digest.finalize().into())
 }
 
+#[allow(dead_code)]
 pub(crate) fn own_device_item_key_hash(item_key: &[u8]) -> Result<[u8; 32], CursorCodecError> {
     bounded_hash(b"CBCC-OWN-DEVICE-ITEM\0", item_key, 1, 512)
 }
 
+#[allow(dead_code)]
 fn own_device_filter_hash(canonical_filter: &[u8]) -> Result<[u8; 32], CursorCodecError> {
     bounded_hash(b"CBCC-OWN-DEVICE-FILTER\0", canonical_filter, 0, 1_024)
 }
 
+#[allow(dead_code)]
 fn bounded_hash(
     label: &[u8],
     value: &[u8],
@@ -1455,6 +1521,7 @@ fn decode_canonical_base64url(encoded: &str) -> Result<Vec<u8>, CursorCodecError
     Ok(decoded)
 }
 
+#[allow(dead_code)]
 fn validate_lifetime(issued_at: u64, expires_at: u64) -> Result<(), CursorCodecError> {
     require_safe_integer(issued_at)?;
     require_safe_integer(expires_at)?;
@@ -1464,6 +1531,7 @@ fn validate_lifetime(issued_at: u64, expires_at: u64) -> Result<(), CursorCodecE
     Ok(())
 }
 
+#[allow(dead_code)]
 fn validate_at(issued_at: u64, expires_at: u64, now: u64) -> Result<(), CursorCodecError> {
     if issued_at > now {
         return Err(CursorCodecError::IssuedInFuture);
@@ -1474,6 +1542,7 @@ fn validate_at(issued_at: u64, expires_at: u64, now: u64) -> Result<(), CursorCo
     Ok(())
 }
 
+#[allow(dead_code)]
 fn require_safe_integer(value: u64) -> Result<(), CursorCodecError> {
     if value <= MAX_SAFE_INTEGER {
         Ok(())
@@ -1482,6 +1551,7 @@ fn require_safe_integer(value: u64) -> Result<(), CursorCodecError> {
     }
 }
 
+#[allow(dead_code)]
 fn require_auth_generation(value: u64) -> Result<(), CursorCodecError> {
     require_safe_integer(value)?;
     if value == 0 {
@@ -1491,6 +1561,7 @@ fn require_auth_generation(value: u64) -> Result<(), CursorCodecError> {
     }
 }
 
+#[allow(dead_code)]
 fn require_uuid_v4(value: Uuid) -> Result<(), CursorCodecError> {
     if value.get_variant() == Variant::RFC4122 && value.get_version() == Some(Version::Random) {
         Ok(())
@@ -1499,6 +1570,7 @@ fn require_uuid_v4(value: Uuid) -> Result<(), CursorCodecError> {
     }
 }
 
+#[allow(dead_code)]
 fn parse_uuid_v4(bytes: [u8; 16]) -> Result<Uuid, CursorCodecError> {
     let value = Uuid::from_bytes(bytes);
     require_uuid_v4(value)?;

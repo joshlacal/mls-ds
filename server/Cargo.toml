@@ -127,12 +127,17 @@ required-features = ["test-support"]
 [[bin]]
 name = "encrypted_request_server_fixture"
 path = "../e2e-tests/support/encrypted_request_server_fixture.rs"
-required-features = ["test-support"]
+required-features = ["test-support", "compat-servers"]
 
 [[bin]]
 name = "clean_slate_federation_fixture"
 path = "../e2e-tests/support/clean_slate_federation_fixture.rs"
-required-features = ["test-support"]
+required-features = ["test-support", "compat-servers"]
+
+[[bin]]
+name = "provision_recovery_journal"
+path = "src/bin/provision_recovery_journal.rs"
+required-features = ["compat-servers"]
 
 [[example]]
 name = "seal_mls_chat_crypto_wire_v09"
@@ -215,17 +220,22 @@ path = "tests/chat_protocol_generated_transition_migration.rs"
 [[test]]
 name = "labyrinth_directory"
 path = "tests/labyrinth_directory.rs"
-required-features = ["test-support"]
+required-features = ["test-support", "compat-servers"]
 
 [[test]]
 name = "labyrinth_retention"
 path = "tests/labyrinth_retention.rs"
-required-features = ["test-support"]
+required-features = ["test-support", "compat-servers"]
 
 [[test]]
 name = "labyrinth_recovery_shares"
 path = "tests/labyrinth_recovery_shares.rs"
-required-features = ["test-support"]
+required-features = ["test-support", "compat-servers"]
+
+[[test]]
+name = "labyrinth_account_deletion"
+path = "tests/labyrinth_account_deletion.rs"
+required-features = ["test-support", "compat-servers"]
 
 [[test]]
 name = "entry_payload_pruning_and_contiguity"
@@ -245,7 +255,7 @@ required-features = ["test-support"]
 [[test]]
 name = "space_host_and_revocation"
 path = "tests/space_host_and_revocation.rs"
-required-features = ["test-support"]
+required-features = ["test-support", "compat-servers"]
 
 [[test]]
 name = "push_gateway_and_ssrf"
@@ -255,7 +265,7 @@ required-features = ["test-support"]
 [[test]]
 name = "federation_group_and_space_relay"
 path = "tests/federation_group_and_space_relay.rs"
-required-features = ["test-support"]
+required-features = ["test-support", "compat-servers"]
 
 [[test]]
 name = "chat_protocol_invite_links"
@@ -270,12 +280,12 @@ required-features = ["test-support"]
 [[test]]
 name = "deterministic_server_clock_test"
 path = "tests/deterministic_server_clock_test.rs"
-required-features = ["sim"]
+required-features = ["sim", "compat-servers"]
 
 [[test]]
 name = "w2d_multidevice_pruning_and_spaces_nov12"
 path = "tests/w2d_multidevice_pruning_and_spaces_nov12.rs"
-required-features = ["test-support"]
+required-features = ["test-support", "compat-servers"]
 
 [[test]]
 name = "workstream_c_resilience"
@@ -286,76 +296,9 @@ required-features = ["test-support"]
 default = ["namespace-bluecatbird", "server-bin"]
 namespace-bluecatbird = []
 server-bin = []
+compat-servers = []
 chat-protocol-production-proof = []
 subscription-production-proof = []
 test-support = []
 sim = []
-
-[lints.rust]
-dead_code = "allow"
-unused_imports = "allow"
-unused_mut = "allow"
-unused_variables = "allow"
-private_interfaces = "allow"
-deprecated = "allow"
-
-[lints.clippy]
-bool_assert_comparison = "allow"
-clone_on_copy = "allow"
-cloned_ref_to_slice_refs = "allow"
-collapsible_if = "allow"
-collapsible_match = "allow"
-doc_lazy_continuation = "allow"
-drop_non_drop = "allow"
-duplicate_mod = "allow"
-duplicated_attributes = "allow"
-empty_line_after_doc_comments = "allow"
-empty_line_after_outer_attr = "allow"
-enum_variant_names = "allow"
-err_expect = "allow"
-explicit_auto_deref = "allow"
-explicit_counter_loop = "allow"
-filter_map_bool_then = "allow"
-get_first = "allow"
-if_same_then_else = "allow"
-items_after_test_module = "allow"
-large_enum_variant = "allow"
-len_zero = "allow"
-manual_async_fn = "allow"
-manual_contains = "allow"
-manual_inspect = "allow"
-manual_is_multiple_of = "allow"
-manual_map = "allow"
-map_flatten = "allow"
-match_like_matches_macro = "allow"
-missing_const_for_thread_local = "allow"
-needless_as_bytes = "allow"
-needless_borrow = "allow"
-needless_borrows_for_generic_args = "allow"
-needless_maybe_sized = "allow"
-needless_option_as_deref = "allow"
-needless_range_loop = "allow"
-needless_return = "allow"
-op_ref = "allow"
-redundant_closure = "allow"
-redundant_guards = "allow"
-redundant_pattern_matching = "allow"
-redundant_slicing = "allow"
-result_unit_err = "allow"
-should_implement_trait = "allow"
-single_element_loop = "allow"
-sliced_string_as_bytes = "allow"
-too_many_arguments = "allow"
-type_complexity = "allow"
-unnecessary_cast = "allow"
-unnecessary_get_then_check = "allow"
-unnecessary_lazy_evaluations = "allow"
-unnecessary_literal_unwrap = "allow"
-unnecessary_map_or = "allow"
-unnecessary_sort_by = "allow"
-unnecessary_to_owned = "allow"
-unnecessary_unwrap = "allow"
-useless_conversion = "allow"
-useless_format = "allow"
-useless_vec = "allow"
 

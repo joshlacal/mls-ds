@@ -718,6 +718,7 @@ impl HydrationAuthority {
         self.transition_from_control(&entry)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_creation<T: PublicTransport>(
         &self,
         entry: VerifiedControlEntry,

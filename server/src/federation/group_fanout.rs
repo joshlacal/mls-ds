@@ -295,6 +295,7 @@ async fn prepare_fanout(
         .map_err(|e| format!("group control fanout audience query failed: {e}"))?
     };
 
+    #[allow(clippy::type_complexity)]
     let mut by_ds: BTreeMap<String, (BTreeSet<String>, Vec<(String, Uuid)>)> = BTreeMap::new();
     for (user_did, device_id, raw_ds_did) in rows {
         let ds_norm = canonical_did(&raw_ds_did).to_string();
@@ -402,7 +403,7 @@ async fn prepare_fanout(
     let space_uri = match stored_space_uri {
         Some(uri) => uri,
         // `at:space/{sequencer}/blue.catbird.partridge.conversation/{convo}-{generation}`
-        None => crate::space_host::conversation_space_ref(
+        None => crate::space_primitives::conversation_space_ref(
             &sequencer_did,
             &format!("{convo_id}-{generation}"),
         )

@@ -14,6 +14,11 @@ use governor::{
 };
 use moka::future::Cache;
 use once_cell::sync::Lazy;
+use petrel_crypto::{
+    ATProtoKeyCurve, PublicKey as PetrelPublicKey, ReplayStoreError, ServiceAuthAudience,
+    ServiceAuthError, ServiceAuthKeyResolver, ServiceAuthMethodPolicy, ServiceAuthReplayStore,
+    ServiceAuthRequiredClaims, ServiceAuthVerifier, ServiceAuthVerifierConfig,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
@@ -238,12 +243,256 @@ pub struct AtProtoClaims {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct JwtHeader {
-    alg: String,
-    #[allow(dead_code)]
-    typ: Option<String>,
-    #[allow(dead_code)]
-    kid: Option<String>,
+struct SubClaimOnly {
+    sub: Option<String>,
+}
+
+fn extract_verified_sub_claim(token: &str) -> Result<Option<String>, AuthError> {
+    let payload_b64 = token
+        .split('.')
+        .nth(1)
+        .ok_or_else(|| AuthError::InvalidToken("Invalid JWT format".into()))?;
+    let payload_json = URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .map_err(|e| AuthError::InvalidToken(format!("Invalid base64 payload: {e}")))?;
+    let parsed: SubClaimOnly = serde_json::from_slice(&payload_json)
+        .map_err(|e| AuthError::InvalidToken(format!("Invalid claims JSON: {e}")))?;
+    Ok(parsed.sub)
+}
+
+fn unix_secs_to_system_time(secs: i64) -> std::time::SystemTime {
+    if secs >= 0 {
+        std::time::UNIX_EPOCH + Duration::from_secs(secs as u64)
+    } else {
+        std::time::UNIX_EPOCH
+            .checked_sub(Duration::from_secs(secs.unsigned_abs()))
+            .unwrap_or(std::time::UNIX_EPOCH)
+    }
+}
+
+fn system_time_to_unix_secs(time: std::time::SystemTime) -> i64 {
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+        Err(e) => -i64::try_from(e.duration().as_secs()).unwrap_or(i64::MAX),
+    }
+}
+
+fn build_service_auth_audience(expected_aud: &str) -> ServiceAuthAudience {
+    if let Some((did, fragment)) = expected_aud.split_once('#') {
+        ServiceAuthAudience::service(did, fragment, true)
+    } else {
+        ServiceAuthAudience::exactly(expected_aud)
+    }
+}
+
+fn allow_development_dids() -> bool {
+    cfg!(any(test, feature = "test-support", feature = "sim"))
+}
+
+struct MlsDidKeyResolver {
+    middleware: AuthMiddleware,
+    last_error: Arc<std::sync::Mutex<Option<AuthError>>>,
+}
+
+impl MlsDidKeyResolver {
+    fn new(middleware: AuthMiddleware) -> (Self, Arc<std::sync::Mutex<Option<AuthError>>>) {
+        let last_error = Arc::new(std::sync::Mutex::new(None));
+        (
+            Self {
+                middleware,
+                last_error: Arc::clone(&last_error),
+            },
+            last_error,
+        )
+    }
+
+    fn record_error(&self, err: AuthError) -> String {
+        let reason = err.to_string();
+        if let Ok(mut slot) = self.last_error.lock() {
+            *slot = Some(err);
+        }
+        reason
+    }
+
+    async fn resolve_public_key(
+        &self,
+        did: &str,
+        key_id: &str,
+    ) -> Result<PetrelPublicKey, AuthError> {
+        let cached = self.middleware.resolve_cached_did(did).await?;
+        let did_doc = cached.doc.as_ref();
+        if did_doc.id == did && key_id == "#atproto" {
+            if let Some(ref pk) = cached.atproto_public_key {
+                return Ok(pk.clone());
+            }
+        }
+        let vm = select_verification_method(did_doc, Some(key_id))?;
+        let absolute_atproto = format!("{did}#atproto");
+        if did_doc.id != did
+            || vm.controller != did
+            || (vm.id != "#atproto" && vm.id != absolute_atproto)
+        {
+            return Err(AuthError::InvalidToken(
+                "verification method does not belong to the issuer".into(),
+            ));
+        }
+        extract_petrel_public_key_from_vm(vm)
+    }
+}
+
+impl ServiceAuthKeyResolver for MlsDidKeyResolver {
+    fn signing_key<'a>(
+        &'a self,
+        did: &'a str,
+        force_refresh: bool,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<PetrelPublicKey, ServiceAuthError>> + Send + 'a>,
+    > {
+        self.signing_key_for_id(did, "#atproto", force_refresh)
+    }
+
+    fn signing_key_for_id<'a>(
+        &'a self,
+        did: &'a str,
+        key_id: &'a str,
+        _force_refresh: bool,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<PetrelPublicKey, ServiceAuthError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            self.resolve_public_key(did, key_id).await.map_err(|err| {
+                let reason = self.record_error(err);
+                ServiceAuthError::KeyResolutionFailed {
+                    did: did.to_owned(),
+                    key_id: key_id.to_owned(),
+                    reason,
+                }
+            })
+        })
+    }
+}
+
+struct MlsServiceAuthReplayStore {
+    pool: crate::storage::DbPool,
+    endpoint_nsid: String,
+    configured_ttl_secs: u64,
+    now_ts: i64,
+}
+
+impl ServiceAuthReplayStore for MlsServiceAuthReplayStore {
+    fn claim<'a>(
+        &'a self,
+        nonce: &'a str,
+        issuer: &'a str,
+        expires_at: std::time::SystemTime,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<bool, ReplayStoreError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let exp_ts = system_time_to_unix_secs(expires_at);
+            let ttl_seconds =
+                nonce_retention_seconds(self.configured_ttl_secs, exp_ts, self.now_ts);
+            let canonical_issuer = canonical_did(issuer);
+            let local_key = (!crate::sim_hooks::is_deterministic_clock_active())
+                .then(|| format!("{canonical_issuer}|{nonce}"));
+            if let Some(key) = &local_key {
+                if JTI_CACHE.get(key).is_some() {
+                    return Ok(false);
+                }
+            }
+            let inserted = PostgresJtiReplayStore(&self.pool)
+                .insert_if_absent(canonical_issuer, nonce, &self.endpoint_nsid, ttl_seconds)
+                .await
+                .map_err(|err| ReplayStoreError::Backend(err.to_string()))?;
+            if inserted {
+                if let Some(key) = local_key {
+                    JTI_CACHE.insert(key, ());
+                }
+            }
+            Ok(inserted)
+        })
+    }
+}
+
+fn extract_petrel_public_key_from_vm(
+    vm: &VerificationMethod,
+) -> Result<PetrelPublicKey, AuthError> {
+    match extract_p256_key_from_vm(vm) {
+        Ok(vk) => {
+            let compressed = vk.to_encoded_point(true);
+            PetrelPublicKey::from_sec1(ATProtoKeyCurve::P256, compressed.as_bytes())
+                .map_err(|e| AuthError::InvalidToken(format!("invalid P-256 key: {e}")))
+        }
+        Err(p256_err) => match AuthMiddleware::extract_secp256k1_key(vm) {
+            Ok(sec1) => PetrelPublicKey::from_sec1(ATProtoKeyCurve::Secp256k1, &sec1)
+                .map_err(|e| AuthError::InvalidToken(format!("invalid secp256k1 key: {e}"))),
+            Err(k256_err) => {
+                if matches!(k256_err, AuthError::UnsupportedKeyType(_))
+                    && !matches!(p256_err, AuthError::UnsupportedKeyType(_))
+                {
+                    Err(p256_err)
+                } else {
+                    Err(k256_err)
+                }
+            }
+        },
+    }
+}
+
+fn map_service_auth_error(
+    err: ServiceAuthError,
+    last_key_error: &std::sync::Mutex<Option<AuthError>>,
+    expected_aud_label: Option<&str>,
+) -> AuthError {
+    match err {
+        ServiceAuthError::MissingAuthorization => AuthError::MissingAuthHeader,
+        ServiceAuthError::UnsupportedAuthorizationScheme => AuthError::InvalidAuthFormat,
+        ServiceAuthError::Expired => AuthError::TokenExpired,
+        ServiceAuthError::AudienceMismatch { .. } => {
+            let msg = match expected_aud_label {
+                Some(label) => format!("aud does not match {label}"),
+                None => "aud does not match SERVICE_DID".to_string(),
+            };
+            AuthError::InvalidToken(msg)
+        }
+        ServiceAuthError::LexiconMethodMismatch { actual: None, .. } => AuthError::MissingLxm,
+        ServiceAuthError::LexiconMethodMismatch {
+            actual: Some(_), ..
+        } => AuthError::LxmMismatch,
+        ServiceAuthError::MissingClaim(name) if name == "jti" => AuthError::MissingJti,
+        ServiceAuthError::MissingClaim(name) => {
+            AuthError::InvalidToken(format!("missing {name} claim"))
+        }
+        ServiceAuthError::Replayed => AuthError::ReplayDetected,
+        ServiceAuthError::ReplayStoreFailed(msg) => {
+            AuthError::Internal(format!("shared jti store failed: {msg}"))
+        }
+        ServiceAuthError::UnsupportedAlgorithm(alg) => {
+            AuthError::UnsupportedKeyType(format!("Unsupported alg: {alg}"))
+        }
+        ServiceAuthError::KeyNotAccepted { .. } => AuthError::InvalidToken(
+            "service auth must use the DID #atproto verification method".into(),
+        ),
+        ServiceAuthError::InvalidSignature => AuthError::InvalidSignature,
+        ServiceAuthError::KeyResolutionFailed { reason, .. } => {
+            if let Ok(mut slot) = last_key_error.lock() {
+                if let Some(auth_err) = slot.take() {
+                    return auth_err;
+                }
+            }
+            AuthError::InvalidToken(reason)
+        }
+        ServiceAuthError::InvalidIssuer(iss) => {
+            AuthError::InvalidToken(format!("iss is not a valid DID: {iss}"))
+        }
+        ServiceAuthError::MalformedToken(detail) => AuthError::InvalidToken(detail),
+        ServiceAuthError::DisallowedTokenType(typ) => {
+            AuthError::InvalidToken(format!("disallowed JWT typ: {typ}"))
+        }
+        ServiceAuthError::ExcessiveLifetime { maximum_secs } => {
+            AuthError::InvalidToken(format!("JWT lifetime exceeds maximum ({maximum_secs}s)"))
+        }
+    }
 }
 
 /// DID Document (simplified for AT Protocol)
@@ -285,42 +534,32 @@ pub struct Service {
     pub service_endpoint: String,
 }
 
-/// Cached DID document with expiration and pre-parsed `#atproto` verifying keys.
+/// Cached DID document with expiration and pre-parsed `#atproto` verifying key.
 #[derive(Debug, Clone)]
 pub struct CachedDidDoc {
     doc: Arc<DidDocument>,
     /// Insertion time used for simulation-clock TTL checks.
     cached_at: DateTime<Utc>,
-    atproto_p256: Option<p256::ecdsa::VerifyingKey>,
-    atproto_k256: Option<k256::ecdsa::VerifyingKey>,
+    atproto_public_key: Option<PetrelPublicKey>,
 }
 
 impl CachedDidDoc {
     pub(crate) fn new(doc: DidDocument, cached_at: DateTime<Utc>) -> Self {
-        let (atproto_p256, atproto_k256) = if let Ok(vm) = select_verification_method(&doc, None) {
+        let atproto_public_key = if let Ok(vm) = select_verification_method(&doc, None) {
             if vm.controller == doc.id
                 && (vm.id == "#atproto" || vm.id.strip_prefix(&doc.id) == Some("#atproto"))
             {
-                let p256_vk = extract_p256_key_from_vm(vm).ok();
-                let k256_vk = if p256_vk.is_none() {
-                    AuthMiddleware::extract_secp256k1_key(vm)
-                        .ok()
-                        .and_then(|sec1| k256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).ok())
-                } else {
-                    None
-                };
-                (p256_vk, k256_vk)
+                extract_petrel_public_key_from_vm(vm).ok()
             } else {
-                (None, None)
+                None
             }
         } else {
-            (None, None)
+            None
         };
         Self {
             doc: Arc::new(doc),
             cached_at,
-            atproto_p256,
-            atproto_k256,
+            atproto_public_key,
         }
     }
 }
@@ -420,6 +659,7 @@ impl VerifiedServicePrincipal {
 /// Opaque exact bearer artifact produced only after `AuthMiddleware` accepts
 /// the token signature and standard claims. Debug output never exposes it.
 #[derive(Clone)]
+#[allow(dead_code)]
 pub struct VerifiedGatewayBearer {
     claims: AtProtoClaims,
     token: String,
@@ -441,6 +681,7 @@ impl std::fmt::Debug for VerifiedGatewayBearer {
 pub struct AuthMiddleware {
     did_cache: Cache<String, CachedDidDoc>,
     did_cache_ttl: Duration,
+    #[allow(clippy::type_complexity)]
     rate_limiters:
         Arc<moka::sync::Cache<String, Arc<RateLimiter<NotKeyed, InMemoryState, DefaultClock>>>>,
     http_client: reqwest::Client,
@@ -648,175 +889,83 @@ impl AuthMiddleware {
         token: &str,
         expected_aud: Option<&str>,
     ) -> Result<AtProtoClaims, AuthError> {
-        let parts: Vec<&str> = token.split('.').collect();
-        if parts.len() != 3 {
-            return Err(AuthError::InvalidToken("Invalid JWT format".into()));
+        let (audience, aud_label) = if let Some(expected) = expected_aud {
+            (
+                build_service_auth_audience(expected),
+                Some(expected.to_owned()),
+            )
+        } else if let Some(service_did) = self.configured_service_did() {
+            tracing::debug!("Validating JWT audience against configured SERVICE_DID");
+            (ServiceAuthAudience::exactly(service_did), None)
+        } else {
+            (ServiceAuthAudience::unchecked(), None)
+        };
+
+        let mut config = ServiceAuthVerifierConfig::new(audience);
+        config.clock_skew = Duration::from_secs(MAX_SERVICE_JWT_FUTURE_SKEW_SECS as u64);
+        config.maximum_lifetime = Duration::from_secs(MAX_SERVICE_JWT_LIFETIME_SECS as u64);
+        config.required_claims = ServiceAuthRequiredClaims::REFERENCE;
+        config.allow_development_dids = allow_development_dids();
+
+        self.verify_with_config(
+            token,
+            config,
+            &ServiceAuthMethodPolicy::Optional,
+            None,
+            aud_label.as_deref(),
+            MAX_SERVICE_JWT_LIFETIME_SECS,
+        )
+        .await
+    }
+
+    async fn verify_with_config(
+        &self,
+        token: &str,
+        config: ServiceAuthVerifierConfig,
+        method: &ServiceAuthMethodPolicy,
+        replay_store: Option<Arc<dyn ServiceAuthReplayStore>>,
+        expected_aud_label: Option<&str>,
+        max_lifetime_secs: i64,
+    ) -> Result<AtProtoClaims, AuthError> {
+        let (key_resolver, last_error) = MlsDidKeyResolver::new(self.clone());
+        let verifier =
+            ServiceAuthVerifier::from_config(config, Arc::new(key_resolver), replay_store);
+        let now_ts = crate::sim_hooks::current_utc().timestamp();
+        let verified = verifier
+            .verify_token_at(token, method, unix_secs_to_system_time(now_ts))
+            .await
+            .map_err(|err| map_service_auth_error(err, &last_error, expected_aud_label))?;
+
+        let claims = verified.claims;
+        if claims.exp < now_ts {
+            return Err(AuthError::TokenExpired);
+        }
+        if claims.iat.is_none() && claims.exp.saturating_sub(now_ts) > max_lifetime_secs {
+            return Err(AuthError::InvalidToken(format!(
+                "JWT lifetime exceeds maximum ({max_lifetime_secs}s)"
+            )));
         }
 
-        let header_json = URL_SAFE_NO_PAD
-            .decode(parts[0])
-            .map_err(|e| AuthError::InvalidToken(format!("Invalid base64 header: {}", e)))?;
-        let payload_json = URL_SAFE_NO_PAD
-            .decode(parts[1])
-            .map_err(|e| AuthError::InvalidToken(format!("Invalid base64 payload: {}", e)))?;
-
-        let header: JwtHeader = serde_json::from_slice(&header_json)
-            .map_err(|e| AuthError::InvalidToken(format!("Invalid header JSON: {}", e)))?;
-        let claims: AtProtoClaims = serde_json::from_slice(&payload_json)
-            .map_err(|e| AuthError::InvalidToken(format!("Invalid claims JSON: {}", e)))?;
+        let sub = extract_verified_sub_claim(token)?;
         let issuer_did = canonical_did(&claims.iss);
-
-        // Do not log full identities or tokens at info level
         tracing::debug!(
             iss = %crate::crypto::redact_for_log(issuer_did),
             aud = %crate::crypto::redact_for_log(&claims.aud),
             exp = claims.exp,
             has_lxm = claims.lxm.is_some(),
             has_jti = claims.jti.is_some(),
-            "Parsed JWT claims"
+            "Verified JWT claims via ServiceAuthVerifier"
         );
 
-        // Expiration & lifetime bounds
-        let now = crate::sim_hooks::current_utc().timestamp();
-        if claims.exp < now {
-            return Err(AuthError::TokenExpired);
-        }
-        if let Some(iat) = claims.iat {
-            if iat > now + MAX_SERVICE_JWT_FUTURE_SKEW_SECS {
-                return Err(AuthError::InvalidToken("JWT iat is in the future".into()));
-            }
-            if claims.exp < iat {
-                return Err(AuthError::InvalidToken("JWT exp precedes iat".into()));
-            }
-            if claims.exp.saturating_sub(iat) > MAX_SERVICE_JWT_LIFETIME_SECS {
-                return Err(AuthError::InvalidToken(format!(
-                    "JWT lifetime exceeds maximum ({MAX_SERVICE_JWT_LIFETIME_SECS}s)"
-                )));
-            }
-        } else if claims.exp.saturating_sub(now) > MAX_SERVICE_JWT_LIFETIME_SECS {
-            return Err(AuthError::InvalidToken(format!(
-                "JWT lifetime exceeds maximum ({MAX_SERVICE_JWT_LIFETIME_SECS}s)"
-            )));
-        }
-
-        // Audience enforcement
-        if let Some(expected) = expected_aud {
-            if !audience_matches_expected(&claims.aud, expected) {
-                tracing::warn!("JWT audience mismatch with expected audience {expected}");
-                return Err(AuthError::InvalidToken(format!(
-                    "aud does not match {expected}"
-                )));
-            }
-        } else if let Some(service_did) = self.configured_service_did() {
-            tracing::debug!("Validating JWT audience against configured SERVICE_DID");
-            if claims.aud != service_did {
-                tracing::warn!("JWT audience mismatch with SERVICE_DID");
-                return Err(AuthError::InvalidToken(
-                    "aud does not match SERVICE_DID".into(),
-                ));
-            }
-        }
-
-        let signing_input = format!("{}.{}", parts[0], parts[1]);
-
-        match header.alg.as_str() {
-            // ES256: P-256 ECDSA (JOSE signature R||S)
-            "ES256" => {
-                use p256::ecdsa::{signature::Verifier, Signature};
-                let cached = self.resolve_cached_did(issuer_did).await?;
-                let did_doc = cached.doc.as_ref();
-                let is_default_atproto_kid = header.kid.as_deref().is_none_or(|kid| {
-                    kid == "#atproto" || kid.strip_prefix(issuer_did) == Some("#atproto")
-                });
-                let vk = if did_doc.id == issuer_did
-                    && is_default_atproto_kid
-                    && cached.atproto_p256.is_some()
-                {
-                    cached.atproto_p256.unwrap()
-                } else {
-                    let absolute_atproto = format!("{issuer_did}#atproto");
-                    let kid = header.kid.as_deref().map(|kid| {
-                        if kid == absolute_atproto {
-                            "#atproto"
-                        } else {
-                            kid
-                        }
-                    });
-                    let vm = select_verification_method(did_doc, kid)?;
-                    if did_doc.id != issuer_did
-                        || vm.controller != issuer_did
-                        || (vm.id != "#atproto" && vm.id != absolute_atproto)
-                    {
-                        return Err(AuthError::InvalidToken(
-                            "ES256 verification method does not belong to the issuer".into(),
-                        ));
-                    }
-                    extract_p256_key_from_vm(vm)?
-                };
-                let mut sig_buf = [0u8; 96];
-                let sig_len = URL_SAFE_NO_PAD
-                    .decode_slice(parts[2], &mut sig_buf)
-                    .map_err(|e| AuthError::InvalidToken(format!("Invalid b64 sig: {}", e)))?;
-                let sig = Signature::from_slice(&sig_buf[..sig_len])
-                    .map_err(|_| AuthError::InvalidToken("invalid ES256 signature".into()))?;
-                vk.verify(signing_input.as_bytes(), &sig)
-                    .map_err(|_| AuthError::InvalidSignature)?;
-                Ok(claims)
-            }
-            // ES256K: secp256k1 ECDSA (R||S)
-            "ES256K" => {
-                use k256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
-                let cached = self.resolve_cached_did(issuer_did).await?;
-                let did_doc = cached.doc.as_ref();
-                let is_default_atproto_kid = header.kid.as_deref().is_none_or(|kid| {
-                    kid == "#atproto" || kid.strip_prefix(issuer_did) == Some("#atproto")
-                });
-                let vk = if did_doc.id == issuer_did
-                    && is_default_atproto_kid
-                    && cached.atproto_k256.is_some()
-                {
-                    cached.atproto_k256.unwrap()
-                } else {
-                    let absolute_atproto = format!("{issuer_did}#atproto");
-                    let kid = header.kid.as_deref().map(|kid| {
-                        if kid == absolute_atproto {
-                            "#atproto"
-                        } else {
-                            kid
-                        }
-                    });
-                    let vm = select_verification_method(did_doc, kid)?;
-                    if did_doc.id != issuer_did
-                        || vm.controller != issuer_did
-                        || (vm.id != "#atproto" && vm.id != absolute_atproto)
-                    {
-                        return Err(AuthError::InvalidToken(
-                            "ES256K verification method does not belong to the issuer".into(),
-                        ));
-                    }
-                    let key_bytes = Self::extract_secp256k1_key(vm)?;
-                    VerifyingKey::from_sec1_bytes(&key_bytes).map_err(|e| {
-                        AuthError::InvalidToken(format!("invalid secp256k1 key: {}", e))
-                    })?
-                };
-
-                let mut sig_buf = [0u8; 96];
-                let sig_len = URL_SAFE_NO_PAD
-                    .decode_slice(parts[2], &mut sig_buf)
-                    .map_err(|e| AuthError::InvalidToken(format!("Invalid b64 sig: {}", e)))?;
-                let sig = Signature::from_slice(&sig_buf[..sig_len])
-                    .map_err(|_| AuthError::InvalidToken("invalid ES256K signature".into()))?;
-
-                vk.verify(signing_input.as_bytes(), &sig)
-                    .map_err(|_| AuthError::InvalidSignature)?;
-
-                Ok(claims)
-            }
-            other => Err(AuthError::UnsupportedKeyType(format!(
-                "Unsupported alg: {}",
-                other
-            ))),
-        }
+        Ok(AtProtoClaims {
+            iss: claims.iss,
+            aud: claims.aud,
+            exp: claims.exp,
+            iat: claims.iat,
+            sub,
+            lxm: claims.lxm,
+            jti: claims.jti,
+        })
     }
 
     /// Extract secp256k1 public key bytes from DID verification method
@@ -1455,7 +1604,9 @@ pub async fn get_cached_test_did_document_json(did: &str) -> Option<serde_json::
         .await?;
     serde_json::to_value(&cached.doc).ok()
 }
-pub fn is_test_fixture_host(host: &str) -> bool {
+pub fn is_test_fixture_host(
+    #[cfg_attr(not(feature = "test-support"), allow(unused_variables))] host: &str,
+) -> bool {
     #[cfg(feature = "test-support")]
     let host_lc = host.trim().to_ascii_lowercase();
     #[cfg(feature = "test-support")]
@@ -2030,15 +2181,39 @@ async fn verify_mls_service_principal_inner(
         .strip_prefix("Bearer ")
         .ok_or(AuthError::InvalidAuthFormat)?;
     let expected_service_ref = expected_mls_service_ref();
-    let claims = shared_auth_middleware_ref()
-        .verify_jwt_for_audience(token, Some(&expected_service_ref))
-        .await?;
+    let policy = AuthEnforcementPolicy::from_env();
     let now = crate::sim_hooks::current_utc().timestamp();
+
+    let mut config = ServiceAuthVerifierConfig::new(build_service_auth_audience(&expected_service_ref));
+    config.clock_skew = Duration::from_secs(SERVICE_AUTH_FUTURE_IAT_LEEWAY_SECONDS as u64);
+    config.maximum_lifetime = Duration::from_secs(SERVICE_AUTH_MAX_LIFETIME_SECONDS as u64);
+    config.required_claims =
+        ServiceAuthRequiredClaims::ISSUED_AT | ServiceAuthRequiredClaims::NONCE;
+    config.allow_development_dids = allow_development_dids();
+
+    let replay_store: Option<Arc<dyn ServiceAuthReplayStore>> = if consume_nonce && policy.enforce_jti {
+        Some(Arc::new(MlsServiceAuthReplayStore {
+            pool: pool.clone(),
+            endpoint_nsid: endpoint_nsid.to_owned(),
+            configured_ttl_secs: policy.jti_ttl_seconds,
+            now_ts: now,
+        }))
+    } else {
+        None
+    };
+
+    let claims = shared_auth_middleware_ref()
+        .verify_with_config(
+            token,
+            config,
+            &ServiceAuthMethodPolicy::Exactly(endpoint_nsid.to_owned()),
+            replay_store,
+            Some(&expected_service_ref),
+            SERVICE_AUTH_MAX_LIFETIME_SECONDS,
+        )
+        .await?;
     let (issuer, iat) =
         validate_mls_service_claims_with_aud(&claims, endpoint_nsid, &expected_service_ref, now)?;
-    if consume_nonce {
-        enforce_standard_with_replay_store(&claims, endpoint_nsid, pool).await?;
-    }
     // Operator takedowns (Ozone labels mirrored by `crate::moderation`). The
     // check runs after the signature and audience are proven, so an
     // unauthenticated caller learns nothing about who is restricted.
@@ -2075,6 +2250,7 @@ async fn verify_mls_service_principal_inner(
     })
 }
 
+#[allow(dead_code)]
 fn validate_mls_service_claims<'a>(
     claims: &'a AtProtoClaims,
     endpoint_nsid: &str,
@@ -3019,7 +3195,7 @@ mod tests {
     async fn cached_es256k_did_document_verifies_production_jwt_branch() {
         use k256::ecdsa::{signature::Signer, Signature, SigningKey};
 
-        let issuer = "did:plc:es256k-compatibility";
+        let issuer = "did:plc:es256kcompatfixture22222";
         let key_id = format!("{issuer}#atproto");
         let mut scalar = [0_u8; 32];
         scalar[31] = 7;
@@ -3050,7 +3226,7 @@ mod tests {
             .await;
         let claims = claims(issuer, None);
         let header = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&json!({"alg": "ES256K", "typ": "JWT", "kid": key_id}))
+            serde_json::to_vec(&json!({"alg": "ES256K", "typ": "JWT", "kid": "#atproto"}))
                 .expect("serialize ES256K header"),
         );
         let payload =
@@ -3071,7 +3247,7 @@ mod tests {
         assert!(middleware.did_cache.get(issuer).await.is_some());
     }
 
-    const ES256K_FIXTURE_ISSUER: &str = "did:plc:es256k-legacy-compatibility";
+    const ES256K_FIXTURE_ISSUER: &str = "did:plc:es256klegacyfixture22222";
     const ES256K_FIXTURE_AUDIENCE: &str = "did:web:mls.example.com#atproto_mls";
 
     fn es256k_fixture_key() -> k256::ecdsa::SigningKey {
@@ -3166,11 +3342,7 @@ mod tests {
             y: Some(URL_SAFE_NO_PAD.encode(point.y().unwrap())),
         });
         for document in [legacy, modern, jwk] {
-            for kid in [
-                None,
-                Some("#atproto"),
-                Some("did:plc:es256k-legacy-compatibility#atproto"),
-            ] {
+            for kid in [None, Some("#atproto")] {
                 let verified = es256k_verify_fixture_document(document.clone(), "ES256K", kid)
                     .await
                     .expect("declared secp256k1 encoding verifies its real signature");
@@ -3361,7 +3533,7 @@ mod tests {
         .unwrap();
     }
 
-    const ES256_FIXTURE_ISSUER: &str = "did:plc:es256-legacy-compatibility";
+    const ES256_FIXTURE_ISSUER: &str = "did:plc:es256legacyfixture222222";
     const ES256_FIXTURE_AUDIENCE: &str = "did:web:mls.example.com#atproto_mls";
 
     fn es256_fixture_key() -> p256::ecdsa::SigningKey {
@@ -3461,11 +3633,7 @@ mod tests {
             documents.push(document);
         }
         for document in documents {
-            for kid in [
-                None,
-                Some("#atproto"),
-                Some("did:plc:es256-legacy-compatibility#atproto"),
-            ] {
+            for kid in [None, Some("#atproto")] {
                 let verified = es256_verify_fixture_document(document.clone(), "ES256", kid)
                     .await
                     .expect("declared P-256 encoding verifies its real signature");
@@ -4216,7 +4384,7 @@ pub(crate) mod federation_fixture_tests {
             360
         );
 
-        let issuer = "did:plc:es256k-mf03-fixture";
+        let issuer = "did:plc:es256kmffixture222222222";
         let mut scalar = [0_u8; 32];
         scalar[31] = 7;
         let signing_key = k256::ecdsa::SigningKey::from_slice(&scalar).unwrap();

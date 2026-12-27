@@ -293,6 +293,7 @@ impl TrustedRequestInstant {
         Ok(Self(CanonicalTimestamp::parse(&text)?))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn from_clock(
         clock: &dyn crate::sim_hooks::DsClock,
     ) -> Result<Self, AuthPrimitiveError> {
@@ -346,6 +347,7 @@ impl NumericDate {
         self.0
     }
 
+    #[allow(dead_code)]
     pub fn checked_add(self, seconds: i64) -> Result<Self, AuthPrimitiveError> {
         let value = self
             .0
@@ -355,6 +357,7 @@ impl NumericDate {
     }
 }
 
+#[allow(dead_code)]
 pub fn enrollment_grant_expiry(
     iat: NumericDate,
     auth_time: NumericDate,
@@ -401,7 +404,9 @@ pub struct ProofJti {
     decoded: Vec<u8>,
 }
 
+#[allow(dead_code)]
 impl ProofJti {
+    #[allow(dead_code)]
     pub fn parse(value: &str) -> Result<Self, AuthPrimitiveError> {
         let decoded = decode_canonical_base64url(value)?;
         if !(12..=32).contains(&decoded.len()) || !(16..=43).contains(&value.len()) {
@@ -465,9 +470,12 @@ pub fn validate_first_execution_signed_at(
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub struct TrustedExternalBase(String);
 
+#[allow(dead_code)]
 impl TrustedExternalBase {
+    #[allow(dead_code)]
     pub fn parse(
         value: &str,
         allowed_nondefault_ports: &BTreeSet<u16>,
@@ -550,6 +558,7 @@ impl TrustedExternalBase {
     }
 }
 
+#[allow(dead_code)]
 fn origin_hostname_is_valid(host: &str) -> bool {
     host.split('.').all(|label| {
         !label.is_empty()
@@ -670,9 +679,11 @@ impl CanonicalHttpMethod {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub struct DpopAuthorization<'a>(&'a str);
 
 impl<'a> DpopAuthorization<'a> {
+    #[allow(dead_code)]
     pub fn parse(value: &'a str) -> Result<Self, AuthPrimitiveError> {
         let token = value
             .strip_prefix("DPoP ")

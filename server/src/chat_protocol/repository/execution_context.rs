@@ -1157,7 +1157,7 @@ async fn metadata_author(
 async fn metadata_avatar(
     transaction: &mut Transaction<'_, Postgres>,
     plan: &ConversationPersistencePlan,
-    applied_at: DateTime<Utc>,
+    _applied_at: DateTime<Utc>,
 ) -> Result<Option<MetadataAvatarPersistence>, ExecutionContextHydrationError> {
     if plan.effects().kind() != PlanKind::Metadata {
         return Ok(None);
@@ -1184,6 +1184,7 @@ async fn metadata_avatar(
         .avatar_binding()
         .is_some_and(|binding| binding.blob_id() == signed_avatar.blob_id())
     {
+        #[allow(clippy::type_complexity)]
         let row: Option<(Uuid, Vec<u8>, i64, Uuid, i64, String, Uuid)> = sqlx::query_as(
             r#"
             SELECT avatar_blob_id,avatar_ciphertext_sha256,avatar_ciphertext_size,

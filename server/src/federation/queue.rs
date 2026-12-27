@@ -10,7 +10,7 @@ use super::group_relay::{
     deliver_join_request_event_to_remote_home, DeliverJoinRequestEventRequest, GroupRelayError,
     DELIVER_JOIN_REQUEST_EVENT_NSID,
 };
-use super::outbound::{DsResponse, OutboundClient, OutboundError};
+use super::outbound::{OutboundClient, OutboundError};
 use super::peer_policy;
 use super::receipt::result_bytes_for_receipt;
 use super::resolver::{DsResolver, ValidatedRemoteDestination};
@@ -146,6 +146,7 @@ pub fn check_idempotent_replay(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn check_capacity_bounds(
     target_ds_did: &str,
     convo_id: &str,
@@ -525,6 +526,7 @@ impl OutboundQueue {
 
     /// Run the background retry worker. Call from server startup; it returns
     /// when `shutdown` is cancelled.
+    #[allow(clippy::type_complexity)]
     pub async fn run_worker(
         &self,
         outbound: Arc<OutboundClient>,
@@ -548,6 +550,7 @@ impl OutboundQueue {
     }
 
     /// Run the background retry worker with configurable intervals and retention limits.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub async fn run_worker_with_intervals(
         &self,
         outbound: Arc<OutboundClient>,
@@ -1052,7 +1055,6 @@ impl OutboundQueue {
                                 true,
                             )
                             .await;
-                            return;
                         }
                     }
                 } else if resp.accepted {
@@ -1396,6 +1398,7 @@ impl OutboundQueue {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn resolve_target_endpoint(
         &self,
         item: &QueueItem,
@@ -1465,7 +1468,7 @@ impl OutboundQueue {
     ) -> Result<bool, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
 
-        store_federation_receipt_conn(&mut *tx, receipt, response_bytes).await?;
+        store_federation_receipt_conn(&mut tx, receipt, response_bytes).await?;
 
         if !settle_item(&mut *tx, &item.id, item.claim_token, "delivered", None).await? {
             return Ok(false);
@@ -1680,6 +1683,7 @@ pub(crate) async fn claim_due_heads(
         crate::sim_hooks::mint_entry_uuid_v4(b"outbound_queue.claim", &[ids[0].as_bytes()]);
     let lease_secs = 120.0;
 
+    #[allow(clippy::type_complexity)]
     let rows: Vec<(
         String,
         String,
@@ -1851,9 +1855,11 @@ pub(crate) async fn schedule_item_retry(
 /// 4. Atomic row and byte capacity limits:
 ///    - Per-peer pending rows and pending bytes limits.
 ///    - Per-conversation pending rows and pending bytes limits (when `convo_id` is non-empty).
+///
 ///    Both scaled adaptively by the peer's policy risk tier and rate limits.
 /// 5. Shared-transaction admission: runs inside caller's `tx`, guaranteeing that a full
 ///    queue rolls back the caller's transaction and never strands already committed work.
+#[allow(clippy::too_many_arguments)]
 pub async fn enqueue_c33_in_tx(
     _pool: &PgPool,
     tx: &mut sqlx::Transaction<'_, Postgres>,
@@ -2158,6 +2164,7 @@ pub async fn store_federation_receipt_conn(
     };
     let response_sha256: [u8; 32] = Sha256::digest(response_bytes).into();
 
+    #[allow(clippy::type_complexity)]
     let existing: Option<(
         String,
         Uuid,
@@ -2207,15 +2214,15 @@ pub async fn store_federation_receipt_conn(
             || stored_sender != receipt.sender_ds_did.as_str()
             || stored_receiver != receipt.receiver_ds_did.as_str()
             || stored_sequencer != receipt.sequencer_did.as_str()
-            || stored_term != receipt.sequencer_term as i64
+            || stored_term != receipt.sequencer_term
             || stored_envelope_sha256 != receipt.envelope_sha256.0.as_slice()
             || stored_result_sha256 != receipt.result_sha256.0.as_slice()
             || stored_source_entry_id != source_entry_id
-            || stored_source_entry_seq != receipt.source_locator.seq as i64
+            || stored_source_entry_seq != receipt.source_locator.seq
             || stored_source_entry_fingerprint
                 != receipt.source_locator.outer_entry_fingerprint.0.as_slice()
             || stored_response_bytes != response_bytes
-            || stored_response_sha256 != &response_sha256[..]
+            || stored_response_sha256 != response_sha256[..]
             || stored_signature != receipt.signature.0.as_slice()
         {
             return Err(sqlx::Error::Protocol(format!(
@@ -2239,11 +2246,11 @@ pub async fn store_federation_receipt_conn(
     .bind(receipt.sender_ds_did.as_str())
     .bind(receipt.receiver_ds_did.as_str())
     .bind(receipt.sequencer_did.as_str())
-    .bind(receipt.sequencer_term as i64)
+    .bind(receipt.sequencer_term)
     .bind(receipt.envelope_sha256.0.as_slice())
     .bind(receipt.result_sha256.0.as_slice())
     .bind(source_entry_id)
-    .bind(receipt.source_locator.seq as i64)
+    .bind(receipt.source_locator.seq)
     .bind(receipt.source_locator.outer_entry_fingerprint.0.as_slice())
     .bind(response_bytes)
     .bind(&response_sha256[..])
@@ -2255,6 +2262,7 @@ pub async fn store_federation_receipt_conn(
     match insert_res {
         Ok(_) => Ok(()),
         Err(sqlx::Error::Database(db_err)) if db_err.is_unique_violation() => {
+            #[allow(clippy::type_complexity)]
             let row: Option<(
                 String,
                 Uuid,
@@ -2304,15 +2312,15 @@ pub async fn store_federation_receipt_conn(
                     || stored_sender != receipt.sender_ds_did.as_str()
                     || stored_receiver != receipt.receiver_ds_did.as_str()
                     || stored_sequencer != receipt.sequencer_did.as_str()
-                    || stored_term != receipt.sequencer_term as i64
+                    || stored_term != receipt.sequencer_term
                     || stored_envelope_sha256 != receipt.envelope_sha256.0.as_slice()
                     || stored_result_sha256 != receipt.result_sha256.0.as_slice()
                     || stored_source_entry_id != source_entry_id
-                    || stored_source_entry_seq != receipt.source_locator.seq as i64
+                    || stored_source_entry_seq != receipt.source_locator.seq
                     || stored_source_entry_fingerprint
                         != receipt.source_locator.outer_entry_fingerprint.0.as_slice()
                     || stored_response_bytes != response_bytes
-                    || stored_response_sha256 != &response_sha256[..]
+                    || stored_response_sha256 != response_sha256[..]
                     || stored_signature != receipt.signature.0.as_slice()
                 {
                     return Err(sqlx::Error::Protocol(format!(

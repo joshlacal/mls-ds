@@ -1,11 +1,13 @@
 #![allow(unused_imports)]
 use super::*;
 
+#[allow(dead_code)]
 impl HydrationAuthority {
     /// Re-enters a persisted public control row only after re-verifying its
     /// separately retained exact signed wrapper. Stored canonical projection,
     /// special server fields, fingerprint, and the digest of the complete
     /// durable row are all compared before sealed state evidence is returned.
+    #[allow(dead_code)]
     pub(crate) fn hydrate_persisted_control(
         &self,
         row: PersistedControlRow,
@@ -599,6 +601,7 @@ impl PersistedControlRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PersistedControlAuthority {
     Transition(TransitionEvidence),
     Request(RequestEvidence),

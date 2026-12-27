@@ -11,9 +11,7 @@ use super::prelude::{
     discover_conversation_event_lock_scope, lock_conversation_event_scope, CanonicalDeviceIdentity,
     CanonicalLockScope, ConversationEventLockScope,
 };
-use crate::chat_protocol::state_machine::executor::{
-    apply_conversation_persistence_plan, ExecutionContext,
-};
+use crate::chat_protocol::state_machine::executor::apply_conversation_persistence_plan;
 use crate::chat_protocol::state_machine::{
     checked_artifact_bytes, AppliedTransition, ConversationPersistencePlan, ExecutorError,
     HistoricalExecutionWriteAuthority, HistoricalPlanWitness, HydrationAuthority,
@@ -31,7 +29,6 @@ use crate::federation::bootstrap::{
 use crate::federation::reconciliation::StrictCleanRemoteEvent;
 use crate::federation::{peer_policy, reconciliation};
 use crate::identity::canonical_did;
-use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
@@ -97,6 +94,7 @@ impl HistoricalWriteWitness {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum HistoricalLockedHead {
     Creation(core::LockedConversationHeadGuard),
     Existing(core::LockedConversationStateGuard),
@@ -130,10 +128,11 @@ impl<'borrow, 'conn> HistoricalPrefixAuthority<'borrow, 'conn> {
     ///
     /// Verifies the signer's registration and active keys in `chat.devices` /
     /// `chat.device_keys` under transaction locks.
+    #[allow(clippy::too_many_arguments)]
     async fn verify_and_bind_for_event(
         transaction: &'borrow mut Transaction<'conn, Postgres>,
         admission_digest: &[u8; 32],
-        closing_last_seq: i64,
+        _closing_last_seq: i64,
         selector: &RemotePrefixBootstrapSelector,
         participant_routes: &BTreeMap<String, Option<String>>,
         purpose: RemotePrefixAdmissionPurpose,
@@ -163,6 +162,7 @@ impl<'borrow, 'conn> HistoricalPrefixAuthority<'borrow, 'conn> {
         require_prefix_event_scope(transaction, event_scope, &signer_scope).await?;
 
         // 2. Lock and verify the signer's identity in the database.
+        #[allow(clippy::type_complexity)]
         let row: Option<(
             String,
             i64,
@@ -469,6 +469,7 @@ fn decode_and_rebind_control_entry(
         .map_err(|_| RemotePrefixBootstrapError::Authority)
 }
 
+#[allow(clippy::type_complexity)]
 fn acceptance_package_material(
     entry: &VerifiedControlEntry,
 ) -> Result<([u8; 32], Vec<u8>, [u8; 32]), RemotePrefixBootstrapError> {
@@ -913,7 +914,9 @@ pub(crate) async fn apply_remote_migrated_reset_clean_graph(
         }
     }
 
+    #[allow(clippy::type_complexity)]
     let load_verified_entry = |entry_bytes: &[u8],
+                               #[allow(clippy::type_complexity)]
                                signing_public_key: &[u8]|
      -> Result<
         (VerifiedControlEntry, [u8; 32], [u8; 32], DateTime<Utc>),
@@ -1233,6 +1236,7 @@ pub(crate) async fn apply_remote_clean_prefix(
         }
 
         // Return an existing sticky quarantine marker without changing it.
+        #[allow(clippy::type_complexity)]
         let sync_row: Option<(String, Option<String>, Option<i64>, i64, i64, i64, String)> =
             sqlx::query_as(
                 r#"
@@ -1288,6 +1292,7 @@ pub(crate) async fn apply_remote_clean_prefix(
                 .map_err(map_hydration_error)?;
 
         // Correctly routed existing remote conversation: check every source-bound clean row field
+        #[allow(clippy::type_complexity)]
         let local_entries: Vec<(
             i64,
             i64,

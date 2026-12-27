@@ -36,21 +36,11 @@ use crate::auth::AuthError;
 use crate::federation::receipt::CHAT_DELETE_ACCOUNT_DATA_NSID;
 use crate::storage::DbPool;
 
-/// Header carrying `base64url(partridgeWriteBody JSON)`.
-pub const WRITE_BODY_HEADER: &str = "catbird-partridge-write";
-/// Header carrying `base64url(Ed25519 sig over WRITE_DOMAIN || body bytes)`.
-pub const WRITE_SIGNATURE_HEADER: &str = "catbird-partridge-write-signature";
-/// Optional `deleteAccountData` header carrying `base64url(keyProof)`: the
-/// repository proof of the signing device's key, at most 16384 bytes decoded.
-pub const KEY_PROOF_HEADER: &str = "catbird-partridge-key-proof";
-/// Optional `deleteAccountData` header carrying `base64url(revocationProof)`: the
-/// repository proof of the deleting device's self-signed `blue.catbird.chat.deviceRevocation`
-/// record, at most 16384 bytes decoded.
-pub const REVOCATION_PROOF_HEADER: &str = "catbird-partridge-revocation-proof";
-/// Signature domain of `partridgeWriteBody`.
-pub const WRITE_DOMAIN: &[u8] = b"CATBIRD-PARTRIDGE-WRITE\0";
-/// Accepted skew between `signedAt` and the server instant.
-pub const WRITE_SKEW_SECONDS: i64 = 300;
+pub use crate::account_erasure::{
+    KEY_PROOF_HEADER, REVOCATION_PROOF_HEADER, WRITE_BODY_HEADER, WRITE_DOMAIN,
+    WRITE_SIGNATURE_HEADER, WRITE_SKEW_SECONDS,
+};
+pub(crate) use crate::account_erasure::{decode_b64, parse_device_id, write_headers, WriteBodyWire};
 
 /// The authenticated caller: an account DID and one of its current chat
 /// devices.
@@ -84,10 +74,6 @@ pub struct Admission {
     /// Present on device-signed reads; forwarded by `labyrinthRelay`.
     pub read: Option<ReadProof>,
 }
-
-#[path = "write_body_wire.rs"]
-mod write_body_wire;
-pub(crate) use write_body_wire::WriteBodyWire;
 
 /// The verified parts of a `labyrinthWriteBody`.
 #[derive(Clone, Debug)]
@@ -158,20 +144,6 @@ pub fn actor_device_from_query(query: Option<&str>) -> LabyrinthResult<Uuid> {
             "exactly one actorDeviceId is required",
         )),
     }
-}
-
-pub(crate) fn parse_device_id(value: &str) -> LabyrinthResult<Uuid> {
-    let id = Uuid::parse_str(value)
-        .map_err(|_| LabyrinthError::invalid("actorDeviceId is not a UUID"))?;
-    if id.hyphenated().to_string() != value
-        || id.get_version_num() != 4
-        || id.get_variant() != uuid::Variant::RFC4122
-    {
-        return Err(LabyrinthError::invalid(
-            "actorDeviceId must be a canonical lowercase UUIDv4",
-        ));
-    }
-    Ok(id)
 }
 
 /// Admit a query: service auth for `nsid`, the `actorDeviceId` param, and
@@ -412,26 +384,6 @@ pub async fn admit_account_deletion(
             .await?;
     bind_account_deletion_nonce(&principal, pool, intent).await?;
     Ok(admission)
-}
-
-/// The raw `labyrinthWriteBody` header values of a procedure, for the
-/// federation relay to forward verbatim.
-pub fn write_headers(headers: &HeaderMap) -> LabyrinthResult<(String, String)> {
-    let get = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned)
-            .ok_or_else(|| LabyrinthError::invalid(format!("missing {name} header")))
-    };
-    Ok((get(WRITE_BODY_HEADER)?, get(WRITE_SIGNATURE_HEADER)?))
-}
-
-/// Decode one forwarded base64url header value.
-pub fn decode_b64(what: &str, value: &str) -> LabyrinthResult<Vec<u8>> {
-    URL_SAFE_NO_PAD
-        .decode(value)
-        .map_err(|_| LabyrinthError::invalid(format!("{what} is not base64url")))
 }
 
 /// Verify a signed `labyrinthWriteBody` (decoded bytes `signed`, signature

@@ -797,6 +797,7 @@ pub(crate) enum ResetRequestTermination {
     /// A revocation of the requester's own device supersedes the request. Binds
     /// the revocation rather than a transition, because a revocation performs
     /// none; the composite FK guarantees the revocation targets THIS requester.
+    #[allow(dead_code)]
     SupersededByRevocation {
         terminal_revocation_id: Uuid,
         terminal_at: DateTime<Utc>,
@@ -1069,6 +1070,7 @@ pub(crate) enum LeafRecoveryKind {
     },
 }
 
+#[allow(dead_code)]
 impl LeafRecoveryKind {
     fn as_str(&self) -> &'static str {
         match self {
@@ -1302,6 +1304,7 @@ pub(crate) enum LeafRecoveryTermination {
         fulfilling_transition_id: Uuid,
         terminal_at: DateTime<Utc>,
     },
+    #[allow(dead_code)]
     Cancelled {
         terminal_signed_request_bytes: Vec<u8>,
         terminal_signing_transcript_bytes: Vec<u8>,
@@ -1543,6 +1546,7 @@ pub(crate) enum ReservationTermination {
         terminal_revocation_id: Uuid,
         terminal_at: DateTime<Utc>,
     },
+    #[allow(dead_code)]
     ReleasedByRequestDigest {
         terminal_request_digest: Vec<u8>,
         terminal_at: DateTime<Utc>,
@@ -1686,6 +1690,7 @@ impl PackageStatus {
 #[derive(Clone, Debug)]
 pub(crate) enum PackageSuccessor {
     Reserve,
+    #[allow(dead_code)]
     Reactivate,
     Consume {
         terminal_transition_id: Uuid,
@@ -2046,11 +2051,13 @@ pub(crate) async fn reserve_available_recovery_package(
 #[derive(Debug)]
 pub(crate) enum RecoveryTerminalTripleTermination<'a> {
     Fulfilled {
+        #[allow(dead_code)]
         authority: &'a RecoverySqlAuthoritySeal,
         transition_id: Uuid,
         terminal_at: DateTime<Utc>,
     },
     Cancelled {
+        #[allow(dead_code)]
         authority: &'a RecoverySqlAuthoritySeal,
         terminal_signed_request_bytes: &'a [u8],
         terminal_signing_transcript_bytes: &'a [u8],
@@ -2059,12 +2066,14 @@ pub(crate) enum RecoveryTerminalTripleTermination<'a> {
         terminal_at: DateTime<Utc>,
     },
     Expired {
+        #[allow(dead_code)]
         authority: &'a RecoverySqlAuthoritySeal,
         terminal_at: DateTime<Utc>,
     },
 }
 
 impl RecoveryTerminalTripleTermination<'_> {
+    #[allow(dead_code)]
     pub(crate) fn sql_projection(&self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Fulfilled { .. } => ("fulfilled", "consumed", "consumed"),
@@ -2073,6 +2082,7 @@ impl RecoveryTerminalTripleTermination<'_> {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn sql_bindings(
         &self,
     ) -> (
@@ -3399,7 +3409,7 @@ pub(crate) async fn insert_generation(
     .execute(&mut **transaction)
     .await?;
     register_conversation_space_if_migrated(
-        &mut **transaction,
+        transaction,
         generation.conversation_id,
         generation.generation,
         generation.activated_at,
@@ -3454,7 +3464,7 @@ pub(crate) async fn register_conversation_space_if_migrated(
             .filter(|did| !did.is_empty())
             .unwrap_or_else(|| "did:web:localhost".to_owned())
     };
-    let space_uri = catbird_server::space_host::conversation_space_ref(
+    let space_uri = catbird_server::space_primitives::conversation_space_ref(
         &authority_did,
         &format!("{conversation_id}-{generation}"),
     )

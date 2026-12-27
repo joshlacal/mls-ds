@@ -175,7 +175,7 @@ pub(crate) async fn expire_due_welcome_delivery(
     welcome_id: Uuid,
     observed_at: DateTime<Utc>,
 ) -> Result<WelcomeSweepOutcome, ExpirySweepError> {
-    if observed_at.timestamp_subsec_nanos() % 1_000_000 != 0 {
+    if !observed_at.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
         return Err(ExpirySweepError::TrustedInstantMismatch);
     }
     // Discovery grants no authority. Lock the exact stored recipient before the
@@ -221,7 +221,7 @@ pub(crate) async fn trusted_sweep_instant(
         sqlx::query_scalar("SELECT date_trunc('milliseconds', transaction_timestamp())")
             .fetch_one(&mut **transaction)
             .await?;
-    if instant.timestamp_subsec_nanos() % 1_000_000 != 0 {
+    if !instant.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
         return Err(ExpirySweepError::TrustedInstantMismatch);
     }
     Ok(instant)
@@ -344,6 +344,7 @@ pub async fn expire_due_published_requests(
                 continue;
             }
         };
+        #[allow(clippy::type_complexity)]
         let row: Option<(
             Uuid,
             String,

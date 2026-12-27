@@ -50,14 +50,19 @@ pub(crate) enum AcceptanceFacadeError {
     MissingMutation,
     InvalidCanonicalMaterial,
     Prelude(PreludeError),
+    #[allow(dead_code)]
     Primitive(AuthPrimitiveError),
     StateMachine(StateMachineError),
     Conversation(super::core::ConversationStateHydrationError),
     RecoveryPackage(super::core::RecoveryPackageHydrationError),
     Relationship(super::relationship::RelationshipRepositoryError),
+    #[allow(dead_code)]
     ExecutionContext(ExecutionContextHydrationError),
+    #[allow(dead_code)]
     Executor(ExecutorError),
+    #[allow(dead_code)]
     Database(sqlx::Error),
+    #[allow(dead_code)]
     Delivery(super::delivery::DeliveryRepositoryError),
 }
 macro_rules! from_error {
@@ -87,6 +92,7 @@ from_error!(super::delivery::DeliveryRepositoryError, Delivery);
 pub(crate) struct AcceptanceCanonicalResponse {
     bytes: Box<[u8]>,
     sha256: [u8; 32],
+    #[allow(dead_code)]
     binding_digest: [u8; 32],
 }
 impl AcceptanceCanonicalResponse {
@@ -117,6 +123,7 @@ impl AcceptanceCanonicalResponse {
     pub(crate) fn sha256(&self) -> &[u8; 32] {
         &self.sha256
     }
+    #[allow(dead_code)]
     fn validates(&self) -> bool {
         <[u8; 32]>::from(Sha256::digest(&self.bytes)) == self.sha256
             && self.binding_digest != [0; 32]
@@ -126,6 +133,7 @@ impl AcceptanceCanonicalResponse {
 pub(crate) struct AcceptanceTransactionOutcome {
     status: i32,
     response_bytes: Box<[u8]>,
+    #[allow(dead_code)]
     event_position: Option<i64>,
 }
 impl AcceptanceTransactionOutcome {
@@ -135,6 +143,7 @@ impl AcceptanceTransactionOutcome {
     pub(crate) fn response_bytes(&self) -> &[u8] {
         &self.response_bytes
     }
+    #[allow(dead_code)]
     pub(crate) fn event_position(&self) -> Option<i64> {
         self.event_position
     }
@@ -946,6 +955,7 @@ fn recovery_terminal_state_is_consistent(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn recovery_package_terminal_state_is_consistent(
     recovery_status: &str,
     reservation_status: &str,
@@ -974,11 +984,8 @@ fn recovery_package_terminal_state_is_consistent(
         }
         "superseded" | "cancelled" => {
             reservation_status == "released"
-                && if recovery_status == "cancelled" {
-                    package_status == "available"
-                        && package_terminal_transition_id.is_none()
-                        && package_terminal_revocation_id.is_none()
-                } else if reservation_terminal_transition_id.is_some() {
+                && if recovery_status == "cancelled" || reservation_terminal_transition_id.is_some()
+                {
                     package_status == "available"
                         && package_terminal_transition_id.is_none()
                         && package_terminal_revocation_id.is_none()
@@ -1055,6 +1062,7 @@ pub(crate) async fn accept_direct_request<T: PublicTransport>(
     {
         return Err(DirectAcceptanceError::NotPending);
     }
+    #[allow(clippy::type_complexity)]
     let existing: Option<(String,Option<Vec<u8>>,Option<Vec<u8>>)> = sqlx::query_as("SELECT consent,acceptance_digest,acceptance_proof FROM chat.direct_request_lifecycle WHERE request_id=$1")
         .bind(request_id).fetch_optional(&mut **tx).await?;
     if existing.is_some() {

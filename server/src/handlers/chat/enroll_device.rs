@@ -153,7 +153,7 @@ async fn enroll(
             auth_generation: 1,
             available_package_count: batch_count,
             created_at: chrono_to_datetime(trusted_at),
-            device_id: String::from(effect.device_id().to_string()),
+            device_id: effect.device_id().to_string(),
             device_name: Some(String::from(device_name.as_str())),
             dormant_at: None,
             key_id: String::from(key_id.as_str()),

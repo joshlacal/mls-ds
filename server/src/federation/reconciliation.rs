@@ -117,6 +117,7 @@ impl StrictCleanRemoteEvent {
         self.entry_id
     }
 
+    #[allow(private_interfaces)]
     pub fn entry_kind(&self) -> CleanEntryKind {
         self.entry_kind
     }
@@ -165,7 +166,7 @@ impl TryFrom<RemoteEvent> for StrictCleanRemoteEvent {
             .entry_kind
             .ok_or(StrictCleanRemoteEventError::MissingField("entryKind"))?;
         let entry_kind = CleanEntryKind::from_type_id(&entry_kind_str)
-            .ok_or_else(|| StrictCleanRemoteEventError::InvalidEntryKind(entry_kind_str))?;
+            .ok_or(StrictCleanRemoteEventError::InvalidEntryKind(entry_kind_str))?;
 
         let hash_bytes =
             event
@@ -647,6 +648,7 @@ pub(crate) fn reconciliation_interval_secs() -> u64 {
         .unwrap_or(30)
 }
 
+#[allow(clippy::type_complexity)]
 pub async fn run_reconciliation_worker(
     pool: PgPool,
     resolver: Arc<DsResolver>,
@@ -964,9 +966,7 @@ async fn reconcile_clean_conversation(
             || current_local.event_count != local_snapshot.event_count
             || current_local.digest_sha256 != local_snapshot.digest_sha256
         {
-            return Err(format!(
-                "concurrent local head movement during in-sync confirmation"
-            ));
+            return Err("concurrent local head movement during in-sync confirmation".to_string());
         }
 
         let now = crate::sim_hooks::current_utc();
@@ -1044,16 +1044,16 @@ async fn reconcile_clean_conversation(
         }
 
         if page.convo_id != convo_id {
-            return Err(format!("events page convo_id mismatch"));
+            return Err("events page convo_id mismatch".to_string());
         }
 
         let after_seq = cursor;
         if page.from_seq_exclusive != after_seq {
-            return Err(format!("events page from_seq_exclusive mismatch"));
+            return Err("events page from_seq_exclusive mismatch".to_string());
         }
 
         if page.to_seq_inclusive > remote_digest.last_seq || page.to_seq_inclusive <= after_seq {
-            return Err(format!("events page to_seq_inclusive out of bounds"));
+            return Err("events page to_seq_inclusive out of bounds".to_string());
         }
 
         let overlap_start = after_seq;
@@ -1168,9 +1168,7 @@ async fn reconcile_clean_conversation(
         }
 
         if expected_seq - 1 != page.to_seq_inclusive {
-            return Err(format!(
-                "events page last seq mismatch with to_seq_inclusive"
-            ));
+            return Err("events page last seq mismatch with to_seq_inclusive".to_string());
         }
 
         cursor = page.to_seq_inclusive;
@@ -1180,16 +1178,12 @@ async fn reconcile_clean_conversation(
         || remote_last_seq != remote_digest.last_seq
         || (remote_digest.last_seq > 0 && remote_last_epoch != remote_digest.epoch)
     {
-        return Err(format!(
-            "scanned remote events do not match remote digest counts"
-        ));
+        return Err("scanned remote events do not match remote digest counts".to_string());
     }
 
     let computed_remote_digest = remote_hasher.finalize();
     if computed_remote_digest != remote_digest.digest_sha256 {
-        return Err(format!(
-            "recomputed remote digest does not match advertised digest"
-        ));
+        return Err("recomputed remote digest does not match advertised digest".to_string());
     }
 
     let decision = if let Some((mismatch_seq, reason)) = first_mismatch {
@@ -1234,9 +1228,7 @@ async fn reconcile_clean_conversation(
                     != canonical_did(&stored_seq_ds_str)
                 || locked_term != stored_term
             {
-                return Err(format!(
-                    "concurrent conversation routing modification during quarantine"
-                ));
+                return Err("concurrent conversation routing modification during quarantine".to_string());
             }
 
             let current_local = local_clean_digest_state_tx(&mut tx, convo_uuid)
@@ -1245,7 +1237,7 @@ async fn reconcile_clean_conversation(
             if current_local.last_seq != local_snapshot.last_seq
                 || current_local.digest_sha256 != local_snapshot.digest_sha256
             {
-                return Err(format!("concurrent local head movement during quarantine"));
+                return Err("concurrent local head movement during quarantine".to_string());
             }
 
             let digest_vec = hex::decode(&local_snapshot.digest_sha256)
@@ -1319,9 +1311,7 @@ async fn reconcile_clean_conversation(
             if current_local.last_seq != local_snapshot.last_seq
                 || current_local.digest_sha256 != local_snapshot.digest_sha256
             {
-                return Err(format!(
-                    "concurrent local head movement during suffix apply"
-                ));
+                return Err("concurrent local head movement during suffix apply".to_string());
             }
 
             apply_remote_clean_events(
@@ -1384,9 +1374,7 @@ async fn reconcile_clean_conversation(
             .map_err(|e| e.to_string())?;
 
             if update_res.rows_affected() == 0 {
-                return Err(format!(
-                    "failed to update healthy sync state (quarantined concurrently)"
-                ));
+                return Err("failed to update healthy sync state (quarantined concurrently)".to_string());
             }
 
             tx.commit().await.map_err(|e| e.to_string())?;
@@ -1474,8 +1462,6 @@ pub(crate) enum ApplyRemoteCleanEventsError {
 fn classify_application_hydration_error(
     error: crate::chat_protocol::repository::core::ConversationStateHydrationError,
 ) -> ApplyRemoteCleanEventsError {
-    use std::error::Error as _;
-
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
     while let Some(current) = source {
         if current.is::<sqlx::Error>() {
@@ -1507,7 +1493,7 @@ pub(crate) async fn apply_remote_clean_events(
     .map_err(classify_application_hydration_error)?;
 
     let mut expected_head_seq = locked_convo.head().next_entry_seq();
-    let expected_coordinate = locked_convo.state().coordinate().clone();
+    let expected_coordinate = *locked_convo.state().coordinate();
 
     for event in events {
         let entry_id = event.entry_id();
@@ -1535,7 +1521,7 @@ pub(crate) async fn apply_remote_clean_events(
         }
 
         let signed_req = event.signed_request();
-        let outer_fp = event.outer_fingerprint();
+        let _outer_fp = event.outer_fingerprint();
 
         let mutation =
             crate::chat_protocol::transcript::decode_canonical_signed_mutation(signed_req)

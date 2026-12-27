@@ -114,6 +114,7 @@ use crate::chat_protocol::{
 /// inventory is authoritative (`getSubscriptionTicket` and `publishTyping`
 /// are POST, everything else GET).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum OrdinaryReadEndpoint {
     GetConversationState,
     GetEntries,
@@ -149,10 +150,12 @@ impl OrdinaryReadEndpoint {
 /// no public/general endpoint enum can be converted into either budget without
 /// the corresponding exhaustive closed match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(in crate::chat_protocol) enum InventoryReadEndpoint {
     GetConversations,
 }
 
+#[allow(dead_code)]
 impl InventoryReadEndpoint {
     pub(in crate::chat_protocol) const fn nsid(self) -> &'static str {
         "blue.catbird.chat.getConversations"
@@ -200,6 +203,7 @@ pub(in crate::chat_protocol) struct SingleReadAdmission {
 /// attempt is unrepresentable because the field is a fixed-size array of
 /// exactly this length and no push/reset/mint operation exists. Deliberately
 /// non-`Clone`, non-`Copy`, non-`Debug`, non-serde.
+#[allow(dead_code)]
 pub(in crate::chat_protocol) struct InventoryReadAdmission {
     attempts: [ReadAdmissionAttempt; 3],
 }
@@ -211,6 +215,7 @@ impl SingleReadAdmission {
 }
 
 impl InventoryReadAdmission {
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn into_attempts(self) -> [ReadAdmissionAttempt; 3] {
         self.attempts
     }
@@ -232,6 +237,7 @@ pub(in crate::chat_protocol) fn into_single_read_admission(
 /// Convert a sealed admission into the inventory budget against the exact
 /// closed inventory endpoint. The seam method validates the hidden
 /// endpoint/method binding and fails before SQL on any mismatch.
+#[allow(dead_code)]
 pub(in crate::chat_protocol) fn into_inventory_read_admission(
     admission: VerifiedReadAdmission,
     endpoint: InventoryReadEndpoint,
@@ -287,6 +293,7 @@ impl LockedReadDeviceAuthority {
     /// Checker, not a getter: the transaction identity never leaves the type.
     /// A guard minted under transaction A is terminal — never a retryable
     /// snapshot conflict — under transaction B.
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn verify_same_transaction(
         &self,
         txid: i64,
@@ -670,6 +677,7 @@ fn interval_id(interval: &AccessInterval) -> Uuid {
 /// C1's projection and the entitlement tests can name them; all field
 /// accessors are `pub(in crate::chat_protocol)` (BREAD-08).
 #[derive(Debug)]
+#[allow(clippy::enum_variant_names, dead_code)]
 pub(crate) enum CurrentConversationRelationshipWitness {
     CurrentOpenLeaf {
         participant_period_id: Uuid,
@@ -677,13 +685,16 @@ pub(crate) enum CurrentConversationRelationshipWitness {
         open_membership_interval_id: Uuid,
     },
     CurrentActiveParticipant {
+        #[allow(dead_code)]
         participant_period_id: Uuid,
     },
     CurrentPendingParticipant {
+        #[allow(dead_code)]
         participant_period_id: Uuid,
     },
 }
 
+#[allow(dead_code)]
 impl CurrentConversationRelationshipWitness {
     pub(in crate::chat_protocol) fn participant_period_id(&self) -> Uuid {
         match self {
@@ -721,6 +732,7 @@ impl CurrentConversationRelationshipWitness {
 /// The checked state authority for one conversation. `pub(crate)` per the
 /// frozen internal interfaces; every accessor is `pub(in crate::chat_protocol)`
 /// (BREAD-08).
+#[allow(dead_code)]
 pub(crate) struct ConversationStateReadAuthority {
     device: LockedReadDeviceAuthority,
     conversation: LockedConversationStateGuard,
@@ -730,6 +742,7 @@ pub(crate) struct ConversationStateReadAuthority {
     relationship: CurrentConversationRelationshipWitness,
 }
 
+#[allow(dead_code)]
 impl ConversationStateReadAuthority {
     pub(in crate::chat_protocol) fn conversation_id(&self) -> Uuid {
         self.conversation_id
@@ -968,6 +981,7 @@ async fn authorize_conversation_state_with_locked(
 /// interfaces; every accessor is `pub(in crate::chat_protocol)` (BREAD-08).
 pub(crate) enum EntryIntervalTerminalWitness {
     Open {
+        #[allow(dead_code)]
         observed_head_seq: u64,
         row_sha256: [u8; 32],
     },
@@ -980,6 +994,7 @@ pub(crate) enum EntryIntervalTerminalWitness {
     },
 }
 
+#[allow(dead_code)]
 impl EntryIntervalTerminalWitness {
     pub(in crate::chat_protocol) fn is_open(&self) -> bool {
         matches!(self, Self::Open { .. })
@@ -1002,6 +1017,7 @@ impl EntryIntervalTerminalWitness {
 /// One exact-device application interval witness. `pub(crate)` per the frozen
 /// internal interfaces; every accessor is `pub(in crate::chat_protocol)`
 /// (BREAD-08).
+#[allow(dead_code)]
 pub(crate) struct EntryIntervalWitness {
     membership_interval_id: Uuid,
     conversation_id: Uuid,
@@ -1013,7 +1029,9 @@ pub(crate) struct EntryIntervalWitness {
     terminal: EntryIntervalTerminalWitness,
 }
 
+#[allow(dead_code)]
 impl EntryIntervalWitness {
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn membership_interval_id(&self) -> Uuid {
         self.membership_interval_id
     }
@@ -1050,12 +1068,14 @@ impl EntryIntervalWitness {
 /// The exact control-recipient set bound at the same locked head/fence.
 /// `pub(crate)` per the frozen internal interfaces; accessors are
 /// `pub(in crate::chat_protocol)` (BREAD-08).
+#[allow(dead_code)]
 pub(crate) struct ControlRecipientFenceWitness {
     maximum_event_position: u64,
     maximum_entry_seq: u64,
     ordered_recipient_rows_sha256: [u8; 32],
 }
 
+#[allow(dead_code)]
 impl ControlRecipientFenceWitness {
     pub(in crate::chat_protocol) fn maximum_event_position(&self) -> u64 {
         self.maximum_event_position
@@ -1088,6 +1108,7 @@ impl EntryConversationReadAuthority {
 
 /// The checked entry authority. `pub(crate)` per the frozen internal
 /// interfaces; accessors are `pub(in crate::chat_protocol)` (BREAD-08).
+#[allow(dead_code)]
 pub(crate) struct EntryReadAuthority {
     conversation: EntryConversationReadAuthority,
     // Historical access is controls only, in this exact device's latest finite
@@ -1098,6 +1119,7 @@ pub(crate) struct EntryReadAuthority {
     control_recipient_fence: ControlRecipientFenceWitness,
 }
 
+#[allow(dead_code)]
 impl EntryReadAuthority {
     pub(in crate::chat_protocol) fn conversation(&self) -> &EntryConversationReadAuthority {
         &self.conversation
@@ -1204,7 +1226,7 @@ fn interval_row_binding_digest(
     digest.update(row.recipient_device_id.as_bytes());
     digest.update(row.start_seq.to_be_bytes());
     digest.update(row.opening_transition_id.as_bytes());
-    digest.update(&opening_fingerprint);
+    digest.update(opening_fingerprint);
     match (
         &row.terminal_seq,
         &row.closing_transition_id,
@@ -1225,7 +1247,7 @@ fn interval_row_binding_digest(
                 .as_slice()
                 .try_into()
                 .map_err(|_| ReadAuthorityError::Invariant)?;
-            digest.update(&closing_fingerprint);
+            digest.update(closing_fingerprint);
             digest.update((closing_kind.len() as u64).to_be_bytes());
             digest.update(closing_kind.as_bytes());
         }
@@ -1669,6 +1691,7 @@ pub(crate) struct InventoryFenceWitness {
     captured_at: DateTime<Utc>,
 }
 
+#[allow(dead_code)]
 impl InventoryFenceWitness {
     pub(in crate::chat_protocol) fn protocol_instance_id(&self) -> Uuid {
         self.protocol_instance_id
@@ -1768,6 +1791,7 @@ pub(in crate::chat_protocol) async fn verify_inventory_fence(
 /// One per-conversation inventory authority. `pub(crate)` per the frozen
 /// internal interfaces; accessors are `pub(in crate::chat_protocol)`
 /// (BREAD-08).
+#[allow(dead_code)]
 pub(crate) struct ConversationInventoryAuthority {
     txid: i64,
     device_binding_sha256: [u8; 32],
@@ -1778,6 +1802,7 @@ pub(crate) struct ConversationInventoryAuthority {
     arm: ConversationInventoryArm,
 }
 
+#[allow(dead_code)]
 impl ConversationInventoryAuthority {
     pub(in crate::chat_protocol) fn txid(&self) -> i64 {
         self.txid
@@ -1828,6 +1853,7 @@ pub(crate) enum ConversationInventoryArm {
     },
 }
 
+#[allow(dead_code)]
 impl ConversationInventoryArm {
     pub(in crate::chat_protocol) fn participant_period_id(&self) -> Option<Uuid> {
         match self {

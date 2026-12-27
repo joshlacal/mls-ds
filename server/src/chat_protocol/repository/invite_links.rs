@@ -13,7 +13,7 @@ use crate::chat_protocol::{
     direct_request_transcript::present_endpoint_output,
     dpop::VerifiedChatDeviceRequest,
     invite_link::{
-        self, invite_redeem_archive_commitment_for_coordinate, validate_allowed_dids,
+        invite_redeem_archive_commitment_for_coordinate, validate_allowed_dids,
         validate_encrypted_preview, validate_invite_public_key, verify_link_proof, LinkProofInput,
         JOIN_ADD_MAX_TTL_SECONDS, MAX_ACTIVE_INVITE_LINKS_PER_CONVERSATION,
         MAX_PENDING_JOIN_REQUESTS_PER_CONVERSATION, MAX_PENDING_JOIN_REQUESTS_PER_REQUESTER,
@@ -36,7 +36,6 @@ use crate::federation::{
 };
 
 use super::{
-    auth::CompletedIdempotentResponse,
     coordinate::canonical_active_coordinate_json,
     delivery::{
         self, AppendEntry, DeliveryRepositoryError, EntryEntitlementKind, EntryRecipient,
@@ -102,8 +101,11 @@ pub(crate) enum InviteLinkRepositoryError {
     ReceiptSignerUnavailable,
     InvalidCanonicalMaterial,
     Prelude(PreludeError),
+    #[allow(dead_code)]
     Database(sqlx::Error),
+    #[allow(dead_code)]
     Delivery(DeliveryRepositoryError),
+    #[allow(dead_code)]
     Transition(TransitionRepositoryError),
 }
 
@@ -195,6 +197,7 @@ pub(crate) enum InviteLinkPushWake {
 
 /// Outcome of a signed invite-link or join-request procedure.
 #[derive(Debug)]
+#[allow(dead_code)]
 pub(crate) struct InviteLinkMutationOutcome {
     pub(crate) status: i32,
     pub(crate) response_bytes: Vec<u8>,
@@ -209,6 +212,7 @@ pub(crate) struct InviteLinkMutationOutcome {
 #[derive(Clone, Debug)]
 pub(crate) struct InlineKeyPackageInput {
     pub(crate) wrapper_bytes: Vec<u8>,
+    #[allow(dead_code)]
     pub(crate) declared_sha256: [u8; 32],
     pub(crate) declared_ref: [u8; 32],
 }
@@ -891,6 +895,7 @@ pub(crate) fn canonical_join_request_event_payload(
 }
 
 /// Emit a `#joinRequestEvent` to the supplied local devices.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn emit_join_request_event_to_devices(
     transaction: &mut Transaction<'_, Postgres>,
     kind: JoinRequestEventKind,
@@ -959,6 +964,7 @@ async fn supersede_prior_coordinate_work_preserving_join_add(
     // 1. Open leaf-recovery requests in this generation:
     //    - non-`joinAdd` at `prior_state_version`: expire if `applied_at >= expires_at`, else supersede.
     //    - `joinAdd`: NEVER superseded by same-generation `stateVersion` advance; ONLY expire if `applied_at >= expires_at`.
+    #[allow(clippy::type_complexity)]
     let open_recoveries: Vec<(Uuid, String, Vec<u8>, DateTime<Utc>, DateTime<Utc>)> =
         sqlx::query_as(
             r#"
@@ -1213,6 +1219,7 @@ async fn cancel_pending_join_requests_for_link(
     resolved_by_did: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<Vec<JoinRequestEventNotification>, InviteLinkRepositoryError> {
+    #[allow(clippy::type_complexity)]
     let pending: Vec<(Uuid, String, Option<String>, Vec<u8>, bool)> = sqlx::query_as(
         r#"
         SELECT join_request_id, requester_did, requester_home_ds_did, key_package_ref, key_package_reserved
@@ -1845,6 +1852,7 @@ async fn build_invite_link_replay_proof(
 
     // Load the durable completion record and verify its post-state witness matches
     // the exact endpoint mutation that succeeded.
+    #[allow(clippy::type_complexity)]
     let row: Option<(i32, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = sqlx::query_as(
         r#"
         SELECT response_status, response_bytes, response_sha256, request_digest, signature
@@ -3614,6 +3622,7 @@ async fn validate_and_lock_redeem_key_package(
         }
     }
 
+    #[allow(clippy::type_complexity)]
     let kp: Option<(Vec<u8>, Vec<u8>, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
         r#"
         SELECT wrapper_bytes, wrapper_sha256, not_before, not_after
@@ -4427,6 +4436,7 @@ async fn check_promotable_join_request_kp(
     if !device_active {
         return Ok(None);
     }
+    #[allow(clippy::type_complexity)]
     let kp: Option<(Vec<u8>, Vec<u8>, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
         r#"
         SELECT wrapper_bytes, wrapper_sha256, not_before, not_after
@@ -4772,12 +4782,12 @@ pub(crate) async fn query_list_own_join_requests(
     let mut seen = std::collections::HashSet::new();
     let mut merged: Vec<OwnJoinRequestRow> =
         Vec::with_capacity(local_rows.len() + remote_rows.len());
-    for row in local_rows.into_iter().chain(remote_rows.into_iter()) {
+    for row in local_rows.into_iter().chain(remote_rows) {
         if seen.insert(row.join_request_id) {
             merged.push(row);
         }
     }
-    merged.sort_by(|a, b| b.requested_at.cmp(&a.requested_at));
+    merged.sort_by_key(|row| std::cmp::Reverse(row.requested_at));
     merged.truncate(100);
 
     let requests: Vec<Value> = merged

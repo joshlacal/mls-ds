@@ -363,6 +363,7 @@ async fn send(
             .map_err(|_| ChatFailure::storage(ENDPOINT))?;
             let request_sha256 = delivery::signed_request_sha256(signed_req)
                 .map_err(|_| ChatFailure::invariant(ENDPOINT))?;
+            #[allow(clippy::type_complexity)]
             let candidates: Vec<(Vec<u8>, Option<uuid::Uuid>, Option<Vec<u8>>)> =
                 if has_replay_evidence {
                     sqlx::query_as(

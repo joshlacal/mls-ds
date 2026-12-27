@@ -118,6 +118,7 @@ async fn get_entries(
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn parse_query(
     query: Option<&str>,
 ) -> Result<(String, Uuid, u64, i64, bool, Option<i64>), ChatFailure> {

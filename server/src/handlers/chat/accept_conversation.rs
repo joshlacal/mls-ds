@@ -727,7 +727,7 @@ async fn handle_inner(
 
             return Ok(context::json_ok(presented_outcome));
         }
-        let current_status: Option<String> = sqlx::query_scalar(
+        let _current_status: Option<String> = sqlx::query_scalar(
             "SELECT status FROM chat.participants WHERE conversation_id = $1 AND user_did = $2 AND current_membership"
         )
         .bind(conversation_id)

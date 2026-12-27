@@ -47,9 +47,10 @@ mod membership;
 pub(crate) use membership::{
     active_device_key, recovery_window_for_home, stage_remote_group_participants,
     stage_verified_remote_device, try_relay_group_state_page, try_relay_home_group_operation,
-    try_relay_index_only_welcome, try_relay_labyrinth_directory,
-    try_relay_labyrinth_member_devices, try_relay_recovery_entries,
+    try_relay_index_only_welcome, try_relay_recovery_entries,
 };
+#[cfg(feature = "compat-servers")]
+pub(crate) use membership::{try_relay_labyrinth_directory, try_relay_labyrinth_member_devices};
 
 #[path = "remote_group_index.rs"]
 mod remote_group_index;
@@ -425,6 +426,7 @@ fn require_exact_s2s_scope(
     }
 }
 
+#[allow(clippy::result_large_err)]
 async fn verify_s2s_caller(
     state: &GroupRelayState,
     headers: &HeaderMap,
@@ -501,6 +503,7 @@ fn s2s_auth_failure(error: crate::auth::AuthError) -> Response {
 
 /// This DS's peer-policy store failing decided nothing (500); a policy that
 /// refuses the authenticated caller is `403 NotAuthorized`.
+#[allow(clippy::result_large_err)]
 async fn authorize_s2s_peer(state: &GroupRelayState, caller: &str) -> Result<String, Response> {
     let caller = crate::identity::canonical_did(caller).to_string();
     super::peer_policy::enforce_inbound_peer_policy(&state.pool, &caller)
@@ -804,6 +807,7 @@ pub(crate) async fn replay_remote_lifecycle_operation(
     let now =
         chrono::DateTime::from_timestamp_millis(crate::sim_hooks::current_utc().timestamp_millis())
             .ok_or_else(|| GroupRelayError::Internal("invalid replay instant".to_owned()))?;
+    #[allow(clippy::type_complexity)]
     let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>, i16)> = sqlx::query_as(
         "SELECT signed_request_sha256,response_sha256,response_bytes,response_status \
          FROM chat.remote_lifecycle_operation_replays \
@@ -835,6 +839,7 @@ pub(crate) async fn replay_remote_lifecycle_operation(
     Ok(Some(response))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn relay_remote_lifecycle_operation(
     pool: &DbPool,
     resolver: &super::DsResolver,
@@ -1188,6 +1193,7 @@ async fn retain_remote_lifecycle_result(
         .map_err(|error| GroupRelayError::Internal(error.to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay_remote_signed_operation(
     resolver: &super::DsResolver,
     sequencer: &str,
@@ -1555,7 +1561,7 @@ async fn sequence_relayed_lifecycle(
             )
         }
     };
-    let signed_value: Value = match serde_json::from_slice(&signed_bytes) {
+    let _signed_value: Value = match serde_json::from_slice(&signed_bytes) {
         Ok(value) if value == request.signed_request => value,
         Ok(_) => {
             return s2s_err(
@@ -2190,6 +2196,7 @@ async fn sequence_relayed_lifecycle(
     .await
 }
 
+#[allow(clippy::result_large_err)]
 async fn sequence_relayed_group_submit_transition(
     state: &GroupRelayState,
     caller_ds: &str,
@@ -2527,6 +2534,7 @@ fn relayed_traffic_failure(
     s2s_err(status, code, code)
 }
 
+#[allow(clippy::result_large_err)]
 async fn sequence_relayed_group_application_send(
     state: &GroupRelayState,
     caller_ds: &str,
@@ -3654,6 +3662,7 @@ async fn handle_deliver_group_entry(
 /// entry, bound to this conversation and signed with the calling sequencer's retained
 /// receipt method its authority names, is stored, verbatim. Resolution completes before
 /// any transaction.
+#[allow(clippy::result_large_err)]
 async fn verify_account_deletion(
     state: &GroupRelayState,
     sequencer_ds: &str,
@@ -3830,6 +3839,7 @@ async fn verify_and_apply_remote_sequencer_migration(
     };
 
     // Inspect local conversation head (read-only precheck).
+    #[allow(clippy::type_complexity)]
     let head_row: Option<(String, String, bool, Option<String>, i64, i64, bool)> =
         match sqlx::query_as(
             "SELECT c.kind, c.lifecycle, c.is_remote, c.sequencer_ds, c.sequencer_term, \
@@ -4473,6 +4483,7 @@ async fn verify_and_apply_remote_sequencer_migration(
     (StatusCode::OK, Json(json!({ "accepted": true }))).into_response()
 }
 
+#[allow(clippy::result_large_err)]
 async fn verify_and_wipe_remote_closed_conversation(
     state: &GroupRelayState,
     sequencer_ds: &str,

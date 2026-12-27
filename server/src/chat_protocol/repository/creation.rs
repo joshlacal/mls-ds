@@ -4,6 +4,7 @@
 // execution capsule, and endpoint-specific replay proof.  Handlers only pass
 // the caller-owned transaction and the already-arbitrated operation.
 
+#[cfg(test)]
 use base64::Engine as _;
 use catbird_server::blue_catbird::chat as chat_dto;
 use serde_json::{json, Value as JsonValue};
@@ -15,7 +16,6 @@ use crate::chat_protocol::{
     dpop::VerifiedChatDeviceRequest,
     model::AuthPrimitiveError,
     relationship_policy::{PublicTransport, RelationshipAuthority},
-    snapshot::PublicGroupSnapshotLifecycle,
     state_machine::{ExecutorError, HydrationAuthority, StateMachineError},
     transcript::{
         build_verified_control_entry, CanonicalControlEntryProducts, CanonicalControlServerFields,
@@ -64,15 +64,20 @@ pub(crate) enum CreationFacadeError {
     MissingMutation,
     InvalidCanonicalMaterial,
     Prelude(PreludeError),
+    #[allow(dead_code)]
     Primitive(AuthPrimitiveError),
     StateMachine(StateMachineError),
     CreationHead(CreationHeadHydrationError),
     DirectLookup(DirectConversationLookupError),
     InvitationQuota(InvitationQuotaHydrationError),
     Relationship(RelationshipRepositoryError),
+    #[allow(dead_code)]
     ExecutionContext(ExecutionContextHydrationError),
+    #[allow(dead_code)]
     Executor(ExecutorError),
+    #[allow(dead_code)]
     Database(sqlx::Error),
+    #[allow(dead_code)]
     Delivery(super::delivery::DeliveryRepositoryError),
 }
 
@@ -101,6 +106,7 @@ from_error!(super::delivery::DeliveryRepositoryError, Delivery);
 pub(crate) struct CreationCanonicalResponse {
     bytes: Box<[u8]>,
     sha256: [u8; 32],
+    #[allow(dead_code)]
     binding_digest: [u8; 32],
 }
 
@@ -132,6 +138,7 @@ impl CreationCanonicalResponse {
     pub(crate) fn sha256(&self) -> &[u8; 32] {
         &self.sha256
     }
+    #[allow(dead_code)]
     fn validates(&self) -> bool {
         <[u8; 32]>::from(Sha256::digest(&self.bytes)) == self.sha256
             && self.binding_digest == {
@@ -149,6 +156,7 @@ impl CreationCanonicalResponse {
 pub(crate) struct CreationTransactionOutcome {
     status: i32,
     response_bytes: Box<[u8]>,
+    #[allow(dead_code)]
     event_position: Option<i64>,
 }
 impl CreationTransactionOutcome {
@@ -158,6 +166,7 @@ impl CreationTransactionOutcome {
     pub(crate) fn response_bytes(&self) -> &[u8] {
         &self.response_bytes
     }
+    #[allow(dead_code)]
     pub(crate) fn event_position(&self) -> Option<i64> {
         self.event_position
     }

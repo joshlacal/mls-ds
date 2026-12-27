@@ -88,8 +88,7 @@ mod cursor;
 pub mod cursor;
 
 pub(crate) use cursor::{
-    mint_capability_token, CursorCodecError, CursorSealer, OsSecureRandom, SealedCapability,
-    SealerBinding, SecureRandom,
+    CursorCodecError, CursorSealer, OsSecureRandom,
 };
 pub mod direct_request_transcript;
 /// Trusted-Nest token and DPoP cryptographic verification for clean chat.

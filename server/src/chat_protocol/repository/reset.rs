@@ -671,6 +671,7 @@ impl AppliedResetOperation {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum ResetTransactionOutcome {
     First(AppliedResetOperation),
     Replay(CompletedIdempotentResponse),
@@ -892,7 +893,6 @@ struct ResetReplaySuccessorRow {
 
 /// Reset-owned, private-constructor replay proof. Prelude can inspect the
 /// complete binding but cannot mint one or substitute loose endpoint facts.
-
 pub(in crate::chat_protocol::repository) struct ResetReplayPostStateProof {
     transaction_id: Box<str>,
     operation_id: Uuid,
@@ -3378,6 +3378,7 @@ enum ResetAuthorityBinding {
     RecordedForDisposal,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn seal_pending_reset(
     row: PendingResetRow,
     transaction_id: &str,
@@ -3691,7 +3692,7 @@ fn uuid_v4(value: Uuid) -> bool {
 }
 
 fn whole_millis(value: DateTime<Utc>) -> bool {
-    value.timestamp_millis() >= 0 && value.timestamp_subsec_nanos() % 1_000_000 == 0
+    value.timestamp_millis() >= 0 && value.timestamp_subsec_nanos().is_multiple_of(1_000_000)
 }
 
 fn candidate_device_digest(
@@ -3869,6 +3870,7 @@ fn reset_immutable_row_digest(
     digest.finalize().into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn locked_pending_reset_digest(
     transaction_id: &str,
     trusted_instant: DateTime<Utc>,

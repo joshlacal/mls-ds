@@ -270,7 +270,7 @@ pub(crate) fn plan_leaf_recovery_fulfillment_inner(
     });
     state
         .welcomes
-        .sort_by(|left, right| left.welcome_id.cmp(&right.welcome_id));
+        .sort_by_key(|left| left.welcome_id);
     sort_intervals(&mut state.intervals);
     validate_state(&state)?;
     effects.complete(Some(prior), &state);

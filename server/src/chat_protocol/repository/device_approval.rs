@@ -62,6 +62,7 @@ pub(crate) enum DeviceApprovalFacadeError {
     Database(#[from] sqlx::Error),
 }
 
+#[allow(dead_code)]
 pub(crate) enum DeviceApprovalTransactionOutcome {
     First {
         target_did: String,
@@ -422,7 +423,7 @@ async fn execute_first_device_approval(
             auth_generation: approved_view.auth_generation,
             available_package_count: approved_view.available_package_count,
             created_at: crate::atproto_conv::chrono_to_datetime(approved_view.created_at),
-            device_id: String::from(approved_view.device_id.to_string()),
+            device_id: approved_view.device_id.to_string(),
             device_name: Some(String::from(approved_view.device_name.as_str())),
             dormant_at: approved_view
                 .dormant_at
@@ -432,7 +433,7 @@ async fn execute_first_device_approval(
                 approved_view.last_active_at,
             )),
             reserved_package_count: approved_view.reserved_package_count,
-            signature_public_key: Bytes(Vec::from(approved_view.signing_public_key.clone())),
+            signature_public_key: Bytes(approved_view.signing_public_key.clone()),
             status: catbird_server::atproto_conv::open_enum(approved_view.status.as_str()),
             updated_at: crate::atproto_conv::chrono_to_datetime(approved_view.updated_at),
             verification_tier: catbird_server::atproto_conv::open_enum(

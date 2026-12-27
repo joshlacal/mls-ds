@@ -113,6 +113,7 @@ impl AllocatedProjectionRevisionGuard {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
 pub(crate) enum LockedRecoveryPackageStatus {
     Available,
     Reserved,
@@ -204,7 +205,7 @@ impl LockedInvitationQuotaGuard {
                         || fact.recipient_live > MAX_PROTOCOL_INTEGER
                 })
             || locked_at.timestamp_millis() < 0
-            || locked_at.timestamp_subsec_nanos() % 1_000_000 != 0
+            || !locked_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
             || durable_row_digest
                 != invitation_quota_guard_digest(
                     &transaction_id,
@@ -457,9 +458,9 @@ impl LockedWelcomeGuard {
             || opaque_welcome.is_empty()
             || <[u8; 32]>::from(Sha256::digest(&opaque_welcome)) != opaque_welcome_sha256
             || expires_at.timestamp_millis() < 0
-            || expires_at.timestamp_subsec_nanos() % 1_000_000 != 0
+            || !expires_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
             || locked_at.timestamp_millis() < 0
-            || locked_at.timestamp_subsec_nanos() % 1_000_000 != 0
+            || !locked_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
             || durable_row_digest
                 != locked_welcome_digest(
                     &transaction_id,
@@ -622,6 +623,7 @@ pub(crate) enum WelcomeLockError {
     #[error("clean-chat Welcome immutable or terminal graph is inconsistent")]
     ReadSetMismatch,
     #[error("clean-chat Welcome locked row is out of domain")]
+    #[allow(dead_code)]
     OutOfDomain,
     #[error("clean-chat Welcome guard invariant was violated")]
     GuardInvariant,
@@ -710,7 +712,7 @@ impl LockedRevocationTargetGuard {
             || BareDid::parse(&target_did).is_err()
             || !uuid_is_canonical_v4(target_device_id)
             || locked_at.timestamp_millis() < 0
-            || locked_at.timestamp_subsec_nanos() % 1_000_000 != 0
+            || !locked_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
             || durable_row_digest
                 != revocation_target_guard_digest(
                     &transaction_id,
@@ -927,9 +929,9 @@ impl LockedRevocationPackageGuard {
             || wrapper_sha256 == [0; 32]
             || !reservation_shape
             || not_after <= locked_at
-            || not_after.timestamp_subsec_nanos() % 1_000_000 != 0
+            || !not_after.timestamp_subsec_nanos().is_multiple_of(1_000_000)
             || locked_at.timestamp_millis() < 0
-            || locked_at.timestamp_subsec_nanos() % 1_000_000 != 0
+            || !locked_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
             || durable_row_digest
                 != revocation_package_guard_digest(
                     &transaction_id,
@@ -1141,7 +1143,7 @@ impl LockedRevocationFanoutGuard {
             || BareDid::parse(&target_did).is_err()
             || !uuid_is_canonical_v4(target_device_id)
             || locked_at.timestamp_millis() < 0
-            || locked_at.timestamp_subsec_nanos() % 1_000_000 != 0
+            || !locked_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
             || conversations.windows(2).any(|pair| {
                 pair[0].conversation_id.as_bytes() >= pair[1].conversation_id.as_bytes()
             })
@@ -2333,6 +2335,7 @@ fn revocation_fanout_manifest_digest(
 #[derive(Debug, Error)]
 pub(crate) enum RevocationScopeHydrationError {
     #[error("revocation target device is absent")]
+    #[allow(dead_code)]
     TargetMissing,
     #[error("revocation scope contains an out-of-domain durable row")]
     OutOfDomain,
@@ -2810,7 +2813,7 @@ pub(super) fn seal_locked_public_state_hydration(
         || encoded_tree_summary.is_empty()
         || expected_tree_summary_sha256 != actual_summary_sha256
         || locked_at.timestamp_millis() < 0
-        || locked_at.timestamp_subsec_nanos() % 1_000_000 != 0
+        || !locked_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
         || locked_generation_row_digest == [0; 32]
     {
         return None;
@@ -2829,6 +2832,7 @@ pub(super) fn seal_locked_public_state_hydration(
 }
 
 impl LockedPublicStateHydrationGuard {
+    #[allow(clippy::type_complexity)]
     pub(crate) fn into_parts(
         self,
     ) -> (
@@ -2893,7 +2897,7 @@ impl LockedDirectConversationLookupGuard {
             || BareDid::parse(&did_high).is_err()
             || did_low >= did_high
             || locked_at.timestamp_millis() < 0
-            || locked_at.timestamp_subsec_nanos() % 1_000_000 != 0
+            || !locked_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
             || matches!(
                 &outcome,
                 LockedDirectLookupOutcome::Existing {
@@ -4532,7 +4536,7 @@ pub(crate) async fn hydrate_locked_invitation_quota(
             .any(|did| BareDid::parse(did).is_err() || did == inviter_did)
         || new_recipient_dids.windows(2).any(|pair| pair[0] >= pair[1])
         || locked_at.timestamp_millis() < 0
-        || locked_at.timestamp_subsec_nanos() % 1_000_000 != 0
+        || !locked_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
     {
         return Err(InvitationQuotaHydrationError::NonCanonicalScope);
     }
@@ -10295,7 +10299,7 @@ pub(crate) async fn load_reset_request_hydration_rows(
     // `validate_reset_work` requires the collection strictly increasing by
     // `request_id`. Sort in Rust so the ordering is independent of the database's
     // `reset_request_id` collation.
-    requests.sort_by(|left, right| left.request_id.cmp(&right.request_id));
+    requests.sort_by_key(|left| left.request_id);
     Ok(requests)
 }
 
@@ -11409,6 +11413,7 @@ pub(crate) async fn is_conversation_quarantined(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_conversation_quarantine(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -11468,7 +11473,6 @@ pub(crate) async fn record_conversation_quarantine(
 ///
 /// The returned guard remains valid only while `transaction` remains open. This
 /// function never begins, commits, or rolls back a transaction.
-
 #[allow(dead_code)]
 pub(crate) async fn hydrate_locked_conversation_state(
     transaction: &mut Transaction<'_, Postgres>,

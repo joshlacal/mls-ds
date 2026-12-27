@@ -92,6 +92,7 @@ impl EncodedPublicTreeSummary {
         &self.sha256
     }
 
+    #[allow(dead_code)]
     pub(crate) fn into_parts(self) -> (Vec<u8>, [u8; 32]) {
         (self.bytes, self.sha256)
     }
@@ -467,6 +468,7 @@ fn verify_actor_only_group_info(
     })
 }
 
+#[allow(clippy::type_complexity)]
 static VERIFIED_SNAPSHOT_BINDING_CACHE: std::sync::LazyLock<
     std::sync::RwLock<std::collections::HashSet<([u8; 32], [u8; 32])>>,
 > = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashSet::new()));
@@ -1310,6 +1312,7 @@ impl VerifiedRecoveryWelcome {
         &self.wire_bytes
     }
 
+    #[allow(dead_code)]
     pub(crate) fn inner_bytes(&self) -> &[u8] {
         &self.inner_bytes
     }

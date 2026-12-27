@@ -481,7 +481,7 @@ async fn reserve_preparation(
     now: DateTime<Utc>,
     pair_routing: Option<&crate::federation::canonical_relay::PinnedAttemptPairRouting>,
 ) -> Result<Vec<u8>, DirectRequestStoreError> {
-    require_transaction(tx, &lock).await?;
+    require_transaction(tx, lock).await?;
     if let Some(row) = &lock.row {
         if let Some(bytes) = row.terminal_bytes()? {
             return Ok(bytes.to_vec());

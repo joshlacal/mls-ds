@@ -80,6 +80,7 @@ pub(crate) struct ReplayAuditIds {
     auth_transaction: Option<Uuid>,
 }
 
+#[allow(dead_code)]
 impl ReplayAuditIds {
     pub(crate) fn token(self) -> Uuid {
         self.token
@@ -514,6 +515,7 @@ pub(crate) async fn preflight_completed_response(
     admission: &SignedOperationAdmission,
 ) -> Result<Option<CompletedResponsePreflight>, AuthRepositoryError> {
     let operation_id = admission.operation_id()?;
+    #[allow(clippy::type_complexity)]
     let row: Option<(Vec<u8>, i32, Option<Vec<u8>>, Vec<u8>)> = sqlx::query_as(
         "SELECT request_digest, completed_status, response_bytes, response_sha256
            FROM chat.idempotency_records
@@ -706,6 +708,7 @@ impl CanonicalOperationReservationGuard {
 /// from a repository-issued `BusinessAuthorityGuard`; no field constructor,
 /// clone, or loose-value reseal exists.
 #[derive(Debug)]
+#[allow(dead_code)]
 pub(crate) struct G6BusinessAuthorityBinding {
     transaction_id: String,
     actor_did: String,
@@ -718,7 +721,9 @@ pub(crate) struct G6BusinessAuthorityBinding {
     domain_digest: [u8; 32],
 }
 
+#[allow(dead_code)]
 impl G6BusinessAuthorityBinding {
+    #[allow(dead_code)]
     pub(crate) fn transaction_id(&self) -> &str {
         &self.transaction_id
     }
@@ -832,6 +837,7 @@ impl BusinessAuthorityGuard {
 
     /// Seal this already-locked authority for the G6 prelude without exposing
     /// any constructor that accepts caller-selected authority fields.
+    #[allow(dead_code)]
     pub(crate) fn seal_g6_binding(&self) -> Option<G6BusinessAuthorityBinding> {
         if self.class != RepositoryAuthorityClass::ExistingDevice {
             return None;
@@ -868,6 +874,7 @@ impl BusinessAuthorityGuard {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 fn g6_business_authority_digest(
     transaction_id: &str,
     actor_did: &str,
@@ -1370,6 +1377,7 @@ pub(crate) async fn test_recheck_business_authority(
     })
 }
 
+#[allow(dead_code)]
 pub(super) async fn reserve_canonical_operation(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
@@ -2418,15 +2426,15 @@ pub(crate) async fn test_arbitrate_business_idempotency(
     }
 }
 
+#[allow(dead_code)]
 async fn validate_completed_business_authority(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
 ) -> Result<(), AuthRepositoryError> {
-    if authority.endpoint().as_str() == "blue.catbird.chat.revokeDevice" {
-        if validate_completed_self_revocation_authority(transaction, authority).await? {
+    if authority.endpoint().as_str() == "blue.catbird.chat.revokeDevice"
+        && validate_completed_self_revocation_authority(transaction, authority).await? {
             return Ok(());
         }
-    }
     let state = match lock_device_and_key(
         transaction,
         authority.subject().as_str(),
@@ -2481,6 +2489,7 @@ async fn validate_completed_business_authority(
     }
 }
 
+#[allow(dead_code)]
 async fn validate_completed_self_revocation_authority(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
@@ -2786,8 +2795,8 @@ pub(super) async fn persist_enrollment_bootstrap_effects(
         Some(CanonicalValueRef::Bytes(value)) => value,
         _ => return Err(AuthRepositoryError::RequestBindingMismatch),
     };
-    if !authority.is_standard_service_auth() {
-        if mutation.key_id().as_str()
+    if !authority.is_standard_service_auth()
+        && mutation.key_id().as_str()
             != authority
                 .pre_replay()
                 .enrollment()
@@ -2797,7 +2806,6 @@ pub(super) async fn persist_enrollment_bootstrap_effects(
         {
             return Err(AuthRepositoryError::RequestBindingMismatch);
         }
-    }
 
     let trusted_at = scope.trusted_instant();
     sqlx::query(
@@ -3146,6 +3154,7 @@ async fn erased_send_outcome(
 /// Loads exact completed material and validates the current or retained
 /// terminal authority before the response capability crosses the auth module.
 /// No repository sibling can observe response bytes from an unvalidated row.
+#[allow(dead_code)]
 pub(super) async fn load_validated_completed_business_replay(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
@@ -3243,6 +3252,7 @@ pub(super) async fn load_validated_completed_replenishment_replay(
 /// transition post-state to hydrate, but the replay still uses the exact
 /// signed request material and the current actor identity lock before bytes
 /// are exposed.
+#[allow(dead_code)]
 pub(super) async fn load_validated_completed_blob_replay(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &SignedOperationReplayAuthority,
@@ -3538,6 +3548,7 @@ async fn lock_existing_authority(
     Ok(state)
 }
 
+#[allow(dead_code)]
 async fn lock_device_and_key(
     transaction: &mut Transaction<'_, Postgres>,
     subject: &str,
@@ -3881,6 +3892,7 @@ fn request_material_for_canonical(
     }))
 }
 
+#[allow(dead_code)]
 fn request_material_for_authority(
     authority: &VerifiedChatDeviceRequest,
 ) -> Result<RequestMaterial, AuthRepositoryError> {
@@ -3976,7 +3988,7 @@ fn operation_id_from_canonical(
 ) -> Result<Uuid, AuthRepositoryError> {
     canonical
         .operation_id()
-        .map(|operation_id| canonical_uuid(operation_id))
+        .map(canonical_uuid)
         .map_err(AuthRepositoryError::Primitive)
 }
 
@@ -4042,6 +4054,7 @@ fn locked_state_matches_receipt(
         && receipt.locked_signing_key_sha256() == Some(&signing_key_sha256)
 }
 
+#[allow(dead_code)]
 fn completion_status_is_valid(status: i32) -> bool {
     (200..=599).contains(&status)
 }
@@ -4143,6 +4156,7 @@ fn endpoint_accepts_kind(endpoint: &str, kind: SignedMutationKind) -> bool {
     }
 }
 
+#[allow(dead_code)]
 fn completion_jkts(authority: &VerifiedChatDeviceRequest) -> (Option<&str>, Option<&str>) {
     if authority.is_standard_service_auth() {
         return (None, None);

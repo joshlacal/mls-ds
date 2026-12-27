@@ -38,6 +38,7 @@ fn repo_record_url(pds_endpoint: &str, user_did: &str, collection: &str, rkey: &
     )
 }
 
+#[allow(dead_code)]
 fn profile_record_url(pds_endpoint: &str, user_did: &str) -> String {
     repo_record_url(pds_endpoint, user_did, PROFILE_COLLECTION, PROFILE_RKEY)
 }
@@ -134,8 +135,8 @@ pub fn validate_canonical_did_web_host(host: &str, raw: &str) -> Result<String, 
         || hostname == "127.0.0.1"
         || hostname.to_ascii_lowercase().ends_with(".localhost");
 
-    if port_opt.is_some() {
-        if !(is_app_env_test && allow_insecure_http() && is_localhost) {
+    if port_opt.is_some()
+        && !(is_app_env_test && allow_insecure_http() && is_localhost) {
             return Err(FederationError::ResolutionFailed {
                 did: raw.to_string(),
                 kind: ResolutionFailureKind::InvalidDid(format!(
@@ -143,7 +144,6 @@ pub fn validate_canonical_did_web_host(host: &str, raw: &str) -> Result<String, 
                 )),
             });
         }
-    }
 
     // Reject trailing dot, leading dot, consecutive dots
     if hostname.starts_with('.') || hostname.ends_with('.') {
@@ -459,6 +459,7 @@ pub type UserDidResolverFn =
 #[derive(Clone)]
 pub struct DsResolver {
     pool: PgPool,
+    #[allow(dead_code)]
     http: reqwest::Client,
     self_did: String,
     self_endpoint: String,
@@ -946,7 +947,7 @@ impl DsResolver {
              JOIN ds_endpoints e ON m.ds_did = e.did \
              WHERE m.actor_did = $1 AND m.expires_at > $2 AND e.expires_at > $2",
         )
-        .bind(&canonical)
+        .bind(canonical)
         .bind(now)
         .fetch_optional(&self.pool)
         .await?;
@@ -973,7 +974,7 @@ impl DsResolver {
                AND m.expires_at > $2 - make_interval(secs => $3) \
                AND e.expires_at > $2 - make_interval(secs => $3)",
         )
-        .bind(&canonical)
+        .bind(canonical)
         .bind(now)
         .bind(self.cache_ttl_secs.max(0) as f64)
         .fetch_optional(&self.pool)
@@ -998,7 +999,7 @@ impl DsResolver {
             "SELECT did, endpoint, supported_cipher_suites \
              FROM ds_endpoints WHERE did = $1 AND expires_at > $2",
         )
-        .bind(&canonical)
+        .bind(canonical)
         .bind(now)
         .fetch_optional(&self.pool)
         .await?;
@@ -1034,7 +1035,7 @@ impl DsResolver {
                resolved_at = $5, \
                expires_at = $5 + make_interval(secs => $4)",
         )
-        .bind(&canonical_ds)
+        .bind(canonical_ds)
         .bind(&endpoint.endpoint)
         .bind(&suites_json)
         .bind(self.cache_ttl_secs as f64)
@@ -1051,8 +1052,8 @@ impl DsResolver {
                resolved_at = $4, \
                expires_at = $4 + make_interval(secs => $3)",
         )
-        .bind(&canonical_actor)
-        .bind(&canonical_ds)
+        .bind(canonical_actor)
+        .bind(canonical_ds)
         .bind(self.cache_ttl_secs as f64)
         .bind(now)
         .execute(&self.pool)
@@ -1076,7 +1077,7 @@ impl DsResolver {
                resolved_at = $5, \
                expires_at = $5 + make_interval(secs => $4)",
         )
-        .bind(&canonical_ds)
+        .bind(canonical_ds)
         .bind(&endpoint.endpoint)
         .bind(&suites_json)
         .bind(self.cache_ttl_secs as f64)
@@ -1144,7 +1145,7 @@ impl DsResolver {
         }
 
         // If did:web, validate host/port
-        if let Some((host_port, _)) = crate::identity::parse_did_web(&canonical_ds) {
+        if let Some((host_port, _)) = crate::identity::parse_did_web(canonical_ds) {
             if let Some((_, p_str)) = host_port.split_once(':') {
                 let port = p_str
                     .parse::<u16>()
@@ -1174,7 +1175,7 @@ impl DsResolver {
         }
 
         // Try resolving the DS's DID document for #atproto_mls service (exact type AtprotoMLSDeliveryService only)
-        let unavailable = match self.fetch_did_document(&canonical_ds).await {
+        let unavailable = match self.fetch_did_document(canonical_ds).await {
             Ok(doc) => {
                 if let Some(endpoint) =
                     extract_service(&doc, "atproto_mls", Some("AtprotoMLSDeliveryService"))
@@ -1189,7 +1190,7 @@ impl DsResolver {
         };
 
         // Fall back to direct did:web service endpoint derivation
-        if let Some(derived) = did_web_service_endpoint(&canonical_ds) {
+        if let Some(derived) = did_web_service_endpoint(canonical_ds) {
             self.validate_remote_url(&derived).await?;
             return Ok(derived);
         }
@@ -1558,11 +1559,11 @@ impl DsResolver {
     pub async fn invalidate(&self, did: &str) -> Result<(), FederationError> {
         let canonical = canonical_did(did);
         sqlx::query("DELETE FROM did_ds_mappings WHERE actor_did = $1 OR ds_did = $1")
-            .bind(&canonical)
+            .bind(canonical)
             .execute(&self.pool)
             .await?;
         sqlx::query("DELETE FROM ds_endpoints WHERE did = $1")
-            .bind(&canonical)
+            .bind(canonical)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -2493,8 +2494,8 @@ pub(crate) fn validate_endpoint_url_with_custom_policy(
         }
 
         let blocked = ["localhost", "127.0.0.1", "0.0.0.0", "::1"];
-        if blocked.contains(&host_lc.as_str()) || host_lc.ends_with(".localhost") {
-            if !(is_app_env_test && allow_http) && !is_fixture {
+        if (blocked.contains(&host_lc.as_str()) || host_lc.ends_with(".localhost"))
+            && !(is_app_env_test && allow_http) && !is_fixture {
                 return Err(FederationError::ResolutionFailed {
                     did: String::new(),
                     kind: ResolutionFailureKind::SsrfBlocked(format!(
@@ -2502,7 +2503,6 @@ pub(crate) fn validate_endpoint_url_with_custom_policy(
                     )),
                 });
             }
-        }
 
         // IPv6 hosts are returned by `host_str()` as bracketed strings (e.g. `[::1]`)
         let typed_ip: Option<std::net::IpAddr> = match parsed.host() {
@@ -2525,6 +2525,7 @@ pub(crate) fn validate_endpoint_url_with_custom_policy(
     Ok(parsed)
 }
 
+#[allow(dead_code)]
 pub(crate) fn validate_endpoint_url_with_policy(
     url_str: &str,
     allow_http: bool,
@@ -2691,6 +2692,7 @@ async fn resolve_system_destination_addrs(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) async fn validate_resolved_host_is_public(
     parsed: &url::Url,
 ) -> Result<(), FederationError> {
@@ -2729,6 +2731,7 @@ pub(crate) async fn send_hardened_resolution_request(
                 )),
             })?
         } else {
+            #[allow(clippy::type_complexity)]
             static RESOLUTION_PINNED_POOL: LazyLock<
                 Mutex<BTreeMap<(String, Vec<SocketAddr>), reqwest::Client>>,
             > = LazyLock::new(|| Mutex::new(BTreeMap::new()));

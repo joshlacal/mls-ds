@@ -354,6 +354,7 @@ pub(crate) async fn ensure_initial_receipt(
     transaction: &mut Transaction<'_, Postgres>,
     ticket: &ConsumedTicket,
 ) -> Result<(), TicketRepositoryError> {
+    #[allow(clippy::type_complexity)]
     let existing: Option<(i64, Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
         r#"SELECT event_position, predecessor_cursor_hash, canonical_envelope_sha256
              FROM chat.event_cursor_receipts
@@ -502,7 +503,7 @@ pub(crate) async fn materialize_envelope(
     let event_created_at = event.created_at;
     let message = SubscriptionMessage::EventEnvelope(Box::new(EventEnvelope {
         created_at: chrono_to_canonical_datetime(event_created_at),
-        cursor: cursor.clone().into(),
+        cursor: cursor.clone(),
         payload: event.payload,
         previous_cursor: previous_cursor.into(),
         extra_data: None,

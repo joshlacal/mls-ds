@@ -32,14 +32,17 @@ use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 // Import from library crate instead of re-declaring modules
+#[cfg(feature = "compat-servers")]
 use catbird_server::labyrinth::{
     recovery_crypto::RecoveryCrypto, recovery_tombstones::RecoveryTombstones,
 };
+#[cfg(test)]
+use catbird_server::{
+    CHAT_KEY_PACKAGE_BATCH_BODY_LIMIT_BYTES, SINGLE_MLS_ARTIFACT_BODY_LIMIT_BYTES,
+};
 use catbird_server::{
     auth, config, db, federation, handlers, health, metrics, middleware, realtime,
-    request_body_limit, workers, CHAT_DIRECT_REQUEST_BODY_LIMIT_BYTES,
-    CHAT_KEY_PACKAGE_BATCH_BODY_LIMIT_BYTES, DEFAULT_REQUEST_BODY_LIMIT_BYTES,
-    SINGLE_MLS_ARTIFACT_BODY_LIMIT_BYTES,
+    request_body_limit, workers, CHAT_DIRECT_REQUEST_BODY_LIMIT_BYTES, DEFAULT_REQUEST_BODY_LIMIT_BYTES,
 };
 
 mod xrpc_proxy;
@@ -95,6 +98,7 @@ fn truthy_env_var(name: &str) -> bool {
 /// Validate the mounted KEK, verify the external deletion journal and replay
 /// it against a potentially restored PostgreSQL backup before any worker or
 /// listener can expose a share.
+#[cfg(feature = "compat-servers")]
 async fn prepare_recovery_shares(
     pool: &PgPool,
     required: bool,
@@ -805,6 +809,7 @@ async fn main() -> anyhow::Result<()> {
     let db_pool = db::init_db_default().await?;
     tracing::info!("Database initialized");
 
+    #[cfg(feature = "compat-servers")]
     let recovery_shares =
         prepare_recovery_shares(&db_pool, truthy_env_var("CHAT_CUTOVER_ENABLED")).await?;
 
@@ -1019,6 +1024,7 @@ async fn main() -> anyhow::Result<()> {
 
     let shutdown_token = tokio_util::sync::CancellationToken::new();
 
+    #[cfg_attr(not(feature = "compat-servers"), allow(unused_mut))]
     let mut chat_runtime = catbird_server::handlers::chat::ChatRuntime::from_env_with_federation(
         sse_state.clone(),
         resolver.clone(),
@@ -1029,6 +1035,7 @@ async fn main() -> anyhow::Result<()> {
         tracing::error!("clean-chat runtime configuration rejected: {error}");
         std::process::exit(1);
     });
+    #[cfg(feature = "compat-servers")]
     if let Some((crypto, tombstones)) = recovery_shares {
         chat_runtime = chat_runtime.with_recovery_shares(crypto, tombstones);
     }
@@ -1278,6 +1285,7 @@ async fn main() -> anyhow::Result<()> {
         catbird_server::handlers::chat::chat_router::<AppState>().with_state(app_state.clone());
     let base_router = base_router.merge(chat_router);
 
+    #[cfg(feature = "compat-servers")]
     let base_router =
         if let Some(space_cfg) = catbird_server::space_host::SpaceHostConfig::from_env() {
             tracing::info!(
@@ -1293,6 +1301,7 @@ async fn main() -> anyhow::Result<()> {
             base_router
         };
 
+    #[cfg(feature = "compat-servers")]
     let base_router = if truthy_env_var("PARTRIDGE_ENABLED") || truthy_env_var("LABYRINTH_ENABLED")
     {
         tracing::info!(

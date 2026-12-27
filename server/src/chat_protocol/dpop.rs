@@ -32,11 +32,15 @@ use super::{
 };
 use crate::auth::{VerifiedServicePrincipal, MLS_APPVIEW_SERVICE_REF};
 
+#[allow(dead_code)]
 pub(crate) const MAX_TRUSTED_NEST_ISSUER_BYTES: usize = 2048;
+#[allow(dead_code)]
 pub(crate) const MAX_TRUSTED_NEST_AUDIENCE_BYTES: usize = 2048;
+#[allow(dead_code)]
 pub(crate) const MAX_TRUSTED_NEST_KEY_ID_BYTES: usize = 256;
 
 #[derive(Debug)]
+#[allow(dead_code)]
 pub(crate) struct TrustedNestVerifier {
     issuer: String,
     audience: String,
@@ -46,7 +50,9 @@ pub(crate) struct TrustedNestVerifier {
     external_base: TrustedExternalBase,
 }
 
+#[allow(dead_code)]
 impl TrustedNestVerifier {
+    #[allow(dead_code)]
     pub(crate) fn new(
         issuer: &str,
         audience: &str,
@@ -106,6 +112,7 @@ pub struct ProofReplayIdentity {
 }
 
 impl ProofReplayIdentity {
+    #[allow(dead_code)]
     pub fn jkt(&self) -> &KeyThumbprint {
         &self.jkt
     }
@@ -153,8 +160,10 @@ impl EnrollmentGrantEvidence {
 }
 /// Split authentication evidence: standard ATProto service auth vs legacy custom DPoP.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum PreReplayAuthenticationEvidence {
     StandardService(StandardServiceEvidence),
+    #[allow(dead_code)]
     LegacyDpop(LegacyDpopEvidence),
 }
 
@@ -162,6 +171,7 @@ pub enum PreReplayAuthenticationEvidence {
 /// Carries no Nest, DPoP, or JKT authority.
 #[derive(Debug)]
 pub struct StandardServiceEvidence {
+    #[allow(dead_code)]
     pub(crate) principal: VerifiedServicePrincipal,
     pub(crate) subject: BareDid,
     pub(crate) device_id: CanonicalUuidV4,
@@ -207,6 +217,7 @@ pub struct PreReplayCryptographicVerification {
     evidence: PreReplayAuthenticationEvidence,
 }
 
+#[allow(dead_code)]
 impl PreReplayCryptographicVerification {
     pub const fn is_standard_service_auth(&self) -> bool {
         matches!(
@@ -232,6 +243,7 @@ impl PreReplayCryptographicVerification {
             PreReplayAuthenticationEvidence::LegacyDpop(e) => &e.subject,
         }
     }
+    #[allow(dead_code)]
     pub fn audience(&self) -> &str {
         match &self.evidence {
             PreReplayAuthenticationEvidence::StandardService(_) => MLS_APPVIEW_SERVICE_REF,
@@ -582,6 +594,7 @@ struct ReadAdmissionBinding {
     locked_auth_generation: i64,
     locked_key_id: String,
     locked_signing_key_sha256: [u8; 32],
+    #[allow(dead_code)]
     replay_ids: ReplayAuditIds,
     trusted_instant: TrustedRequestInstant,
 }
@@ -1013,6 +1026,7 @@ impl VerifiedExistingDeviceReadRow {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(dead_code)]
 struct TokenHeader {
     alg: String,
     typ: String,
@@ -1076,12 +1090,14 @@ impl VerifiedReadAdmission {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(dead_code)]
 struct ConfirmationClaim {
     jkt: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(dead_code)]
 struct OrdinaryClaims {
     iss: String,
     sub: String,
@@ -1097,6 +1113,7 @@ struct OrdinaryClaims {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(dead_code)]
 struct EnrollmentClaims {
     iss: String,
     sub: String,
@@ -1117,6 +1134,7 @@ struct EnrollmentClaims {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(dead_code)]
 struct DpopHeader {
     typ: String,
     alg: String,
@@ -1125,6 +1143,7 @@ struct DpopHeader {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(dead_code)]
 struct PublicP256Jwk {
     kty: String,
     crv: String,
@@ -1134,6 +1153,7 @@ struct PublicP256Jwk {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(dead_code)]
 struct DpopClaims {
     htm: String,
     htu: String,
@@ -1143,6 +1163,7 @@ struct DpopClaims {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 struct CommonClaims {
     subject: BareDid,
     device_id: CanonicalUuidV4,
@@ -1153,17 +1174,20 @@ struct CommonClaims {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 struct TokenClaims {
     common: CommonClaims,
     enrollment: Option<EnrollmentGrantEvidence>,
     auth_txn: Option<CanonicalUuidV4>,
 }
 
+#[allow(dead_code)]
 enum AuthClass<'a> {
     Ordinary,
     Enrollment(&'a VerifiedEnrollmentBody),
 }
 
+#[allow(dead_code)]
 pub(crate) fn verify_ordinary_request_auth(
     trust: &TrustedNestVerifier,
     authorization: &str,
@@ -1196,6 +1220,7 @@ pub(crate) fn verify_ordinary_request_auth(
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn verify_enrollment_request_auth(
     trust: &TrustedNestVerifier,
     authorization: &str,
@@ -1220,6 +1245,7 @@ pub(crate) fn verify_enrollment_request_auth(
     Ok(verified)
 }
 
+#[allow(dead_code)]
 fn verify_for_class(
     trust: &TrustedNestVerifier,
     authorization: &str,
@@ -1314,6 +1340,7 @@ fn verify_for_class(
     })
 }
 
+#[allow(dead_code)]
 fn validate_ordinary_claims(
     trust: &TrustedNestVerifier,
     endpoint: &ValidatedChatNsid,
@@ -1342,6 +1369,7 @@ fn validate_ordinary_claims(
     })
 }
 
+#[allow(dead_code)]
 fn validate_enrollment_claims(
     trust: &TrustedNestVerifier,
     endpoint: &ValidatedChatNsid,
@@ -1405,6 +1433,7 @@ fn validate_enrollment_claims(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 fn validate_common_claims(
     trust: &TrustedNestVerifier,
     endpoint: &ValidatedChatNsid,
@@ -1454,6 +1483,7 @@ fn validate_common_claims(
     })
 }
 
+#[allow(dead_code)]
 fn validate_dpop_claims(
     endpoint: &ValidatedChatNsid,
     method: &CanonicalHttpMethod,
@@ -1479,10 +1509,12 @@ fn validate_dpop_claims(
     Ok((ProofJti::parse(&claims.jti)?, proof_iat))
 }
 
+#[allow(dead_code)]
 fn trusted_numeric_date(value: &TrustedRequestInstant) -> Result<NumericDate, AuthPrimitiveError> {
     NumericDate::new(value.datetime().timestamp())
 }
 
+#[allow(dead_code)]
 fn decode_fixed_sha256(value: &str) -> Result<[u8; 32], AuthPrimitiveError> {
     decode_canonical_base64url(value)?
         .try_into()
@@ -1490,6 +1522,7 @@ fn decode_fixed_sha256(value: &str) -> Result<[u8; 32], AuthPrimitiveError> {
 }
 
 impl PublicP256Jwk {
+    #[allow(dead_code)]
     fn verifying_key_and_thumbprint(
         &self,
     ) -> Result<(VerifyingKey, KeyThumbprint), AuthPrimitiveError> {
@@ -1518,6 +1551,7 @@ impl PublicP256Jwk {
     }
 }
 
+#[allow(dead_code)]
 struct CompactJws<'a> {
     encoded_header: &'a str,
     encoded_payload: &'a str,
@@ -1525,6 +1559,7 @@ struct CompactJws<'a> {
 }
 
 impl<'a> CompactJws<'a> {
+    #[allow(dead_code)]
     fn parse(value: &'a str) -> Result<Self, AuthPrimitiveError> {
         let mut parts = value.split('.');
         let encoded_header = parts
@@ -1565,6 +1600,7 @@ impl<'a> CompactJws<'a> {
     }
 }
 
+#[allow(dead_code)]
 fn decode_strict_json_segment<T: DeserializeOwned>(
     encoded: &str,
     reason: &'static str,

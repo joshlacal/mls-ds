@@ -15,16 +15,19 @@
 //!   signature under `targetDid`'s resolved `#atproto` key, and authenticated MST inclusion or
 //!   non-inclusion before accepting any record or `404 RecordNotFound`.
 
+#[cfg(any(test, feature = "test-support"))]
+use std::collections::BTreeMap;
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::RwLock;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     io::Cursor,
     net::SocketAddr,
-    sync::RwLock,
     time::Duration,
 };
 
 use crate::blue_catbird::partridge::mailbox_keys::MailboxKeys;
-use crate::space_host::tokens::{verify_compact, ParsedToken, SpaceTokenKind};
+use crate::space_primitives::tokens::{verify_compact, ParsedToken, SpaceTokenKind};
 use petrel_crypto::ATProtoJWTVerificationKey as SpaceVerifyingKey;
 use petrel_spaces::decode_p256_did_key;
 use serde::{Deserialize, Serialize};
@@ -548,7 +551,7 @@ pub async fn relay_space_credential_with_options(
     let authority_did = crate::identity::canonical_did(authority_did);
     // Strict: exactly `at:space/{authorityDid}/{spaceType}/{skey}`, the string the
     // authority's credential `sub` must then equal.
-    let space = crate::space_host::parse_strict_space_ref(space_uri).ok_or_else(|| {
+    let space = crate::space_primitives::parse_strict_space_ref(space_uri).ok_or_else(|| {
         SpaceRelayError::InvalidRequest(
             "space must be an at:space/{did}/{spaceType}/{skey} Space ref".into(),
         )
@@ -561,7 +564,7 @@ pub async fn relay_space_credential_with_options(
     decode_p256_did_key(credential_key)
         .map_err(|e| SpaceRelayError::InvalidRequest(e.to_string()))?;
     if let Some(rev) = options.space_rev {
-        if crate::space_host::decode_tid_micros(rev).is_none() {
+        if crate::space_primitives::decode_tid_micros(rev).is_none() {
             return Err(SpaceRelayError::InvalidRequest(
                 "spaceRev must be a canonical 13-character TID".into(),
             ));
@@ -637,7 +640,7 @@ pub async fn relay_space_credential_with_options(
     let upstream: UpstreamCredentialOutput = serde_json::from_slice(&bytes)
         .map_err(|e| SpaceRelayError::UpstreamError(e.to_string()))?;
     if let Some(ref rev) = upstream.space_rev {
-        if crate::space_host::decode_tid_micros(rev).is_none() {
+        if crate::space_primitives::decode_tid_micros(rev).is_none() {
             return Err(SpaceRelayError::UpstreamError(
                 "upstream authorizeSpaceSync returned malformed spaceRev".into(),
             ));
@@ -1105,7 +1108,7 @@ fn atproto_commit_signature(
             "ATProto commit DID does not match target DID".into(),
         ));
     }
-    if crate::space_host::decode_tid_micros(&commit.rev).is_none() {
+    if crate::space_primitives::decode_tid_micros(&commit.rev).is_none() {
         return Err(SpaceRelayError::UpstreamError(
             "ATProto commit rev is not a valid TID".into(),
         ));
@@ -1596,7 +1599,7 @@ pub(super) async fn verify_peer_deletion_evidence(
     evidence
         .check_shape()
         .map_err(SpaceRelayError::InvalidRequest)?;
-    let write: crate::labyrinth::auth::WriteBodyWire =
+    let write: crate::account_erasure::WriteBodyWire =
         serde_json::from_slice(&evidence.actor_write.write_body)
             .map_err(|_| SpaceRelayError::InvalidRequest("malformed actorWrite".into()))?;
     let mut authenticated = evidence.clone();
@@ -1720,7 +1723,7 @@ pub(crate) fn verify_account_deletion_evidence(
             "missing signed deletion payload".into(),
         ));
     }
-    let write: crate::labyrinth::auth::WriteBodyWire =
+    let write: crate::account_erasure::WriteBodyWire =
         serde_json::from_slice(&evidence.actor_write.write_body)
             .map_err(|_| SpaceRelayError::InvalidRequest("malformed actorWrite".into()))?;
     let key_car = evidence
@@ -1749,7 +1752,7 @@ pub(crate) fn verify_account_deletion_evidence(
     let signature = ed25519_dalek::Signature::from_slice(&evidence.actor_write.signature)
         .map_err(|_| SpaceRelayError::InvalidRequest("invalid deletion signature length".into()))?;
     let bytes = [
-        crate::labyrinth::auth::WRITE_DOMAIN,
+        crate::account_erasure::WRITE_DOMAIN,
         evidence.actor_write.write_body.as_slice(),
     ]
     .concat();
@@ -2732,7 +2735,7 @@ mod tests {
     };
     use super::*;
     use crate::federation::resolver::ValidatedRemoteDestination;
-    use crate::space_host::{p256_verification_key, tokens::SpaceTokenClaims};
+    use crate::space_primitives::{p256_verification_key, tokens::SpaceTokenClaims};
     use petrel_spaces::{CnfClaim, SigningKeyPair};
 
     fn encode_p256_did_key(key: &p256::PublicKey) -> String {

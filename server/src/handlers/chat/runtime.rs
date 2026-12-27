@@ -12,7 +12,9 @@ use zeroize::Zeroizing;
 
 use crate::chat_protocol::repository::relationship::load_fixed_relationship_authority_startup_guard;
 use crate::chat_protocol::{relationship_policy::ProductionRelationshipAuthority, CursorSealer};
+#[cfg(feature = "compat-servers")]
 use crate::labyrinth::recovery_crypto::RecoveryCrypto;
+#[cfg(feature = "compat-servers")]
 use crate::labyrinth::recovery_tombstones::RecoveryTombstones;
 
 #[cfg(feature = "test-support")]
@@ -38,6 +40,7 @@ pub const MAX_WS_GLOBAL: usize = 8_192;
 struct WsRegistryState {
     total: usize,
     per_did: std::collections::HashMap<String, usize>,
+    #[allow(clippy::type_complexity)]
     per_device: std::collections::HashMap<
         (String, uuid::Uuid),
         Vec<(u64, tokio::sync::watch::Sender<bool>)>,
@@ -112,11 +115,14 @@ pub struct ChatRuntime {
     relationship_authority: Arc<ProductionRelationshipAuthority>,
     sse_state: Arc<SseState>,
     cursor_sealer: Option<CursorSealer>,
+    #[cfg(feature = "compat-servers")]
     recovery_crypto: Option<Arc<RecoveryCrypto>>,
+    #[cfg(feature = "compat-servers")]
     recovery_tombstones: Option<Arc<RecoveryTombstones>>,
     subscription_endpoint: Option<String>,
     resolver: Option<Arc<crate::federation::DsResolver>>,
     commit_submitter: Option<Arc<crate::federation::commit_submitter::RemoteCommitSubmitter>>,
+    #[cfg(feature = "compat-servers")]
     space_host_config: Option<crate::space_host::SpaceHostConfig>,
     push_gateway_client: Option<Arc<crate::push_gateway::client::PushGatewayClient>>,
     clock: Arc<dyn crate::sim_hooks::DsClock>,
@@ -139,14 +145,6 @@ impl fmt::Debug for ChatRuntime {
             .field("sse_state", &"conversation-filtered")
             .field("cursor_sealer_configured", &self.cursor_sealer.is_some())
             .field(
-                "recovery_crypto_configured",
-                &self.recovery_crypto.is_some(),
-            )
-            .field(
-                "recovery_tombstones_configured",
-                &self.recovery_tombstones.is_some(),
-            )
-            .field(
                 "subscription_endpoint_configured",
                 &self.subscription_endpoint.is_some(),
             )
@@ -155,7 +153,6 @@ impl fmt::Debug for ChatRuntime {
                 "commit_submitter_configured",
                 &self.commit_submitter.is_some(),
             )
-            .field("space_host_configured", &self.space_host_config.is_some())
             .field(
                 "push_gateway_client_configured",
                 &self.push_gateway_client.is_some(),
@@ -241,13 +238,23 @@ impl ChatRuntime {
         if request_push_enabled && !cutover_enabled {
             return Err("request push requires chat cutover".into());
         }
+        #[cfg(feature = "compat-servers")]
         let space_host_config = crate::space_host::SpaceHostConfig::from_env();
-        let push_gateway_client = space_host_config.as_ref().map(|cfg| {
-            Arc::new(crate::push_gateway::client::PushGatewayClient::new_es256(
-                cfg.authority_did.clone(),
-                cfg.signing_key.clone(),
-            ))
-        });
+        let push_gateway_client = {
+            use p256::pkcs8::DecodePrivateKey as _;
+            crate::identity::service_did_base_opt().and_then(|authority_did| {
+                let pem = std::env::var("SPACE_HOST_SIGNING_KEY_PEM")
+                    .or_else(|_| std::env::var("SIGNING_KEY_PEM"))
+                    .ok()?;
+                let signing_key = p256::ecdsa::SigningKey::from_pkcs8_pem(&pem).ok()?;
+                Some(Arc::new(
+                    crate::push_gateway::client::PushGatewayClient::new_es256(
+                        crate::identity::canonical_did(&authority_did).to_string(),
+                        signing_key,
+                    ),
+                ))
+            })
+        };
         if request_push_enabled && push_gateway_client.is_none() {
             return Err(
                 "CHAT_REQUEST_PUSH_ENABLED requires the Push Gateway client (SERVICE_DID and SIGNING_KEY_PEM)"
@@ -279,11 +286,14 @@ impl ChatRuntime {
             relationship_authority,
             sse_state,
             cursor_sealer,
+            #[cfg(feature = "compat-servers")]
             recovery_crypto: None,
+            #[cfg(feature = "compat-servers")]
             recovery_tombstones: None,
             subscription_endpoint,
             resolver: None,
             commit_submitter: None,
+            #[cfg(feature = "compat-servers")]
             space_host_config,
             push_gateway_client,
             clock: Arc::new(crate::sim_hooks::SystemDsClock),
@@ -345,6 +355,7 @@ impl ChatRuntime {
         &self.spawner
     }
 
+    #[cfg(feature = "compat-servers")]
     pub fn with_space_host_config(mut self, config: crate::space_host::SpaceHostConfig) -> Self {
         self.push_gateway_client = Some(Arc::new(
             crate::push_gateway::client::PushGatewayClient::new_es256(
@@ -397,6 +408,7 @@ impl ChatRuntime {
     }
 
     /// Install the startup-validated KEK and replayed external erasure journal.
+    #[cfg(feature = "compat-servers")]
     pub fn with_recovery_shares(
         mut self,
         crypto: Arc<RecoveryCrypto>,
@@ -407,10 +419,12 @@ impl ChatRuntime {
         self
     }
 
+    #[cfg(feature = "compat-servers")]
     pub fn recovery_crypto(&self) -> Option<&Arc<RecoveryCrypto>> {
         self.recovery_crypto.as_ref()
     }
 
+    #[cfg(feature = "compat-servers")]
     pub fn recovery_tombstones(&self) -> Option<&Arc<RecoveryTombstones>> {
         self.recovery_tombstones.as_ref()
     }
@@ -667,6 +681,7 @@ impl ChatRuntime {
 
     /// Acquire a bounded WebSocket slot (`<= 4` per device, `<= 16` per DID,
     /// `<= 8192` global) or fail closed for `RateLimited` (`M-F05`).
+    #[allow(clippy::result_unit_err)]
     pub fn acquire_ws_slot(&self, did: &str, device_id: uuid::Uuid) -> Result<WsSlotGuard, ()> {
         let mut guard = self.ws_registry.lock().unwrap_or_else(|e| e.into_inner());
         let did_count = guard.per_did.get(did).copied().unwrap_or(0);
@@ -729,6 +744,7 @@ impl ChatRuntime {
 
     /// Post-commit (`M-F04`) Space credential revocation + webhook fan-out across all active Spaces
     /// for `did` when one of `did`'s devices is revoked (`revokeDevice`).
+    #[cfg(feature = "compat-servers")]
     pub fn spawn_post_commit_device_revoked(&self, pool: &DbPool, did: &str) {
         let Some(cfg) = self.space_host_config.clone() else {
             return;
@@ -761,7 +777,11 @@ impl ChatRuntime {
         );
     }
 
+    #[cfg(not(feature = "compat-servers"))]
+    pub fn spawn_post_commit_device_revoked(&self, _pool: &DbPool, _did: &str) {}
+
     /// Post-commit (`M-F04`) Space deletion fan-out when `closeConversation` closes a generation.
+    #[cfg(feature = "compat-servers")]
     pub fn spawn_post_commit_close_conversation(
         &self,
         pool: &DbPool,
@@ -848,6 +868,7 @@ impl ChatRuntime {
 
     /// Post-commit (`M-F04`) Space credential revocation + webhook fan-out when a membership transition
     /// (`commit`, `policy`, `leaveCommit`, zero-leaf `leavePolicy`) removes or closes a participant period.
+    #[cfg(feature = "compat-servers")]
     pub fn spawn_post_commit_membership_transition(&self, pool: &DbPool, response_bytes: &[u8]) {
         let Some(cfg) = self.space_host_config.clone() else {
             return;
@@ -895,6 +916,9 @@ impl ChatRuntime {
             }),
         );
     }
+
+    #[cfg(not(feature = "compat-servers"))]
+    pub fn spawn_post_commit_membership_transition(&self, _pool: &DbPool, _response_bytes: &[u8]) {}
 
     /// Post-commit S2S `deliverGroupEntry` fan-out to remote member home `mls-ds` nodes (`D1`, `I13`, `I14`).
     pub fn spawn_post_commit_group_entry_fanout(
@@ -968,6 +992,7 @@ impl ChatRuntime {
 
     /// Post-commit S2S delivery of closed `#joinRequestEvent` notifications to
     /// remote requesters' home delivery services (`D1`).
+    #[allow(private_interfaces)]
     pub fn spawn_post_commit_join_request_events(
         &self,
         pool: &DbPool,

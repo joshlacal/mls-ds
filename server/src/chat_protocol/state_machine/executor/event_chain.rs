@@ -116,6 +116,7 @@ impl EventChainCursor {
         &self.initial_binding_digest
     }
 
+    #[allow(dead_code)]
     pub(crate) fn begin_event(
         &mut self,
         event: &PreparedRevocationEvent,
