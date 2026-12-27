@@ -69,7 +69,7 @@ async fn approve(
     transaction
         .commit()
         .await
-        .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+        .map_err(|error| context::device_limit_or_storage_failure(ENDPOINT, error))?;
     runtime.notify_events();
     Ok(response)
 }

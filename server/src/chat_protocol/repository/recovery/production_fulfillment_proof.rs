@@ -174,7 +174,7 @@ async fn prepare_request(
         .await
         .map_err(|error| format!("prepare Recovery prerequisite authority: {error:?}"))?;
     let input = authority
-        .into_plan_input(transaction, relationship_authority, trusted)
+        .into_plan_input(transaction, relationship_authority, trusted, Ok(None))
         .await
         .map_err(|error| {
             format!("load immutable Recovery reservation fallback prerequisite: {error:?}")
@@ -652,7 +652,7 @@ async fn prepare_fulfillment(
         }
     };
     let input = authority
-        .into_plan_input(transaction, relationship_authority, trusted)
+        .into_plan_input(transaction, relationship_authority, trusted, Ok(None))
         .await
         .map_err(|error| {
             format!("load immutable Recovery fulfillment relationship fallback: {error:?}")
@@ -1206,6 +1206,7 @@ pub(super) async fn run_signed_operation_age_fence(pool: &PgPool) -> Result<(), 
         prepared,
         &proof.relationship_authority,
         Some(&signer),
+        Ok(None),
     )
     .await
     .map_err(|e| format!("fresh facade: {e:?}"))?;
@@ -1237,6 +1238,7 @@ pub(super) async fn run_signed_operation_age_fence(pool: &PgPool) -> Result<(), 
         prepared,
         &proof.relationship_authority,
         Some(&signer),
+        Err(RelationshipRepositoryError::Unavailable),
     )
     .await
     .map_err(|e| format!("old accepted facade replay: {e:?}"))?;

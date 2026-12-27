@@ -143,10 +143,15 @@ pub(super) async fn run_request_inventory_concurrency(pool: &PgPool) -> Result<(
                 .await
                 .map_err(|e| format!("prepare request: {e:?}"))?;
         let i13_signer = proof_i13_signer();
-        let outcome =
-            execute_prepared_recovery(&mut tx, prepared, &relationship, Some(&i13_signer))
-                .await
-                .map_err(|e| format!("signed request facade: {e:?}"))?;
+        let outcome = execute_prepared_recovery(
+            &mut tx,
+            prepared,
+            &relationship,
+            Some(&i13_signer),
+            Ok(None),
+        )
+        .await
+        .map_err(|e| format!("signed request facade: {e:?}"))?;
         if outcome.status() != 200 {
             return Err(format!("request status {}", outcome.status()));
         }

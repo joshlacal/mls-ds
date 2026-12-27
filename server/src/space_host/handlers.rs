@@ -2852,6 +2852,112 @@ async fn put_record(
     let repo_rev = runtime.next_monotonic_tid(now_sec, prev_repo_rev.as_deref());
     let space_rev = runtime.next_monotonic_tid(now_sec, prev_space_rev.as_deref());
 
+    let limits = runtime.limits();
+    let existing_record_bytes: Option<i64> = match sqlx::query_scalar(
+        "SELECT octet_length(record_cbor)::BIGINT \
+           FROM chat.conversation_space_records \
+          WHERE space_uri = $1 AND writer_did = $2 AND collection = $3 AND rkey = $4",
+    )
+    .bind(space_uri)
+    .bind(&caller_did)
+    .bind(&input.collection)
+    .bind(&input.rkey)
+    .fetch_optional(&mut *tx)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return xrpc_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                e.to_string(),
+            );
+        }
+    };
+
+    let (writer_records, writer_bytes, space_records, space_bytes): (i64, i64, i64, i64) =
+        match sqlx::query_as(
+            "SELECT \
+                 COUNT(*) FILTER (WHERE writer_did = $2)::BIGINT, \
+                 COALESCE(SUM(octet_length(record_cbor)) FILTER (WHERE writer_did = $2), 0)::BIGINT, \
+                 COUNT(*)::BIGINT, \
+                 COALESCE(SUM(octet_length(record_cbor)), 0)::BIGINT \
+               FROM chat.conversation_space_records \
+              WHERE space_uri = $1",
+        )
+        .bind(space_uri)
+        .bind(&caller_did)
+        .fetch_one(&mut *tx)
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return xrpc_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "InternalServerError",
+                    e.to_string(),
+                );
+            }
+        };
+
+    let added_records: u64 = if existing_record_bytes.is_some() {
+        0
+    } else {
+        1
+    };
+    let existing_bytes: u64 = existing_record_bytes.unwrap_or(0).max(0) as u64;
+    let new_bytes: u64 = record_cbor.len() as u64;
+
+    let next_writer_records = (writer_records.max(0) as u64).saturating_add(added_records);
+    let next_writer_bytes = (writer_bytes.max(0) as u64)
+        .saturating_sub(existing_bytes)
+        .saturating_add(new_bytes);
+    let next_space_records = (space_records.max(0) as u64).saturating_add(added_records);
+    let next_space_bytes = (space_bytes.max(0) as u64)
+        .saturating_sub(existing_bytes)
+        .saturating_add(new_bytes);
+
+    if next_writer_records > limits.max_writer_records {
+        return xrpc_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "QuotaExceeded",
+            format!(
+                "writer record quota exceeded ({next_writer_records} > {})",
+                limits.max_writer_records
+            ),
+        );
+    }
+    if next_writer_bytes > limits.max_writer_bytes {
+        return xrpc_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "QuotaExceeded",
+            format!(
+                "writer byte quota exceeded ({next_writer_bytes} > {} bytes)",
+                limits.max_writer_bytes
+            ),
+        );
+    }
+    if next_space_records > limits.max_space_records {
+        return xrpc_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "QuotaExceeded",
+            format!(
+                "Space record quota exceeded ({next_space_records} > {})",
+                limits.max_space_records
+            ),
+        );
+    }
+    if next_space_bytes > limits.max_space_bytes {
+        return xrpc_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "QuotaExceeded",
+            format!(
+                "Space byte quota exceeded ({next_space_bytes} > {} bytes)",
+                limits.max_space_bytes
+            ),
+        );
+    }
+
     // Hosted putRecord proves only that an authenticated writer supplied these
     // bytes. The payload and commitment witness are hidden inside MEK ciphertext,
     // so neither a receipt, envelope signature, nor redaction proves that a stored
@@ -3331,13 +3437,74 @@ async fn get_repo(
         );
     };
 
-    let record_rows: Vec<(String, String, Vec<u8>)> = match sqlx::query_as(
-        "SELECT collection, rkey, record_cbor \
+    let Some(_export_permit) = runtime.try_acquire_export_permit() else {
+        let mut resp = xrpc_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ExportOverloaded",
+            "too many concurrent Space repository exports in flight; retry shortly",
+        );
+        resp.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            HeaderValue::from_static("1"),
+        );
+        return resp;
+    };
+
+    let limits = runtime.limits();
+    let (repo_record_count, repo_total_bytes): (i64, i64) = match sqlx::query_as(
+        "SELECT COUNT(*)::BIGINT, COALESCE(SUM(octet_length(record_cbor)), 0)::BIGINT \
            FROM chat.conversation_space_records \
           WHERE space_uri = $1 AND writer_did = $2",
     )
     .bind(space_uri)
     .bind(repo_did)
+    .fetch_one(runtime.pool())
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return xrpc_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                e.to_string(),
+            );
+        }
+    };
+    let repo_record_count = repo_record_count.max(0) as u64;
+    let repo_total_bytes = repo_total_bytes.max(0) as u64;
+    if repo_record_count > limits.max_export_records {
+        return xrpc_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "RepoTooLarge",
+            format!(
+                "repository record count exceeds export cap ({repo_record_count} > {})",
+                limits.max_export_records
+            ),
+        );
+    }
+    if repo_total_bytes > limits.max_export_bytes {
+        return xrpc_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "RepoTooLarge",
+            format!(
+                "repository size exceeds export cap ({repo_total_bytes} > {} bytes)",
+                limits.max_export_bytes
+            ),
+        );
+    }
+
+    let fetch_limit =
+        i64::try_from(limits.max_export_records.saturating_add(1)).unwrap_or(i64::MAX);
+    let record_rows: Vec<(String, String, Vec<u8>)> = match sqlx::query_as(
+        "SELECT collection, rkey, record_cbor \
+           FROM chat.conversation_space_records \
+          WHERE space_uri = $1 AND writer_did = $2 \
+          ORDER BY collection ASC, rkey ASC \
+          LIMIT $3",
+    )
+    .bind(space_uri)
+    .bind(repo_did)
+    .bind(fetch_limit)
     .fetch_all(runtime.pool())
     .await
     {
@@ -3350,6 +3517,18 @@ async fn get_repo(
             );
         }
     };
+    let fetched_bytes: u64 = record_rows.iter().fold(0u64, |acc, (_, _, cbor)| {
+        acc.saturating_add(cbor.len() as u64)
+    });
+    if (record_rows.len() as u64) > limits.max_export_records
+        || fetched_bytes > limits.max_export_bytes
+    {
+        return xrpc_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "RepoTooLarge",
+            "repository exceeds export cap",
+        );
+    }
 
     let star_bytes =
         match encode_repo_archive(&parsed_space, repo_did, &repo_rev, &data_32, record_rows) {

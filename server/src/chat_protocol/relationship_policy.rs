@@ -2147,6 +2147,13 @@ impl RelationshipProjection {
         self.evidence_digest
     }
 
+    pub(crate) fn has_block(&self) -> bool {
+        self.graph_batches
+            .iter()
+            .flat_map(|batch| &batch.relationships)
+            .any(GraphRelation::is_blocked)
+    }
+
     fn integrity_valid(&self) -> bool {
         uuid_is_canonical_v4(self.projection_id)
             && relationship_operation_scope_matches(self.operation_scope, &self.scope)
@@ -2297,6 +2304,13 @@ impl TrafficProjection {
 
     pub fn evidence_digest(&self) -> [u8; 32] {
         self.evidence_digest
+    }
+
+    pub(crate) fn has_block(&self) -> bool {
+        self.graph_batches
+            .iter()
+            .flat_map(|batch| &batch.relationships)
+            .any(GraphRelation::is_blocked)
     }
 
     fn integrity_valid(&self) -> bool {

@@ -49,6 +49,7 @@ pub(super) async fn run_creation_with_enrolled_sibling(pool: &PgPool) -> Result<
         &relationship,
         None,
         Some(routing),
+        Ok(()),
     )
     .await
     .map_err(|e| format!("creation with sibling scope: {e:?}"))?;

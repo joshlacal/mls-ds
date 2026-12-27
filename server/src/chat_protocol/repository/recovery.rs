@@ -59,8 +59,8 @@ use super::{
         RecoveryPreludePrewriteWitness, ScopeBoundBusinessAuthority,
     },
     relationship::{
-        load_fallback_relationship_projection, seal_recovery_fallback_scope,
-        LockedRelationshipDecisionGuard, RelationshipRepositoryError,
+        load_transition_projection, seal_recovery_fallback_scope, LockedRelationshipDecisionGuard,
+        RelationshipRepositoryError, TransitionPrefetch,
     },
     transition::{
         self, LeafRecoveryKind, LeafRecoverySource, NewLeafRecoveryRequest, NewReservation,
@@ -2955,6 +2955,7 @@ pub(crate) async fn execute_prepared_recovery<T: PublicTransport>(
     prepared: PreparedSignedOperation,
     relationship_authority: &RelationshipAuthority<T>,
     i13_signer: Option<&I13ReceiptSigner>,
+    prefetched: TransitionPrefetch,
 ) -> Result<RecoveryTransactionOutcome, RecoveryRepositoryError> {
     let (authority, reservation) = match prepared.into_state() {
         PreparedSignedOperationState::Replay { authority, replay } => {
@@ -2983,7 +2984,7 @@ pub(crate) async fn execute_prepared_recovery<T: PublicTransport>(
             .await?;
             let domain = prepare_recovery_request_authority(transaction, prelude, mutation).await?;
             let input = domain
-                .into_plan_input(transaction, relationship_authority, &trusted)
+                .into_plan_input(transaction, relationship_authority, &trusted, prefetched)
                 .await?;
             let applied = plan_recovery_request(input, relationship_authority, i13_signer)?
                 .apply(transaction)
@@ -3051,7 +3052,7 @@ pub(crate) async fn execute_prepared_recovery<T: PublicTransport>(
             match prepare_recovery_fulfillment_authority(transaction, prelude, mutation).await? {
                 RecoveryFulfillmentRead::Execute(domain) => {
                     let input = domain
-                        .into_plan_input(transaction, relationship_authority, &trusted)
+                        .into_plan_input(transaction, relationship_authority, &trusted, prefetched)
                         .await?;
                     let applied =
                         plan_recovery_fulfillment(input, relationship_authority, i13_signer)?
@@ -4319,7 +4320,12 @@ pub mod production_composition_proof {
         trusted_request_instant: &TrustedRequestInstant,
     ) -> Result<AppliedRecoveryMutation, RecoveryRepositoryError> {
         let input = authority
-            .into_plan_input(transaction, relationship_authority, trusted_request_instant)
+            .into_plan_input(
+                transaction,
+                relationship_authority,
+                trusted_request_instant,
+                Ok(None),
+            )
             .await?;
         let i13_signer = proof_i13_signer();
         plan_recovery_request(input, relationship_authority, Some(&i13_signer))?
@@ -4346,7 +4352,12 @@ pub mod production_composition_proof {
         trusted_request_instant: &TrustedRequestInstant,
     ) -> Result<AppliedRecoveryMutation, RecoveryRepositoryError> {
         let input = authority
-            .into_plan_input(transaction, relationship_authority, trusted_request_instant)
+            .into_plan_input(
+                transaction,
+                relationship_authority,
+                trusted_request_instant,
+                Ok(None),
+            )
             .await?;
         let signer = proof_i13_signer();
         plan_recovery_fulfillment(input, relationship_authority, Some(&signer))?
@@ -4405,6 +4416,7 @@ impl RecoveryRequestAuthority {
         transaction: &mut Transaction<'_, Postgres>,
         relationship_authority: &RelationshipAuthority<T>,
         trusted_request_instant: &TrustedRequestInstant,
+        prefetched: TransitionPrefetch,
     ) -> Result<RecoveryRequestPlanInput, RecoveryRepositoryError> {
         if trusted_request_instant.datetime() != self.context.trusted_instant {
             return Err(RecoveryRepositoryError::TrustedInstantMismatch);
@@ -4418,13 +4430,13 @@ impl RecoveryRequestAuthority {
             &registration,
             ProjectionOperationScope::RecoveryReservation,
         )?;
-        let (relationship, relationship_decision) = load_fallback_relationship_projection(
+        let (relationship, relationship_decision) = load_transition_projection(
             transaction,
             decision_scope,
             relationship_authority,
+            prefetched,
         )
-        .await?
-        .ok_or(RecoveryRepositoryError::RelationshipUnavailable)?;
+        .await?;
         Ok(RecoveryRequestPlanInput {
             context: self.context,
             request: self.request,
@@ -4542,6 +4554,7 @@ impl RecoveryFulfillmentAuthority {
         transaction: &mut Transaction<'_, Postgres>,
         relationship_authority: &RelationshipAuthority<T>,
         trusted_request_instant: &TrustedRequestInstant,
+        prefetched: TransitionPrefetch,
     ) -> Result<RecoveryFulfillmentPlanInput, RecoveryRepositoryError> {
         if trusted_request_instant.datetime() != self.context.trusted_instant {
             return Err(RecoveryRepositoryError::TrustedInstantMismatch);
@@ -4555,13 +4568,13 @@ impl RecoveryFulfillmentAuthority {
             &registration,
             ProjectionOperationScope::RecoveryFulfillment,
         )?;
-        let (relationship, relationship_decision) = load_fallback_relationship_projection(
+        let (relationship, relationship_decision) = load_transition_projection(
             transaction,
             decision_scope,
             relationship_authority,
+            prefetched,
         )
-        .await?
-        .ok_or(RecoveryRepositoryError::RelationshipUnavailable)?;
+        .await?;
         Ok(RecoveryFulfillmentPlanInput {
             context: self.context,
             request: self.request,
