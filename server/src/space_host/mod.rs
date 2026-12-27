@@ -348,7 +348,7 @@ impl SpaceHostRuntime {
         let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).map_err(|e| e.to_string())?);
         let signing_input = format!("{header}.{claims}");
         let sig: Signature = self.config.signing_key.sign(signing_input.as_bytes());
-        let norm = sig.normalize_s().unwrap_or(sig);
+        let norm = sig.normalize_s();
         Ok(format!(
             "{signing_input}.{}",
             URL_SAFE_NO_PAD.encode(norm.to_bytes())
@@ -683,7 +683,7 @@ fn extract_client_jwk_verifying_key(
 }
 
 pub(crate) fn p256_verification_key(key: &P256VerifyingKey) -> SpaceVerifyingKey {
-    let encoded = key.to_encoded_point(true);
+    let encoded = key.to_sec1_point(true);
     let public_key = PublicKey::from_sec1(ATProtoKeyCurve::P256, encoded.as_bytes())
         .expect("validated P-256 point");
     SpaceVerifyingKey::from_public_key(&public_key)
@@ -877,7 +877,7 @@ mod tests {
                 .config
                 .signing_key
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes(),
         )
         .unwrap();

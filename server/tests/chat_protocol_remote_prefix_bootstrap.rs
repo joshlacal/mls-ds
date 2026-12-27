@@ -750,7 +750,7 @@ async fn create_test_resolver(
 ) -> DsResolver {
     let signer = test_receipt_signer(sequencer_did);
     let mut multikey = vec![0x80, 0x24];
-    multikey.extend_from_slice(signer.verifying_key().to_encoded_point(true).as_bytes());
+    multikey.extend_from_slice(signer.verifying_key().to_sec1_point(true).as_bytes());
     auth::cache_test_did_document(auth::DidDocument {
         id: sequencer_did.to_owned(),
         verification_method: vec![auth::VerificationMethod {

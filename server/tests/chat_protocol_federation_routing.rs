@@ -138,7 +138,7 @@ fn nest_signing_key() -> P256SigningKey {
 }
 
 async fn ensure_verifier_env(pool: &DbPool) {
-    let point = nest_signing_key().verifying_key().to_encoded_point(false);
+    let point = nest_signing_key().verifying_key().to_sec1_point(false);
     std::env::set_var("SERVICE_DID", "did:web:chat.catbird.blue");
     std::env::set_var("CHAT_NEST_ISSUER", ISSUER);
     std::env::set_var("CHAT_NEST_AUDIENCE", AUDIENCE);
@@ -267,7 +267,7 @@ fn random_p256() -> P256SigningKey {
 }
 
 fn public_jwk(key: &P256SigningKey) -> Value {
-    let point = key.verifying_key().to_encoded_point(false);
+    let point = key.verifying_key().to_sec1_point(false);
     json!({
         "kty": "EC",
         "crv": "P-256",
@@ -668,7 +668,7 @@ async fn seed_device_for_creation(
     .await
     .expect("seed device key");
 
-    let point = dpop_signing_key.verifying_key().to_encoded_point(false);
+    let point = dpop_signing_key.verifying_key().to_sec1_point(false);
     let jwk_val = serde_json::json!({
         "kty": "EC",
         "crv": "P-256",

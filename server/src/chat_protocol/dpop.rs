@@ -9,7 +9,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, Utc};
 use p256::{
     ecdsa::{signature::Verifier, Signature, VerifyingKey},
-    EncodedPoint, FieldBytes,
+    FieldBytes,
 };
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -1502,12 +1502,11 @@ impl PublicP256Jwk {
         let y: [u8; 32] = decode_canonical_base64url(&self.y)?
             .try_into()
             .map_err(|_| AuthPrimitiveError::invalid("DPoP JWK y length"))?;
-        let point = EncodedPoint::from_affine_coordinates(
-            FieldBytes::from_slice(&x),
-            FieldBytes::from_slice(&y),
-            false,
-        );
-        let verifying_key = VerifyingKey::from_encoded_point(&point)
+        let mut sec1 = [0u8; 65];
+        sec1[0] = 0x04;
+        sec1[1..33].copy_from_slice(&x);
+        sec1[33..65].copy_from_slice(&y);
+        let verifying_key = VerifyingKey::from_sec1_bytes(&sec1)
             .map_err(|_| AuthPrimitiveError::invalid("DPoP JWK point is invalid"))?;
         let canonical = format!(
             "{{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"{}\",\"y\":\"{}\"}}",

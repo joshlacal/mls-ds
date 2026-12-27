@@ -33,7 +33,7 @@ fn deletion_relay(
         signature: String::new(),
     };
     let signature: Signature = key.sign(&relay.signing_bytes());
-    relay.signature = STANDARD.encode(signature.normalize_s().unwrap_or(signature).to_bytes());
+    relay.signature = STANDARD.encode(signature.normalize_s().to_bytes());
     relay
 }
 
@@ -677,8 +677,7 @@ async fn a_sequencer_applies_its_homes_account_deletion_relay_exactly_once() {
             let settled = sequencer_state(&pool, cid).await;
             let mut legacy = genuine.clone();
             let signature: Signature = home_key.sign(&legacy.encode_signing_bytes(false));
-            legacy.signature =
-                STANDARD.encode(signature.normalize_s().unwrap_or(signature).to_bytes());
+            legacy.signature = STANDARD.encode(signature.normalize_s().to_bytes());
             let body = serde_json::to_vec(&legacy).unwrap();
             let again = accept_account_deletion_relay(&state, HOME, &body)
                 .await
@@ -1165,7 +1164,7 @@ fn evidenced_relay(
         ..relay.clone()
     };
     let signature: Signature = key.sign(&relay.signing_bytes());
-    relay.signature = STANDARD.encode(signature.normalize_s().unwrap_or(signature).to_bytes());
+    relay.signature = STANDARD.encode(signature.normalize_s().to_bytes());
     relay
 }
 

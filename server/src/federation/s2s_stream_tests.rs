@@ -322,7 +322,7 @@ fn signed_relay(
         signature: String::new(),
     };
     let signature: Signature = key.sign(&relay.signing_bytes());
-    relay.signature = STANDARD.encode(signature.normalize_s().unwrap_or(signature).to_bytes());
+    relay.signature = STANDARD.encode(signature.normalize_s().to_bytes());
     relay
 }
 
@@ -2025,7 +2025,7 @@ fn signed_notice(
         signature: String::new(),
     };
     let signature: Signature = key.sign(&notice.signing_bytes());
-    notice.signature = STANDARD.encode(signature.normalize_s().unwrap_or(signature).to_bytes());
+    notice.signature = STANDARD.encode(signature.normalize_s().to_bytes());
     notice
 }
 

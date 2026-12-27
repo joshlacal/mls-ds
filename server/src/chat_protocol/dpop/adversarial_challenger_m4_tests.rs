@@ -58,7 +58,7 @@ fn signing_key_p256(fill: u8) -> SigningKey {
 }
 
 fn public_jwk(key: &SigningKey) -> Value {
-    let point = key.verifying_key().to_encoded_point(false);
+    let point = key.verifying_key().to_sec1_point(false);
     json!({
         "kty": "EC",
         "crv": "P-256",
@@ -116,7 +116,7 @@ fn sign_chat_body(body: Value, key: &Ed25519SigningKey) -> Vec<u8> {
     });
     let unsigned = serde_json::to_vec(&wrapper).unwrap();
     if let Ok(canonical) = decode_canonical_signed_mutation(&unsigned) {
-        let signature = key.sign(canonical.transcript_bytes());
+        let signature = ed25519_dalek::Signer::sign(key, canonical.transcript_bytes());
         wrapper["signature"] = json!(STANDARD.encode(signature.to_bytes()));
     }
     serde_json::to_vec(&wrapper).unwrap()
@@ -1077,7 +1077,7 @@ fn test_runtime(cutover_enabled: bool) -> Arc<ChatRuntime> {
     std::env::set_var("CHAT_NEST_KEY_ID", "route-inventory");
     std::env::set_var(
         "CHAT_NEST_VERIFYING_KEY",
-        STANDARD.encode(key.verifying_key().to_encoded_point(false).as_bytes()),
+        STANDARD.encode(key.verifying_key().to_sec1_point(false).as_bytes()),
     );
     std::env::set_var("CHAT_INSTANCE_ID", "018f3f6a-7b2c-4d91-8a5e-0f123456789a");
     std::env::set_var("CHAT_EXTERNAL_BASE", "https://chat.example.net");

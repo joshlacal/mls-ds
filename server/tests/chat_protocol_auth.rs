@@ -2361,7 +2361,7 @@ fn signing_key(fill: u8) -> SigningKey {
 }
 
 fn public_jwk(key: &SigningKey) -> Value {
-    let point = key.verifying_key().to_encoded_point(false);
+    let point = key.verifying_key().to_sec1_point(false);
     json!({
         "kty": "EC",
         "crv": "P-256",

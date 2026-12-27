@@ -104,7 +104,7 @@ fn nest_signing_key() -> SigningKey {
 fn ensure_verifier_env() {
     static ENV: Once = Once::new();
     ENV.call_once(|| {
-        let point = nest_signing_key().verifying_key().to_encoded_point(false);
+        let point = nest_signing_key().verifying_key().to_sec1_point(false);
         std::env::set_var("CHAT_NEST_ISSUER", ISSUER);
         std::env::set_var("CHAT_NEST_AUDIENCE", AUDIENCE);
         std::env::set_var("CHAT_NEST_KEY_ID", NEST_KEY_ID);
@@ -484,7 +484,7 @@ fn random_p256() -> SigningKey {
 }
 
 fn public_jwk(key: &SigningKey) -> Value {
-    let point = key.verifying_key().to_encoded_point(false);
+    let point = key.verifying_key().to_sec1_point(false);
     serde_json::json!({
         "kty": "EC",
         "crv": "P-256",

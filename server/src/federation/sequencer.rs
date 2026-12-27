@@ -227,7 +227,10 @@ mod local_receipt_tests {
     #[tokio::test]
     async fn local_receipt_requires_matching_canonical_sequencer_did() {
         let signer = I13ReceiptSigner::new(
-            SigningKey::random(&mut OsRng),
+            {
+                use p256::elliptic_curve::Generate;
+                SigningKey::generate()
+            },
             "did:web:ds.example.com".to_string(),
         );
         assert!(matches!(
@@ -259,7 +262,10 @@ mod local_receipt_tests {
     #[tokio::test]
     async fn local_receipt_rejects_mismatched_signer_identity() {
         let signer = I13ReceiptSigner::new(
-            SigningKey::random(&mut OsRng),
+            {
+                use p256::elliptic_curve::Generate;
+                SigningKey::generate()
+            },
             "did:web:other.example.com".to_string(),
         );
         assert!(matches!(
@@ -277,7 +283,10 @@ mod local_receipt_tests {
     #[tokio::test]
     async fn local_receipt_is_bound_to_commit_and_authority() {
         let signer = I13ReceiptSigner::new(
-            SigningKey::random(&mut OsRng),
+            {
+                use p256::elliptic_curve::Generate;
+                SigningKey::generate()
+            },
             "did:web:ds.example.com".to_string(),
         );
         let receipt = sequencer(Some(signer))

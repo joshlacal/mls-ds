@@ -97,7 +97,7 @@ pub fn random_p256() -> SigningKey {
 }
 
 pub fn public_jwk(key: &SigningKey) -> Value {
-    let point = key.verifying_key().to_encoded_point(false);
+    let point = key.verifying_key().to_sec1_point(false);
     serde_json::json!({"kty":"EC","crv":"P-256","x":URL_SAFE_NO_PAD.encode(point.x().unwrap()),"y":URL_SAFE_NO_PAD.encode(point.y().unwrap())})
 }
 
@@ -337,7 +337,7 @@ async fn acceptance_state(
     .fetch_one(&pool)
     .await
     .expect("cursor key");
-    let point = nest_key().verifying_key().to_encoded_point(false);
+    let point = nest_key().verifying_key().to_sec1_point(false);
     let jwk_val = serde_json::json!({
         "kty": "EC",
         "crv": "P-256",
@@ -525,7 +525,7 @@ pub fn sign_read_request_with_query(
         issued_at: catbird_server::sim_hooks::current_utc().timestamp_millis(),
     };
     let bytes = serde_json::to_vec(&claim).unwrap();
-    let signature = key.sign(&[CHAT_READ_DOMAIN, &bytes].concat());
+    let signature = ed25519_dalek::Signer::sign(key, &[CHAT_READ_DOMAIN, &bytes].concat());
     request.headers_mut().insert(
         CHAT_READ_HEADER,
         URL_SAFE_NO_PAD.encode(bytes).parse().unwrap(),

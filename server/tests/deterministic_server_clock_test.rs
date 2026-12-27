@@ -150,7 +150,7 @@ impl SimActorDevice {
     }
 
     fn did_document(&self) -> DidDocument {
-        let point = self.service_signing.verifying_key().to_encoded_point(false);
+        let point = self.service_signing.verifying_key().to_sec1_point(false);
         let jwk = serde_json::from_value(json!({
             "kty": "EC",
             "crv": "P-256",

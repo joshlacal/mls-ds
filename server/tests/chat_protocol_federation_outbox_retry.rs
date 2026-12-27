@@ -110,7 +110,7 @@ async fn cache_peer_did_doc(
     // Production P-256 DID keys are Multikey: p256-pub multicodec (0x80 0x24)
     // over the compressed SEC1 point, base58btc multibase.
     let mut multikey = vec![0x80, 0x24];
-    multikey.extend_from_slice(verifying_key.to_encoded_point(true).as_bytes());
+    multikey.extend_from_slice(verifying_key.to_sec1_point(true).as_bytes());
     // Receipts/service auth verify against the peer's `#atproto` method since
     // 188bfafac; `#atproto_mls` is the DS *service* id, never a key.
     let key_id = format!("{peer_did}#atproto");

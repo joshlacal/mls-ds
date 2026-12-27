@@ -1645,7 +1645,7 @@ impl DsResolver {
         let doc = self.fetch_did_document(sequencer_did).await?;
         let key = super::receipt::retained_receipt_key(&doc, sequencer_did, key_id)
             .map_err(|_| FederationError::InvalidProof)?;
-        Ok(key.to_encoded_point(true).as_bytes().to_vec())
+        Ok(key.to_sec1_point(true).as_bytes().to_vec())
     }
 
     /// Resolve the authoritative Delivery Service for a user from their live
@@ -2920,7 +2920,7 @@ mod tests {
 
         let did = "did:web:peer.example";
         let key = p256::SecretKey::from_slice(&[3; 32]).unwrap().public_key();
-        let point = key.to_encoded_point(true);
+        let point = p256::elliptic_curve::sec1::ToSec1Point::to_sec1_point(&key, true);
         let multikey = [0x80, 0x24]
             .into_iter()
             .chain(point.as_bytes().iter().copied())

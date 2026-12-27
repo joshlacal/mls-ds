@@ -158,7 +158,10 @@ mod tests {
     use super::*;
 
     fn test_keypair() -> (SigningKey, VerifyingKey) {
-        let sk = SigningKey::random(&mut rand::thread_rng());
+        let sk = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let vk = VerifyingKey::from(&sk);
         (sk, vk)
     }

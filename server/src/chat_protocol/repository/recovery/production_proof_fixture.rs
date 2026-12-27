@@ -3994,7 +3994,7 @@ fn fresh_p256(label: &[u8], device_id: Uuid) -> Result<P256SigningKey, String> {
 }
 
 fn public_jwk(key: &P256SigningKey) -> Value {
-    let point = key.verifying_key().to_encoded_point(false);
+    let point = key.verifying_key().to_sec1_point(false);
     json!({
         "kty": "EC",
         "crv": "P-256",
@@ -4023,7 +4023,7 @@ fn sign_jwt(header: Value, claims: Value, key: &P256SigningKey) -> Result<String
         serde_json::to_vec(&claims).map_err(|error| format!("serialize JWT claims: {error}"))?,
     );
     let input = format!("{header}.{claims}");
-    let signature: P256Signature = key.sign(input.as_bytes());
+    let signature: P256Signature = p256::ecdsa::signature::Signer::sign(key, input.as_bytes());
     Ok(format!(
         "{input}.{}",
         URL_SAFE_NO_PAD.encode(signature.to_bytes())

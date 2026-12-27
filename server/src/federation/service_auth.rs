@@ -126,7 +126,7 @@ impl ServiceAuthClient {
                 // RFC 6979 derives a secure nonce from the secret key and message.
                 // Unlike seeded RNG signing, this is safe in production too.
                 let signature: Signature = signing_key.sign(signing_input.as_bytes());
-                let signature = signature.normalize_s().unwrap_or(signature);
+                let signature = signature.normalize_s();
                 format!(
                     "{signing_input}.{}",
                     URL_SAFE_NO_PAD.encode(signature.to_bytes())

@@ -9,7 +9,7 @@ use petrel_spaces::{MacProfile, SigningKeyPair, SpaceRequestHeaders, VerifiedCom
 use serde_json::{json, Value};
 
 pub fn did_key(key: &PublicKey) -> String {
-    petrel_spaces::encode_p256_did_key(key.to_encoded_point(true).as_bytes())
+    petrel_spaces::encode_p256_did_key(key.to_sec1_point(true).as_bytes())
         .expect("P-256 fixture key")
 }
 

@@ -147,7 +147,7 @@ async fn replay_create_conversation_against_router() {
         .await
         .unwrap();
         let p256_key = http::random_p256();
-        let point = p256_key.verifying_key().to_encoded_point(false);
+        let point = p256_key.verifying_key().to_sec1_point(false);
         let jwk_val = serde_json::json!({
             "kty": "EC",
             "crv": "P-256",
@@ -190,7 +190,7 @@ async fn replay_create_conversation_against_router() {
 
         // Seed DID document for service auth
         let p256_key = http::random_p256();
-        let point = p256_key.verifying_key().to_encoded_point(false);
+        let point = p256_key.verifying_key().to_sec1_point(false);
         let jwk_val = serde_json::json!({
             "kty": "EC",
             "crv": "P-256",

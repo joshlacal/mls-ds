@@ -43,7 +43,7 @@ impl DirectRequestReceiptSigner {
         if signing_key.verifying_key() == service_key.verifying_key() {
             return Err("request receipt key must differ from service-auth key".into());
         }
-        let public_key = signing_key.verifying_key().to_encoded_point(true);
+        let public_key = signing_key.verifying_key().to_sec1_point(true);
         let document: Value =
             serde_json::from_str(document).map_err(|_| "invalid receipt DID document")?;
         let doc_id = document["id"]
@@ -111,11 +111,7 @@ impl DirectRequestReceiptSigner {
     }
     fn sign(&self, bytes: &[u8]) -> [u8; 64] {
         let signature: Signature = self.signing_key.sign(bytes);
-        signature
-            .normalize_s()
-            .unwrap_or(signature)
-            .to_bytes()
-            .into()
+        signature.normalize_s().to_bytes().into()
     }
     pub(crate) fn sign_preparation(&self, snapshot: &[u8]) -> Result<([u8; 32], [u8; 64]), String> {
         use sha2::{Digest, Sha256};
@@ -164,7 +160,7 @@ impl DirectRequestReceiptSigner {
             }
         }
         sqlx::query("INSERT INTO chat.direct_request_receipt_keys(key_id,authority_did,public_key,created_at) VALUES($1,$2,$3,clock_timestamp()) ON CONFLICT(key_id) DO NOTHING")
-            .bind(&self.key_id).bind(self.authority_did()).bind(self.signing_key.verifying_key().to_encoded_point(true).as_bytes()).execute(&mut *tx).await.map_err(|_|"receipt registry insert")?;
+            .bind(&self.key_id).bind(self.authority_did()).bind(self.signing_key.verifying_key().to_sec1_point(true).as_bytes()).execute(&mut *tx).await.map_err(|_|"receipt registry insert")?;
         tx.commit()
             .await
             .map_err(|_| "receipt registry commit".to_owned())
@@ -180,7 +176,7 @@ mod tests {
     }
     fn document(keys: &[&SigningKey]) -> String {
         let methods=keys.iter().map(|key|{
-            let public_key=key.verifying_key().to_encoded_point(true);
+            let public_key=key.verifying_key().to_sec1_point(true);
             let mut multikey=vec![0x80,0x24];multikey.extend_from_slice(public_key.as_bytes());
             serde_json::json!({"id":direct_request_receipt_key_id(public_key.as_bytes()).unwrap(),"controller":REQUEST_RECEIPT_AUTHORITY,"type":"Multikey","publicKeyMultibase":multibase::encode(multibase::Base::Base58Btc,multikey)})
         }).collect::<Vec<_>>();
@@ -218,10 +214,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             signer.key_id(),
-            direct_request_receipt_key_id(
-                receipt.verifying_key().to_encoded_point(true).as_bytes()
-            )
-            .unwrap()
+            direct_request_receipt_key_id(receipt.verifying_key().to_sec1_point(true).as_bytes())
+                .unwrap()
         );
     }
     #[test]
@@ -241,7 +235,7 @@ mod tests {
         assert_eq!(signer.published_keys.len(), 2);
         let signature =
             Signature::from_slice(&signer.sign(b"test-domain\0test-transcript")).unwrap();
-        assert!(signature.normalize_s().is_none());
+        assert!(signature.normalize_s() == signature);
         new.verifying_key()
             .verify(b"test-domain\0test-transcript", &signature)
             .unwrap();
@@ -260,7 +254,7 @@ mod tests {
         let service_pem = service.to_pkcs8_pem(LineEnding::LF).unwrap();
         let authority = "did:web:federated-node.example.org";
 
-        let public_key = receipt.verifying_key().to_encoded_point(true);
+        let public_key = receipt.verifying_key().to_sec1_point(true);
         let mut multikey = vec![0x80, 0x24];
         multikey.extend_from_slice(public_key.as_bytes());
         let key_id =

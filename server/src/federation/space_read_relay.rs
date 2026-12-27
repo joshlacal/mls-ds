@@ -2449,7 +2449,10 @@ pub mod test_car_builder {
             target_device_id: &id,
         };
         let cbor = serde_ipld_dagcbor::to_vec(&payload).unwrap();
-        let signature = signer.sign(&[PDS_DEVICE_REVOCATION_DOMAIN, cbor.as_slice()].concat());
+        let signature = ed25519_dalek::Signer::sign(
+            &signer,
+            &[PDS_DEVICE_REVOCATION_DOMAIN, cbor.as_slice()].concat(),
+        );
         let device_record = json!({"$type":"blue.catbird.chat.device", "mlsSignaturePublicKey":{"$bytes":pk}, "createdAt":created, "algorithm":"ed25519"});
         let revoked = json!({"$type":"blue.catbird.chat.deviceRevocation", "actorDeviceId":id, "targetDeviceId":id,
             "signerPublicKey":{"$bytes":pk}, "signature":{"$bytes":STANDARD.encode(signature.to_bytes())}, "createdAt":created,
@@ -2695,7 +2698,7 @@ pub mod test_car_builder {
         }));
         let signing_key = SigningKey::from(p256_secret);
         let sig: Signature = signing_key.sign(&unsigned_cbor);
-        let sig = sig.normalize_s().unwrap_or(sig);
+        let sig = sig.normalize_s();
         let commit_cbor = json_to_canonical_dagcbor(&json!({
             "did": did,
             "version": 3,
@@ -2736,8 +2739,8 @@ mod tests {
     use petrel_spaces::{CnfClaim, SigningKeyPair};
 
     fn encode_p256_did_key(key: &p256::PublicKey) -> String {
-        use p256::elliptic_curve::sec1::ToEncodedPoint;
-        petrel_spaces::encode_p256_did_key(key.to_encoded_point(true).as_bytes()).unwrap()
+        use p256::elliptic_curve::sec1::ToSec1Point;
+        petrel_spaces::encode_p256_did_key(key.to_sec1_point(true).as_bytes()).unwrap()
     }
 
     fn mint_test_credential(

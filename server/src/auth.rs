@@ -1273,7 +1273,6 @@ pub fn extract_p256_key_from_vm(
     vm: &VerificationMethod,
 ) -> Result<p256::ecdsa::VerifyingKey, AuthError> {
     use p256::ecdsa::VerifyingKey;
-    use p256::EncodedPoint;
 
     if vm.public_key_multibase.is_some() && vm.public_key_jwk.is_some() {
         return Err(AuthError::InvalidToken(
@@ -1301,12 +1300,11 @@ pub fn extract_p256_key_from_vm(
                 "invalid P-256 JWK coordinate length".into(),
             ));
         }
-        let ep = EncodedPoint::from_affine_coordinates(
-            p256::FieldBytes::from_slice(&x),
-            p256::FieldBytes::from_slice(&y),
-            false,
-        );
-        return VerifyingKey::from_encoded_point(&ep)
+        let mut sec1 = [0u8; 65];
+        sec1[0] = 0x04;
+        sec1[1..33].copy_from_slice(&x);
+        sec1[33..65].copy_from_slice(&y);
+        return VerifyingKey::from_sec1_bytes(&sec1)
             .map_err(|_| AuthError::InvalidToken("invalid P-256 point".into()));
     }
 
@@ -3188,7 +3186,7 @@ mod tests {
         let p256_point = p256::ecdsa::SigningKey::from_slice(&[9_u8; 32])
             .unwrap()
             .verifying_key()
-            .to_encoded_point(false);
+            .to_sec1_point(false);
         let mut cases: Vec<(&str, DidDocument)> = Vec::new();
         for kind in [
             "Multikey",
@@ -3371,7 +3369,7 @@ mod tests {
     }
 
     fn es256_fixture_document() -> DidDocument {
-        let point = es256_fixture_key().verifying_key().to_encoded_point(false);
+        let point = es256_fixture_key().verifying_key().to_sec1_point(false);
         DidDocument {
             id: ES256_FIXTURE_ISSUER.into(),
             verification_method: vec![VerificationMethod {
@@ -3440,13 +3438,13 @@ mod tests {
         let legacy = es256_fixture_document();
         let mut modern = legacy.clone();
         modern.verification_method[0].key_type = "Multikey".into();
-        let compressed = es256_fixture_key().verifying_key().to_encoded_point(true);
+        let compressed = es256_fixture_key().verifying_key().to_sec1_point(true);
         let mut multikey = vec![0x80, 0x24];
         multikey.extend_from_slice(compressed.as_bytes());
         modern.verification_method[0].public_key_multibase =
             Some(multibase::encode(multibase::Base::Base58Btc, multikey));
         let mut jwk = legacy.clone();
-        let point = es256_fixture_key().verifying_key().to_encoded_point(false);
+        let point = es256_fixture_key().verifying_key().to_sec1_point(false);
         jwk.verification_method[0].key_type = "JsonWebKey2020".into();
         jwk.verification_method[0].public_key_multibase = None;
         jwk.verification_method[0].public_key_jwk = Some(PublicKeyJwk {
@@ -3478,8 +3476,8 @@ mod tests {
     #[tokio::test]
     async fn es256_rejects_mislabeled_malformed_and_wrong_curve_keys() {
         let original = es256_fixture_document();
-        let point = es256_fixture_key().verifying_key().to_encoded_point(false);
-        let compressed = es256_fixture_key().verifying_key().to_encoded_point(true);
+        let point = es256_fixture_key().verifying_key().to_sec1_point(false);
+        let compressed = es256_fixture_key().verifying_key().to_sec1_point(true);
         let k256_point = k256::ecdsa::SigningKey::from_slice(&[9_u8; 32])
             .unwrap()
             .verifying_key()
@@ -3615,7 +3613,7 @@ mod tests {
 
     #[tokio::test]
     async fn es256_jwk_coordinates_curve_and_encoding_are_unambiguous() {
-        let point = es256_fixture_key().verifying_key().to_encoded_point(false);
+        let point = es256_fixture_key().verifying_key().to_sec1_point(false);
         let mut original = es256_fixture_document();
         original.verification_method[0].key_type = "JsonWebKey2020".into();
         original.verification_method[0].public_key_multibase = None;
@@ -3662,7 +3660,7 @@ mod tests {
         vm.public_key_multibase = Some("zMosNxEo2K51Fso2HtduLi7YrhMKZMbz8XfPBAw5aFfZDWrNaCtPdBBZdk8ZvsdnAHZbjA5DHnkBTUUiDaVA9u3sQ".into());
         let legacy = extract_p256_key_from_vm(&vm).expect("actual legacy P-256 point");
         let mut modern_bytes = vec![0x80, 0x24];
-        modern_bytes.extend_from_slice(legacy.to_encoded_point(true).as_bytes());
+        modern_bytes.extend_from_slice(legacy.to_sec1_point(true).as_bytes());
         vm.key_type = "Multikey".into();
         vm.public_key_multibase = Some(multibase::encode(multibase::Base::Base58Btc, modern_bytes));
         assert_eq!(extract_p256_key_from_vm(&vm).unwrap(), legacy);
