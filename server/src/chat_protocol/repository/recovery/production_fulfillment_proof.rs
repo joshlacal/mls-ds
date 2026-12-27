@@ -1109,35 +1109,94 @@ pub(super) async fn run_signed_operation_age_fence(pool: &PgPool) -> Result<(), 
         Err(error) => return Err(format!("invalid signature reached unexpected admission failure: {error}")),
         Ok(_) => return Err("invalid old signature crossed signed-operation admission".into()),
     }
-    for (label,envelope) in [("future",&future_envelope)] {
-        let admission=super::production_proof_fixture::admit_lifecycle(pool,&proof.fixture.fulfiller,FULFILLMENT_ENDPOINT,envelope,&now).await?;
-        let mut tx=pool.begin().await.map_err(|e|e.to_string())?;
-        let failure=crate::chat_protocol::repository::prelude::prepare_signed_operation(&mut tx,admission).await
-            .expect_err("invalid first operation must not prepare");
-        let response=crate::handlers::chat::production_proof_signed_operation_failure(failure);
-        let status=response.status().as_u16();
-        let bytes=axum::body::to_bytes(response.into_body(),4096).await.map_err(|e|e.to_string())?;
-        let error:Value=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
-        if status!=401 || error["error"]!="InvalidSignature" { return Err(format!("{label} must retain generic auth error: {status} {error}")); }
-        tx.rollback().await.map_err(|e|e.to_string())?;
+    for (label, envelope) in [("future", &future_envelope)] {
+        let admission = super::production_proof_fixture::admit_lifecycle(
+            pool,
+            &proof.fixture.fulfiller,
+            FULFILLMENT_ENDPOINT,
+            envelope,
+            &now,
+        )
+        .await?;
+        let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+        let failure =
+            crate::chat_protocol::repository::prelude::prepare_signed_operation(&mut tx, admission)
+                .await
+                .expect_err("invalid first operation must not prepare");
+        let response = crate::handlers::chat::production_proof_signed_operation_failure(failure);
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .map_err(|e| e.to_string())?;
+        let error: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if status != 401 || error["error"] != "InvalidSignature" {
+            return Err(format!(
+                "{label} must retain generic auth error: {status} {error}"
+            ));
+        }
+        tx.rollback().await.map_err(|e| e.to_string())?;
     }
 
-    let (body,_)=fulfillment_body(&proof,&now);
-    let envelope=leaf_recovery_fulfillment(&proof.fixture.fulfiller,body)?;
-    let admission=super::production_proof_fixture::admit_lifecycle(pool,&proof.fixture.fulfiller,FULFILLMENT_ENDPOINT,&envelope,&now).await?;
-    let mut tx=pool.begin().await.map_err(|e|e.to_string())?;
-    let prepared=crate::chat_protocol::repository::prelude::prepare_signed_operation(&mut tx,admission).await.map_err(|e|format!("fresh arbitration: {e:?}"))?;
-    let signer=proof_i13_signer();
-    let accepted=execute_prepared_recovery(&mut tx,prepared,&proof.relationship_authority,Some(&signer), Ok(None)).await.map_err(|e|format!("fresh facade: {e:?}"))?;
-    if accepted.status()!=200 { return Err(format!("fresh status {}",accepted.status())); }
-    let original=accepted.response_bytes().to_vec();
-    tx.commit().await.map_err(|e|format!("commit accepted fulfillment: {e}"))?;
-    let later=TrustedRequestInstant::from_datetime(now.datetime()+chrono::TimeDelta::seconds(301)).map_err(|e|format!("later clock: {e:?}"))?;
-    let admission=super::production_proof_fixture::admit_lifecycle(pool,&proof.fixture.fulfiller,FULFILLMENT_ENDPOINT,&envelope,&later).await?;
-    let mut tx=pool.begin().await.map_err(|e|e.to_string())?;
-    let prepared=crate::chat_protocol::repository::prelude::prepare_signed_operation(&mut tx,admission).await.map_err(|e|format!("old accepted arbitration: {e:?}"))?;
-    let replay=execute_prepared_recovery(&mut tx,prepared,&proof.relationship_authority,Some(&signer), Err(RelationshipRepositoryError::Unavailable)).await.map_err(|e|format!("old accepted facade replay: {e:?}"))?;
-    if replay.status()!=200 || replay.response_bytes()!=original { return Err("aged completed operation did not return exact original response bytes".into()); }
-    tx.commit().await.map_err(|e|e.to_string())?;
+    let (body, _) = fulfillment_body(&proof, &now);
+    let envelope = leaf_recovery_fulfillment(&proof.fixture.fulfiller, body)?;
+    let admission = super::production_proof_fixture::admit_lifecycle(
+        pool,
+        &proof.fixture.fulfiller,
+        FULFILLMENT_ENDPOINT,
+        &envelope,
+        &now,
+    )
+    .await?;
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let prepared =
+        crate::chat_protocol::repository::prelude::prepare_signed_operation(&mut tx, admission)
+            .await
+            .map_err(|e| format!("fresh arbitration: {e:?}"))?;
+    let signer = proof_i13_signer();
+    let accepted = execute_prepared_recovery(
+        &mut tx,
+        prepared,
+        &proof.relationship_authority,
+        Some(&signer),
+        Ok(None),
+    )
+    .await
+    .map_err(|e| format!("fresh facade: {e:?}"))?;
+    if accepted.status() != 200 {
+        return Err(format!("fresh status {}", accepted.status()));
+    }
+    let original = accepted.response_bytes().to_vec();
+    tx.commit()
+        .await
+        .map_err(|e| format!("commit accepted fulfillment: {e}"))?;
+    let later =
+        TrustedRequestInstant::from_datetime(now.datetime() + chrono::TimeDelta::seconds(301))
+            .map_err(|e| format!("later clock: {e:?}"))?;
+    let admission = super::production_proof_fixture::admit_lifecycle(
+        pool,
+        &proof.fixture.fulfiller,
+        FULFILLMENT_ENDPOINT,
+        &envelope,
+        &later,
+    )
+    .await?;
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let prepared =
+        crate::chat_protocol::repository::prelude::prepare_signed_operation(&mut tx, admission)
+            .await
+            .map_err(|e| format!("old accepted arbitration: {e:?}"))?;
+    let replay = execute_prepared_recovery(
+        &mut tx,
+        prepared,
+        &proof.relationship_authority,
+        Some(&signer),
+        Err(RelationshipRepositoryError::Unavailable),
+    )
+    .await
+    .map_err(|e| format!("old accepted facade replay: {e:?}"))?;
+    if replay.status() != 200 || replay.response_bytes() != original {
+        return Err("aged completed operation did not return exact original response bytes".into());
+    }
+    tx.commit().await.map_err(|e| e.to_string())?;
     Ok(())
 }

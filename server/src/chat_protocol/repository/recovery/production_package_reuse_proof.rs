@@ -41,8 +41,8 @@ async fn execute(
         let signer = proof_i13_signer();
         let outcome =
             execute_prepared_recovery(&mut tx, prepared, relationship, Some(&signer), Ok(None))
-            .await
-            .map_err(|e| format!("execute {endpoint}: {e:?}"))?;
+                .await
+                .map_err(|e| format!("execute {endpoint}: {e:?}"))?;
         (outcome.status(), outcome.response_bytes().to_vec())
     };
     if status != 200 {

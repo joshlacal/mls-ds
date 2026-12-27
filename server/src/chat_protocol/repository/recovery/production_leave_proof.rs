@@ -71,10 +71,15 @@ pub(super) async fn run_leafless_lifecycle_with_open_recovery(
             .await
             .map_err(|e| format!("prepare recovery: {e:?}"))?;
     let i13_signer = proof_i13_signer();
-    let opened =
-        execute_prepared_recovery(&mut tx, prepared, &relationship, Some(&i13_signer), Ok(None))
-        .await
-        .map_err(|e| format!("open recovery: {e:?}"))?;
+    let opened = execute_prepared_recovery(
+        &mut tx,
+        prepared,
+        &relationship,
+        Some(&i13_signer),
+        Ok(None),
+    )
+    .await
+    .map_err(|e| format!("open recovery: {e:?}"))?;
     if opened.status() != 200 {
         return Err("recovery did not return HTTP 200".into());
     }
