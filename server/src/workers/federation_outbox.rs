@@ -152,8 +152,8 @@ async fn process_federation_outbox_tick_with_caps(
         );
     }
 
-    if !outcome.deferred.is_empty() {
-        release_deferred_rows(pool, &outcome.deferred).await;
+    for row in outcome.deferred {
+        release_deferred_row(pool, row).await;
     }
 
     for (row, err) in outcome.rejected {
@@ -210,6 +210,42 @@ async fn record_handoff_failure(
     }
 }
 
+struct BatchHandoffOutcome<'a> {
+    accepted: Vec<&'a FederationOutboxRow>,
+    rejected: Vec<(&'a FederationOutboxRow, FederationError)>,
+    /// Not attempted: the peer's admission lock was taken, or an earlier row of
+    /// the same stream is still waiting for it.
+    deferred: Vec<&'a FederationOutboxRow>,
+}
+
+/// The claimed rows with each stream's own rows oldest first, in the places that
+/// stream held. A deferred row comes due after newer ones, and must still be
+/// first to the remaining capacity.
+fn in_stream_order(rows: &[FederationOutboxRow]) -> Vec<&FederationOutboxRow> {
+    let stream = |row: &FederationOutboxRow| {
+        (
+            row.conversation_id.clone(),
+            canonical_did(&row.target_service_did).to_string(),
+        )
+    };
+    let mut streams: HashMap<(String, String), Vec<&FederationOutboxRow>> = HashMap::new();
+    for row in rows {
+        streams.entry(stream(row)).or_default().push(row);
+    }
+    for queued in streams.values_mut() {
+        // Newest first, so that `pop` yields the oldest.
+        queued.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+    }
+    rows.iter()
+        .filter_map(|row| streams.get_mut(&stream(row)).and_then(Vec::pop))
+        .collect()
+}
+
+/// How long a row waits after finding its peer's admission lock taken.
+const PEER_BUSY_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+/// `last_error` of a deferred row. Later rows of its stream wait behind it.
+const PEER_BUSY_MARKER: &str = "outbound peer admission busy";
+
 /// Format a `sqlx::Error` into operator-readable fields without leaking row
 /// values (PostgreSQL's `DETAIL` field is omitted so DIDs or conversation IDs
 /// from constraint violations never appear in logs).
@@ -217,7 +253,13 @@ fn format_sanitized_db_error(err: &sqlx::Error) -> (&'static str, Option<String>
     match err {
         sqlx::Error::Database(db_err) => {
             let sqlstate = db_err.code().map(|code| code.into_owned());
-            let mut summary = db_err.message().to_string();
+            // Data exceptions and raised messages quote row values.
+            let mut summary = match sqlstate.as_deref() {
+                Some(code) if code.starts_with("22") || code == "P0001" => {
+                    crate::crypto::redact_for_log(db_err.message()).to_string()
+                }
+                _ => db_err.message().to_string(),
+            };
             if let Some(table) = db_err.table() {
                 summary.push_str(" [table=");
                 summary.push_str(table);
@@ -234,9 +276,17 @@ fn format_sanitized_db_error(err: &sqlx::Error) -> (&'static str, Option<String>
         sqlx::Error::PoolClosed => ("pool_closed", None, err.to_string()),
         sqlx::Error::Io(_) => ("io", None, err.to_string()),
         sqlx::Error::Tls(_) => ("tls", None, err.to_string()),
-        sqlx::Error::Protocol(_) => ("protocol", None, err.to_string()),
+        sqlx::Error::Protocol(text) => (
+            "protocol",
+            None,
+            crate::crypto::redact_for_log(text).to_string(),
+        ),
         sqlx::Error::RowNotFound => ("row_not_found", None, err.to_string()),
-        _ => ("other", None, err.to_string()),
+        _ => (
+            "other",
+            None,
+            crate::crypto::redact_for_log(&err.to_string()).to_string(),
+        ),
     }
 }
 
@@ -264,41 +314,27 @@ fn log_batch_fallback_warning(phase: &'static str, batch_size: usize, err: &sqlx
     );
 }
 
-/// Release rows deferred due to transient peer-lock contention back to
-/// `pending` without incrementing `attempts`, altering `next_attempt_at`, or
-/// overwriting `last_error`.
-async fn release_deferred_rows(pool: &PgPool, rows: &[&FederationOutboxRow]) {
-    if rows.is_empty() {
-        return;
-    }
+/// Return a deferred row to `pending` without counting an attempt.
+async fn release_deferred_row(pool: &PgPool, row: &FederationOutboxRow) {
     let now = crate::sim_hooks::current_utc();
-    let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
-    let tokens: Vec<Option<Uuid>> = rows.iter().map(|r| r.claim_token).collect();
-    if let Err(db_err) = sqlx::query(
-        "UPDATE federation_outbox q \
-            SET status = 'pending', \
-                claim_token = NULL, \
-                claim_expires_at = NULL, \
+    let released = sqlx::query(
+        "UPDATE federation_outbox \
+            SET status = 'pending', claim_token = NULL, claim_expires_at = NULL, \
+                next_attempt_at = $3 + make_interval(secs => $4), last_error = $5, \
                 updated_at = $3 \
-           FROM unnest($1::text[], $2::uuid[]) AS t(id, claim_token) \
-          WHERE q.id = t.id \
-            AND q.status = 'in_flight' \
-            AND (t.claim_token IS NULL OR q.claim_token = t.claim_token)",
+          WHERE id = $1 AND status = 'in_flight' AND ($2::uuid IS NULL OR claim_token = $2)",
     )
-    .bind(&ids)
-    .bind(&tokens)
+    .bind(&row.id)
+    .bind(row.claim_token)
     .bind(now)
+    .bind(PEER_BUSY_RETRY.as_secs_f64())
+    .bind(PEER_BUSY_MARKER)
     .execute(pool)
-    .await
-    {
-        log_batch_db_error("release_deferred", rows.len(), &db_err);
+    .await;
+    if let Err(db_err) = released {
+        // The claim lease expires and the row is reclaimed.
+        log_batch_db_error("release_deferred", 1, &db_err);
     }
-}
-
-struct BatchHandoffOutcome<'a> {
-    accepted: Vec<&'a FederationOutboxRow>,
-    deferred: Vec<&'a FederationOutboxRow>,
-    rejected: Vec<(&'a FederationOutboxRow, FederationError)>,
 }
 
 /// After the policy locks and before counting pending rows, reserve capacity
@@ -327,7 +363,7 @@ async fn try_lock_outbound_peers(
 }
 
 fn peer_admission_busy() -> FederationError {
-    FederationError::Database(sqlx::Error::Protocol("outbound peer admission busy".into()))
+    FederationError::Database(sqlx::Error::Protocol(PEER_BUSY_MARKER.into()))
 }
 
 async fn handoff_batch_to_outbound_queue_with_caps<'a>(
@@ -339,8 +375,8 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
     if rows.is_empty() {
         return Ok(BatchHandoffOutcome {
             accepted: Vec::new(),
-            deferred: Vec::new(),
             rejected: Vec::new(),
+            deferred: Vec::new(),
         });
     }
 
@@ -381,8 +417,38 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
         .cloned()
         .collect();
 
+    // Welcomes bypass the caps the lock protects, so they never wait for it.
+    let capped_dids: BTreeSet<String> = rows
+        .iter()
+        .filter(|row| row.method != crate::federation::envelope::DELIVER_WELCOME_NSID)
+        .map(|row| canonical_did(&row.target_service_did).to_string())
+        .collect();
+    allowed_dids.retain(|did| capped_dids.contains(did));
     let locked_peers = try_lock_outbound_peers(&mut tx, &allowed_dids).await?;
     allowed_dids.retain(|did| locked_peers.contains(did));
+
+    // Streams with an earlier row still to be admitted: one deferred for a busy
+    // peer, or one another worker has claimed and may be about to defer.
+    let convo_ids: Vec<&str> = rows.iter().map(|r| r.conversation_id.as_str()).collect();
+    let held: HashMap<(String, String), (DateTime<Utc>, String)> =
+        sqlx::query_as::<_, (String, String, DateTime<Utc>, String)>(
+            "SELECT DISTINCT ON (conversation_id, target_service_did) \
+                    conversation_id, target_service_did, created_at, id \
+             FROM federation_outbox \
+             WHERE conversation_id = ANY($2::text[]) AND method <> $4 \
+               AND ((status = 'pending' AND last_error = $1) \
+                    OR (status = 'in_flight' AND id <> ALL($3::text[]))) \
+             ORDER BY conversation_id, target_service_did, created_at, id",
+        )
+        .bind(PEER_BUSY_MARKER)
+        .bind(&convo_ids)
+        .bind(&all_ids)
+        .bind(crate::federation::envelope::DELIVER_WELCOME_NSID)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .map(|(convo, did, at, id)| ((convo, canonical_did(&did).to_string()), (at, id)))
+        .collect();
 
     let mut peer_counts: HashMap<String, i64> = HashMap::new();
     let mut convo_peer_counts: HashMap<(String, String), i64> = HashMap::new();
@@ -457,10 +523,10 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
         .collect();
     let mut to_insert: Vec<(&'a FederationOutboxRow, String)> = Vec::new();
     let mut accepted_candidates: Vec<&'a FederationOutboxRow> = Vec::new();
-    let mut deferred: Vec<&'a FederationOutboxRow> = Vec::new();
     let mut rejected: Vec<(&'a FederationOutboxRow, FederationError)> = Vec::new();
+    let mut deferred: Vec<&'a FederationOutboxRow> = Vec::new();
 
-    for row in rows {
+    for row in in_stream_order(rows) {
         if !live.contains(&row.id) {
             continue;
         }
@@ -492,7 +558,14 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
             }
         };
 
-        if !locked_peers.contains(&canonical_target_ds_did) {
+        let is_welcome = row.method == crate::federation::envelope::DELIVER_WELCOME_NSID;
+        let stream = (row.conversation_id.clone(), canonical_target_ds_did.clone());
+        if !is_welcome
+            && (!locked_peers.contains(&canonical_target_ds_did)
+                || held
+                    .get(&stream)
+                    .is_some_and(|(at, id)| (at, id) < (&row.created_at, &row.id)))
+        {
             deferred.push(row);
             continue;
         }
@@ -500,7 +573,7 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
         // Welcome is the ordering fence for this direct stream. Let its one
         // stable outbox row cross a full pending cap; otherwise the rows held
         // behind that fence can never drain and free capacity.
-        if row.method != crate::federation::envelope::DELIVER_WELCOME_NSID {
+        if !is_welcome {
             let peer_pending = peer_counts
                 .get(&canonical_target_ds_did)
                 .copied()
@@ -538,8 +611,8 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
         tx.commit().await?;
         return Ok(BatchHandoffOutcome {
             accepted: Vec::new(),
-            deferred,
             rejected,
+            deferred,
         });
     }
 
@@ -681,8 +754,8 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
 
     Ok(BatchHandoffOutcome {
         accepted: accepted_candidates,
-        deferred,
         rejected,
+        deferred,
     })
 }
 
@@ -702,12 +775,28 @@ async fn fallback_handoff_accepted_individually<'a>(
     rejected: &mut Vec<(&'a FederationOutboxRow, FederationError)>,
 ) -> Vec<&'a FederationOutboxRow> {
     let mut accepted = Vec::new();
+    let mut held: HashSet<(&str, &str)> = HashSet::new();
     for (idx, row) in candidates.iter().enumerate() {
+        let stream = (
+            row.conversation_id.as_str(),
+            canonical_did(&row.target_service_did),
+        );
+        let is_welcome = row.method == crate::federation::envelope::DELIVER_WELCOME_NSID;
+        if !is_welcome && held.contains(&stream) {
+            deferred.push(*row);
+            continue;
+        }
         match handoff_single_row_with_caps(pool, row, per_peer_cap, per_convo_cap).await {
             Ok(SingleHandoffOutcome::Accepted) => accepted.push(*row),
-            Ok(SingleHandoffOutcome::Deferred) => deferred.push(*row),
+            Ok(SingleHandoffOutcome::Deferred) => {
+                held.insert(stream);
+                deferred.push(*row);
+            }
             Ok(SingleHandoffOutcome::Stale) => {}
-            Ok(SingleHandoffOutcome::Rejected(err)) => rejected.push((*row, err)),
+            Ok(SingleHandoffOutcome::Rejected(err)) => {
+                held.insert(stream);
+                rejected.push((*row, err));
+            }
             Err(begin_err) => {
                 // If opening a transaction itself fails (e.g. pool closed or DB
                 // unreachable), fail remaining candidates without repeating
@@ -770,9 +859,12 @@ async fn handoff_single_row_with_caps(
             }
         };
 
-        let locked =
-            match try_lock_outbound_peers(&mut tx, std::slice::from_ref(&canonical_target_ds_did))
-                .await
+        if row.method != crate::federation::envelope::DELIVER_WELCOME_NSID {
+            let locked = match try_lock_outbound_peers(
+                &mut tx,
+                std::slice::from_ref(&canonical_target_ds_did),
+            )
+            .await
             {
                 Ok(locked) => locked,
                 Err(err) => {
@@ -783,12 +875,11 @@ async fn handoff_single_row_with_caps(
                     )));
                 }
             };
-        if !locked.contains(&canonical_target_ds_did) {
-            let _ = tx.rollback().await;
-            return Ok(SingleHandoffOutcome::Deferred);
-        }
+            if !locked.contains(&canonical_target_ds_did) {
+                let _ = tx.rollback().await;
+                return Ok(SingleHandoffOutcome::Deferred);
+            }
 
-        if row.method != crate::federation::envelope::DELIVER_WELCOME_NSID {
             if let Err(err) = crate::federation::queue::enforce_pending_caps_with_executor(
                 &mut *tx,
                 &canonical_target_ds_did,
@@ -995,17 +1086,16 @@ pub async fn handoff_to_outbound_queue(
         )
         .await?;
 
-        if !try_lock_outbound_peers(&mut tx, std::slice::from_ref(&canonical_target_ds_did))
-            .await?
-            .contains(&canonical_target_ds_did)
-        {
-            return Err(peer_admission_busy());
-        }
-
         // Welcome is the ordering fence for this direct stream. Let its one
         // stable outbox row cross a full pending cap; otherwise the rows held
         // behind that fence can never drain and free capacity.
         if row.method != crate::federation::envelope::DELIVER_WELCOME_NSID {
+            if !try_lock_outbound_peers(&mut tx, std::slice::from_ref(&canonical_target_ds_did))
+                .await?
+                .contains(&canonical_target_ds_did)
+            {
+                return Err(peer_admission_busy());
+            }
             let (per_peer_cap, per_convo_cap) =
                 crate::federation::queue::current_pending_caps_from_env();
             crate::federation::queue::enforce_pending_caps_with_executor(
@@ -1355,28 +1445,23 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(enqueued, ["job-a", "job-b", "job-e"]);
-            let deferred: Vec<String> = sqlx::query_scalar(
+            let retryable: Vec<String> = sqlx::query_scalar(
                 "SELECT id FROM federation_outbox \
-                 WHERE status = 'pending' \
-                   AND attempts = 0 \
-                   AND next_attempt_at = $1 \
-                   AND claim_token IS NULL \
-                   AND last_error IS NULL \
-                 ORDER BY id",
+                 WHERE status='pending' AND attempts=0 AND next_attempt_at > $1 ORDER BY id",
             )
             .bind(t0)
             .fetch_all(&pool)
             .await
             .unwrap();
-            assert_eq!(deferred, ["job-c", "job-d"]);
+            assert_eq!(retryable, ["job-c", "job-d"]);
 
             // Free the first peer's capacity. Both deferred jobs are admitted
-            // immediately on the next tick without backoff or duplicating the
-            // other peer's accepted job.
+            // on retry, without duplicating the other peer's accepted job.
             sqlx::query("UPDATE outbound_queue SET status='delivered' WHERE id IN ('job-a', 'job-b')")
                 .execute(&pool)
                 .await
                 .unwrap();
+            clock.advance(chrono::TimeDelta::minutes(1));
             assert_eq!(
                 process_federation_outbox_tick_with_caps(&pool, 3, 2, 2)
                     .await
@@ -1390,6 +1475,215 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(pending, ["job-c", "job-d", "job-e"]);
+        })
+        .await;
+    }
+
+    /// Holds a peer's admission lock, as a direct admission does until it commits.
+    async fn hold_peer_lock(
+        pool: &PgPool,
+        peer: &str,
+    ) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(crate::federation::queue::outbound_peer_lock_key(peer))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx
+    }
+
+    async fn allow_peer(pool: &PgPool, at: DateTime<Utc>) {
+        sqlx::query(
+            "INSERT INTO federation_peers (ds_did, status, trust_score, max_requests_per_minute, created_at, updated_at) \
+             VALUES ('did:web:peer.example.com', 'allow', 1000, 60, $1, $1)",
+        )
+        .bind(at)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn insert_stream_job(pool: &PgPool, id: &str, method: &str, at: DateTime<Utc>) {
+        sqlx::query(
+            "INSERT INTO federation_outbox (id, conversation_id, target_service_did, method, payload, \
+                 status, next_attempt_at, created_at, updated_at) \
+             VALUES ($1, 'convo-stream', 'did:web:peer.example.com', $2, $3, 'pending', $4, $4, $4)",
+        )
+        .bind(id)
+        .bind(method)
+        .bind(b"{}".as_slice())
+        .bind(at)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn queued_ids(pool: &PgPool) -> Vec<String> {
+        sqlx::query_scalar("SELECT id FROM outbound_queue ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn source_state(pool: &PgPool, id: &str) -> (String, i32) {
+        sqlx::query_as("SELECT status, attempts FROM federation_outbox WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    const MESSAGE_METHOD: &str = "blue.catbird.mlsDS.deliverMessage";
+
+    #[tokio::test]
+    async fn repeated_peer_contention_charges_no_attempt_and_delivers_once_free() {
+        let (pool, _db) = fresh_db::fresh_legacy_pool("fed_queue_", 3, 1).await;
+        let t0 = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let clock = Arc::new(ManualDsClock::new(t0));
+        scope_ds_clock(clock.clone(), async {
+            allow_peer(&pool, t0).await;
+            insert_stream_job(&pool, "job-a", MESSAGE_METHOD, t0).await;
+            let busy = hold_peer_lock(&pool, "did:web:peer.example.com").await;
+            for _ in 0..12 {
+                process_federation_outbox_tick_with_caps(&pool, 10, 10, 10)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    source_state(&pool, "job-a").await,
+                    ("pending".to_string(), 0)
+                );
+                clock.advance(chrono::TimeDelta::seconds(5));
+            }
+            assert!(queued_ids(&pool).await.is_empty());
+
+            busy.rollback().await.unwrap();
+            process_federation_outbox_tick_with_caps(&pool, 10, 10, 10)
+                .await
+                .unwrap();
+            assert_eq!(queued_ids(&pool).await, ["job-a"]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_welcome_is_admitted_while_its_peer_is_busy() {
+        let (pool, _db) = fresh_db::fresh_legacy_pool("fed_queue_", 3, 1).await;
+        let t0 = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let clock = Arc::new(ManualDsClock::new(t0));
+        scope_ds_clock(clock.clone(), async {
+            allow_peer(&pool, t0).await;
+            insert_stream_job(
+                &pool,
+                "job-welcome",
+                crate::federation::envelope::DELIVER_WELCOME_NSID,
+                t0,
+            )
+            .await;
+            let busy = hold_peer_lock(&pool, "did:web:peer.example.com").await;
+            process_federation_outbox_tick_with_caps(&pool, 10, 10, 10)
+                .await
+                .unwrap();
+            assert_eq!(queued_ids(&pool).await, ["job-welcome"]);
+            busy.rollback().await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_row_deferred_for_a_busy_peer_is_not_overtaken_in_its_stream() {
+        let (pool, _db) = fresh_db::fresh_legacy_pool("fed_queue_", 3, 1).await;
+        let t0 = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let clock = Arc::new(ManualDsClock::new(t0));
+        scope_ds_clock(clock.clone(), async {
+            allow_peer(&pool, t0).await;
+            insert_stream_job(&pool, "job-1", MESSAGE_METHOD, t0).await;
+            let busy = hold_peer_lock(&pool, "did:web:peer.example.com").await;
+            process_federation_outbox_tick_with_caps(&pool, 10, 10, 10)
+                .await
+                .unwrap();
+            busy.rollback().await.unwrap();
+
+            // A later entry becomes due before the deferred one does.
+            clock.advance(chrono::TimeDelta::seconds(1));
+            insert_stream_job(&pool, "job-2", MESSAGE_METHOD, current_utc()).await;
+            process_federation_outbox_tick_with_caps(&pool, 10, 10, 10)
+                .await
+                .unwrap();
+            assert!(queued_ids(&pool).await.is_empty());
+            assert_eq!(
+                source_state(&pool, "job-2").await,
+                ("pending".to_string(), 0)
+            );
+
+            clock.advance(chrono::TimeDelta::seconds(2));
+            process_federation_outbox_tick_with_caps(&pool, 10, 10, 10)
+                .await
+                .unwrap();
+            assert_eq!(queued_ids(&pool).await, ["job-1", "job-2"]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_row_waits_while_another_worker_holds_an_earlier_one_of_its_stream() {
+        let (pool, _db) = fresh_db::fresh_legacy_pool("fed_queue_", 3, 1).await;
+        let t0 = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let clock = Arc::new(ManualDsClock::new(t0));
+        scope_ds_clock(clock.clone(), async {
+            allow_peer(&pool, t0).await;
+            insert_stream_job(&pool, "job-1", MESSAGE_METHOD, t0).await;
+            let other_worker = claim_due_rows(&pool, 1).await.unwrap();
+
+            clock.advance(chrono::TimeDelta::seconds(1));
+            insert_stream_job(&pool, "job-2", MESSAGE_METHOD, current_utc()).await;
+            process_federation_outbox_tick_with_caps(&pool, 10, 10, 10)
+                .await
+                .unwrap();
+            assert!(queued_ids(&pool).await.is_empty());
+            assert_eq!(
+                source_state(&pool, "job-2").await,
+                ("pending".to_string(), 0)
+            );
+
+            handoff_batch_to_outbound_queue_with_caps(&pool, &other_worker, 10, 10)
+                .await
+                .unwrap();
+            clock.advance(chrono::TimeDelta::seconds(3));
+            process_federation_outbox_tick_with_caps(&pool, 10, 10, 10)
+                .await
+                .unwrap();
+            assert_eq!(queued_ids(&pool).await, ["job-1", "job-2"]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_deferred_row_keeps_its_place_for_the_last_cap_slot() {
+        let (pool, _db) = fresh_db::fresh_legacy_pool("fed_queue_", 3, 1).await;
+        let t0 = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let clock = Arc::new(ManualDsClock::new(t0));
+        scope_ds_clock(clock.clone(), async {
+            allow_peer(&pool, t0).await;
+            insert_stream_job(&pool, "job-1", MESSAGE_METHOD, t0).await;
+            let busy = hold_peer_lock(&pool, "did:web:peer.example.com").await;
+            process_federation_outbox_tick_with_caps(&pool, 10, 1, 1)
+                .await
+                .unwrap();
+            busy.rollback().await.unwrap();
+
+            // The newer row is due first, so it is claimed ahead of job-1.
+            clock.advance(chrono::TimeDelta::seconds(1));
+            insert_stream_job(&pool, "job-2", MESSAGE_METHOD, current_utc()).await;
+            clock.advance(chrono::TimeDelta::seconds(2));
+            process_federation_outbox_tick_with_caps(&pool, 10, 1, 1)
+                .await
+                .unwrap();
+            assert_eq!(queued_ids(&pool).await, ["job-1"]);
+            assert_eq!(
+                source_state(&pool, "job-2").await,
+                ("pending".to_string(), 1)
+            );
         })
         .await;
     }
@@ -1622,92 +1916,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn busy_peer_lock_defers_welcome_without_increasing_attempts_or_backoff() {
-        let (pool, _db) = fresh_db::fresh_legacy_pool("fed_queue_", 3, 1).await;
-        let t0 = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
-        let clock = Arc::new(ManualDsClock::new(t0));
-        scope_ds_clock(clock.clone(), async {
-            let peer = "did:web:peer.example.com";
-            sqlx::query(
-                "INSERT INTO federation_peers (ds_did, status, trust_score, max_requests_per_minute, created_at, updated_at) \
-                 VALUES ($1, 'allow', 1000, 60, $2, $2)",
-            )
-            .bind(peer)
-            .bind(t0)
-            .execute(&pool)
-            .await
-            .unwrap();
-
-            for (id, method) in [
-                ("job-welcome", crate::federation::envelope::DELIVER_WELCOME_NSID),
-                ("job-message", "blue.catbird.mlsDS.deliverMessage"),
-            ] {
-                sqlx::query(
-                    "INSERT INTO federation_outbox \
-                       (id, conversation_id, target_service_did, method, payload, status, next_attempt_at, created_at, updated_at) \
-                     VALUES ($1, 'convo-1', $2, $3, $4, 'pending', $5, $5, $5)",
-                )
-                .bind(id)
-                .bind(peer)
-                .bind(method)
-                .bind(b"{}".as_slice())
-                .bind(t0)
-                .execute(&pool)
-                .await
-                .unwrap();
-            }
-
-            // Hold the peer's advisory lock across repeated ticks to simulate
-            // sustained contention.
-            let mut holder = pool.begin().await.unwrap();
-            let lock_key = crate::federation::queue::outbound_peer_lock_key(peer);
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-                .bind(&lock_key)
-                .execute(&mut *holder)
-                .await
-                .unwrap();
-
-            for _ in 0..5 {
-                let processed = process_federation_outbox_tick_with_caps(&pool, 10, 10, 10)
-                    .await
-                    .unwrap();
-                assert_eq!(processed, 2);
-            }
-
-            let states: Vec<(String, String, i32, DateTime<Utc>, Option<String>)> = sqlx::query_as(
-                "SELECT id, status, attempts, next_attempt_at, last_error \
-                 FROM federation_outbox ORDER BY id",
-            )
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-            assert_eq!(
-                states,
-                vec![
-                    ("job-message".into(), "pending".into(), 0, t0, None),
-                    ("job-welcome".into(), "pending".into(), 0, t0, None),
-                ]
-            );
-
-            // Once the peer lock releases, both rows hand off immediately
-            // without advancing the clock.
-            holder.commit().await.unwrap();
-            let processed = process_federation_outbox_tick_with_caps(&pool, 10, 10, 10)
-                .await
-                .unwrap();
-            assert_eq!(processed, 2);
-            let enqueued: Vec<String> = sqlx::query_scalar(
-                "SELECT id FROM outbound_queue WHERE status = 'pending' ORDER BY id",
-            )
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-            assert_eq!(enqueued, ["job-message", "job-welcome"]);
-        })
-        .await;
-    }
-
-    #[tokio::test]
     async fn failed_insert_or_settlement_falls_back_to_single_row_without_rolling_back_healthy_rows(
     ) {
         let (pool, _db) = fresh_db::fresh_legacy_pool("fed_queue_", 2, 1).await;
@@ -1882,5 +2090,58 @@ mod tests {
             !summary.contains(secret_did),
             "sanitized DB error summary must not leak row values from DETAIL: {summary}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_per_row_fallback_keeps_a_stream_behind_its_failed_row() {
+        let (pool, _db) = fresh_db::fresh_legacy_pool("fed_queue_", 2, 1).await;
+        let t0 = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let clock = Arc::new(ManualDsClock::new(t0));
+        scope_ds_clock(clock.clone(), async {
+            allow_peer(&pool, t0).await;
+            sqlx::query(
+                "CREATE FUNCTION fail_first_insert() RETURNS trigger AS $$ \
+                 BEGIN \
+                   IF NEW.id = 'job-1' THEN RAISE EXCEPTION 'simulated insert failure'; END IF; \
+                   RETURN NEW; \
+                 END; \
+                 $$ LANGUAGE plpgsql",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "CREATE TRIGGER trg_fail_first_insert BEFORE INSERT ON outbound_queue \
+                 FOR EACH ROW EXECUTE FUNCTION fail_first_insert()",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            insert_stream_job(&pool, "job-1", MESSAGE_METHOD, t0).await;
+            insert_stream_job(
+                &pool,
+                "job-2",
+                MESSAGE_METHOD,
+                t0 + chrono::TimeDelta::milliseconds(1),
+            )
+            .await;
+            insert_job(&pool, "job-other", t0).await;
+            clock.advance(chrono::TimeDelta::seconds(1));
+
+            process_federation_outbox_tick_with_caps(&pool, 10, 10, 10)
+                .await
+                .unwrap();
+
+            assert_eq!(queued_ids(&pool).await, ["job-other"]);
+            assert_eq!(
+                source_state(&pool, "job-1").await,
+                ("pending".to_string(), 1)
+            );
+            assert_eq!(
+                source_state(&pool, "job-2").await,
+                ("pending".to_string(), 0)
+            );
+        })
+        .await;
     }
 }
