@@ -13,8 +13,7 @@ use catbird_server::federation::envelope::{
 use catbird_server::federation::errors::FederationError;
 
 fn test_signer(did: &str) -> (AckSigner, p256::ecdsa::VerifyingKey) {
-    let mut rng = rand::thread_rng();
-    let signing_key = SigningKey::random(&mut rng);
+    let signing_key = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
     let verifying_key = *signing_key.verifying_key();
     let signer = AckSigner::new(signing_key, did.to_string());
     (signer, verifying_key)

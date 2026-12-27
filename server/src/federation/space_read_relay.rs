@@ -2449,7 +2449,10 @@ pub mod test_car_builder {
             target_device_id: &id,
         };
         let cbor = serde_ipld_dagcbor::to_vec(&payload).unwrap();
-        let signature = signer.sign(&[PDS_DEVICE_REVOCATION_DOMAIN, cbor.as_slice()].concat());
+        let signature = ed25519_dalek::Signer::sign(
+            &signer,
+            &[PDS_DEVICE_REVOCATION_DOMAIN, cbor.as_slice()].concat(),
+        );
         let device_record = json!({"$type":"blue.catbird.chat.device", "mlsSignaturePublicKey":{"$bytes":pk}, "createdAt":created, "algorithm":"ed25519"});
         let revoked = json!({"$type":"blue.catbird.chat.deviceRevocation", "actorDeviceId":id, "targetDeviceId":id,
             "signerPublicKey":{"$bytes":pk}, "signature":{"$bytes":STANDARD.encode(signature.to_bytes())}, "createdAt":created,

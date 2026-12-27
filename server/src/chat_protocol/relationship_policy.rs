@@ -805,8 +805,7 @@ pub(crate) fn install_test_https_relationship_transport(
     let mut client = reqwest::Client::builder()
         .no_proxy()
         .redirect(RedirectPolicy::none())
-        .tls_built_in_root_certs(false)
-        .add_root_certificate(certificate);
+        .tls_certs_only([certificate]);
     for host in &hosts {
         client = client.resolve(host, loopback);
     }

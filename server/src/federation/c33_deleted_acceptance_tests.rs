@@ -472,7 +472,7 @@ impl PendingPair {
     ) -> (StatusCode, Option<String>, Vec<u8>) {
         let body = serde_json::to_vec(&json!({ "directRequest": acceptance })).unwrap();
         let response = scope_sim_ds(Arc::clone(hooks), async {
-            tower_util::ServiceExt::oneshot(
+            tower::ServiceExt::oneshot(
                 router.clone(),
                 http::unsigned_json_request(&self.device, ACCEPT_CONVERSATION, body),
             )

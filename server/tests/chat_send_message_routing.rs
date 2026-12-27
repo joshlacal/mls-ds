@@ -28,7 +28,7 @@ use std::{
     },
     time::Duration,
 };
-use tower_util::ServiceExt as _;
+use tower::ServiceExt as _;
 use tracing::instrument::WithSubscriber as _;
 use uuid::Uuid;
 
