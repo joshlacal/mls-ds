@@ -134,6 +134,7 @@ async fn process_federation_outbox_tick_with_caps(
     {
         Ok(outcome) => outcome,
         Err(e) => {
+            log_batch_db_error("handoff_batch", count, &e);
             let err_msg = format!("{e:#}");
             for row in &claimed {
                 record_handoff_failure(pool, row, &err_msg, false).await;
@@ -149,6 +150,10 @@ async fn process_federation_outbox_tick_with_caps(
             method = %row.method,
             "federation_outbox: atomic handoff completed, source marked done"
         );
+    }
+
+    if !outcome.deferred.is_empty() {
+        release_deferred_rows(pool, &outcome.deferred).await;
     }
 
     for (row, err) in outcome.rejected {
@@ -205,8 +210,94 @@ async fn record_handoff_failure(
     }
 }
 
+/// Format a `sqlx::Error` into operator-readable fields without leaking row
+/// values (PostgreSQL's `DETAIL` field is omitted so DIDs or conversation IDs
+/// from constraint violations never appear in logs).
+fn format_sanitized_db_error(err: &sqlx::Error) -> (&'static str, Option<String>, String) {
+    match err {
+        sqlx::Error::Database(db_err) => {
+            let sqlstate = db_err.code().map(|code| code.into_owned());
+            let mut summary = db_err.message().to_string();
+            if let Some(table) = db_err.table() {
+                summary.push_str(" [table=");
+                summary.push_str(table);
+                summary.push(']');
+            }
+            if let Some(constraint) = db_err.constraint() {
+                summary.push_str(" [constraint=");
+                summary.push_str(constraint);
+                summary.push(']');
+            }
+            ("database", sqlstate, summary)
+        }
+        sqlx::Error::PoolTimedOut => ("pool_timed_out", None, err.to_string()),
+        sqlx::Error::PoolClosed => ("pool_closed", None, err.to_string()),
+        sqlx::Error::Io(_) => ("io", None, err.to_string()),
+        sqlx::Error::Tls(_) => ("tls", None, err.to_string()),
+        sqlx::Error::Protocol(_) => ("protocol", None, err.to_string()),
+        sqlx::Error::RowNotFound => ("row_not_found", None, err.to_string()),
+        _ => ("other", None, err.to_string()),
+    }
+}
+
+fn log_batch_db_error(phase: &'static str, batch_size: usize, err: &sqlx::Error) {
+    let (error_kind, sqlstate, db_error) = format_sanitized_db_error(err);
+    error!(
+        phase,
+        batch_size,
+        error_kind,
+        sqlstate = sqlstate.as_deref().unwrap_or(""),
+        db_error = %db_error,
+        "federation_outbox: database error during batched handoff"
+    );
+}
+
+fn log_batch_fallback_warning(phase: &'static str, batch_size: usize, err: &sqlx::Error) {
+    let (error_kind, sqlstate, db_error) = format_sanitized_db_error(err);
+    warn!(
+        phase,
+        batch_size,
+        error_kind,
+        sqlstate = sqlstate.as_deref().unwrap_or(""),
+        db_error = %db_error,
+        "federation_outbox: batched write failed; falling back to per-row handoff"
+    );
+}
+
+/// Release rows deferred due to transient peer-lock contention back to
+/// `pending` without incrementing `attempts`, altering `next_attempt_at`, or
+/// overwriting `last_error`.
+async fn release_deferred_rows(pool: &PgPool, rows: &[&FederationOutboxRow]) {
+    if rows.is_empty() {
+        return;
+    }
+    let now = crate::sim_hooks::current_utc();
+    let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    let tokens: Vec<Option<Uuid>> = rows.iter().map(|r| r.claim_token).collect();
+    if let Err(db_err) = sqlx::query(
+        "UPDATE federation_outbox q \
+            SET status = 'pending', \
+                claim_token = NULL, \
+                claim_expires_at = NULL, \
+                updated_at = $3 \
+           FROM unnest($1::text[], $2::uuid[]) AS t(id, claim_token) \
+          WHERE q.id = t.id \
+            AND q.status = 'in_flight' \
+            AND (t.claim_token IS NULL OR q.claim_token = t.claim_token)",
+    )
+    .bind(&ids)
+    .bind(&tokens)
+    .bind(now)
+    .execute(pool)
+    .await
+    {
+        log_batch_db_error("release_deferred", rows.len(), &db_err);
+    }
+}
+
 struct BatchHandoffOutcome<'a> {
     accepted: Vec<&'a FederationOutboxRow>,
+    deferred: Vec<&'a FederationOutboxRow>,
     rejected: Vec<(&'a FederationOutboxRow, FederationError)>,
 }
 
@@ -248,6 +339,7 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
     if rows.is_empty() {
         return Ok(BatchHandoffOutcome {
             accepted: Vec::new(),
+            deferred: Vec::new(),
             rejected: Vec::new(),
         });
     }
@@ -365,6 +457,7 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
         .collect();
     let mut to_insert: Vec<(&'a FederationOutboxRow, String)> = Vec::new();
     let mut accepted_candidates: Vec<&'a FederationOutboxRow> = Vec::new();
+    let mut deferred: Vec<&'a FederationOutboxRow> = Vec::new();
     let mut rejected: Vec<(&'a FederationOutboxRow, FederationError)> = Vec::new();
 
     for row in rows {
@@ -400,7 +493,7 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
         };
 
         if !locked_peers.contains(&canonical_target_ds_did) {
-            rejected.push((row, peer_admission_busy()));
+            deferred.push(row);
             continue;
         }
 
@@ -445,6 +538,7 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
         tx.commit().await?;
         return Ok(BatchHandoffOutcome {
             accepted: Vec::new(),
+            deferred,
             rejected,
         });
     }
@@ -452,7 +546,7 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
     // 4. Bulk-insert accepted non-replayed rows into `outbound_queue`, fenced by
     //    matching live `federation_outbox.claim_token` so stale claims never
     //    enqueue rows.
-    let mut write_err: Option<sqlx::Error> = None;
+    let mut write_err: Option<(&'static str, sqlx::Error)> = None;
     if !to_insert.is_empty() {
         let mut ids: Vec<&str> = Vec::with_capacity(to_insert.len());
         let mut target_dids: Vec<&str> = Vec::with_capacity(to_insert.len());
@@ -497,7 +591,7 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
         .execute(&mut *tx)
         .await
         {
-            write_err = Some(err);
+            write_err = Some(("bulk_insert", err));
         }
     }
 
@@ -537,7 +631,7 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
         {
             Ok(ids) => ids.into_iter().collect(),
             Err(err) => {
-                write_err = Some(err);
+                write_err = Some(("bulk_settle", err));
                 HashSet::new()
             }
         }
@@ -546,41 +640,271 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
     };
 
     if write_err.is_none() && settled_ids.len() != accepted_candidates.len() {
-        write_err = Some(sqlx::Error::RowNotFound);
+        write_err = Some(("bulk_settle_count", sqlx::Error::RowNotFound));
     }
-    if let Some(err) = write_err {
+    if let Some((phase, err)) = write_err {
         let _ = tx.rollback().await;
-        let err_msg = err.to_string();
-        for row in accepted_candidates {
-            rejected.push((
-                row,
-                FederationError::Database(sqlx::Error::Protocol(err_msg.clone())),
-            ));
-        }
+        log_batch_fallback_warning(phase, accepted_candidates.len(), &err);
+        let accepted = fallback_handoff_accepted_individually(
+            pool,
+            &accepted_candidates,
+            per_peer_cap,
+            per_convo_cap,
+            &mut deferred,
+            &mut rejected,
+        )
+        .await;
         return Ok(BatchHandoffOutcome {
-            accepted: Vec::new(),
+            accepted,
+            deferred,
             rejected,
         });
     }
 
     if let Err(err) = tx.commit().await {
-        let err_msg = err.to_string();
-        for row in accepted_candidates {
-            rejected.push((
-                row,
-                FederationError::Database(sqlx::Error::Protocol(err_msg.clone())),
-            ));
-        }
+        log_batch_fallback_warning("bulk_commit", accepted_candidates.len(), &err);
+        let accepted = fallback_handoff_accepted_individually(
+            pool,
+            &accepted_candidates,
+            per_peer_cap,
+            per_convo_cap,
+            &mut deferred,
+            &mut rejected,
+        )
+        .await;
         return Ok(BatchHandoffOutcome {
-            accepted: Vec::new(),
+            accepted,
+            deferred,
             rejected,
         });
     }
 
     Ok(BatchHandoffOutcome {
         accepted: accepted_candidates,
+        deferred,
         rejected,
     })
+}
+
+enum SingleHandoffOutcome {
+    Accepted,
+    Deferred,
+    Stale,
+    Rejected(FederationError),
+}
+
+async fn fallback_handoff_accepted_individually<'a>(
+    pool: &PgPool,
+    candidates: &[&'a FederationOutboxRow],
+    per_peer_cap: i64,
+    per_convo_cap: i64,
+    deferred: &mut Vec<&'a FederationOutboxRow>,
+    rejected: &mut Vec<(&'a FederationOutboxRow, FederationError)>,
+) -> Vec<&'a FederationOutboxRow> {
+    let mut accepted = Vec::new();
+    for (idx, row) in candidates.iter().enumerate() {
+        match handoff_single_row_with_caps(pool, row, per_peer_cap, per_convo_cap).await {
+            Ok(SingleHandoffOutcome::Accepted) => accepted.push(*row),
+            Ok(SingleHandoffOutcome::Deferred) => deferred.push(*row),
+            Ok(SingleHandoffOutcome::Stale) => {}
+            Ok(SingleHandoffOutcome::Rejected(err)) => rejected.push((*row, err)),
+            Err(begin_err) => {
+                // If opening a transaction itself fails (e.g. pool closed or DB
+                // unreachable), fail remaining candidates without repeating
+                // connection timeouts for every row in the batch.
+                let remaining = &candidates[idx..];
+                log_batch_db_error("single_fallback_begin", remaining.len(), &begin_err);
+                let err_msg = begin_err.to_string();
+                for rem in remaining {
+                    rejected.push((
+                        *rem,
+                        FederationError::Database(sqlx::Error::Protocol(err_msg.clone())),
+                    ));
+                }
+                break;
+            }
+        }
+    }
+    accepted
+}
+
+async fn handoff_single_row_with_caps(
+    pool: &PgPool,
+    row: &FederationOutboxRow,
+    per_peer_cap: i64,
+    per_convo_cap: i64,
+) -> Result<SingleHandoffOutcome, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+
+    let already_enqueued: bool =
+        match sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM outbound_queue WHERE id = $1)")
+            .bind(&row.id)
+            .fetch_one(&mut *tx)
+            .await
+        {
+            Ok(exists) => exists,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                log_batch_db_error("single_replay_check", 1, &err);
+                return Ok(SingleHandoffOutcome::Rejected(FederationError::Database(
+                    err,
+                )));
+            }
+        };
+
+    let canonical_target_ds_did = canonical_did(&row.target_service_did).to_string();
+    if !already_enqueued {
+        let policy = match crate::federation::peer_policy::enforce_outbound_peer_policy_tx(
+            &mut tx,
+            &canonical_target_ds_did,
+        )
+        .await
+        {
+            Ok(policy) => policy,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                if let FederationError::Database(ref db_err) = err {
+                    log_batch_db_error("single_peer_policy", 1, db_err);
+                }
+                return Ok(SingleHandoffOutcome::Rejected(err));
+            }
+        };
+
+        let locked =
+            match try_lock_outbound_peers(&mut tx, std::slice::from_ref(&canonical_target_ds_did))
+                .await
+            {
+                Ok(locked) => locked,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    log_batch_db_error("single_peer_lock", 1, &err);
+                    return Ok(SingleHandoffOutcome::Rejected(FederationError::Database(
+                        err,
+                    )));
+                }
+            };
+        if !locked.contains(&canonical_target_ds_did) {
+            let _ = tx.rollback().await;
+            return Ok(SingleHandoffOutcome::Deferred);
+        }
+
+        if row.method != crate::federation::envelope::DELIVER_WELCOME_NSID {
+            if let Err(err) = crate::federation::queue::enforce_pending_caps_with_executor(
+                &mut *tx,
+                &canonical_target_ds_did,
+                &row.conversation_id,
+                &policy,
+                per_peer_cap,
+                per_convo_cap,
+            )
+            .await
+            {
+                let _ = tx.rollback().await;
+                if let FederationError::Database(ref db_err) = err {
+                    log_batch_db_error("single_pending_caps", 1, db_err);
+                }
+                return Ok(SingleHandoffOutcome::Rejected(err));
+            }
+        }
+    }
+
+    let deadline: Option<DateTime<Utc>> = match sqlx::query_scalar(
+        "SELECT claim_expires_at FROM federation_outbox \
+         WHERE id = $1 AND status = 'in_flight' \
+           AND ($2::uuid IS NULL OR claim_token = $2) \
+           AND claim_expires_at IS NOT NULL \
+         FOR UPDATE",
+    )
+    .bind(&row.id)
+    .bind(row.claim_token)
+    .fetch_optional(&mut *tx)
+    .await
+    {
+        Ok(deadline) => deadline,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            log_batch_db_error("single_claim_lock", 1, &err);
+            return Ok(SingleHandoffOutcome::Rejected(FederationError::Database(
+                err,
+            )));
+        }
+    };
+    let now = crate::sim_hooks::current_utc();
+    if !deadline.is_some_and(|d| d > now) {
+        let _ = tx.rollback().await;
+        return Ok(SingleHandoffOutcome::Stale);
+    }
+
+    if !already_enqueued {
+        if let Err(err) = sqlx::query(
+            "INSERT INTO outbound_queue \
+               (id, target_ds_did, target_endpoint, method, payload, convo_id, payload_sha256, envelope_version, status, next_retry_at, retry_count, max_retries, created_at) \
+             SELECT $1, $2, '', $3, $4, $5, $6, $7, 'pending', $8, 0, 5, $8 \
+              WHERE NOT EXISTS (SELECT 1 FROM outbound_queue WHERE id = $1) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&row.id)
+        .bind(&canonical_target_ds_did)
+        .bind(&row.method)
+        .bind(&row.payload)
+        .bind(&row.conversation_id)
+        .bind(&row.payload_sha256)
+        .bind(row.envelope_version)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        {
+            let _ = tx.rollback().await;
+            log_batch_db_error("single_insert", 1, &err);
+            return Ok(SingleHandoffOutcome::Rejected(FederationError::Database(
+                err,
+            )));
+        }
+    }
+
+    let updated: i64 = match sqlx::query_scalar(&format!(
+        "WITH gone AS ( \
+             DELETE FROM federation_outbox q \
+              WHERE q.id = $1 AND ($2::uuid IS NULL OR q.claim_token = $2) \
+                AND {QUEUED_COPY_OF_PRUNED_ENTRY_SQL} \
+             RETURNING 1 \
+         ), kept AS ( \
+             UPDATE federation_outbox q SET status = 'done', updated_at = $3, last_error = NULL \
+              WHERE q.id = $1 AND ($2::uuid IS NULL OR q.claim_token = $2) \
+                AND NOT {QUEUED_COPY_OF_PRUNED_ENTRY_SQL} \
+             RETURNING 1 \
+         ) \
+         SELECT (SELECT count(*) FROM gone) + (SELECT count(*) FROM kept)"
+    ))
+    .bind(&row.id)
+    .bind(row.claim_token)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await
+    {
+        Ok(updated) => updated,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            log_batch_db_error("single_settle", 1, &err);
+            return Ok(SingleHandoffOutcome::Rejected(FederationError::Database(
+                err,
+            )));
+        }
+    };
+
+    if updated == 0 {
+        let _ = tx.rollback().await;
+        return Ok(SingleHandoffOutcome::Stale);
+    }
+
+    if let Err(err) = tx.commit().await {
+        log_batch_db_error("single_commit", 1, &err);
+        return Ok(SingleHandoffOutcome::Rejected(FederationError::Database(
+            err,
+        )));
+    }
+
+    Ok(SingleHandoffOutcome::Accepted)
 }
 
 /// Claim up to `limit` due `pending` rows, flipping them to `in_flight`
@@ -1031,23 +1355,28 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(enqueued, ["job-a", "job-b", "job-e"]);
-            let retryable: Vec<String> = sqlx::query_scalar(
+            let deferred: Vec<String> = sqlx::query_scalar(
                 "SELECT id FROM federation_outbox \
-                 WHERE status='pending' AND attempts=1 AND next_attempt_at > $1 ORDER BY id",
+                 WHERE status = 'pending' \
+                   AND attempts = 0 \
+                   AND next_attempt_at = $1 \
+                   AND claim_token IS NULL \
+                   AND last_error IS NULL \
+                 ORDER BY id",
             )
             .bind(t0)
             .fetch_all(&pool)
             .await
             .unwrap();
-            assert_eq!(retryable, ["job-c", "job-d"]);
+            assert_eq!(deferred, ["job-c", "job-d"]);
 
             // Free the first peer's capacity. Both deferred jobs are admitted
-            // on retry, without duplicating the other peer's accepted job.
+            // immediately on the next tick without backoff or duplicating the
+            // other peer's accepted job.
             sqlx::query("UPDATE outbound_queue SET status='delivered' WHERE id IN ('job-a', 'job-b')")
                 .execute(&pool)
                 .await
                 .unwrap();
-            clock.advance(chrono::TimeDelta::minutes(1));
             assert_eq!(
                 process_federation_outbox_tick_with_caps(&pool, 3, 2, 2)
                     .await
@@ -1290,5 +1619,268 @@ mod tests {
             );
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn busy_peer_lock_defers_welcome_without_increasing_attempts_or_backoff() {
+        let (pool, _db) = fresh_db::fresh_legacy_pool("fed_queue_", 3, 1).await;
+        let t0 = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let clock = Arc::new(ManualDsClock::new(t0));
+        scope_ds_clock(clock.clone(), async {
+            let peer = "did:web:peer.example.com";
+            sqlx::query(
+                "INSERT INTO federation_peers (ds_did, status, trust_score, max_requests_per_minute, created_at, updated_at) \
+                 VALUES ($1, 'allow', 1000, 60, $2, $2)",
+            )
+            .bind(peer)
+            .bind(t0)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            for (id, method) in [
+                ("job-welcome", crate::federation::envelope::DELIVER_WELCOME_NSID),
+                ("job-message", "blue.catbird.mlsDS.deliverMessage"),
+            ] {
+                sqlx::query(
+                    "INSERT INTO federation_outbox \
+                       (id, conversation_id, target_service_did, method, payload, status, next_attempt_at, created_at, updated_at) \
+                     VALUES ($1, 'convo-1', $2, $3, $4, 'pending', $5, $5, $5)",
+                )
+                .bind(id)
+                .bind(peer)
+                .bind(method)
+                .bind(b"{}".as_slice())
+                .bind(t0)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+
+            // Hold the peer's advisory lock across repeated ticks to simulate
+            // sustained contention.
+            let mut holder = pool.begin().await.unwrap();
+            let lock_key = crate::federation::queue::outbound_peer_lock_key(peer);
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(&lock_key)
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+
+            for _ in 0..5 {
+                let processed = process_federation_outbox_tick_with_caps(&pool, 10, 10, 10)
+                    .await
+                    .unwrap();
+                assert_eq!(processed, 2);
+            }
+
+            let states: Vec<(String, String, i32, DateTime<Utc>, Option<String>)> = sqlx::query_as(
+                "SELECT id, status, attempts, next_attempt_at, last_error \
+                 FROM federation_outbox ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                states,
+                vec![
+                    ("job-message".into(), "pending".into(), 0, t0, None),
+                    ("job-welcome".into(), "pending".into(), 0, t0, None),
+                ]
+            );
+
+            // Once the peer lock releases, both rows hand off immediately
+            // without advancing the clock.
+            holder.commit().await.unwrap();
+            let processed = process_federation_outbox_tick_with_caps(&pool, 10, 10, 10)
+                .await
+                .unwrap();
+            assert_eq!(processed, 2);
+            let enqueued: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM outbound_queue WHERE status = 'pending' ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(enqueued, ["job-message", "job-welcome"]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn failed_insert_or_settlement_falls_back_to_single_row_without_rolling_back_healthy_rows(
+    ) {
+        let (pool, _db) = fresh_db::fresh_legacy_pool("fed_queue_", 2, 1).await;
+        let t0 = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let clock = Arc::new(ManualDsClock::new(t0));
+        scope_ds_clock(clock.clone(), async {
+            sqlx::query(
+                "INSERT INTO federation_peers (ds_did, status, trust_score, max_requests_per_minute, created_at, updated_at) \
+                 VALUES ('did:web:peer.example.com', 'allow', 1000, 60, $1, $1)",
+            )
+            .bind(t0)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            // Part 1: poison row fails on INSERT into outbound_queue.
+            sqlx::query(
+                "CREATE OR REPLACE FUNCTION fail_poison_insert() RETURNS trigger AS $$ \
+                 BEGIN \
+                   IF NEW.id = 'job-poison-insert' THEN \
+                     RAISE EXCEPTION 'simulated insert failure'; \
+                   END IF; \
+                   RETURN NEW; \
+                 END; \
+                 $$ LANGUAGE plpgsql",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "CREATE TRIGGER trg_fail_poison_insert \
+                 BEFORE INSERT ON outbound_queue \
+                 FOR EACH ROW EXECUTE FUNCTION fail_poison_insert()",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            for id in ["job-good-1", "job-poison-insert", "job-good-2"] {
+                insert_job(&pool, id, t0).await;
+            }
+
+            let processed = process_federation_outbox_tick_with_caps(&pool, 10, 10, 10)
+                .await
+                .unwrap();
+            assert_eq!(processed, 3);
+
+            let states: Vec<(String, String, i32)> = sqlx::query_as(
+                "SELECT id, status, attempts FROM federation_outbox ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                states,
+                vec![
+                    ("job-good-1".into(), "done".into(), 0),
+                    ("job-good-2".into(), "done".into(), 0),
+                    ("job-poison-insert".into(), "pending".into(), 1),
+                ]
+            );
+            let enqueued: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM outbound_queue WHERE status = 'pending' ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(enqueued, ["job-good-1", "job-good-2"]);
+
+            sqlx::query("DROP TRIGGER trg_fail_poison_insert ON outbound_queue")
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            // Part 2: poison row fails on settlement UPDATE in federation_outbox.
+            sqlx::query(
+                "CREATE OR REPLACE FUNCTION fail_poison_settle() RETURNS trigger AS $$ \
+                 BEGIN \
+                   IF NEW.id = 'job-poison-settle' AND NEW.status = 'done' THEN \
+                     RAISE EXCEPTION 'simulated settlement failure'; \
+                   END IF; \
+                   RETURN NEW; \
+                 END; \
+                 $$ LANGUAGE plpgsql",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "CREATE TRIGGER trg_fail_poison_settle \
+                 BEFORE UPDATE ON federation_outbox \
+                 FOR EACH ROW EXECUTE FUNCTION fail_poison_settle()",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            for id in ["job-good-3", "job-poison-settle", "job-good-4"] {
+                insert_job(&pool, id, t0).await;
+            }
+
+            let processed = process_federation_outbox_tick_with_caps(&pool, 10, 10, 10)
+                .await
+                .unwrap();
+            assert_eq!(processed, 3);
+
+            let settle_states: Vec<(String, String, i32)> = sqlx::query_as(
+                "SELECT id, status, attempts FROM federation_outbox \
+                 WHERE id IN ('job-good-3', 'job-poison-settle', 'job-good-4') \
+                 ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                settle_states,
+                vec![
+                    ("job-good-3".into(), "done".into(), 0),
+                    ("job-good-4".into(), "done".into(), 0),
+                    ("job-poison-settle".into(), "pending".into(), 1),
+                ]
+            );
+            let enqueued: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM outbound_queue WHERE status = 'pending' ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                enqueued,
+                ["job-good-1", "job-good-2", "job-good-3", "job-good-4"]
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn sanitized_db_error_exposes_sqlstate_without_leaking_row_values() {
+        let (kind, sqlstate, msg) = format_sanitized_db_error(&sqlx::Error::PoolTimedOut);
+        assert_eq!(kind, "pool_timed_out");
+        assert_eq!(sqlstate, None);
+        assert!(!msg.is_empty());
+
+        let (pool, _db) = fresh_db::fresh_legacy_pool("fed_queue_", 1, 1).await;
+        let t0 = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let secret_did = "did:web:secret-peer-value.example.com";
+        sqlx::query(
+            "INSERT INTO federation_peers (ds_did, status, trust_score, max_requests_per_minute, created_at, updated_at) \
+             VALUES ($1, 'allow', 1000, 60, $2, $2)",
+        )
+        .bind(secret_did)
+        .bind(t0)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let err = sqlx::query(
+            "INSERT INTO federation_peers (ds_did, status, trust_score, max_requests_per_minute, created_at, updated_at) \
+             VALUES ($1, 'allow', 1000, 60, $2, $2)",
+        )
+        .bind(secret_did)
+        .bind(t0)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+
+        let (kind, sqlstate, summary) = format_sanitized_db_error(&err);
+        assert_eq!(kind, "database");
+        assert_eq!(sqlstate.as_deref(), Some("23505"));
+        assert!(summary.contains("[table=federation_peers]"));
+        assert!(
+            !summary.contains(secret_did),
+            "sanitized DB error summary must not leak row values from DETAIL: {summary}"
+        );
     }
 }
