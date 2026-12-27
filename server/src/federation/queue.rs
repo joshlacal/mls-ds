@@ -3735,17 +3735,15 @@ pub async fn enforce_pending_caps_with_pool(
     .await
 }
 
-pub(crate) async fn enforce_pending_caps_with_executor<'e, E>(
-    executor: E,
+pub(crate) fn check_pending_caps_counts(
     target_ds_did: &str,
     convo_id: &str,
     policy: &peer_policy::PeerPolicy,
     per_peer_pending_cap: i64,
     per_convo_peer_pending_cap: i64,
-) -> Result<(), FederationError>
-where
-    E: sqlx::Executor<'e, Database = Postgres>,
-{
+    peer_pending: i64,
+    convo_peer_pending: i64,
+) -> Result<(), FederationError> {
     let cap_ratio = policy
         .configured_max_requests_per_minute
         .zip(policy.max_requests_per_minute)
@@ -3763,17 +3761,6 @@ where
         .floor()
         .max(1.0) as i64;
 
-    let (peer_pending, convo_peer_pending): (i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*)::BIGINT AS peer_pending, \
-                COUNT(*) FILTER (WHERE convo_id = $2)::BIGINT AS convo_peer_pending \
-         FROM outbound_queue \
-         WHERE status = 'pending' AND target_ds_did = $1",
-    )
-    .bind(target_ds_did)
-    .bind(convo_id)
-    .fetch_one(executor)
-    .await
-    .map_err(FederationError::Database)?;
     if peer_pending >= adaptive_peer_cap {
         crate::metrics::record_federation_queue_capacity_rejection(
             "peer",
@@ -3849,4 +3836,38 @@ where
     }
 
     Ok(())
+}
+
+pub(crate) async fn enforce_pending_caps_with_executor<'e, E>(
+    executor: E,
+    target_ds_did: &str,
+    convo_id: &str,
+    policy: &peer_policy::PeerPolicy,
+    per_peer_pending_cap: i64,
+    per_convo_peer_pending_cap: i64,
+) -> Result<(), FederationError>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
+    let (peer_pending, convo_peer_pending): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*)::BIGINT AS peer_pending, \
+                COUNT(*) FILTER (WHERE convo_id = $2)::BIGINT AS convo_peer_pending \
+         FROM outbound_queue \
+         WHERE status = 'pending' AND target_ds_did = $1",
+    )
+    .bind(target_ds_did)
+    .bind(convo_id)
+    .fetch_one(executor)
+    .await
+    .map_err(FederationError::Database)?;
+
+    check_pending_caps_counts(
+        target_ds_did,
+        convo_id,
+        policy,
+        per_peer_pending_cap,
+        per_convo_peer_pending_cap,
+        peer_pending,
+        convo_peer_pending,
+    )
 }

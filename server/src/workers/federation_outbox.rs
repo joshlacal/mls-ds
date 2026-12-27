@@ -25,6 +25,8 @@
 //! mark the dispatch path with TODO(phase-3-federation-wire) so it shows
 //! up in `git grep`.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
+
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool};
 use tokio::time::interval;
@@ -96,11 +98,22 @@ pub async fn run_federation_outbox_worker(pool: PgPool) {
 
 /// Execute one production `federation_outbox` handoff iteration:
 /// reclaim stuck `in_flight` leases, claim up to `limit` due `pending` rows,
-/// and atomically hand each row off to `outbound_queue` (or record retry
-/// backoff, or `dead` for a peer-policy denial).
+/// and atomically hand accepted rows off to `outbound_queue` in one batched
+/// transaction (recording retry backoff or `dead` separately for rejected or
+/// cap-exceeded rows without rolling back accepted rows).
 pub async fn process_federation_outbox_tick(
     pool: &PgPool,
     limit: i64,
+) -> Result<usize, sqlx::Error> {
+    let (per_peer_cap, per_convo_cap) = crate::federation::queue::current_pending_caps_from_env();
+    process_federation_outbox_tick_with_caps(pool, limit, per_peer_cap, per_convo_cap).await
+}
+
+async fn process_federation_outbox_tick_with_caps(
+    pool: &PgPool,
+    limit: i64,
+    per_peer_cap: i64,
+    per_convo_cap: i64,
 ) -> Result<usize, sqlx::Error> {
     try_reclaim(pool, TABLE_NAME).await;
     let claimed = claim_due_rows(pool, limit).await?;
@@ -111,60 +124,406 @@ pub async fn process_federation_outbox_tick(
     debug!(count = claimed.len(), "federation_outbox: claimed batch");
     let count = claimed.len();
 
-    for row in claimed {
-        match handoff_to_outbound_queue(pool, &row).await {
-            Ok(()) => {
-                debug!(
-                    row_id = %row.id,
-                    target_did = %row.target_service_did,
-                    method = %row.method,
-                    "federation_outbox: atomic handoff completed, source marked done"
-                );
+    let outcome = match handoff_batch_to_outbound_queue_with_caps(
+        pool,
+        &claimed,
+        per_peer_cap,
+        per_convo_cap,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            let err_msg = format!("{e:#}");
+            for row in &claimed {
+                record_handoff_failure(pool, row, &err_msg, false).await;
             }
-            Err(e) => {
-                let err_msg = format!("{e:#}");
-                // A peer-policy denial is permanent. This DS's own storage
-                // failing, or the peer's queue being full now, decided
-                // nothing: the job is retried however long that takes.
-                let permanent = !(e.is_retryable()
-                    || matches!(
-                        e,
-                        FederationError::OutboundQueuePeerCapExceeded { .. }
-                            | FederationError::OutboundQueueConvoPeerCapExceeded { .. }
-                    ));
-                match record_failure(
-                    pool,
-                    TABLE_NAME,
-                    &row.id,
-                    row.claim_token,
-                    row.attempts,
-                    &err_msg,
-                    permanent,
-                )
-                .await
-                {
-                    Ok(stored_status) => {
-                        warn!(
-                            row_id = %row.id,
-                            target_did = %row.target_service_did,
-                            attempts = row.attempts + 1,
-                            stored_status,
-                            error = %err_msg,
-                            "federation_outbox: handoff failed; row transitioned"
-                        );
-                    }
-                    Err(db_err) => {
-                        error!(
-                            row_id = %row.id,
-                            error = ?db_err,
-                            "federation_outbox: record_failure DB write failed"
-                        );
-                    }
-                }
+            return Ok(count);
+        }
+    };
+
+    for row in &outcome.accepted {
+        debug!(
+            row_id = %row.id,
+            target_did = %row.target_service_did,
+            method = %row.method,
+            "federation_outbox: atomic handoff completed, source marked done"
+        );
+    }
+
+    for (row, err) in outcome.rejected {
+        let err_msg = format!("{err:#}");
+        // A peer-policy denial is permanent. This DS's own storage
+        // failing, or the peer's queue being full now, decided
+        // nothing: the job is retried however long that takes.
+        let permanent = !(err.is_retryable()
+            || matches!(
+                err,
+                FederationError::OutboundQueuePeerCapExceeded { .. }
+                    | FederationError::OutboundQueueConvoPeerCapExceeded { .. }
+            ));
+        record_handoff_failure(pool, row, &err_msg, permanent).await;
+    }
+
+    Ok(count)
+}
+
+async fn record_handoff_failure(
+    pool: &PgPool,
+    row: &FederationOutboxRow,
+    err_msg: &str,
+    permanent: bool,
+) {
+    match record_failure(
+        pool,
+        TABLE_NAME,
+        &row.id,
+        row.claim_token,
+        row.attempts,
+        err_msg,
+        permanent,
+    )
+    .await
+    {
+        Ok(stored_status) => {
+            warn!(
+                row_id = %row.id,
+                target_did = %row.target_service_did,
+                attempts = row.attempts + 1,
+                stored_status,
+                error = %err_msg,
+                "federation_outbox: handoff failed; row transitioned"
+            );
+        }
+        Err(db_err) => {
+            error!(
+                row_id = %row.id,
+                error = ?db_err,
+                "federation_outbox: record_failure DB write failed"
+            );
+        }
+    }
+}
+
+struct BatchHandoffOutcome<'a> {
+    accepted: Vec<&'a FederationOutboxRow>,
+    rejected: Vec<(&'a FederationOutboxRow, FederationError)>,
+}
+
+async fn handoff_batch_to_outbound_queue_with_caps<'a>(
+    pool: &PgPool,
+    rows: &'a [FederationOutboxRow],
+    per_peer_cap: i64,
+    per_convo_cap: i64,
+) -> Result<BatchHandoffOutcome<'a>, sqlx::Error> {
+    if rows.is_empty() {
+        return Ok(BatchHandoffOutcome {
+            accepted: Vec::new(),
+            rejected: Vec::new(),
+        });
+    }
+
+    let now = crate::sim_hooks::current_utc();
+    let mut tx = pool.begin().await?;
+
+    // 1. Bulk-check existing `outbound_queue` IDs before policy and caps.
+    let all_ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    let mut existing_ids: HashSet<String> =
+        sqlx::query_scalar("SELECT id FROM outbound_queue WHERE id = ANY($1::text[])")
+            .bind(&all_ids)
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+
+    // 2. Lock distinct `federation_peers` rows in sorted canonical DID order to
+    //    prevent lock-order deadlocks across worker replicas.
+    let distinct_dids: BTreeSet<String> = rows
+        .iter()
+        .filter(|row| !existing_ids.contains(&row.id))
+        .map(|row| canonical_did(&row.target_service_did).to_string())
+        .collect();
+    let sorted_dids: Vec<String> = distinct_dids.into_iter().collect();
+
+    let peer_policies =
+        crate::federation::peer_policy::enforce_outbound_peer_policies_tx(&mut tx, &sorted_dids)
+            .await
+            .map_err(|err| match err {
+                FederationError::Database(db_err) => db_err,
+                other => sqlx::Error::Protocol(other.to_string()),
+            })?;
+
+    // 3. Load current pending counts for allowed peers and conversations once,
+    //    then track in-memory increments as rows are accepted in claimed order.
+    let allowed_dids: Vec<String> = sorted_dids
+        .iter()
+        .filter(|did| matches!(peer_policies.get(*did), Some(Ok(_))))
+        .cloned()
+        .collect();
+
+    let mut peer_counts: HashMap<String, i64> = HashMap::new();
+    let mut convo_peer_counts: HashMap<(String, String), i64> = HashMap::new();
+    if !allowed_dids.is_empty() {
+        let peer_rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT target_ds_did, COUNT(*)::BIGINT \
+             FROM outbound_queue \
+             WHERE status = 'pending' AND target_ds_did = ANY($1::text[]) \
+             GROUP BY target_ds_did",
+        )
+        .bind(&allowed_dids)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (did, count) in peer_rows {
+            peer_counts.insert(did, count);
+        }
+
+        let mut pair_dids: Vec<String> = Vec::new();
+        let mut pair_convos: Vec<String> = Vec::new();
+        let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
+        for row in rows {
+            if existing_ids.contains(&row.id) {
+                continue;
+            }
+            let did = canonical_did(&row.target_service_did).to_string();
+            if matches!(peer_policies.get(&did), Some(Ok(_)))
+                && seen_pairs.insert((did.clone(), row.conversation_id.clone()))
+            {
+                pair_dids.push(did);
+                pair_convos.push(row.conversation_id.clone());
+            }
+        }
+        if !pair_dids.is_empty() {
+            let convo_rows: Vec<(String, String, i64)> = sqlx::query_as(
+                "SELECT oq.target_ds_did, oq.convo_id, COUNT(*)::BIGINT \
+                 FROM outbound_queue oq \
+                 JOIN unnest($1::text[], $2::text[]) AS p(target_ds_did, convo_id) \
+                   ON oq.target_ds_did = p.target_ds_did AND oq.convo_id = p.convo_id \
+                 WHERE oq.status = 'pending' \
+                 GROUP BY oq.target_ds_did, oq.convo_id",
+            )
+            .bind(&pair_dids)
+            .bind(&pair_convos)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (did, convo_id, count) in convo_rows {
+                convo_peer_counts.insert((did, convo_id), count);
             }
         }
     }
-    Ok(count)
+
+    let mut to_insert: Vec<(&'a FederationOutboxRow, String)> = Vec::new();
+    let mut accepted_candidates: Vec<&'a FederationOutboxRow> = Vec::new();
+    let mut rejected: Vec<(&'a FederationOutboxRow, FederationError)> = Vec::new();
+
+    for row in rows {
+        if existing_ids.contains(&row.id) {
+            accepted_candidates.push(row);
+            continue;
+        }
+
+        let canonical_target_ds_did = canonical_did(&row.target_service_did).to_string();
+        let policy = match peer_policies.get(&canonical_target_ds_did) {
+            Some(Ok(policy)) => policy,
+            Some(Err(err)) => {
+                rejected.push((
+                    row,
+                    FederationError::AuthFailed {
+                        reason: err.to_string(),
+                    },
+                ));
+                continue;
+            }
+            None => {
+                rejected.push((
+                    row,
+                    FederationError::AuthFailed {
+                        reason: format!("Peer DS '{}' is not allowlisted", canonical_target_ds_did),
+                    },
+                ));
+                continue;
+            }
+        };
+
+        // Welcome is the ordering fence for this direct stream. Let its one
+        // stable outbox row cross a full pending cap; otherwise the rows held
+        // behind that fence can never drain and free capacity.
+        if row.method != crate::federation::envelope::DELIVER_WELCOME_NSID {
+            let peer_pending = peer_counts
+                .get(&canonical_target_ds_did)
+                .copied()
+                .unwrap_or(0);
+            let convo_peer_pending = convo_peer_counts
+                .get(&(canonical_target_ds_did.clone(), row.conversation_id.clone()))
+                .copied()
+                .unwrap_or(0);
+            if let Err(err) = crate::federation::queue::check_pending_caps_counts(
+                &canonical_target_ds_did,
+                &row.conversation_id,
+                policy,
+                per_peer_cap,
+                per_convo_cap,
+                peer_pending,
+                convo_peer_pending,
+            ) {
+                rejected.push((row, err));
+                continue;
+            }
+        }
+
+        existing_ids.insert(row.id.clone());
+        *peer_counts
+            .entry(canonical_target_ds_did.clone())
+            .or_insert(0) += 1;
+        *convo_peer_counts
+            .entry((canonical_target_ds_did.clone(), row.conversation_id.clone()))
+            .or_insert(0) += 1;
+        to_insert.push((row, canonical_target_ds_did));
+        accepted_candidates.push(row);
+    }
+
+    if accepted_candidates.is_empty() {
+        tx.commit().await?;
+        return Ok(BatchHandoffOutcome {
+            accepted: Vec::new(),
+            rejected,
+        });
+    }
+
+    // 4. Bulk-insert accepted non-replayed rows into `outbound_queue`, fenced by
+    //    matching live `federation_outbox.claim_token` so stale claims never
+    //    enqueue rows.
+    let mut write_err: Option<sqlx::Error> = None;
+    if !to_insert.is_empty() {
+        let mut ids: Vec<&str> = Vec::with_capacity(to_insert.len());
+        let mut target_dids: Vec<&str> = Vec::with_capacity(to_insert.len());
+        let mut methods: Vec<&str> = Vec::with_capacity(to_insert.len());
+        let mut payloads: Vec<&[u8]> = Vec::with_capacity(to_insert.len());
+        let mut convo_ids: Vec<&str> = Vec::with_capacity(to_insert.len());
+        let mut payload_sha256s: Vec<Option<&[u8]>> = Vec::with_capacity(to_insert.len());
+        let mut envelope_versions: Vec<i32> = Vec::with_capacity(to_insert.len());
+        let mut claim_tokens: Vec<Option<Uuid>> = Vec::with_capacity(to_insert.len());
+
+        for (row, target_did) in &to_insert {
+            ids.push(row.id.as_str());
+            target_dids.push(target_did.as_str());
+            methods.push(row.method.as_str());
+            payloads.push(row.payload.as_slice());
+            convo_ids.push(row.conversation_id.as_str());
+            payload_sha256s.push(row.payload_sha256.as_deref());
+            envelope_versions.push(row.envelope_version);
+            claim_tokens.push(row.claim_token);
+        }
+
+        if let Err(err) = sqlx::query(
+            "INSERT INTO outbound_queue \
+               (id, target_ds_did, target_endpoint, method, payload, convo_id, payload_sha256, envelope_version, status, next_retry_at, retry_count, max_retries, created_at) \
+             SELECT r.id, r.target_ds_did, '', r.method, r.payload, r.convo_id, r.payload_sha256, r.envelope_version, 'pending', $9, 0, 5, $9 \
+               FROM unnest($1::text[], $2::text[], $3::text[], $4::bytea[], $5::text[], $6::bytea[], $7::int4[], $8::uuid[]) \
+                    AS r(id, target_ds_did, method, payload, convo_id, payload_sha256, envelope_version, claim_token) \
+               JOIN federation_outbox q \
+                 ON q.id = r.id AND (r.claim_token IS NULL OR q.claim_token = r.claim_token) \
+              WHERE NOT EXISTS (SELECT 1 FROM outbound_queue oq WHERE oq.id = r.id) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&ids)
+        .bind(&target_dids)
+        .bind(&methods)
+        .bind(&payloads)
+        .bind(&convo_ids)
+        .bind(&payload_sha256s)
+        .bind(&envelope_versions)
+        .bind(&claim_tokens)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        {
+            write_err = Some(err);
+        }
+    }
+
+    // 5. Mark or delete accepted `federation_outbox` rows in the SAME transaction,
+    //    preserving O7 pruned-entry deletion and `claim_token` fencing.
+    let settled_ids: HashSet<String> = if write_err.is_none() {
+        let done_ids: Vec<&str> = accepted_candidates.iter().map(|r| r.id.as_str()).collect();
+        let done_tokens: Vec<Option<Uuid>> =
+            accepted_candidates.iter().map(|r| r.claim_token).collect();
+        match sqlx::query_scalar(&format!(
+            "WITH targets AS ( \
+                 SELECT id, claim_token \
+                   FROM unnest($1::text[], $2::uuid[]) AS t(id, claim_token) \
+             ), gone AS ( \
+                 DELETE FROM federation_outbox q \
+                  USING targets t \
+                  WHERE q.id = t.id AND (t.claim_token IS NULL OR q.claim_token = t.claim_token) \
+                    AND {QUEUED_COPY_OF_PRUNED_ENTRY_SQL} \
+                 RETURNING q.id \
+             ), kept AS ( \
+                 UPDATE federation_outbox q \
+                    SET status = 'done', updated_at = $3, last_error = NULL \
+                   FROM targets t \
+                  WHERE q.id = t.id AND (t.claim_token IS NULL OR q.claim_token = t.claim_token) \
+                    AND NOT {QUEUED_COPY_OF_PRUNED_ENTRY_SQL} \
+                 RETURNING q.id \
+             ) \
+             SELECT id FROM gone \
+             UNION ALL \
+             SELECT id FROM kept"
+        ))
+        .bind(&done_ids)
+        .bind(&done_tokens)
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await
+        {
+            Ok(ids) => ids.into_iter().collect(),
+            Err(err) => {
+                write_err = Some(err);
+                HashSet::new()
+            }
+        }
+    } else {
+        HashSet::new()
+    };
+
+    if let Some(err) = write_err {
+        let _ = tx.rollback().await;
+        let err_msg = err.to_string();
+        for row in accepted_candidates {
+            rejected.push((
+                row,
+                FederationError::Database(sqlx::Error::Protocol(err_msg.clone())),
+            ));
+        }
+        return Ok(BatchHandoffOutcome {
+            accepted: Vec::new(),
+            rejected,
+        });
+    }
+
+    if let Err(err) = tx.commit().await {
+        let err_msg = err.to_string();
+        for row in accepted_candidates {
+            rejected.push((
+                row,
+                FederationError::Database(sqlx::Error::Protocol(err_msg.clone())),
+            ));
+        }
+        return Ok(BatchHandoffOutcome {
+            accepted: Vec::new(),
+            rejected,
+        });
+    }
+
+    let mut accepted = Vec::with_capacity(settled_ids.len());
+    for row in accepted_candidates {
+        if settled_ids.contains(&row.id) {
+            accepted.push(row);
+        } else {
+            rejected.push((row, FederationError::Database(sqlx::Error::RowNotFound)));
+        }
+    }
+
+    Ok(BatchHandoffOutcome { accepted, rejected })
 }
 
 /// Claim up to `limit` due `pending` rows, flipping them to `in_flight`
@@ -524,6 +883,163 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(stored, "stale");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn batched_handoff_commits_accepted_rows_and_transitions_rejected_rows_independently() {
+        let (pool, _db) = fresh_db::fresh_legacy_pool("fed_queue_", 2, 1).await;
+        let t0 = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let clock = Arc::new(ManualDsClock::new(t0));
+        scope_ds_clock(clock.clone(), async {
+            let peer_allowed = "did:web:peer-a.example.com";
+            let peer_blocked = "did:web:peer-b.example.com";
+            let peer_unlisted = "did:web:peer-c.example.com";
+
+            sqlx::query(
+                "INSERT INTO federation_peers (ds_did, status, trust_score, max_requests_per_minute, created_at, updated_at) \
+                 VALUES ($1, 'allow', 1000, 60, $3, $3), \
+                        ($2, 'block', 0, 60, $3, $3)",
+            )
+            .bind(peer_allowed)
+            .bind(peer_blocked)
+            .bind(t0)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            // Pre-existing outbound_queue row for replay test (targets blocked peer,
+            // proving replay short-circuits before peer policy).
+            sqlx::query(
+                "INSERT INTO outbound_queue \
+                   (id, target_ds_did, target_endpoint, method, payload, convo_id, status, next_retry_at, retry_count, max_retries, created_at) \
+                 VALUES ('job-01-replay', $1, '', 'blue.catbird.mlsDS.deliverMessage', $2, 'convo-replay', 'delivered', $3, 0, 5, $3)",
+            )
+            .bind(peer_blocked)
+            .bind(b"{}".as_slice())
+            .bind(t0)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let jobs = [
+                (
+                    "job-01-replay",
+                    "convo-replay",
+                    peer_blocked,
+                    "blue.catbird.mlsDS.deliverMessage",
+                ),
+                (
+                    "job-02-ok",
+                    "convo-1",
+                    peer_allowed,
+                    "blue.catbird.mlsDS.deliverMessage",
+                ),
+                (
+                    "job-03-convo-cap",
+                    "convo-1",
+                    peer_allowed,
+                    "blue.catbird.mlsDS.deliverMessage",
+                ),
+                (
+                    "job-04-welcome-bypass",
+                    "convo-1",
+                    peer_allowed,
+                    crate::federation::envelope::DELIVER_WELCOME_NSID,
+                ),
+                (
+                    "job-05-peer-cap",
+                    "convo-2",
+                    peer_allowed,
+                    "blue.catbird.mlsDS.deliverMessage",
+                ),
+                (
+                    "job-06-blocked",
+                    "convo-3",
+                    peer_blocked,
+                    "blue.catbird.mlsDS.deliverMessage",
+                ),
+                (
+                    "job-07-unlisted",
+                    "convo-4",
+                    peer_unlisted,
+                    "blue.catbird.mlsDS.deliverMessage",
+                ),
+            ];
+
+            for (id, convo_id, peer, method) in jobs {
+                sqlx::query(
+                    "INSERT INTO federation_outbox \
+                       (id, conversation_id, target_service_did, method, payload, status, next_attempt_at, created_at, updated_at) \
+                     VALUES ($1, $2, $3, $4, $5, 'pending', $6, $6, $6)",
+                )
+                .bind(id)
+                .bind(convo_id)
+                .bind(peer)
+                .bind(method)
+                .bind(b"{}".as_slice())
+                .bind(t0)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+
+            // per_peer_cap = 2, per_convo_cap = 1:
+            // - job-01-replay: already in outbound_queue -> done
+            // - job-02-ok: accepted (peer=1, convo-1=1) -> done + enqueued
+            // - job-03-convo-cap: convo-1 at cap 1 -> pending (attempts=1)
+            // - job-04-welcome-bypass: DELIVER_WELCOME_NSID bypasses cap -> done + enqueued (peer=2, convo-1=2)
+            // - job-05-peer-cap: peer at cap 2 -> pending (attempts=1)
+            // - job-06-blocked: peer policy denial -> dead (attempts=1)
+            // - job-07-unlisted: peer policy denial -> dead (attempts=1)
+            let processed = process_federation_outbox_tick_with_caps(&pool, 20, 2, 1)
+                .await
+                .unwrap();
+            assert_eq!(processed, 7);
+
+            let outbox_states: Vec<(String, String, i32)> = sqlx::query_as(
+                "SELECT id, status, attempts FROM federation_outbox ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                outbox_states,
+                vec![
+                    ("job-01-replay".into(), "done".into(), 0),
+                    ("job-02-ok".into(), "done".into(), 0),
+                    ("job-03-convo-cap".into(), "pending".into(), 1),
+                    ("job-04-welcome-bypass".into(), "done".into(), 0),
+                    ("job-05-peer-cap".into(), "pending".into(), 1),
+                    ("job-06-blocked".into(), "dead".into(), 1),
+                    ("job-07-unlisted".into(), "dead".into(), 1),
+                ]
+            );
+
+            let enqueued_ids: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM outbound_queue WHERE status = 'pending' ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(enqueued_ids, vec!["job-02-ok", "job-04-welcome-bypass"]);
+
+            let backoff_due: Vec<(String, bool)> = sqlx::query_as(
+                "SELECT id, next_attempt_at > $1 FROM federation_outbox \
+                 WHERE id IN ('job-03-convo-cap', 'job-05-peer-cap') ORDER BY id",
+            )
+            .bind(t0)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                backoff_due,
+                vec![
+                    ("job-03-convo-cap".into(), true),
+                    ("job-05-peer-cap".into(), true),
+                ]
+            );
         })
         .await;
     }

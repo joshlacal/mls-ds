@@ -18,6 +18,7 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
+use futures::{stream, StreamExt};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use sqlx::{PgPool, Row};
@@ -35,14 +36,26 @@ use crate::{
     },
 };
 
-// Renew before each outstanding recipient. The additional lease time covers
-// committing its result after the bounded DNS/database/HTTP attempt.
+// Renew once before dispatching a wake's unsettled devices concurrently.
+// Lease duration scales with the number of bounded-concurrency dispatch waves
+// so multi-device wakes stay leased until settlement finishes.
 const LEASE_SECONDS: i64 = 15;
-const DISPATCH_LEASE_SECONDS: i64 = PUSH_ATTEMPT_TIMEOUT.as_secs() as i64 + LEASE_SECONDS;
+const WAKE_CLAIM_BATCH_SIZE: i64 = 32;
+const WAKE_CONCURRENCY: usize = 8;
+const DEVICE_DISPATCH_CONCURRENCY: usize = 8;
 /// A wake still undelivered a day after its row was created is moot and the
 /// row ends `failed`: the wake's own lifetime, not a retry budget. Within it a
 /// failure that decided nothing is retried however many attempts it takes.
 const WAKE_LIFETIME_HOURS: i64 = 24;
+
+fn dispatch_lease_seconds(unsettled_devices: usize) -> i64 {
+    let waves = unsettled_devices
+        .div_ceil(DEVICE_DISPATCH_CONCURRENCY)
+        .max(1) as i64;
+    waves
+        .saturating_mul(PUSH_ATTEMPT_TIMEOUT.as_secs() as i64)
+        .saturating_add(LEASE_SECONDS)
+}
 
 /// Why one wake attempt stopped. This DS's own storage, a relationship source
 /// or a gateway that could not answer now decided nothing (`Retry`); an
@@ -139,11 +152,90 @@ pub async fn run_request_push_worker(pool: PgPool, runtime: Arc<ChatRuntime>) {
     loop {
         interval.tick().await;
         for queue in [Queue::Publication, Queue::Transport] {
-            if let Err(error) = run_once(&pool, &client, &authority, worker, queue, None).await {
+            let (_, errors) = drain_queue(
+                &pool,
+                &client,
+                &authority,
+                worker,
+                queue,
+                WAKE_CLAIM_BATCH_SIZE,
+            )
+            .await;
+            for error in errors {
                 warn!(reason = error, ?queue, "direct-request wake deferred");
             }
         }
     }
+}
+
+/// Drain full batches from `queue` until a partial or empty batch is claimed,
+/// processing each claimed batch with bounded concurrency.
+async fn drain_queue(
+    pool: &PgPool,
+    client: &PushGatewayClient,
+    authority: &ProductionRelationshipAuthority,
+    worker: Uuid,
+    queue: Queue,
+    batch_size: i64,
+) -> (WakeRun, Vec<String>) {
+    let mut total = WakeRun::default();
+    let mut errors = Vec::new();
+    let batch_size = batch_size.max(1);
+    loop {
+        match run_batch(pool, client, authority, worker, queue, None, batch_size).await {
+            Ok((batch_run, batch_errors)) => {
+                let claimed = batch_run.claimed;
+                total.claimed += batch_run.claimed;
+                total.woken += batch_run.woken;
+                total.suppressed += batch_run.suppressed;
+                errors.extend(batch_errors);
+                if claimed < batch_size as usize {
+                    break;
+                }
+            }
+            Err(error) => {
+                errors.push(error);
+                break;
+            }
+        }
+    }
+    (total, errors)
+}
+
+async fn run_batch(
+    pool: &PgPool,
+    client: &PushGatewayClient,
+    authority: &ProductionRelationshipAuthority,
+    worker: Uuid,
+    queue: Queue,
+    target: Option<Uuid>,
+    limit: i64,
+) -> Result<(WakeRun, Vec<String>), String> {
+    let rows = claim_batch(pool, worker, queue, target, limit)
+        .await
+        .map_err(|_| "direct-request wake claim failed".to_owned())?;
+    if rows.is_empty() {
+        return Ok((WakeRun::default(), Vec::new()));
+    }
+    let mut total = WakeRun::default();
+    let mut errors = Vec::new();
+    let mut results = stream::iter(rows)
+        .map(|row| process_claimed_wake(pool, client, authority, row))
+        .buffer_unordered(WAKE_CONCURRENCY);
+    while let Some(result) = results.next().await {
+        match result {
+            Ok(run) => {
+                total.claimed += run.claimed;
+                total.woken += run.woken;
+                total.suppressed += run.suppressed;
+            }
+            Err(error) => {
+                total.claimed += 1;
+                errors.push(error);
+            }
+        }
+    }
+    Ok((total, errors))
 }
 
 async fn run_once(
@@ -154,14 +246,29 @@ async fn run_once(
     queue: Queue,
     target: Option<Uuid>,
 ) -> Result<WakeRun, String> {
-    let mut run = WakeRun::default();
-    let Some(row) = claim(pool, worker, queue, target)
-        .await
-        .map_err(|_| "direct-request wake claim failed".to_owned())?
-    else {
-        return Ok(run);
+    let limit = if target.is_some() {
+        1
+    } else {
+        WAKE_CLAIM_BATCH_SIZE
     };
-    run.claimed = 1;
+    let (run, mut errors) =
+        run_batch(pool, client, authority, worker, queue, target, limit).await?;
+    if let Some(error) = errors.drain(..).next() {
+        return Err(error);
+    }
+    Ok(run)
+}
+
+async fn process_claimed_wake(
+    pool: &PgPool,
+    client: &PushGatewayClient,
+    authority: &ProductionRelationshipAuthority,
+    row: ClaimedWake,
+) -> Result<WakeRun, String> {
+    let mut run = WakeRun {
+        claimed: 1,
+        ..WakeRun::default()
+    };
     let wake = match eligible_wake(pool, &row, authority).await {
         Ok(wake) => wake,
         // Fail closed: no wake while the live relationship policy (or the
@@ -177,6 +284,7 @@ async fn run_once(
     };
     let mut retry = None;
     let mut refusal = None;
+    let mut unsettled = Vec::new();
     for target in targets {
         if let Some(previously_rejected) = target.settled {
             if previously_rejected {
@@ -186,39 +294,45 @@ async fn run_once(
             }
             continue;
         }
-        if !renew_lease(
-            pool,
-            row.queue,
-            row.id,
-            row.lease_owner,
-            DISPATCH_LEASE_SECONDS,
-        )
-        .await
-        .map_err(|_| "direct-request wake lease preparation failed".to_owned())?
+        unsettled.push(target);
+    }
+    if !unsettled.is_empty() {
+        let lease_seconds = dispatch_lease_seconds(unsettled.len());
+        if !renew_lease(pool, row.queue, row.id, row.lease_owner, lease_seconds)
+            .await
+            .map_err(|_| "direct-request wake lease preparation failed".to_owned())?
         {
             return Ok(run);
         }
-        let result = client
-            .dispatch_for_local_recipient(pool, &target.did, target.device_id, &wake)
-            .await;
-        let refused = match result {
-            Ok(woken) => {
-                run.woken += woken;
-                false
+        let wake_ref = &wake;
+        let mut settled_results: Vec<(Uuid, bool)> = Vec::with_capacity(unsettled.len());
+        let mut attempts = stream::iter(unsettled)
+            .map(|target| async move {
+                let result = client
+                    .dispatch_for_local_recipient(pool, &target.did, target.device_id, wake_ref)
+                    .await;
+                (target.device_id, result)
+            })
+            .buffer_unordered(DEVICE_DISPATCH_CONCURRENCY);
+        while let Some((device_id, result)) = attempts.next().await {
+            match result {
+                Ok(woken) => {
+                    run.woken += woken;
+                    settled_results.push((device_id, false));
+                }
+                Err(error @ PushDispatchError::Rejected(_)) => {
+                    refusal = Some(WakeFailure::from(error));
+                    settled_results.push((device_id, true));
+                }
+                Err(error) => {
+                    retry = Some(WakeFailure::from(error));
+                }
             }
-            Err(error @ PushDispatchError::Rejected(_)) => {
-                refusal = Some(WakeFailure::from(error));
-                true
-            }
-            Err(error) => {
-                retry = Some(WakeFailure::from(error));
-                continue;
-            }
-        };
+        }
         // A transport row is already a single-device job. A publication has one
         // lease for several devices; a later retry must skip every settled one.
-        if row.queue == Queue::Publication {
-            record_recipient_result(pool, &row, target.device_id, refused)
+        if row.queue == Queue::Publication && !settled_results.is_empty() {
+            record_recipient_results(pool, &row, &settled_results)
                 .await
                 .map_err(|_| "direct-request wake recipient settlement failed".to_owned())?;
         }
@@ -235,25 +349,42 @@ async fn run_once(
     Ok(run)
 }
 
+async fn record_recipient_results(
+    pool: &PgPool,
+    row: &ClaimedWake,
+    results: &[(Uuid, bool)],
+) -> Result<(), sqlx::Error> {
+    if results.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin().await?;
+    lock_live_lease(&mut tx, row).await?;
+    let device_ids: Vec<Uuid> = results.iter().map(|(device_id, _)| *device_id).collect();
+    let rejected: Vec<bool> = results.iter().map(|(_, rejected)| *rejected).collect();
+    sqlx::query(
+        "INSERT INTO chat.direct_request_push_recipient_results(event_id, recipient_device_id, rejected) \
+         SELECT e.event_id, r.device_id, r.rejected \
+           FROM chat.direct_request_push_events e \
+           CROSS JOIN unnest($2::uuid[], $3::boolean[]) AS r(device_id, rejected) \
+          WHERE e.outbox_id=$1 \
+         ON CONFLICT (event_id, recipient_device_id) DO NOTHING",
+    )
+    .bind(row.id)
+    .bind(&device_ids)
+    .bind(&rejected)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
+
+#[cfg(test)]
 async fn record_recipient_result(
     pool: &PgPool,
     row: &ClaimedWake,
     device: Uuid,
     rejected: bool,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    lock_live_lease(&mut tx, row).await?;
-    sqlx::query(
-        "INSERT INTO chat.direct_request_push_recipient_results(event_id, recipient_device_id, rejected) \
-         SELECT event_id, $2, $3 FROM chat.direct_request_push_events WHERE outbox_id=$1 \
-         ON CONFLICT (event_id, recipient_device_id) DO NOTHING",
-    )
-    .bind(row.id)
-    .bind(device)
-    .bind(rejected)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await
+    record_recipient_results(pool, row, &[(device, rejected)]).await
 }
 
 /// Record `row`'s failed attempt by its class and report it.
@@ -360,12 +491,27 @@ pub async fn run_transport_wake_once_for_test(
     .await
 }
 
+#[cfg(test)]
 async fn claim(
     pool: &PgPool,
     worker: Uuid,
     queue: Queue,
     target: Option<Uuid>,
 ) -> Result<Option<ClaimedWake>, sqlx::Error> {
+    Ok(claim_batch(pool, worker, queue, target, 1)
+        .await?
+        .into_iter()
+        .next())
+}
+
+async fn claim_batch(
+    pool: &PgPool,
+    worker: Uuid,
+    queue: Queue,
+    target: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<ClaimedWake>, sqlx::Error> {
+    let limit = if target.is_some() { 1 } else { limit.max(1) };
     let claimable = match queue {
         Queue::Publication => {
             "SELECT work.outbox_id AS id FROM chat.outbox work \
@@ -373,17 +519,17 @@ async fn claim(
               WHERE work.work_kind='notification' AND ($3::uuid IS NULL OR mapped.event_id=$3) \
                 AND ((work.status='pending' AND work.next_attempt_at<=clock_timestamp()) \
                   OR (work.status='leased' AND work.lease_expires_at<=clock_timestamp())) \
-              ORDER BY work.event_position FOR UPDATE OF work SKIP LOCKED LIMIT 1"
+              ORDER BY work.event_position FOR UPDATE OF work SKIP LOCKED LIMIT $4"
         }
         Queue::Transport => {
             "SELECT work.delivery_id AS id FROM chat.direct_request_transport_wakes work \
               WHERE ($3::uuid IS NULL OR work.delivery_id=$3) \
                 AND ((work.status='pending' AND work.next_attempt_at<=clock_timestamp()) \
                   OR (work.status='leased' AND work.lease_expires_at<=clock_timestamp())) \
-              ORDER BY work.created_at,work.delivery_id FOR UPDATE SKIP LOCKED LIMIT 1"
+              ORDER BY work.created_at,work.delivery_id FOR UPDATE SKIP LOCKED LIMIT $4"
         }
     };
-    let id: Option<Uuid> = sqlx::query_scalar(&format!(
+    let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
         "WITH claimable AS ({claimable}) \
          UPDATE {table} work SET status='leased',lease_owner=$1,\
                 lease_expires_at=clock_timestamp()+make_interval(secs=>$2) \
@@ -394,13 +540,17 @@ async fn claim(
     .bind(worker)
     .bind(LEASE_SECONDS)
     .bind(target)
-    .fetch_optional(pool)
+    .bind(limit)
+    .fetch_all(pool)
     .await?;
-    Ok(id.map(|id| ClaimedWake {
-        queue,
-        id,
-        lease_owner: worker,
-    }))
+    Ok(ids
+        .into_iter()
+        .map(|id| ClaimedWake {
+            queue,
+            id,
+            lease_owner: worker,
+        })
+        .collect())
 }
 
 /// The devices to wake and the wake itself, or `None` when the request is no
@@ -1487,6 +1637,338 @@ mod tests {
                 })
             );
             assert_eq!(gateway.wakes.lock().unwrap().len(), wakes.len());
+            pool.close().await;
+        }
+
+        #[tokio::test]
+        async fn burst_drain_processes_multiple_wakes_in_one_pass() {
+            let (_database, pool) = database().await;
+            let gateway = gateway(&[]).await;
+            let runtime = wake_runtime();
+            let (client, authority) = test_parts(&runtime).unwrap();
+
+            // Seed 3 publication wakes and 3 transport wakes to verify full-batch
+            // draining with batch_size = 2 completes all rows in a single drain pass.
+            let mut pub_outboxes = Vec::new();
+            let mut first_fixture = None;
+            for _ in 0..3 {
+                let fixture = pending(&pool).await;
+                register(&pool, &fixture, &gateway.url, true).await;
+                let (_event, outbox) = push_event(&pool, fixture.request_id).await;
+                pub_outboxes.push(outbox);
+                if first_fixture.is_none() {
+                    first_fixture = Some(fixture);
+                }
+            }
+            let fixture = first_fixture.unwrap();
+
+            let mut transport_deliveries = Vec::new();
+            for _ in 0..3 {
+                let delivery = deliver_to_transport_home(
+                    &pool,
+                    &fixture,
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    "pending",
+                    b"burst-transport-ciphertext",
+                )
+                .await
+                .unwrap();
+                transport_deliveries.push(delivery);
+            }
+
+            let worker = Uuid::new_v4();
+            let (pub_run, pub_errors) =
+                drain_queue(&pool, client, authority, worker, Queue::Publication, 2).await;
+            assert!(pub_errors.is_empty(), "unexpected errors: {pub_errors:?}");
+            assert_eq!(
+                pub_run,
+                WakeRun {
+                    claimed: 3,
+                    woken: 3,
+                    suppressed: 0,
+                }
+            );
+            for outbox in pub_outboxes {
+                assert_eq!(
+                    queue_state(&pool, OUTBOX_STATE, outbox).await.0,
+                    "delivered"
+                );
+            }
+
+            let (transport_run, transport_errors) =
+                drain_queue(&pool, client, authority, worker, Queue::Transport, 2).await;
+            assert!(
+                transport_errors.is_empty(),
+                "unexpected errors: {transport_errors:?}"
+            );
+            assert_eq!(
+                transport_run,
+                WakeRun {
+                    claimed: 3,
+                    woken: 3,
+                    suppressed: 0,
+                }
+            );
+            for delivery in transport_deliveries {
+                assert_eq!(
+                    queue_state(&pool, TRANSPORT_STATE, delivery).await.0,
+                    "delivered"
+                );
+            }
+            assert_eq!(gateway.wakes.lock().unwrap().len(), 6);
+            pool.close().await;
+        }
+
+        #[tokio::test]
+        async fn concurrent_multi_device_publication_settles_results_in_batch() {
+            let (_database, pool) = database().await;
+            let fixture = pending(&pool).await;
+            // First attempt across 3 devices: 2 succeed (202), 1 transient failure (502).
+            // Retry should wake only the 1 unsettled device (202).
+            let gateway = gateway(&[202, 502, 202, 202]).await;
+            register(&pool, &fixture, &gateway.url, true).await;
+            let (event, outbox) = push_event(&pool, fixture.request_id).await;
+
+            // Add two additional active recipient devices for the same publication.
+            let extra_devices = [Uuid::new_v4(), Uuid::new_v4()];
+            for (idx, extra_device) in extra_devices.into_iter().enumerate() {
+                let offset = (idx as i64) + 1;
+                let pub_key = vec![0xA0_u8 + (idx as u8); 32];
+                let kp_ref = vec![0xB0_u8 + (idx as u8); 32];
+                let init_key = vec![0xC0_u8 + (idx as u8); 32];
+                let extra_dpop_jkt = URL_SAFE_NO_PAD.encode(Sha256::digest(&pub_key));
+                let mut tx = pool.begin().await.unwrap();
+                sqlx::query("SET LOCAL session_replication_role = 'replica'")
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                let extra_key_id: String = sqlx::query_scalar("SELECT chat.ed25519_key_id($1)")
+                    .bind(&pub_key)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+
+                sqlx::query(
+                    "INSERT INTO chat.devices( \
+                         user_did, device_id, device_name, status, dpop_jkt, \
+                         auth_generation, capabilities, created_at, updated_at \
+                     ) \
+                     SELECT user_did, $2, 'extra-device', status, $4, \
+                            auth_generation, capabilities, created_at, updated_at \
+                       FROM chat.devices WHERE user_did=$1 AND device_id=$3",
+                )
+                .bind(&fixture.recipient_did)
+                .bind(extra_device)
+                .bind(fixture.recipient_device_id)
+                .bind(&extra_dpop_jkt)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+
+                sqlx::query(
+                    "INSERT INTO chat.device_keys( \
+                         user_did, device_id, key_id, signing_public_key, \
+                         enrollment_auth_generation, created_at \
+                     ) \
+                     SELECT user_did, $2, $4, $5, enrollment_auth_generation, created_at \
+                       FROM chat.device_keys WHERE user_did=$1 AND device_id=$3",
+                )
+                .bind(&fixture.recipient_did)
+                .bind(extra_device)
+                .bind(fixture.recipient_device_id)
+                .bind(&extra_key_id)
+                .bind(&pub_key)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+
+                sqlx::query(
+                    "INSERT INTO chat.key_packages( \
+                         key_package_ref, wrapper_bytes, wrapper_sha256, init_key, \
+                         owner_did, owner_device_id, owner_key_id, owner_auth_generation, \
+                         not_before, not_after, status, terminal_transition_id, \
+                         terminal_revocation_id, terminal_at, created_at, usage_scope \
+                     ) \
+                     SELECT $4, wrapper_bytes, wrapper_sha256, $5, \
+                            owner_did, $2, $6, owner_auth_generation, \
+                            not_before, not_after, status, terminal_transition_id, \
+                            terminal_revocation_id, terminal_at, created_at, usage_scope \
+                       FROM chat.key_packages \
+                      WHERE owner_did=$1 AND owner_device_id=$3 \
+                      LIMIT 1",
+                )
+                .bind(&fixture.recipient_did)
+                .bind(extra_device)
+                .bind(fixture.recipient_device_id)
+                .bind(&kp_ref)
+                .bind(&init_key)
+                .bind(&extra_key_id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+
+                sqlx::query(
+                    "INSERT INTO chat.direct_request_selected_devices( \
+                         request_id, owner_did, owner_device_id, owner_key_id, \
+                         auth_generation, grant_id, grant_digest, capability_revision, \
+                         key_package_ref \
+                     ) \
+                     SELECT request_id, owner_did, $2, $5, \
+                            auth_generation, grant_id, grant_digest, capability_revision, $6 \
+                       FROM chat.direct_request_selected_devices \
+                      WHERE request_id=$1 AND owner_did=$3 AND owner_device_id=$4",
+                )
+                .bind(fixture.request_id)
+                .bind(extra_device)
+                .bind(&fixture.recipient_did)
+                .bind(fixture.recipient_device_id)
+                .bind(&extra_key_id)
+                .bind(&kp_ref)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+
+                sqlx::query(
+                    "INSERT INTO chat.direct_request_device_deliveries( \
+                         request_id, owner_did, owner_device_id, owner_key_id, \
+                         auth_generation, key_package_ref, grant_id, grant_revision, \
+                         grant_digest, leaf_index, import_until, provenance, provenance_sha256 \
+                     ) \
+                     SELECT request_id, owner_did, $2, $5, \
+                            auth_generation, $6, grant_id, grant_revision, \
+                            grant_digest, leaf_index + $7, import_until, provenance, provenance_sha256 \
+                       FROM chat.direct_request_device_deliveries \
+                      WHERE request_id=$1 AND owner_did=$3 AND owner_device_id=$4",
+                )
+                .bind(fixture.request_id)
+                .bind(extra_device)
+                .bind(&fixture.recipient_did)
+                .bind(fixture.recipient_device_id)
+                .bind(&extra_key_id)
+                .bind(&kp_ref)
+                .bind(offset)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+
+                let basic_credential =
+                    format!("{}#{}", fixture.recipient_did, extra_device).into_bytes();
+                sqlx::query(
+                    "INSERT INTO chat.member_devices( \
+                         leaf_period_id, participant_period_id, conversation_id, generation, \
+                         user_did, device_id, leaf_index, basic_credential, \
+                         leaf_signature_key, leaf_key_id, leaf_auth_generation, origin, \
+                         join_key_package_ref, joined_state_version, joined_transition_id, \
+                         joined_seq, active, created_at \
+                     ) \
+                     SELECT $5, participant_period_id, conversation_id, generation, \
+                            user_did, $2, leaf_index + $6, $10, \
+                            $7, $8, leaf_auth_generation, origin, \
+                            $9, joined_state_version, joined_transition_id, \
+                            joined_seq, active, created_at \
+                       FROM chat.member_devices \
+                      WHERE conversation_id=$1 AND user_did=$3 AND device_id=$4",
+                )
+                .bind(fixture.conversation_id)
+                .bind(extra_device)
+                .bind(&fixture.recipient_did)
+                .bind(fixture.recipient_device_id)
+                .bind(Uuid::new_v4())
+                .bind(offset)
+                .bind(&pub_key)
+                .bind(&extra_key_id)
+                .bind(&kp_ref)
+                .bind(&basic_credential)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+
+                sqlx::query(
+                    "INSERT INTO chat.direct_request_push_event_recipients(event_id, request_id, recipient_did, recipient_device_id) \
+                     VALUES ($1, $2, $3, $4)",
+                )
+                .bind(event)
+                .bind(fixture.request_id)
+                .bind(&fixture.recipient_did)
+                .bind(extra_device)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+
+                sqlx::query(
+                    "INSERT INTO chat.push_gateway_bindings( \
+                         user_did, device_id, gateway_url, app_id, push_key, \
+                         key_id, auth_generation, signed_at, updated_at \
+                     ) \
+                     SELECT user_did, $2, gateway_url, app_id, push_key, \
+                            $4, auth_generation, signed_at, updated_at \
+                       FROM chat.push_gateway_bindings \
+                      WHERE user_did=$1 AND device_id=$3",
+                )
+                .bind(&fixture.recipient_did)
+                .bind(extra_device)
+                .bind(fixture.recipient_device_id)
+                .bind(&extra_key_id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+
+                tx.commit().await.unwrap();
+            }
+
+            let client = wake_runtime();
+            let first = run_request_push_event_once_for_test(&pool, &client, event).await;
+            assert!(first.unwrap_err().contains("502"));
+            assert_eq!(
+                queue_state(&pool, OUTBOX_STATE, outbox).await,
+                ("pending".into(), 1)
+            );
+
+            let settled_after_first: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM chat.direct_request_push_recipient_results \
+                  WHERE event_id=$1 AND NOT rejected",
+            )
+            .bind(event)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                settled_after_first, 2,
+                "both succeeded devices must be settled in batch before retrying the 502 device"
+            );
+            assert_eq!(gateway.wakes.lock().unwrap().len(), 3);
+
+            due_at_attempt(&pool, outbox, 1).await;
+            let retry = run_request_push_event_once_for_test(&pool, &client, event)
+                .await
+                .unwrap();
+            assert_eq!(
+                retry,
+                WakeRun {
+                    claimed: 1,
+                    woken: 1,
+                    suppressed: 0,
+                }
+            );
+            assert_eq!(
+                queue_state(&pool, OUTBOX_STATE, outbox).await,
+                ("delivered".into(), 1)
+            );
+            let settled_after_retry: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM chat.direct_request_push_recipient_results \
+                  WHERE event_id=$1 AND NOT rejected",
+            )
+            .bind(event)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(settled_after_retry, 3);
+            assert_eq!(
+                gateway.wakes.lock().unwrap().len(),
+                4,
+                "retry must wake only the 1 previously unsettled device"
+            );
             pool.close().await;
         }
     }

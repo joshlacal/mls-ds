@@ -13,11 +13,14 @@
 //!   (`lxm = "blue.catbird.push.deliver"`).
 //! - Immediate `chat.push_gateway_bindings` pruning when the Push Gateway returns `410 Gone` (`PushTokenGone`).
 
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::blue_catbird::push::deliver::{Input as Deliver, WakePayload, WakePayloadWakeKind};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::Utc;
+use moka::sync::Cache;
 use p256::ecdsa::{signature::Signer, Signature, SigningKey as P256SigningKey};
 use petrel_core::Bytes;
 use serde_json::json;
@@ -136,10 +139,38 @@ impl PushWakeDispatch {
     }
 }
 
+/// Maximum number of distinct `(host, pinned_addrs)` HTTP clients cached per `PushGatewayClient`.
+const PINNED_CLIENT_CACHE_MAX_ENTRIES: u64 = 128;
+/// Evict idle DNS-pinned HTTP clients so stale IP pins do not linger indefinitely.
+const PINNED_CLIENT_CACHE_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+
+type PinnedClientKey = (String, Vec<SocketAddr>);
+
+fn canonical_pinned_addrs(pinned_addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut addrs = pinned_addrs.to_vec();
+    addrs.sort_unstable();
+    addrs.dedup();
+    addrs
+}
+
+fn build_pinned_http_client(
+    host: &str,
+    pinned_addrs: &[SocketAddr],
+) -> Result<Arc<reqwest::Client>, reqwest::Error> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .no_proxy()
+        .resolve_to_addrs(host, pinned_addrs)
+        .build()
+        .map(Arc::new)
+}
+
 #[derive(Debug, Clone)]
 pub struct PushGatewayClient {
     service_did: String,
     signing_key: P256SigningKey,
+    pinned_clients: Cache<PinnedClientKey, Arc<reqwest::Client>>,
 }
 
 #[derive(Debug, FromRow)]
@@ -156,7 +187,23 @@ impl PushGatewayClient {
         Self {
             service_did: crate::identity::canonical_did(&service_did).to_string(),
             signing_key,
+            pinned_clients: Cache::builder()
+                .max_capacity(PINNED_CLIENT_CACHE_MAX_ENTRIES)
+                .time_to_idle(PINNED_CLIENT_CACHE_IDLE_TTL)
+                .build(),
         }
+    }
+
+    fn pinned_http_client(
+        &self,
+        host: &str,
+        pinned_addrs: &[SocketAddr],
+    ) -> Result<Arc<reqwest::Client>, PushDispatchError> {
+        let canonical_addrs = canonical_pinned_addrs(pinned_addrs);
+        let key = (host.to_owned(), canonical_addrs.clone());
+        self.pinned_clients
+            .try_get_with(key, || build_pinned_http_client(host, &canonical_addrs))
+            .map_err(|e| PushDispatchError::Unavailable(e.to_string()))
     }
 
     pub fn from_pem(service_did: String, signing_key_pem: &str) -> Result<Self, String> {
@@ -339,13 +386,9 @@ impl PushGatewayClient {
                 })
                 .clone()
         } else {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(10))
-                .no_proxy()
-                .resolve_to_addrs(&validated.host, &validated.pinned_addrs)
-                .build()
-                .map_err(|e| PushDispatchError::Unavailable(e.to_string()))?
+            self.pinned_http_client(&validated.host, &validated.pinned_addrs)?
+                .as_ref()
+                .clone()
         };
 
         let req_body = Deliver {
@@ -777,5 +820,53 @@ mod tests {
         assert_eq!(claims["htm"], "POST");
         assert_eq!(claims["htu"], gateway_url);
         assert_eq!(claims["body_sha256"], expected_sha);
+    }
+
+    #[test]
+    fn pinned_http_client_reuses_client_for_same_pin_and_misses_on_dns_change() {
+        let mut key_bytes = [0u8; 32];
+        key_bytes[31] = 9;
+        let signing_key = P256SigningKey::from_bytes((&key_bytes).into()).expect("valid P-256 key");
+        let client = PushGatewayClient::new_es256(
+            "did:web:chat.catbird.blue#atproto_mls".to_string(),
+            signing_key,
+        );
+
+        let ip_a: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let ip_b: SocketAddr = "198.51.100.11:443".parse().unwrap();
+        let ip_c: SocketAddr = "198.51.100.12:443".parse().unwrap();
+
+        let first = client
+            .pinned_http_client("push.catbird.blue", &[ip_a, ip_b])
+            .expect("build initial pinned client");
+        let second = client
+            .pinned_http_client("push.catbird.blue", &[ip_b, ip_a])
+            .expect("reuse pinned client regardless of DNS round-robin order");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "repeated pinned dispatches for the same host and IP set must reuse the pooled client"
+        );
+
+        let cloned_gateway_client = client.clone();
+        let via_clone = cloned_gateway_client
+            .pinned_http_client("push.catbird.blue", &[ip_a, ip_b])
+            .expect("cloned PushGatewayClient shares pinned client cache");
+        assert!(Arc::ptr_eq(&first, &via_clone));
+
+        let rotated = client
+            .pinned_http_client("push.catbird.blue", &[ip_a, ip_c])
+            .expect("build new client when DNS IP changes");
+        assert!(
+            !Arc::ptr_eq(&first, &rotated),
+            "a DNS IP change must miss the pinned client cache"
+        );
+
+        let other_host = client
+            .pinned_http_client("push-alt.catbird.blue", &[ip_a, ip_b])
+            .expect("build distinct client for another host");
+        assert!(
+            !Arc::ptr_eq(&first, &other_host),
+            "a different host with the same IP must not share a pinned client"
+        );
     }
 }
