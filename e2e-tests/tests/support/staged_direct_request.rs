@@ -1,8 +1,8 @@
 //! Real first contact staged up to, but not including, the publish POST.
 //!
-//! The sender runs on a real SQLCipher `MLSContext` whose keychain is a
-//! directory on disk, so the exact same store can be reopened by a different
-//! OS process (the in-memory `MlsEngine` keychain cannot cross a process).
+//! The sender runs on a durable SQLCipher `MlsEngine` (`MlsAccountDb`) stored
+//! in a directory on disk, so the exact same store can be reopened by a
+//! different OS process.
 //! Staging persists the exact signed publication in the durable journal
 //! (phase `OutcomeUnknown`) before any transport, as the production client does.
 use super::encrypted_requests::{
@@ -17,84 +17,42 @@ use base64::{
 };
 use catbird_mls::{
     chat_v2::transcript::direct_request::{self as protocol, DirectRequestKind},
-    metadata::GroupMetadataV1,
-    orchestrator::{
-        direct_request_bootstrap::{
-            metadata_coordinate, DirectRequestBootstrap, DirectRequestBootstrapInput,
-            DirectRequestWelcomeInput,
-        },
-        direct_request_journal::DirectRequestJournal,
-        direct_requests::DirectRequestIntent,
-        MlsCryptoContext,
+    direct_request_bootstrap::{
+        metadata_coordinate, DirectRequestBootstrap, DirectRequestBootstrapInput,
+        DirectRequestWelcomeInput,
     },
-    DirectRequestInput, KeychainAccess, MLSContext, MLSError,
+    direct_request_journal::DirectRequestJournal,
+    direct_requests::DirectRequestIntent,
+    metadata::GroupMetadataV1,
+    DirectRequestInput,
 };
 use mls_e2e_tests::mls_engine::MlsEngine;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 pub const PUBLISH_NSID: &str = "blue.catbird.chat.publishDirectRequest";
 pub const OUTCOME_NSID: &str = "blue.catbird.chat.getDirectRequestOutcome";
 const STORE_KEY: &str = "c10-c11-durable-sender-0123456789abcdef0123456789abcdef";
 
-/// Platform-keychain stand-in that survives process exit (one file per key).
-#[derive(Clone)]
-struct FileKeychain(PathBuf);
-
-impl FileKeychain {
-    fn path(&self, key: &str) -> PathBuf {
-        self.0.join(hex::encode(Sha256::digest(key.as_bytes())))
-    }
+/// Directory holding the sender's durable SQLCipher `MlsAccountDb` store.
+pub fn open_sender_store(dir: &Path) -> anyhow::Result<MlsEngine> {
+    MlsEngine::open_at_dir(dir, STORE_KEY)
+        .map_err(|error| anyhow::anyhow!("open durable sender store: {error}"))
 }
 
-#[async_trait::async_trait]
-impl KeychainAccess for FileKeychain {
-    async fn read(&self, key: String) -> Result<Option<Vec<u8>>, MLSError> {
-        match std::fs::read(self.path(&key)) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(MLSError::StorageFailed),
-        }
-    }
-    async fn write(&self, key: String, value: Vec<u8>) -> Result<(), MLSError> {
-        std::fs::write(self.path(&key), value).map_err(|_| MLSError::StorageFailed)
-    }
-    async fn delete(&self, key: String) -> Result<(), MLSError> {
-        match std::fs::remove_file(self.path(&key)) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                Err(MLSError::StorageFailed)
-            }
-            _ => Ok(()),
-        }
-    }
-}
-
-/// Directory holding the sender's SQLCipher store and keychain files.
-pub fn open_sender_store(dir: &Path) -> anyhow::Result<Arc<MLSContext>> {
-    std::fs::create_dir_all(dir.join("keychain"))?;
-    MLSContext::new(
-        dir.join("sender.db").to_string_lossy().into_owned(),
-        STORE_KEY.into(),
-        Box::new(FileKeychain(dir.join("keychain"))),
-    )
-    .map_err(|error| anyhow::anyhow!("open durable sender store: {error}"))
-}
-
-pub fn close_sender_store(ctx: Arc<MLSContext>) -> anyhow::Result<()> {
-    ctx.flush_and_prepare_close()
+pub fn close_sender_store(engine: MlsEngine) -> anyhow::Result<()> {
+    engine
+        .flush_and_prepare_close()
         .map_err(|error| anyhow::anyhow!("close durable sender store: {error}"))?;
-    drop(ctx);
+    drop(engine);
     Ok(())
 }
 
 /// Exactly one durable journal row for `request_id`.
-pub fn journal(ctx: &MLSContext, request_id: Uuid) -> anyhow::Result<DirectRequestJournal> {
-    let rows = ctx
+pub fn journal(engine: &MlsEngine, request_id: Uuid) -> anyhow::Result<DirectRequestJournal> {
+    let rows = engine
         .list_direct_request_journal()
         .map_err(|error| anyhow::anyhow!("list journal: {error}"))?
         .into_iter()
@@ -109,18 +67,18 @@ pub fn journal(ctx: &MLSContext, request_id: Uuid) -> anyhow::Result<DirectReque
 }
 
 fn sign_sender(
-    ctx: &MLSContext,
+    engine: &MlsEngine,
     identity: &str,
     kind: DirectRequestKind,
     body: Value,
 ) -> anyhow::Result<Value> {
     let transcript = protocol::direct_request_signing_bytes(kind, &serde_json::to_vec(&body)?)?;
-    let signature = ctx
-        .sign_with_identity_key(identity.to_owned(), transcript)
+    let signature = engine
+        .sign_identity(identity, transcript)
         .map_err(|error| anyhow::anyhow!("sender sign: {error}"))?;
     let wrapper = json!({"body":body,"signature":STANDARD.encode(signature)});
-    let public = ctx
-        .identity_public_key(identity.to_owned())
+    let public = engine
+        .identity_public_key(identity)
         .map_err(|error| anyhow::anyhow!("sender public key: {error}"))?;
     protocol::verify_signed_request(kind, &serde_json::to_vec(&wrapper)?, &public)?;
     Ok(wrapper)
@@ -130,7 +88,7 @@ pub struct StagedRequest {
     pub alice: ServiceIdentity,
     pub bob: ServiceIdentity,
     pub sender_dir: PathBuf,
-    pub sender: Option<Arc<MLSContext>>,
+    pub sender: Option<MlsEngine>,
     pub bob_engine: MlsEngine,
     pub server: ShippingServerFixture,
     pub client: reqwest::Client,
@@ -190,15 +148,15 @@ async fn stage_request_configured(
     let alice_identity = format!("{}#{}", alice.did, alice.device_id);
     let bob_identity = format!("{}#{}", bob.did, bob.device_id);
     sender
-        .create_key_package(alice_identity.as_bytes().to_vec())
+        .create_key_package(&alice_identity)
         .map_err(|error| anyhow::anyhow!("sender key package: {error}"))?;
     let (bob_package, bob_package_ref) = bob_engine.create_key_package(&bob_identity)?;
     let alice_public = sender
-        .identity_public_key(alice_identity.clone())
+        .identity_public_key(&alice_identity)
         .map_err(|error| anyhow::anyhow!("sender public key: {error}"))?;
     let bob_public = bob_engine.identity_public_key(&bob_identity)?;
     seed_service_device(&alice, &alice_public)?;
-    alice.bind_read_context(&sender, &alice_identity)?;
+    alice.bind_read_signer(&sender, &alice_identity)?;
     seed_service_device(&bob, &bob_public)?;
     bob.bind_read_signer(&bob_engine, &bob_identity)?;
     let server = if issue_sequencer_receipts {
@@ -339,7 +297,7 @@ async fn stage_request_configured(
     });
     let draft_id = Uuid::new_v4().to_string();
     let journal_record = sender
-        .prepare_direct_request_bootstrap(&DirectRequestBootstrapInput {
+        .prepare_direct_request(&DirectRequestBootstrapInput {
             draft_id: draft_id.clone(),
             context_json: serde_json::to_vec(&context)?,
             group_id: rand::random::<[u8; 32]>().to_vec(),
@@ -422,7 +380,7 @@ async fn stage_request_configured(
     let publication = sign_sender(&sender, &alice_identity, DirectRequestKind::Publish, body)?;
     let exact_publication = serde_json::to_vec(&json!({"signedRequest":publication}))?;
     sender
-        .persist_direct_request_publish(&request_id.to_string(), &exact_publication)
+        .persist_request_publication(&request_id.to_string(), &exact_publication)
         .map_err(|error| anyhow::anyhow!("persist publication: {error}"))?;
     let intent = DirectRequestIntent {
         input: DirectRequestInput {

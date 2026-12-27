@@ -22,10 +22,8 @@ mod staged;
 use anyhow::Context as _;
 use catbird_mls::{
     chat_v2::transcript::direct_request as protocol,
-    orchestrator::{
-        direct_request_bootstrap::DirectRequestIntroductionResult,
-        direct_request_journal::DirectRequestJournalPhase, MlsCryptoContext,
-    },
+    direct_request_bootstrap::DirectRequestIntroductionResult,
+    direct_request_journal::DirectRequestJournalPhase,
 };
 use encrypted_requests::{
     request_database_url, route_to_dedicated_database, DeterministicFaultTransport,
@@ -370,13 +368,14 @@ async fn c10_every_publication_write_fault_leaves_no_partial_state_and_retry_com
         ciphertext,
         hex::encode(&journal.bootstrap.initial_ciphertext)
     );
-    let resolved = sender
-        .confirm_published_bootstrap(
+    sender
+        .confirm_request_publication(
             &request.to_string(),
             &serde_json::to_vec(&receipt)?,
             &f.server.receipt_public_key,
         )
         .map_err(|error| anyhow::anyhow!("confirm: {error}"))?;
+    let resolved = staged::journal(sender, request)?;
     assert_eq!(
         resolved.phase,
         DirectRequestJournalPhase::PublishedAwaitingProjection

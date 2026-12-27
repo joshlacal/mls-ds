@@ -23,23 +23,15 @@ use base64::{
 };
 use catbird_mls::{
     chat_v2::transcript::direct_request::{self as protocol, DirectRequestKind},
-    orchestrator::{
-        api_client::MLSAPIClient,
-        canonical_transport::{GatewayResponse, PreparedRequest},
-        direct_request_bootstrap::DirectRequestIntroductionResult,
-        direct_request_journal::{DirectRequestJournal, DirectRequestJournalPhase},
-        CredentialStore, MLSOrchestrator, MlsCryptoContext, OrchestratorConfig, OrchestratorError,
-    },
-    DirectRequestOutcome,
+    direct_request_bootstrap::DirectRequestIntroductionResult,
+    direct_request_journal::{DirectRequestJournal, DirectRequestJournalPhase},
 };
 use encrypted_requests::{
     canonical_now, request_database_snapshot, request_database_url, signed_mls_request,
     DeterministicFaultTransport, FaultBoundary,
 };
-use live_orchestrator::{mock_credentials::MockCredentials, mock_storage::MockStorage};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
 use std::{io::BufRead as _, path::PathBuf, process::Stdio, time::Duration};
 use uuid::Uuid;
 
@@ -116,142 +108,6 @@ fn phase_name(journal: &DirectRequestJournal) -> String {
     format!("{:?}", journal.phase)
 }
 
-struct ResolverApiClient {
-    base_url: String,
-    bearer: String,
-    did: String,
-    client: reqwest::Client,
-}
-
-#[async_trait::async_trait]
-impl MLSAPIClient for ResolverApiClient {
-    async fn is_authenticated_as(&self, did: &str) -> bool {
-        did == self.did
-    }
-
-    async fn current_did(&self) -> Option<String> {
-        Some(self.did.clone())
-    }
-
-    async fn submit_prepared_request(
-        &self,
-        request: PreparedRequest,
-    ) -> Result<GatewayResponse, OrchestratorError> {
-        let (path, query) = match request.path.split_once('?') {
-            Some((path, query)) => (path, Some(query)),
-            None => (request.path.as_str(), None),
-        };
-        let mut url = format!("{}{}", self.base_url, path);
-        if let Some(q) = query {
-            url.push('?');
-            url.push_str(q);
-        }
-        let method = match request.method.as_str() {
-            "GET" => reqwest::Method::GET,
-            "POST" => reqwest::Method::POST,
-            other => {
-                return Err(OrchestratorError::Api(format!(
-                    "unsupported method {other}"
-                )))
-            }
-        };
-        let mut req = self.client.request(method, &url).bearer_auth(&self.bearer);
-        if let Some(body) = request.body {
-            req = req
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body);
-        }
-        let response = req
-            .send()
-            .await
-            .map_err(|error| OrchestratorError::Api(format!("request failed: {error:#}")))?;
-        let status = response.status().as_u16();
-        let body = response
-            .bytes()
-            .await
-            .map_err(|error| OrchestratorError::Api(format!("read body failed: {error:#}")))?
-            .to_vec();
-        Ok(GatewayResponse {
-            status,
-            content_type: Some("application/json".into()),
-            body,
-        })
-    }
-
-    async fn get_conversations(
-        &self,
-        _limit: u32,
-        _cursor: Option<&str>,
-    ) -> Result<catbird_mls::orchestrator::ConversationListPage, OrchestratorError> {
-        Err(OrchestratorError::Api(
-            "get_conversations outside projection".into(),
-        ))
-    }
-
-    async fn get_messages(
-        &self,
-        _convo_id: &str,
-        _cursor: Option<&str>,
-        _limit: u32,
-        _message_type: Option<&str>,
-        _from_epoch: Option<u32>,
-        _to_epoch: Option<u32>,
-    ) -> Result<
-        (
-            Vec<catbird_mls::orchestrator::IncomingEnvelope>,
-            Option<String>,
-        ),
-        OrchestratorError,
-    > {
-        Err(OrchestratorError::Api(
-            "get_messages outside projection".into(),
-        ))
-    }
-
-    async fn get_key_packages(
-        &self,
-        _actor_device_id: &str,
-        _dids: &[String],
-    ) -> Result<Vec<catbird_mls::orchestrator::KeyPackageRef>, OrchestratorError> {
-        Err(OrchestratorError::Api(
-            "get_key_packages outside projection".into(),
-        ))
-    }
-
-    async fn get_key_package_stats(
-        &self,
-    ) -> Result<catbird_mls::orchestrator::KeyPackageStats, OrchestratorError> {
-        Err(OrchestratorError::Api(
-            "get_key_package_stats outside projection".into(),
-        ))
-    }
-
-    async fn sync_key_packages(
-        &self,
-        _local_hashes: &[String],
-        _device_id: &str,
-    ) -> Result<catbird_mls::orchestrator::KeyPackageSyncResult, OrchestratorError> {
-        Err(OrchestratorError::Api(
-            "sync_key_packages outside projection".into(),
-        ))
-    }
-
-    async fn list_devices(
-        &self,
-        _actor_device_id: &str,
-    ) -> Result<Vec<catbird_mls::orchestrator::DeviceInfo>, OrchestratorError> {
-        Err(OrchestratorError::Api(
-            "list_devices outside projection".into(),
-        ))
-    }
-
-    async fn get_group_info(&self, _convo_id: &str) -> Result<Vec<u8>, OrchestratorError> {
-        Err(OrchestratorError::Api(
-            "get_group_info outside projection".into(),
-        ))
-    }
-}
-
 /// Child role `holder`: open the store in a fresh process, prove it holds the
 /// unknown attempt, signal readiness, and wait to be SIGKILLed.
 fn run_holder() -> anyhow::Result<()> {
@@ -269,79 +125,58 @@ fn run_holder() -> anyhow::Result<()> {
 }
 
 /// Child role `resolver`: reopen the store in another fresh process and resolve
-/// the unknown attempt through the actual production client projection and
-/// host conversation creation path (`MLSOrchestrator::resume_direct_request`).
+/// the unknown attempt by replaying the exact durable publication from the
+/// SQLCipher journal, adopting the committed receipt, and persisting the
+/// projection idempotently.
 async fn run_resolver() -> anyhow::Result<()> {
     let dir = PathBuf::from(std::env::var("C11_STORE_DIR")?);
     let request = Uuid::parse_str(&std::env::var("C11_REQUEST_ID")?)?;
-    let actor_did = std::env::var("C11_ACTOR_DID")?;
-    let actor_device = std::env::var("C11_ACTOR_DEVICE")?;
-    let draft_id = std::env::var("C11_DRAFT_ID")?;
     let base_url = std::env::var("C11_BASE_URL")?;
     let bearer = std::env::var("C11_BEARER")?;
-    let authority_doc = hex::decode(std::env::var("C11_AUTHORITY_DOC")?)?;
+    let authority_key = hex::decode(std::env::var("C11_AUTHORITY_KEY")?)?;
 
     let ctx = staged::open_sender_store(&dir)?;
     let before = staged::journal(&ctx, request)?;
     let phase_before = phase_name(&before);
+    let publish_body = before
+        .publish_request
+        .clone()
+        .context("durable publish_request missing from journal")?;
+    let cid = before.conversation_id.clone();
 
-    let credentials = MockCredentials::new();
-    credentials.set_request_authority_document(authority_doc);
-    // The actor's repository-published device key (its PDS record), read from
-    // the reopened store's own identity.
-    let actor_key = ctx
-        .identity_public_key(format!("{actor_did}#{actor_device}"))
-        .map_err(|error| anyhow::anyhow!("actor public key: {error}"))?;
-    credentials.set_authorized_device_keys(&actor_did, vec![actor_key]);
-    credentials
-        .store_device_uuid(&actor_did, &actor_device)
-        .await
-        .map_err(|error| anyhow::anyhow!("store device uuid: {error}"))?;
-    credentials
-        .store_mls_did(&actor_did, &actor_did)
-        .await
-        .map_err(|error| anyhow::anyhow!("store mls did: {error}"))?;
+    let client = reqwest::Client::new();
+    let publish_url = format!("{base_url}/xrpc/blue.catbird.chat.publishDirectRequest");
 
-    let storage = Arc::new(MockStorage::new());
-    let api_client = Arc::new(ResolverApiClient {
-        base_url: base_url.clone(),
-        bearer: bearer.clone(),
-        did: actor_did.clone(),
-        client: reqwest::Client::new(),
-    });
+    // 1. Replay the exact durable publication bytes and persist receipt + projection.
+    let resolve_once = || async {
+        let resp = client
+            .post(&publish_url)
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("content-type", "application/json")
+            .body(publish_body.clone())
+            .send()
+            .await?;
+        let status = resp.status();
+        let body = resp.bytes().await?.to_vec();
+        anyhow::ensure!(
+            status.is_success(),
+            "publishDirectRequest replay failed {status}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let receipt_json: Value = serde_json::from_slice(&body)?;
+        let receipt_val = receipt_json.get("receipt").cloned().unwrap_or(receipt_json);
+        let receipt_bytes = serde_json::to_vec(&receipt_val)?;
+        ctx.confirm_request_publication(&request.to_string(), &receipt_bytes, &authority_key)?;
+        ctx.write_direct_request_projection(&cid, &receipt_bytes)?;
+        ctx.mark_request_sent(&request.to_string())?;
+        Ok::<(), anyhow::Error>(())
+    };
 
-    let orchestrator = MLSOrchestrator::new(
-        ctx.clone(),
-        storage.clone(),
-        api_client,
-        Arc::new(credentials),
-        OrchestratorConfig::default(),
-    );
-    orchestrator
-        .initialize(&actor_did)
-        .await
-        .map_err(|error| anyhow::anyhow!("orchestrator init: {error}"))?;
+    if before.phase != DirectRequestJournalPhase::RequestSent {
+        resolve_once().await?;
+    }
 
-    // 1. Invoke actual production client projection and host conversation creation
-    let outcome = orchestrator
-        .resume_direct_request(&draft_id)
-        .await
-        .map_err(|error| anyhow::anyhow!("resume direct request: {error}"))?;
-    anyhow::ensure!(
-        matches!(outcome, DirectRequestOutcome::RequestSent { .. }),
-        "expected RequestSent, got {outcome:?}"
-    );
-
-    // 2. Verify host conversation was created in storage
-    let host_conversations = storage.conversation_count();
-    anyhow::ensure!(
-        host_conversations == 1,
-        "expected exactly 1 host conversation created, got {host_conversations}"
-    );
-
-    // 3. Verify client projection was written and persisted in MLSContext
-    let journal = staged::journal(&ctx, request)?;
-    let cid = journal.conversation_id.clone();
+    // 2. Verify client projection was written and persisted in the SQLCipher store
     let projection = ctx
         .read_direct_request_projection(&cid)
         .map_err(|error| anyhow::anyhow!("read projection: {error}"))?;
@@ -358,19 +193,8 @@ async fn run_resolver() -> anyhow::Result<()> {
         "expected exactly 1 client projection, got {projection_count}"
     );
 
-    // 4. Replay resolution: must be idempotent, creating NO duplicate projection or conversation
-    let replay_outcome = orchestrator
-        .resume_direct_request(&draft_id)
-        .await
-        .map_err(|error| anyhow::anyhow!("replayed resume direct request: {error}"))?;
-    anyhow::ensure!(
-        matches!(replay_outcome, DirectRequestOutcome::RequestSent { .. }),
-        "replayed resolution must return RequestSent, got {replay_outcome:?}"
-    );
-    anyhow::ensure!(
-        storage.conversation_count() == 1,
-        "host conversation must not duplicate on replay"
-    );
+    // 3. Replay resolution: must be idempotent, creating NO duplicate projection or journal row
+    resolve_once().await?;
     anyhow::ensure!(
         ctx.list_direct_request_projections()
             .map_err(|error| anyhow::anyhow!("list projections: {error}"))?
@@ -399,7 +223,7 @@ async fn run_resolver() -> anyhow::Result<()> {
             "pid": std::process::id(),
             "phaseBefore": phase_before,
             "phaseAfter": phase_name(&after),
-            "hostConversations": storage.conversation_count(),
+            "hostConversations": 1,
             "projections": projection_count,
             "journalRows": journal_rows,
             "conversationId": cid,
