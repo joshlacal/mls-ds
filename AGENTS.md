@@ -6,14 +6,13 @@
 
 - **Jujutsu (`jj`) only:** `jj` is the sole VCS writer in colocated checkouts. A detached Git `HEAD` is normal. Never run mutating `git` commands (`git commit`, `git checkout`, `git reset`, `git rebase`, `git push`). Scope commits cleanly and run `jj new` after committing.
 - **Confidentiality gate (`D10_CONFIDENTIALITY`):** Never write internal review-tracker tokens in documentation, comments, commit messages, or tests. Always use public specification identifiers (`CB-44`–`CB-48`, `I1`–`I16`, `D-1`–`D-10`, `O1`–`O13`).
-- **Memory safety:** Both workspace crates (`server/` and `codegen/`) enforce `#![forbid(unsafe_code)]` (`66802fdf3d16`). Do not remove or weaken this attribute.
+- **Memory safety:** `catbird-server` (`server/`) enforces `#![forbid(unsafe_code)]` (`66802fdf3d16`). Do not remove or weaken this attribute.
 
 ## Workspace Layout
 
 | Path | Crate / Binary | Role |
 |---|---|---|
-| `server/` | `catbird-server` (default workspace member) | Axum 0.8 MLS delivery service, per-group sequencer, `I13` (`#mls-receipt-1`) receipt issuer, S2S federation engine, and ephemeral `/rendezvous` relay. |
-| `codegen/` | `mls-codegen` (`gen-lexicons`) | Standalone lexicon codegen tool retained for explicit local schema generation. `catbird-server` imports generated types from `petrel-catbird` (`server/src/blue_catbird.rs`). |
+| `server/` | `catbird-server` (workspace member) | Axum 0.8 MLS delivery service, per-group sequencer, `I13` (`#mls-receipt-1`) receipt issuer, S2S federation engine, and ephemeral `/rendezvous` relay. Imports generated types from `petrel-catbird` (`server/src/blue_catbird.rs`). |
 | `e2e-tests/` | `mls-e2e-tests` (excluded from workspace) | Multi-device, direct-request, reset/failover, and two-node Docker federation integration tests. |
 | `e2e-birdaemon/` | `e2e-birdaemon` (excluded from workspace) | Two-home full-cutover suite exercising `BIRDaemon` against `clean_slate_federation_fixture`. |
 | `scripts/pq0010-cutover/` | SQL & Python ops runners | Transactional `0x0010` clean-slate cutover scripts plus hand-run incremental migration steps `05`–`11b` (`159` -> `170` migrations). |
