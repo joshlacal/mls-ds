@@ -65,7 +65,7 @@ impl WakeFailure {
             R::InvalidAuthorityConfiguration(error) => {
                 Self::Retry(format!("relationship authority configuration: {error:?}"))
             }
-            R::InvalidProjection => {
+            R::Blocked | R::InvalidProjection => {
                 Self::Permanent("relationship policy evidence unusable".to_owned())
             }
         }
@@ -482,14 +482,18 @@ async fn eligible_wake(
     // projection inside a short transaction.
     let sender: String = first.get("sender_did");
     let recipient: String = first.get("recipient_did");
-    crate::chat_protocol::repository::relationship::prefetch_fresh_block_projection(
+    let fresh_rev = match crate::chat_protocol::repository::relationship::prefetch_fresh_block_projection(
         pool,
         crate::chat_protocol::relationship_policy::ProjectionOperationScope::DirectRequestPushEligibility,
         &[sender.clone(), recipient.clone()],
         authority,
     )
     .await
-    .map_err(WakeFailure::policy)?;
+    {
+        Ok(rev) => rev,
+        Err(RelationshipRepositoryError::Blocked) => return Ok(None),
+        Err(error) => return Err(WakeFailure::policy(error)),
+    };
     let mut read_set = Sha256::new();
     read_set.update(b"CATBIRD-DIRECT-REQUEST-WAKE-POLICY-READ-SET\0");
     read_set.update(row.queue.table().as_bytes());
@@ -499,12 +503,13 @@ async fn eligible_wake(
     }
     let mut tx = pool.begin().await?;
     let allowed =
-        crate::chat_protocol::repository::relationship::verify_direct_request_wake_policy(
+        crate::chat_protocol::repository::relationship::verify_direct_request_wake_policy_with_min_revision(
             &mut tx,
             &sender,
             &recipient,
             Sha256::digest(b"CATBIRD-DIRECT-REQUEST-WAKE-WORKER\0").into(),
             read_set.finalize().into(),
+            Some(fresh_rev.unwrap_or(i64::MAX)),
             authority,
         )
         .await

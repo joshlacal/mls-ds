@@ -24,7 +24,7 @@ use crate::{
             },
             execution_context::ExecutionContextHydrationError,
             prelude,
-            relationship::RelationshipRepositoryError,
+            relationship::{self, RelationshipRepositoryError},
             submit_transition::{self, SubmitTransitionFacadeError},
         },
         state_machine::StateMachineError,
@@ -64,31 +64,37 @@ pub(super) async fn execute_admitted(
     pool: &DbPool,
     runtime: &ChatRuntime,
     admission: crate::chat_protocol::repository::auth::SignedOperationAdmission,
-    body: &[u8],
+    _body: &[u8],
     relay_home: Option<&str>,
 ) -> Result<Response, ChatFailure> {
-    match execute_admitted_with_retry_signal(pool, runtime, admission, body, relay_home).await {
-        Ok(response) => Ok(response),
-        Err(SubmitExecError::StaleProjection) => Err(ChatFailure::unavailable(ENDPOINT)),
-        Err(SubmitExecError::Failure(failure)) => Err(failure),
+    let mut pending_admission = Some(admission);
+    for attempt in 0..2 {
+        let current_admission = if attempt == 0 {
+            pending_admission
+                .as_ref()
+                .expect("initial admission")
+                .clone_for_rolled_back_retry()
+        } else {
+            pending_admission
+                .take()
+                .expect("rolled-back retry preserves initial admission")
+        };
+        match execute_admitted_inner(pool, runtime, current_admission, relay_home).await {
+            Ok(response) => return Ok(response),
+            Err(SubmitExecError::StaleProjection) if attempt == 0 => continue,
+            Err(SubmitExecError::StaleProjection) => {
+                return Err(ChatFailure::unavailable(ENDPOINT))
+            }
+            Err(SubmitExecError::Failure(failure)) => return Err(failure),
+        }
     }
-}
-
-async fn execute_admitted_with_retry_signal(
-    pool: &DbPool,
-    runtime: &ChatRuntime,
-    admission: crate::chat_protocol::repository::auth::SignedOperationAdmission,
-    body: &[u8],
-    relay_home: Option<&str>,
-) -> Result<Response, SubmitExecError> {
-    execute_admitted_inner(pool, runtime, admission, body, relay_home).await
+    Err(ChatFailure::unavailable(ENDPOINT))
 }
 
 async fn execute_admitted_inner(
     pool: &DbPool,
     runtime: &ChatRuntime,
     admission: crate::chat_protocol::repository::auth::SignedOperationAdmission,
-    body: &[u8],
     relay_home: Option<&str>,
 ) -> Result<Response, SubmitExecError> {
     let actor = admission.subject().to_owned();
@@ -133,53 +139,29 @@ async fn execute_admitted_inner(
     } else {
         None
     };
-    let conversation_id = serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .pointer("/signedRequest/body/prior/conversationId")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|value| uuid::Uuid::parse_str(value).ok())
-        });
-    if !completed_preflight {
-        if let Some(cid) = conversation_id {
-            match admission.mutation_kind() {
-                SignedMutationKind::LeafRecoveryFulfillment => {
-                    crate::chat_protocol::repository::relationship::prefetch_conversation_block_projection(
-                        pool,
-                        cid,
-                        &[],
-                        crate::chat_protocol::relationship_policy::ProjectionOperationScope::RecoveryFulfillment,
-                        runtime.relationship_authority().as_ref(),
-                    )
-                    .await
-                    .map_err(|error| {
-                        submit_failure(
-                            SignedMutationKind::LeafRecoveryFulfillment,
-                            SubmitTransitionFacadeError::Relationship(error),
-                        )
-                    })?;
-                }
-                SignedMutationKind::PolicyTransition if !add_principals_for_prefetch.is_empty() => {
-                    crate::chat_protocol::repository::relationship::prefetch_conversation_pending_add_projection(
-                        pool,
-                        cid,
-                        &actor,
-                        &add_principals_for_prefetch,
-                        runtime.relationship_authority().as_ref(),
-                    )
-                    .await
-                    .map_err(|error| {
-                        submit_failure(
-                            SignedMutationKind::PolicyTransition,
-                            SubmitTransitionFacadeError::Relationship(error),
-                        )
-                    })?;
-                }
-                _ => {}
-            }
+    let conversation_id = admission.conversation_id().ok();
+    let prefetched = match (completed_preflight, conversation_id, admission.mutation_kind()) {
+        (false, Some(cid), SignedMutationKind::LeafRecoveryFulfillment) => {
+            relationship::collect_conversation_recovery_projection(
+                pool,
+                cid,
+                crate::chat_protocol::relationship_policy::ProjectionOperationScope::RecoveryFulfillment,
+                runtime.relationship_authority().as_ref(),
+            )
+            .await
         }
-    }
+        (false, Some(cid), SignedMutationKind::PolicyTransition) if !add_principals_for_prefetch.is_empty() => {
+            relationship::collect_conversation_pending_add_projection(
+                pool,
+                cid,
+                &actor,
+                &add_principals_for_prefetch,
+                runtime.relationship_authority().as_ref(),
+            )
+            .await
+        }
+        _ => Ok(None),
+    };
     let c33_control_home = match (completed_preflight, conversation_id, relay_home) {
         (false, _, Some(home)) => Some(home.to_owned()),
         (false, Some(conversation_id), None) => {
@@ -228,31 +210,18 @@ async fn execute_admitted_inner(
 
     let (response, post_commit_bytes, group_fanout, local_push) = match mutation_kind {
         SignedMutationKind::LeafRecoveryFulfillment => {
-            let outcome = match crate::chat_protocol::repository::recovery::execute_prepared_recovery(
+            let (resp, bytes) = recovery::execute_prepared(
                 &mut transaction,
+                runtime,
+                ENDPOINT,
                 prepared,
-                runtime.relationship_authority().as_ref(),
-                runtime.i13_receipt_signer(),
+                prefetched,
             )
             .await
-            {
-                Ok(outcome) => outcome,
-                Err(
-                    crate::chat_protocol::repository::recovery::RecoveryRepositoryError::Relationship(
-                        RelationshipRepositoryError::StaleOrMissingProjection,
-                    ),
-                ) => {
-                    drop(transaction);
-                    return Err(SubmitExecError::StaleProjection);
-                }
-                Err(error) => {
-                    return Err(SubmitExecError::Failure(recovery::recovery_failure(
-                        ENDPOINT, error,
-                    )));
-                }
-            };
-            let bytes = outcome.response_bytes().to_vec();
-            let resp = context::canonical_json_response(ENDPOINT, outcome.status(), bytes.clone())?;
+            .map_err(|error| match error {
+                recovery::RecoveryExecError::StaleProjection => SubmitExecError::StaleProjection,
+                recovery::RecoveryExecError::Failure(failure) => SubmitExecError::Failure(failure),
+            })?;
             if let Some(cid) = conversation_id {
                 crate::chat_protocol::repository::delivery::prune_unblocked_for_conversation_and_notify(
                     &mut transaction,
@@ -278,6 +247,7 @@ async fn execute_admitted_inner(
                 runtime.i13_receipt_signer(),
                 routing_intent,
                 remote_commit,
+                prefetched,
             )
             .await
             {
@@ -340,65 +310,29 @@ async fn submit(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response, ChatFailure> {
-    let mut admission =
-        Some(context::admit_signed_operation_only(pool, runtime, ENDPOINT, headers, body).await?);
-    if let Some(relayed) = context::try_relay_remote_lifecycle(
-        pool,
-        runtime,
-        ENDPOINT,
-        admission.as_ref().expect("initial admission"),
-        body,
-    )
-    .await?
+    let admission =
+        context::admit_signed_operation_only(pool, runtime, ENDPOINT, headers, body).await?;
+    if let Some(relayed) =
+        context::try_relay_remote_lifecycle(pool, runtime, ENDPOINT, &admission, body).await?
     {
         return Ok(relayed);
     }
-    if let Some(relayed) = try_relay_remote_group_submit_transition(
-        pool,
-        runtime,
-        admission.as_ref().expect("initial admission"),
-        body,
-    )
-    .await?
+    if let Some(relayed) =
+        try_relay_remote_group_submit_transition(pool, runtime, &admission, body).await?
     {
         return Ok(relayed);
     }
     let deferred_remote_transition = matches!(
-        admission
-            .as_ref()
-            .expect("initial admission")
-            .mutation_kind(),
+        admission.mutation_kind(),
         SignedMutationKind::CommitTransition
             | SignedMutationKind::PolicyTransition
             | SignedMutationKind::MetadataTransition
             | SignedMutationKind::LeaveCommitFulfillment
     ) && runtime.commit_submitter().is_some();
     if !deferred_remote_transition {
-        context::refuse_remote_sequencing(
-            pool,
-            ENDPOINT,
-            admission.as_ref().expect("initial admission"),
-        )
-        .await?;
+        context::refuse_remote_sequencing(pool, ENDPOINT, &admission).await?;
     }
-    for attempt in 0..2 {
-        let current_admission = match admission.take() {
-            Some(admitted) => admitted,
-            None => {
-                context::admit_signed_operation_only(pool, runtime, ENDPOINT, headers, body).await?
-            }
-        };
-        match execute_admitted_with_retry_signal(pool, runtime, current_admission, body, None).await
-        {
-            Ok(response) => return Ok(response),
-            Err(SubmitExecError::StaleProjection) if attempt == 0 => continue,
-            Err(SubmitExecError::StaleProjection) => {
-                return Err(ChatFailure::unavailable(ENDPOINT))
-            }
-            Err(SubmitExecError::Failure(failure)) => return Err(failure),
-        }
-    }
-    Err(ChatFailure::unavailable(ENDPOINT))
+    execute_admitted(pool, runtime, admission, body, None).await
 }
 
 /// Capture remote group fan-out and local push audiences before commit.
@@ -538,7 +472,7 @@ fn submit_failure(
         E::Relationship(R::InvalidAuthorityConfiguration(_)) => {
             ChatFailure::protocol(ENDPOINT, C::RelationshipPolicyUnavailable)
         }
-        E::Relationship(R::InvalidProjection) => {
+        E::Relationship(R::Blocked | R::InvalidProjection) => {
             ChatFailure::protocol(ENDPOINT, C::BlockedRelationship)
         }
         E::InvitationQuota(_) => ChatFailure::protocol(ENDPOINT, C::InvitationLimitReached),

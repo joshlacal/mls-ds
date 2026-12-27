@@ -222,7 +222,8 @@ impl AcceptanceReplayPostStateProof {
 pub(crate) async fn execute_prepared_acceptance<T: PublicTransport>(
     transaction: &mut Transaction<'_, Postgres>,
     prepared: PreparedSignedOperation,
-    _relationship_authority: &RelationshipAuthority<T>,
+    relationship_authority: &RelationshipAuthority<T>,
+    prefetched: Result<(), super::relationship::RelationshipRepositoryError>,
     i13_signer: Option<&I13ReceiptSigner>,
 ) -> Result<AcceptanceTransactionOutcome, AcceptanceFacadeError> {
     match prepared.into_state() {
@@ -230,11 +231,14 @@ pub(crate) async fn execute_prepared_acceptance<T: PublicTransport>(
             authority,
             reservation,
         } => {
+            // A concurrent winner may have committed while the source was
+            // answering. Only first execution needs a new observation.
+            prefetched?;
             execute_first_acceptance(
                 transaction,
                 authority,
                 reservation,
-                _relationship_authority,
+                relationship_authority,
                 i13_signer,
             )
             .await
@@ -1009,6 +1013,7 @@ pub(crate) async fn accept_direct_request<T: PublicTransport>(
     signer: &super::direct_request_receipts::DirectRequestReceiptSigner,
     i13_signer: Option<&I13ReceiptSigner>,
     policy: &RelationshipAuthority<T>,
+    prefetched: Result<(), super::relationship::RelationshipRepositoryError>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<u8>, DirectAcceptanceError> {
     use super::delivery;
@@ -1113,20 +1118,11 @@ pub(crate) async fn accept_direct_request<T: PublicTransport>(
     if body["invitationProvenance"] != provenance {
         return Err(DirectAcceptanceError::InvalidRequest);
     }
-    let allowed = super::relationship::verify_direct_request_acceptance_policy(tx, &actor, policy)
-        .await
-        .map_err(|error| {
-            use super::relationship::RelationshipRepositoryError as R;
-            match error {
-                R::Database(error) => DirectAcceptanceError::Database(error),
-                R::Unavailable | R::StaleOrMissingProjection => {
-                    DirectAcceptanceError::PolicySourceUnavailable
-                }
-                R::InvalidProjection | R::InvalidAuthorityConfiguration(_) => {
-                    DirectAcceptanceError::PolicyUnavailable
-                }
-            }
-        })?;
+    // Signed admission already resolved replay and conflict. Only a fresh
+    // acceptance can fail on a relationship lookup made before taking locks.
+    prefetched?;
+    let allowed =
+        super::relationship::verify_direct_request_acceptance_policy(tx, &actor, policy).await?;
     if !allowed {
         return Err(DirectAcceptanceError::Blocked);
     }
@@ -1382,6 +1378,18 @@ pub(crate) enum DirectAcceptanceError {
     PolicyUnavailable,
     Invariant,
 }
+impl From<super::relationship::RelationshipRepositoryError> for DirectAcceptanceError {
+    fn from(error: super::relationship::RelationshipRepositoryError) -> Self {
+        use super::relationship::RelationshipRepositoryError as R;
+        match error {
+            R::Database(error) => Self::Database(error),
+            R::Blocked => Self::Blocked,
+            R::Unavailable | R::StaleOrMissingProjection => Self::PolicySourceUnavailable,
+            R::InvalidProjection | R::InvalidAuthorityConfiguration(_) => Self::PolicyUnavailable,
+        }
+    }
+}
+
 impl From<sqlx::Error> for DirectAcceptanceError {
     fn from(value: sqlx::Error) -> Self {
         Self::Database(value)

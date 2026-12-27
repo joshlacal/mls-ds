@@ -52,7 +52,7 @@ use super::{
         PreparedSignedOperation, PreparedSignedOperationState, ScopeBoundBusinessAuthority,
     },
     relationship::{
-        load_fallback_relationship_projection, seal_non_add_policy_no_pending_admission,
+        load_transition_projection, seal_non_add_policy_no_pending_admission,
         seal_pending_add_fallback_scope, RelationshipRepositoryError,
     },
 };
@@ -448,6 +448,7 @@ pub(crate) async fn execute_prepared_submit_transition<T: PublicTransport>(
     i13_signer: Option<&I13ReceiptSigner>,
     routing: Option<crate::chat_protocol::federation_routing::ParticipantRoutingIntent>,
     remote_commit: RemoteCommitPreflightOutcome,
+    prefetched: super::relationship::TransitionPrefetch,
 ) -> Result<SubmitTransitionTransactionOutcome, SubmitTransitionFacadeError> {
     match prepared.into_state() {
         PreparedSignedOperationState::First {
@@ -462,6 +463,7 @@ pub(crate) async fn execute_prepared_submit_transition<T: PublicTransport>(
                 i13_signer,
                 routing,
                 remote_commit,
+                prefetched,
             )
             .await
         }
@@ -495,6 +497,7 @@ async fn execute_first_submit_transition<T: PublicTransport>(
     i13_signer: Option<&I13ReceiptSigner>,
     routing: Option<crate::chat_protocol::federation_routing::ParticipantRoutingIntent>,
     remote_commit: RemoteCommitPreflightOutcome,
+    prefetched: super::relationship::TransitionPrefetch,
 ) -> Result<SubmitTransitionTransactionOutcome, SubmitTransitionFacadeError> {
     let admitted = authority
         .mutation()
@@ -626,15 +629,13 @@ async fn execute_first_submit_transition<T: PublicTransport>(
             .await?;
             let fallback_scope =
                 seal_pending_add_fallback_scope(&aggregate, &quota, &registration)?;
-            let (relationship, relationship_decision) = load_fallback_relationship_projection(
+            let (relationship, relationship_decision) = load_transition_projection(
                 transaction,
                 fallback_scope,
                 relationship_authority,
+                prefetched,
             )
-            .await?
-            .ok_or(SubmitTransitionFacadeError::Relationship(
-                RelationshipRepositoryError::StaleOrMissingProjection,
-            ))?;
+            .await?;
             hydration.plan_policy(
                 &aggregate,
                 entry,

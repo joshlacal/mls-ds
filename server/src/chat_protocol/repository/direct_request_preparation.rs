@@ -975,9 +975,6 @@ pub(crate) async fn prepare_direct_request_with_pair_routing<
         )
         .into(),
     };
-    super::relationship::verify_direct_request_policy(tx, &witness, policy, quota_exceeded)
-        .await
-        .map_err(policy_failure)?;
     // Atomic publication spans exactly one canonical authority. A recipient
     // whose public chat declaration names another delivery service has no
     // transaction here to join: refuse typed, before any package selection or
@@ -985,11 +982,15 @@ pub(crate) async fn prepare_direct_request_with_pair_routing<
     // declaration keeps the canonical path; an unusable one fails closed
     // exactly like the consent declaration read above, and a source that
     // cannot answer now decides nothing. A declared authority the caller could
-    // not federate with is refused here too, so the refusal is this attempt's
+    // not federate with (or a preflight-detected block/unusable relationship
+    // projection) is refused here too, so the refusal is this attempt's
     // signed, replayable terminal receipt.
     if let Some(refusal) = authority_refusal {
         return Err(refusal);
     }
+    super::relationship::verify_direct_request_policy(tx, &witness, policy, quota_exceeded)
+        .await
+        .map_err(policy_failure)?;
     let now = request_database_instant(tx).await?;
     signed_admission::require_fresh_at(&actor, now)?;
     let selected = select_devices(tx, &lock, now).await?;
@@ -1237,14 +1238,14 @@ impl LockedDirectRequestPublication {
 
 /// Only an evaluated policy refuses. A source that could not answer now, or
 /// this server's own database, decided nothing and records no refusal.
-fn policy_failure(
+pub(super) fn policy_failure(
     error: super::relationship::RelationshipRepositoryError,
 ) -> DirectRequestStoreError {
     use super::relationship::RelationshipRepositoryError as R;
     match error {
         R::Unavailable | R::StaleOrMissingProjection => DirectRequestStoreError::Unavailable,
         R::Database(error) => DirectRequestStoreError::Database(error),
-        R::InvalidProjection | R::InvalidAuthorityConfiguration(_) => {
+        R::Blocked | R::InvalidProjection | R::InvalidAuthorityConfiguration(_) => {
             DirectRequestStoreError::PolicyDenied
         }
     }

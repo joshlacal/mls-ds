@@ -3565,34 +3565,40 @@ pub async fn coordinator_prepare_direct_request(
         None
     };
 
+    let mut prefetch_failure = None;
     let preflight_authority_refusal = if !has_existing_attempt {
-        let refusal = crate::chat_protocol::repository::direct_request_preparation::preflight_recipient_chat_authority(
+        let mut refusal = crate::chat_protocol::repository::direct_request_preparation::preflight_recipient_chat_authority(
             runtime.relationship_authority().as_ref(),
             recipient_did,
         )
         .await;
-        if let Err(error) = crate::chat_protocol::repository::relationship::prefetch_direct_request_preparation_projection(
-            pool,
-            actor_did,
-            recipient_did,
-            runtime.relationship_authority().as_ref(),
-        )
-        .await
-        {
-            use crate::chat_protocol::repository::relationship::RelationshipRepositoryError as R;
-            return Err(match error {
-                R::Database(e) => FederationError::Database(e),
-                R::Unavailable
-                | R::StaleOrMissingProjection
-                | R::InvalidAuthorityConfiguration(_) => FederationError::RemoteError {
-                    status: 503,
-                    body: format!("prepare_direct_request preflight unavailable: {error:?}"),
-                },
-                R::InvalidProjection => FederationError::RemoteError {
-                    status: 400,
-                    body: "prepare_direct_request preflight denied".into(),
-                },
-            });
+        if refusal.is_none() {
+            if let Err(error) = crate::chat_protocol::repository::relationship::prefetch_direct_request_preparation_projection(
+                pool,
+                actor_did,
+                recipient_did,
+                runtime.relationship_authority().as_ref(),
+            )
+            .await
+            {
+                use crate::chat_protocol::repository::relationship::RelationshipRepositoryError as R;
+                match error {
+                    R::Database(e) => prefetch_failure = Some(FederationError::Database(e)),
+                    R::Unavailable
+                    | R::StaleOrMissingProjection
+                    | R::InvalidAuthorityConfiguration(_) => {
+                        prefetch_failure = Some(FederationError::RemoteError {
+                            status: 503,
+                            body: format!("prepare_direct_request preflight unavailable: {error:?}"),
+                        });
+                    }
+                    R::Blocked | R::InvalidProjection => {
+                        refusal = Some(
+                            crate::chat_protocol::repository::direct_request_preparation::DirectRequestStoreError::PolicyDenied,
+                        );
+                    }
+                }
+            }
         }
         refusal
     } else {
@@ -3713,6 +3719,13 @@ pub async fn coordinator_prepare_direct_request(
             .await?;
         }
         return Ok(json!({"outcome": outcome}));
+    }
+
+    // A concurrent attempt takes precedence over the unlocked source result.
+    // A fresh transient failure keeps its remote reservation for a retry.
+    if let Some(error) = prefetch_failure {
+        tx.rollback().await.map_err(FederationError::Database)?;
+        return Err(error);
     }
 
     if let Some((device_id, ref key_id, auth_gen, ref pub_key)) = verified_sender_key {
@@ -3959,13 +3972,21 @@ pub async fn coordinator_publish_direct_request(
         )));
     }
 
+    let request_id = request_id_for_lookup.unwrap_or_default();
+    let policy_prefetch =
+        crate::chat_protocol::repository::direct_request_publication::prefetch_publication_policy(
+            pool,
+            request_id,
+            actor_did,
+            recipient_did,
+            runtime.relationship_authority().as_ref(),
+        )
+        .await;
     let mut tx = pool
         .begin()
         .await
         .map_err(|e| FederationError::Storage(e.to_string()))?;
 
-    let request_id = Uuid::parse_str(signed_req["body"]["requestId"].as_str().unwrap_or_default())
-        .unwrap_or_default();
     let conversation_id = Uuid::parse_str(
         signed_req["body"]["conversationId"]
             .as_str()
@@ -4044,6 +4065,7 @@ pub async fn coordinator_publish_direct_request(
             runtime.relationship_authority().as_ref(),
             now,
             runtime.request_producers_enabled(),
+            policy_prefetch,
         )
         .await
         .map_err(|e| FederationError::RemoteError {
@@ -4298,25 +4320,27 @@ pub async fn coordinator_accept_direct_request(
         "blue.catbird.chat.acceptConversation",
     );
 
-    crate::chat_protocol::repository::relationship::prefetch_block_projection(
-        pool,
-        crate::chat_protocol::relationship_policy::ProjectionOperationScope::DirectRequestAcceptance,
-        &[sender_did.clone(), actor_did.to_owned()],
-        runtime.relationship_authority().as_ref(),
+    let participant_status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM chat.participants \
+          WHERE conversation_id = $1 AND user_did = $2 AND current_membership",
     )
+    .bind(conversation_id)
+    .bind(actor_did)
+    .fetch_optional(pool)
     .await
-    .map_err(|error| {
-        use crate::chat_protocol::repository::relationship::RelationshipRepositoryError as R;
-        match error {
-            R::Database(error) => FederationError::Database(error),
-            R::Unavailable
-            | R::StaleOrMissingProjection
-            | R::InvalidAuthorityConfiguration(_) => FederationError::RelationshipPolicyUnavailable {
-                reason: "acceptance relationship source could not answer".into(),
-            },
-            R::InvalidProjection => FederationError::BlockedRelationship,
-        }
-    })?;
+    .map_err(|e| FederationError::Storage(e.to_string()))?;
+
+    let prefetched = if participant_status.as_deref() == Some("pending") {
+        crate::chat_protocol::repository::relationship::prefetch_block_projection(
+            pool,
+            crate::chat_protocol::relationship_policy::ProjectionOperationScope::DirectRequestAcceptance,
+            &[sender_did.clone(), actor_did.to_owned()],
+            runtime.relationship_authority().as_ref(),
+        )
+        .await
+    } else {
+        Ok(())
+    };
 
     let mut tx = pool
         .begin()
@@ -4329,6 +4353,7 @@ pub async fn coordinator_accept_direct_request(
         signer,
         runtime.i13_receipt_signer(),
         runtime.relationship_authority().as_ref(),
+        prefetched,
         now,
     )
     .await
@@ -4695,27 +4720,33 @@ pub async fn coordinator_handle_message(
         ));
     }
 
-    crate::chat_protocol::repository::relationship::prefetch_traffic_projection(
-        pool,
-        actor_did,
-        &[actor_did.to_owned(), peer_did.clone()],
-        runtime.relationship_authority().as_ref(),
+    let has_accepted_send: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM chat.message_sends \
+          WHERE conversation_id = $1 AND message_id = $2 AND status = 'accepted')",
     )
+    .bind(conversation_id)
+    .bind(message_id)
+    .fetch_one(pool)
     .await
-    .map_err(|error| {
-        use crate::chat_protocol::repository::relationship::RelationshipRepositoryError as R;
-        match error {
-            R::Database(error) => FederationError::Database(error),
-            error @ (R::Unavailable
-            | R::StaleOrMissingProjection
-            | R::InvalidAuthorityConfiguration(_)) => {
-                FederationError::RelationshipPolicyUnavailable {
-                    reason: format!("federated send preflight: {error:?}"),
-                }
-            }
-            R::InvalidProjection => FederationError::InvalidProof,
-        }
-    })?;
+    .map_err(|e| FederationError::Storage(e.to_string()))?;
+
+    // Fetch before taking locks, but let a concurrent accepted replay or
+    // conflict take precedence over any failure from this invocation.
+    let authenticated_request_digest: [u8; 32] = Sha256::digest(&signed_bytes).into();
+    let send_projection = if has_accepted_send {
+        None
+    } else {
+        Some(
+            crate::chat_protocol::repository::relationship::collect_federated_send_projection(
+                pool,
+                actor_did,
+                &peer_did,
+                authenticated_request_digest,
+                runtime.relationship_authority().as_ref(),
+            )
+            .await,
+        )
+    };
 
     // 6. Idempotency check with replay redrive
     let mut tx = pool
@@ -4979,15 +5010,21 @@ pub async fn coordinator_handle_message(
     head_binding.update(head_state_version.to_be_bytes());
     head_binding.update(next_seq.to_be_bytes());
     head_binding.update(&head_gch);
-    let allowed = crate::chat_protocol::repository::relationship::verify_federated_send_policy(
-        &mut tx,
-        actor_did,
-        &peer_did,
-        Sha256::digest(&signed_bytes).into(),
-        head_binding.finalize().into(),
-        runtime.relationship_authority().as_ref(),
-    )
-    .await
+    let allowed = match send_projection.transpose() {
+        Ok(projection) => {
+            crate::chat_protocol::repository::relationship::verify_federated_send_policy(
+                &mut tx,
+                actor_did,
+                &peer_did,
+                authenticated_request_digest,
+                head_binding.finalize().into(),
+                projection,
+                runtime.relationship_authority().as_ref(),
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    }
     .map_err(|error| {
         use crate::chat_protocol::repository::relationship::RelationshipRepositoryError as R;
         match error {
@@ -5001,6 +5038,7 @@ pub async fn coordinator_handle_message(
                     reason: format!("federated send policy: {error:?}"),
                 }
             }
+            R::Blocked => FederationError::BlockedRelationship,
             R::InvalidProjection => FederationError::InvalidProof,
         }
     })?;

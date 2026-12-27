@@ -149,7 +149,7 @@ async fn prepare_request(
         .await
         .map_err(|error| format!("prepare client Recovery authority: {error:?}"))?;
     let input = authority
-        .into_plan_input(transaction, &proof.relationship_authority, &proof.trusted)
+        .into_plan_input(transaction, &proof.relationship_authority, &proof.trusted, Ok(None))
         .await
         .map_err(|error| format!("load immutable client Recovery fallback: {error:?}"))?;
     let i13_signer = proof_i13_signer();

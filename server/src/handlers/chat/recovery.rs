@@ -24,7 +24,7 @@ use crate::{
             },
             prelude::{self, PreparedSignedOperation},
             recovery::{self, RecoveryRepositoryError},
-            relationship::RelationshipRepositoryError,
+            relationship::{self, RelationshipRepositoryError},
         },
         state_machine::StateMachineError,
     },
@@ -74,31 +74,40 @@ async fn handle(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response, ChatFailure> {
-    let mut admission =
-        Some(context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?);
-    if let Some(response) = context::try_relay_remote_lifecycle(
-        pool,
-        runtime,
-        endpoint,
-        admission.as_ref().expect("initial admission"),
-        body,
-    )
-    .await?
+    let admission =
+        context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?;
+    if let Some(response) =
+        context::try_relay_remote_lifecycle(pool, runtime, endpoint, &admission, body).await?
     {
         return Ok(response);
     }
-    context::refuse_remote_sequencing(
-        pool,
-        endpoint,
-        admission.as_ref().expect("initial admission"),
-    )
-    .await?;
+    context::refuse_remote_sequencing(pool, endpoint, &admission).await?;
+    execute_admitted(pool, runtime, endpoint, admission, None).await
+}
+
+pub(super) enum RecoveryExecError {
+    StaleProjection,
+    Failure(ChatFailure),
+}
+
+pub(super) async fn execute_admitted(
+    pool: &DbPool,
+    runtime: &ChatRuntime,
+    endpoint: ChatEndpoint,
+    admission: crate::chat_protocol::repository::auth::SignedOperationAdmission,
+    _relay_home: Option<&str>,
+) -> Result<Response, ChatFailure> {
+    let mut pending_admission = Some(admission);
     for attempt in 0..2 {
-        let current_admission = match admission.take() {
-            Some(admitted) => admitted,
-            None => {
-                context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?
-            }
+        let current_admission = if attempt == 0 {
+            pending_admission
+                .as_ref()
+                .expect("initial admission")
+                .clone_for_rolled_back_retry()
+        } else {
+            pending_admission
+                .take()
+                .expect("rolled-back retry preserves initial admission")
         };
         match execute_admitted_with_retry_signal(pool, runtime, endpoint, current_admission).await {
             Ok(response) => return Ok(response),
@@ -112,49 +121,29 @@ async fn handle(
     Err(ChatFailure::unavailable(endpoint))
 }
 
-enum RecoveryExecError {
-    StaleProjection,
-    Failure(ChatFailure),
-}
-
-pub(super) async fn execute_admitted(
-    pool: &DbPool,
-    runtime: &ChatRuntime,
-    endpoint: ChatEndpoint,
-    admission: crate::chat_protocol::repository::auth::SignedOperationAdmission,
-    _relay_home: Option<&str>,
-) -> Result<Response, ChatFailure> {
-    match execute_admitted_with_retry_signal(pool, runtime, endpoint, admission).await {
-        Ok(response) => Ok(response),
-        Err(RecoveryExecError::StaleProjection) => Err(ChatFailure::unavailable(endpoint)),
-        Err(RecoveryExecError::Failure(failure)) => Err(failure),
-    }
-}
-
 async fn execute_admitted_with_retry_signal(
     pool: &DbPool,
     runtime: &ChatRuntime,
     endpoint: ChatEndpoint,
     admission: crate::chat_protocol::repository::auth::SignedOperationAdmission,
 ) -> Result<Response, RecoveryExecError> {
-    if endpoint == ChatEndpoint::RequestLeafRecovery {
-        if let Ok(conversation_id) = admission.conversation_id() {
-            crate::chat_protocol::repository::relationship::prefetch_conversation_block_projection(
+    let completed_preflight =
+        crate::chat_protocol::repository::auth::preflight_completed_response(pool, &admission)
+            .await
+            .map_err(|e| RecoveryExecError::Failure(context::auth_repository_failure(endpoint, e)))?
+            .is_some();
+    let prefetched = match (completed_preflight, endpoint, admission.conversation_id()) {
+        (false, ChatEndpoint::RequestLeafRecovery, Ok(conversation_id)) => {
+            relationship::collect_conversation_recovery_projection(
                 pool,
                 conversation_id,
-                &[],
                 crate::chat_protocol::relationship_policy::ProjectionOperationScope::RecoveryReservation,
                 runtime.relationship_authority().as_ref(),
             )
             .await
-            .map_err(|error| {
-                RecoveryExecError::Failure(recovery_failure(
-                    endpoint,
-                    RecoveryRepositoryError::Relationship(error),
-                ))
-            })?;
         }
-    }
+        _ => Ok(None),
+    };
     let mut transaction = pool
         .begin()
         .await
@@ -164,30 +153,8 @@ async fn execute_admitted_with_retry_signal(
         .map_err(|error| {
             RecoveryExecError::Failure(context::operation_prelude_failure(endpoint, error))
         })?;
-    let outcome = match recovery::execute_prepared_recovery(
-        &mut transaction,
-        prepared,
-        runtime.relationship_authority().as_ref(),
-        runtime.i13_receipt_signer(),
-    )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(RecoveryRepositoryError::Relationship(
-            RelationshipRepositoryError::StaleOrMissingProjection,
-        )) => {
-            drop(transaction);
-            return Err(RecoveryExecError::StaleProjection);
-        }
-        Err(error) => {
-            return Err(RecoveryExecError::Failure(recovery_failure(
-                endpoint, error,
-            )))
-        }
-    };
-    let bytes = outcome.response_bytes().to_vec();
-    let response = context::canonical_json_response(endpoint, outcome.status(), bytes)
-        .map_err(RecoveryExecError::Failure)?;
+    let (response, _) =
+        execute_prepared(&mut transaction, runtime, endpoint, prepared, prefetched).await?;
     transaction
         .commit()
         .await
@@ -204,24 +171,29 @@ pub(super) async fn execute_prepared(
     runtime: &ChatRuntime,
     endpoint: ChatEndpoint,
     prepared: PreparedSignedOperation,
-) -> Result<(Response, Vec<u8>), ChatFailure> {
+    prefetched: relationship::TransitionPrefetch,
+) -> Result<(Response, Vec<u8>), RecoveryExecError> {
     let outcome = recovery::execute_prepared_recovery(
         transaction,
         prepared,
         runtime.relationship_authority().as_ref(),
         runtime.i13_receipt_signer(),
+        prefetched,
     )
     .await
-    .map_err(|error| recovery_failure(endpoint, error))?;
+    .map_err(|error| match error {
+        RecoveryRepositoryError::Relationship(
+            RelationshipRepositoryError::StaleOrMissingProjection,
+        ) => RecoveryExecError::StaleProjection,
+        other => RecoveryExecError::Failure(recovery_failure(endpoint, other)),
+    })?;
     let bytes = outcome.response_bytes().to_vec();
-    let resp = context::canonical_json_response(endpoint, outcome.status(), bytes.clone())?;
+    let resp = context::canonical_json_response(endpoint, outcome.status(), bytes.clone())
+        .map_err(RecoveryExecError::Failure)?;
     Ok((resp, bytes))
 }
 
-pub(super) fn recovery_failure(
-    endpoint: ChatEndpoint,
-    error: RecoveryRepositoryError,
-) -> ChatFailure {
+fn recovery_failure(endpoint: ChatEndpoint, error: RecoveryRepositoryError) -> ChatFailure {
     tracing::error!(
         "recovery_failure: endpoint={:?}, error={:?}",
         endpoint,
@@ -259,7 +231,7 @@ pub(super) fn recovery_failure(
         E::Relationship(R::InvalidAuthorityConfiguration(_)) => {
             ChatFailure::protocol(endpoint, C::RelationshipPolicyUnavailable)
         }
-        E::Relationship(R::InvalidProjection) => {
+        E::Relationship(R::Blocked | R::InvalidProjection) => {
             ChatFailure::protocol(endpoint, C::BlockedRelationship)
         }
         E::AggregateHydration(CS::ReadSetMismatch) => {

@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
-use super::{delivery, prelude::ScopeBoundBusinessAuthority};
+use super::{delivery, prelude::ScopeBoundBusinessAuthority, relationship::TrafficPrefetch};
 use crate::chat_protocol::{
     relationship_policy::{PublicTransport, RelationshipAuthority},
     transcript::{self, CanonicalValueRef, VerifiedSignedMutation},
@@ -339,6 +339,7 @@ async fn require_relationship_policy<T: PublicTransport>(
     authority: &ScopeBoundBusinessAuthority,
     head: &Head,
     relationship_authority: &RelationshipAuthority<T>,
+    traffic_prefetch: TrafficPrefetch,
 ) -> Result<(), MessageDeliveryError> {
     require_traffic_policy(
         tx,
@@ -347,6 +348,7 @@ async fn require_relationship_policy<T: PublicTransport>(
         scope_authority_actor_digest(authority),
         locked_head_digest(head),
         relationship_authority,
+        traffic_prefetch,
     )
     .await
 }
@@ -366,7 +368,13 @@ pub(crate) async fn require_relayed_traffic_policy<T: PublicTransport>(
     signed_bytes: &[u8],
     _trusted_now: DateTime<Utc>,
     relationship_authority: &RelationshipAuthority<T>,
+    traffic_prefetch: TrafficPrefetch,
 ) -> Result<(), MessageDeliveryError> {
+    // Full conversation hydration used to enforce quarantine here. The
+    // sequencer has locked the current head and already handled replays.
+    if super::core::is_conversation_quarantined(tx, conversation_id).await? {
+        return Err(MessageDeliveryError::RelationshipPolicyUnavailable);
+    }
     let mut actor_hasher = Sha256::new();
     actor_hasher.update(b"CATBIRD-TRAFFIC-RELAYED-ACTOR\0");
     actor_hasher.update(mutation.actor_did().as_str().as_bytes());
@@ -392,14 +400,15 @@ pub(crate) async fn require_relayed_traffic_policy<T: PublicTransport>(
         actor_digest,
         head_digest,
         relationship_authority,
+        traffic_prefetch,
     )
     .await
 }
 
 /// Minimal participant-scope traffic relationship check over the conversation
 /// whose head this transaction already locked. Reads only active participants
-/// from `chat.participants` and consumes a persisted fallback traffic snapshot
-/// without performing full conversation hydration or outbound HTTPS calls.
+/// from `chat.participants` and verifies a pending live block or a persisted
+/// fallback without full conversation hydration or outbound HTTPS calls.
 async fn require_traffic_policy<T: PublicTransport>(
     tx: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -407,6 +416,7 @@ async fn require_traffic_policy<T: PublicTransport>(
     authenticated_actor_digest: [u8; 32],
     locked_head_digest: [u8; 32],
     relationship_authority: &RelationshipAuthority<T>,
+    traffic_prefetch: TrafficPrefetch,
 ) -> Result<(), MessageDeliveryError> {
     let fallback = super::relationship::seal_minimal_traffic_fallback_scope(
         tx,
@@ -417,6 +427,11 @@ async fn require_traffic_policy<T: PublicTransport>(
     )
     .await
     .map_err(relationship_failure)?;
+    if let Some(block) = traffic_prefetch.map_err(relationship_failure)? {
+        return Err(relationship_failure(
+            block.under_lock(tx, fallback, relationship_authority).await,
+        ));
+    }
     let (projection, decision) =
         super::relationship::load_fallback_traffic_projection(tx, fallback, relationship_authority)
             .await
@@ -485,12 +500,13 @@ fn hydration_failure(error: super::core::ConversationStateHydrationError) -> Mes
 /// Sealing or loading the traffic projection failed. This DS's store failing
 /// is storage; a source that could not answer now decided nothing; anything
 /// else leaves the policy unevaluated.
-fn relationship_failure(
+pub(crate) fn relationship_failure(
     error: super::relationship::RelationshipRepositoryError,
 ) -> MessageDeliveryError {
     use super::relationship::RelationshipRepositoryError as R;
     match error {
         R::Database(error) => MessageDeliveryError::Database(error),
+        R::Blocked => MessageDeliveryError::BlockedRelationship,
         R::Unavailable => MessageDeliveryError::RelationshipSourceUnavailable,
         R::StaleOrMissingProjection => MessageDeliveryError::StaleRelationshipProjection,
         error @ (R::InvalidProjection | R::InvalidAuthorityConfiguration(_)) => {
@@ -617,7 +633,7 @@ pub(crate) async fn send<T: PublicTransport>(
     scope: &ScopeBoundBusinessAuthority,
     relationship_authority: &RelationshipAuthority<T>,
 ) -> Result<(Vec<u8>, Option<i64>), MessageDeliveryError> {
-    send_with_receipt_signer(tx, authority, scope, relationship_authority, None).await
+    send_with_receipt_signer(tx, authority, scope, relationship_authority, None, Ok(None)).await
 }
 
 pub(crate) async fn send_with_receipt_signer<T: PublicTransport>(
@@ -626,6 +642,7 @@ pub(crate) async fn send_with_receipt_signer<T: PublicTransport>(
     scope: &ScopeBoundBusinessAuthority,
     relationship_authority: &RelationshipAuthority<T>,
     i13_signer: Option<&crate::federation::receipt::I13ReceiptSigner>,
+    traffic_prefetch: TrafficPrefetch,
 ) -> Result<(Vec<u8>, Option<i64>), MessageDeliveryError> {
     let mutation = verified_mutation(&authority, &scope)?;
     let actor_signing_public_key = scope
@@ -646,7 +663,8 @@ pub(crate) async fn send_with_receipt_signer<T: PublicTransport>(
         }
         require_locked_application_audience(tx, head.coordinate, head.next_seq, scope).await?;
         require_recipient_ready(tx, head.coordinate, &scope, &head).await?;
-        require_relationship_policy(tx, scope, &head, relationship_authority).await?;
+        require_relationship_policy(tx, scope, &head, relationship_authority, traffic_prefetch)
+            .await?;
         let message_id = Uuid::from_bytes(*projection.message_id().as_bytes());
         validate_application_message(&projection)?;
         let send_counter = i64::try_from(projection.send_counter())
@@ -901,6 +919,7 @@ pub(crate) async fn typing<T: PublicTransport>(
     authority: &crate::chat_protocol::dpop::VerifiedChatDeviceRequest,
     scope: &ScopeBoundBusinessAuthority,
     relationship_authority: &RelationshipAuthority<T>,
+    traffic_prefetch: TrafficPrefetch,
 ) -> Result<Vec<u8>, MessageDeliveryError> {
     let mutation = verified_mutation(authority, scope)?;
     let projection = match mutation.projection() {
@@ -911,7 +930,7 @@ pub(crate) async fn typing<T: PublicTransport>(
     let head = lock_head(tx, expected).await?;
     require_current_leaf(tx, head.coordinate, scope).await?;
     require_recipient_ready(tx, head.coordinate, scope, &head).await?;
-    require_relationship_policy(tx, scope, &head, relationship_authority).await?;
+    require_relationship_policy(tx, scope, &head, relationship_authority, traffic_prefetch).await?;
     let now = scope.trusted_instant();
     let state = projection.is_typing();
     admit_typing(

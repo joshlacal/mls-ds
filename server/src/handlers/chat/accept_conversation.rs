@@ -738,25 +738,18 @@ async fn handle_inner(
 
         let mut accepted_bytes = None;
         for attempt in 0..2 {
-            crate::chat_protocol::repository::relationship::prefetch_block_projection(
-                pool,
-                crate::chat_protocol::relationship_policy::ProjectionOperationScope::DirectRequestAcceptance,
-                &[creator.clone(), principal.did().to_owned()],
-                runtime.relationship_authority().as_ref(),
-            )
-            .await
-            .map_err(|error| {
-                use crate::chat_protocol::repository::relationship::RelationshipRepositoryError as R;
-                match error {
-                    R::Database(_) => ChatFailure::storage(endpoint),
-                    R::Unavailable | R::StaleOrMissingProjection => ChatFailure::unavailable(endpoint),
-                    R::InvalidAuthorityConfiguration(_) => ChatFailure::protocol(
-                        endpoint,
-                        ChatProtocolErrorCode::RelationshipPolicyUnavailable,
-                    ),
-                    R::InvalidProjection => ChatFailure::invariant(endpoint),
-                }
-            })?;
+            let prefetched = if current_status.as_deref() == Some("pending") {
+                crate::chat_protocol::repository::relationship::prefetch_block_projection(
+                    pool,
+                    crate::chat_protocol::relationship_policy::ProjectionOperationScope::DirectRequestAcceptance,
+                    &[creator.clone(), principal.did().to_owned()],
+                    runtime.relationship_authority().as_ref(),
+                )
+                .await
+            } else {
+                Ok(())
+            };
+            let retry_stale = prefetched.is_ok();
 
             let mut tx = pool
                 .begin()
@@ -769,6 +762,7 @@ async fn handle_inner(
                 signer,
                 runtime.i13_receipt_signer(),
                 runtime.relationship_authority().as_ref(),
+                prefetched,
                 now,
             )
             .await
@@ -781,7 +775,9 @@ async fn handle_inner(
                     accepted_bytes = Some(bytes);
                     break;
                 }
-                Err(acceptance::DirectAcceptanceError::PolicySourceUnavailable) if attempt == 0 => {
+                Err(acceptance::DirectAcceptanceError::PolicySourceUnavailable)
+                    if attempt == 0 && retry_stale =>
+                {
                     drop(tx);
                     continue;
                 }
@@ -884,12 +880,12 @@ async fn handle_inner(
             .map_err(|_| ChatFailure::invariant(endpoint))?,
         ));
     }
-    let mut admission =
-        Some(context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?);
+    let admission =
+        context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?;
     if let Some(output) = crate::federation::group_relay::try_relay_home_group_operation(
         pool,
-        admission.as_ref().expect("initial admission").subject(),
-        admission.as_ref().expect("initial admission").device_id(),
+        admission.subject(),
+        admission.device_id(),
         endpoint.nsid(),
         body,
     )
@@ -900,30 +896,13 @@ async fn handle_inner(
             serde_json::to_vec(&output).map_err(|_| ChatFailure::invariant(endpoint))?,
         ));
     }
-    for attempt in 0..2 {
-        let current_admission = match admission.take() {
-            Some(admitted) => admitted,
-            None => {
-                context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?
-            }
-        };
-        match execute_admitted_with_retry_signal(
-            pool,
-            current_admission,
-            runtime.relationship_authority().as_ref(),
-            runtime.i13_receipt_signer(),
-        )
-        .await
-        {
-            Ok(response) => return Ok(response),
-            Err(AcceptExecError::StaleProjection) if attempt == 0 => continue,
-            Err(AcceptExecError::StaleProjection) => {
-                return Err(ChatFailure::unavailable(endpoint))
-            }
-            Err(AcceptExecError::Failure(failure)) => return Err(failure),
-        }
-    }
-    Err(ChatFailure::unavailable(endpoint))
+    execute_admitted(
+        pool,
+        admission,
+        runtime.relationship_authority().as_ref(),
+        runtime.i13_receipt_signer(),
+    )
+    .await
 }
 
 enum AcceptExecError {
@@ -939,15 +918,35 @@ pub(crate) async fn execute_admitted<
     relationship_authority: &crate::chat_protocol::relationship_policy::RelationshipAuthority<T>,
     i13_signer: Option<&crate::federation::receipt::I13ReceiptSigner>,
 ) -> Result<Response, ChatFailure> {
-    match execute_admitted_with_retry_signal(pool, admission, relationship_authority, i13_signer)
+    let mut pending_admission = Some(admission);
+    for attempt in 0..2 {
+        let current_admission = if attempt == 0 {
+            pending_admission
+                .as_ref()
+                .expect("initial admission")
+                .clone_for_rolled_back_retry()
+        } else {
+            pending_admission
+                .take()
+                .expect("rolled-back retry preserves initial admission")
+        };
+        match execute_admitted_with_retry_signal(
+            pool,
+            current_admission,
+            relationship_authority,
+            i13_signer,
+        )
         .await
-    {
-        Ok(response) => Ok(response),
-        Err(AcceptExecError::StaleProjection) => {
-            Err(ChatFailure::unavailable(ChatEndpoint::AcceptConversation))
+        {
+            Ok(response) => return Ok(response),
+            Err(AcceptExecError::StaleProjection) if attempt == 0 => continue,
+            Err(AcceptExecError::StaleProjection) => {
+                return Err(ChatFailure::unavailable(ChatEndpoint::AcceptConversation))
+            }
+            Err(AcceptExecError::Failure(failure)) => return Err(failure),
         }
-        Err(AcceptExecError::Failure(failure)) => Err(failure),
     }
+    Err(ChatFailure::unavailable(ChatEndpoint::AcceptConversation))
 }
 
 async fn execute_admitted_with_retry_signal<
@@ -959,21 +958,23 @@ async fn execute_admitted_with_retry_signal<
     i13_signer: Option<&crate::federation::receipt::I13ReceiptSigner>,
 ) -> Result<Response, AcceptExecError> {
     let endpoint = ChatEndpoint::AcceptConversation;
-    if let Ok(conversation_id) = admission.conversation_id() {
-        crate::chat_protocol::repository::relationship::prefetch_conversation_acceptance_projection(
-            pool,
-            conversation_id,
-            admission.subject(),
-            relationship_authority,
-        )
-        .await
-        .map_err(|error| {
-            AcceptExecError::Failure(acceptance_failure(
-                endpoint,
-                AcceptanceFacadeError::Relationship(error),
-            ))
-        })?;
-    }
+    let completed_preflight =
+        crate::chat_protocol::repository::auth::preflight_completed_response(pool, &admission)
+            .await
+            .map_err(|e| AcceptExecError::Failure(context::auth_repository_failure(endpoint, e)))?
+            .is_some();
+    let prefetched = match admission.conversation_id() {
+        Ok(conversation_id) if !completed_preflight => {
+            crate::chat_protocol::repository::relationship::prefetch_conversation_acceptance_projection(
+                pool,
+                conversation_id,
+                admission.subject(),
+                relationship_authority,
+            )
+            .await
+        }
+        _ => Ok(()),
+    };
     let mut transaction = pool
         .begin()
         .await
@@ -990,6 +991,7 @@ async fn execute_admitted_with_retry_signal<
         &mut transaction,
         prepared,
         relationship_authority,
+        prefetched,
         i13_signer,
     )
     .await
@@ -1060,6 +1062,7 @@ fn acceptance_failure(endpoint: ChatEndpoint, error: AcceptanceFacadeError) -> C
             use crate::chat_protocol::repository::relationship::RelationshipRepositoryError as R;
             match error {
                 R::Database(_) => ChatFailure::storage(endpoint),
+                R::Blocked => ChatFailure::protocol(endpoint, C::BlockedRelationship),
                 // A relationship source that could not answer now decided nothing.
                 R::Unavailable | R::StaleOrMissingProjection => ChatFailure::unavailable(endpoint),
                 R::InvalidProjection | R::InvalidAuthorityConfiguration(_) => {

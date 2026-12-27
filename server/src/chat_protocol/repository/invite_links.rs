@@ -2783,12 +2783,14 @@ pub(crate) async fn query_list_invite_links(
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_redeem_invite_link<T: PublicTransport>(
     transaction: &mut Transaction<'_, Postgres>,
     prepared: PreparedSignedOperation,
     inline_key_package: Option<InlineKeyPackageInput>,
     sequencer_did: &str,
     requester_home_ds_did: Option<&str>,
+    min_block_projection_revision: i64,
     relationship_authority: &RelationshipAuthority<T>,
     i13_signer: Option<&I13ReceiptSigner>,
 ) -> Result<InviteLinkMutationOutcome, InviteLinkRepositoryError> {
@@ -2807,6 +2809,7 @@ pub(crate) async fn execute_redeem_invite_link<T: PublicTransport>(
                 inline_key_package,
                 sequencer_did,
                 requester_home_ds_did,
+                min_block_projection_revision,
                 relationship_authority,
                 i13_signer,
             )
@@ -2823,6 +2826,7 @@ async fn execute_first_redeem_invite_link<T: PublicTransport>(
     inline_key_package: Option<InlineKeyPackageInput>,
     sequencer_did: &str,
     requester_home_ds_did: Option<&str>,
+    min_block_projection_revision: i64,
     relationship_authority: &RelationshipAuthority<T>,
     i13_signer: Option<&I13ReceiptSigner>,
 ) -> Result<InviteLinkMutationOutcome, InviteLinkRepositoryError> {
@@ -3017,11 +3021,13 @@ async fn execute_first_redeem_invite_link<T: PublicTransport>(
         roster,
         *verified.request_digest(),
         read_set_digest,
+        min_block_projection_revision,
         relationship_authority,
     )
     .await
     .map_err(|err| match err {
         RelationshipRepositoryError::Database(db) => InviteLinkRepositoryError::Database(db),
+        RelationshipRepositoryError::Blocked => InviteLinkRepositoryError::BlockedRelationship,
         RelationshipRepositoryError::StaleOrMissingProjection => {
             InviteLinkRepositoryError::StaleRelationshipProjection
         }
@@ -3656,6 +3662,7 @@ pub(crate) async fn execute_resolve_join_request<T: PublicTransport>(
     transaction: &mut Transaction<'_, Postgres>,
     prepared: PreparedSignedOperation,
     sequencer_did: &str,
+    min_block_projection_revision: i64,
     relationship_authority: &RelationshipAuthority<T>,
     i13_signer: Option<&I13ReceiptSigner>,
 ) -> Result<InviteLinkMutationOutcome, InviteLinkRepositoryError> {
@@ -3672,6 +3679,7 @@ pub(crate) async fn execute_resolve_join_request<T: PublicTransport>(
                 authority,
                 reservation,
                 sequencer_did,
+                min_block_projection_revision,
                 relationship_authority,
                 i13_signer,
             )
@@ -3685,6 +3693,7 @@ async fn execute_first_resolve_join_request<T: PublicTransport>(
     authority: VerifiedChatDeviceRequest,
     reservation: OperationReservationGuard,
     sequencer_did: &str,
+    min_block_projection_revision: i64,
     relationship_authority: &RelationshipAuthority<T>,
     i13_signer: Option<&I13ReceiptSigner>,
 ) -> Result<InviteLinkMutationOutcome, InviteLinkRepositoryError> {
@@ -3989,12 +3998,16 @@ async fn execute_first_resolve_join_request<T: PublicTransport>(
                 roster,
                 *verified.request_digest(),
                 read_set_digest,
+                min_block_projection_revision,
                 relationship_authority,
             )
             .await
             .map_err(|err| match err {
                 RelationshipRepositoryError::Database(db) => {
                     InviteLinkRepositoryError::Database(db)
+                }
+                RelationshipRepositoryError::Blocked => {
+                    InviteLinkRepositoryError::BlockedRelationship
                 }
                 RelationshipRepositoryError::StaleOrMissingProjection => {
                     InviteLinkRepositoryError::StaleRelationshipProjection

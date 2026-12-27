@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.19
 
 # ---------- builder ----------
-FROM rust:1.97.1-bookworm AS builder
+FROM rust:1.97.1-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 AS builder
 
 WORKDIR /build
 
@@ -39,10 +39,12 @@ FROM builder AS federation-builder
 RUN cargo build --locked --release -p catbird-server --features test-support --bin federation_fixture --bin provision_recovery_journal --bin catbird-server
 
 # ---------- runtime-base ----------
-FROM debian:bookworm-slim AS runtime-base
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime-base
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates libssl3 libpq5 curl \
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates libssl3 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/target/release/catbird-server /usr/local/bin/catbird-server
@@ -62,6 +64,9 @@ CMD ["catbird-server"]
 FROM runtime-base AS federation-test
 
 USER root
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=federation-builder /build/target/release/catbird-server /usr/local/bin/catbird-server
 COPY --from=federation-builder /build/target/release/federation_fixture /usr/local/bin/federation_fixture
 COPY --from=federation-builder /build/target/release/provision_recovery_journal /usr/local/bin/provision_recovery_journal

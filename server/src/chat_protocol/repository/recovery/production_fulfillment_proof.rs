@@ -174,7 +174,7 @@ async fn prepare_request(
         .await
         .map_err(|error| format!("prepare Recovery prerequisite authority: {error:?}"))?;
     let input = authority
-        .into_plan_input(transaction, relationship_authority, trusted)
+        .into_plan_input(transaction, relationship_authority, trusted, Ok(None))
         .await
         .map_err(|error| {
             format!("load immutable Recovery reservation fallback prerequisite: {error:?}")
@@ -652,7 +652,7 @@ async fn prepare_fulfillment(
         }
     };
     let input = authority
-        .into_plan_input(transaction, relationship_authority, trusted)
+        .into_plan_input(transaction, relationship_authority, trusted, Ok(None))
         .await
         .map_err(|error| {
             format!("load immutable Recovery fulfillment relationship fallback: {error:?}")
@@ -1128,7 +1128,7 @@ pub(super) async fn run_signed_operation_age_fence(pool: &PgPool) -> Result<(), 
     let mut tx=pool.begin().await.map_err(|e|e.to_string())?;
     let prepared=crate::chat_protocol::repository::prelude::prepare_signed_operation(&mut tx,admission).await.map_err(|e|format!("fresh arbitration: {e:?}"))?;
     let signer=proof_i13_signer();
-    let accepted=execute_prepared_recovery(&mut tx,prepared,&proof.relationship_authority,Some(&signer)).await.map_err(|e|format!("fresh facade: {e:?}"))?;
+    let accepted=execute_prepared_recovery(&mut tx,prepared,&proof.relationship_authority,Some(&signer), Ok(None)).await.map_err(|e|format!("fresh facade: {e:?}"))?;
     if accepted.status()!=200 { return Err(format!("fresh status {}",accepted.status())); }
     let original=accepted.response_bytes().to_vec();
     tx.commit().await.map_err(|e|format!("commit accepted fulfillment: {e}"))?;
@@ -1136,7 +1136,7 @@ pub(super) async fn run_signed_operation_age_fence(pool: &PgPool) -> Result<(), 
     let admission=super::production_proof_fixture::admit_lifecycle(pool,&proof.fixture.fulfiller,FULFILLMENT_ENDPOINT,&envelope,&later).await?;
     let mut tx=pool.begin().await.map_err(|e|e.to_string())?;
     let prepared=crate::chat_protocol::repository::prelude::prepare_signed_operation(&mut tx,admission).await.map_err(|e|format!("old accepted arbitration: {e:?}"))?;
-    let replay=execute_prepared_recovery(&mut tx,prepared,&proof.relationship_authority,Some(&signer)).await.map_err(|e|format!("old accepted facade replay: {e:?}"))?;
+    let replay=execute_prepared_recovery(&mut tx,prepared,&proof.relationship_authority,Some(&signer), Err(RelationshipRepositoryError::Unavailable)).await.map_err(|e|format!("old accepted facade replay: {e:?}"))?;
     if replay.status()!=200 || replay.response_bytes()!=original { return Err("aged completed operation did not return exact original response bytes".into()); }
     tx.commit().await.map_err(|e|e.to_string())?;
     Ok(())

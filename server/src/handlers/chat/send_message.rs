@@ -479,38 +479,41 @@ async fn send(
         }
     }
 
-    let prefetch_conversation_id = admission.conversation_id().ok();
-    let prefetch_actor_did = admission.subject().to_owned();
     let mut pending_admission = Some(admission);
 
     for attempt in 0..2 {
-        if let Some(conversation_id) = prefetch_conversation_id {
+        let current_admission = if attempt == 0 {
+            pending_admission
+                .as_ref()
+                .expect("initial admission")
+                .clone_for_rolled_back_retry()
+        } else {
+            pending_admission
+                .take()
+                .expect("rolled-back retry preserves initial admission")
+        };
+        // A concurrent attempt may have completed while we rolled back.
+        // Only the locked admission below can authorize or replay a send.
+        let completed_preflight =
+            crate::chat_protocol::repository::auth::preflight_completed_operation_exists(
+                pool,
+                &current_admission,
+            )
+            .await
+            .map_err(|e| context::auth_repository_failure(ENDPOINT, e))?;
+        let prefetch_conversation_id = (!completed_preflight)
+            .then(|| current_admission.conversation_id().ok())
+            .flatten();
+        let traffic_prefetch = if let Some(conversation_id) = prefetch_conversation_id {
             crate::chat_protocol::repository::relationship::prefetch_conversation_traffic_projection(
                 pool,
                 conversation_id,
-                &prefetch_actor_did,
+                current_admission.subject(),
                 runtime.relationship_authority().as_ref(),
             )
             .await
-            .map_err(|error| {
-                use crate::chat_protocol::repository::relationship::RelationshipRepositoryError as R;
-                match error {
-                    R::Database(_) => ChatFailure::storage(ENDPOINT),
-                    R::Unavailable => ChatFailure::unavailable(ENDPOINT),
-                    R::InvalidProjection
-                    | R::InvalidAuthorityConfiguration(_)
-                    | R::StaleOrMissingProjection => ChatFailure::protocol(
-                        ENDPOINT,
-                        ChatProtocolErrorCode::RelationshipPolicyUnavailable,
-                    ),
-                }
-            })?;
-        }
-        let current_admission = match pending_admission.take() {
-            Some(adm) => adm,
-            None => {
-                context::admit_signed_operation_only(pool, runtime, ENDPOINT, headers, body).await?
-            }
+        } else {
+            Ok(None)
         };
         let mut tx = pool
             .begin()
@@ -587,6 +590,7 @@ async fn send(
                         &scope,
                         runtime.relationship_authority().as_ref(),
                         runtime.i13_receipt_signer(),
+                        traffic_prefetch,
                     )
                     .await
                     {

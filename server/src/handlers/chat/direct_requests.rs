@@ -643,7 +643,7 @@ async fn mutate(
                 None
             };
 
-            let authority_refusal = match authority_refusal {
+            let mut authority_refusal = match authority_refusal {
                 Some(refusal) => Some(refusal),
                 None if !has_existing_attempt => {
                     requests::preflight_recipient_chat_authority(
@@ -657,7 +657,8 @@ async fn mutate(
 
             let mut operation = Err(ChatFailure::unavailable(endpoint));
             for attempt in 0..2 {
-                if !has_existing_attempt {
+                let mut prefetch_failure = None;
+                if !has_existing_attempt && authority_refusal.is_none() {
                     if let Err(error) =
                         crate::chat_protocol::repository::relationship::prefetch_direct_request_preparation_projection(
                             pool,
@@ -668,16 +669,19 @@ async fn mutate(
                         .await
                     {
                         use crate::chat_protocol::repository::relationship::RelationshipRepositoryError as R;
-                        operation = Err(match error {
-                            R::Database(_) => ChatFailure::storage(endpoint),
+                        match error {
+                            R::Database(_) => {
+                                prefetch_failure = Some(ChatFailure::storage(endpoint));
+                            }
                             R::Unavailable | R::StaleOrMissingProjection => {
-                                unavailable(endpoint, &error)
+                                prefetch_failure = Some(unavailable(endpoint, &error));
                             }
-                            R::InvalidAuthorityConfiguration(_) | R::InvalidProjection => {
-                                failure(endpoint, DirectRequestStoreError::PolicyDenied)
+                            R::Blocked
+                            | R::InvalidAuthorityConfiguration(_)
+                            | R::InvalidProjection => {
+                                authority_refusal = Some(DirectRequestStoreError::PolicyDenied);
                             }
-                        });
-                        break;
+                        }
                     }
                 }
 
@@ -719,6 +723,11 @@ async fn mutate(
                     .await
                     .map_err(|_| ChatFailure::storage(endpoint))?;
                     if !existing {
+                        // The pair lock decides whether this is a new attempt.
+                        // An identical prepare may have completed during prefetch.
+                        if let Some(failure) = prefetch_failure {
+                            return Err(failure);
+                        }
                         if let Some((devices, authorized_keys)) = remote_bootstrap.as_ref() {
                             crate::federation::canonical_relay::stage_remote_recipient_devices(
                                 &mut tx,
