@@ -1310,7 +1310,7 @@ mod tests {
     async fn pinned_query_connects_only_to_validated_addresses() {
         crate::federation::open_federation_for_test();
         use axum::http::HeaderMap;
-        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+        use std::net::{Ipv4Addr, Ipv6Addr};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
@@ -1339,14 +1339,23 @@ mod tests {
             }),
         );
 
-        // Bind decoy to 127.0.0.1:<port>
-        let decoy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = decoy_listener.local_addr().unwrap().port();
-        let decoy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-
-        // Bind approved to [::1]:<same port>
-        let approved_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
-        let approved_listener = TcpListener::bind(approved_addr).await.unwrap();
+        // A free IPv4 port may already be occupied on IPv6. Keep both
+        // listeners on the same port and retry only that allocation race.
+        let mut retries = 16;
+        let (decoy_listener, approved_listener) = loop {
+            let decoy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let port = decoy.local_addr().unwrap().port();
+            match TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await {
+                Ok(approved) => break (decoy, approved),
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && retries > 0 => {
+                    retries -= 1;
+                }
+                Err(err) => panic!("cannot bind approved listener on [::1]:{port}: {err}"),
+            }
+        };
+        let decoy_addr = decoy_listener.local_addr().unwrap();
+        let approved_addr = approved_listener.local_addr().unwrap();
+        let port = decoy_addr.port();
 
         tokio::spawn(async move {
             axum::serve(approved_listener, approved_router)
@@ -1481,6 +1490,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_pinned_rpc_methods_and_push_reuse_cached_client() {
+        use super::super::resolver::pinned_client_pool_build_count;
         use axum::{
             routing::{get, post},
             Json, Router,
@@ -1522,13 +1532,14 @@ mod tests {
             .call_procedure_pinned(&proc_dest, "test.proc", "tok", &json!({}))
             .await
             .unwrap();
-        let after_first_proc = super::super::resolver::pinned_client_pool_build_count();
+        let after_first_proc = pinned_client_pool_build_count(&proc_dest.host);
+        assert_eq!(after_first_proc, 1);
         let _ = client
             .call_procedure_pinned(&proc_dest, "test.proc", "tok", &json!({}))
             .await
             .unwrap();
         assert_eq!(
-            super::super::resolver::pinned_client_pool_build_count(),
+            pinned_client_pool_build_count(&proc_dest.host),
             after_first_proc,
             "second call_procedure_pinned must reuse cached client without rebuilding"
         );
@@ -1544,14 +1555,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status1, 200);
-        let after_first_raw = super::super::resolver::pinned_client_pool_build_count();
+        let after_first_raw = pinned_client_pool_build_count(&raw_dest.host);
+        assert_eq!(after_first_raw, 1);
         let (status2, _) = client
             .call_procedure_pinned_raw(&raw_dest, "test.procRaw", "tok", &json!({}), 1024)
             .await
             .unwrap();
         assert_eq!(status2, 200);
         assert_eq!(
-            super::super::resolver::pinned_client_pool_build_count(),
+            pinned_client_pool_build_count(&raw_dest.host),
             after_first_raw,
             "second call_procedure_pinned_raw must reuse cached client without rebuilding"
         );
@@ -1567,13 +1579,14 @@ mod tests {
             .call_query_json_pinned(&query_dest, "test.query", "tok", &[])
             .await
             .unwrap();
-        let after_first_query = super::super::resolver::pinned_client_pool_build_count();
+        let after_first_query = pinned_client_pool_build_count(&query_dest.host);
+        assert_eq!(after_first_query, 1);
         let _ = client
             .call_query_json_pinned(&query_dest, "test.query", "tok", &[])
             .await
             .unwrap();
         assert_eq!(
-            super::super::resolver::pinned_client_pool_build_count(),
+            pinned_client_pool_build_count(&query_dest.host),
             after_first_query,
             "second call_query_json_pinned must reuse cached client without rebuilding"
         );
@@ -1588,7 +1601,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let after_first_push = super::super::resolver::pinned_client_pool_build_count();
+        let after_first_push = pinned_client_pool_build_count(&push_host);
+        assert_eq!(after_first_push, 1);
         let _ = super::super::resolver::get_or_build_pinned_client(
             &push_host,
             &[addr],
@@ -1598,7 +1612,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            super::super::resolver::pinned_client_pool_build_count(),
+            pinned_client_pool_build_count(&push_host),
             after_first_push,
             "second pinned push client lookup must reuse cached client without rebuilding"
         );

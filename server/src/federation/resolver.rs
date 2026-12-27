@@ -2920,6 +2920,8 @@ type PinnedClientKey = (String, Vec<SocketAddr>, Duration, Duration);
 
 pub(crate) struct PinnedClientCache {
     cache: moka::future::Cache<PinnedClientKey, reqwest::Client>,
+    #[cfg(test)]
+    builds_by_host: dashmap::DashMap<String, u64>,
     #[cfg(any(test, feature = "test-support"))]
     build_count: std::sync::atomic::AtomicU64,
 }
@@ -2934,6 +2936,8 @@ impl PinnedClientCache {
                 .build(),
             #[cfg(any(test, feature = "test-support"))]
             build_count: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            builds_by_host: dashmap::DashMap::new(),
         }
     }
 
@@ -2957,6 +2961,10 @@ impl PinnedClientCache {
                 #[cfg(any(test, feature = "test-support"))]
                 self.build_count
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                #[cfg(test)]
+                {
+                    *self.builds_by_host.entry(host_owned.clone()).or_default() += 1;
+                }
                 build_pinned_client(&host_owned, &addrs_owned, connect_timeout, request_timeout)
                     .map_err(|e| e.to_string())
             })
@@ -2990,9 +2998,14 @@ static PINNED_CLIENT_POOL: LazyLock<PinnedClientCache> = LazyLock::new(|| {
     )
 });
 
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) fn pinned_client_pool_build_count() -> u64 {
-    PINNED_CLIENT_POOL.build_count()
+// Concurrent tests use the shared pool. Count builds only for the unique
+// host assigned to each request fixture.
+#[cfg(test)]
+pub(crate) fn pinned_client_pool_build_count(host: &str) -> u64 {
+    PINNED_CLIENT_POOL
+        .builds_by_host
+        .get(host)
+        .map_or(0, |count| *count)
 }
 
 #[cfg(any(test, feature = "test-support"))]
