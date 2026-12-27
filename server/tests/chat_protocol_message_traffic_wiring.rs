@@ -5,9 +5,10 @@ const TYPING_HANDLER: &str = include_str!("../src/handlers/chat/publish_typing.r
 #[test]
 fn send_and_typing_consume_the_sealed_live_traffic_projection() {
     for required in [
-        "seal_traffic_fallback_scope",
+        "seal_minimal_traffic_fallback_scope",
         "load_fallback_traffic_projection",
-        "consume_locked_traffic_projection",
+        "consume_resealed_traffic_projection",
+        "block.under_lock(",
         "RelationshipConsumptionError::PolicyDenied",
         "MessageDeliveryError::BlockedRelationship",
         "RelationshipConsumptionError::InvalidWitness",
@@ -19,6 +20,23 @@ fn send_and_typing_consume_the_sealed_live_traffic_projection() {
         );
     }
 
+    assert_eq!(
+        DELIVERY
+            .matches("seal_minimal_traffic_fallback_scope(")
+            .count(),
+        2,
+        "the fallback scope must be sealed before loading and resealed before consumption"
+    );
+    for handler in [SEND_HANDLER, TYPING_HANDLER] {
+        let (before_lock, after_lock) = handler
+            .split_once(".begin()")
+            .expect("business transaction");
+        let prefetch = "prefetch_conversation_traffic_projection(";
+        assert!(
+            before_lock.contains(prefetch) && !after_lock.contains(prefetch),
+            "send and typing must both prefetch before entering the write transaction"
+        );
+    }
     assert_eq!(
         DELIVERY.matches("require_relationship_policy(tx,").count(),
         2,

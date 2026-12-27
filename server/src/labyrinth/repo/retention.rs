@@ -89,7 +89,8 @@ pub(crate) async fn has_pending_peer_erasure(
 /// or transport-only home, and erase the payload of every `sendMessage` receipt `did`
 /// completed here, purge
 /// push gateway bindings for `did`, and purge the account's epoch-head directory chain
-/// while retaining 7-day `partridge.operations` idempotency records. A DS that cannot sign
+/// while retaining the 7-day `partridge.operations` and `chat.account_deletion_receipts`
+/// idempotency records. A DS that cannot sign
 /// an owed entry or relay refuses the whole deletion (`SignerUnavailable`), as does a C33
 /// pair `c33_peers` did not resolve (`PeerHomeUnavailable`).
 pub async fn purge_account(
@@ -121,16 +122,22 @@ pub async fn purge_account_with_recovery(
         // Preserve idempotency after the response expires without retaining the erased
         // account identifier or a per-account history in the home ledger.
         let operation_digest = account_erasure_digest(did, &operation);
-        let claimed = sqlx::query(
+        // The chat claim outlives the Partridge schema. An older server that still runs
+        // beside this one writes only the Partridge claim, so both must be new.
+        for claim in [
             "INSERT INTO partridge.account_erasure_operations(operation_digest, cutoff)
              VALUES ($1,$2) ON CONFLICT DO NOTHING",
-        )
-        .bind(operation_digest.as_slice())
-        .bind(at)
-        .execute(&mut *tx)
-        .await?;
-        if claimed.rows_affected() == 0 {
-            return Ok(0);
+            "INSERT INTO chat.account_erasure_claims(operation_digest, cutoff)
+             VALUES ($1,$2) ON CONFLICT DO NOTHING",
+        ] {
+            let claimed = sqlx::query(claim)
+                .bind(operation_digest.as_slice())
+                .bind(at)
+                .execute(&mut *tx)
+                .await?;
+            if claimed.rows_affected() == 0 {
+                return Ok(0);
+            }
         }
         // Every nested fan-out, relay and prune notice inherits this transaction-local tag.
         // No unrelated request can share it, even on a reused pool connection.
@@ -776,9 +783,11 @@ fn account_deleted_entry_id(conversation_id: Uuid, did: &str, deleted_at: DateTi
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct GcCounts {
     pub operations: i64,
+    pub account_deletion_receipts: i64,
 }
 
-/// Expire `partridge.operations` older than [`OPERATION_RETENTION_DAYS`], up to `batch` rows.
+/// Expire `partridge.operations` and `chat.account_deletion_receipts` older than
+/// [`OPERATION_RETENTION_DAYS`], up to `batch` rows of each.
 pub async fn run_gc(pool: &DbPool, now: DateTime<Utc>, batch: i32) -> LabyrinthResult<GcCounts> {
     let mut tx = pool.begin().await?;
     let operations: i32 = sqlx::query_scalar("SELECT partridge.gc_operations($1, $2)")
@@ -786,9 +795,23 @@ pub async fn run_gc(pool: &DbPool, now: DateTime<Utc>, batch: i32) -> LabyrinthR
         .bind(batch)
         .fetch_one(&mut *tx)
         .await?;
+    let receipts = sqlx::query(
+        "DELETE FROM chat.account_deletion_receipts
+          WHERE ctid IN (
+            SELECT ctid FROM chat.account_deletion_receipts
+             WHERE created_at < $1
+             ORDER BY created_at
+             LIMIT $2
+             FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(now - Duration::days(OPERATION_RETENTION_DAYS))
+    .bind(i64::from(batch))
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(GcCounts {
         operations: i64::from(operations),
+        account_deletion_receipts: i64::try_from(receipts.rows_affected()).unwrap_or(i64::MAX),
     })
 }
 

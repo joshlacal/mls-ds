@@ -19,6 +19,7 @@ mod approve_device;
 mod context;
 mod conversation_state;
 mod create_conversation;
+mod delete_account_data;
 mod device_views;
 mod direct_requests;
 mod enroll_device;
@@ -51,7 +52,7 @@ pub use errors::ChatFailure;
 pub use expiry_worker::{run_chat_expiry_sweeper, ChatExpirySweepConfig};
 #[cfg(feature = "test-support")]
 pub use runtime::install_test_https_relationship_resolver;
-pub use runtime::ChatRuntime;
+pub use runtime::{ChatRuntime, WsCloseReason};
 pub use subscribe_events::{parse_query as parse_subscribe_events_query, SubscribeEventsQuery};
 
 pub(crate) use accept_conversation::execute_admitted as execute_federated_group_acceptance;
@@ -293,6 +294,7 @@ fn is_implemented(endpoint: ChatEndpoint) -> bool {
             | ChatEndpoint::ActivateReset
             | ChatEndpoint::ApproveDevice
             | ChatEndpoint::RevokeDevice
+            | ChatEndpoint::DeleteAccountData
             | ChatEndpoint::AcknowledgeWelcome
             | ChatEndpoint::RejectWelcome
             | ChatEndpoint::RequestLeafRecovery
@@ -390,6 +392,10 @@ where
         .route(
             &xrpc_path(ChatEndpoint::RevokeDevice),
             spost(revoke_device::handle),
+        )
+        .route(
+            &xrpc_path(ChatEndpoint::DeleteAccountData),
+            spost(delete_account_data::handle).layer(DefaultBodyLimit::max(65_536)),
         )
         .route(
             &xrpc_path(ChatEndpoint::ApproveDevice),

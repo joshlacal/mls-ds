@@ -15,7 +15,7 @@ Use the Rust package `catbird-server` (`server/`) to build the delivery service 
    cargo test --locked --package catbird-server --test chat_protocol_route_inventory
    ```
 
-   `chat_protocol_route_inventory` instantiates the Axum router and verifies all **44 authenticated `blue.catbird.chat.*` HTTP XRPC endpoints** (plus public `getInviteLinkPreview` and WebSocket `subscribeEvents`), their HTTP verbs and their individual responses with chat disabled. Check [the route reference](server/README.md#routes) for request body limits.
+   `chat_protocol_route_inventory` instantiates the Axum router and verifies all **45 authenticated `blue.catbird.chat.*` HTTP XRPC endpoints** (plus public `getInviteLinkPreview` and WebSocket `subscribeEvents`), their HTTP verbs and their individual responses with chat disabled. Check [the route reference](server/README.md#routes) for request body limits.
 
 ## Exercise a running service
 

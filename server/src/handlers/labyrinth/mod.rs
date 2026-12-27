@@ -5,7 +5,7 @@
 mod directory;
 mod params;
 mod recovery_shares;
-mod retention;
+pub(crate) mod retention;
 
 pub(crate) use directory::read_federated_directory;
 use std::sync::Arc;
