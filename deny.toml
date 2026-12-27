@@ -2,7 +2,7 @@
 # See https://embarkstudios.github.io/cargo-deny/
 # Single source of truth for dependency advisories, licenses, bans, and sources.
 # Reconciled from legacy .cargo/audit.toml (5 ignores) and mls-deploy.yml (28 inline ignores);
-# only verified active transitive advisories with no upstream fix path are retained below.
+# only verified active transitive advisories with no upstream fix path under pinned sibling commits are retained below.
 
 [advisories]
 version = 2
@@ -10,6 +10,8 @@ yanked = "warn"
 ignore = [
     # Tracked in docs/DECISIONS.md.
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 is pulled transitively by elliptic-curve 0.13 / p256 0.13 / jacquard 0.13; no fixed 0.5.x release exists." },
+    # Tracked in docs/DECISIONS.md.
+    { id = "RUSTSEC-2026-0502", reason = "sqlcipher-src 419.0.6 is pulled transitively only by e2e-tests via pinned CATBIRD_MLS_REV (rusqlite 0.41 / libsqlite3-sys 0.39.1 pins sqlcipher-src =419.0.6); removable once CATBIRD_MLS_REV is repinned to rusqlite 0.43 / sqlcipher-src 420.0.0." },
     # Tracked in docs/DECISIONS.md.
     { id = "RUSTSEC-2026-0543", reason = "chrono is marked unmaintained upstream; no fixed release exists." },
     # Tracked in docs/DECISIONS.md.
