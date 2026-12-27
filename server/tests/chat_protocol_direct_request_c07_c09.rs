@@ -679,5 +679,129 @@ mod repository {
 
             tx.rollback().await.unwrap();
         }
+
+        #[tokio::test]
+        async fn reserve_preparation_batches_multi_device_updates_and_rejects_duplicates() {
+            let pool = crate::common::direct_request_database::setup().await;
+            let mut tx = pool.begin().await.unwrap();
+            let now = Utc::now();
+            let actor_did = test_did("csevenbatchactor");
+            let recipient_did = test_did("csevenbatchrecip");
+
+            let actor =
+                seed_device(&mut tx, DeviceConfig::valid(&actor_did, "direct-request")).await;
+            let recip_dev1 = seed_device(
+                &mut tx,
+                DeviceConfig::valid(&recipient_did, "direct-request"),
+            )
+            .await;
+            let recip_dev2 = seed_device(
+                &mut tx,
+                DeviceConfig::valid(&recipient_did, "direct-request"),
+            )
+            .await;
+
+            // 1. Multi-device batch reservation reserves every package and inserts all selected rows.
+            let id_multi = make_identity(&actor, &recipient_did);
+            let lock_multi = lock_attempt(&mut tx, id_multi.clone()).await;
+            let selected_multi = vec![recip_dev1.clone(), recip_dev2.clone()];
+            reserve_preparation(
+                &mut tx,
+                &lock_multi,
+                &selected_multi,
+                b"multi-resp",
+                &[3; 32],
+                now,
+                None,
+            )
+            .await
+            .expect("batched multi-device reservation must succeed");
+
+            let reserved_count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM chat.key_packages \
+                  WHERE key_package_ref = ANY($1) AND status = 'reserved'",
+            )
+            .bind(vec![
+                recip_dev1.key_package_ref.clone(),
+                recip_dev2.key_package_ref.clone(),
+            ])
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            assert_eq!(reserved_count, 2);
+
+            let selected_rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
+                "SELECT owner_device_id, key_package_ref \
+                   FROM chat.direct_request_selected_devices \
+                  WHERE request_id = $1 \
+                  ORDER BY owner_device_id",
+            )
+            .bind(id_multi.request_id)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+            let mut expected_rows = vec![
+                (
+                    recip_dev1.owner_device_id,
+                    recip_dev1.key_package_ref.clone(),
+                ),
+                (
+                    recip_dev2.owner_device_id,
+                    recip_dev2.key_package_ref.clone(),
+                ),
+            ];
+            expected_rows.sort_by_key(|(dev, _)| *dev);
+            assert_eq!(selected_rows, expected_rows);
+
+            // 2. Duplicate key_package_ref in selected fails the exact row-count check with IncludedAuthorityChanged.
+            let dup_recipient_did = test_did("csevenbatchdup");
+            let recip_dup = seed_device(
+                &mut tx,
+                DeviceConfig::valid(&dup_recipient_did, "direct-request"),
+            )
+            .await;
+            let mut sp_dup = tx.begin().await.unwrap();
+            let id_dup = make_identity(&actor, &dup_recipient_did);
+            let lock_dup = lock_attempt(&mut sp_dup, id_dup).await;
+            let dup_err = reserve_preparation(
+                &mut sp_dup,
+                &lock_dup,
+                &[recip_dup.clone(), recip_dup.clone()],
+                b"dup-resp",
+                &[4; 32],
+                now,
+                None,
+            )
+            .await
+            .expect_err("duplicate key_package_ref must fail exact row-count check");
+            assert!(
+                matches!(dup_err, DirectRequestStoreError::IncludedAuthorityChanged),
+                "expected IncludedAuthorityChanged for duplicate key_package_ref, got {dup_err:?}"
+            );
+            sp_dup.rollback().await.unwrap();
+
+            // 3. Mixed available + already-reserved key_package_ref also fails with IncludedAuthorityChanged.
+            let mut sp_mixed = tx.begin().await.unwrap();
+            let id_mixed = make_identity(&actor, &dup_recipient_did);
+            let lock_mixed = lock_attempt(&mut sp_mixed, id_mixed).await;
+            let mixed_err = reserve_preparation(
+                &mut sp_mixed,
+                &lock_mixed,
+                &[recip_dup, recip_dev1],
+                b"mixed-resp",
+                &[5; 32],
+                now,
+                None,
+            )
+            .await
+            .expect_err("already-reserved key_package_ref must fail exact row-count check");
+            assert!(
+                matches!(mixed_err, DirectRequestStoreError::IncludedAuthorityChanged),
+                "expected IncludedAuthorityChanged for unavailable key_package_ref, got {mixed_err:?}"
+            );
+            sp_mixed.rollback().await.unwrap();
+
+            tx.rollback().await.unwrap();
+        }
     }
 }
