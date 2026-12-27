@@ -40,8 +40,10 @@ use crate::{
 // Lease duration scales with the number of bounded-concurrency dispatch waves
 // so multi-device wakes stay leased until settlement finishes.
 const LEASE_SECONDS: i64 = 15;
-const WAKE_CLAIM_BATCH_SIZE: i64 = 32;
 const WAKE_CONCURRENCY: usize = 8;
+// Each row must be polled before its initial lease expires. Claim the next
+// wave only after the current one has finished dispatching.
+const WAKE_CLAIM_BATCH_SIZE: i64 = WAKE_CONCURRENCY as i64;
 const DEVICE_DISPATCH_CONCURRENCY: usize = 8;
 /// A wake still undelivered a day after its row was created is moot and the
 /// row ends `failed`: the wake's own lifetime, not a retry budget. Within it a
@@ -180,7 +182,7 @@ async fn drain_queue(
 ) -> (WakeRun, Vec<String>) {
     let mut total = WakeRun::default();
     let mut errors = Vec::new();
-    let batch_size = batch_size.max(1);
+    let batch_size = batch_size.clamp(1, WAKE_CLAIM_BATCH_SIZE);
     loop {
         match run_batch(pool, client, authority, worker, queue, None, batch_size).await {
             Ok((batch_run, batch_errors)) => {
@@ -238,6 +240,7 @@ async fn run_batch(
     Ok((total, errors))
 }
 
+#[cfg(feature = "test-support")]
 async fn run_once(
     pool: &PgPool,
     client: &PushGatewayClient,
@@ -511,7 +514,11 @@ async fn claim_batch(
     target: Option<Uuid>,
     limit: i64,
 ) -> Result<Vec<ClaimedWake>, sqlx::Error> {
-    let limit = if target.is_some() { 1 } else { limit.max(1) };
+    let limit = if target.is_some() {
+        1
+    } else {
+        limit.clamp(1, WAKE_CLAIM_BATCH_SIZE)
+    };
     let claimable = match queue {
         Queue::Publication => {
             "SELECT work.outbox_id AS id FROM chat.outbox work \
@@ -1027,6 +1034,13 @@ mod tests {
         }
 
         async fn gateway(statuses: &[u16]) -> Gateway {
+            gateway_with_first_wave_barrier(statuses, None).await
+        }
+
+        async fn gateway_with_first_wave_barrier(
+            statuses: &[u16],
+            barrier: Option<Arc<tokio::sync::Barrier>>,
+        ) -> Gateway {
             let wakes = Arc::new(Mutex::new(Vec::new()));
             let queued = Arc::new(Mutex::new(
                 statuses.iter().copied().collect::<VecDeque<_>>(),
@@ -1037,13 +1051,22 @@ mod tests {
                 post(move |headers: HeaderMap, body: Bytes| {
                     let recorded = recorded.clone();
                     let queued = queued.clone();
+                    let barrier = barrier.clone();
                     async move {
                         let auth = headers
                             .get("authorization")
                             .and_then(|value| value.to_str().ok())
                             .unwrap_or_default()
                             .to_owned();
-                        recorded.lock().unwrap().push((auth, body.to_vec()));
+                        let arrival = {
+                            let mut wakes = recorded.lock().unwrap();
+                            wakes.push((auth, body.to_vec()));
+                            wakes.len()
+                        };
+                        if let Some(gate) = barrier.filter(|_| arrival <= WAKE_CONCURRENCY) {
+                            gate.wait().await;
+                            gate.wait().await;
+                        }
                         let status = queued.lock().unwrap().pop_front().unwrap_or(202);
                         axum::http::StatusCode::from_u16(status).unwrap()
                     }
@@ -1637,6 +1660,70 @@ mod tests {
                 })
             );
             assert_eq!(gateway.wakes.lock().unwrap().len(), wakes.len());
+            pool.close().await;
+        }
+
+        #[tokio::test]
+        async fn slow_first_wave_leaves_later_wakes_unleased_until_dispatch() {
+            let (_database, pool) = database().await;
+            let barrier = Arc::new(tokio::sync::Barrier::new(WAKE_CONCURRENCY + 1));
+            let gateway = gateway_with_first_wave_barrier(&[], Some(barrier.clone())).await;
+            let fixture = pending(&pool).await;
+            register(&pool, &fixture, &gateway.url, true).await;
+            let runtime = wake_runtime();
+            let (client, authority) = test_parts(&runtime).unwrap();
+            let total = WAKE_CONCURRENCY + 1;
+            let mut deliveries = Vec::with_capacity(total);
+            for _ in 0..total {
+                let delivery = deliver_to_transport_home(
+                    &pool,
+                    &fixture,
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    "pending",
+                    b"queued transport wake",
+                )
+                .await
+                .unwrap();
+                deliveries.push(delivery);
+            }
+
+            // Pause the first eight responses until we inspect the ninth row.
+            // Observe the actual lease state instead of sleeping until timeout.
+            let observe = async {
+                tokio::time::timeout(PUSH_ATTEMPT_TIMEOUT, barrier.wait())
+                    .await
+                    .expect("the first dispatch wave should reach the gateway");
+                let pending: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM chat.direct_request_transport_wakes \
+                     WHERE status='pending' AND lease_owner IS NULL AND lease_expires_at IS NULL",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                barrier.wait().await;
+                pending
+            };
+            let drain = drain_queue(
+                &pool,
+                client,
+                authority,
+                Uuid::new_v4(),
+                Queue::Transport,
+                32,
+            );
+            let (pending, (run, errors)) = tokio::join!(observe, drain);
+            assert_eq!(pending, 1, "the next wave must not be leased early");
+            assert!(errors.is_empty(), "unexpected wake errors: {errors:?}");
+            assert_eq!(run.claimed, total);
+            assert_eq!(run.woken, total);
+            assert_eq!(gateway.wakes.lock().unwrap().len(), total);
+            for id in deliveries {
+                assert_eq!(
+                    queue_state(&pool, TRANSPORT_STATE, id).await,
+                    ("delivered".into(), 0)
+                );
+            }
             pool.close().await;
         }
 
