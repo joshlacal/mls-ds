@@ -526,6 +526,8 @@ async fn a_group_mirror_serves_its_stored_deletion_evidence_to_every_member_devi
 }
 
 const DELETE_ACCOUNT_DATA: &str = "blue.catbird.partridge.deleteAccountData";
+/// The name that replaces [`DELETE_ACCOUNT_DATA`]. Both run the same deletion.
+const CHAT_DELETE_ACCOUNT_DATA: &str = "blue.catbird.chat.deleteAccountData";
 
 /// A service-auth token `device`'s DID signs for `nsid`, issued at `iat` and
 /// valid for `lifetime` seconds.
@@ -552,6 +554,7 @@ fn service_token(device: &http::Device, nsid: &str, iat: i64, lifetime: i64) -> 
 /// One signed `deleteAccountData`: the device's `labyrinthWriteBody` and signature,
 /// plus optional base64url key and revocation proofs. Each request carries a fresh service-auth token.
 struct SignedDeletion {
+    endpoint: &'static str,
     write_body: Vec<u8>,
     signature: Vec<u8>,
     signed_at: DateTime<Utc>,
@@ -577,6 +580,25 @@ impl SignedDeletion {
         key_proof: Option<String>,
         revocation_proof: Option<String>,
     ) -> Self {
+        Self::new_for(
+            DELETE_ACCOUNT_DATA,
+            device,
+            chat_key,
+            operation_id,
+            key_proof,
+            revocation_proof,
+        )
+    }
+
+    /// A deletion signed for, and sent to, `endpoint`.
+    fn new_for(
+        endpoint: &'static str,
+        device: &http::Device,
+        chat_key: &ed25519_dalek::SigningKey,
+        operation_id: [u8; 16],
+        key_proof: Option<String>,
+        revocation_proof: Option<String>,
+    ) -> Self {
         use chrono::SubsecRound as _;
         use ed25519_dalek::Signer as _;
         use sha2::{Digest as _, Sha256};
@@ -584,7 +606,7 @@ impl SignedDeletion {
         let write_body = serde_json::to_vec(&json!({
             "operationId": hex::encode(operation_id),
             "actorDeviceId": device.device_id.to_string(),
-            "endpointNsid": DELETE_ACCOUNT_DATA,
+            "endpointNsid": endpoint,
             "payloadSha256": hex::encode(Sha256::digest(b"{}")),
             "signedAt": signed_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         }))
@@ -594,6 +616,7 @@ impl SignedDeletion {
             .to_bytes()
             .to_vec();
         Self {
+            endpoint,
             write_body,
             signature,
             signed_at,
@@ -606,7 +629,7 @@ impl SignedDeletion {
     fn request(&self, device: &http::Device) -> axum::http::Request<axum::body::Body> {
         self.request_with(&service_token(
             device,
-            DELETE_ACCOUNT_DATA,
+            self.endpoint,
             Utc::now().timestamp(),
             60,
         ))
@@ -614,7 +637,7 @@ impl SignedDeletion {
 
     fn request_with(&self, token: &str) -> axum::http::Request<axum::body::Body> {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-        let mut request = axum::http::Request::post(format!("/xrpc/{DELETE_ACCOUNT_DATA}"))
+        let mut request = axum::http::Request::post(format!("/xrpc/{}", self.endpoint))
             .header("content-type", "application/json")
             .header("authorization", format!("Bearer {token}"))
             .header(
@@ -635,7 +658,7 @@ impl SignedDeletion {
     }
 }
 
-/// The real Labyrinth router over `s`'s database, with the sequencer's receipt signer.
+/// The real Labyrinth and chat routers over `s`'s database, with the sequencer's receipt signer.
 async fn labyrinth(s: &Sequencer) -> Router {
     let resolver = std::sync::Arc::new(catbird_server::federation::DsResolver::new(
         s.pool.clone(),
@@ -657,12 +680,12 @@ async fn labyrinth_with_resolver(
         move |runtime| runtime.with_resolver(resolver),
     )
     .await;
-    catbird_server::handlers::labyrinth::labyrinth_router::<http::TestState>().with_state(
-        http::TestState {
+    catbird_server::handlers::labyrinth::labyrinth_router::<http::TestState>()
+        .merge(catbird_server::handlers::chat::chat_router::<http::TestState>())
+        .with_state(http::TestState {
             pool: s.pool.clone(),
             runtime,
-        },
-    )
+        })
 }
 
 fn signed_device_record_car(
@@ -760,6 +783,15 @@ async fn deletion_rows(pool: &sqlx::PgPool, cid: Uuid) -> i64 {
 
 #[tokio::test]
 async fn a_signed_deletion_carries_the_devices_exact_write_and_key_proof_and_replays_once() {
+    assert_deletion_carries_exact_evidence_and_replays_once(DELETE_ACCOUNT_DATA).await;
+}
+
+#[tokio::test]
+async fn a_chat_named_deletion_carries_the_devices_exact_write_and_replays_once() {
+    assert_deletion_carries_exact_evidence_and_replays_once(CHAT_DELETE_ACCOUNT_DATA).await;
+}
+
+async fn assert_deletion_carries_exact_evidence_and_replays_once(endpoint: &'static str) {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     let _env = ENV_LOCK.lock().await;
     let s = sequencer().await;
@@ -778,14 +810,22 @@ async fn a_signed_deletion_carries_the_devices_exact_write_and_key_proof_and_rep
         "not base64url!".to_owned(),
         URL_SAFE_NO_PAD.encode(vec![0_u8; 16_385]),
     ] {
-        let refused = SignedDeletion::new(&sender, &chat_key, [0xB0; 16], Some(bad.clone()));
+        let refused = SignedDeletion::new_for(
+            endpoint,
+            &sender,
+            &chat_key,
+            [0xB0; 16],
+            Some(bad.clone()),
+            None,
+        );
         let (status, body) = http::send(lab.clone(), refused.request(&sender)).await;
         assert_eq!(
             (status, body["error"].as_str()),
             (StatusCode::BAD_REQUEST, Some("InvalidRequest")),
             "{body}"
         );
-        let refused_rev = SignedDeletion::new_with_proofs(
+        let refused_rev = SignedDeletion::new_for(
+            endpoint,
             &sender,
             &chat_key,
             [0xB1; 16],
@@ -802,7 +842,8 @@ async fn a_signed_deletion_carries_the_devices_exact_write_and_key_proof_and_rep
     }
 
     let op_id = [0xDA; 16];
-    let mut signed = SignedDeletion::new_with_proofs(
+    let mut signed = SignedDeletion::new_for(
+        endpoint,
         &sender,
         &chat_key,
         op_id,
@@ -867,6 +908,15 @@ async fn a_signed_deletion_carries_the_devices_exact_write_and_key_proof_and_rep
 
 #[tokio::test]
 async fn hosted_deletion_keeps_the_pds_when_peer_jobs_are_pending_failed_or_gone() {
+    assert_hosted_deletion_waits_for_peers(DELETE_ACCOUNT_DATA).await;
+}
+
+#[tokio::test]
+async fn hosted_chat_named_deletion_keeps_the_pds_until_peers_are_done() {
+    assert_hosted_deletion_waits_for_peers(CHAT_DELETE_ACCOUNT_DATA).await;
+}
+
+async fn assert_hosted_deletion_waits_for_peers(endpoint: &'static str) {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use p256::pkcs8::{EncodePrivateKey, LineEnding};
 
@@ -879,11 +929,13 @@ async fn hosted_deletion_keeps_the_pds_when_peer_jobs_are_pending_failed_or_gone
     let sender = device(&f.sender_did, f.sender_device_id).await;
     let key = ed25519_dalek::SigningKey::from_bytes(&f.sender_ed25519_seed);
     let op = [0x38; 16];
-    let mut signed = SignedDeletion::new(
+    let mut signed = SignedDeletion::new_for(
+        endpoint,
         &sender,
         &key,
         op,
         Some(URL_SAFE_NO_PAD.encode(signed_device_record_car(&sender, &key))),
+        None,
     );
     let revocation = signed_device_revocation_car(
         &sender,
@@ -969,6 +1021,113 @@ async fn hosted_deletion_keeps_the_pds_when_peer_jobs_are_pending_failed_or_gone
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(reply["error"], "PeerErasureUnverified", "{reply}");
     assert_eq!(deletion_rows(&s.pool, f.conversation_id).await, 1);
+}
+
+/// A request counts only for the name it signs and its token carries, an `operationId`
+/// spent under one name is spent under both, and a finished deletion never runs again,
+/// even after its stored answer expired.
+#[tokio::test]
+async fn the_two_deletion_names_never_stand_in_for_each_other() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let _env = ENV_LOCK.lock().await;
+    let s = sequencer().await;
+    let fixture = seed_clean_slate_application_fixture(&s.pool, false, SELF_DID, Some([0x45; 32]))
+        .await
+        .unwrap();
+    let cid = fixture.conversation_id;
+    let app = labyrinth(&s).await;
+    let sender = device(&fixture.sender_did, fixture.sender_device_id).await;
+    let chat_key = ed25519_dalek::SigningKey::from_bytes(&fixture.sender_ed25519_seed);
+    let key_proof = URL_SAFE_NO_PAD.encode(signed_device_record_car(&sender, &chat_key));
+    let op = [0x5C; 16];
+    let signed_for = |endpoint| {
+        let mut signed = SignedDeletion::new_for(
+            endpoint,
+            &sender,
+            &chat_key,
+            op,
+            Some(key_proof.clone()),
+            None,
+        );
+        signed.revocation_proof = Some(URL_SAFE_NO_PAD.encode(signed_device_revocation_car(
+            &sender,
+            &sender.device_id.to_string(),
+            &chat_key,
+            &format!("deleteAccountData:{}", hex::encode(op)),
+            signed.signed_at,
+        )));
+        signed
+    };
+    let minted_for = |endpoint| service_token(&sender, endpoint, Utc::now().timestamp(), 60);
+
+    for (called, other) in [
+        (CHAT_DELETE_ACCOUNT_DATA, DELETE_ACCOUNT_DATA),
+        (DELETE_ACCOUNT_DATA, CHAT_DELETE_ACCOUNT_DATA),
+    ] {
+        // The signature names the other endpoint.
+        let mut foreign_signature = signed_for(other);
+        foreign_signature.endpoint = called;
+        let request = foreign_signature.request_with(&minted_for(called));
+        let (status, body) = http::send(app.clone(), request).await;
+        assert!(status.is_client_error(), "{called}: {status} {body}");
+        // The service token names the other endpoint.
+        let request = signed_for(called).request_with(&minted_for(other));
+        let (status, body) = http::send(app.clone(), request).await;
+        assert!(status.is_client_error(), "{called}: {status} {body}");
+        assert_eq!(deletion_rows(&s.pool, cid).await, 0);
+    }
+
+    let chat_named = signed_for(CHAT_DELETE_ACCOUNT_DATA);
+    let (status, body) = http::send(app.clone(), chat_named.request(&sender)).await;
+    assert_eq!((status, &body), (StatusCode::OK, &json!({})));
+    assert_eq!(deletion_rows(&s.pool, cid).await, 1);
+    let records = || async {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (SELECT count(*) FROM chat.account_deletion_receipts WHERE owner_did = $1),
+                    (SELECT count(*) FROM partridge.operations WHERE owner_did = $1)",
+        )
+        .bind(&sender.did)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(
+        records().await,
+        (1, 0),
+        "the chat name keeps its own records"
+    );
+
+    let request = signed_for(DELETE_ACCOUNT_DATA).request(&sender);
+    let (status, body) = http::send(app.clone(), request).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::CONFLICT, Some("IdempotencyConflict")),
+        "{body}"
+    );
+
+    // The stored answer lasts 7 days.
+    let run_gc = catbird_server::labyrinth::repo::retention::run_gc;
+    let now = now(&s.pool).await;
+    run_gc(&s.pool, now + chrono::Duration::days(6), 500)
+        .await
+        .unwrap();
+    assert_eq!(records().await, (1, 0));
+    let swept = run_gc(&s.pool, now + chrono::Duration::days(8), 500)
+        .await
+        .unwrap();
+    assert!(swept.account_deletion_receipts >= 1, "{swept:?}");
+    assert_eq!(records().await, (0, 0));
+
+    // Without it, the claim still stops the same operation under either name.
+    for endpoint in [DELETE_ACCOUNT_DATA, CHAT_DELETE_ACCOUNT_DATA] {
+        let request = signed_for(endpoint).request(&sender);
+        let (status, body) = http::send(app.clone(), request).await;
+        assert_eq!((status, &body), (StatusCode::OK, &json!({})), "{endpoint}");
+        assert_eq!(deletion_rows(&s.pool, cid).await, 1, "{endpoint}");
+        run_gc(&s.pool, now + chrono::Duration::days(8), 500)
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1355,6 +1514,7 @@ async fn service_auth_admits_a_pre_minted_token_after_the_pds_repo_is_deleted() 
         "{body}"
     );
     let signed = SignedDeletion {
+        endpoint: DELETE_ACCOUNT_DATA,
         write_body: without_proof.write_body,
         signature: without_proof.signature,
         signed_at: without_proof.signed_at,

@@ -1958,7 +1958,7 @@ pub(crate) async fn verify_account_deletion_service_principal(
     pool: &crate::storage::DbPool,
     endpoint_nsid: &str,
 ) -> Result<VerifiedServicePrincipal, AuthError> {
-    if endpoint_nsid != "blue.catbird.partridge.deleteAccountData" {
+    if !crate::federation::receipt::is_delete_account_data_nsid(endpoint_nsid) {
         return Err(AuthError::InvalidToken(
             "deletion retry admission used for another endpoint".into(),
         ));
@@ -1976,7 +1976,7 @@ pub(crate) async fn bind_account_deletion_service_nonce(
 ) -> Result<(), AuthError> {
     use sha2::{Digest as _, Sha256};
 
-    if principal.endpoint_nsid != "blue.catbird.partridge.deleteAccountData" {
+    if !crate::federation::receipt::is_delete_account_data_nsid(&principal.endpoint_nsid) {
         return Err(AuthError::InvalidToken(
             "deletion retry binding used for another endpoint".into(),
         ));

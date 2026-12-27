@@ -25,7 +25,7 @@ cargo run --locked --bin catbird-server
 |---|---|---|
 | `/health`, `/health/live`, `/health/ready` | always | Liveness and readiness probes |
 | `/metrics` | `ENABLE_METRICS` is truthy | `METRICS_TOKEN`, if set, is a required bearer token |
-| `blue.catbird.chat.*` | always | **44 authenticated HTTP XRPC endpoints** (matching `blue.catbird.chat.authFull`), plus public `getInviteLinkPreview` and WebSocket `subscribeEvents` (46 routes total). The [route inventory](tests/chat_protocol_route_inventory.rs) records each endpoint’s response with chat disabled. |
+| `blue.catbird.chat.*` | always | **45 authenticated HTTP XRPC endpoints** (matching `blue.catbird.chat.authFull`), plus public `getInviteLinkPreview` and WebSocket `subscribeEvents` (47 routes total). The [route inventory](tests/chat_protocol_route_inventory.rs) records each endpoint’s response with chat disabled. |
 | `blue.catbird.mlsDS.*` | always | S2S federation transport, group invite-link / join-request relays, and peer administration |
 | `blue.catbird.partridge.*` | `PARTRIDGE_ENABLED` or `LABYRINTH_ENABLED` is truthy | [Six procedures and seven queries](src/handlers/labyrinth/mod.rs) for epoch heads, the device directory, account cleanup and recovery shares |
 | `com.atproto.space.*`, `com.atproto.memberspace.*`, `com.atproto.managedspace.*` | [Space host configuration](src/space_host/mod.rs) loads a service DID and a P-256 PKCS#8 key from `SPACE_HOST_SIGNING_KEY_PEM` or, if absent, `SIGNING_KEY_PEM` | [Built-in Space host](src/space_host/handlers.rs), separate from the two client relay procedures |
@@ -52,7 +52,7 @@ A signer-enabled server rejects an application send without `archiveCommitment` 
 | POST (64 KiB) | `revokeInviteLink`, `resolveJoinRequest`, `withdrawJoinRequest`, `prepareDirectRequest`, `cancelDirectRequestPreparation`, `registerPushGateway`, `relaySpaceCredential`, `relaySpaceRead`, `acknowledgeEntries` |
 | POST (4 MiB) | `approveDevice`, `requestReset`, `activateReset`, `revokeDevice`, `acknowledgeWelcome`, `rejectWelcome`, `requestLeafRecovery`, `cancelLeafRecovery`, `requestLeave`, `cancelLeave`, `closeConversation`, `publishTyping`, `acceptConversation`, `getSubscriptionTicket` |
 
-The 12 authenticated GET queries + 32 POST procedures = **44 authenticated HTTP XRPC endpoints** (matching `blue.catbird.chat.authFull` and `nest`'s `CHAT_ENDPOINTS` allowlist), pinned alongside `getInviteLinkPreview` and `subscribeEvents` by `chat_protocol_route_inventory`. Pre-clean-slate `blue.catbird.mlsChat.*` and `blue.catbird.mls.*` routes return `404`.
+The 12 authenticated GET queries + 33 POST procedures = **45 authenticated HTTP XRPC endpoints** (matching `blue.catbird.chat.authFull`; `nest`'s `CHAT_ENDPOINTS` allowlist does not carry `deleteAccountData` yet), pinned alongside `getInviteLinkPreview` and `subscribeEvents` by `chat_protocol_route_inventory`. Pre-clean-slate `blue.catbird.mlsChat.*` and `blue.catbird.mls.*` routes return `404`.
 
 Workstream C (`#109`) adds per-generation 1:1 Pair coordinator pinning (`20261215000001`), dedicated `activateReset` rate-limit enforcement, admin-signed `generation + 1` sequencer migration via optional immutable `newSequencerDid` on `requestReset` / `activateReset` (`P2-5a`, `20261215000002`), and `P2-6` control-seq continuity markers across generation transitions. Workstream D (`#110`) admits bounded `0xFF02` (`partridge_epoch_floor`) `LeafNode` extensions on device enrollment, KeyPackage replenishment, and transitions.
 
