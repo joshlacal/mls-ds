@@ -1022,15 +1022,45 @@ fn map_failure(error: MessageDeliveryError) -> ChatFailure {
             ChatFailure::protocol(ENDPOINT, C::IdempotencyConflict)
         }
         MessageDeliveryError::StaleSend => ChatFailure::protocol(ENDPOINT, C::StaleSend),
-        MessageDeliveryError::RateLimited | MessageDeliveryError::Invariant => {
-            ChatFailure::invariant(ENDPOINT)
+        MessageDeliveryError::RateLimited => {
+            ChatFailure::rate_limited(ENDPOINT, std::num::NonZeroU64::MIN)
         }
+        MessageDeliveryError::Invariant => ChatFailure::invariant(ENDPOINT),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn map_failure_maps_rate_limited_to_429_with_retry_after() {
+        use axum::http::{header, StatusCode};
+
+        let failure = map_failure(MessageDeliveryError::RateLimited);
+        assert_eq!(failure.code(), Some(ChatProtocolErrorCode::RateLimited));
+        let response = failure.into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                .and_then(|v| v.to_str().ok()),
+            Some("Retry-After")
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"], "RateLimited");
+    }
 
     #[test]
     fn map_failure_maps_conversation_not_accepted() {

@@ -189,7 +189,7 @@ async fn enroll(
     transaction
         .commit()
         .await
-        .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+        .map_err(|error| context::device_limit_or_storage_failure(ENDPOINT, error))?;
     if let Some(wake) = device_added_wake {
         runtime.spawn_post_commit_local_push(pool, wake);
     }

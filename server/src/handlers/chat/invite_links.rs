@@ -257,10 +257,9 @@ async fn handle_get_preview(
 
     let client_ip = recovery_client_ip(headers, peer);
     if let Err(retry_after) = runtime.check_preview_rate_limit(&client_ip) {
-        return Err(ChatFailure::protocol_with_retry(
+        return Err(ChatFailure::rate_limited(
             ENDPOINT,
-            ChatProtocolErrorCode::RateLimited,
-            Some(retry_after),
+            std::num::NonZeroU64::new(retry_after.max(1)).unwrap_or(std::num::NonZeroU64::MIN),
         ));
     }
 
