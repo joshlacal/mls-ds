@@ -1370,8 +1370,10 @@ mod tests {
 
         let test_url = format!("http://peer.example:{port}/xrpc/{TEST_METHOD}");
 
-        // Hostile control client resolves peer.example to decoy_addr on the same port
+        // The control must reach the decoy directly even while the proxy
+        // regression tests change ALL_PROXY in this process.
         let hostile_dns_client = Client::builder()
+            .no_proxy()
             .resolve_to_addrs("peer.example", &[decoy_addr])
             .build()
             .unwrap();
