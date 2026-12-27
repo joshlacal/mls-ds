@@ -257,10 +257,9 @@ async fn handle_get_preview(
 
     let client_ip = recovery_client_ip(headers, peer);
     if let Err(retry_after) = runtime.check_preview_rate_limit(&client_ip) {
-        return Err(ChatFailure::protocol_with_retry(
+        return Err(ChatFailure::rate_limited(
             ENDPOINT,
-            ChatProtocolErrorCode::RateLimited,
-            Some(retry_after),
+            std::num::NonZeroU64::new(retry_after.max(1)).unwrap_or(std::num::NonZeroU64::MIN),
         ));
     }
 
@@ -1042,6 +1041,19 @@ pub(crate) async fn execute_federated_list_join_requests(
 // Shared local sequencing compositor + post-commit fanout / push / S2S events
 // ============================================================================
 
+enum InviteLinkExecError {
+    StaleProjection,
+    Failure(ChatFailure),
+}
+
+/// Bounded attempts for invite-link mutations whose lock-free block prefetch
+/// went stale because a concurrent joiner mutated `chat.participants` before
+/// this transaction acquired `lock_active_group_head`. A simultaneous K-way
+/// burst of open redemptions commits K sequential roster additions, so the
+/// last contender can observe up to `K - 1` stale-projection rollbacks before
+/// converging on the current roster.
+const MAX_INVITE_STALE_PROJECTION_ATTEMPTS: usize = 8;
+
 async fn execute_admitted_invite_link(
     pool: &DbPool,
     runtime: &ChatRuntime,
@@ -1051,19 +1063,176 @@ async fn execute_admitted_invite_link(
     inline_key_package: Option<InlineKeyPackageInput>,
     requester_home_ds_did: Option<&str>,
 ) -> Result<Response, ChatFailure> {
+    let mut pending_admission = Some(admission);
+    for attempt in 0..MAX_INVITE_STALE_PROJECTION_ATTEMPTS {
+        let has_more_attempts = attempt + 1 < MAX_INVITE_STALE_PROJECTION_ATTEMPTS;
+        let current_admission = if has_more_attempts {
+            pending_admission
+                .as_ref()
+                .expect("initial admission")
+                .clone_for_rolled_back_retry()
+        } else {
+            pending_admission
+                .take()
+                .expect("rolled-back retry preserves initial admission")
+        };
+        match execute_admitted_invite_link_with_retry_signal(
+            pool,
+            runtime,
+            endpoint,
+            current_admission,
+            encrypted_preview.clone(),
+            inline_key_package.clone(),
+            requester_home_ds_did,
+        )
+        .await
+        {
+            Ok(response) => return Ok(response),
+            Err(InviteLinkExecError::StaleProjection) if has_more_attempts => continue,
+            Err(InviteLinkExecError::StaleProjection) => {
+                return Err(ChatFailure::unavailable(endpoint));
+            }
+            Err(InviteLinkExecError::Failure(failure)) => return Err(failure),
+        }
+    }
+    Err(ChatFailure::unavailable(endpoint))
+}
+
+fn invite_prefetch_failure(
+    error: crate::chat_protocol::repository::relationship::RelationshipRepositoryError,
+) -> InviteLinkRepositoryError {
+    use crate::chat_protocol::repository::relationship::RelationshipRepositoryError as R;
+    match error {
+        R::Database(error) => InviteLinkRepositoryError::Database(error),
+        R::Blocked => InviteLinkRepositoryError::BlockedRelationship,
+        R::InvalidProjection
+        | R::Unavailable
+        | R::StaleOrMissingProjection
+        | R::InvalidAuthorityConfiguration(_) => {
+            InviteLinkRepositoryError::RelationshipPolicyUnavailable
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_admitted_invite_link_with_retry_signal(
+    pool: &DbPool,
+    runtime: &ChatRuntime,
+    endpoint: ChatEndpoint,
+    admission: SignedOperationAdmission,
+    encrypted_preview: Option<Vec<u8>>,
+    inline_key_package: Option<InlineKeyPackageInput>,
+    requester_home_ds_did: Option<&str>,
+) -> Result<Response, InviteLinkExecError> {
     let self_did = runtime_self_did(runtime);
+    let completed_preflight = matches!(
+        endpoint,
+        ChatEndpoint::RedeemInviteLink | ChatEndpoint::ResolveJoinRequest
+    )
+        && crate::chat_protocol::repository::auth::preflight_completed_response(pool, &admission)
+            .await
+            .map_err(|e| {
+                InviteLinkExecError::Failure(context::auth_repository_failure(endpoint, e))
+            })?
+            .is_some();
+
+    let mut min_block_projection_revision = i64::MAX;
+    if !completed_preflight {
+        match endpoint {
+            ChatEndpoint::RedeemInviteLink => {
+                if let Ok(conversation_id) = admission.conversation_id() {
+                    let already_active: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM chat.participants \
+                          WHERE conversation_id = $1 AND user_did = $2 \
+                            AND current_membership AND status = 'active')",
+                    )
+                    .bind(conversation_id)
+                    .bind(admission.subject())
+                    .fetch_one(pool)
+                    .await
+                    .map_err(|_| InviteLinkExecError::Failure(ChatFailure::storage(endpoint)))?;
+                    if !already_active {
+                        let extra = [admission.subject().to_owned()];
+                        let fresh_rev =
+                            crate::chat_protocol::repository::relationship::prefetch_fresh_conversation_block_projection(
+                                pool,
+                                conversation_id,
+                                &extra,
+                                crate::chat_protocol::relationship_policy::ProjectionOperationScope::RecoveryReservation,
+                                runtime.relationship_authority().as_ref(),
+                            )
+                            .await
+                            .map_err(|error| {
+                                InviteLinkExecError::Failure(invite_link_failure(
+                                    endpoint,
+                                    invite_prefetch_failure(error),
+                                ))
+                            })?;
+                        if let Some(rev) = fresh_rev {
+                            min_block_projection_revision = rev;
+                        }
+                    }
+                }
+            }
+            ChatEndpoint::ResolveJoinRequest
+                if admission.mutation_kind()
+                    == crate::chat_protocol::transcript::SignedMutationKind::JoinRequestApprove =>
+            {
+                if let (Ok(conversation_id), Ok(join_request_id)) =
+                    (admission.conversation_id(), admission.join_request_id())
+                {
+                    let requester_did: Option<String> = sqlx::query_scalar(
+                        "SELECT requester_did FROM chat.chat_join_requests \
+                          WHERE join_request_id = $1 AND conversation_id = $2 AND status = 'pending'",
+                    )
+                    .bind(join_request_id)
+                    .bind(conversation_id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(|_| InviteLinkExecError::Failure(ChatFailure::storage(endpoint)))?;
+                    if let Some(requester_did) = requester_did {
+                        let fresh_rev =
+                            crate::chat_protocol::repository::relationship::prefetch_fresh_conversation_block_projection(
+                                pool,
+                                conversation_id,
+                                &[requester_did],
+                                crate::chat_protocol::relationship_policy::ProjectionOperationScope::RecoveryReservation,
+                                runtime.relationship_authority().as_ref(),
+                            )
+                            .await
+                            .map_err(|error| {
+                                InviteLinkExecError::Failure(invite_link_failure(
+                                    endpoint,
+                                    invite_prefetch_failure(error),
+                                ))
+                            })?;
+                        if let Some(rev) = fresh_rev {
+                            min_block_projection_revision = rev;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     let mut tx = pool
         .begin()
         .await
-        .map_err(|_| ChatFailure::storage(endpoint))?;
+        .map_err(|_| InviteLinkExecError::Failure(ChatFailure::storage(endpoint)))?;
     let prepared = prelude::prepare_signed_operation(&mut tx, admission)
         .await
-        .map_err(|e| context::operation_prelude_failure(endpoint, e))?;
+        .map_err(|e| {
+            InviteLinkExecError::Failure(context::operation_prelude_failure(endpoint, e))
+        })?;
 
     let outcome: InviteLinkMutationOutcome = match endpoint {
         ChatEndpoint::CreateInviteLink => {
             let preview = encrypted_preview.ok_or_else(|| {
-                ChatFailure::protocol(endpoint, ChatProtocolErrorCode::InvalidPreview)
+                InviteLinkExecError::Failure(ChatFailure::protocol(
+                    endpoint,
+                    ChatProtocolErrorCode::InvalidPreview,
+                ))
             })?;
             invite_links::execute_create_invite_link(
                 &mut tx,
@@ -1073,7 +1242,7 @@ async fn execute_admitted_invite_link(
                 runtime.i13_receipt_signer(),
             )
             .await
-            .map_err(|e| invite_link_failure(endpoint, e))?
+            .map_err(|e| InviteLinkExecError::Failure(invite_link_failure(endpoint, e)))?
         }
         ChatEndpoint::RevokeInviteLink => invite_links::execute_revoke_invite_link(
             &mut tx,
@@ -1082,42 +1251,70 @@ async fn execute_admitted_invite_link(
             runtime.i13_receipt_signer(),
         )
         .await
-        .map_err(|e| invite_link_failure(endpoint, e))?,
-        ChatEndpoint::RedeemInviteLink => invite_links::execute_redeem_invite_link(
+        .map_err(|e| InviteLinkExecError::Failure(invite_link_failure(endpoint, e)))?,
+        ChatEndpoint::RedeemInviteLink => match invite_links::execute_redeem_invite_link(
             &mut tx,
             prepared,
             inline_key_package,
             &self_did,
             requester_home_ds_did,
+            min_block_projection_revision,
             runtime.relationship_authority().as_ref(),
             runtime.i13_receipt_signer(),
         )
         .await
-        .map_err(|e| invite_link_failure(endpoint, e))?,
-        ChatEndpoint::ResolveJoinRequest => invite_links::execute_resolve_join_request(
+        {
+            Ok(outcome) => outcome,
+            Err(InviteLinkRepositoryError::StaleRelationshipProjection) => {
+                drop(tx);
+                return Err(InviteLinkExecError::StaleProjection);
+            }
+            Err(e) => {
+                return Err(InviteLinkExecError::Failure(invite_link_failure(
+                    endpoint, e,
+                )))
+            }
+        },
+        ChatEndpoint::ResolveJoinRequest => match invite_links::execute_resolve_join_request(
             &mut tx,
             prepared,
             &self_did,
+            min_block_projection_revision,
             runtime.relationship_authority().as_ref(),
             runtime.i13_receipt_signer(),
         )
         .await
-        .map_err(|e| invite_link_failure(endpoint, e))?,
+        {
+            Ok(outcome) => outcome,
+            Err(InviteLinkRepositoryError::StaleRelationshipProjection) => {
+                drop(tx);
+                return Err(InviteLinkExecError::StaleProjection);
+            }
+            Err(e) => {
+                return Err(InviteLinkExecError::Failure(invite_link_failure(
+                    endpoint, e,
+                )))
+            }
+        },
         ChatEndpoint::WithdrawJoinRequest => {
             invite_links::execute_withdraw_join_request(&mut tx, prepared, &self_did)
                 .await
-                .map_err(|e| invite_link_failure(endpoint, e))?
+                .map_err(|e| InviteLinkExecError::Failure(invite_link_failure(endpoint, e)))?
         }
-        _ => return Err(ChatFailure::invariant(endpoint)),
+        _ => {
+            return Err(InviteLinkExecError::Failure(ChatFailure::invariant(
+                endpoint,
+            )))
+        }
     };
 
     let response_value: Value = serde_json::from_slice(&outcome.response_bytes)
-        .map_err(|_| ChatFailure::invariant(endpoint))?;
+        .map_err(|_| InviteLinkExecError::Failure(ChatFailure::invariant(endpoint)))?;
 
     let group_fanout = if !outcome.is_replay && response_value.get("entry").is_some() {
         crate::federation::group_fanout::prepare_group_entry_fanout(&mut tx, &response_value)
             .await
-            .map_err(|_| ChatFailure::storage(endpoint))?
+            .map_err(|_| InviteLinkExecError::Failure(ChatFailure::storage(endpoint)))?
     } else {
         None
     };
@@ -1142,7 +1339,7 @@ async fn execute_admitted_invite_link(
                 .bind(conversation_id)
                 .fetch_optional(&mut *tx)
                 .await
-                .map_err(|_| ChatFailure::storage(endpoint))?
+                .map_err(|_| InviteLinkExecError::Failure(ChatFailure::storage(endpoint)))?
                 .unwrap_or(0);
                 prepare_group_join_fulfillment_wake(
                     &mut tx,
@@ -1153,7 +1350,7 @@ async fn execute_admitted_invite_link(
                     exclude_did,
                 )
                 .await
-                .map_err(|_| ChatFailure::storage(endpoint))?
+                .map_err(|_| InviteLinkExecError::Failure(ChatFailure::storage(endpoint)))?
             }
             Some(InviteLinkPushWake::GroupJoinRequestPending {
                 conversation_id,
@@ -1173,7 +1370,7 @@ async fn execute_admitted_invite_link(
                 .bind(conversation_id)
                 .fetch_optional(&mut *tx)
                 .await
-                .map_err(|_| ChatFailure::storage(endpoint))?
+                .map_err(|_| InviteLinkExecError::Failure(ChatFailure::storage(endpoint)))?
                 .unwrap_or(0);
                 prepare_group_join_request_pending_wake(
                     &mut tx,
@@ -1183,7 +1380,7 @@ async fn execute_admitted_invite_link(
                     epoch,
                 )
                 .await
-                .map_err(|_| ChatFailure::storage(endpoint))?
+                .map_err(|_| InviteLinkExecError::Failure(ChatFailure::storage(endpoint)))?
             }
             None => None,
         }
@@ -1209,7 +1406,7 @@ async fn execute_admitted_invite_link(
             crate::sim_hooks::current_utc(),
         )
         .await
-        .map_err(|_| ChatFailure::storage(endpoint))?;
+        .map_err(|_| InviteLinkExecError::Failure(ChatFailure::storage(endpoint)))?;
     }
     tx.commit().await.map_err(|err| {
         tracing::error!(
@@ -1217,7 +1414,7 @@ async fn execute_admitted_invite_link(
             ?err,
             "invite-link transaction commit failed"
         );
-        ChatFailure::storage(endpoint)
+        InviteLinkExecError::Failure(ChatFailure::storage(endpoint))
     })?;
 
     if let Some(fanout) = group_fanout {
@@ -1239,6 +1436,7 @@ async fn execute_admitted_invite_link(
 
     runtime.notify_events();
     context::canonical_json_response(endpoint, outcome.status, outcome.response_bytes)
+        .map_err(InviteLinkExecError::Failure)
 }
 
 pub(super) fn dispatch_join_request_events(
@@ -1324,6 +1522,7 @@ fn invite_link_failure(endpoint: ChatEndpoint, error: InviteLinkRepositoryError)
         E::RelationshipPolicyUnavailable => {
             ChatFailure::protocol(endpoint, C::RelationshipPolicyUnavailable)
         }
+        E::StaleRelationshipProjection => ChatFailure::unavailable(endpoint),
         E::JoinRequestNotFound => ChatFailure::protocol(endpoint, C::JoinRequestNotFound),
         E::JoinRequestAlreadyPending => {
             ChatFailure::protocol(endpoint, C::JoinRequestAlreadyPending)
@@ -1456,5 +1655,104 @@ fn parse_query_bool(raw: &str) -> Option<bool> {
         "true" => Some(true),
         "false" => Some(false),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine as _;
+    use serde_json::json;
+
+    use crate::chat_protocol::transcript::{decode_canonical_signed_mutation, SignedMutationKind};
+
+    #[test]
+    fn malformed_invite_evidence_is_not_an_observed_block() {
+        use super::{invite_prefetch_failure, InviteLinkRepositoryError as E};
+        use crate::chat_protocol::repository::relationship::RelationshipRepositoryError as R;
+
+        assert!(matches!(
+            invite_prefetch_failure(R::InvalidProjection),
+            E::RelationshipPolicyUnavailable
+        ));
+        assert!(matches!(
+            invite_prefetch_failure(R::Blocked),
+            E::BlockedRelationship
+        ));
+        assert!(matches!(
+            invite_prefetch_failure(R::Database(sqlx::Error::PoolTimedOut)),
+            E::Database(_)
+        ));
+    }
+
+    #[test]
+    fn join_request_resolution_extracts_exact_join_request_id_and_preserves_on_retry_clone() {
+        let target_jr_id = "00000000-0000-4000-8000-000000000025";
+        let approve_wrapper = json!({
+            "body": {
+                "$type": "blue.catbird.chat.defs#joinRequestApproveBody",
+                "signatureDomain": "CATBIRD-CHAT-JOIN-REQUEST-APPROVE\u{0000}",
+                "conversationId": "11111111-1111-4111-9111-111111111111",
+                "joinRequestId": target_jr_id,
+                "joinRequestDigest": "CowYXHAO+kDJdcrmVDkDZFeoyBKMVKU2BjDpaRhcM0E=",
+                "decision": "approve",
+                "transitionId": "00000000-0000-4000-8000-00000000002a",
+                "idempotencyKey": "00000000-0000-4000-8000-00000000002b",
+                "actorDid": "did:plc:alicefixtureaaaaaaaaaaaa",
+                "actorDeviceId": "70707070-7070-4070-b070-707070707070",
+                "keyId": "KQLZhgER2qO_IONmgFTzed9UBVZAelmChZDKQ-_gagQ",
+                "authGeneration": 1,
+                "signedAt": "2026-07-22T14:05:09.123Z",
+                "prior": {
+                    "conversationId": "11111111-1111-4111-9111-111111111111",
+                    "generation": 1,
+                    "stateVersion": 2,
+                    "groupId": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=",
+                    "epoch": 1,
+                    "groupContextHash": "IyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyM=",
+                    "confirmationTag": "JCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQ=",
+                    "lifecycle": "active"
+                },
+                "next": {
+                    "conversationId": "11111111-1111-4111-9111-111111111111",
+                    "generation": 1,
+                    "stateVersion": 3,
+                    "groupId": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=",
+                    "epoch": 1,
+                    "groupContextHash": "IyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyM=",
+                    "confirmationTag": "JCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQ=",
+                    "lifecycle": "active"
+                }
+            },
+            "signature": base64::engine::general_purpose::STANDARD.encode([0u8; 64])
+        });
+        let approve_bytes = serde_json::to_vec(&approve_wrapper).unwrap();
+        let approve = decode_canonical_signed_mutation(&approve_bytes).unwrap();
+        assert_eq!(approve.kind(), SignedMutationKind::JoinRequestApprove);
+        assert_eq!(approve.join_request_id().unwrap().as_str(), target_jr_id);
+        let cloned = approve.clone_for_rolled_back_retry();
+        assert_eq!(cloned.join_request_id().unwrap().as_str(), target_jr_id);
+        assert_eq!(cloned.request_digest(), approve.request_digest());
+
+        let reject_wrapper = json!({
+            "body": {
+                "$type": "blue.catbird.chat.defs#joinRequestRejectBody",
+                "signatureDomain": "CATBIRD-CHAT-JOIN-REQUEST-REJECT\u{0000}",
+                "conversationId": "11111111-1111-4111-9111-111111111111",
+                "joinRequestId": target_jr_id,
+                "decision": "reject",
+                "transitionId": "00000000-0000-4000-8000-00000000002c",
+                "idempotencyKey": "00000000-0000-4000-8000-00000000002d",
+                "actorDid": "did:plc:alicefixtureaaaaaaaaaaaa",
+                "actorDeviceId": "70707070-7070-4070-b070-707070707070",
+                "keyId": "KQLZhgER2qO_IONmgFTzed9UBVZAelmChZDKQ-_gagQ",
+                "authGeneration": 1,
+                "signedAt": "2026-07-22T14:05:09.123Z"
+            },
+            "signature": base64::engine::general_purpose::STANDARD.encode([0u8; 64])
+        });
+        let reject_bytes = serde_json::to_vec(&reject_wrapper).unwrap();
+        let reject = decode_canonical_signed_mutation(&reject_bytes).unwrap();
+        assert_eq!(reject.kind(), SignedMutationKind::JoinRequestReject);
+        assert_eq!(reject.join_request_id().unwrap().as_str(), target_jr_id);
     }
 }
