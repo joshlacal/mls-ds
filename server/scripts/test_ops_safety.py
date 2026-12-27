@@ -506,8 +506,9 @@ class SiblingBuildInputTests(unittest.TestCase):
                 builds.append((compose.relative_to(REPO), set(re.findall(r"^ +([\w-]+): \S+$", block[2], re.M))))
         for block in re.finditer(r"^( *)build-contexts: \|\n((?:\1 +\S.*\n)+)", self.workflow, re.M):
             builds.append((WORKFLOW.name, set(re.findall(r"^ +([\w-]+)=\S+$", block[2], re.M))))
-        # The root compose's shared build anchor, the two e2e homes, the CI image.
-        self.assertEqual(len(builds), 4, builds)
+        # The root compose's shared build anchor, the two e2e homes, the
+        # federation-test CI pre-build, and the release CI image.
+        self.assertEqual(len(builds), 5, builds)
         for name, supplied in builds:
             self.assertEqual(supplied, contexts, name)
 
