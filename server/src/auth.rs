@@ -648,6 +648,18 @@ impl AuthMiddleware {
         token: &str,
         expected_aud: Option<&str>,
     ) -> Result<AtProtoClaims, AuthError> {
+        self.verify_jwt_for_audience_with_key_resolver(token, expected_aud, None)
+            .await
+    }
+
+    /// Verify JWT token with an explicit expected audience and an optional local DID document
+    /// resolver hook (used by `SpaceHostRuntime` for its own authority key and test overrides).
+    pub(crate) async fn verify_jwt_for_audience_with_key_resolver(
+        &self,
+        token: &str,
+        expected_aud: Option<&str>,
+        key_resolver: Option<&(dyn Fn(&str) -> Option<DidDocument> + Sync)>,
+    ) -> Result<AtProtoClaims, AuthError> {
         let parts: Vec<&str> = token.split('.').collect();
         if parts.len() != 3 {
             return Err(AuthError::InvalidToken("Invalid JWT format".into()));
@@ -723,7 +735,12 @@ impl AuthMiddleware {
             // ES256: P-256 ECDSA (JOSE signature R||S)
             "ES256" => {
                 use p256::ecdsa::{signature::Verifier, Signature};
-                let cached = self.resolve_cached_did(issuer_did).await?;
+                let cached = if let Some(doc) = key_resolver.and_then(|resolve| resolve(issuer_did))
+                {
+                    CachedDidDoc::new(doc, crate::sim_hooks::current_utc())
+                } else {
+                    self.resolve_cached_did(issuer_did).await?
+                };
                 let did_doc = cached.doc.as_ref();
                 let is_default_atproto_kid = header.kid.as_deref().is_none_or(|kid| {
                     kid == "#atproto" || kid.strip_prefix(issuer_did) == Some("#atproto")
@@ -766,7 +783,12 @@ impl AuthMiddleware {
             // ES256K: secp256k1 ECDSA (R||S)
             "ES256K" => {
                 use k256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
-                let cached = self.resolve_cached_did(issuer_did).await?;
+                let cached = if let Some(doc) = key_resolver.and_then(|resolve| resolve(issuer_did))
+                {
+                    CachedDidDoc::new(doc, crate::sim_hooks::current_utc())
+                } else {
+                    self.resolve_cached_did(issuer_did).await?
+                };
                 let did_doc = cached.doc.as_ref();
                 let is_default_atproto_kid = header.kid.as_deref().is_none_or(|kid| {
                     kid == "#atproto" || kid.strip_prefix(issuer_did) == Some("#atproto")
@@ -2026,7 +2048,37 @@ pub(crate) async fn verify_mls_service_principal(
     pool: &crate::storage::DbPool,
     endpoint_nsid: &str,
 ) -> Result<VerifiedServicePrincipal, AuthError> {
-    verify_mls_service_principal_inner(headers, pool, endpoint_nsid, true).await
+    let expected_service_ref = expected_mls_service_ref();
+    verify_mls_service_principal_inner(
+        headers,
+        pool,
+        endpoint_nsid,
+        true,
+        &expected_service_ref,
+        None,
+    )
+    .await
+}
+
+/// Verify a service-auth JWT against an explicit expected audience (such as a
+/// `SpaceHostRuntime::authority_did` service reference) with an optional local
+/// DID document resolver hook for self-authority keys and test overrides.
+pub(crate) async fn verify_service_principal_with_audience(
+    headers: &axum::http::HeaderMap,
+    pool: &crate::storage::DbPool,
+    endpoint_nsid: &str,
+    expected_service_ref: &str,
+    key_resolver: Option<&(dyn Fn(&str) -> Option<DidDocument> + Sync)>,
+) -> Result<VerifiedServicePrincipal, AuthError> {
+    verify_mls_service_principal_inner(
+        headers,
+        pool,
+        endpoint_nsid,
+        true,
+        expected_service_ref,
+        key_resolver,
+    )
+    .await
 }
 
 /// Authenticate a deletion without consuming its service nonce yet. The
@@ -2041,7 +2093,16 @@ pub(crate) async fn verify_account_deletion_service_principal(
             "deletion retry admission used for another endpoint".into(),
         ));
     }
-    verify_mls_service_principal_inner(headers, pool, endpoint_nsid, false).await
+    let expected_service_ref = expected_mls_service_ref();
+    verify_mls_service_principal_inner(
+        headers,
+        pool,
+        endpoint_nsid,
+        false,
+        &expected_service_ref,
+        None,
+    )
+    .await
 }
 
 /// Reserve a short-lived service nonce for this exact authenticated deletion.
@@ -2099,6 +2160,8 @@ async fn verify_mls_service_principal_inner(
     pool: &crate::storage::DbPool,
     endpoint_nsid: &str,
     consume_nonce: bool,
+    expected_service_ref: &str,
+    key_resolver: Option<&(dyn Fn(&str) -> Option<DidDocument> + Sync)>,
 ) -> Result<VerifiedServicePrincipal, AuthError> {
     let authorization = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -2107,13 +2170,12 @@ async fn verify_mls_service_principal_inner(
     let token = authorization
         .strip_prefix("Bearer ")
         .ok_or(AuthError::InvalidAuthFormat)?;
-    let expected_service_ref = expected_mls_service_ref();
     let claims = shared_auth_middleware_ref()
-        .verify_jwt_for_audience(token, Some(&expected_service_ref))
+        .verify_jwt_for_audience_with_key_resolver(token, Some(expected_service_ref), key_resolver)
         .await?;
     let now = crate::sim_hooks::current_utc().timestamp();
     let (issuer, iat) =
-        validate_mls_service_claims_with_aud(&claims, endpoint_nsid, &expected_service_ref, now)?;
+        validate_mls_service_claims_with_aud(&claims, endpoint_nsid, expected_service_ref, now)?;
     if consume_nonce {
         enforce_standard_with_replay_store(&claims, endpoint_nsid, pool).await?;
     }

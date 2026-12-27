@@ -132,6 +132,14 @@ pub(crate) struct SimCachedDidEntry {
     fetched_at: DateTime<Utc>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone)]
+struct TestDidOverride {
+    verifying_key: SpaceVerifyingKey,
+    p256_key: P256VerifyingKey,
+    endpoint_url: String,
+}
+
 pub struct SpaceHostRuntime {
     pool: DbPool,
     config: SpaceHostConfig,
@@ -140,7 +148,7 @@ pub struct SpaceHostRuntime {
     did_cache: RwLock<HashMap<String, CachedDidEntry>>,
     client_key_cache: RwLock<HashMap<String, (SpaceVerifyingKey, Instant)>>,
     #[cfg(any(test, feature = "test-support"))]
-    test_did_overrides: RwLock<HashMap<String, (SpaceVerifyingKey, String)>>,
+    test_did_overrides: RwLock<HashMap<String, TestDidOverride>>,
     #[cfg(any(test, feature = "test-support"))]
     test_client_keys: RwLock<HashMap<String, SpaceVerifyingKey>>,
 }
@@ -202,12 +210,42 @@ impl SpaceHostRuntime {
         if let Ok(mut guard) = self.test_did_overrides.write() {
             guard.insert(
                 canonical,
-                (
-                    p256_verification_key(verifying_key),
-                    endpoint_url.trim_end_matches('/').to_string(),
-                ),
+                TestDidOverride {
+                    verifying_key: p256_verification_key(verifying_key),
+                    p256_key: *verifying_key,
+                    endpoint_url: endpoint_url.trim_end_matches('/').to_string(),
+                },
             );
         }
+    }
+
+    /// Resolve locally known `#atproto` verification keys (the SpaceHost's own
+    /// authority key and any test DID overrides) into a minimal `DidDocument`
+    /// for the central service-auth verifier. Returns `None` for all other
+    /// DIDs so `AuthMiddleware` handles resolution and bounded caching.
+    pub(crate) fn local_service_auth_did_document(
+        &self,
+        did: &str,
+    ) -> Option<crate::auth::DidDocument> {
+        let bare_did = crate::identity::canonical_did(did);
+        if bare_did == self.config.authority_did {
+            return Some(p256_did_document(
+                bare_did,
+                self.config.signing_key.verifying_key(),
+            ));
+        }
+
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(entry) = self
+            .test_did_overrides
+            .read()
+            .ok()
+            .and_then(|m| m.get(bare_did).cloned())
+        {
+            return Some(p256_did_document(bare_did, &entry.p256_key));
+        }
+
+        None
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -365,13 +403,13 @@ impl SpaceHostRuntime {
         }
 
         #[cfg(any(test, feature = "test-support"))]
-        if let Some((vk, ep)) = self
+        if let Some(entry) = self
             .test_did_overrides
             .read()
             .ok()
             .and_then(|m| m.get(&bare_did).cloned())
         {
-            return Ok((vk, ep, true));
+            return Ok((entry.verifying_key, entry.endpoint_url, true));
         }
 
         let sim_clock = crate::sim_hooks::active_scoped_clock()
@@ -676,6 +714,20 @@ pub(crate) fn p256_verification_key(key: &P256VerifyingKey) -> SpaceVerifyingKey
     let public_key = PublicKey::from_sec1(ATProtoKeyCurve::P256, encoded.as_bytes())
         .expect("validated P-256 point");
     SpaceVerifyingKey::from_public_key(&public_key)
+}
+
+fn p256_did_document(did: &str, key: &P256VerifyingKey) -> crate::auth::DidDocument {
+    crate::auth::DidDocument {
+        id: did.to_string(),
+        verification_method: vec![crate::auth::VerificationMethod {
+            id: "#atproto".to_string(),
+            key_type: "Multikey".to_string(),
+            controller: did.to_string(),
+            public_key_multibase: Some(crate::identity::did_doc::encode_p256_multikey(key)),
+            public_key_jwk: None,
+        }],
+        service: None,
+    }
 }
 
 fn extract_atproto_verifying_key(
