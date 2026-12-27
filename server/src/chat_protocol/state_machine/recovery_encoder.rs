@@ -268,9 +268,7 @@ pub(crate) fn plan_leaf_recovery_fulfillment_inner(
         status: WelcomeStatus::Pending,
         terminal: None,
     });
-    state
-        .welcomes
-        .sort_by_key(|left| left.welcome_id);
+    state.welcomes.sort_by_key(|left| left.welcome_id);
     sort_intervals(&mut state.intervals);
     validate_state(&state)?;
     effects.complete(Some(prior), &state);

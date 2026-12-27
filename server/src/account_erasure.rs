@@ -58,12 +58,12 @@ const ACCOUNT_DELETED_ENTRY_KIND: &str = "blue.catbird.chat.defs#accountDeletedE
 /// `labyrinthWriteBody` wire payload.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct WriteBodyWire {
-    pub(crate) operation_id: String,
-    pub(crate) actor_device_id: String,
-    pub(crate) endpoint_nsid: String,
-    pub(crate) payload_sha256: String,
-    pub(crate) signed_at: String,
+pub struct WriteBodyWire {
+    pub operation_id: String,
+    pub actor_device_id: String,
+    pub endpoint_nsid: String,
+    pub payload_sha256: String,
+    pub signed_at: String,
 }
 
 /// Wire error type shared between core account-erasure routes and compat-server Partridge routes.
@@ -256,7 +256,11 @@ pub(crate) fn write_headers(headers: &HeaderMap) -> ErasureResult<(String, Strin
 }
 
 fn hex_array<const N: usize>(field: &str, value: &str) -> ErasureResult<[u8; N]> {
-    if value.len() != N * 2 || !value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if value.len() != N * 2
+        || !value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err(ErasureError::invalid(format!(
             "{field} must be {} lowercase hex characters",
             N * 2
@@ -274,19 +278,21 @@ fn now_ms() -> DateTime<Utc> {
 }
 
 fn service_auth_failure(nsid: &str, error: AuthError) -> ErasureError {
-    tracing::warn!(endpoint = nsid, ?error, "account deletion service auth failed");
+    tracing::warn!(
+        endpoint = nsid,
+        ?error,
+        "account deletion service auth failed"
+    );
     match error {
         AuthError::TokenExpired => ErasureError::new(
             StatusCode::UNAUTHORIZED,
             "AccountSessionExpired",
             "service-auth token expired",
         ),
-        AuthError::RateLimitExceeded { retry_after_secs } => ErasureError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "RateLimited",
-            "rate limited",
-        )
-        .with_retry_after(retry_after_secs),
+        AuthError::RateLimitExceeded { retry_after_secs } => {
+            ErasureError::new(StatusCode::TOO_MANY_REQUESTS, "RateLimited", "rate limited")
+                .with_retry_after(retry_after_secs)
+        }
         AuthError::Internal(_) => ErasureError::internal(),
         AuthError::AccountTakendown => ErasureError::new(
             StatusCode::FORBIDDEN,
@@ -486,7 +492,8 @@ async fn admit_account_deletion(
         .as_slice()
         .try_into()
         .map_err(|_| ErasureError::invalid("write signature must be 64 bytes"))?;
-    let key = VerifyingKey::from_bytes(&caller.signing_key).map_err(|_| ErasureError::internal())?;
+    let key =
+        VerifyingKey::from_bytes(&caller.signing_key).map_err(|_| ErasureError::internal())?;
     key.verify_strict(
         &[WRITE_DOMAIN, signed.as_slice()].concat(),
         &Signature::from_bytes(&sig),
@@ -605,8 +612,13 @@ async fn completed_write_for_admission(
         ))
         .execute(&mut *tx)
         .await?;
-    let response =
-        completed_operation(&mut tx, &admission.did, admission.device_id, &admission.write).await?;
+    let response = completed_operation(
+        &mut tx,
+        &admission.did,
+        admission.device_id,
+        &admission.write,
+    )
+    .await?;
     tx.commit().await?;
     Ok(response)
 }
@@ -1430,10 +1442,7 @@ fn decode_optional_proof_header(
         .transpose()
 }
 
-fn deletion_evidence(
-    headers: &HeaderMap,
-    bytes: &Bytes,
-) -> ErasureResult<AccountDeletionEvidence> {
+fn deletion_evidence(headers: &HeaderMap, bytes: &Bytes) -> ErasureResult<AccountDeletionEvidence> {
     let (write_body, signature) = write_headers(headers)?;
     let key_proof = decode_optional_proof_header(headers, KEY_PROOF_HEADER, "keyProof")?;
     let revocation_proof =
@@ -1472,7 +1481,8 @@ fn verify_admitted_key(
         .as_slice()
         .try_into()
         .map_err(|_| ErasureError::invalid("write signature must be 64 bytes"))?;
-    let mut message = Vec::with_capacity(WRITE_DOMAIN.len() + evidence.actor_write.write_body.len());
+    let mut message =
+        Vec::with_capacity(WRITE_DOMAIN.len() + evidence.actor_write.write_body.len());
     message.extend_from_slice(WRITE_DOMAIN);
     message.extend_from_slice(&evidence.actor_write.write_body);
     key.verify_strict(&message, &Signature::from_bytes(&signature))

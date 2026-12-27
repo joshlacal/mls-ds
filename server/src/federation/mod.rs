@@ -22,14 +22,14 @@ pub mod space_read_relay;
 pub mod transfer;
 
 pub use ack::*;
+#[cfg(not(any(test, feature = "test-support", feature = "sim")))]
+pub(crate) use bootstrap::RemotePrefixApplyOutcome;
 #[cfg(any(test, feature = "test-support", feature = "sim"))]
 pub use bootstrap::{
     bootstrap_remote_mailbox_from_selector, compute_bootstrap_advisory_lock_key,
     fetch_remote_prefix_admission, QuarantineReason, RemotePrefixApplyOutcome,
     RemotePrefixBootstrapError, RemotePrefixBootstrapSelector, VerifiedRemotePrefixAdmission,
 };
-#[cfg(not(any(test, feature = "test-support", feature = "sim")))]
-pub(crate) use bootstrap::RemotePrefixApplyOutcome;
 pub use canonical_relay::*;
 pub use commit_submitter::*;
 pub use declaration_client::{DeviceRecord, DeviceRecordClient, DeviceRecordValue, MLSChatPolicy};

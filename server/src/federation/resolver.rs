@@ -135,15 +135,14 @@ pub fn validate_canonical_did_web_host(host: &str, raw: &str) -> Result<String, 
         || hostname == "127.0.0.1"
         || hostname.to_ascii_lowercase().ends_with(".localhost");
 
-    if port_opt.is_some()
-        && !(is_app_env_test && allow_insecure_http() && is_localhost) {
-            return Err(FederationError::ResolutionFailed {
-                did: raw.to_string(),
-                kind: ResolutionFailureKind::InvalidDid(format!(
-                    "Port in did:web is only allowed for localhost in test environment: '{raw}'"
-                )),
-            });
-        }
+    if port_opt.is_some() && !(is_app_env_test && allow_insecure_http() && is_localhost) {
+        return Err(FederationError::ResolutionFailed {
+            did: raw.to_string(),
+            kind: ResolutionFailureKind::InvalidDid(format!(
+                "Port in did:web is only allowed for localhost in test environment: '{raw}'"
+            )),
+        });
+    }
 
     // Reject trailing dot, leading dot, consecutive dots
     if hostname.starts_with('.') || hostname.ends_with('.') {
@@ -2495,14 +2494,16 @@ pub(crate) fn validate_endpoint_url_with_custom_policy(
 
         let blocked = ["localhost", "127.0.0.1", "0.0.0.0", "::1"];
         if (blocked.contains(&host_lc.as_str()) || host_lc.ends_with(".localhost"))
-            && !(is_app_env_test && allow_http) && !is_fixture {
-                return Err(FederationError::ResolutionFailed {
-                    did: String::new(),
-                    kind: ResolutionFailureKind::SsrfBlocked(format!(
-                        "Blocked private address: {host}"
-                    )),
-                });
-            }
+            && !(is_app_env_test && allow_http)
+            && !is_fixture
+        {
+            return Err(FederationError::ResolutionFailed {
+                did: String::new(),
+                kind: ResolutionFailureKind::SsrfBlocked(format!(
+                    "Blocked private address: {host}"
+                )),
+            });
+        }
 
         // IPv6 hosts are returned by `host_str()` as bracketed strings (e.g. `[::1]`)
         let typed_ip: Option<std::net::IpAddr> = match parsed.host() {

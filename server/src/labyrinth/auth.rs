@@ -36,11 +36,13 @@ use crate::auth::AuthError;
 use crate::federation::receipt::CHAT_DELETE_ACCOUNT_DATA_NSID;
 use crate::storage::DbPool;
 
+pub(crate) use crate::account_erasure::{
+    decode_b64, parse_device_id, write_headers, WriteBodyWire,
+};
 pub use crate::account_erasure::{
     KEY_PROOF_HEADER, REVOCATION_PROOF_HEADER, WRITE_BODY_HEADER, WRITE_DOMAIN,
     WRITE_SIGNATURE_HEADER, WRITE_SKEW_SECONDS,
 };
-pub(crate) use crate::account_erasure::{decode_b64, parse_device_id, write_headers, WriteBodyWire};
 
 /// The authenticated caller: an account DID and one of its current chat
 /// devices.

@@ -1703,7 +1703,10 @@ fn replay_successor_coordinate(
         || row.snapshot_sha256.len() != 32
         || row.tree_summary_sha256.len() != 32
         || !(1..=100).contains(&row.leaf_count)
-        || !row.created_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
+        || !row
+            .created_at
+            .timestamp_subsec_nanos()
+            .is_multiple_of(1_000_000)
     {
         return Err(SubmitTransitionFacadeError::InvalidCanonicalMaterial);
     }

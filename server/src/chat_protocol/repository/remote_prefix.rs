@@ -916,8 +916,7 @@ pub(crate) async fn apply_remote_migrated_reset_clean_graph(
 
     #[allow(clippy::type_complexity)]
     let load_verified_entry = |entry_bytes: &[u8],
-                               #[allow(clippy::type_complexity)]
-                               signing_public_key: &[u8]|
+                               #[allow(clippy::type_complexity)] signing_public_key: &[u8]|
      -> Result<
         (VerifiedControlEntry, [u8; 32], [u8; 32], DateTime<Utc>),
         RemotePrefixBootstrapError,

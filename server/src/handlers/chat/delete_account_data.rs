@@ -9,8 +9,8 @@ use std::sync::Arc;
 use axum::{body::Bytes, extract::State, http::HeaderMap, response::Response};
 
 use super::ChatRuntime;
-use crate::federation::receipt::CHAT_DELETE_ACCOUNT_DATA_NSID;
 use crate::account_erasure::delete_account_data_as;
+use crate::federation::receipt::CHAT_DELETE_ACCOUNT_DATA_NSID;
 use crate::storage::DbPool;
 
 pub(super) async fn handle(

@@ -319,12 +319,12 @@ impl Page {
 #[cfg(all(test, feature = "sim", feature = "test-support"))]
 mod tests {
     use super::*;
+    use crate::account_erasure::sequence_account_deleted_entry;
     use crate::chat_protocol::test_support::seed_clean_slate_application_fixture;
     use crate::common::{fresh_db::fresh_fully_migrated_db, http_acceptance as http};
     use crate::federation::{
         receipt::I13ReceiptSigner, space_read_relay::test_car_builder::deletion_evidence,
     };
-    use crate::account_erasure::sequence_account_deleted_entry;
 
     #[tokio::test]
     async fn surviving_device_pages_only_its_erasure_controls_and_new_signed_entries() {

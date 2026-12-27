@@ -39,7 +39,7 @@ env:
   # The client uses the Petrel-backed atproto-spaces compatibility crate.
   CATBIRD_ATPROTO_REV: "e39b06bdb7f8cb139dd7ebf9c47de6049d1c11df"
   CATBIRD_MLS_REV: "17f7f9f56e8060113ee6da42c4fb78447cacc24c"
-  LABYRINTH_REV: "d9ca13123b900bf6e380d879424dc4bf05b14b40"
+  LABYRINTH_REV: "e27b5339e9ad280818008cd0439f28f390e6c448"
   # Bound stalls when fetching Git-pinned dependencies.
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   CARGO_NET_RETRY: "10"
@@ -458,7 +458,7 @@ jobs:
         # superuser selected by PGUSER. Serialize each binary's tests because
         # they deliberately vary process-wide service identity settings.
         run: |
-          cargo test --locked --features test-support \
+          cargo test --locked --features test-support,compat-servers \
             --test w2d_multidevice_pruning_and_spaces_nov12 \
             --test entry_payload_pruning_and_contiguity \
             -- --test-threads=1
@@ -546,7 +546,7 @@ jobs:
         # their own. Serialize tests because the harness varies process-wide
         # cutover configuration while constructing runtimes.
         run: |
-          cargo test --locked --features test-support --test labyrinth_directory --test labyrinth_retention --test labyrinth_recovery_shares --test labyrinth_account_deletion -- --test-threads=1
+          cargo test --locked --features test-support,compat-servers --test labyrinth_directory --test labyrinth_retention --test labyrinth_recovery_shares --test labyrinth_account_deletion -- --test-threads=1
 
       - name: Run deterministic clock and federated send regressions
         working-directory: ./server
@@ -562,8 +562,8 @@ jobs:
         # not a speed budget. Its disposable database takes the superuser reset
         # path, as in the local gate.
         run: |
-          cargo test --locked --features sim,test-support --test deterministic_server_clock_test
-          cargo test --locked --features sim,test-support --test federation_group_and_space_relay \
+          cargo test --locked --features sim,test-support,compat-servers --test deterministic_server_clock_test
+          cargo test --locked --features sim,test-support,compat-servers --test federation_group_and_space_relay \
             a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_homes \
             -- --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/federated-send-ack.log"
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/federated-send-ack.log"

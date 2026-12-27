@@ -10,9 +10,8 @@ use super::resolver::{
     get_or_build_pinned_client, resolve_and_pin_destination, validate_endpoint_url,
 };
 use crate::util::outbound_body::{
-    collect_bounded, decode_json_bounded, OutboundBodyError,
-    ResponseBodyBudget, SanitizedErrorSummary, ERROR_RESPONSE_MAX_BYTES,
-    ORDINARY_DS_CONTROL_MAX_BYTES,
+    collect_bounded, decode_json_bounded, OutboundBodyError, ResponseBodyBudget,
+    SanitizedErrorSummary, ERROR_RESPONSE_MAX_BYTES, ORDINARY_DS_CONTROL_MAX_BYTES,
 };
 
 const REMOTE_DS: &str = "remote DS";

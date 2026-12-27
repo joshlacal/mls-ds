@@ -36,13 +36,14 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use catbird_server::labyrinth::{
     recovery_crypto::RecoveryCrypto, recovery_tombstones::RecoveryTombstones,
 };
+use catbird_server::{
+    auth, config, db, federation, handlers, health, metrics, middleware, realtime,
+    request_body_limit, workers, CHAT_DIRECT_REQUEST_BODY_LIMIT_BYTES,
+    DEFAULT_REQUEST_BODY_LIMIT_BYTES,
+};
 #[cfg(test)]
 use catbird_server::{
     CHAT_KEY_PACKAGE_BATCH_BODY_LIMIT_BYTES, SINGLE_MLS_ARTIFACT_BODY_LIMIT_BYTES,
-};
-use catbird_server::{
-    auth, config, db, federation, handlers, health, metrics, middleware, realtime,
-    request_body_limit, workers, CHAT_DIRECT_REQUEST_BODY_LIMIT_BYTES, DEFAULT_REQUEST_BODY_LIMIT_BYTES,
 };
 
 mod xrpc_proxy;

@@ -87,9 +87,7 @@ mod cursor;
 #[cfg(any(test, feature = "test-support"))]
 pub mod cursor;
 
-pub(crate) use cursor::{
-    CursorCodecError, CursorSealer, OsSecureRandom,
-};
+pub(crate) use cursor::{CursorCodecError, CursorSealer, OsSecureRandom};
 pub mod direct_request_transcript;
 /// Trusted-Nest token and DPoP cryptographic verification for clean chat.
 ///

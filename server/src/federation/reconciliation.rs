@@ -165,8 +165,9 @@ impl TryFrom<RemoteEvent> for StrictCleanRemoteEvent {
         let entry_kind_str = event
             .entry_kind
             .ok_or(StrictCleanRemoteEventError::MissingField("entryKind"))?;
-        let entry_kind = CleanEntryKind::from_type_id(&entry_kind_str)
-            .ok_or(StrictCleanRemoteEventError::InvalidEntryKind(entry_kind_str))?;
+        let entry_kind = CleanEntryKind::from_type_id(&entry_kind_str).ok_or(
+            StrictCleanRemoteEventError::InvalidEntryKind(entry_kind_str),
+        )?;
 
         let hash_bytes =
             event
@@ -1228,7 +1229,9 @@ async fn reconcile_clean_conversation(
                     != canonical_did(&stored_seq_ds_str)
                 || locked_term != stored_term
             {
-                return Err("concurrent conversation routing modification during quarantine".to_string());
+                return Err(
+                    "concurrent conversation routing modification during quarantine".to_string(),
+                );
             }
 
             let current_local = local_clean_digest_state_tx(&mut tx, convo_uuid)
@@ -1374,7 +1377,9 @@ async fn reconcile_clean_conversation(
             .map_err(|e| e.to_string())?;
 
             if update_res.rows_affected() == 0 {
-                return Err("failed to update healthy sync state (quarantined concurrently)".to_string());
+                return Err(
+                    "failed to update healthy sync state (quarantined concurrently)".to_string(),
+                );
             }
 
             tx.commit().await.map_err(|e| e.to_string())?;

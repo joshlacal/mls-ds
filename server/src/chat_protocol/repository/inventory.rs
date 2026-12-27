@@ -7069,9 +7069,10 @@ async fn retained_recovery_inbox_entries(
                         }
                     }
                     None => RetainedRecoveryWorkTerminal::SupersededByTransition {
-                        terminal_transition_id: row.terminal_transition_id
-                                .ok_or(InventoryRepositoryError::DurableRowInvalid)?
-                                .to_string(),
+                        terminal_transition_id: row
+                            .terminal_transition_id
+                            .ok_or(InventoryRepositoryError::DurableRowInvalid)?
+                            .to_string(),
                         terminal_at: canonical_datetime(terminal_at),
                     },
                 }

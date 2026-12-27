@@ -14,9 +14,9 @@ use super::*;
 use chrono::SecondsFormat;
 use sha2::{Digest, Sha256};
 
+use crate::account_erasure as retention;
 use crate::federation::receipt::AccountDeletionEvidence;
 use crate::federation::resolver::{build_resolver_http_client, DsResolver};
-use crate::account_erasure as retention;
 
 pub(crate) const RELAY_ACCOUNT_DELETION_NSID: &str = "blue.catbird.mlsDS.relayAccountDeletion";
 const SIGNING_DOMAIN: &[u8] = b"CATBIRD-MLSDS-ACCOUNT-DELETION-RELAY-V1\0";

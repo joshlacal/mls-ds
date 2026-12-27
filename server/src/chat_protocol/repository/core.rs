@@ -458,7 +458,9 @@ impl LockedWelcomeGuard {
             || opaque_welcome.is_empty()
             || <[u8; 32]>::from(Sha256::digest(&opaque_welcome)) != opaque_welcome_sha256
             || expires_at.timestamp_millis() < 0
-            || !expires_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
+            || !expires_at
+                .timestamp_subsec_nanos()
+                .is_multiple_of(1_000_000)
             || locked_at.timestamp_millis() < 0
             || !locked_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
             || durable_row_digest

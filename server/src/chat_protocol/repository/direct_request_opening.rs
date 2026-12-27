@@ -518,13 +518,9 @@ async fn prune_transport_openings(
     .fetch_all(&mut **tx)
     .await?;
     for (seq, entry_bytes) in legacy {
-        if let Err(error) = super::delivery::classify_legacy_transport_entry(
-            tx,
-            conversation_id,
-            seq,
-            &entry_bytes,
-        )
-        .await
+        if let Err(error) =
+            super::delivery::classify_legacy_transport_entry(tx, conversation_id, seq, &entry_bytes)
+                .await
         {
             // A malformed legacy row keeps its bytes rather than gaining false evidence.
             tracing::warn!(

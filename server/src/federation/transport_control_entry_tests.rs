@@ -9,6 +9,7 @@ use super::super::super::entry_ack_relay::transport_control_entry::{
 };
 use super::*;
 use crate::{
+    account_erasure::purge_account,
     chat_protocol::{repository::delivery, test_support::CleanSlateApplicationFixture},
     common::{fresh_db::DisposableDatabase, http_acceptance as http},
     federation::{
@@ -16,7 +17,6 @@ use crate::{
         queue::{claim_due_heads, mark_item_delivered},
         receipt::AccountDeletion,
     },
-    labyrinth::repo::retention::purge_account,
 };
 
 const CONTROL_PREFIX: &str = "transport-control-";

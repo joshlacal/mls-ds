@@ -377,10 +377,9 @@ pub(in crate::chat_protocol::state_machine) fn validate_special_server_fields(
         TransitionBodyBinding::JoinRequestApproved {
             recovery: Some(recovery),
             ..
+        } if recovery.canonical_digest == [0; 32] => {
+            return Err(StateMachineError::InvalidHydrationAuthority);
         }
-            if recovery.canonical_digest == [0; 32] => {
-                return Err(StateMachineError::InvalidHydrationAuthority);
-            }
         _ => {}
     }
     Ok(())

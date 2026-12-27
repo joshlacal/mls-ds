@@ -3379,8 +3379,7 @@ async fn prune_transport_applications(
             }
         }
         if legacy {
-            classify_legacy_transport_entry(transaction, conversation_id, seq, &bytes)
-                .await?;
+            classify_legacy_transport_entry(transaction, conversation_id, seq, &bytes).await?;
         }
         by_generation.entry(generation).or_default().push(seq);
     }

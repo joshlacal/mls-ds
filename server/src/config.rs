@@ -21,12 +21,9 @@
 //! See `docs/program/decisions/ADR-008-auto-reset-protocol-binding.md` §D1
 //! and the spec referenced above for the rationale.
 
-use crate::{
-    account_erasure as archive_write,
-    chat_protocol::read_auth as chat_read,
-};
 #[cfg(feature = "compat-servers")]
 use crate::labyrinth::read_auth as archive_read;
+use crate::{account_erasure as archive_write, chat_protocol::read_auth as chat_read};
 use http::{header, HeaderName, HeaderValue, Method};
 use std::{
     fmt,

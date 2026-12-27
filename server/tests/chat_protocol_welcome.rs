@@ -30,7 +30,8 @@
 mod common;
 
 pub use catbird_server::{
-    atproto_bytes, atproto_conv, auth, config, crypto, handlers, identity, sim_hooks, util,
+    account_erasure, atproto_bytes, atproto_conv, auth, config, crypto, handlers, identity,
+    sim_hooks, util,
 };
 
 #[path = "common/chat_protocol_federation.rs"]

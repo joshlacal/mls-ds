@@ -240,7 +240,8 @@ async fn wave1_staging_gateway_jwk_verifies_and_delegates_only_with_exact_bindin
     let gateway_key = fixture_signing_key(1);
     let other_key = fixture_signing_key(2);
     let middleware =
-        middleware_with_document(jwk_document(GATEWAY_DID, GATEWAY_VM_FRAGMENT, &gateway_key)).await;
+        middleware_with_document(jwk_document(GATEWAY_DID, GATEWAY_VM_FRAGMENT, &gateway_key))
+            .await;
     let claims = delegated_claims(
         GATEWAY_DID,
         MLS_DID,
@@ -380,9 +381,12 @@ async fn persisted_replay_is_issuer_and_jti_scoped_across_endpoints() {
 async fn arbitrary_issuer_cannot_use_staging_gateway_delegation_policy() {
     let attacker_did = "did:web:attacker.test";
     let attacker_key = fixture_signing_key(3);
-    let middleware =
-        middleware_with_document(jwk_document(attacker_did, GATEWAY_VM_FRAGMENT, &attacker_key))
-            .await;
+    let middleware = middleware_with_document(jwk_document(
+        attacker_did,
+        GATEWAY_VM_FRAGMENT,
+        &attacker_key,
+    ))
+    .await;
     let token = sign_token(
         &attacker_key,
         Some(GATEWAY_KID),

@@ -26,9 +26,9 @@ use uuid::Uuid;
 
 use self::outbound_body::{collect_bounded, ResponseBodyBudget};
 
+use super::repository::relationship::RelationshipAuthorityStartupGuard;
 #[cfg(test)]
 use super::validation::TrustedRequestInstant;
-use super::repository::relationship::RelationshipAuthorityStartupGuard;
 
 pub(crate) use super::repository::core::AllocatedProjectionRevisionGuard;
 pub(crate) use super::repository::relationship::{

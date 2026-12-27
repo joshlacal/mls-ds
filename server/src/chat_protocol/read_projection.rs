@@ -331,8 +331,7 @@ fn parse_strict_canonical_json(bytes: &[u8]) -> Result<CanonValue, ProjectionErr
         ));
     }
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let value =
-        CanonValue::deserialize(&mut deserializer).map_err(classify_parse_error)?;
+    let value = CanonValue::deserialize(&mut deserializer).map_err(classify_parse_error)?;
     deserializer.end().map_err(|_| {
         ProjectionError::new(
             ProjectionErrorKind::InvalidJsonSyntax,

@@ -346,7 +346,9 @@ impl ServiceAuthKeyResolver for MlsDidKeyResolver {
         did: &'a str,
         force_refresh: bool,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<PetrelPublicKey, ServiceAuthError>> + Send + 'a>,
+        Box<
+            dyn std::future::Future<Output = Result<PetrelPublicKey, ServiceAuthError>> + Send + 'a,
+        >,
     > {
         self.signing_key_for_id(did, "#atproto", force_refresh)
     }
@@ -357,7 +359,9 @@ impl ServiceAuthKeyResolver for MlsDidKeyResolver {
         key_id: &'a str,
         _force_refresh: bool,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<PetrelPublicKey, ServiceAuthError>> + Send + 'a>,
+        Box<
+            dyn std::future::Future<Output = Result<PetrelPublicKey, ServiceAuthError>> + Send + 'a,
+        >,
     > {
         Box::pin(async move {
             self.resolve_public_key(did, key_id).await.map_err(|err| {
@@ -2184,23 +2188,25 @@ async fn verify_mls_service_principal_inner(
     let policy = AuthEnforcementPolicy::from_env();
     let now = crate::sim_hooks::current_utc().timestamp();
 
-    let mut config = ServiceAuthVerifierConfig::new(build_service_auth_audience(&expected_service_ref));
+    let mut config =
+        ServiceAuthVerifierConfig::new(build_service_auth_audience(&expected_service_ref));
     config.clock_skew = Duration::from_secs(SERVICE_AUTH_FUTURE_IAT_LEEWAY_SECONDS as u64);
     config.maximum_lifetime = Duration::from_secs(SERVICE_AUTH_MAX_LIFETIME_SECONDS as u64);
     config.required_claims =
         ServiceAuthRequiredClaims::ISSUED_AT | ServiceAuthRequiredClaims::NONCE;
     config.allow_development_dids = allow_development_dids();
 
-    let replay_store: Option<Arc<dyn ServiceAuthReplayStore>> = if consume_nonce && policy.enforce_jti {
-        Some(Arc::new(MlsServiceAuthReplayStore {
-            pool: pool.clone(),
-            endpoint_nsid: endpoint_nsid.to_owned(),
-            configured_ttl_secs: policy.jti_ttl_seconds,
-            now_ts: now,
-        }))
-    } else {
-        None
-    };
+    let replay_store: Option<Arc<dyn ServiceAuthReplayStore>> =
+        if consume_nonce && policy.enforce_jti {
+            Some(Arc::new(MlsServiceAuthReplayStore {
+                pool: pool.clone(),
+                endpoint_nsid: endpoint_nsid.to_owned(),
+                configured_ttl_secs: policy.jti_ttl_seconds,
+                now_ts: now,
+            }))
+        } else {
+            None
+        };
 
     let claims = shared_auth_middleware_ref()
         .verify_with_config(

@@ -7,12 +7,12 @@ use sqlx::PgConnection;
 use crate::labyrinth::error::{LabyrinthError, LabyrinthResult};
 use crate::storage::DbPool;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::account_erasure::delete_account_data_with_fixture_authority;
 pub use crate::account_erasure::{
     delete_account_data_with_conversations, delete_account_data_with_evidence, purge_account,
     purge_account_with_recovery, resolve_c33_peer_homes, sequence_account_deleted_entry,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use crate::account_erasure::delete_account_data_with_fixture_authority;
 
 /// Idempotency records in `partridge.operations` are kept for 7 days.
 pub const OPERATION_RETENTION_DAYS: i64 = 7;

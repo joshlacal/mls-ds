@@ -45,7 +45,8 @@ use crate::chat_protocol::transcript::{
     decode_and_verify_control_entry, decode_and_verify_signed_mutation,
     decode_canonical_signed_mutation, rebind_persisted_application_entry,
     rebind_persisted_control_entry, CanonicalControlEntryProducts, CanonicalControlServerFields,
-    CanonicalSignedMutation, CanonicalValueRef, ControlEntryKind, SignedMutationKind, VerifiedMutationProjection, VerifiedSignedMutation,
+    CanonicalSignedMutation, CanonicalValueRef, ControlEntryKind, SignedMutationKind,
+    VerifiedMutationProjection, VerifiedSignedMutation,
 };
 use crate::chat_protocol::validation::{
     BareDid, CanonicalTimestamp, CanonicalUuidV4, KeyThumbprint, TrustedRequestInstant,
@@ -54,8 +55,8 @@ use crate::chat_protocol::validation::{
 use crate::federation::ack::AckSigner;
 use crate::federation::envelope::{
     compute_commit_envelope_digest, compute_message_envelope_digest,
-    compute_welcome_envelope_digest, sign_receipt, ValidatedEntryLocator, ValidatedEnvelopeHeader, DELIVER_MESSAGE_NSID,
-    DELIVER_WELCOME_NSID, SUBMIT_COMMIT_NSID,
+    compute_welcome_envelope_digest, sign_receipt, ValidatedEntryLocator, ValidatedEnvelopeHeader,
+    DELIVER_MESSAGE_NSID, DELIVER_WELCOME_NSID, SUBMIT_COMMIT_NSID,
 };
 use crate::federation::errors::FederationError;
 use crate::federation::receipt::{I13ControlReceiptInput, I13ReceiptSigner};

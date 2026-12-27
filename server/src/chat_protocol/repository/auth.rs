@@ -2432,9 +2432,10 @@ async fn validate_completed_business_authority(
     authority: &VerifiedChatDeviceRequest,
 ) -> Result<(), AuthRepositoryError> {
     if authority.endpoint().as_str() == "blue.catbird.chat.revokeDevice"
-        && validate_completed_self_revocation_authority(transaction, authority).await? {
-            return Ok(());
-        }
+        && validate_completed_self_revocation_authority(transaction, authority).await?
+    {
+        return Ok(());
+    }
     let state = match lock_device_and_key(
         transaction,
         authority.subject().as_str(),
@@ -2803,9 +2804,9 @@ pub(super) async fn persist_enrollment_bootstrap_effects(
                 .ok_or(AuthRepositoryError::UnsupportedAuthorizationShape)?
                 .key_id()
                 .as_str()
-        {
-            return Err(AuthRepositoryError::RequestBindingMismatch);
-        }
+    {
+        return Err(AuthRepositoryError::RequestBindingMismatch);
+    }
 
     let trusted_at = scope.trusted_instant();
     sqlx::query(

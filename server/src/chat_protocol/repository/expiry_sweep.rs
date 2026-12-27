@@ -175,7 +175,10 @@ pub(crate) async fn expire_due_welcome_delivery(
     welcome_id: Uuid,
     observed_at: DateTime<Utc>,
 ) -> Result<WelcomeSweepOutcome, ExpirySweepError> {
-    if !observed_at.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
+    if !observed_at
+        .timestamp_subsec_nanos()
+        .is_multiple_of(1_000_000)
+    {
         return Err(ExpirySweepError::TrustedInstantMismatch);
     }
     // Discovery grants no authority. Lock the exact stored recipient before the

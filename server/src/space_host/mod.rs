@@ -16,8 +16,8 @@
 
 pub mod handlers;
 pub mod revocation_fanout;
-pub(crate) use crate::space_primitives::tokens;
 pub use crate::space_primitives::conversation_space_ref;
+pub(crate) use crate::space_primitives::tokens;
 pub(crate) use crate::space_primitives::{
     decode_tid_micros, encode_tid_micros, p256_verification_key, parse_strict_space_ref,
 };

@@ -468,10 +468,10 @@ pub(in crate::chat_protocol::state_machine::executor) async fn write_participant
             .next()
             .ok_or(ExecutorError::MissingContext("participant period id"))?;
         let invitation = row.invitation.as_ref().map(|_| ParticipantInvitation {
-                invitation_transition_id: transition_id,
-                invitation_entry_id: ctx.entry().entry_id,
-                invited_at: applied_at,
-            });
+            invitation_transition_id: transition_id,
+            invitation_entry_id: ctx.entry().entry_id,
+            invited_at: applied_at,
+        });
         let user_did = principal_did(&row.principal)?;
         // `Some(None)` is an explicit local route. A missing map entry is
         // missing authority and must never silently become local.
