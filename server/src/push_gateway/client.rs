@@ -28,7 +28,10 @@ use sha2::{Digest as _, Sha256};
 use sqlx::FromRow;
 use uuid::Uuid;
 
-use super::ssrf::{validate_push_gateway_url, PushGatewaySsrfError, ValidatedGatewayTarget};
+use super::ssrf::{
+    pinned_http_client_builder, validate_push_gateway_url, PushGatewaySsrfError,
+    ValidatedGatewayTarget,
+};
 use crate::storage::DbPool;
 
 /// Why a wake dispatch stopped, by what a retry could change.
@@ -153,15 +156,11 @@ fn canonical_pinned_addrs(pinned_addrs: &[SocketAddr]) -> Vec<SocketAddr> {
     addrs
 }
 
-fn build_pinned_http_client(
+fn build_cached_pinned_http_client(
     host: &str,
     pinned_addrs: &[SocketAddr],
 ) -> Result<Arc<reqwest::Client>, reqwest::Error> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
-        .no_proxy()
-        .resolve_to_addrs(host, pinned_addrs)
+    pinned_http_client_builder(host, pinned_addrs, Duration::from_secs(10))
         .build()
         .map(Arc::new)
 }
@@ -202,7 +201,9 @@ impl PushGatewayClient {
         let canonical_addrs = canonical_pinned_addrs(pinned_addrs);
         let key = (host.to_owned(), canonical_addrs.clone());
         self.pinned_clients
-            .try_get_with(key, || build_pinned_http_client(host, &canonical_addrs))
+            .try_get_with(key, || {
+                build_cached_pinned_http_client(host, &canonical_addrs)
+            })
             .map_err(|e| PushDispatchError::Unavailable(e.to_string()))
     }
 
@@ -868,5 +869,28 @@ mod tests {
             !Arc::ptr_eq(&first, &other_host),
             "a different host with the same IP must not share a pinned client"
         );
+    }
+
+    #[tokio::test]
+    async fn pinned_push_gateway_client_ignores_env_proxies() {
+        let mut key_bytes = [0u8; 32];
+        key_bytes[31] = 11;
+        let signing_key = P256SigningKey::from_bytes((&key_bytes).into()).expect("valid P-256 key");
+        let gateway_client = PushGatewayClient::new_es256(
+            "did:web:chat.catbird.blue#atproto_mls".to_string(),
+            signing_key,
+        );
+        let host = "push-gateway-proxy-test.example";
+        crate::push_gateway::ssrf::test_support::assert_pinned_client_ignores_env_proxies(
+            host,
+            |target_addr| {
+                gateway_client
+                    .pinned_http_client(host, &[target_addr])
+                    .expect("build pinned push gateway client")
+                    .as_ref()
+                    .clone()
+            },
+        )
+        .await;
     }
 }
