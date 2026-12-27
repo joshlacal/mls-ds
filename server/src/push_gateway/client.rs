@@ -25,7 +25,10 @@ use sha2::{Digest as _, Sha256};
 use sqlx::FromRow;
 use uuid::Uuid;
 
-use super::ssrf::{validate_push_gateway_url, PushGatewaySsrfError, ValidatedGatewayTarget};
+use super::ssrf::{
+    build_pinned_http_client, validate_push_gateway_url, PushGatewaySsrfError,
+    ValidatedGatewayTarget,
+};
 use crate::storage::DbPool;
 
 /// Why a wake dispatch stopped, by what a retry could change.
@@ -56,6 +59,13 @@ fn hex_lower(bytes: &[u8]) -> String {
 
 /// Covers database reads, DNS, transport, and binding cleanup for one recipient.
 pub(crate) const PUSH_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn build_pinned_push_gateway_client(
+    validated: &ValidatedGatewayTarget,
+) -> Result<reqwest::Client, PushDispatchError> {
+    build_pinned_http_client(validated, Duration::from_secs(10))
+        .map_err(|e| PushDispatchError::Unavailable(e.to_string()))
+}
 
 async fn resolve_gateway_target(url: String) -> Result<ValidatedGatewayTarget, PushDispatchError> {
     #[cfg(feature = "sim")]
@@ -339,13 +349,7 @@ impl PushGatewayClient {
                 })
                 .clone()
         } else {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(10))
-                .no_proxy()
-                .resolve_to_addrs(&validated.host, &validated.pinned_addrs)
-                .build()
-                .map_err(|e| PushDispatchError::Unavailable(e.to_string()))?
+            build_pinned_push_gateway_client(&validated)?
         };
 
         let req_body = Deliver {
@@ -777,5 +781,27 @@ mod tests {
         assert_eq!(claims["htm"], "POST");
         assert_eq!(claims["htu"], gateway_url);
         assert_eq!(claims["body_sha256"], expected_sha);
+    }
+
+    #[tokio::test]
+    async fn pinned_push_gateway_client_ignores_env_proxies() {
+        let host = "push-gateway-proxy-test.example";
+        crate::push_gateway::ssrf::test_support::assert_pinned_client_ignores_env_proxies(
+            host,
+            |target_addr| {
+                let effective_url =
+                    format!("https://{host}{}", super::super::ssrf::PUSH_DELIVER_PATH);
+                let validated = ValidatedGatewayTarget {
+                    url: url::Url::parse(&effective_url).unwrap(),
+                    host: host.to_string(),
+                    pinned_addrs: vec![target_addr],
+                    effective_url,
+                    is_test_override: false,
+                };
+                build_pinned_push_gateway_client(&validated)
+                    .expect("build pinned push gateway client")
+            },
+        )
+        .await;
     }
 }
