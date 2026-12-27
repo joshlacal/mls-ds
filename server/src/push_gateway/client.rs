@@ -339,13 +339,14 @@ impl PushGatewayClient {
                 })
                 .clone()
         } else {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(10))
-                .no_proxy()
-                .resolve_to_addrs(&validated.host, &validated.pinned_addrs)
-                .build()
-                .map_err(|e| PushDispatchError::Unavailable(e.to_string()))?
+            crate::federation::resolver::get_or_build_pinned_client(
+                &validated.host,
+                &validated.pinned_addrs,
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(|e| PushDispatchError::Unavailable(e.to_string()))?
         };
 
         let req_body = Deliver {

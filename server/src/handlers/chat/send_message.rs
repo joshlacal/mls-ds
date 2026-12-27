@@ -213,30 +213,37 @@ async fn send(
                         })?;
                     let resolver = runtime.resolver().unwrap();
                     let dest = resolver
-                        .resolve_ds_destination_uncached(seq_ds)
+                        .resolve_ds_destination(seq_ds)
                         .await
                         .map_err(|error| {
                             GroupRelayError::from_local(error).into_failure(ENDPOINT)
                         })?;
-                    let out = crate::federation::group_relay::relay_group_mutation_to_sequencer(
-                        &dest,
-                        &crate::identity::service_did(),
-                        seq_ds,
-                        secret_bytes,
-                        &crate::federation::group_relay::RelayGroupMutationRequest {
-                            conversation_id: convo_id,
-                            endpoint: "blue.catbird.chat.sendMessage".to_string(),
-                            actor_did: actor_did.to_string(),
-                            actor_device_id: actor_device_uuid,
-                            signed_request: signed_req.clone(),
-                            signed_request_bytes: None,
-                        },
-                    )
-                    .await
-                    .map_err(|error| {
-                        tracing::warn!(?error, "relayed group sendMessage failed");
-                        error.into_failure(ENDPOINT)
-                    })?;
+                    let out =
+                        match crate::federation::group_relay::relay_group_mutation_to_sequencer(
+                            &dest,
+                            &crate::identity::service_did(),
+                            seq_ds,
+                            secret_bytes,
+                            &crate::federation::group_relay::RelayGroupMutationRequest {
+                                conversation_id: convo_id,
+                                endpoint: "blue.catbird.chat.sendMessage".to_string(),
+                                actor_did: actor_did.to_string(),
+                                actor_device_id: actor_device_uuid,
+                                signed_request: signed_req.clone(),
+                                signed_request_bytes: None,
+                            },
+                        )
+                        .await
+                        {
+                            Ok(out) => out,
+                            Err(error) => {
+                                if matches!(error, GroupRelayError::Unavailable(_)) {
+                                    resolver.invalidate_ds_destination(seq_ds).await;
+                                }
+                                tracing::warn!(?error, "relayed group sendMessage failed");
+                                return Err(error.into_failure(ENDPOINT));
+                            }
+                        };
                     let mut entry = out.entry;
                     if let Some(obj) = entry.as_object_mut() {
                         obj.remove("$type");
@@ -748,115 +755,139 @@ async fn deliver_message_entry_to_remote_peers(
     .await
     .map_err(|error| c33_failure("Failed to load pinned pair routing", &error))?;
 
-    for other_did in &participants {
-        if crate::identity::canonical_did(other_did) == crate::identity::canonical_did(actor_did) {
-            continue;
-        }
-        // A deleted party's home gets none of this conversation's later entries.
-        if crate::federation::canonical_relay::account_deleted_in(pool, convo_id, other_did)
-            .await
-            .map_err(|_| ChatFailure::storage(ENDPOINT))?
-        {
-            continue;
-        }
-        let (target_endpoint, target_did) = if let Some((low, high, pinned)) =
-            pinned_routing.as_ref()
-        {
-            let self_did = crate::identity::service_did();
-            let candidate_did =
-                if crate::identity::dids_equivalent(&pinned.coordinator_did, &self_did) {
-                    pinned
-                        .home_for(low, high, other_did)
-                        .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?
-                } else {
-                    pinned.coordinator_did.as_str()
-                };
-            if crate::identity::dids_equivalent(candidate_did, &self_did) {
-                continue;
+    use futures::stream::{self, StreamExt};
+
+    let concurrency = crate::federation::fanout_concurrency();
+    let pinned_routing_ref = pinned_routing.as_ref();
+    let mut results = stream::iter(participants)
+        .map(|other_did| async move {
+            let other_did = other_did.as_str();
+            if crate::identity::canonical_did(other_did) == crate::identity::canonical_did(actor_did)
+            {
+                return Ok::<(), ChatFailure>(());
             }
-            let target = crate::federation::canonical_relay::resolve_recorded_coordinator(
-                pool,
-                candidate_did,
-            )
-            .await
-            .map_err(|error| match error {
-                ref error
-                    if !error.is_retryable() && !matches!(error, FederationError::Storage(_)) =>
-                {
-                    tracing::error!(?error, "Failed to resolve pinned application entry peer");
-                    ChatFailure::invariant(ENDPOINT)
+            // A deleted party's home gets none of this conversation's later entries.
+            if crate::federation::canonical_relay::account_deleted_in(pool, convo_id, other_did)
+                .await
+                .map_err(|_| ChatFailure::storage(ENDPOINT))?
+            {
+                return Ok(());
+            }
+            let (target_endpoint, target_did) = if let Some((low, high, pinned)) =
+                pinned_routing_ref
+            {
+                let self_did = crate::identity::service_did();
+                let candidate_did =
+                    if crate::identity::dids_equivalent(&pinned.coordinator_did, &self_did) {
+                        pinned
+                            .home_for(low, high, other_did)
+                            .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?
+                    } else {
+                        pinned.coordinator_did.as_str()
+                    };
+                if crate::identity::dids_equivalent(candidate_did, &self_did) {
+                    return Ok(());
                 }
-                error => c33_failure("Failed to resolve pinned application entry peer", &error),
-            })?;
-            (target.endpoint, target.did)
-        } else {
-            let coord = crate::federation::canonical_relay::resolve_pair_coordinator(
-                pool, actor_did, other_did,
-            )
-            .await
-            .map_err(|error| match error {
-                // The send is committed: a refusal cannot undo it, so a peer that
-                // cannot be routed stays an internal failure (store and transient
-                // failures keep their class).
-                ref error
-                    if !error.is_retryable() && !matches!(error, FederationError::Storage(_)) =>
-                {
-                    tracing::error!(?error, "Failed to resolve application entry peer");
-                    ChatFailure::invariant(ENDPOINT)
-                }
-                error => c33_failure("Failed to resolve application entry peer", &error),
-            })?;
-            if coord.is_coordinator {
-                (coord.recipient_home.endpoint, coord.recipient_home.did)
-            } else {
-                (
-                    coord.coordinator_endpoint().to_owned(),
-                    coord.coordinator_did,
+                let target = crate::federation::canonical_relay::resolve_recorded_coordinator(
+                    pool,
+                    candidate_did,
                 )
+                .await
+                .map_err(|error| match error {
+                    ref error
+                        if !error.is_retryable()
+                            && !matches!(error, FederationError::Storage(_)) =>
+                    {
+                        tracing::error!(?error, "Failed to resolve pinned application entry peer");
+                        ChatFailure::invariant(ENDPOINT)
+                    }
+                    error => c33_failure("Failed to resolve pinned application entry peer", &error),
+                })?;
+                (target.endpoint, target.did)
+            } else {
+                let coord = crate::federation::canonical_relay::resolve_pair_coordinator(
+                    pool, actor_did, other_did,
+                )
+                .await
+                .map_err(|error| match error {
+                    // The send is committed: a refusal cannot undo it, so a peer that
+                    // cannot be routed stays an internal failure (store and transient
+                    // failures keep their class).
+                    ref error
+                        if !error.is_retryable()
+                            && !matches!(error, FederationError::Storage(_)) =>
+                    {
+                        tracing::error!(?error, "Failed to resolve application entry peer");
+                        ChatFailure::invariant(ENDPOINT)
+                    }
+                    error => c33_failure("Failed to resolve application entry peer", &error),
+                })?;
+                if coord.is_coordinator {
+                    (coord.recipient_home.endpoint, coord.recipient_home.did)
+                } else {
+                    (
+                        coord.coordinator_endpoint().to_owned(),
+                        coord.coordinator_did,
+                    )
+                }
+            };
+            if crate::identity::canonical_did(&target_did)
+                == crate::identity::canonical_did(&crate::identity::service_did())
+            {
+                return Ok(());
             }
-        };
-        if crate::identity::canonical_did(&target_did)
-            == crate::identity::canonical_did(&crate::identity::service_did())
-        {
-            continue;
-        }
-        let mut typed_entry = entry.clone();
-        typed_entry["$type"] = serde_json::json!("blue.catbird.chat.defs#applicationEntry");
-        let delivery = crate::federation::canonical_relay::DeliverMessageEntryInput {
-            conversation_id: convo_id,
-            entry: typed_entry,
-        };
-        if let Err(error) = crate::federation::canonical_relay::deliver_message_entry_to_peer(
-            &target_endpoint,
-            &target_did,
-            delivery.clone(),
-        )
-        .await
-        {
-            // Committed: the send stands, and its durable queue row delivers
-            // this entry once the peer answers.
-            tracing::warn!(
-                ?error,
-                "Failed to deliver application entry to peer, queueing for retry"
-            );
-            sqlx::query(
-                "INSERT INTO outbound_queue (id, target_ds_did, target_endpoint, method, payload, convo_id, last_error, next_retry_at) \
-                 SELECT $1, $2, $3, $4, $5, $6, $7, $8 \
-                  WHERE NOT EXISTS (SELECT 1 FROM outbound_queue WHERE id = $1) \
-                 ON CONFLICT DO NOTHING",
+            let mut typed_entry = entry.clone();
+            typed_entry["$type"] = serde_json::json!("blue.catbird.chat.defs#applicationEntry");
+            let delivery = crate::federation::canonical_relay::DeliverMessageEntryInput {
+                conversation_id: convo_id,
+                entry: typed_entry,
+            };
+            if let Err(error) = crate::federation::canonical_relay::deliver_message_entry_to_peer(
+                &target_endpoint,
+                &target_did,
+                delivery.clone(),
             )
-            .bind(format!("message-delivery-{entry_id}-{}", crate::identity::canonical_did(&target_did)))
-            .bind(&target_did)
-            .bind(&target_endpoint)
-            .bind("blue.catbird.mlsDS.deliverMessageEntry")
-            .bind(serde_json::to_vec(&delivery).map_err(|_| ChatFailure::invariant(ENDPOINT))?)
-            .bind(convo_id.to_string())
-            .bind(error.to_string())
-            .bind(crate::sim_hooks::current_utc() + chrono::Duration::seconds(5))
-            .execute(pool)
             .await
-            .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+            {
+                // Committed: the send stands, and its durable queue row delivers
+                // this entry once the peer answers.
+                tracing::warn!(
+                    ?error,
+                    "Failed to deliver application entry to peer, queueing for retry"
+                );
+                sqlx::query(
+                    "INSERT INTO outbound_queue (id, target_ds_did, target_endpoint, method, payload, convo_id, last_error, next_retry_at) \
+                     SELECT $1, $2, $3, $4, $5, $6, $7, $8 \
+                      WHERE NOT EXISTS (SELECT 1 FROM outbound_queue WHERE id = $1) \
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(format!(
+                    "message-delivery-{entry_id}-{}",
+                    crate::identity::canonical_did(&target_did)
+                ))
+                .bind(&target_did)
+                .bind(&target_endpoint)
+                .bind("blue.catbird.mlsDS.deliverMessageEntry")
+                .bind(serde_json::to_vec(&delivery).map_err(|_| ChatFailure::invariant(ENDPOINT))?)
+                .bind(convo_id.to_string())
+                .bind(error.to_string())
+                .bind(crate::sim_hooks::current_utc() + chrono::Duration::seconds(5))
+                .execute(pool)
+                .await
+                .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+            }
+            Ok(())
+        })
+        .buffer_unordered(concurrency);
+
+    let mut first_err: Option<ChatFailure> = None;
+    while let Some(res) = results.next().await {
+        if let Err(err) = res {
+            first_err.get_or_insert(err);
         }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
     Ok(())
 }
