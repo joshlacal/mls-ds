@@ -28,7 +28,6 @@ Catbird Chat is cutting over from the interim OpenMLS 0.9 post-quantum cipher su
 | `09-apply-pair-coordinator-pinning-migration.sql` | `catbird_mls` | Run by hand after step 08, and only before deploying an image containing Workstream C P0-2/P1-3 (generation-pinned 1:1 pair coordinator & peer home DS columns on `chat.generations`/`chat.direct_request_attempts` plus `activateReset` rate-limit indexes). Applies `20261215000001_pin_pair_coordinator_per_generation.sql` and records its sqlx SHA-384 checksum, taking the database from 166 to 167 migrations. Read-only preflight by default. |
 | `10-apply-reset-sequencer-migration.sql` | `catbird_mls` | Run by hand after step 09, and only before deploying an image containing Workstream C P2-5a (optional immutable `new_sequencer_did` column on `chat.reset_requests` and local-takeover preservation of `historical_bootstrap_last_seq`). Applies `20261215000002_reset_request_sequencer_migration.sql` and records its sqlx SHA-384 checksum, taking the database from 167 to 168 migrations. Read-only preflight by default. |
 | `11-apply-import-invitation-quota-migration.sql` | `catbird_mls` | Run by hand after step 10, and only before deploying an image that contains the import invitation-limit repair. Applies `20261224000001_restore_historical_bootstrap_invitation_quota.sql` (replaces one function; no table or row changes) and records its sqlx SHA-384 checksum, taking the database from 168 to 169 migrations. Read-only preflight by default. |
-| `12-apply-drop-labyrinth-and-space-host-migration.sql` | `catbird_mls` | **Irreversible.** Run by hand after step 11, once backups, epoch heads and conversation Spaces live on their standalone services. Applies `20261226000001_drop_labyrinth_and_space_host.sql` (drops the `partridge` schema and the Space-host tables) and records its sqlx SHA-384 checksum, taking the database from 169 to 170 migrations. Read-only preflight by default. |
 | `run_pq0010_cutover.py` / `run-pq0010-cutover.sh` | All 3 DBs + Valkey DB 1 | Orchestrates `--dry-run` (`ROLLBACK`) or `--execute-pq0010-cutover` (`BGSAVE`, `pg_dump -Fc` + `pg_restore --list`, systemd quiesce check, `COMMIT`, post-cutover gate, and pre/post `nest` Valkey + Postgres session assertions). |
 | `purge_test_pds_spaces.py` | Swan / PDSes | **Gap 5** allowlist-gated read-only inventory (`--dry-run`) and authenticated XRPC cleanup (`--execute`) of test `blue.catbird.circle*` / `blue.catbird.labyrinth.*` Spaces and `blue.catbird.labyrinth.mailboxKeys` records (never touching non-Catbird Spaces or logging out `nest` sessions). |
 
@@ -159,36 +158,6 @@ sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -d catbird_mls 
 sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -v pq0010_commit=1 -d catbird_mls \
   -f ./scripts/pq0010-cutover/11-apply-import-invitation-quota-migration.sql
 ```
-
-### 11. Step 12: Drop the Partridge and Space-host tables
-
-`12-apply-drop-labyrinth-and-space-host-migration.sql` deletes tables and their rows. An mls-ds image built before the decoupling needs those tables, so once this step commits, going back to an older image also needs the database dump.
-
-Run it only when all of these hold:
-
-- step 11 has committed;
-- `labyrinth-witness`, `labyrinth-recovery` and `atproto-spacesd` are running, and the data they take over has been moved and checked;
-- every client build still in use reads and writes backups through those services;
-- a fresh `pg_dump -Fc` of `catbird_mls` has been restored into a scratch database and checked;
-- `catbird-mls-server.service` is stopped.
-
-It applies `20261226000001_drop_labyrinth_and_space_host.sql` in one transaction and records its sqlx SHA-384 checksum, taking the database from 169 to 170 migrations. It accepts only those two states. Both modes print how many rows each table would lose. A commit is refused while any rows remain unless you pass `pq0010_data_moved=1`, which states that the rows have been moved and checked, or that you have decided to discard them. Preflight first, then commit:
-
-```bash
-sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -d catbird_mls \
-  -f ./scripts/pq0010-cutover/12-apply-drop-labyrinth-and-space-host-migration.sql
-sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -v pq0010_commit=1 -v pq0010_data_moved=1 -d catbird_mls \
-  -f ./scripts/pq0010-cutover/12-apply-drop-labyrinth-and-space-host-migration.sql
-```
-
-**Rolling back step 12.** Until it commits, going back only means running the previous image, because its tables are untouched. After it commits, `12-restore-dropped-tables.sh` puts back just the dropped tables, their rows and the older close-wipe function from the dump, and keeps every message sent since. List first, then commit, with `catbird-mls-server.service` stopped:
-
-```bash
-./scripts/pq0010-cutover/12-restore-dropped-tables.sh <backup-dir>/catbird_mls.dump catbird_mls
-./scripts/pq0010-cutover/12-restore-dropped-tables.sh <backup-dir>/catbird_mls.dump catbird_mls --commit
-```
-
-It runs in one transaction. It stops without changes if the dump lacks one of the tables, if a newer migration has been applied, or if a restored row refers to a conversation that was closed after the dump. Backups that clients wrote to the standalone services after the switch are not copied back.
 
 ## Partial Cutover Recovery
 

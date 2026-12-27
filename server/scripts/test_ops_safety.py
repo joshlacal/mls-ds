@@ -582,7 +582,6 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
                 "09-apply-pair-coordinator-pinning-migration.sql",
                 "10-apply-reset-sequencer-migration.sql",
                 "11-apply-import-invitation-quota-migration.sql",
-                "12-apply-drop-labyrinth-and-space-host-migration.sql",
             ],
         )
         for sql_file in sql_files:
@@ -691,8 +690,7 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             + list(self.PARTRIDGE_MIGRATIONS.values())
             + list(self.PAIR_PIN_MIGRATIONS.values())
             + list(self.RESET_MIGRATION_MIGRATIONS.values())
-            + list(self.IMPORT_QUOTA_MIGRATIONS.values())
-            + list(self.DECOUPLING_MIGRATIONS.values()),
+            + list(self.IMPORT_QUOTA_MIGRATIONS.values()),
         )
         # 04 pins 159 migrations, so the runner must finish before this step.
         self.assertNotIn("05-apply-invite-link-migrations", self.runner_py.read_text())
@@ -861,43 +859,10 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
             self.assertIn(f"'{description}'", step)
         self.assertIn("tgenabled = 'D'", step)
-        # Step 12 starts from the state this step leaves.
-        decoupling_step = (
-            self.cutover_dir / "12-apply-drop-labyrinth-and-space-host-migration.sql"
-        ).read_text()
-        newest_here = list(self.IMPORT_QUOTA_MIGRATIONS.values())[-1]
-        checksum = hashlib.sha384((SERVER / "migrations" / newest_here).read_bytes()).hexdigest()
-        self.assertIn(checksum, decoupling_step)
+        newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
+        self.assertEqual(newest, list(self.IMPORT_QUOTA_MIGRATIONS.values())[-1])
         self.assertNotIn("11-apply-import-invitation-quota", self.runner_py.read_text())
         self.assertNotIn("11-apply-import-invitation-quota", self.runner_sh.read_text())
-
-    DECOUPLING_MIGRATIONS = {
-        "20261226000001": "20261226000001_drop_labyrinth_and_space_host.sql",
-    }
-
-    def test_decoupling_migration_step_pins_real_checksums_and_stays_out_of_the_runner(self):
-        name = "12-apply-drop-labyrinth-and-space-host-migration.sql"
-        step = (self.cutover_dir / name).read_text()
-        self.assertIn("169 AND v_max_version = 20261224000001", step)
-        self.assertIn("170 AND v_max_version = 20261226000001", step)
-        for version, migration in self.DECOUPLING_MIGRATIONS.items():
-            checksum = hashlib.sha384((SERVER / "migrations" / migration).read_bytes()).hexdigest()
-            self.assertIn(checksum, step, migration)
-            self.assertIn(version, step, migration)
-            self.assertIn("\\ir ../../server/migrations/" + migration, step)
-            description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
-            self.assertIn(f"'{description}'", step)
-        rollback = self.cutover_dir / "12-restore-dropped-tables.sh"
-        self.assertEqual(subprocess.run(["bash", "-n", str(rollback)]).returncode, 0)
-        self.assertIn("--single-transaction", rollback.read_text())
-        self.assertNotIn(rollback.name, self.runner_py.read_text())
-        # Rows must be moved, or knowingly discarded, before a commit may delete them.
-        self.assertIn(r"\set pq0010_data_moved 0", step)
-        self.assertLess(step.index("Refusing to delete"), step.index(r"\ir ../../server/migrations/"))
-        newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
-        self.assertEqual(newest, list(self.DECOUPLING_MIGRATIONS.values())[-1])
-        self.assertNotIn("12-apply-drop-labyrinth-and-space-host", self.runner_py.read_text())
-        self.assertNotIn("12-apply-drop-labyrinth-and-space-host", self.runner_sh.read_text())
 
     def _run_cutover_with_stubs(
         self,

@@ -6,7 +6,7 @@ Encrypted history archive records (`blue.catbird.partridge.batch`, `.mek`, `.aut
 - Encrypted archive hosting and capability enforcement live on member `#atproto_spaces` PDSes (with fallback hosting on `atproto-spacesd`).
 - The account’s personal data server publishes `mailboxKeys`. The independent `labyrinth-witness` service provides the second source for checking the directory.
 - v3 hybrid post-quantum recovery-share custody lives in `labyrinth-recovery`.
-- Earlier pre-clean-slate DS-retained batch tables (`thread_storage`, `batches`) were dropped in `20261031200001_clean_slate_spaces_only.sql` (historical notes remain in [SPACE_CONVERSATION_STORAGE_VERIFICATION.md](SPACE_CONVERSATION_STORAGE_VERIFICATION.md)). The remaining `partridge` tables and Space host tables are dropped by `20261226000001_drop_labyrinth_and_space_host.sql`, after their data has moved.
+- Earlier pre-clean-slate DS-retained batch tables (`thread_storage`, `batches`) were dropped in `20261031200001_clean_slate_spaces_only.sql` (historical notes remain in [SPACE_CONVERSATION_STORAGE_VERIFICATION.md](SPACE_CONVERSATION_STORAGE_VERIFICATION.md)). The remaining `partridge` tables and Space host tables are still in the database but unused. A later migration drops them, after their data has moved.
 
 ## Conversation Spaces & Home Relays
 

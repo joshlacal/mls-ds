@@ -6,8 +6,11 @@
 //! 2. `chat` contains zero server-blob tables (`chat.blobs`, `chat.blob_bindings`,
 //!    `chat.blob_upload_tickets`, `chat.blob_usage`), drops raw `push_token` columns from
 //!    `chat.devices`, and caps `chat.metadata_snapshots` at `<= 16 KiB` (`1A`), while carrying
-//!    `chat.device_entry_acks` and `chat.push_gateway_bindings`, and zero Space tables.
-//! 3. The `partridge` and `labyrinth` schemas do not exist.
+//!    `chat.device_entry_acks`, `chat.conversation_spaces`, `chat.conversation_space_syncers`,
+//!    `chat.space_credential_jtis`, `chat.space_delegation_jtis`, and `chat.push_gateway_bindings`.
+//! 3. `partridge` contains strictly `account_erasure_operations`, `epoch_heads`,
+//!    `epoch_head_floors`, `operations`, `recovery_share_events`, and `recovery_shares`
+//!    (zero `labyrinth` schema tables; zero mailbox, thread, MEK, attachment, ORF, or virtual-device tables).
 //! 4. `chat.wipe_closed_conversation_operational_rows` refuses `active` conversations (`23514`)
 //!    and completely wipes operational rows for a closed/superseded conversation across `chat.*`.
 //! 5. `Cargo.toml` carries zero `aws-sdk-s3`, `aws-config`, `a2`, or `ractor` dependencies.
@@ -75,7 +78,14 @@ async fn catalog_enforces_clean_slate_spaces_only_data_line() {
         "chat.devices must hold zero raw push token columns (D2)"
     );
 
-    for required_table in ["chat.device_entry_acks", "chat.push_gateway_bindings"] {
+    for required_table in [
+        "chat.device_entry_acks",
+        "chat.conversation_spaces",
+        "chat.conversation_space_syncers",
+        "chat.space_credential_jtis",
+        "chat.space_delegation_jtis",
+        "chat.push_gateway_bindings",
+    ] {
         let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
             .bind(required_table)
             .fetch_one(&pool)
@@ -87,34 +97,39 @@ async fn catalog_enforces_clean_slate_spaces_only_data_line() {
         );
     }
 
-    for dropped_table in [
-        "chat.conversation_spaces",
-        "chat.conversation_space_syncers",
-        "chat.space_credential_jtis",
-        "chat.space_delegation_jtis",
-    ] {
-        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-            .bind(dropped_table)
-            .fetch_one(&pool)
-            .await
-            .expect("check dropped space table");
-        assert!(
-            !exists,
-            "space table {dropped_table} must be dropped after Labyrinth decoupling"
-        );
-    }
+    let legacy_labyrinth_tables: Vec<String> = sqlx::query_scalar(
+        "SELECT tablename FROM pg_tables WHERE schemaname = 'labyrinth' ORDER BY tablename",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("list legacy labyrinth tables");
+    assert!(
+        legacy_labyrinth_tables.is_empty(),
+        "legacy labyrinth schema must be renamed to partridge; found: {legacy_labyrinth_tables:?}"
+    );
 
-    for dropped_schema in ["partridge", "labyrinth"] {
-        let exists: bool = sqlx::query_scalar("SELECT to_regnamespace($1) IS NOT NULL")
-            .bind(dropped_schema)
-            .fetch_one(&pool)
-            .await
-            .expect("check dropped backup schema");
-        assert!(
-            !exists,
-            "schema {dropped_schema} must be dropped after decoupling"
-        );
-    }
+    let partridge_tables: Vec<String> = sqlx::query_scalar(
+        "SELECT tablename FROM pg_tables WHERE schemaname = 'partridge' ORDER BY tablename",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("list partridge tables");
+    let expected_partridge: BTreeSet<String> = [
+        "account_erasure_operations",
+        "epoch_head_floors",
+        "epoch_heads",
+        "operations",
+        "recovery_share_events",
+        "recovery_shares",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let actual_partridge: BTreeSet<String> = partridge_tables.into_iter().collect();
+    assert_eq!(
+        actual_partridge, expected_partridge,
+        "partridge schema must hold strictly epoch_heads, epoch_head_floors, operations, recovery shares, and account erasure operations"
+    );
 
     let cargo_toml = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read server/Cargo.toml");
@@ -180,6 +195,46 @@ async fn closed_conversation_and_account_purge_wipe_operational_rows() {
     .execute(&pool)
     .await
     .expect("insert chat.device_keys");
+
+    sqlx::query(
+        "INSERT INTO partridge.epoch_heads \
+         (did, epoch_number, epoch_head, previous_epoch_head, epoch_public, epoch_public_bytes, attestation_key_id, received_at) \
+         VALUES ($1, 0, $2, NULL, '{\"epochNumber\":0}'::jsonb, 17, $3, $4)",
+    )
+    .bind(did)
+    .bind(vec![0x44u8; 32])
+    .bind(&key_id)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("insert partridge.epoch_heads");
+
+    sqlx::query("SELECT partridge.purge_mailbox($1)")
+        .bind(did)
+        .execute(&pool)
+        .await
+        .expect("partridge.purge_mailbox must succeed after dropping mailbox/orf tables");
+
+    let remaining_heads: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM partridge.epoch_heads WHERE did = $1")
+            .bind(did)
+            .fetch_one(&pool)
+            .await
+            .expect("count remaining epoch_heads");
+    assert_eq!(remaining_heads, 0, "epoch_heads must wipe on account purge");
+
+    let floor: Option<i64> = sqlx::query_scalar(
+        "SELECT max_epoch_number FROM partridge.epoch_head_floors WHERE did = $1",
+    )
+    .bind(did)
+    .fetch_one(&pool)
+    .await
+    .expect("read epoch_head_floors");
+    assert_eq!(
+        floor,
+        Some(0),
+        "L-F01 epoch_head_floors floor must survive account purge"
+    );
 
     // Verify wipe_closed_conversation_operational_rows returns false on unknown UUID
     let wiped_missing: bool =
