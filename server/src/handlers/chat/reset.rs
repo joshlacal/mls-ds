@@ -276,9 +276,10 @@ fn reset_failure(endpoint: ChatEndpoint, error: ResetFacadeError) -> ChatFailure
         ) if endpoint == ChatEndpoint::ActivateReset => {
             ChatFailure::protocol(endpoint, C::ResetRequestStale)
         }
-        E::Repository(R::RateLimited { retry_after_secs }) => {
-            ChatFailure::protocol_with_retry(endpoint, C::RateLimited, Some(retry_after_secs))
-        }
+        E::Repository(R::RateLimited { retry_after_secs }) => ChatFailure::rate_limited(
+            endpoint,
+            std::num::NonZeroU64::new(retry_after_secs.max(1)).unwrap_or(std::num::NonZeroU64::MIN),
+        ),
         E::Repository(R::NotMember) | E::StateMachine(S::NotMember) => {
             ChatFailure::protocol(endpoint, C::NotMember).with_status(StatusCode::FORBIDDEN)
         }

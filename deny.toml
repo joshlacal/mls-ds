@@ -1,6 +1,16 @@
 # cargo-deny configuration for mls-ds
 # See https://embarkstudios.github.io/cargo-deny/
 
+[advisories]
+version = 2
+yanked = "warn"
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9.10 Marvin Attack — pulled transitively via jsonwebtoken rust_crypto / jose-jwk; mls-ds signs and verifies ES256/HS256 tokens and does not use RSA." },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 is pulled transitively by elliptic-curve 0.13 / p256 0.13 / k256 0.13; no fixed 0.5.x release exists." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is marked unmaintained upstream; no fixed release exists." },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 is pulled transitively by ed25519-dalek 2.2 / x25519-dalek 2.0 / openmls_rust_crypto (5.x copy upgraded to 5.1.x); no fixed 4.x release exists and the opt-in AVX-512 IFMA backend is not enabled." },
+]
+
 [bans]
 multiple-versions = "deny"
 wildcards = "allow"
@@ -28,6 +38,7 @@ skip = [
     { crate = "group@0.13", reason = "pulled transitively by elliptic-curve 0.13" },
     { crate = "k256@0.13", reason = "p256/k256 0.13 vs 0.14 split (0.14 pulled by openmls/hpke-rs)" },
     { crate = "p256@0.13", reason = "p256 0.13 vs 0.14 split out of scope (0.14 pulled by openmls/hpke-rs)" },
+    { crate = "p384@0.13", reason = "pulled transitively by jsonwebtoken 10 (rust_crypto) vs p384 0.14 in openmls/hpke-rs" },
     { crate = "pem-rfc7468@0.7", reason = "pulled transitively by pkcs8 0.10 (p256 0.13)" },
     { crate = "pkcs8@0.10", reason = "pulled transitively by p256 0.13 / k256 0.13" },
     { crate = "primeorder@0.13", reason = "pulled transitively by p256 0.13" },
@@ -60,6 +71,9 @@ skip = [
     { crate = "thiserror-impl@1.0", reason = "pulled transitively by thiserror 1.0" },
     # jacquard-common 0.13.0 / codegen / openmls / libcrux transitive splits
     { crate = "cbor4ii@0.2", reason = "pulled transitively by serde_ipld_dagcbor 0.6 vs cbor4ii 1.2 in jacquard-common 0.13.0" },
+    { crate = "darling@0.23", reason = "pulled transitively by bon-macros 3.9.1 (jacquard-common 0.13.0) vs darling 0.24 in serde_with_macros (jacquard-lexicon 0.13.0)" },
+    { crate = "darling_core@0.23", reason = "pulled transitively by darling 0.23" },
+    { crate = "darling_macro@0.23", reason = "pulled transitively by darling 0.23" },
     { crate = "dashmap@5.5", reason = "pulled transitively by governor 0.6 / moka 0.12 vs dashmap 6.1" },
     { crate = "foldhash@0.1", reason = "pulled transitively by hashbrown 0.15" },
     { crate = "hashbrown@0.14", reason = "pulled transitively by dashmap 6.1 / sqlx 0.8.6" },

@@ -48,7 +48,7 @@ use catbird_server::{
             revoke_inactive_space_credentials_for_conversation,
             revoke_user_space_credentials_across_conversations,
         },
-        space_host_router, SpaceHostConfig, SpaceHostRuntime,
+        space_host_router, SpaceHostConfig, SpaceHostLimits, SpaceHostRuntime,
     },
 };
 use chrono::{DateTime, Utc};
@@ -1584,4 +1584,328 @@ async fn shared_callback_retains_only_independently_authorized_readers() {
         .map(|n| n.body["token"].clone())
         .collect();
     assert_eq!(updates, vec![json!("shared-confirmed-registration")]);
+}
+
+#[tokio::test]
+async fn put_record_enforces_writer_and_space_quotas_and_net_overwrite_delta() {
+    let _env = SPACE_HOST_ENV.lock().await;
+    let authority = "did:web:ds-space.example.com";
+    std::env::set_var("SERVICE_DID", authority);
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
+    let pool = db.connect(4).await;
+    common::http_acceptance::ensure_fence(&pool).await;
+    let fixture = seed_clean_slate_application_fixture(&pool, false, authority, None)
+        .await
+        .unwrap();
+    let space: String = sqlx::query_scalar(
+        "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
+    )
+    .bind(fixture.conversation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let authority_key = P256SigningKey::random(&mut OsRng);
+    let sender_key = P256SigningKey::random(&mut OsRng);
+    let recipient_key = P256SigningKey::random(&mut OsRng);
+
+    // Measure the encoded CBOR size of a small payload (~120 bytes) so our byte quotas are exact.
+    let limits = SpaceHostLimits {
+        max_writer_records: 2,
+        max_writer_bytes: 320,
+        max_space_records: 3,
+        max_space_bytes: 430,
+        ..SpaceHostLimits::default()
+    };
+    let host = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority.to_owned(), authority_key.clone()).with_limits(limits),
+    ));
+    host.register_test_did_endpoint(
+        &fixture.sender_did,
+        sender_key.verifying_key(),
+        "https://sender.example.test",
+    );
+    host.register_test_did_endpoint(
+        &fixture.recipient_did,
+        recipient_key.verifying_key(),
+        "https://recipient.example.test",
+    );
+    let app = space_host_router(host.clone());
+
+    let put_record = |writer_did: &str, writer_key: &P256SigningKey, rkey: &str, pad: usize| {
+        let app = app.clone();
+        let space = space.clone();
+        let writer_did = writer_did.to_owned();
+        let rkey = rkey.to_owned();
+        let jwt = mint_service_jwt_es256(
+            &writer_did,
+            writer_key,
+            &format!("{authority}#atproto_mls"),
+            "com.atproto.space.putRecord",
+        );
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.putRecord")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {jwt}"))
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space,
+                        "repo": writer_did,
+                        "collection": "blue.catbird.partridge.test",
+                        "rkey": rkey,
+                        "record": {
+                            "$type": "blue.catbird.partridge.test",
+                            "payload": "x".repeat(pad),
+                        },
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 65_536)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            (status, body)
+        }
+    };
+
+    // 1. Writer 1 writes 2 records (~115 bytes each, total ~230 bytes <= 320).
+    let (status, _) = put_record(&fixture.sender_did, &sender_key, "3k2quota0001", 60).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = put_record(&fixture.sender_did, &sender_key, "3k2quota0002", 60).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 2. Third distinct record for writer 1 exceeds max_writer_records (2).
+    let (status, body) = put_record(&fixture.sender_did, &sender_key, "3k2quota0003", 10).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["error"], "QuotaExceeded");
+
+    // 3. Overwriting an existing record at the writer record cap is allowed when net byte delta fits.
+    //    Record 1 grows from 60 -> 120 bytes (+60 net, total ~290 <= 320).
+    let (status, _) = put_record(&fixture.sender_did, &sender_key, "3k2quota0001", 120).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 4. Overwriting an existing record that pushes net writer bytes over max_writer_bytes (320) is rejected.
+    let (status, body) = put_record(&fixture.sender_did, &sender_key, "3k2quota0001", 200).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["error"], "QuotaExceeded");
+
+    // 5. Writer 2 tries to write a record that fits writer 2's own byte cap (320),
+    //    but pushes total Space bytes (~290 + ~210 = ~500) above max_space_bytes (430).
+    let (status, body) =
+        put_record(&fixture.recipient_did, &recipient_key, "3k2quota000a", 160).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["error"], "QuotaExceeded");
+
+    // 6. Writer 2 writes a smaller record (~95 bytes, Space total ~385 <= 430, Space records = 3).
+    let (status, _) = put_record(&fixture.recipient_did, &recipient_key, "3k2quota000a", 40).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 7. Writer 2 writes a second record: fits writer 2's record cap (2) and byte cap,
+    //    but exceeds max_space_records (3).
+    let (status, body) =
+        put_record(&fixture.recipient_did, &recipient_key, "3k2quota000b", 10).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["error"], "QuotaExceeded");
+}
+
+#[tokio::test]
+async fn get_repo_enforces_export_concurrency_and_size_caps() {
+    let _env = SPACE_HOST_ENV.lock().await;
+    let authority = "did:web:ds-space.example.com";
+    std::env::set_var("SERVICE_DID", authority);
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
+    let pool = db.connect(4).await;
+    common::http_acceptance::ensure_fence(&pool).await;
+    let fixture = seed_clean_slate_application_fixture(&pool, false, authority, None)
+        .await
+        .unwrap();
+    let space: String = sqlx::query_scalar(
+        "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
+    )
+    .bind(fixture.conversation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let (endpoint, _notices) = start_mock_pds_and_syncer().await;
+    let authority_key = P256SigningKey::random(&mut OsRng);
+    let sender_key = P256SigningKey::random(&mut OsRng);
+    let pop_key = P256SigningKey::random(&mut OsRng);
+
+    let host = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority.to_owned(), authority_key.clone()).with_limits(
+            SpaceHostLimits {
+                max_export_concurrency: 1,
+                max_export_records: 10,
+                max_export_bytes: 16 * 1024,
+                ..SpaceHostLimits::default()
+            },
+        ),
+    ));
+    host.register_test_did_endpoint(&fixture.sender_did, sender_key.verifying_key(), &endpoint);
+    let app = space_host_router(host.clone());
+
+    // Authorize a Space read credential for sender_did.
+    let auth_resp = reader_subscription(
+        app.clone(),
+        &space,
+        &fixture.sender_did,
+        &sender_key,
+        &pop_key,
+        &endpoint,
+        "export-cap-test-token",
+    )
+    .await;
+    assert_eq!(auth_resp.status(), StatusCode::OK);
+    let auth_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(auth_resp.into_body(), 65_536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let credential = auth_body["credential"].as_str().unwrap().to_owned();
+
+    // Seed two hosted records for sender_did via putRecord.
+    for (rkey, pad) in [("3k2exp000001", 80), ("3k2exp000002", 80)] {
+        let jwt = mint_service_jwt_es256(
+            &fixture.sender_did,
+            &sender_key,
+            &format!("{authority}#atproto_mls"),
+            "com.atproto.space.putRecord",
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/xrpc/com.atproto.space.putRecord")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {jwt}"))
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "space": space,
+                    "repo": fixture.sender_did,
+                    "collection": "blue.catbird.partridge.test",
+                    "rkey": rkey,
+                    "record": {
+                        "$type": "blue.catbird.partridge.test",
+                        "payload": "z".repeat(pad),
+                    },
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    let call_get_repo = |router: &Router| {
+        let router = router.clone();
+        let space = space.clone();
+        let repo = fixture.sender_did.clone();
+        let credential = credential.clone();
+        let pop_key = pop_key.clone();
+        async move {
+            let mut req = Request::builder()
+                .uri(format!(
+                    "/xrpc/com.atproto.space.getRepo?space={}&repo={}",
+                    urlencoding::encode(&space),
+                    urlencoding::encode(&repo),
+                ))
+                .body(Body::empty())
+                .unwrap();
+            *req.headers_mut() = build_signed_space_headers(
+                &pop_key,
+                &credential,
+                authority,
+                Utc::now().timestamp() as u64,
+                &Uuid::new_v4().to_string(),
+            );
+            router.oneshot(req).await.unwrap()
+        }
+    };
+
+    // 1. Concurrency cap: saturate the single export permit -> 503 ExportOverloaded with Retry-After.
+    let held_permit = host
+        .try_acquire_export_permit()
+        .expect("single export permit available");
+    let overloaded = call_get_repo(&app).await;
+    assert_eq!(overloaded.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(overloaded.headers().contains_key("retry-after"));
+    let overloaded_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(overloaded.into_body(), 65_536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(overloaded_body["error"], "ExportOverloaded");
+    drop(held_permit);
+
+    // 2. Once permit is released, get_repo returns 200 OK with a valid .star archive.
+    let ok_resp = call_get_repo(&app).await;
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(
+        ok_resp.headers().get("content-type").unwrap(),
+        "application/vnd.dasl.star"
+    );
+    let star_bytes = axum::body::to_bytes(ok_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert!(petrel_spaces::read_star_metadata(&star_bytes).is_ok());
+
+    // 3. Export row cap: max_export_records = 1 rejects a 2-record repo before buffering.
+    let row_capped_host = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority.to_owned(), authority_key.clone()).with_limits(
+            SpaceHostLimits {
+                max_export_records: 1,
+                max_export_bytes: 16 * 1024,
+                ..SpaceHostLimits::default()
+            },
+        ),
+    ));
+    row_capped_host.register_test_did_endpoint(
+        &fixture.sender_did,
+        sender_key.verifying_key(),
+        &endpoint,
+    );
+    let row_capped_resp = call_get_repo(&space_host_router(row_capped_host)).await;
+    assert_eq!(row_capped_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let row_capped_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(row_capped_resp.into_body(), 65_536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(row_capped_body["error"], "RepoTooLarge");
+
+    // 4. Export byte cap: max_export_bytes = 64 rejects the ~260-byte repo before buffering.
+    let byte_capped_host = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority.to_owned(), authority_key).with_limits(
+            SpaceHostLimits {
+                max_export_records: 10,
+                max_export_bytes: 64,
+                ..SpaceHostLimits::default()
+            },
+        ),
+    ));
+    byte_capped_host.register_test_did_endpoint(
+        &fixture.sender_did,
+        sender_key.verifying_key(),
+        &endpoint,
+    );
+    let byte_capped_resp = call_get_repo(&space_host_router(byte_capped_host)).await;
+    assert_eq!(byte_capped_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let byte_capped_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(byte_capped_resp.into_body(), 65_536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(byte_capped_body["error"], "RepoTooLarge");
 }
