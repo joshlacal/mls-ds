@@ -9,6 +9,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'server/**'
+      - 'codegen/**'
       - 'e2e-tests/**'
       - 'lexicon/**'
       - 'scripts/**'
@@ -22,6 +23,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'server/**'
+      - 'codegen/**'
       - 'e2e-tests/**'
       - 'lexicon/**'
       - 'scripts/**'
@@ -120,45 +122,18 @@ jobs:
       - name: Install ripgrep (required by static policy lint scripts)
         run: sudo apt-get install -y ripgrep
 
-      - name: Report full-repository Rust formatting
-        working-directory: ./server
+      - name: Check Rust formatting
         run: |
-          if cargo fmt -- --check > "$RUNNER_TEMP/mls-full-rustfmt.log" 2>&1; then
-            echo "Full-repository Rust formatting passed."
-          elif [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            echo "::warning::Full-repository formatting has baseline debt; the PR changed-line gate below remains required. See the rustfmt artifact."
-          else
-            cat "$RUNNER_TEMP/mls-full-rustfmt.log"
-            exit 1
-          fi
-
-      - name: Preserve complete Rust formatting evidence
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: full-repository-rustfmt
-          path: ${{ runner.temp }}/mls-full-rustfmt.log
-
-      - name: Check Rust formatting on changed PR lines
-        if: github.event_name == 'pull_request'
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python3 server/scripts/check_rustfmt_changed_lines.py --base "$PR_BASE_SHA"
-
-      - name: Verify formatting gate behavior
-        if: github.event_name == 'pull_request'
-        run: python3 server/scripts/test_check_rustfmt_changed_lines.py
+          cargo fmt --all --check
+          (cd e2e-tests && cargo fmt --all --check)
 
       - name: Run linting
         working-directory: ./server
         run: |
           # --all-targets covers tests/benches/examples in addition to
-          # --lib --bins. The narrower scope was a chore/ci-cleanup-era
-          # transitional shim while pre-existing clippy warnings in test
-          # code were being cleaned up; that work landed in chore/ci-cleanup.
-          # Don't drop back to --lib --bins without a concrete reason; it
-          # hides real lint regressions in the test suite.
-          cargo clippy --lib --bins --features namespace-bluecatbird,server-bin
+          # --lib --bins. Don't drop back to --lib --bins without a concrete
+          # reason; it hides real lint regressions in the test suite.
+          cargo clippy --all-targets --features namespace-bluecatbird,server-bin -- -D warnings
 
       - name: Type-check every target
         working-directory: ./server
@@ -183,6 +158,7 @@ jobs:
         run: |
           ./server/scripts/check_deploy_policy.sh
           ./server/scripts/check_chat_production_proof_policy.sh
+          ./server/scripts/check_codegen_guardrails.sh
 
       - name: Verify operations script safety
         # The local-only database reset guard, migration-log redaction, this

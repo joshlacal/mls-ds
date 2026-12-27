@@ -425,6 +425,7 @@ fn require_exact_s2s_scope(
     }
 }
 
+#[allow(clippy::result_large_err)]
 async fn verify_s2s_caller(
     state: &GroupRelayState,
     headers: &HeaderMap,
@@ -501,6 +502,7 @@ fn s2s_auth_failure(error: crate::auth::AuthError) -> Response {
 
 /// This DS's peer-policy store failing decided nothing (500); a policy that
 /// refuses the authenticated caller is `403 NotAuthorized`.
+#[allow(clippy::result_large_err)]
 async fn authorize_s2s_peer(state: &GroupRelayState, caller: &str) -> Result<String, Response> {
     let caller = crate::identity::canonical_did(caller).to_string();
     super::peer_policy::enforce_inbound_peer_policy(&state.pool, &caller)
@@ -2190,6 +2192,7 @@ async fn sequence_relayed_lifecycle(
     .await
 }
 
+#[allow(clippy::result_large_err)]
 async fn sequence_relayed_group_submit_transition(
     state: &GroupRelayState,
     caller_ds: &str,
@@ -2527,6 +2530,7 @@ fn relayed_traffic_failure(
     s2s_err(status, code, code)
 }
 
+#[allow(clippy::result_large_err)]
 async fn sequence_relayed_group_application_send(
     state: &GroupRelayState,
     caller_ds: &str,
@@ -3654,6 +3658,7 @@ async fn handle_deliver_group_entry(
 /// entry, bound to this conversation and signed with the calling sequencer's retained
 /// receipt method its authority names, is stored, verbatim. Resolution completes before
 /// any transaction.
+#[allow(clippy::result_large_err)]
 async fn verify_account_deletion(
     state: &GroupRelayState,
     sequencer_ds: &str,
@@ -4473,6 +4478,7 @@ async fn verify_and_apply_remote_sequencer_migration(
     (StatusCode::OK, Json(json!({ "accepted": true }))).into_response()
 }
 
+#[allow(clippy::result_large_err)]
 async fn verify_and_wipe_remote_closed_conversation(
     state: &GroupRelayState,
     sequencer_ds: &str,

@@ -408,6 +408,7 @@ fn signed_relay_failure(error: SignedRelayError) -> Response {
 }
 
 /// Apply a relayed ACK from an authenticated `caller` at this sequencer.
+#[allow(clippy::result_large_err)]
 pub(super) async fn accept_entry_ack_relay(
     state: &GroupRelayState,
     caller: &str,
@@ -528,6 +529,7 @@ pub(super) async fn accept_entry_ack_relay(
 /// The home of `user_did`, a participant of a conversation this DS sequences:
 /// its recorded participant home, else a C33 pair's declared DS, else this DS.
 /// Any other conversation or user is refused.
+#[allow(clippy::result_large_err)]
 async fn participant_home(
     state: &GroupRelayState,
     conversation_id: Uuid,
@@ -592,6 +594,7 @@ async fn participant_home(
 
 /// Apply a sequencer's notice at this home's mirror of its group: prune exactly
 /// the notified application sequences, keeping their immutable evidence.
+#[allow(clippy::result_large_err)]
 pub(super) async fn accept_entries_pruned_notice(
     state: &GroupRelayState,
     caller: &str,
@@ -648,6 +651,7 @@ pub(super) async fn accept_entries_pruned_notice(
 
 /// Verify `signature` over `bytes` with `signer_did`'s `#atproto` P-256 key,
 /// resolved exactly as the queue resolves a receiver's `FederationReceiptV1` key.
+#[allow(clippy::result_large_err)]
 async fn verify_service_signature(
     signer_did: &str,
     bytes: &[u8],

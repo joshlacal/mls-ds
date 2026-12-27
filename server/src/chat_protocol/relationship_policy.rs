@@ -4819,10 +4819,7 @@ fn block_projection_fence_valid_at<T: PublicTransport>(
                     .zip(&evidence.relationships)
                     .all(|(target, row)| row.actor == request.actor && row.target == *target)
         });
-    if !valid || kinds.len() > 1 || (!plan.requests.is_empty() && kinds.len() != 1) {
-        return false;
-    }
-    true
+    valid && kinds.len() <= 1 && (plan.requests.is_empty() || kinds.len() == 1)
 }
 
 pub fn consume_traffic_projection<T: PublicTransport>(
@@ -4923,10 +4920,7 @@ fn traffic_projection_fence_valid_at<T: PublicTransport>(
                     .zip(&evidence.relationships)
                     .all(|(target, row)| row.actor == request.actor && row.target == *target)
         });
-    if !valid || (kinds.len() > 1) {
-        return false;
-    }
-    true
+    valid && kinds.len() <= 1
 }
 
 #[cfg(test)]
