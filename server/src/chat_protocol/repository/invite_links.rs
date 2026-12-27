@@ -40,8 +40,8 @@ use super::{
     coordinate::canonical_active_coordinate_json,
     delivery::{
         self, AppendEntry, DeliveryRepositoryError, EntryEntitlementKind, EntryRecipient,
-        EventEntitlementKind, EventKind, EventRecipient, NewEvent, NewRecoveryWorkItem,
-        OutboxWorkKind, RecoveryWorkSourceKind, WelcomeDisposition,
+        EventEntitlementKind, EventKind, NewEvent, NewRecoveryWorkItem, OutboxWorkKind,
+        RecoveryWorkSourceKind, WelcomeDisposition,
     },
     key_packages::{self, KeyPackageOwner, KeyPackageRepositoryError, NewKeyPackage},
     prelude::{
@@ -806,47 +806,11 @@ async fn emit_event_to_devices(
     .fetch_one(&mut **transaction)
     .await?;
 
-    let dids: Vec<&str> = audience.iter().map(|(d, _)| d.as_str()).collect();
-    let device_ids: Vec<Uuid> = audience.iter().map(|(_, id)| *id).collect();
-    let locked_rows: Vec<(String, Uuid, Option<i64>)> = sqlx::query_as(
-        r#"
-        WITH input AS (
-            SELECT u.ord, u.user_did, u.device_id
-              FROM unnest($1::text[], $2::uuid[]) WITH ORDINALITY AS u(user_did, device_id, ord)
-        ),
-        locked_devices AS (
-            SELECT i.ord, d.user_did, d.device_id
-              FROM input i
-              JOIN chat.devices d
-                ON d.user_did = i.user_did AND d.device_id = i.device_id
-             ORDER BY i.ord
-               FOR UPDATE OF d
-        )
-        SELECT ld.user_did,
-               ld.device_id,
-               (SELECT max(er.event_position)
-                  FROM chat.event_recipients er
-                 WHERE er.user_did = ld.user_did AND er.device_id = ld.device_id) AS predecessor
-          FROM locked_devices ld
-         ORDER BY ld.ord
-        "#,
-    )
-    .bind(&dids)
-    .bind(&device_ids)
-    .fetch_all(&mut **transaction)
-    .await?;
-    if locked_rows.is_empty() {
+    let recipients =
+        delivery::lock_event_recipients(transaction, &audience, entitlement_kind).await?;
+    if recipients.is_empty() {
         return Ok(None);
     }
-    let recipients: Vec<EventRecipient> = locked_rows
-        .into_iter()
-        .map(|(user_did, device_id, predecessor)| EventRecipient {
-            user_did,
-            device_id,
-            entitlement_kind,
-            audience_predecessor_position: predecessor,
-        })
-        .collect();
     let event_position = delivery::append_event(
         transaction,
         &NewEvent {
