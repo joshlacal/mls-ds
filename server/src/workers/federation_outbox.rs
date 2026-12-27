@@ -145,7 +145,7 @@ async fn process_federation_outbox_tick_with_caps(
     for row in &outcome.accepted {
         debug!(
             row_id = %row.id,
-            target_did = %row.target_service_did,
+            target_did = %crate::crypto::redact_for_log(&row.target_service_did),
             method = %row.method,
             "federation_outbox: atomic handoff completed, source marked done"
         );
@@ -188,10 +188,10 @@ async fn record_handoff_failure(
         Ok(stored_status) => {
             warn!(
                 row_id = %row.id,
-                target_did = %row.target_service_did,
+                target_did = %crate::crypto::redact_for_log(&row.target_service_did),
                 attempts = row.attempts + 1,
                 stored_status,
-                error = %err_msg,
+                error_tag = %crate::crypto::redact_for_log(err_msg),
                 "federation_outbox: handoff failed; row transitioned"
             );
         }
