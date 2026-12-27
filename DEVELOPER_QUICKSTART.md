@@ -1,6 +1,6 @@
 # Build the MLS delivery service
 
-Use the Rust package `catbird-server` (`server/`) to build the delivery service or verify its client and federation routes. Both `catbird-server` and `mls-codegen` enforce `#![forbid(unsafe_code)]`. You can run the route inventory test without starting PostgreSQL or configuring a service identity.
+Use the Rust package `catbird-server` (`server/`) to build the delivery service or verify its client and federation routes. `catbird-server` enforces `#![forbid(unsafe_code)]`. You can run the route inventory test without starting PostgreSQL or configuring a service identity.
 
 ## Build and check the router
 
