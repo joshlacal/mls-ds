@@ -2555,3 +2555,526 @@ async fn device_revocation_insert_and_registration_revoke_commit_past_the_mappin
     conflict(cas_registration_revoke(&mut tx, &wrong).await);
     tx.rollback().await.unwrap();
 }
+
+#[tokio::test]
+async fn batched_event_locks_devices_in_canonical_order_and_rejects_missing() {
+    use crate::chat_protocol::repository::delivery::{
+        append_event, insert_event_recipients, EventEntitlementKind, EventKind, EventRecipient,
+        NewEvent,
+    };
+    use crate::chat_protocol::repository::execution_context::{
+        event_for_test, ExecutionContextHydrationError,
+    };
+    use crate::chat_protocol::state_machine::{DeviceIdentity, PrincipalId};
+
+    let pool = crate::common::chat_protocol::setup_chat_protocol_db(4).await;
+    let did_a = random_plc_did();
+    let did_b = random_plc_did();
+    seed_principal(&pool, &did_a).await;
+    seed_principal(&pool, &did_b).await;
+    let (dev_a1, _, _) = seed_device(&pool, &did_a, "dev-a1").await;
+    let (dev_a2, _, _) = seed_device(&pool, &did_a, "dev-a2").await;
+    let (dev_b1, _, _) = seed_device(&pool, &did_b, "dev-b1").await;
+
+    let id_a1 = DeviceIdentity::new(
+        PrincipalId::new(did_a.as_bytes().to_vec()).unwrap(),
+        *dev_a1.as_bytes(),
+    )
+    .unwrap();
+    let id_a2 = DeviceIdentity::new(
+        PrincipalId::new(did_a.as_bytes().to_vec()).unwrap(),
+        *dev_a2.as_bytes(),
+    )
+    .unwrap();
+    let id_b1 = DeviceIdentity::new(
+        PrincipalId::new(did_b.as_bytes().to_vec()).unwrap(),
+        *dev_b1.as_bytes(),
+    )
+    .unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    let now = clock_now(&pool).await;
+    let instance_id = match sqlx::query_scalar::<_, Uuid>(
+        "SELECT protocol_instance_id FROM chat.protocol_instances WHERE singleton",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .unwrap()
+    {
+        Some(existing) => existing,
+        None => {
+            let id = Uuid::new_v4();
+            let cursor_key_id: String = sqlx::query_scalar("SELECT chat.ed25519_key_id($1)")
+                .bind(random_ref())
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO chat.protocol_instances(singleton, protocol_version, protocol_instance_id, cursor_key_id, created_at) \
+                 VALUES(true, '1', $1, $2, $3)",
+            )
+            .bind(id)
+            .bind(&cursor_key_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            id
+        }
+    };
+
+    // Seed prior events for dev_a1 (pos1) and dev_b1 (pos2), leaving dev_a2 with None.
+    let pos1 = append_event(
+        &mut tx,
+        &NewEvent {
+            event_id: Uuid::new_v4(),
+            event_kind: EventKind::MessageAvailable,
+            payload_bytes: b"prior-1".to_vec(),
+            created_at: now,
+            protocol_instance_id: instance_id,
+        },
+    )
+    .await
+    .unwrap();
+    insert_event_recipients(
+        &mut tx,
+        pos1,
+        &[EventRecipient {
+            user_did: did_a.clone(),
+            device_id: dev_a1,
+            entitlement_kind: EventEntitlementKind::Leaf,
+            audience_predecessor_position: None,
+        }],
+    )
+    .await
+    .unwrap();
+
+    let pos2 = append_event(
+        &mut tx,
+        &NewEvent {
+            event_id: Uuid::new_v4(),
+            event_kind: EventKind::MessageAvailable,
+            payload_bytes: b"prior-2".to_vec(),
+            created_at: now,
+            protocol_instance_id: instance_id,
+        },
+    )
+    .await
+    .unwrap();
+    insert_event_recipients(
+        &mut tx,
+        pos2,
+        &[EventRecipient {
+            user_did: did_b.clone(),
+            device_id: dev_b1,
+            entitlement_kind: EventEntitlementKind::Leaf,
+            audience_predecessor_position: None,
+        }],
+    )
+    .await
+    .unwrap();
+
+    // Pass recipients intentionally unsorted; output must be canonical with exact predecessors.
+    let mut expected = vec![
+        (id_a1.clone(), EventEntitlementKind::Leaf, Some(pos1)),
+        (id_a2.clone(), EventEntitlementKind::Participant, None),
+        (id_b1.clone(), EventEntitlementKind::Leaf, Some(pos2)),
+    ];
+    expected.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let fanout = event_for_test(
+        &mut tx,
+        EventKind::ConversationChanged,
+        b"payload".to_vec(),
+        vec![
+            (id_b1.clone(), EventEntitlementKind::Leaf),
+            (id_a2.clone(), EventEntitlementKind::Participant),
+            (id_a1.clone(), EventEntitlementKind::Leaf),
+        ],
+    )
+    .await
+    .expect("batched event fanout succeeds for multi-device audience");
+    assert_eq!(fanout.recipients, expected);
+
+    // Empty recipient list must short-circuit without error.
+    let empty_fanout = event_for_test(
+        &mut tx,
+        EventKind::ConversationChanged,
+        b"payload".to_vec(),
+        Vec::new(),
+    )
+    .await
+    .expect("empty recipient list succeeds");
+    assert!(empty_fanout.recipients.is_empty());
+
+    // Missing device among valid devices must fail with AudienceMismatch.
+    let missing = DeviceIdentity::new(
+        PrincipalId::new(did_a.as_bytes().to_vec()).unwrap(),
+        *Uuid::new_v4().as_bytes(),
+    )
+    .unwrap();
+    let err = event_for_test(
+        &mut tx,
+        EventKind::ConversationChanged,
+        b"payload".to_vec(),
+        vec![
+            (id_a1, EventEntitlementKind::Leaf),
+            (missing, EventEntitlementKind::Leaf),
+        ],
+    )
+    .await
+    .expect_err("missing device must return AudienceMismatch");
+    assert!(matches!(
+        err,
+        ExecutionContextHydrationError::AudienceMismatch
+    ));
+
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn batched_period_hydration_preserves_order_fallbacks_and_mismatch_errors() {
+    use crate::chat_protocol::repository::execution_context::{
+        closing_leaf_periods_for_test, closing_participant_periods_for_test,
+        participant_period_ids_for_test, ExecutionContextHydrationError,
+    };
+    use crate::chat_protocol::state_machine::{
+        ConversationPersistencePlan, DeviceIdentity, PlanKind, PrincipalId,
+    };
+
+    let pool = crate::common::chat_protocol::setup_chat_protocol_db(4).await;
+    let f = seed_fixture(&pool).await;
+    let did_peer = random_plc_did();
+    let did_missing = random_plc_did();
+    seed_principal(&pool, &did_peer).await;
+    let (peer_dev, peer_key, peer_pub) = seed_device(&pool, &did_peer, "peer-dev").await;
+
+    let mut tx = pool.begin().await.unwrap();
+    let peer_participant_period = Uuid::new_v4();
+    let peer_leaf_period = Uuid::new_v4();
+
+    insert_participant_period(
+        &mut tx,
+        &NewParticipantPeriod {
+            participant_period_id: peer_participant_period,
+            conversation_id: f.conversation_id,
+            user_did: did_peer.clone(),
+            status: ParticipantStatus::Active,
+            role: ParticipantRole::Member,
+            role_transition_id: f.creation_transition_id,
+            role_changed_at: f.accepted_at,
+            invitation: Some(ParticipantInvitation {
+                invitation_transition_id: f.creation_transition_id,
+                invitation_entry_id: f.creation_entry_id,
+                invited_at: f.accepted_at,
+            }),
+            acceptance: Some(ParticipantAcceptance {
+                acceptance_transition_id: f.creation_transition_id,
+                acceptance_entry_id: f.creation_entry_id,
+                accepted_at: f.accepted_at,
+            }),
+            created_by_did: f.actor_did.clone(),
+            created_by_device_id: f.actor_device_id,
+            created_at: f.accepted_at,
+            ds_did: None,
+        },
+    )
+    .await
+    .unwrap();
+    insert_leaf_period(
+        &mut tx,
+        &NewLeafPeriod {
+            leaf_period_id: peer_leaf_period,
+            participant_period_id: peer_participant_period,
+            conversation_id: f.conversation_id,
+            generation: 0,
+            user_did: did_peer.clone(),
+            device_id: peer_dev,
+            leaf_index: 1,
+            basic_credential: format!("{did_peer}#{peer_dev}").into_bytes(),
+            leaf_signature_key: peer_pub,
+            leaf_key_id: peer_key,
+            leaf_auth_generation: 1,
+            origin: LeafOrigin::Genesis,
+            joined_state_version: 0,
+            joined_transition_id: f.creation_transition_id,
+            joined_seq: 1,
+            created_at: f.accepted_at,
+        },
+    )
+    .await
+    .unwrap();
+
+    let actor_principal = PrincipalId::new(f.actor_did.as_bytes().to_vec()).unwrap();
+    let peer_principal = PrincipalId::new(did_peer.as_bytes().to_vec()).unwrap();
+    let missing_principal = PrincipalId::new(did_missing.as_bytes().to_vec()).unwrap();
+    let actor_device =
+        DeviceIdentity::new(actor_principal.clone(), *f.actor_device_id.as_bytes()).unwrap();
+    let peer_device = DeviceIdentity::new(peer_principal.clone(), *peer_dev.as_bytes()).unwrap();
+    let missing_device =
+        DeviceIdentity::new(peer_principal.clone(), *Uuid::new_v4().as_bytes()).unwrap();
+
+    // 1. closing_leaf_periods: multi-device canonical ordering, empty short-circuit, and PeriodMismatch.
+    let mut expected_leaves = vec![
+        (actor_device.clone(), f.leaf_period_id),
+        (peer_device.clone(), peer_leaf_period),
+    ];
+    expected_leaves.sort_by(|left, right| left.0.cmp(&right.0));
+    let plan_leaves = ConversationPersistencePlan::for_test_batch_hydration(
+        *f.conversation_id.as_bytes(),
+        PlanKind::Commit,
+        Vec::new(),
+        vec![peer_device.clone(), actor_device.clone()],
+        Vec::new(),
+    );
+    let actual_leaves = closing_leaf_periods_for_test(&mut tx, &plan_leaves)
+        .await
+        .expect("batched closing_leaf_periods succeeds");
+    assert_eq!(actual_leaves, expected_leaves);
+
+    let empty_plan = ConversationPersistencePlan::for_test_batch_hydration(
+        *f.conversation_id.as_bytes(),
+        PlanKind::Commit,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(closing_leaf_periods_for_test(&mut tx, &empty_plan)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let missing_leaf_plan = ConversationPersistencePlan::for_test_batch_hydration(
+        *f.conversation_id.as_bytes(),
+        PlanKind::Commit,
+        Vec::new(),
+        vec![actor_device.clone(), missing_device],
+        Vec::new(),
+    );
+    assert!(matches!(
+        closing_leaf_periods_for_test(&mut tx, &missing_leaf_plan).await,
+        Err(ExecutionContextHydrationError::PeriodMismatch)
+    ));
+
+    // 2. closing_participant_periods: multi-participant canonical ordering, empty short-circuit, and PeriodMismatch.
+    let mut expected_participants = vec![
+        (actor_principal.clone(), f.participant_period_id),
+        (peer_principal.clone(), peer_participant_period),
+    ];
+    expected_participants.sort_by(|left, right| left.0.cmp(&right.0));
+    let plan_closing_p = ConversationPersistencePlan::for_test_batch_hydration(
+        *f.conversation_id.as_bytes(),
+        PlanKind::Commit,
+        Vec::new(),
+        Vec::new(),
+        vec![peer_principal.clone(), actor_principal.clone()],
+    );
+    let actual_closing_p = closing_participant_periods_for_test(&mut tx, &plan_closing_p)
+        .await
+        .expect("batched closing_participant_periods succeeds");
+    assert_eq!(actual_closing_p, expected_participants);
+
+    assert!(closing_participant_periods_for_test(&mut tx, &empty_plan)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let missing_participant_plan = ConversationPersistencePlan::for_test_batch_hydration(
+        *f.conversation_id.as_bytes(),
+        PlanKind::Commit,
+        Vec::new(),
+        Vec::new(),
+        vec![actor_principal.clone(), missing_principal.clone()],
+    );
+    assert!(matches!(
+        closing_participant_periods_for_test(&mut tx, &missing_participant_plan).await,
+        Err(ExecutionContextHydrationError::PeriodMismatch)
+    ));
+
+    // 3. participant_period_ids: existing rows preserved + deterministic fallback for missing row in exact plan order.
+    let source_entry_id = Uuid::new_v4();
+    let plan_ids = ConversationPersistencePlan::for_test_batch_hydration(
+        *f.conversation_id.as_bytes(),
+        PlanKind::Creation,
+        vec![
+            peer_principal.clone(),
+            missing_principal.clone(),
+            actor_principal.clone(),
+        ],
+        Vec::new(),
+        Vec::new(),
+    );
+    let ids_first = participant_period_ids_for_test(&mut tx, &plan_ids, Some(source_entry_id))
+        .await
+        .expect("batched participant_period_ids succeeds");
+    let ids_second = participant_period_ids_for_test(&mut tx, &plan_ids, Some(source_entry_id))
+        .await
+        .expect("deterministic fallback repeats identically");
+    assert_eq!(ids_first, ids_second);
+    assert_eq!(ids_first.len(), 3);
+    assert_eq!(ids_first[0], peer_participant_period);
+    assert_ne!(ids_first[1], f.participant_period_id);
+    assert_ne!(ids_first[1], peer_participant_period);
+    assert_eq!(ids_first[2], f.participant_period_id);
+
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn batched_invitation_quota_counts_pair_and_recipient_live_across_multiple_recipients() {
+    use crate::chat_protocol::repository::core::hydrate_locked_invitation_quota;
+
+    let pool = crate::common::chat_protocol::setup_chat_protocol_db(4).await;
+    let inviter_fixture = seed_fixture(&pool).await;
+    let other_fixture = seed_fixture(&pool).await;
+
+    let mut recipients = vec![random_plc_did(), random_plc_did(), random_plc_did()];
+    recipients.sort();
+    for did in &recipients {
+        seed_principal(&pool, did).await;
+    }
+
+    let mut tx = pool.begin().await.unwrap();
+    let locked_at: DateTime<Utc> =
+        sqlx::query_scalar("SELECT date_trunc('milliseconds', clock_timestamp())")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+
+    // recipients[0]: 1 pending from inviter + 1 pending from other_inviter -> pair=1, recipient=2
+    insert_participant_period(
+        &mut tx,
+        &NewParticipantPeriod {
+            participant_period_id: Uuid::new_v4(),
+            conversation_id: inviter_fixture.conversation_id,
+            user_did: recipients[0].clone(),
+            status: ParticipantStatus::Pending,
+            role: ParticipantRole::Member,
+            role_transition_id: inviter_fixture.creation_transition_id,
+            role_changed_at: inviter_fixture.accepted_at,
+            invitation: Some(ParticipantInvitation {
+                invitation_transition_id: inviter_fixture.creation_transition_id,
+                invitation_entry_id: inviter_fixture.creation_entry_id,
+                invited_at: inviter_fixture.accepted_at,
+            }),
+            acceptance: None,
+            created_by_did: inviter_fixture.actor_did.clone(),
+            created_by_device_id: inviter_fixture.actor_device_id,
+            created_at: inviter_fixture.accepted_at,
+            ds_did: None,
+        },
+    )
+    .await
+    .unwrap();
+    insert_participant_period(
+        &mut tx,
+        &NewParticipantPeriod {
+            participant_period_id: Uuid::new_v4(),
+            conversation_id: other_fixture.conversation_id,
+            user_did: recipients[0].clone(),
+            status: ParticipantStatus::Pending,
+            role: ParticipantRole::Member,
+            role_transition_id: other_fixture.creation_transition_id,
+            role_changed_at: other_fixture.accepted_at,
+            invitation: Some(ParticipantInvitation {
+                invitation_transition_id: other_fixture.creation_transition_id,
+                invitation_entry_id: other_fixture.creation_entry_id,
+                invited_at: other_fixture.accepted_at,
+            }),
+            acceptance: None,
+            created_by_did: other_fixture.actor_did.clone(),
+            created_by_device_id: other_fixture.actor_device_id,
+            created_at: other_fixture.accepted_at,
+            ds_did: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // recipients[1]: 1 active (non-pending) from inviter + 1 pending from other_inviter -> pair=0, recipient=1
+    insert_participant_period(
+        &mut tx,
+        &NewParticipantPeriod {
+            participant_period_id: Uuid::new_v4(),
+            conversation_id: inviter_fixture.conversation_id,
+            user_did: recipients[1].clone(),
+            status: ParticipantStatus::Active,
+            role: ParticipantRole::Member,
+            role_transition_id: inviter_fixture.creation_transition_id,
+            role_changed_at: inviter_fixture.accepted_at,
+            invitation: Some(ParticipantInvitation {
+                invitation_transition_id: inviter_fixture.creation_transition_id,
+                invitation_entry_id: inviter_fixture.creation_entry_id,
+                invited_at: inviter_fixture.accepted_at,
+            }),
+            acceptance: Some(ParticipantAcceptance {
+                acceptance_transition_id: inviter_fixture.creation_transition_id,
+                acceptance_entry_id: inviter_fixture.creation_entry_id,
+                accepted_at: inviter_fixture.accepted_at,
+            }),
+            created_by_did: inviter_fixture.actor_did.clone(),
+            created_by_device_id: inviter_fixture.actor_device_id,
+            created_at: inviter_fixture.accepted_at,
+            ds_did: None,
+        },
+    )
+    .await
+    .unwrap();
+    insert_participant_period(
+        &mut tx,
+        &NewParticipantPeriod {
+            participant_period_id: Uuid::new_v4(),
+            conversation_id: other_fixture.conversation_id,
+            user_did: recipients[1].clone(),
+            status: ParticipantStatus::Pending,
+            role: ParticipantRole::Member,
+            role_transition_id: other_fixture.creation_transition_id,
+            role_changed_at: other_fixture.accepted_at,
+            invitation: Some(ParticipantInvitation {
+                invitation_transition_id: other_fixture.creation_transition_id,
+                invitation_entry_id: other_fixture.creation_entry_id,
+                invited_at: other_fixture.accepted_at,
+            }),
+            acceptance: None,
+            created_by_did: other_fixture.actor_did.clone(),
+            created_by_device_id: other_fixture.actor_device_id,
+            created_at: other_fixture.accepted_at,
+            ds_did: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // recipients[2]: no rows -> pair=0, recipient=0
+    let guard = hydrate_locked_invitation_quota(
+        &mut tx,
+        &inviter_fixture.actor_did,
+        &recipients,
+        locked_at,
+    )
+    .await
+    .expect("batched invitation quota hydrates");
+
+    let facts = guard.recipient_facts();
+    assert_eq!(facts.len(), 3);
+    assert_eq!(facts[0].recipient_did(), recipients[0]);
+    assert_eq!(facts[0].pair_live(), 1);
+    assert_eq!(facts[0].recipient_live(), 2);
+
+    assert_eq!(facts[1].recipient_did(), recipients[1]);
+    assert_eq!(facts[1].pair_live(), 0);
+    assert_eq!(facts[1].recipient_live(), 1);
+
+    assert_eq!(facts[2].recipient_did(), recipients[2]);
+    assert_eq!(facts[2].pair_live(), 0);
+    assert_eq!(facts[2].recipient_live(), 0);
+
+    // Empty recipient slice must short-circuit cleanly.
+    let empty_guard =
+        hydrate_locked_invitation_quota(&mut tx, &inviter_fixture.actor_did, &[], locked_at)
+            .await
+            .expect("empty recipient scope succeeds");
+    assert!(empty_guard.recipient_facts().is_empty());
+
+    tx.rollback().await.unwrap();
+}
