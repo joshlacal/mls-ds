@@ -1991,5 +1991,135 @@ class PurgeHelperSessionRoutingTests(unittest.TestCase):
         self.assertTrue(all(m == "GET" for m, _p, _q, _b in pds.requests))
 
 
+class ReleaseDeploymentTests(unittest.TestCase):
+    deploy_script = REPO / "scripts" / "deploy-mls-release.sh"
+    workflow_text = WORKFLOW.read_text()
+
+    def _run_deploy(self, db_migration, health_mode="ok", runtime_id="uid=999(catbird) gid=999(catbird)",
+                    previous_image=None, skip_migrations="1"):
+        with tempfile.TemporaryDirectory(prefix="mls-release-deploy-") as tmp:
+            root = Path(tmp)
+            stubs = root / "bin"
+            stubs.mkdir()
+            log = root / "calls.log"
+            log.touch()
+            active_file = root / "active-image.txt"
+            state_file = root / "current-image-digest"
+            if previous_image is not None:
+                state_file.write_text(previous_image + "\n")
+                active_file.write_text(previous_image + "\n")
+
+            new_image = "ghcr.io/joshlacal/mls-ds/mls-server@sha256:" + ("a" * 64)
+            manifest = root / "release-manifest.json"
+            manifest.write_text(json.dumps({
+                "schema": 1,
+                "service": "mls-ds",
+                "image": new_image,
+                "runtime_id": runtime_id,
+                "newest_migration": "20261225000001",
+            }))
+
+            (stubs / "psql").write_text(
+                "#!/bin/sh\n"
+                "printf 'psql %s\\n' \"$*\" >> \"$STUB_LOG\"\n"
+                "printf '%s\\n' \"$STUB_DB_MIGRATION\"\n"
+            )
+            (stubs / "catbird-deploy").write_text(
+                "#!/bin/sh\n"
+                "printf 'catbird-deploy SKIP_MIGRATIONS=%s SERVER_PORT=%s %s\\n' "
+                "\"${SKIP_MIGRATIONS:-}\" \"${SERVER_PORT:-}\" \"$*\" >> \"$STUB_LOG\"\n"
+                "printf '%s\\n' \"$1\" > \"$STUB_ACTIVE_FILE\"\n"
+            )
+            (stubs / "curl").write_text(
+                "#!/bin/sh\n"
+                "printf 'curl %s\\n' \"$*\" >> \"$STUB_LOG\"\n"
+                "active=$(cat \"$STUB_ACTIVE_FILE\" 2>/dev/null || true)\n"
+                "if [ \"$STUB_HEALTH_MODE\" = 'fail-new' ] && [ \"$active\" = \"$STUB_NEW_IMAGE\" ]; then\n"
+                "  exit 22\n"
+                "fi\n"
+                "exit 0\n"
+            )
+            for name in ("psql", "catbird-deploy", "curl"):
+                (stubs / name).chmod(0o755)
+
+            env = {
+                "PATH": f"{stubs}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                "STUB_LOG": str(log),
+                "STUB_DB_MIGRATION": str(db_migration),
+                "STUB_HEALTH_MODE": health_mode,
+                "STUB_ACTIVE_FILE": str(active_file),
+                "STUB_NEW_IMAGE": new_image,
+                "MANIFEST_PATH": str(manifest),
+                "STATE_FILE": str(state_file),
+                "DATABASE_URL": f"postgresql://catbird:{SECRET}@127.0.0.1:5432/catbird_mls",
+                "HEALTH_RETRIES": "2",
+                "HEALTH_INTERVAL_SECS": "0",
+                "SKIP_MIGRATIONS": skip_migrations,
+            }
+            cp = subprocess.run(
+                ["bash", str(self.deploy_script)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            return cp, log.read_text(), state_file.read_text().strip() if state_file.exists() else "", new_image
+
+    def test_legacy_conflicting_server_scripts_are_removed(self):
+        for name in ("deploy-update.sh", "deploy.sh", "redeploy.sh", "rebuild.sh"):
+            self.assertFalse((SERVER / name).exists(), f"legacy script server/{name} must be removed")
+
+    def test_workflow_defines_tag_trigger_release_and_environments(self):
+        self.assertIn("- 'v*'", self.workflow_text)
+        self.assertIn("deploy-staging:", self.workflow_text)
+        self.assertIn("deploy-production:", self.workflow_text)
+        self.assertIn("name: staging", self.workflow_text)
+        self.assertIn("name: production", self.workflow_text)
+        self.assertIn("needs: [build, security-scan, deploy-staging]", self.workflow_text)
+        self.assertIn("release:", self.workflow_text)
+        for match in re.finditer(r"^\s*-?\s*uses:\s*(\S+)", self.workflow_text, re.M):
+            self.assertRegex(match.group(1), r"@[0-9a-f]{40}$", match.group(1))
+
+    def test_refuses_deploy_when_schema_is_behind_or_runtime_uid_differs(self):
+        cp, calls, _, _ = self._run_deploy(db_migration="20261224000001")
+        self.assertNotEqual(cp.returncode, 0)
+        self.assertIn("behind release requirement", cp.stderr)
+        self.assertNotIn("catbird-deploy", calls)
+
+        cp, calls, _, _ = self._run_deploy(db_migration="20261225000001", runtime_id="uid=0(root) gid=0(root)")
+        self.assertNotEqual(cp.returncode, 0)
+        self.assertIn("Runtime UID mismatch", cp.stderr)
+        self.assertNotIn("catbird-deploy", calls)
+
+        cp, calls, _, _ = self._run_deploy(db_migration="20261225000001", skip_migrations="0")
+        self.assertNotEqual(cp.returncode, 0)
+        self.assertNotIn("catbird-deploy", calls)
+
+    def test_deploys_verifies_port_3001_health_and_records_digest(self):
+        prev = "ghcr.io/joshlacal/mls-ds/mls-server@sha256:" + ("0" * 64)
+        cp, calls, recorded, new_image = self._run_deploy(
+            db_migration="20261225000001",
+            health_mode="ok",
+            previous_image=prev,
+        )
+        self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+        self.assertIn(f"catbird-deploy SKIP_MIGRATIONS=1 SERVER_PORT=3001 {new_image}", calls)
+        self.assertIn("http://127.0.0.1:3001/health", calls)
+        self.assertEqual(recorded, new_image)
+
+    def test_rolls_back_to_previous_digest_when_port_3001_health_fails(self):
+        prev = "ghcr.io/joshlacal/mls-ds/mls-server@sha256:" + ("0" * 64)
+        cp, calls, recorded, new_image = self._run_deploy(
+            db_migration="20261225000001",
+            health_mode="fail-new",
+            previous_image=prev,
+        )
+        self.assertNotEqual(cp.returncode, 0)
+        self.assertIn(f"catbird-deploy SKIP_MIGRATIONS=1 SERVER_PORT=3001 {new_image}", calls)
+        self.assertIn(f"catbird-deploy SKIP_MIGRATIONS=1 SERVER_PORT=3001 {prev}", calls)
+        self.assertLess(calls.index(new_image), calls.index(prev))
+        self.assertEqual(recorded, prev)
+
+
 if __name__ == "__main__":
     unittest.main()

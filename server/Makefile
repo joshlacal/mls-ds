@@ -47,9 +47,10 @@ test:
 clean:
 	cargo clean
 
-# Deploy (preserve data)
+# Deploy (managed via GitHub Actions mls-deploy.yml / scripts/deploy-mls-release.sh)
 deploy:
-	./deploy-update.sh
+	@echo "Use the GitHub Actions mls-deploy.yml workflow or ../scripts/deploy-mls-release.sh"
+	@exit 1
 
 # Run migrations
 migrate:
@@ -68,7 +69,7 @@ restore:
 
 # Health check
 health-check:
-	./scripts/health-check.sh http://localhost:3000
+	./scripts/health-check.sh http://localhost:3001
 
 # View logs
 logs:
