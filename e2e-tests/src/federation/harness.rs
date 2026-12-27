@@ -10,7 +10,6 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::service_auth_fixture;
-use crate::TestClient;
 use anyhow::{Context, Result};
 use p256::ecdsa::{signature::Verifier, Signature as P256Signature, SigningKey, VerifyingKey};
 use p256::pkcs8::DecodePrivateKey;
@@ -128,16 +127,6 @@ impl Drop for TwoNodeCluster {
 }
 
 impl TwoNodeCluster {
-    /// Build a [`TestClient`] targeting DS1.
-    pub fn ds1_client(&self) -> TestClient {
-        TestClient::new(&self.ds1_url, "test-jwt-secret")
-    }
-
-    /// Build a [`TestClient`] targeting DS2.
-    pub fn ds2_client(&self) -> TestClient {
-        TestClient::new(&self.ds2_url, "test-jwt-secret")
-    }
-
     /// Connect to DS1 PostgreSQL database.
     pub async fn connect_ds1_db(&self) -> Result<tokio_postgres::Client> {
         let (client, connection) = tokio_postgres::connect(&self.ds1_db_url, NoTls)

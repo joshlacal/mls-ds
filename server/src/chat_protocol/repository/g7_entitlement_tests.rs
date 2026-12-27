@@ -2616,7 +2616,6 @@ const B_AUTH_SEAL_ORDERED_REJECTIONS: &[&str] = &[
     "if request.mutation().is_some()",
     "ReadAdmissionBindingError::OperationShape",
     "pre_replay.enrollment_body().is_some()",
-    "pre_replay.auth_transaction_replay().is_some()",
     "ReadAdmissionBindingError::OperationShape",
     "receipt.class() != RepositoryAuthorityClass::ExistingDevice",
     "ReadAdmissionBindingError::AuthorityClass",
@@ -4780,8 +4779,7 @@ async fn b_auth_endpoint_method_and_budget_foreign_use_fail_before_sql() {
     // cryptographically verified request whose proof method DISAGREES with its
     // endpoint cannot be built in this crate, because every
     // `repository_test_evidence` builder derives `method` from
-    // `endpoint.dpop_method()` and the field is private to `dpop`. Building one
-    // would need a full `TrustedNestVerifier` and real ES256 JWTs. The seal's
+    // `endpoint.dpop_method()` and the field is private to `dpop`. The seal's
     // comparison is anchored in source by
     // `b_auth_read_admission_rejects_invalid_receipt_shapes_redacted`, and both
     // of its inputs are executed above.

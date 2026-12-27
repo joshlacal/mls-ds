@@ -2349,7 +2349,7 @@ async fn b4_device_sessions(
 /// `AuthRepositoryError::Database`; every semantic refusal COMMITS. So a request
 /// that reached `authorize_unsigned_request` leaves rows here even though its
 /// transaction produced no authority, while a request refused by
-/// `dpop::verify_ordinary_request_auth` — which runs before `pool.begin()` and
+/// `dpop::standard_service_auth_evidence` — which runs before `pool.begin()` and
 /// takes no pool — leaves none. Row ABSENCE elsewhere (a durable session, an
 /// inventory row) cannot make that distinction, because a rolled-back write is
 /// also absent; this counter can, because it is never rolled back.

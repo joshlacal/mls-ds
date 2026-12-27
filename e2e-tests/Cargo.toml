@@ -30,6 +30,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 base64 = "0.22"
 anyhow = "1"
 async-trait = "0.1"
+# `legacy-orchestrator` remains enabled only because active `encrypted_request_*`
+# E2E suites and `tests/support/live_orchestrator.rs` still import `MLSOrchestrator`.
 catbird_mls = { path = "../../catbird-mls", features = ["e2e-aad", "legacy-orchestrator"] }
 petrel-catbird = { path = "../../PetrelCatbird/rust/petrel-catbird" }
 petrel-core = { path = "../../Petrel/rust/petrel-core" }

@@ -137,3 +137,13 @@ jobs:
       - name: Run two-node federation lifecycle
         working-directory: ./e2e-tests
         run: cargo test $E2E_TESTS_LOCKED --test federation_two_node -- --ignored --test-threads=1
+
+      - name: Build clean-slate federation fixture for live reset/recovery E2E
+        working-directory: ./server
+        run: cargo build $SERVER_LOCKED --features test-support --bin clean_slate_federation_fixture
+
+      - name: Run live leaf recovery and reset E2E suite
+        working-directory: ./e2e-tests
+        env:
+          CLEAN_SLATE_PG_ADMIN_URL: postgresql://catbird:test_password@127.0.0.1:5432/postgres
+        run: cargo test $E2E_TESTS_LOCKED --features labyrinth --test leaf_recovery_reset_live -- --test-threads=1

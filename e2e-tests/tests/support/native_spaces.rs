@@ -281,8 +281,13 @@ impl SpacesPds {
     }
 
     pub fn client_transport(&self, home_ds: &str) -> ClientTransport {
-        ClientTransport::new(
+        let mut rewrites = Vec::new();
+        if let Some(host) = self.pds_did.strip_prefix("did:web:") {
+            rewrites.push((format!("https://{host}"), self.base_url.clone()));
+        }
+        ClientTransport::new_with_rewrites(
             vec![home_ds.to_owned(), self.base_url.clone()],
+            rewrites,
             self.inner.directory.clone(),
         )
     }
@@ -294,6 +299,11 @@ impl SpacesPds {
         let kem = SecretKey::random(&mut rand::rngs::OsRng);
         let kem_did_key = did_key(&kem.public_key());
         let multikey = |did_key: &str| did_key.trim_start_matches("did:key:").to_owned();
+        let advertised_pds = self
+            .pds_did
+            .strip_prefix("did:web:")
+            .map(|host| format!("https://{host}"))
+            .unwrap_or_else(|| self.base_url.replacen("http://", "https://", 1));
         self.inner.directory.publish(
             did,
             json!({
@@ -306,7 +316,7 @@ impl SpacesPds {
                      "publicKeyMultibase": multikey(&kem_did_key)},
                 ],
                 "service": [{"id": "#atproto_pds", "type": "AtprotoPersonalDataServer",
-                             "serviceEndpoint": self.base_url.replacen("http://", "https://", 1)}],
+                             "serviceEndpoint": advertised_pds}],
             }),
         );
         let mut world = self.inner.world.lock().unwrap();
@@ -2016,6 +2026,7 @@ struct AccountSession {
 pub struct ClientTransport {
     directory: DidDirectory,
     allowed_origins: Vec<String>,
+    origin_rewrites: Vec<(String, String)>,
     http: reqwest::Client,
     pub blocked_attempts: AtomicUsize,
     chat_bearer_token: Mutex<Option<String>>,
@@ -2025,11 +2036,28 @@ pub struct ClientTransport {
 
 impl ClientTransport {
     fn new(allowed_origins: Vec<String>, directory: DidDirectory) -> Self {
+        Self::new_with_rewrites(allowed_origins, Vec::new(), directory)
+    }
+
+    fn new_with_rewrites(
+        allowed_origins: Vec<String>,
+        origin_rewrites: Vec<(String, String)>,
+        directory: DidDirectory,
+    ) -> Self {
         Self {
             directory,
             allowed_origins: allowed_origins
                 .into_iter()
                 .map(|u| u.trim_end_matches('/').to_string())
+                .collect(),
+            origin_rewrites: origin_rewrites
+                .into_iter()
+                .map(|(from, to)| {
+                    (
+                        from.trim_end_matches('/').to_string(),
+                        to.trim_end_matches('/').to_string(),
+                    )
+                })
                 .collect(),
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -2178,11 +2206,21 @@ impl PlatformTransport for ClientTransport {
         }
         // Advertised service endpoints use HTTPS. Map only a known local origin to
         // its corresponding loopback listener, then apply the same outbound check.
-        for origin in &self.allowed_origins {
-            let advertised = origin.replacen("http://", "https://", 1);
+        let mut rewritten = false;
+        for (advertised, origin) in &self.origin_rewrites {
             if let Some(path) = request.url.strip_prefix(&format!("{advertised}/")) {
                 request.url = format!("{origin}/{path}");
+                rewritten = true;
                 break;
+            }
+        }
+        if !rewritten {
+            for origin in &self.allowed_origins {
+                let advertised = origin.replacen("http://", "https://", 1);
+                if let Some(path) = request.url.strip_prefix(&format!("{advertised}/")) {
+                    request.url = format!("{origin}/{path}");
+                    break;
+                }
             }
         }
         self.assert_allowed(&request.url)

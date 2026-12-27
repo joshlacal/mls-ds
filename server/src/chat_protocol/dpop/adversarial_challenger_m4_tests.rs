@@ -1,17 +1,13 @@
 //! Adversarial Challenger M4: Empirical Verification Suite for Cryptographic & Security Gates
 //!
 //! Verifies:
-//! 1. DPoP token parsing and claim validation (unknown fields rejection, JKT mismatch, expired tokens, skew > 60s, corrupted signatures)
+//! 1. Standard ATProto service-auth evidence validation (subject DID, device ID, endpoint NSID, enrollment actor/device binding, `signedAt` window)
 //! 2. Enrollment grant expiry formula `exp == min(iat + 120, auth_time + 300)` with edge cases and arithmetic overflow
-//! 3. Rebind Ed25519 signature checks vs new DPoP JKTs
-//! 4. 32 `blue.catbird.chat.*` endpoints cutover rejection (`CHAT_CUTOVER_ENABLED=false`)
+//! 3. 32 `blue.catbird.chat.*` endpoints cutover rejection (`CHAT_CUTOVER_ENABLED=false`)
 
 #![allow(dead_code)]
 
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use axum::{
     body::Body,
@@ -23,21 +19,21 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
 };
-use ed25519_dalek::SigningKey as Ed25519SigningKey;
-use p256::ecdsa::{signature::Signer, Signature as P256Signature, SigningKey};
+use ed25519_dalek::{Signer, SigningKey as Ed25519SigningKey};
+use p256::ecdsa::SigningKey;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tower_util::ServiceExt;
 
 use crate::{
+    auth::{VerifiedServicePrincipal, MLS_APPVIEW_SERVICE_REF},
     chat_protocol::{
-        dpop::{verify_enrollment_request_auth, verify_ordinary_request_auth, TrustedNestVerifier},
+        dpop::standard_service_auth_evidence,
         error::ChatEndpoint,
         transcript::{decode_and_verify_enrollment_body, decode_canonical_signed_mutation},
         validation::{
             self, ed25519_key_id, enrollment_grant_expiry, CanonicalHttpMethod, CanonicalTimestamp,
-            CanonicalUuidV4, NumericDate, TrustedExternalBase, TrustedRequestInstant,
-            ValidatedChatNsid,
+            NumericDate, TrustedRequestInstant,
         },
     },
     handlers::chat::{chat_router, ChatRuntime},
@@ -46,68 +42,10 @@ use crate::{
 };
 
 const DID: &str = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
+const OTHER_DID: &str = "did:plc:z72i7hdynmk6r22z27h6tvur";
 const DEVICE_ID: &str = "3b241101-e2bb-4255-8caf-4136c566a962";
+const OTHER_DEVICE_ID: &str = "11111111-1111-4111-8111-111111111111";
 const CHAT_INSTANCE: &str = "018f3f6a-7b2c-4d91-8a5e-0f123456789a";
-const TOKEN_JTI: &str = "8cb4f5d2-0d31-4b6f-a9c2-7e18f5403d61";
-const AUTH_TXN: &str = "36e5e67b-98d1-4c47-96d5-44c09bc2b921";
-const ISSUER: &str = "did:web:api.catbird.blue";
-const AUDIENCE: &str = "did:web:chat.catbird.blue";
-
-fn signing_key_p256(fill: u8) -> SigningKey {
-    SigningKey::from_bytes((&[fill; 32]).into()).unwrap()
-}
-
-fn public_jwk(key: &SigningKey) -> Value {
-    let point = key.verifying_key().to_encoded_point(false);
-    json!({
-        "kty": "EC",
-        "crv": "P-256",
-        "x": URL_SAFE_NO_PAD.encode(point.x().unwrap()),
-        "y": URL_SAFE_NO_PAD.encode(point.y().unwrap())
-    })
-}
-
-fn jwk_thumbprint(jwk: &Value) -> String {
-    let canonical = format!(
-        "{{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"{}\",\"y\":\"{}\"}}",
-        jwk["x"].as_str().unwrap(),
-        jwk["y"].as_str().unwrap()
-    );
-    URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.as_bytes()))
-}
-
-fn sign_jwt(header: Value, claims: Value, key: &SigningKey) -> String {
-    let encoded_header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
-    let encoded_claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
-    let signing_input = format!("{encoded_header}.{encoded_claims}");
-    let signature: P256Signature = key.sign(signing_input.as_bytes());
-    format!(
-        "{signing_input}.{}",
-        URL_SAFE_NO_PAD.encode(signature.to_bytes())
-    )
-}
-
-fn dpop_proof(
-    key: &SigningKey,
-    jwk: &Value,
-    htm: &str,
-    htu: &str,
-    access_token: &str,
-    iat: i64,
-    jti_bytes: &[u8],
-) -> String {
-    sign_jwt(
-        json!({"typ":"dpop+jwt","alg":"ES256","jwk":jwk}),
-        json!({
-            "htm": htm,
-            "htu": htu,
-            "ath": URL_SAFE_NO_PAD.encode(Sha256::digest(access_token.as_bytes())),
-            "iat": iat,
-            "jti": URL_SAFE_NO_PAD.encode(jti_bytes)
-        }),
-        key,
-    )
-}
 
 fn sign_chat_body(body: Value, key: &Ed25519SigningKey) -> Vec<u8> {
     let mut wrapper = json!({
@@ -122,7 +60,7 @@ fn sign_chat_body(body: Value, key: &Ed25519SigningKey) -> Vec<u8> {
     serde_json::to_vec(&wrapper).unwrap()
 }
 
-fn enrollment_body(_dpop_jkt: &str, signing_key: &Ed25519SigningKey, package_refs: &[u8]) -> Value {
+fn enrollment_body(signing_key: &Ed25519SigningKey, package_refs: &[u8]) -> Value {
     let key_id = ed25519_key_id(signing_key.verifying_key().as_bytes()).unwrap();
     let key_packages: Vec<_> = package_refs
         .iter()
@@ -169,692 +107,146 @@ fn enrollment_body(_dpop_jkt: &str, signing_key: &Ed25519SigningKey, package_ref
 }
 
 // ---------------------------------------------------------------------------
-// Challenge 1: DPoP Token Parsing & Claim Validation
+// Challenge 1: Standard ATProto Service-Auth Evidence Validation
 // ---------------------------------------------------------------------------
 
 #[test]
-fn challenge_1_unknown_fields_rejection_across_all_structures() {
-    let nest_signing = signing_key_p256(7);
-    let proof_signing = signing_key_p256(9);
-    let allowlisted = BTreeSet::new();
-    let origin = TrustedExternalBase::parse("https://chat.example.net", &allowlisted).unwrap();
-    let endpoint = ValidatedChatNsid::parse("blue.catbird.chat.getEntries").unwrap();
+fn challenge_1_standard_service_auth_evidence_validates_inputs() {
     let method = CanonicalHttpMethod::parse("GET").unwrap();
     let now = TrustedRequestInstant::from_canonical_for_test(
         CanonicalTimestamp::parse("2023-11-14T22:14:20.000Z").unwrap(),
     );
-    let proof_jwk = public_jwk(&proof_signing);
-    let proof_jkt = jwk_thumbprint(&proof_jwk);
-    let trust = TrustedNestVerifier::new(
-        ISSUER,
-        AUDIENCE,
-        CanonicalUuidV4::parse(CHAT_INSTANCE).unwrap(),
-        "nest-key-1",
-        nest_signing.verifying_key().to_owned(),
-        origin.clone(),
-    )
-    .unwrap();
 
-    let valid_token_header = json!({"alg":"ES256","typ":"JWT","kid":"nest-key-1"});
-    let valid_claims = json!({
-        "iss": ISSUER,
-        "sub": DID,
-        "aud": AUDIENCE,
-        "lxm": endpoint.as_str(),
-        "iat": 1_700_000_000_i64,
-        "exp": 1_700_000_120_i64,
-        "jti": TOKEN_JTI,
-        "cnf": {"jkt": proof_jkt},
-        "device_id": DEVICE_ID,
-        "chat_instance": CHAT_INSTANCE
-    });
+    let principal =
+        VerifiedServicePrincipal::for_federated_s2s(DID, "blue.catbird.chat.getEntries");
+    let verified =
+        standard_service_auth_evidence(principal, DEVICE_ID, method.clone(), now.clone(), None)
+            .unwrap();
+    assert!(verified.is_standard_service_auth());
+    assert!(verified.standard_service_evidence().is_some());
+    assert!(verified.dpop_jkt().is_none());
+    assert!(verified.chat_instance().is_none());
+    assert_eq!(verified.subject().as_str(), DID);
+    assert_eq!(verified.device_id().as_str(), DEVICE_ID);
+    assert_eq!(verified.endpoint().as_str(), "blue.catbird.chat.getEntries");
+    assert_eq!(verified.audience(), MLS_APPVIEW_SERVICE_REF);
+    assert_eq!(verified.method().as_str(), "GET");
+    assert!(verified.requires_atomic_replay_consumption());
 
-    // 1.1: Unknown field in Token Header
-    let mut bad_header = valid_token_header.clone();
-    bad_header["unknown_header_field"] = json!("malicious_value");
-    let bad_token = sign_jwt(bad_header, valid_claims.clone(), &nest_signing);
-    let proof = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "GET",
-        &origin.htu(&endpoint),
-        &bad_token,
-        1_700_000_060,
-        &[1; 12],
-    );
+    // Invalid device ID must be rejected
+    let bad_device_principal =
+        VerifiedServicePrincipal::for_federated_s2s(DID, "blue.catbird.chat.getEntries");
     assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {bad_token}"),
-            &proof,
-            &endpoint,
-            &method,
-            &now
+        standard_service_auth_evidence(
+            bad_device_principal,
+            "not-a-uuid",
+            method.clone(),
+            now.clone(),
+            None
         )
         .is_err(),
-        "Must reject unknown field in Token Header"
+        "Must reject malformed device ID"
     );
 
-    // 1.2: Unknown field in ConfirmationClaim (cnf)
-    let mut bad_claims = valid_claims.clone();
-    bad_claims["cnf"] = json!({"jkt": proof_jkt, "unknown_cnf_field": "injected"});
-    let bad_token = sign_jwt(valid_token_header.clone(), bad_claims, &nest_signing);
-    let proof = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "GET",
-        &origin.htu(&endpoint),
-        &bad_token,
-        1_700_000_060,
-        &[1; 12],
-    );
+    // Invalid subject DID must be rejected
+    let bad_did_principal =
+        VerifiedServicePrincipal::for_federated_s2s("not-a-did", "blue.catbird.chat.getEntries");
     assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {bad_token}"),
-            &proof,
-            &endpoint,
-            &method,
-            &now
+        standard_service_auth_evidence(
+            bad_did_principal,
+            DEVICE_ID,
+            method.clone(),
+            now.clone(),
+            None
         )
         .is_err(),
-        "Must reject unknown field in cnf claim"
+        "Must reject malformed subject DID"
     );
 
-    // 1.3: Unknown field in OrdinaryClaims
-    let mut bad_claims = valid_claims.clone();
-    bad_claims["injected_claim"] = json!(true);
-    let bad_token = sign_jwt(valid_token_header.clone(), bad_claims, &nest_signing);
-    let proof = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "GET",
-        &origin.htu(&endpoint),
-        &bad_token,
-        1_700_000_060,
-        &[1; 12],
-    );
+    // Non-chat endpoint NSID must be rejected
+    let bad_nsid_principal =
+        VerifiedServicePrincipal::for_federated_s2s(DID, "com.atproto.server.getSession");
     assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {bad_token}"),
-            &proof,
-            &endpoint,
-            &method,
-            &now
-        )
-        .is_err(),
-        "Must reject unknown field in OrdinaryClaims"
-    );
-
-    // 1.4: Unknown field in DPoP Header
-    let valid_token = sign_jwt(
-        valid_token_header.clone(),
-        valid_claims.clone(),
-        &nest_signing,
-    );
-    let bad_proof = sign_jwt(
-        json!({"typ":"dpop+jwt","alg":"ES256","jwk":proof_jwk,"extra_dpop_header":"malicious"}),
-        json!({
-            "htm": "GET",
-            "htu": origin.htu(&endpoint),
-            "ath": URL_SAFE_NO_PAD.encode(Sha256::digest(valid_token.as_bytes())),
-            "iat": 1_700_000_060_i64,
-            "jti": URL_SAFE_NO_PAD.encode([1_u8; 12])
-        }),
-        &proof_signing,
-    );
-    assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {valid_token}"),
-            &bad_proof,
-            &endpoint,
-            &method,
-            &now
-        )
-        .is_err(),
-        "Must reject unknown field in DPoP Header"
-    );
-
-    // 1.5: Unknown field in PublicP256Jwk
-    let mut bad_jwk = proof_jwk.clone();
-    bad_jwk["kid"] = json!("extra_metadata_forbidden");
-    let bad_proof = sign_jwt(
-        json!({"typ":"dpop+jwt","alg":"ES256","jwk":bad_jwk}),
-        json!({
-            "htm": "GET",
-            "htu": origin.htu(&endpoint),
-            "ath": URL_SAFE_NO_PAD.encode(Sha256::digest(valid_token.as_bytes())),
-            "iat": 1_700_000_060_i64,
-            "jti": URL_SAFE_NO_PAD.encode([1_u8; 12])
-        }),
-        &proof_signing,
-    );
-    assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {valid_token}"),
-            &bad_proof,
-            &endpoint,
-            &method,
-            &now
-        )
-        .is_err(),
-        "Must reject unknown field in PublicP256Jwk"
-    );
-
-    // 1.6: Unknown field in DpopClaims
-    let bad_proof = sign_jwt(
-        json!({"typ":"dpop+jwt","alg":"ES256","jwk":proof_jwk}),
-        json!({
-            "htm": "GET",
-            "htu": origin.htu(&endpoint),
-            "ath": URL_SAFE_NO_PAD.encode(Sha256::digest(valid_token.as_bytes())),
-            "iat": 1_700_000_060_i64,
-            "jti": URL_SAFE_NO_PAD.encode([1_u8; 12]),
-            "unknown_dpop_claim": "injected"
-        }),
-        &proof_signing,
-    );
-    assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {valid_token}"),
-            &bad_proof,
-            &endpoint,
-            &method,
-            &now
-        )
-        .is_err(),
-        "Must reject unknown field in DpopClaims"
+        standard_service_auth_evidence(bad_nsid_principal, DEVICE_ID, method, now, None).is_err(),
+        "Must reject non-chat endpoint NSID"
     );
 }
 
 #[test]
-fn challenge_1_jkt_mismatch_and_key_substitution() {
-    let nest_signing = signing_key_p256(7);
-    let proof_signing_a = signing_key_p256(11);
-    let proof_signing_b = signing_key_p256(13);
-    let origin = TrustedExternalBase::parse("https://chat.example.net", &BTreeSet::new()).unwrap();
-    let endpoint = ValidatedChatNsid::parse("blue.catbird.chat.getEntries").unwrap();
-    let method = CanonicalHttpMethod::parse("GET").unwrap();
+fn challenge_1_standard_service_auth_enrollment_binding_and_signed_at_window() {
+    let body_signing = Ed25519SigningKey::from_bytes(&[23_u8; 32]);
+    let method = CanonicalHttpMethod::parse("POST").unwrap();
     let now = TrustedRequestInstant::from_canonical_for_test(
-        CanonicalTimestamp::parse("2023-11-14T22:14:20.000Z").unwrap(),
+        CanonicalTimestamp::parse("2023-11-14T22:18:20.000Z").unwrap(),
     );
-    let jwk_a = public_jwk(&proof_signing_a);
-    let jkt_a = jwk_thumbprint(&jwk_a);
-    let jwk_b = public_jwk(&proof_signing_b);
-    let jkt_b = jwk_thumbprint(&jwk_b);
-    assert_ne!(jkt_a, jkt_b);
+    let enrollment_raw = sign_chat_body(enrollment_body(&body_signing, &[1_u8]), &body_signing);
 
-    let trust = TrustedNestVerifier::new(
-        ISSUER,
-        AUDIENCE,
-        CanonicalUuidV4::parse(CHAT_INSTANCE).unwrap(),
-        "nest-key-1",
-        nest_signing.verifying_key().to_owned(),
-        origin.clone(),
+    // Matching principal + device succeeds and passes signedAt freshness check
+    let principal =
+        VerifiedServicePrincipal::for_federated_s2s(DID, "blue.catbird.chat.enrollDevice");
+    let verified = standard_service_auth_evidence(
+        principal,
+        DEVICE_ID,
+        method.clone(),
+        now.clone(),
+        Some(decode_and_verify_enrollment_body(&enrollment_raw).unwrap()),
     )
     .unwrap();
+    assert!(verified.is_standard_service_auth());
+    assert!(verified.enrollment_body().is_some());
+    verified
+        .validate_enrollment_first_execution_signed_at()
+        .unwrap();
 
-    // Token signed with cnf.jkt = jkt_a
-    let token = sign_jwt(
-        json!({"alg":"ES256","typ":"JWT","kid":"nest-key-1"}),
-        json!({
-            "iss": ISSUER,
-            "sub": DID,
-            "aud": AUDIENCE,
-            "lxm": endpoint.as_str(),
-            "iat": 1_700_000_000_i64,
-            "exp": 1_700_000_120_i64,
-            "jti": TOKEN_JTI,
-            "cnf": {"jkt": jkt_a},
-            "device_id": DEVICE_ID,
-            "chat_instance": CHAT_INSTANCE
-        }),
-        &nest_signing,
-    );
-
-    // Proof presented signed by key B (jkt_b)
-    let proof_b = dpop_proof(
-        &proof_signing_b,
-        &jwk_b,
-        "GET",
-        &origin.htu(&endpoint),
-        &token,
-        1_700_000_060,
-        &[1; 12],
-    );
+    // Mismatched actor DID between service principal and enrollment body must fail
+    let wrong_actor_principal =
+        VerifiedServicePrincipal::for_federated_s2s(OTHER_DID, "blue.catbird.chat.enrollDevice");
     assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {token}"),
-            &proof_b,
-            &endpoint,
-            &method,
-            &now
+        standard_service_auth_evidence(
+            wrong_actor_principal,
+            DEVICE_ID,
+            method.clone(),
+            now.clone(),
+            Some(decode_and_verify_enrollment_body(&enrollment_raw).unwrap()),
         )
         .is_err(),
-        "Must reject when DPoP proof key JKT != token cnf.jkt"
+        "Must reject enrollment when actor DID does not match service principal"
     );
 
-    // Proof presented with jwk_a in header but signed by key B
-    let fake_proof = sign_jwt(
-        json!({"typ":"dpop+jwt","alg":"ES256","jwk":jwk_a}),
-        json!({
-            "htm": "GET",
-            "htu": origin.htu(&endpoint),
-            "ath": URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes())),
-            "iat": 1_700_000_060_i64,
-            "jti": URL_SAFE_NO_PAD.encode([1_u8; 12])
-        }),
-        &proof_signing_b,
-    );
+    // Mismatched device ID between request and enrollment body must fail
+    let wrong_device_principal =
+        VerifiedServicePrincipal::for_federated_s2s(DID, "blue.catbird.chat.enrollDevice");
     assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {token}"),
-            &fake_proof,
-            &endpoint,
-            &method,
-            &now
+        standard_service_auth_evidence(
+            wrong_device_principal,
+            OTHER_DEVICE_ID,
+            method.clone(),
+            now,
+            Some(decode_and_verify_enrollment_body(&enrollment_raw).unwrap()),
         )
         .is_err(),
-        "Must reject DPoP proof when signature does not match embedded JWK"
+        "Must reject enrollment when device ID does not match enrollment body"
     );
-}
 
-#[test]
-fn challenge_1_token_expiration_lifetime_and_clock_skew() {
-    let nest_signing = signing_key_p256(7);
-    let proof_signing = signing_key_p256(9);
-    let origin = TrustedExternalBase::parse("https://chat.example.net", &BTreeSet::new()).unwrap();
-    let endpoint = ValidatedChatNsid::parse("blue.catbird.chat.getEntries").unwrap();
-    let method = CanonicalHttpMethod::parse("GET").unwrap();
-    let now_ts = 1_700_000_050_i64; // now = 1700000050
-    let now = TrustedRequestInstant::from_canonical_for_test(
-        CanonicalTimestamp::parse("2023-11-14T22:14:10.000Z").unwrap(),
+    // Stale signedAt outside 5-minute window must fail first-execution check
+    let stale_instant = TrustedRequestInstant::from_canonical_for_test(
+        CanonicalTimestamp::parse("2023-11-14T22:23:16.000Z").unwrap(),
     );
-    let proof_jwk = public_jwk(&proof_signing);
-    let proof_jkt = jwk_thumbprint(&proof_jwk);
-    let trust = TrustedNestVerifier::new(
-        ISSUER,
-        AUDIENCE,
-        CanonicalUuidV4::parse(CHAT_INSTANCE).unwrap(),
-        "nest-key-1",
-        nest_signing.verifying_key().to_owned(),
-        origin.clone(),
+    let stale_principal =
+        VerifiedServicePrincipal::for_federated_s2s(DID, "blue.catbird.chat.enrollDevice");
+    let stale_verified = standard_service_auth_evidence(
+        stale_principal,
+        DEVICE_ID,
+        method,
+        stale_instant,
+        Some(decode_and_verify_enrollment_body(&enrollment_raw).unwrap()),
     )
     .unwrap();
-
-    let make_token = |iat: i64, exp: i64| {
-        sign_jwt(
-            json!({"alg":"ES256","typ":"JWT","kid":"nest-key-1"}),
-            json!({
-                "iss": ISSUER,
-                "sub": DID,
-                "aud": AUDIENCE,
-                "lxm": endpoint.as_str(),
-                "iat": iat,
-                "exp": exp,
-                "jti": TOKEN_JTI,
-                "cnf": {"jkt": proof_jkt},
-                "device_id": DEVICE_ID,
-                "chat_instance": CHAT_INSTANCE
-            }),
-            &nest_signing,
-        )
-    };
-
-    // 1. Token not yet active (now < iat)
-    let token = make_token(now_ts + 1, now_ts + 120);
-    let proof = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "GET",
-        &origin.htu(&endpoint),
-        &token,
-        now_ts,
-        &[1; 12],
-    );
     assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {token}"),
-            &proof,
-            &endpoint,
-            &method,
-            &now
-        )
-        .is_err(),
-        "Must reject token with now < iat"
-    );
-
-    // 2. Token expired (now == exp boundary: now >= exp is invalid)
-    let token = make_token(now_ts - 120, now_ts);
-    let proof = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "GET",
-        &origin.htu(&endpoint),
-        &token,
-        now_ts,
-        &[1; 12],
-    );
-    assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {token}"),
-            &proof,
-            &endpoint,
-            &method,
-            &now
-        )
-        .is_err(),
-        "Must reject token with now == exp (expired boundary)"
-    );
-
-    // 3. Token expired (now > exp)
-    let token = make_token(now_ts - 125, now_ts - 5);
-    let proof = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "GET",
-        &origin.htu(&endpoint),
-        &token,
-        now_ts,
-        &[1; 12],
-    );
-    assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {token}"),
-            &proof,
-            &endpoint,
-            &method,
-            &now
-        )
-        .is_err(),
-        "Must reject token with now > exp"
-    );
-
-    // 4. Token lifetime > 120s (exp - iat = 121)
-    let token = make_token(now_ts - 10, now_ts + 111);
-    let proof = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "GET",
-        &origin.htu(&endpoint),
-        &token,
-        now_ts,
-        &[1; 12],
-    );
-    assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {token}"),
-            &proof,
-            &endpoint,
-            &method,
-            &now
-        )
-        .is_err(),
-        "Must reject token with lifetime > 120s"
-    );
-
-    // 5. Reversed lifetime (exp < iat)
-    let token = make_token(now_ts + 50, now_ts - 50);
-    let proof = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "GET",
-        &origin.htu(&endpoint),
-        &token,
-        now_ts,
-        &[1; 12],
-    );
-    assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {token}"),
-            &proof,
-            &endpoint,
-            &method,
-            &now
-        )
-        .is_err(),
-        "Must reject token with exp < iat"
-    );
-
-    // 6. Proof skew testing against now_ts (1700000050)
-    let valid_token = make_token(now_ts - 10, now_ts + 110);
-    // 6a. proof_iat == now + 60 (accepted boundary)
-    let proof_p60 = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "GET",
-        &origin.htu(&endpoint),
-        &valid_token,
-        now_ts + 60,
-        &[2; 12],
-    );
-    assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {valid_token}"),
-            &proof_p60,
-            &endpoint,
-            &method,
-            &now
-        )
-        .is_ok(),
-        "Proof at now + 60s boundary must pass"
-    );
-
-    // 6b. proof_iat == now - 60 (accepted boundary)
-    let proof_m60 = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "GET",
-        &origin.htu(&endpoint),
-        &valid_token,
-        now_ts - 60,
-        &[3; 12],
-    );
-    assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {valid_token}"),
-            &proof_m60,
-            &endpoint,
-            &method,
-            &now
-        )
-        .is_ok(),
-        "Proof at now - 60s boundary must pass"
-    );
-
-    // 6c. proof_iat == now + 61 (rejected skew)
-    let proof_p61 = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "GET",
-        &origin.htu(&endpoint),
-        &valid_token,
-        now_ts + 61,
-        &[4; 12],
-    );
-    assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {valid_token}"),
-            &proof_p61,
-            &endpoint,
-            &method,
-            &now
-        )
-        .is_err(),
-        "Proof at now + 61s skew must be rejected"
-    );
-
-    // 6d. proof_iat == now - 61 (rejected skew)
-    let proof_m61 = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "GET",
-        &origin.htu(&endpoint),
-        &valid_token,
-        now_ts - 61,
-        &[5; 12],
-    );
-    assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {valid_token}"),
-            &proof_m61,
-            &endpoint,
-            &method,
-            &now
-        )
-        .is_err(),
-        "Proof at now - 61s skew must be rejected"
-    );
-}
-
-#[test]
-fn challenge_1_signature_tampering_and_algorithm_confusion() {
-    let nest_signing = signing_key_p256(7);
-    let proof_signing = signing_key_p256(9);
-    let origin = TrustedExternalBase::parse("https://chat.example.net", &BTreeSet::new()).unwrap();
-    let endpoint = ValidatedChatNsid::parse("blue.catbird.chat.getEntries").unwrap();
-    let method = CanonicalHttpMethod::parse("GET").unwrap();
-    let now = TrustedRequestInstant::from_canonical_for_test(
-        CanonicalTimestamp::parse("2023-11-14T22:14:20.000Z").unwrap(),
-    );
-    let proof_jwk = public_jwk(&proof_signing);
-    let proof_jkt = jwk_thumbprint(&proof_jwk);
-    let trust = TrustedNestVerifier::new(
-        ISSUER,
-        AUDIENCE,
-        CanonicalUuidV4::parse(CHAT_INSTANCE).unwrap(),
-        "nest-key-1",
-        nest_signing.verifying_key().to_owned(),
-        origin.clone(),
-    )
-    .unwrap();
-
-    let valid_token = sign_jwt(
-        json!({"alg":"ES256","typ":"JWT","kid":"nest-key-1"}),
-        json!({
-            "iss": ISSUER,
-            "sub": DID,
-            "aud": AUDIENCE,
-            "lxm": endpoint.as_str(),
-            "iat": 1_700_000_000_i64,
-            "exp": 1_700_000_120_i64,
-            "jti": TOKEN_JTI,
-            "cnf": {"jkt": proof_jkt},
-            "device_id": DEVICE_ID,
-            "chat_instance": CHAT_INSTANCE
-        }),
-        &nest_signing,
-    );
-    let valid_proof = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "GET",
-        &origin.htu(&endpoint),
-        &valid_token,
-        1_700_000_060,
-        &[1; 12],
-    );
-
-    // 1. Corrupt token signature
-    let (token_body, _) = valid_token.rsplit_once('.').unwrap();
-    let corrupt_token_sig = format!("{token_body}.{}", URL_SAFE_NO_PAD.encode([0xAA_u8; 64]));
-    assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {corrupt_token_sig}"),
-            &valid_proof,
-            &endpoint,
-            &method,
-            &now
-        )
-        .is_err(),
-        "Must reject corrupted token signature"
-    );
-
-    // 2. Corrupt proof signature
-    let (proof_body, _) = valid_proof.rsplit_once('.').unwrap();
-    let corrupt_proof_sig = format!("{proof_body}.{}", URL_SAFE_NO_PAD.encode([0xBB_u8; 64]));
-    assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {valid_token}"),
-            &corrupt_proof_sig,
-            &endpoint,
-            &method,
-            &now
-        )
-        .is_err(),
-        "Must reject corrupted proof signature"
-    );
-
-    // 3. Algorithm confusion: alg = "none"
-    let none_alg_token = format!("{}.{}.",
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"alg":"none","typ":"JWT","kid":"nest-key-1"})).unwrap()),
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"iss":ISSUER,"sub":DID,"aud":AUDIENCE,"lxm":endpoint.as_str(),"iat":1_700_000_000_i64,"exp":1_700_000_120_i64,"jti":TOKEN_JTI,"cnf":{"jkt":proof_jkt},"device_id":DEVICE_ID,"chat_instance":CHAT_INSTANCE})).unwrap())
-    );
-    assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {none_alg_token}"),
-            &valid_proof,
-            &endpoint,
-            &method,
-            &now
-        )
-        .is_err(),
-        "Must reject alg: 'none'"
-    );
-
-    // 4. Algorithm confusion: typ = "dpop+jwt" on token, or typ = "JWT" on proof
-    let bad_typ_token = sign_jwt(
-        json!({"alg":"ES256","typ":"dpop+jwt","kid":"nest-key-1"}),
-        json!({"iss":ISSUER,"sub":DID,"aud":AUDIENCE,"lxm":endpoint.as_str(),"iat":1_700_000_000_i64,"exp":1_700_000_120_i64,"jti":TOKEN_JTI,"cnf":{"jkt":proof_jkt},"device_id":DEVICE_ID,"chat_instance":CHAT_INSTANCE}),
-        &nest_signing,
-    );
-    assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {bad_typ_token}"),
-            &valid_proof,
-            &endpoint,
-            &method,
-            &now
-        )
-        .is_err(),
-        "Must reject token with typ != 'JWT'"
-    );
-
-    let bad_typ_proof = sign_jwt(
-        json!({"typ":"JWT","alg":"ES256","jwk":proof_jwk}),
-        json!({"htm":"GET","htu":origin.htu(&endpoint),"ath":URL_SAFE_NO_PAD.encode(Sha256::digest(valid_token.as_bytes())),"iat":1_700_000_060_i64,"jti":URL_SAFE_NO_PAD.encode([1_u8; 12])}),
-        &proof_signing,
-    );
-    assert!(
-        verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {valid_token}"),
-            &bad_typ_proof,
-            &endpoint,
-            &method,
-            &now
-        )
-        .is_err(),
-        "Must reject proof with typ != 'dpop+jwt'"
+        stale_verified
+            .validate_enrollment_first_execution_signed_at()
+            .is_err(),
+        "Must reject enrollment whose signedAt is older than 300s"
     );
 }
 
@@ -917,132 +309,6 @@ fn challenge_2_enrollment_grant_expiry_formula_and_overflow_invariants() {
     assert!(
         NumericDate::new(i64::MAX).is_err(),
         "i64::MAX past MAX_SAFE_INTEGER must error"
-    );
-}
-
-#[test]
-fn challenge_2_enrollment_claims_auth_time_window_validation() {
-    let nest_signing = signing_key_p256(17);
-    let proof_signing = signing_key_p256(19);
-    let body_signing = Ed25519SigningKey::from_bytes(&[23_u8; 32]);
-    let origin = TrustedExternalBase::parse("https://chat.example.net", &BTreeSet::new()).unwrap();
-    let endpoint = ValidatedChatNsid::parse("blue.catbird.chat.enrollDevice").unwrap();
-    let now_ts = 1_700_000_300_i64;
-    let now = TrustedRequestInstant::from_canonical_for_test(
-        CanonicalTimestamp::parse("2023-11-14T22:18:20.000Z").unwrap(),
-    );
-    let proof_jwk = public_jwk(&proof_signing);
-    let proof_jkt = jwk_thumbprint(&proof_jwk);
-    let enrollment_raw = sign_chat_body(
-        enrollment_body(&proof_jkt, &body_signing, &[1_u8]),
-        &body_signing,
-    );
-    let body = decode_and_verify_enrollment_body(&enrollment_raw).unwrap();
-    let trust = TrustedNestVerifier::new(
-        ISSUER,
-        AUDIENCE,
-        CanonicalUuidV4::parse(CHAT_INSTANCE).unwrap(),
-        "nest-key-1",
-        nest_signing.verifying_key().to_owned(),
-        origin.clone(),
-    )
-    .unwrap();
-
-    let make_enrollment_token = |iat: i64, exp: i64, auth_time: i64| {
-        sign_jwt(
-            json!({"alg":"ES256","typ":"JWT","kid":"nest-key-1"}),
-            json!({
-                "iss": ISSUER,
-                "sub": DID,
-                "aud": AUDIENCE,
-                "lxm": endpoint.as_str(),
-                "iat": iat,
-                "exp": exp,
-                "jti": TOKEN_JTI,
-                "cnf": {"jkt": proof_jkt},
-                "device_id": DEVICE_ID,
-                "chat_instance": CHAT_INSTANCE,
-                "key_id": body.key_id().as_str(),
-                "signing_key_sha256": URL_SAFE_NO_PAD.encode(body.signing_key_sha256()),
-                "enrollment_transcript_sha256": URL_SAFE_NO_PAD.encode(body.enrollment_transcript_sha256()),
-                "auth_time": auth_time,
-                "auth_txn": AUTH_TXN
-            }),
-            &nest_signing,
-        )
-    };
-
-    // Case 1: Wrong formula in token (exp is computed incorrectly)
-    // Correct exp for iat=1700000290, auth_time=1700000000 is min(1700000410, 1700000300) = 1700000300
-    // Try token with exp = 1700000350
-    let bad_exp_token = make_enrollment_token(1_700_000_290, 1_700_000_350, 1_700_000_000);
-    let proof = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "POST",
-        &origin.htu(&endpoint),
-        &bad_exp_token,
-        1_700_000_295,
-        &[1; 12],
-    );
-    assert!(
-        verify_enrollment_request_auth(
-            &trust,
-            &format!("DPoP {bad_exp_token}"),
-            &proof,
-            decode_and_verify_enrollment_body(&enrollment_raw).unwrap(),
-            &now
-        )
-        .is_err(),
-        "Must reject enrollment token where exp does not equal formula min(iat+120, auth_time+300)"
-    );
-
-    // Case 2: auth_time in future (auth_time > now_ts)
-    let future_auth_token = make_enrollment_token(now_ts, now_ts + 120, now_ts + 10);
-    let proof = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "POST",
-        &origin.htu(&endpoint),
-        &future_auth_token,
-        now_ts,
-        &[1; 12],
-    );
-    assert!(
-        verify_enrollment_request_auth(
-            &trust,
-            &format!("DPoP {future_auth_token}"),
-            &proof,
-            decode_and_verify_enrollment_body(&enrollment_raw).unwrap(),
-            &now
-        )
-        .is_err(),
-        "Must reject enrollment where auth_time is in future"
-    );
-
-    // Case 3: auth_time outside 300s window (now_ts - auth_time = 301)
-    let old_auth = now_ts - 301;
-    let old_auth_exp = std::cmp::min(now_ts + 60, old_auth + 300);
-    let old_auth_token = make_enrollment_token(now_ts - 10, old_auth_exp, old_auth);
-    let proof = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "POST",
-        &origin.htu(&endpoint),
-        &old_auth_token,
-        now_ts,
-        &[1; 12],
-    );
-    assert!(
-        verify_enrollment_request_auth(
-            &trust,
-            &format!("DPoP {old_auth_token}"),
-            &proof,
-            decode_and_verify_enrollment_body(&enrollment_raw).unwrap(),
-            &now
-        )
-        .is_err(),
-        "Must reject enrollment where now - auth_time > 300s"
     );
 }
 
