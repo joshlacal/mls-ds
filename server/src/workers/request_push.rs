@@ -44,6 +44,9 @@ const WAKE_CONCURRENCY: usize = 8;
 // Each row must be polled before its initial lease expires. Claim the next
 // wave only after the current one has finished dispatching.
 const WAKE_CLAIM_BATCH_SIZE: i64 = WAKE_CONCURRENCY as i64;
+// Up to 32 wakes per queue per tick. A sustained publication backlog must
+// still give transport wakes a turn and let us report errors promptly.
+const MAX_BATCHES_PER_QUEUE: usize = 4;
 const DEVICE_DISPATCH_CONCURRENCY: usize = 8;
 /// A wake still undelivered a day after its row was created is moot and the
 /// row ends `failed`: the wake's own lifetime, not a retry budget. Within it a
@@ -170,8 +173,7 @@ pub async fn run_request_push_worker(pool: PgPool, runtime: Arc<ChatRuntime>) {
     }
 }
 
-/// Drain full batches from `queue` until a partial or empty batch is claimed,
-/// processing each claimed batch with bounded concurrency.
+/// Drain up to one turn of full batches, stopping early on a partial batch.
 async fn drain_queue(
     pool: &PgPool,
     client: &PushGatewayClient,
@@ -183,7 +185,7 @@ async fn drain_queue(
     let mut total = WakeRun::default();
     let mut errors = Vec::new();
     let batch_size = batch_size.clamp(1, WAKE_CLAIM_BATCH_SIZE);
-    loop {
+    for _ in 0..MAX_BATCHES_PER_QUEUE {
         match run_batch(pool, client, authority, worker, queue, None, batch_size).await {
             Ok((batch_run, batch_errors)) => {
                 let claimed = batch_run.claimed;
@@ -308,7 +310,6 @@ async fn process_claimed_wake(
             return Ok(run);
         }
         let wake_ref = &wake;
-        let mut settled_results: Vec<(Uuid, bool)> = Vec::with_capacity(unsettled.len());
         let mut attempts = stream::iter(unsettled)
             .map(|target| async move {
                 let result = client
@@ -316,28 +317,32 @@ async fn process_claimed_wake(
                     .await;
                 (target.device_id, result)
             })
-            .buffer_unordered(DEVICE_DISPATCH_CONCURRENCY);
-        while let Some((device_id, result)) = attempts.next().await {
-            match result {
-                Ok(woken) => {
-                    run.woken += woken;
-                    settled_results.push((device_id, false));
-                }
-                Err(error @ PushDispatchError::Rejected(_)) => {
-                    refusal = Some(WakeFailure::from(error));
-                    settled_results.push((device_id, true));
-                }
-                Err(error) => {
-                    retry = Some(WakeFailure::from(error));
+            .buffer_unordered(DEVICE_DISPATCH_CONCURRENCY)
+            .ready_chunks(DEVICE_DISPATCH_CONCURRENCY);
+        while let Some(ready) = attempts.next().await {
+            let mut settled_results = Vec::with_capacity(ready.len());
+            for (device_id, result) in ready {
+                match result {
+                    Ok(woken) => {
+                        run.woken += woken;
+                        settled_results.push((device_id, false));
+                    }
+                    Err(error @ PushDispatchError::Rejected(_)) => {
+                        refusal = Some(WakeFailure::from(error));
+                        settled_results.push((device_id, true));
+                    }
+                    Err(error) => {
+                        retry = Some(WakeFailure::from(error));
+                    }
                 }
             }
-        }
-        // A transport row is already a single-device job. A publication has one
-        // lease for several devices; a later retry must skip every settled one.
-        if row.queue == Queue::Publication && !settled_results.is_empty() {
-            record_recipient_results(pool, &row, &settled_results)
-                .await
-                .map_err(|_| "direct-request wake recipient settlement failed".to_owned())?;
+            // Persist ready publication results before awaiting slower devices.
+            // A replacement worker must skip these even if this task is cancelled.
+            if row.queue == Queue::Publication && !settled_results.is_empty() {
+                record_recipient_results(pool, &row, &settled_results)
+                    .await
+                    .map_err(|_| "direct-request wake recipient settlement failed".to_owned())?;
+            }
         }
     }
     if let Some(failure) = retry {
@@ -380,7 +385,7 @@ async fn record_recipient_results(
     tx.commit().await
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 async fn record_recipient_result(
     pool: &PgPool,
     row: &ClaimedWake,
@@ -494,7 +499,7 @@ pub async fn run_transport_wake_once_for_test(
     .await
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 async fn claim(
     pool: &PgPool,
     worker: Uuid,
@@ -1039,7 +1044,7 @@ mod tests {
 
         async fn gateway_with_first_wave_barrier(
             statuses: &[u16],
-            barrier: Option<Arc<tokio::sync::Barrier>>,
+            barrier: Option<(usize, Arc<tokio::sync::Barrier>)>,
         ) -> Gateway {
             let wakes = Arc::new(Mutex::new(Vec::new()));
             let queued = Arc::new(Mutex::new(
@@ -1063,7 +1068,7 @@ mod tests {
                             wakes.push((auth, body.to_vec()));
                             wakes.len()
                         };
-                        if let Some(gate) = barrier.filter(|_| arrival <= WAKE_CONCURRENCY) {
+                        if let Some((_, gate)) = barrier.filter(|(count, _)| arrival <= *count) {
                             gate.wait().await;
                             gate.wait().await;
                         }
@@ -1667,7 +1672,9 @@ mod tests {
         async fn slow_first_wave_leaves_later_wakes_unleased_until_dispatch() {
             let (_database, pool) = database().await;
             let barrier = Arc::new(tokio::sync::Barrier::new(WAKE_CONCURRENCY + 1));
-            let gateway = gateway_with_first_wave_barrier(&[], Some(barrier.clone())).await;
+            let gateway =
+                gateway_with_first_wave_barrier(&[], Some((WAKE_CONCURRENCY, barrier.clone())))
+                    .await;
             let fixture = pending(&pool).await;
             register(&pool, &fixture, &gateway.url, true).await;
             let runtime = wake_runtime();
@@ -1701,7 +1708,9 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-                barrier.wait().await;
+                tokio::time::timeout(PUSH_ATTEMPT_TIMEOUT, barrier.wait())
+                    .await
+                    .expect("the first dispatch wave should finish");
                 pending
             };
             let drain = drain_queue(
@@ -1808,14 +1817,67 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn concurrent_multi_device_publication_settles_results_in_batch() {
+        async fn a_full_publication_backlog_yields_to_transport_wakes() {
             let (_database, pool) = database().await;
-            let fixture = pending(&pool).await;
-            // First attempt across 3 devices: 2 succeed (202), 1 transient failure (502).
-            // Retry should wake only the 1 unsettled device (202).
-            let gateway = gateway(&[202, 502, 202, 202]).await;
-            register(&pool, &fixture, &gateway.url, true).await;
-            let (event, outbox) = push_event(&pool, fixture.request_id).await;
+            let gateway = gateway(&[]).await;
+            let runtime = wake_runtime();
+            let (client, authority) = test_parts(&runtime).unwrap();
+            let worker = Uuid::new_v4();
+            let mut publications = Vec::new();
+            for _ in 0..=MAX_BATCHES_PER_QUEUE {
+                let fixture = pending(&pool).await;
+                register(&pool, &fixture, &gateway.url, true).await;
+                let (_, outbox) = push_event(&pool, fixture.request_id).await;
+                publications.push((fixture, outbox));
+            }
+            let (fixture, last) = publications.last().unwrap();
+            let delivery = deliver_to_transport_home(
+                &pool,
+                fixture,
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                "pending",
+                b"transport",
+            )
+            .await
+            .unwrap();
+
+            // Use one-row batches to fill a complete turn with a small fixture.
+            let (first, errors) =
+                drain_queue(&pool, client, authority, worker, Queue::Publication, 1).await;
+            assert!(errors.is_empty());
+            assert_eq!(first.woken, MAX_BATCHES_PER_QUEUE);
+            assert_eq!(
+                queue_state(&pool, OUTBOX_STATE, *last).await,
+                ("pending".into(), 0)
+            );
+            let (transport, errors) =
+                drain_queue(&pool, client, authority, worker, Queue::Transport, 1).await;
+            assert!(errors.is_empty());
+            assert_eq!(transport.woken, 1);
+            assert_eq!(
+                queue_state(&pool, TRANSPORT_STATE, delivery).await,
+                ("delivered".into(), 0)
+            );
+            let (rest, errors) =
+                drain_queue(&pool, client, authority, worker, Queue::Publication, 1).await;
+            assert!(errors.is_empty());
+            assert_eq!(rest.woken, 1);
+            assert_eq!(
+                queue_state(&pool, OUTBOX_STATE, *last).await,
+                ("delivered".into(), 0)
+            );
+            assert_eq!(
+                gateway.wakes.lock().unwrap().len(),
+                MAX_BATCHES_PER_QUEUE + 2
+            );
+            pool.close().await;
+        }
+
+        async fn three_device_publication(pool: &PgPool, gateway_url: &str) -> (Uuid, Uuid) {
+            let fixture = pending(pool).await;
+            register(pool, &fixture, gateway_url, true).await;
+            let (event, outbox) = push_event(pool, fixture.request_id).await;
 
             // Add two additional active recipient devices for the same publication.
             let extra_devices = [Uuid::new_v4(), Uuid::new_v4()];
@@ -2003,6 +2065,77 @@ mod tests {
 
                 tx.commit().await.unwrap();
             }
+            (event, outbox)
+        }
+
+        #[tokio::test]
+        async fn cancelled_publication_retries_only_the_device_still_waiting() {
+            let (_database, pool) = database().await;
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let gateway = gateway_with_first_wave_barrier(&[], Some((1, barrier.clone()))).await;
+            let (event, outbox) = three_device_publication(&pool, &gateway.url).await;
+            let client = wake_runtime();
+            {
+                let send = run_request_push_event_once_for_test(&pool, &client, event);
+                tokio::pin!(send);
+                let wait_for_two = async {
+                    barrier.wait().await;
+                    loop {
+                        let count: i64 = sqlx::query_scalar(
+                            "SELECT count(*) FROM chat.direct_request_push_recipient_results \
+                             WHERE event_id = $1 AND NOT rejected",
+                        )
+                        .bind(event)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                        if count == 2 {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                };
+                tokio::select! {
+                    _ = &mut send => panic!("the gateway still holds one response"),
+                    settled = tokio::time::timeout(PUSH_ATTEMPT_TIMEOUT, wait_for_two) => {
+                        settled.expect("ready results must be durable before the last reply");
+                    }
+                }
+                // Let the gateway finish but cancel the sender without polling it
+                // for the outstanding reply. The replacement worker sees two results.
+                tokio::time::timeout(PUSH_ATTEMPT_TIMEOUT, barrier.wait())
+                    .await
+                    .expect("the outstanding gateway response should be released");
+            }
+            assert_eq!(gateway.wakes.lock().unwrap().len(), 3);
+            let expired = sqlx::query(
+                "UPDATE chat.outbox SET lease_expires_at = clock_timestamp() \
+                 WHERE outbox_id = $1 AND status = 'leased'",
+            )
+            .bind(outbox)
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert_eq!(expired.rows_affected(), 1);
+            let retried = run_request_push_event_once_for_test(&pool, &client, event)
+                .await
+                .unwrap();
+            assert_eq!(retried.woken, 1);
+            assert_eq!(gateway.wakes.lock().unwrap().len(), 4);
+            assert_eq!(
+                queue_state(&pool, OUTBOX_STATE, outbox).await,
+                ("delivered".into(), 0)
+            );
+            pool.close().await;
+        }
+
+        #[tokio::test]
+        async fn concurrent_multi_device_publication_settles_results_in_batch() {
+            let (_database, pool) = database().await;
+            // First attempt across 3 devices: 2 succeed (202), 1 transient failure (502).
+            // Retry should wake only the 1 unsettled device (202).
+            let gateway = gateway(&[202, 502, 202, 202]).await;
+            let (event, outbox) = three_device_publication(&pool, &gateway.url).await;
 
             let client = wake_runtime();
             let first = run_request_push_event_once_for_test(&pool, &client, event).await;
