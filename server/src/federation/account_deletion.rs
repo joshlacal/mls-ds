@@ -2,7 +2,7 @@
 //! relay enqueueing, and held application ciphertext / receipt erasure.
 
 use axum::http::StatusCode;
-use chrono::{DateTime, SecondsFormat, SubsecRound as _, Utc};
+use chrono::{DateTime, Duration, SecondsFormat, SubsecRound as _, Utc};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use sqlx::{Connection as _, PgConnection, Postgres, Transaction};
@@ -15,6 +15,9 @@ use crate::federation::group_relay::{
 use crate::federation::receipt::{AccountDeletion, AccountDeletionEvidence, I13ReceiptSigner};
 use crate::federation::FederationError;
 use crate::storage::DbPool;
+
+/// Days a completed deletion's response stays replayable.
+pub const OPERATION_RETENTION_DAYS: i64 = 7;
 
 const ACCOUNT_DELETED_ENTRY_KIND: &str = "blue.catbird.chat.defs#accountDeletedEntry";
 
@@ -38,6 +41,18 @@ impl AccountDeletionError {
 
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "InvalidRequest", message)
+    }
+
+    pub fn not_authorized(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "NotAuthorized", message)
+    }
+
+    pub fn device_revoked() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "DeviceRevoked",
+            "the calling chat device is not current",
+        )
     }
 
     pub fn internal() -> Self {
@@ -116,6 +131,36 @@ fn account_erasure_digest(did: &str, operation: &[u8; 16]) -> [u8; 32] {
         .into()
 }
 
+/// A positive match is evidence of pending work. An empty queue cannot establish
+/// the account's lifetime home history or transitive completion at other servers.
+pub(crate) async fn has_pending_peer_erasure(
+    pool: &DbPool,
+    did: &str,
+    operation: &[u8; 16],
+) -> Result<bool, AccountDeletionError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.outbound_queue
+          WHERE erasure_operation_digest=$1 AND status IN ('pending', 'in_flight'))",
+    )
+    .bind(account_erasure_digest(did, operation).as_slice())
+    .fetch_one(pool)
+    .await?)
+}
+
+/// `deleteAccountData`: sequence `blue.catbird.chat.defs#accountDeletedEntry`, signed by
+/// `receipt_signer`, across every active conversation this DS sequences where `did`
+/// currently holds active membership, queueing each C33 pair's entry to the peer's
+/// transport-only home `c33_peers` names, and queue the deletion's signed relay to the
+/// sequencer of every group mirror or C33 transport-only conversation `did` takes or took
+/// part in, which applies it there; a mirror is never written here. Prune the ciphertext
+/// of every application message `did` sent through a conversation this DS sequences, and
+/// of every direct-request opening `did` sent that this DS holds as the pair's coordinator
+/// or transport-only home, and erase the payload of every `sendMessage` receipt `did`
+/// completed here, purge push gateway bindings for `did`, and clear the rows this server
+/// still holds from its time as a Partridge and Space host. The run-once claim and the
+/// 7-day `chat.account_deletion_receipts` idempotency record stay. A DS that cannot sign
+/// an owed entry or relay refuses the whole deletion (`SignerUnavailable`), as does a C33
+/// pair `c33_peers` did not resolve (`PeerHomeUnavailable`).
 pub async fn purge_account(
     conn: &mut PgConnection,
     did: &str,
@@ -130,6 +175,21 @@ pub async fn purge_account(
             .operation_id()
             .map_err(AccountDeletionError::invalid)?;
         let operation_digest = account_erasure_digest(did, &operation);
+        // Preserves idempotency after the response expires, without retaining the erased
+        // account identifier or a per-account history in the home ledger.
+        let claimed = sqlx::query(
+            "INSERT INTO chat.account_erasure_claims(operation_digest, cutoff)
+             VALUES ($1,$2) ON CONFLICT DO NOTHING",
+        )
+        .bind(operation_digest.as_slice())
+        .bind(at)
+        .execute(&mut *tx)
+        .await?;
+        if claimed.rows_affected() == 0 {
+            return Ok(0);
+        }
+        // Every nested fan-out, relay and prune notice inherits this transaction-local tag.
+        // No unrelated request can share it, even on a reused pool connection.
         sqlx::query("SELECT set_config('catbird.erasure_operation', $1, true)")
             .bind(hex::encode(operation_digest))
             .execute(&mut *tx)
@@ -688,4 +748,50 @@ fn account_deleted_entry_id(conversation_id: Uuid, did: &str, deleted_at: DateTi
     let mut bytes = [0_u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     uuid::Builder::from_random_bytes(bytes).into_uuid()
+}
+
+/// Counts removed by one retention GC pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GcCounts {
+    pub account_deletion_receipts: u64,
+}
+
+/// Expire `chat.account_deletion_receipts` older than [`OPERATION_RETENTION_DAYS`], up to
+/// `batch` rows. The run-once claims in `chat.account_erasure_claims` never expire.
+pub async fn run_gc(
+    pool: &DbPool,
+    now: DateTime<Utc>,
+    batch: i32,
+) -> Result<GcCounts, AccountDeletionError> {
+    let receipts = sqlx::query(
+        "DELETE FROM chat.account_deletion_receipts
+          WHERE ctid IN (
+            SELECT ctid FROM chat.account_deletion_receipts
+             WHERE created_at < $1
+             ORDER BY created_at
+             LIMIT $2
+             FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(now - Duration::days(OPERATION_RETENTION_DAYS))
+    .bind(i64::from(batch))
+    .execute(pool)
+    .await?;
+    Ok(GcCounts {
+        account_deletion_receipts: receipts.rows_affected(),
+    })
+}
+
+/// Run [`run_gc`] every `interval` for the life of the process.
+pub async fn gc_worker(pool: DbPool, interval: std::time::Duration) {
+    let mut ticker = tokio::time::interval(interval);
+    loop {
+        ticker.tick().await;
+        match run_gc(&pool, Utc::now(), 500).await {
+            Ok(counts) if counts != GcCounts::default() => {
+                tracing::info!(?counts, "account deletion retention pass");
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "account deletion retention pass failed"),
+        }
+    }
 }

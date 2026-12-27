@@ -16,7 +16,7 @@
 | `codegen/` | `mls-codegen` (`gen-lexicons`) | Standalone lexicon codegen tool retained for explicit local schema generation. `catbird-server` imports generated types from `petrel-catbird` (`server/src/blue_catbird.rs`). |
 | `e2e-tests/` | `mls-e2e-tests` (excluded from workspace) | Multi-device, direct-request, reset/failover, and two-node Docker federation integration tests. |
 | `e2e-birdaemon/` | `e2e-birdaemon` (excluded from workspace) | Two-home full-cutover suite exercising `BIRDaemon` against `clean_slate_federation_fixture`. |
-| `scripts/pq0010-cutover/` | SQL & Python ops runners | Transactional `0x0010` clean-slate cutover scripts plus hand-run incremental migration steps `05`–`11` (`159` -> `169` migrations). |
+| `scripts/pq0010-cutover/` | SQL & Python ops runners | Transactional `0x0010` clean-slate cutover scripts plus hand-run incremental migration steps `05`–`12` (`159` -> `171` migrations). |
 
 ## Architecture & Protocol Boundaries
 
@@ -28,7 +28,7 @@
    - Bounded `0xFF02` (`partridge_epoch_floor`) `LeafNode` capability floor extension (`6d157280e87a`, Workstream D §1a).
    - Leaf-per-device (`{did}#{device_uuid}`, up to 10 devices per account); automatic `External Commit` is forbidden (`I3`).
 3. **Client & Federation Surfaces:**
-   - **42 authenticated `blue.catbird.chat.*` HTTP XRPC endpoints** (`blue.catbird.chat.authFull` and `nest`'s `CHAT_ENDPOINTS` also name the retired `relaySpaceCredential` and `relaySpaceRead`), plus public unauthenticated `getInviteLinkPreview` and ticket-authenticated WebSocket `subscribeEvents` (44 mounted `blue.catbird.chat.*` routes total, pinned by `chat_protocol_route_inventory`).
+   - **43 authenticated `blue.catbird.chat.*` HTTP XRPC endpoints** (`blue.catbird.chat.authFull` and `nest`'s `CHAT_ENDPOINTS` also name the retired `relaySpaceCredential` and `relaySpaceRead`), plus public unauthenticated `getInviteLinkPreview` and ticket-authenticated WebSocket `subscribeEvents` (45 mounted `blue.catbird.chat.*` routes total, pinned by `chat_protocol_route_inventory`).
    - **Workstream C resilience (`#109`):** 1:1 Pair coordinator (lowest-sorting normalized `mls-ds` DID) and peer home DS are pinned immutably per generation (`20261215000001`); `activateReset` is rate-limited; `P2-5a` supports admin-signed `generation + 1` sequencer migration via `newSequencerDid` (`20261215000002`); `P2-6` records control-seq continuity markers across generation resets.
    - **Retention and dormancy (`I14`).** Preserve the 72-hour floor for acknowledgement-based pruning, the 30-day application ciphertext ceiling and the 60-day dormancy threshold plus one day for timestamp rounding. Pending device approval expires after seven days by default. Check `server/src/config.rs` and `server/src/chat_protocol/repository/{delivery,expiry_sweep}.rs` before changing these values.
 

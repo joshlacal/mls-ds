@@ -1232,6 +1232,10 @@ async fn main() -> anyhow::Result<()> {
     let chat_router =
         catbird_server::handlers::chat::chat_router::<AppState>().with_state(app_state.clone());
     let base_router = base_router.merge(chat_router);
+    tokio::spawn(catbird_server::federation::account_deletion::gc_worker(
+        db_pool.clone(),
+        std::time::Duration::from_secs(3600),
+    ));
 
     let rendezvous_base_url = std::env::var("RENDEZVOUS_PUBLIC_URL")
         .ok()

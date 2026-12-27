@@ -1621,6 +1621,7 @@ pub(super) fn endpoint_output_schema(nsid: &str) -> Option<&'static Value> {
                 "closeConversation",
                 "createConversation",
                 "createInviteLink",
+                "deleteAccountData",
                 "enrollDevice",
                 "getConversationState",
                 "getConversations",

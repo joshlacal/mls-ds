@@ -6,8 +6,8 @@
 --   server/migrations/20261226000001_drop_labyrinth_and_space_host.sql
 -- and records its exact sqlx SHA-384 checksum in public._sqlx_migrations.
 --
--- ORDER: run this only AFTER 11-apply-import-invitation-quota-migration.sql has
--- committed (169 migrations / 20261224000001) and AFTER Labyrinth epoch heads,
+-- ORDER: run this only AFTER 11b-apply-account-deletion-records-migration.sql has
+-- committed (170 migrations / 20261225000001) and AFTER Labyrinth epoch heads,
 -- conversation Spaces, and recovery shares have been migrated to their
 -- standalone services (labyrinth-witness, atproto-spacesd, labyrinth-recovery).
 --
@@ -15,7 +15,7 @@
 -- and prove that it restores before committing. An mls-ds image built before the
 -- decoupling needs these tables, so rolling the server back after this step also
 -- needs the dump. It is deliberately not part of the runner, for the same reason
--- as steps 05..11.
+-- as steps 05..11b.
 --
 -- SAFETY DEFAULT: Defaults to pq0010_commit=0 (READ ONLY preflight
 -- check + ROLLBACK; never acquires DDL locks on live production).
@@ -54,8 +54,8 @@ SELECT set_config('pq0010.data_moved', :'pq0010_data_moved', true);
 DO $decouple_mig_pre$
 DECLARE
   v_expected_db TEXT := current_setting('pq0010.expected_db');
-  v_prev_sha384 CONSTANT TEXT := 'a512e32e58d75c467cbbcf1d2e87db18fc3ffe7e341d38ee4fe7ab16f14f9c24a20e04056fcf98b131a3b8bc7dcab9c2';
-  v_decouple_sha384 CONSTANT TEXT := 'ce3f3841ca391916f82e184fe34e217c7c81a54c015cdcfa79b0e173ba68ea565d118c750e343f7dea57c1aed18e9b3d';
+  v_prev_sha384 CONSTANT TEXT := '218375d326eac1fb2b356a53af80b6037cce607bbfec67e2250b7ae92b05010ca758ad7fe344415905bf867c80e7704e';
+  v_decouple_sha384 CONSTANT TEXT := 'd7f5190fc68b46ad44c9f0e29fbfc108a0eb957b884ca9b30c5fc8a11af7b74b3c2083774c1f23ff055560b8402c5f1a';
   v_dirty_count BIGINT;
   v_mig_count BIGINT;
   v_max_version BIGINT;
@@ -80,28 +80,28 @@ BEGIN
 
   SELECT checksum INTO v_checksum
     FROM public._sqlx_migrations
-   WHERE version = 20261224000001;
+   WHERE version = 20261225000001;
   ASSERT v_checksum IS NOT NULL,
-    'Migration 20261224000001 is not recorded; run 11-apply-import-invitation-quota-migration.sql before this step';
+    'Migration 20261225000001 is not recorded; run 11b-apply-account-deletion-records-migration.sql before this step';
   ASSERT v_checksum = decode(v_prev_sha384, 'hex'),
-    'Recorded checksum for 20261224000001 does not match expected sqlx SHA-384';
+    'Recorded checksum for 20261225000001 does not match expected sqlx SHA-384';
 
   SELECT count(*), max(version)
     INTO v_mig_count, v_max_version
     FROM public._sqlx_migrations;
 
-  IF v_mig_count = 170 AND v_max_version = 20261226000001 THEN
+  IF v_mig_count = 171 AND v_max_version = 20261226000001 THEN
     SELECT checksum INTO STRICT v_checksum
       FROM public._sqlx_migrations
      WHERE version = 20261226000001;
     ASSERT v_checksum = decode(v_decouple_sha384, 'hex'),
       format('Existing migration 20261226000001 checksum mismatch: got %s, expected %s',
              encode(v_checksum, 'hex'), v_decouple_sha384);
-  ELSIF v_mig_count = 169 AND v_max_version = 20261224000001 THEN
+  ELSIF v_mig_count = 170 AND v_max_version = 20261225000001 THEN
     NULL;
   ELSE
     RAISE EXCEPTION
-      'Unexpected _sqlx_migrations state before decoupling migration: count=%, max_version=% (expected 169/20261224000001 or 170/20261226000001)',
+      'Unexpected _sqlx_migrations state before decoupling migration: count=%, max_version=% (expected 170/20261225000001 or 171/20261226000001)',
       v_mig_count, v_max_version;
   END IF;
 END
@@ -146,7 +146,7 @@ SELECT NOT EXISTS (
 
 DO $decouple_mig_post$
 DECLARE
-  v_decouple_sha384 CONSTANT TEXT := 'ce3f3841ca391916f82e184fe34e217c7c81a54c015cdcfa79b0e173ba68ea565d118c750e343f7dea57c1aed18e9b3d';
+  v_decouple_sha384 CONSTANT TEXT := 'd7f5190fc68b46ad44c9f0e29fbfc108a0eb957b884ca9b30c5fc8a11af7b74b3c2083774c1f23ff055560b8402c5f1a';
   v_mig_count BIGINT;
   v_max_version BIGINT;
   v_checksum BYTEA;
@@ -174,8 +174,8 @@ BEGIN
     INTO v_mig_count, v_max_version
     FROM public._sqlx_migrations
    WHERE success = TRUE;
-  ASSERT v_mig_count = 170 AND v_max_version = 20261226000001,
-    format('Expected 170 successful migrations at max 20261226000001, found count=%s max=%s',
+  ASSERT v_mig_count = 171 AND v_max_version = 20261226000001,
+    format('Expected 171 successful migrations at max 20261226000001, found count=%s max=%s',
            v_mig_count, v_max_version);
 
   SELECT checksum INTO STRICT v_checksum

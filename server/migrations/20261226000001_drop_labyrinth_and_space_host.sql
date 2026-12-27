@@ -4,6 +4,13 @@
 -- omit Space tables, and drops the `partridge` schema (named `labyrinth` before
 -- 20261214000001).
 
+-- An image from before the decoupling can still have recorded account erasures here after
+-- 20261225000001 copied them. Keep those too, so a late retry never erases an account twice.
+INSERT INTO chat.account_erasure_claims (operation_digest, cutoff)
+SELECT operation_digest, cutoff
+  FROM partridge.account_erasure_operations
+ON CONFLICT (operation_digest) DO NOTHING;
+
 DROP VIEW IF EXISTS chat.authorized_space_subscribers;
 
 DROP TRIGGER IF EXISTS space_reader_participant_withdrawn ON chat.participants;

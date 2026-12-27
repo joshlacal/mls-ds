@@ -1,0 +1,84 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.chat.deleteAccountData",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "description": "Delete everything this delivery service stores for the calling account. Replaces blue.catbird.partridge.deleteAccountData and takes the same signed request: the exact JSON body {} (at most 1024 bytes), the Catbird-Partridge-Write and Catbird-Partridge-Write-Signature headers of an enrolled chat device, and the optional device key and revocation proofs. The signed endpointNsid and the service token's lxm must both be blue.catbird.chat.deleteAccountData. In one transaction the service sequences a blue.catbird.chat.defs#accountDeletedEntry in every conversation it orders, queues the signed deletion for every other delivery service involved, and removes the account's stored messages, directory records and push registrations. A retry with the same operationId gets the stored result for 7 days, and a deletion that already ran never runs again. An operationId used under either name cannot be used again under the other. An account that the operator has taken down may still call this. Hosted account shutdown sends Catbird-Require-Erasure-Completion: 1, and then success requires durable evidence that every required peer completed erasure; a queued delivery, missing evidence or a legacy empty response leaves shutdown pending.",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [],
+          "properties": {}
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [],
+          "properties": {
+            "erasureCompletion": {
+              "type": "string",
+              "knownValues": [
+                "confirmed"
+              ],
+              "description": "Present as confirmed only after the service verifies completion for the authenticated deletion operation at every required peer. Hosted callers require this exact value before proceeding with account shutdown."
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "CutoverRequired"
+        },
+        {
+          "name": "DeviceRevoked"
+        },
+        {
+          "name": "IdempotencyConflict"
+        },
+        {
+          "name": "InvalidRequest"
+        },
+        {
+          "name": "InvalidSignature"
+        },
+        {
+          "name": "NotAuthorized"
+        },
+        {
+          "name": "AccountTakedown",
+          "description": "The operator has taken this account down. Only deleting the account's own data is still allowed. This procedure does not return it for a takedown."
+        },
+        {
+          "name": "AccountSessionExpired"
+        },
+        {
+          "name": "PeerErasurePending",
+          "description": "Peer erasure for the authenticated operation is still pending. Retry the same operation."
+        },
+        {
+          "name": "PeerErasureUnverified",
+          "description": "The service cannot verify complete peer erasure for the authenticated operation."
+        },
+        {
+          "name": "PeerHomeUnavailable",
+          "description": "The home of a direct conversation's peer could not be resolved. Nothing was deleted. Retry."
+        },
+        {
+          "name": "RateLimited"
+        },
+        {
+          "name": "ServiceUnavailable",
+          "description": "A proof or a needed service could not be reached. Nothing was deleted. Retry before removing the account's repository."
+        },
+        {
+          "name": "SignerUnavailable",
+          "description": "The service cannot sign a deletion entry it owes. Nothing was deleted."
+        }
+      ]
+    }
+  }
+}

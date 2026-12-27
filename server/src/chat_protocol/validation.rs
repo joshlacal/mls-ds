@@ -562,7 +562,7 @@ fn origin_hostname_is_valid(host: &str) -> bool {
     })
 }
 
-const CHAT_ENDPOINTS: [&str; 44] = [
+const CHAT_ENDPOINTS: [&str; 45] = [
     "blue.catbird.chat.publishDirectRequestKeys",
     "blue.catbird.chat.prepareDirectRequest",
     "blue.catbird.chat.getDirectRequestOutcome",
@@ -607,6 +607,7 @@ const CHAT_ENDPOINTS: [&str; 44] = [
     "blue.catbird.chat.withdrawJoinRequest",
     "blue.catbird.chat.listJoinRequests",
     "blue.catbird.chat.listOwnJoinRequests",
+    "blue.catbird.chat.deleteAccountData",
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]

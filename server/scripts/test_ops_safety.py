@@ -582,6 +582,7 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
                 "09-apply-pair-coordinator-pinning-migration.sql",
                 "10-apply-reset-sequencer-migration.sql",
                 "11-apply-import-invitation-quota-migration.sql",
+                "11b-apply-account-deletion-records-migration.sql",
                 "12-apply-drop-labyrinth-and-space-host-migration.sql",
             ],
         )
@@ -692,6 +693,7 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             + list(self.PAIR_PIN_MIGRATIONS.values())
             + list(self.RESET_MIGRATION_MIGRATIONS.values())
             + list(self.IMPORT_QUOTA_MIGRATIONS.values())
+            + list(self.DELETION_RECORDS_MIGRATIONS.values())
             + list(self.DECOUPLING_MIGRATIONS.values()),
         )
         # 04 pins 159 migrations, so the runner must finish before this step.
@@ -861,15 +863,42 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
             self.assertIn(f"'{description}'", step)
         self.assertIn("tgenabled = 'D'", step)
+        # Step 11b starts from the state this step leaves.
+        records_step = (
+            self.cutover_dir / "11b-apply-account-deletion-records-migration.sql"
+        ).read_text()
+        newest_here = list(self.IMPORT_QUOTA_MIGRATIONS.values())[-1]
+        checksum = hashlib.sha384((SERVER / "migrations" / newest_here).read_bytes()).hexdigest()
+        self.assertIn(checksum, records_step)
+        self.assertNotIn("11-apply-import-invitation-quota", self.runner_py.read_text())
+        self.assertNotIn("11-apply-import-invitation-quota", self.runner_sh.read_text())
+
+    DELETION_RECORDS_MIGRATIONS = {
+        "20261225000001": "20261225000001_chat_account_deletion_records.sql",
+    }
+
+    def test_deletion_records_migration_step_pins_real_checksums_and_stays_out_of_the_runner(self):
+        name = "11b-apply-account-deletion-records-migration.sql"
+        step = (self.cutover_dir / name).read_text()
+        self.assertIn("169 AND v_max_version = 20261224000001", step)
+        self.assertIn("170 AND v_max_version = 20261225000001", step)
+        for version, migration in self.DELETION_RECORDS_MIGRATIONS.items():
+            checksum = hashlib.sha384((SERVER / "migrations" / migration).read_bytes()).hexdigest()
+            self.assertIn(checksum, step, migration)
+            self.assertIn(version, step, migration)
+            self.assertIn("\\ir ../../server/migrations/" + migration, step)
+            description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
+            self.assertIn(f"'{description}'", step)
+        self.assertIn("tgenabled = 'D'", step)
         # Step 12 starts from the state this step leaves.
         decoupling_step = (
             self.cutover_dir / "12-apply-drop-labyrinth-and-space-host-migration.sql"
         ).read_text()
-        newest_here = list(self.IMPORT_QUOTA_MIGRATIONS.values())[-1]
+        newest_here = list(self.DELETION_RECORDS_MIGRATIONS.values())[-1]
         checksum = hashlib.sha384((SERVER / "migrations" / newest_here).read_bytes()).hexdigest()
         self.assertIn(checksum, decoupling_step)
-        self.assertNotIn("11-apply-import-invitation-quota", self.runner_py.read_text())
-        self.assertNotIn("11-apply-import-invitation-quota", self.runner_sh.read_text())
+        self.assertNotIn("11b-apply-account-deletion-records", self.runner_py.read_text())
+        self.assertNotIn("11b-apply-account-deletion-records", self.runner_sh.read_text())
 
     DECOUPLING_MIGRATIONS = {
         "20261226000001": "20261226000001_drop_labyrinth_and_space_host.sql",
@@ -878,8 +907,8 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
     def test_decoupling_migration_step_pins_real_checksums_and_stays_out_of_the_runner(self):
         name = "12-apply-drop-labyrinth-and-space-host-migration.sql"
         step = (self.cutover_dir / name).read_text()
-        self.assertIn("169 AND v_max_version = 20261224000001", step)
-        self.assertIn("170 AND v_max_version = 20261226000001", step)
+        self.assertIn("170 AND v_max_version = 20261225000001", step)
+        self.assertIn("171 AND v_max_version = 20261226000001", step)
         for version, migration in self.DECOUPLING_MIGRATIONS.items():
             checksum = hashlib.sha384((SERVER / "migrations" / migration).read_bytes()).hexdigest()
             self.assertIn(checksum, step, migration)

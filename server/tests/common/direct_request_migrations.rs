@@ -131,7 +131,8 @@ pub fn reviewed_request_migrations() -> [BaselineMigration; 84] {
         baseline!(20261215000001, "pin pair coordinator per generation", "20261215000001_pin_pair_coordinator_per_generation.sql", "8ec8b556847e446fb80315cfc335a0d370a5e7bce7976c91c624e2b2ceeb2fab487de00f46702376addb72576788cd3b"),
         baseline!(20261215000002, "reset request sequencer migration", "20261215000002_reset_request_sequencer_migration.sql", "cdd829f6c5b7e6c60a25cab72a1c253b5360361bc67dc42f55094524ffc6db957b0c115296b4254621659382e0e00302"),
         baseline!(20261224000001, "restore historical bootstrap invitation quota", "20261224000001_restore_historical_bootstrap_invitation_quota.sql", "a512e32e58d75c467cbbcf1d2e87db18fc3ffe7e341d38ee4fe7ab16f14f9c24a20e04056fcf98b131a3b8bc7dcab9c2"),
-        baseline!(20261226000001, "drop labyrinth and space host", "20261226000001_drop_labyrinth_and_space_host.sql", "ce3f3841ca391916f82e184fe34e217c7c81a54c015cdcfa79b0e173ba68ea565d118c750e343f7dea57c1aed18e9b3d"),
+        baseline!(20261225000001, "chat account deletion records", "20261225000001_chat_account_deletion_records.sql", "218375d326eac1fb2b356a53af80b6037cce607bbfec67e2250b7ae92b05010ca758ad7fe344415905bf867c80e7704e"),
+        baseline!(20261226000001, "drop labyrinth and space host", "20261226000001_drop_labyrinth_and_space_host.sql", "d7f5190fc68b46ad44c9f0e29fbfc108a0eb957b884ca9b30c5fc8a11af7b74b3c2083774c1f23ff055560b8402c5f1a"),
     ]
 }
 pub fn reviewed_auth_replay_prerequisite() -> BaselineMigration {
