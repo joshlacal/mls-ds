@@ -87,10 +87,10 @@ fn facade_failure(error: ExistingDeviceReadFacadeError) -> ChatFailure {
     match error {
         ExistingDeviceReadFacadeError::Storage => ChatFailure::storage(ENDPOINT),
         ExistingDeviceReadFacadeError::RateLimited { retry_after_secs } => {
-            ChatFailure::protocol_with_retry(
+            ChatFailure::rate_limited(
                 ENDPOINT,
-                ChatProtocolErrorCode::RateLimited,
-                retry_after_secs,
+                std::num::NonZeroU64::new(retry_after_secs.unwrap_or(1).max(1))
+                    .unwrap_or(std::num::NonZeroU64::MIN),
             )
         }
         ExistingDeviceReadFacadeError::Invariant
