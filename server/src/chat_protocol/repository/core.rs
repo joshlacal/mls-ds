@@ -5108,7 +5108,7 @@ async fn fetch_historical_evidence_rows(
 /// sound even if they did.
 mod historical_evidence_cache {
     use super::{PersistedControlAuthority, Uuid};
-    use once_cell::sync::Lazy;
+    use std::sync::LazyLock;
 
     pub(super) type Key = (Uuid, Uuid, [u8; 32]);
 
@@ -5116,7 +5116,7 @@ mod historical_evidence_cache {
 
     type Value = ([u8; 32], PersistedControlAuthority);
 
-    static CACHE: Lazy<moka::sync::Cache<Key, Value>> = Lazy::new(|| {
+    static CACHE: LazyLock<moka::sync::Cache<Key, Value>> = LazyLock::new(|| {
         moka::sync::Cache::builder()
             .max_capacity(MAX_ENTRIES)
             .time_to_idle(std::time::Duration::from_secs(30 * 60))

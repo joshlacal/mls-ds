@@ -7,12 +7,11 @@ use axum::{
 };
 use ipnet::IpNet;
 use moka::sync::Cache;
-use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use serde_json::json;
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 
@@ -395,20 +394,20 @@ fn get_federation_endpoint_quota(
 }
 
 /// Global DID rate limiter instance
-pub static DID_RATE_LIMITER: Lazy<DidRateLimiter> = Lazy::new(DidRateLimiter::new);
+pub static DID_RATE_LIMITER: LazyLock<DidRateLimiter> = LazyLock::new(DidRateLimiter::new);
 /// Global per-source-DS limiter for federation endpoints.
-pub static FEDERATION_DS_RATE_LIMITER: Lazy<FederationPeerRateLimiter> =
-    Lazy::new(FederationPeerRateLimiter::new);
+pub static FEDERATION_DS_RATE_LIMITER: LazyLock<FederationPeerRateLimiter> =
+    LazyLock::new(FederationPeerRateLimiter::new);
 
 /// Per-IP rate limiter instance
-pub static IP_LIMITER: Lazy<RateLimiter> = Lazy::new(RateLimiter::default);
+pub static IP_LIMITER: LazyLock<RateLimiter> = LazyLock::new(RateLimiter::default);
 /// `getRecoveryShare` charges only malformed/unauthorized ingress here. A
 /// signed wrong-token miss has its own device and IP buckets in the handler,
 /// and a valid fetch must not be blocked by another device's misses.
-static RECOVERY_SHARE_INGRESS_FAILURE_LIMITER: Lazy<RateLimiter> =
-    Lazy::new(|| RateLimiter::new(300, 300.0 / 60.0));
+static RECOVERY_SHARE_INGRESS_FAILURE_LIMITER: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(300, 300.0 / 60.0));
 
-static TRUSTED_PROXY_CIDRS: Lazy<Vec<IpNet>> = Lazy::new(|| {
+static TRUSTED_PROXY_CIDRS: LazyLock<Vec<IpNet>> = LazyLock::new(|| {
     std::env::var("TRUSTED_PROXY_CIDRS")
         .ok()
         .map(|raw| {

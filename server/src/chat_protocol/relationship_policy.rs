@@ -767,9 +767,8 @@ pub(crate) struct TestHttpsRelationshipTransport {
 }
 
 #[cfg(feature = "test-support")]
-static TEST_HTTPS_RELATIONSHIP_TRANSPORT: once_cell::sync::OnceCell<
-    TestHttpsRelationshipTransport,
-> = once_cell::sync::OnceCell::new();
+static TEST_HTTPS_RELATIONSHIP_TRANSPORT: std::sync::OnceLock<TestHttpsRelationshipTransport> =
+    std::sync::OnceLock::new();
 
 /// Install one CA-validated HTTPS authority for the external-process request
 /// harness. This does not seed relationship evidence or alter the projection
