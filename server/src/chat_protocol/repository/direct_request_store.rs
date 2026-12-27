@@ -63,7 +63,8 @@ async fn validate_terminal_charge(
     let pending_delta = if lock.row.is_some() { -old } else { 0 };
     let (pending,retained):(i64,i64) = sqlx::query_as("SELECT pending_bytes,retained_bytes FROM chat.direct_request_effective_budget WHERE singleton")
         .fetch_one(&mut **tx).await?;
-    let (account_pending,account_retained):(i64,i64)=sqlx::query_as(r#"
+    let (account_pending, account_retained): (i64, i64) = sqlx::query_as(
+        r#"
         SELECT max(pending)::bigint,max(retained)::bigint FROM (
           SELECT who.did,
             COALESCE(sum(a.reserved_bytes) FILTER(WHERE a.status = 'prepared'),0) AS pending,
@@ -73,7 +74,12 @@ async fn validate_terminal_charge(
           LEFT JOIN chat.direct_request_retained_charges c ON c.request_id=a.request_id
           GROUP BY who.did
         ) totals
-    "#).bind(&lock.identity.actor_did).bind(&lock.identity.recipient_did).fetch_one(&mut **tx).await?;
+    "#,
+    )
+    .bind(&lock.identity.actor_did)
+    .bind(&lock.identity.recipient_did)
+    .fetch_one(&mut **tx)
+    .await?;
     if (pending_delta > 0
         && (pending + pending_delta > MAX_PENDING_GLOBAL_BYTES
             || account_pending + pending_delta > MAX_PENDING_ACCOUNT_BYTES))
@@ -378,8 +384,8 @@ async fn finish_terminal_charged_with_pair_routing(
             return Err(DirectRequestStoreError::Expired);
         }
         // Production keeps the live database clock; a deterministic sim clock replaces it.
-        let lease_checked_at = crate::sim_hooks::is_deterministic_clock_active()
-            .then(crate::sim_hooks::current_utc);
+        let lease_checked_at =
+            crate::sim_hooks::is_deterministic_clock_active().then(crate::sim_hooks::current_utc);
         let written = sqlx::query("UPDATE chat.direct_request_attempts SET status=$2,terminal_at=$3,terminal_response=$4,terminal_response_sha256=$5,publication_digest=$6,reserved_bytes=$7 WHERE request_id=$1 AND status='prepared' AND ($2<>'published' OR lease_expires_at>COALESCE($8::timestamptz,clock_timestamp()))")
             .bind(lock.identity.request_id).bind(outcome.as_str()).bind(now).bind(receipt).bind(digest).bind(publication_digest).bind(charge).bind(lease_checked_at).execute(&mut **tx).await?;
         if written.rows_affected() != 1 {
@@ -547,7 +553,7 @@ async fn reserve_preparation(
                      SELECT 1 FROM chat.direct_request_selected_devices s \
                      WHERE s.request_id = $1 AND s.key_package_ref = r.key_package_ref \
                  ) \
-           )"
+           )",
     )
     .bind(i.request_id)
     .execute(&mut **tx)

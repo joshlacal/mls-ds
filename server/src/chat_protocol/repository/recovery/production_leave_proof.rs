@@ -71,8 +71,7 @@ pub(super) async fn run_leafless_lifecycle_with_open_recovery(
             .await
             .map_err(|e| format!("prepare recovery: {e:?}"))?;
     let i13_signer = proof_i13_signer();
-    let opened =
-        execute_prepared_recovery(&mut tx, prepared, &relationship, Some(&i13_signer))
+    let opened = execute_prepared_recovery(&mut tx, prepared, &relationship, Some(&i13_signer))
         .await
         .map_err(|e| format!("open recovery: {e:?}"))?;
     if opened.status() != 200 {
@@ -174,10 +173,11 @@ pub(super) async fn run_leafless_lifecycle_with_open_recovery(
         }
         result.response_bytes().to_vec()
     } else {
-        let result =
-            crate::chat_protocol::repository::leave::execute_prepared_leave(&mut tx, prepared, None)
-                .await
-                .map_err(|e| format!("execute {endpoint} with reserved recovery: {e:?}"))?;
+        let result = crate::chat_protocol::repository::leave::execute_prepared_leave(
+            &mut tx, prepared, None,
+        )
+        .await
+        .map_err(|e| format!("execute {endpoint} with reserved recovery: {e:?}"))?;
         if result.status != 200 {
             return Err(format!("{endpoint} status {}", result.status));
         }
@@ -269,8 +269,14 @@ pub(super) async fn run_leafless_lifecycle_with_open_recovery(
         return Err("completion response bytes differ".into());
     }
     if direct {
-        assert_exact_terminal_entry_read(pool, &fixture.identity, &departing,
-            fixture.conversation_id, operation_id).await?;
+        assert_exact_terminal_entry_read(
+            pool,
+            &fixture.identity,
+            &departing,
+            fixture.conversation_id,
+            operation_id,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -283,52 +289,90 @@ async fn assert_exact_terminal_entry_read(
     terminal_id: Uuid,
 ) -> Result<(), String> {
     use super::production_proof_fixture::{admit_entry_read, seed_identity};
-    use crate::chat_protocol::repository::entry_read::{get_entries_for_admission, EntryReadFacadeError};
+    use crate::chat_protocol::repository::entry_read::{
+        get_entries_for_admission, EntryReadFacadeError,
+    };
     let trusted = TrustedRequestInstant::capture().map_err(|e| format!("clock: {e:?}"))?;
     let admission = admit_entry_read(pool, recipient, &trusted).await?;
-    let read = get_entries_for_admission(pool, admission, conversation_id, 0, 100).await
+    let read = get_entries_for_admission(pool, admission, conversation_id, 0, 100)
+        .await
         .map_err(|e| format!("offline terminal recipient read: {e:?}"))?;
-    let body: Value = serde_json::from_slice(&read.into_response_bytes()).map_err(|e| e.to_string())?;
-    let entries = body["entries"].as_array().ok_or("missing terminal entries")?;
-    let entry = entries.iter().find(|entry| entry["signedRequest"]["body"]["transitionId"] == terminal_id.to_string())
-        .ok_or_else(|| format!("terminal signed entry {terminal_id} absent from {} entries", entries.len()))?;
+    let body: Value =
+        serde_json::from_slice(&read.into_response_bytes()).map_err(|e| e.to_string())?;
+    let entries = body["entries"]
+        .as_array()
+        .ok_or("missing terminal entries")?;
+    let entry = entries
+        .iter()
+        .find(|entry| entry["signedRequest"]["body"]["transitionId"] == terminal_id.to_string())
+        .ok_or_else(|| {
+            format!(
+                "terminal signed entry {terminal_id} absent from {} entries",
+                entries.len()
+            )
+        })?;
     crate::chat_protocol::transcript::decode_and_verify_control_entry(
-        &serde_json::to_vec(entry).map_err(|e|e.to_string())?, &signer.signing_public_key())
-        .map_err(|e|format!("terminal read lost valid signed control: {e:?}"))?;
+        &serde_json::to_vec(entry).map_err(|e| e.to_string())?,
+        &signer.signing_public_key(),
+    )
+    .map_err(|e| format!("terminal read lost valid signed control: {e:?}"))?;
     let terminal_seq = entry["seq"].as_u64().ok_or("missing terminal seq")?;
     let start_seq:i64=sqlx::query_scalar("SELECT start_seq FROM chat.application_intervals WHERE conversation_id=$1 AND recipient_did=$2 AND recipient_device_id=$3 ORDER BY start_seq DESC LIMIT 1")
         .bind(conversation_id).bind(&recipient.did).bind(recipient.device_id).fetch_one(pool).await.map_err(|e|e.to_string())?;
-    if entries.iter().any(|entry|entry["seq"].as_u64().is_none_or(|seq|seq < start_seq as u64)) {
+    if entries.iter().any(|entry| {
+        entry["seq"]
+            .as_u64()
+            .is_none_or(|seq| seq < start_seq as u64)
+    }) {
         return Err("terminal control read leaked pre-admission controls".into());
     }
 
-    if entries.iter().any(|entry| entry["$type"] == "blue.catbird.chat.defs#applicationEntry"
-        || entry["seq"].as_u64().is_none_or(|seq| seq > terminal_seq)) {
+    if entries.iter().any(|entry| {
+        entry["$type"] == "blue.catbird.chat.defs#applicationEntry"
+            || entry["seq"].as_u64().is_none_or(|seq| seq > terminal_seq)
+    }) {
         return Err("terminal control read escaped its type/sequence scope".into());
     }
     let admission = admit_entry_read(pool, recipient, &trusted).await?;
-    let after = get_entries_for_admission(pool, admission, conversation_id, terminal_seq, 100).await
-        .map_err(|e|format!("terminal tail read: {e:?}"))?;
-    let after: Value=serde_json::from_slice(&after.into_response_bytes()).map_err(|e|e.to_string())?;
-    if after["entries"].as_array().is_none_or(|entries|!entries.is_empty()) { return Err("terminal tail leaked entries".into()); }
-    let state_admission=super::production_proof_fixture::admit_read(pool,recipient,"blue.catbird.chat.getConversationState",&trusted).await?;
+    let after = get_entries_for_admission(pool, admission, conversation_id, terminal_seq, 100)
+        .await
+        .map_err(|e| format!("terminal tail read: {e:?}"))?;
+    let after: Value =
+        serde_json::from_slice(&after.into_response_bytes()).map_err(|e| e.to_string())?;
+    if after["entries"]
+        .as_array()
+        .is_none_or(|entries| !entries.is_empty())
+    {
+        return Err("terminal tail leaked entries".into());
+    }
+    let state_admission = super::production_proof_fixture::admit_read(
+        pool,
+        recipient,
+        "blue.catbird.chat.getConversationState",
+        &trusted,
+    )
+    .await?;
     if !matches!(crate::chat_protocol::repository::conversation::read_conversation_state_for_admission(pool,state_admission,conversation_id).await,
         Err(crate::chat_protocol::repository::conversation::ConversationStateReadError::AccessOutsideMembershipInterval)) {
         return Err("terminal control permission leaked current-state authority".into());
     }
-    let sibling=FixtureIdentity::fresh_for_did(&recipient.did,b"terminal-read-wrong-sibling")?;
-    seed_identity(pool,&sibling,&trusted).await?;
-    let admission=admit_entry_read(pool,&sibling,&trusted).await?;
-    if !matches!(get_entries_for_admission(pool,admission,conversation_id,0,100).await,
-        Err(EntryReadFacadeError::NotEntitled)) {
+    let sibling = FixtureIdentity::fresh_for_did(&recipient.did, b"terminal-read-wrong-sibling")?;
+    seed_identity(pool, &sibling, &trusted).await?;
+    let admission = admit_entry_read(pool, &sibling, &trusted).await?;
+    if !matches!(
+        get_entries_for_admission(pool, admission, conversation_id, 0, 100).await,
+        Err(EntryReadFacadeError::NotEntitled)
+    ) {
         return Err("same-DID unadmitted sibling inherited terminal read authority".into());
     }
     // A previously sealed read does not survive revocation of its exact key.
-    let admission=admit_entry_read(pool,recipient,&trusted).await?;
+    let admission = admit_entry_read(pool, recipient, &trusted).await?;
     sqlx::query("UPDATE chat.device_keys SET revoked_at=clock_timestamp() WHERE user_did=$1 AND device_id=$2")
         .bind(&recipient.did).bind(recipient.device_id).execute(pool).await.map_err(|e|format!("revoke terminal read key: {e}"))?;
-    if !matches!(get_entries_for_admission(pool,admission,conversation_id,0,100).await,
-        Err(EntryReadFacadeError::DeviceRevoked)) {
+    if !matches!(
+        get_entries_for_admission(pool, admission, conversation_id, 0, 100).await,
+        Err(EntryReadFacadeError::DeviceRevoked)
+    ) {
         return Err("terminal capability survived exact key revocation".into());
     }
     Ok(())
@@ -337,24 +381,34 @@ async fn assert_exact_terminal_entry_read(
 pub(super) async fn run_removed_device_terminal_entry_read(pool: &PgPool) -> Result<(), String> {
     use super::production_proof_fixture::seed_durable_recovery_fulfillment_fixture_for_identities;
     require_local_owned_gate(pool).await?;
-    let creator=FixtureIdentity::fresh(b"terminal-read-admin")?;
-    let removed=FixtureIdentity::fresh(b"terminal-read-removed")?;
-    mint_two_party_recovery_fallbacks(pool,&creator.did,&removed.did).await?;
-    let trusted=TrustedRequestInstant::capture().map_err(|e|format!("clock: {e:?}"))?;
-    let transition=Uuid::new_v4();
-    let fixture=seed_durable_recovery_fulfillment_fixture_for_identities(pool,&trusted,creator,removed,transition).await?;
-    let creator=&fixture.requester;
-    let removed=&fixture.fulfiller;
-    let prior=coordinate_json(&fixture.prior);
-    let next=coordinate_json(fixture.removal_next.coordinate());
-    let mut aad_prior=prior.clone();
-    aad_prior["conversationId"]=json!(STANDARD.encode(fixture.conversation_id.as_bytes()));
-    let cipher=vec![0x45u8;16];
-    let mut metadata_coordinate=next.clone();
-    metadata_coordinate.as_object_mut().unwrap().remove("stateVersion");
-    metadata_coordinate.as_object_mut().unwrap().remove("lifecycle");
-    metadata_coordinate["conversationId"]=json!(STANDARD.encode(fixture.conversation_id.as_bytes()));
-    let body=json!({"$type":"blue.catbird.chat.defs#commitTransitionBody","signatureDomain":"CATBIRD-CHAT-COMMIT\0",
+    let creator = FixtureIdentity::fresh(b"terminal-read-admin")?;
+    let removed = FixtureIdentity::fresh(b"terminal-read-removed")?;
+    mint_two_party_recovery_fallbacks(pool, &creator.did, &removed.did).await?;
+    let trusted = TrustedRequestInstant::capture().map_err(|e| format!("clock: {e:?}"))?;
+    let transition = Uuid::new_v4();
+    let fixture = seed_durable_recovery_fulfillment_fixture_for_identities(
+        pool, &trusted, creator, removed, transition,
+    )
+    .await?;
+    let creator = &fixture.requester;
+    let removed = &fixture.fulfiller;
+    let prior = coordinate_json(&fixture.prior);
+    let next = coordinate_json(fixture.removal_next.coordinate());
+    let mut aad_prior = prior.clone();
+    aad_prior["conversationId"] = json!(STANDARD.encode(fixture.conversation_id.as_bytes()));
+    let cipher = vec![0x45u8; 16];
+    let mut metadata_coordinate = next.clone();
+    metadata_coordinate
+        .as_object_mut()
+        .unwrap()
+        .remove("stateVersion");
+    metadata_coordinate
+        .as_object_mut()
+        .unwrap()
+        .remove("lifecycle");
+    metadata_coordinate["conversationId"] =
+        json!(STANDARD.encode(fixture.conversation_id.as_bytes()));
+    let body = json!({"$type":"blue.catbird.chat.defs#commitTransitionBody","signatureDomain":"CATBIRD-CHAT-COMMIT\0",
         "transitionId":transition.to_string(),"idempotencyKey":transition.to_string(),
         "actorDid":creator.did,"actorDeviceId":creator.device_id.to_string(),"keyId":creator.key_id,"authGeneration":1,
         "prior":prior,"next":next,"signedAt":trusted.as_str(),
@@ -366,55 +420,141 @@ pub(super) async fn run_removed_device_terminal_entry_read(pool: &PgPool) -> Res
     });
     // Actual signed send while the target is an open leaf: the retained row
     // is genuinely inside its prior application interval before removal.
-    let message_id=Uuid::new_v4();
-    let app_body=json!({"$type":"blue.catbird.chat.defs#applicationSendBody","signatureDomain":"CATBIRD-CHAT-MESSAGE\0",
+    let message_id = Uuid::new_v4();
+    let app_body = json!({"$type":"blue.catbird.chat.defs#applicationSendBody","signatureDomain":"CATBIRD-CHAT-MESSAGE\0",
         "messageId":message_id.to_string(),"actorDid":creator.did,"actorDeviceId":creator.device_id.to_string(),"keyId":creator.key_id,"authGeneration":1,"sendCounter":1,
         "prior":prior,"signedAt":trusted.as_str(),"blobBindings":[],
         "aad":{"conversationId":STANDARD.encode(fixture.conversation_id.as_bytes()),"generation":0,"protocolVersion":"1","messageId":STANDARD.encode(message_id.as_bytes()),"prior":aad_prior},
         "applicationMessage":{"framing":"mlsMessage","contentType":"privateMessageApplication","bytes":STANDARD.encode(&fixture.application_message),"sha256":STANDARD.encode(Sha256::digest(&fixture.application_message))}});
-    let app=sign_canonical_wrapper(creator,app_body,SignedMutationKind::ApplicationSend)?;
-    let app_admission=admit_lifecycle(pool,creator,"blue.catbird.chat.sendMessage",&app,&trusted).await?;
+    let app = sign_canonical_wrapper(creator, app_body, SignedMutationKind::ApplicationSend)?;
+    let app_admission = admit_lifecycle(
+        pool,
+        creator,
+        "blue.catbird.chat.sendMessage",
+        &app,
+        &trusted,
+    )
+    .await?;
     let relationship=crate::chat_protocol::relationship_policy::ProductionRelationshipAuthority::from_startup_guard(
         crate::chat_protocol::repository::relationship::load_fixed_relationship_authority_startup_guard().map_err(|e|format!("relationship authority: {e:?}"))?);
-    let mut app_tx=pool.begin().await.map_err(|e|e.to_string())?;
-    let app_prepared=crate::chat_protocol::repository::prelude::prepare_chat_admission(&mut app_tx,app_admission).await.map_err(|e|format!("prepare application: {e:?}"))?;
-    let crate::chat_protocol::repository::prelude::PreparedChatAdmission::First(first)=app_prepared else {return Err("fresh application unexpectedly replayed".into())};
-    let (authority,scope,completion)=first.into_execution_parts();
-    let (app_response,event)=crate::chat_protocol::repository::message_delivery::send(&mut app_tx,&authority,&scope,&relationship).await.map_err(|e|format!("actual signed application send: {e:?}"))?;
-    crate::chat_protocol::repository::prelude::complete_operation(&mut app_tx,&authority,scope,completion,200,&app_response,event).await.map_err(|e|format!("complete application: {e:?}"))?;
-    app_tx.commit().await.map_err(|e|format!("commit application: {e}"))?;
-    let open_read=super::production_proof_fixture::admit_entry_read(pool,removed,&trusted).await?;
-    let open_rows=crate::chat_protocol::repository::entry_read::get_entries_for_admission(pool,open_read,fixture.conversation_id,0,100).await.map_err(|e|format!("current leaf read: {e:?}"))?;
-    let open_rows:Value=serde_json::from_slice(&open_rows.into_response_bytes()).map_err(|e|e.to_string())?;
-    if !open_rows["entries"].as_array().unwrap().iter().any(|entry|entry["$type"]=="blue.catbird.chat.defs#applicationEntry") {return Err("fixture application was not readable while device remained admitted".into())}
-    let envelope=sign_canonical_wrapper(creator,body,SignedMutationKind::CommitTransition)?;
-    let admission=admit_lifecycle(pool,creator,"blue.catbird.chat.submitTransition",&envelope,&trusted).await?;
-    let mut tx=pool.begin().await.map_err(|e|e.to_string())?;
-    let prepared=crate::chat_protocol::repository::prelude::prepare_signed_operation(&mut tx,admission).await.map_err(|e|format!("prepare Remove: {e:?}"))?;
+    let mut app_tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let app_prepared = crate::chat_protocol::repository::prelude::prepare_chat_admission(
+        &mut app_tx,
+        app_admission,
+    )
+    .await
+    .map_err(|e| format!("prepare application: {e:?}"))?;
+    let crate::chat_protocol::repository::prelude::PreparedChatAdmission::First(first) =
+        app_prepared
+    else {
+        return Err("fresh application unexpectedly replayed".into());
+    };
+    let (authority, scope, completion) = first.into_execution_parts();
+    let (app_response, event) = crate::chat_protocol::repository::message_delivery::send(
+        &mut app_tx,
+        &authority,
+        &scope,
+        &relationship,
+    )
+    .await
+    .map_err(|e| format!("actual signed application send: {e:?}"))?;
+    crate::chat_protocol::repository::prelude::complete_operation(
+        &mut app_tx,
+        &authority,
+        scope,
+        completion,
+        200,
+        &app_response,
+        event,
+    )
+    .await
+    .map_err(|e| format!("complete application: {e:?}"))?;
+    app_tx
+        .commit()
+        .await
+        .map_err(|e| format!("commit application: {e}"))?;
+    let open_read =
+        super::production_proof_fixture::admit_entry_read(pool, removed, &trusted).await?;
+    let open_rows = crate::chat_protocol::repository::entry_read::get_entries_for_admission(
+        pool,
+        open_read,
+        fixture.conversation_id,
+        0,
+        100,
+    )
+    .await
+    .map_err(|e| format!("current leaf read: {e:?}"))?;
+    let open_rows: Value =
+        serde_json::from_slice(&open_rows.into_response_bytes()).map_err(|e| e.to_string())?;
+    if !open_rows["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["$type"] == "blue.catbird.chat.defs#applicationEntry")
+    {
+        return Err("fixture application was not readable while device remained admitted".into());
+    }
+    let envelope = sign_canonical_wrapper(creator, body, SignedMutationKind::CommitTransition)?;
+    let admission = admit_lifecycle(
+        pool,
+        creator,
+        "blue.catbird.chat.submitTransition",
+        &envelope,
+        &trusted,
+    )
+    .await?;
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let prepared =
+        crate::chat_protocol::repository::prelude::prepare_signed_operation(&mut tx, admission)
+            .await
+            .map_err(|e| format!("prepare Remove: {e:?}"))?;
     let relationship=crate::chat_protocol::relationship_policy::ProductionRelationshipAuthority::from_startup_guard(
         crate::chat_protocol::repository::relationship::load_fixed_relationship_authority_startup_guard().map_err(|e|format!("relationship authority: {e:?}"))?);
     let outcome=crate::chat_protocol::repository::submit_transition::execute_prepared_submit_transition(&mut tx,prepared,&relationship,None,None,crate::chat_protocol::repository::submit_transition::RemoteCommitPreflightOutcome::NotRemoteOrDeferred).await.map_err(|e|format!("execute real signed Remove: {e:?}"))?;
-    if outcome.status()!=200 { return Err(format!("Remove status {}",outcome.status())); }
-    tx.commit().await.map_err(|e|format!("commit signed Remove: {e}"))?;
+    if outcome.status() != 200 {
+        return Err(format!("Remove status {}", outcome.status()));
+    }
+    tx.commit()
+        .await
+        .map_err(|e| format!("commit signed Remove: {e}"))?;
     // A later genuine policy control is not part of the removed leaf's MLS
     // catch-up interval, even if a separate exact control recipient row exists.
-    let policy_id=Uuid::new_v4();
-    let mut policy_next=next.clone();policy_next["stateVersion"]=json!(4);
-    let policy_body=json!({"$type":"blue.catbird.chat.defs#policyTransitionBody","signatureDomain":"CATBIRD-CHAT-POLICY\0",
+    let policy_id = Uuid::new_v4();
+    let mut policy_next = next.clone();
+    policy_next["stateVersion"] = json!(4);
+    let policy_body = json!({"$type":"blue.catbird.chat.defs#policyTransitionBody","signatureDomain":"CATBIRD-CHAT-POLICY\0",
         "transitionId":policy_id.to_string(),"idempotencyKey":policy_id.to_string(),"actorDid":creator.did,"actorDeviceId":creator.device_id.to_string(),"keyId":creator.key_id,"authGeneration":1,"signedAt":trusted.as_str(),"prior":next,"next":policy_next,
         "participantChanges":[{"$type":"blue.catbird.chat.defs#removeParticipant","userDid":removed.did}]});
-    let policy=sign_canonical_wrapper(creator,policy_body,SignedMutationKind::PolicyTransition)?;
-    let admission=admit_lifecycle(pool,creator,"blue.catbird.chat.submitTransition",&policy,&trusted).await?;
-    let mut tx=pool.begin().await.map_err(|e|e.to_string())?;
-    let prepared=crate::chat_protocol::repository::prelude::prepare_signed_operation(&mut tx,admission).await.map_err(|e|format!("prepare policy: {e:?}"))?;
+    let policy =
+        sign_canonical_wrapper(creator, policy_body, SignedMutationKind::PolicyTransition)?;
+    let admission = admit_lifecycle(
+        pool,
+        creator,
+        "blue.catbird.chat.submitTransition",
+        &policy,
+        &trusted,
+    )
+    .await?;
+    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let prepared =
+        crate::chat_protocol::repository::prelude::prepare_signed_operation(&mut tx, admission)
+            .await
+            .map_err(|e| format!("prepare policy: {e:?}"))?;
     let outcome=crate::chat_protocol::repository::submit_transition::execute_prepared_submit_transition(&mut tx,prepared,&relationship,None,None,crate::chat_protocol::repository::submit_transition::RemoteCommitPreflightOutcome::NotRemoteOrDeferred).await.map_err(|e|format!("execute later signed policy: {e:?}"))?;
-    if outcome.status()!=200 {return Err("later policy did not execute".into())}
-    tx.commit().await.map_err(|e|format!("commit later policy: {e}"))?;
+    if outcome.status() != 200 {
+        return Err("later policy did not execute".into());
+    }
+    tx.commit()
+        .await
+        .map_err(|e| format!("commit later policy: {e}"))?;
     sqlx::query("INSERT INTO chat.entry_recipients(conversation_id,seq,user_did,device_id,entitlement_kind) SELECT conversation_id,seq,$2,$3,'control' FROM chat.entries WHERE conversation_id=$1 AND transition_id=$4 ON CONFLICT DO NOTHING")
         .bind(fixture.conversation_id).bind(&removed.did).bind(removed.device_id).bind(policy_id).execute(pool).await.map_err(|e|format!("seed separate later control entitlement: {e}"))?;
-    assert_exact_terminal_entry_read(pool,removed,creator,fixture.conversation_id,transition).await?;
+    assert_exact_terminal_entry_read(pool, removed, creator, fixture.conversation_id, transition)
+        .await?;
     let row:(bool,String)=sqlx::query_as("SELECT md.active,ai.closing_kind FROM chat.member_devices md JOIN chat.application_intervals ai ON ai.conversation_id=md.conversation_id AND ai.recipient_did=md.user_did AND ai.recipient_device_id=md.device_id WHERE md.conversation_id=$1 AND md.user_did=$2 AND md.device_id=$3")
         .bind(fixture.conversation_id).bind(&removed.did).bind(removed.device_id).fetch_one(pool).await.map_err(|e|e.to_string())?;
-    if row!=(false,"remove".into()) { return Err(format!("device not terminally removed: {row:?}")); }
+    if row != (false, "remove".into()) {
+        return Err(format!("device not terminally removed: {row:?}"));
+    }
     Ok(())
 }

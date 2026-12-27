@@ -65,8 +65,13 @@ pub(super) async fn run_creation_with_enrolled_sibling(pool: &PgPool) -> Result<
             "event lock scope changed actual MLS membership: {leaves:?}"
         ));
     }
-    let recipients: Vec<Uuid> = sqlx::query_scalar("SELECT device_id FROM chat.entry_recipients WHERE conversation_id=$1 ORDER BY device_id")
-        .bind(conversation_id).fetch_all(pool).await.map_err(|e| e.to_string())?;
+    let recipients: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT device_id FROM chat.entry_recipients WHERE conversation_id=$1 ORDER BY device_id",
+    )
+    .bind(conversation_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| e.to_string())?;
     if recipients != vec![creator.device_id] {
         return Err(format!(
             "event lock scope expanded control delivery beyond creator leaf: {recipients:?}"
