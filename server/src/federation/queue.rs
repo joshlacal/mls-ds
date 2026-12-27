@@ -629,11 +629,15 @@ impl OutboundQueue {
             return Ok(0);
         }
         let _ = self.reclaim_stuck_in_flight().await;
+        use futures::StreamExt;
         let items = self.claim_due_batch(10).await?;
         let count = items.len();
-        for item in &items {
-            self.process_item(item, outbound, auth_sign).await;
-        }
+        let concurrency = super::queue_concurrency();
+        futures::stream::iter(items)
+            .for_each_concurrent(Some(concurrency), |item| async move {
+                self.process_item(&item, outbound, auth_sign).await;
+            })
+            .await;
         Ok(count)
     }
 

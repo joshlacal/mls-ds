@@ -25,10 +25,7 @@ use sha2::{Digest as _, Sha256};
 use sqlx::FromRow;
 use uuid::Uuid;
 
-use super::ssrf::{
-    build_pinned_http_client, validate_push_gateway_url, PushGatewaySsrfError,
-    ValidatedGatewayTarget,
-};
+use super::ssrf::{validate_push_gateway_url, PushGatewaySsrfError, ValidatedGatewayTarget};
 use crate::storage::DbPool;
 
 /// Why a wake dispatch stopped, by what a retry could change.
@@ -60,11 +57,17 @@ fn hex_lower(bytes: &[u8]) -> String {
 /// Covers database reads, DNS, transport, and binding cleanup for one recipient.
 pub(crate) const PUSH_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn build_pinned_push_gateway_client(
+async fn build_pinned_push_gateway_client(
     validated: &ValidatedGatewayTarget,
 ) -> Result<reqwest::Client, PushDispatchError> {
-    build_pinned_http_client(validated, Duration::from_secs(10))
-        .map_err(|e| PushDispatchError::Unavailable(e.to_string()))
+    crate::federation::resolver::get_or_build_pinned_client(
+        &validated.host,
+        &validated.pinned_addrs,
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    )
+    .await
+    .map_err(|e| PushDispatchError::Unavailable(e.to_string()))
 }
 
 async fn resolve_gateway_target(url: String) -> Result<ValidatedGatewayTarget, PushDispatchError> {
@@ -349,7 +352,7 @@ impl PushGatewayClient {
                 })
                 .clone()
         } else {
-            build_pinned_push_gateway_client(&validated)?
+            build_pinned_push_gateway_client(&validated).await?
         };
 
         let req_body = Deliver {
@@ -798,7 +801,7 @@ mod tests {
                     effective_url,
                     is_test_override: false,
                 };
-                build_pinned_push_gateway_client(&validated)
+                futures::executor::block_on(build_pinned_push_gateway_client(&validated))
                     .expect("build pinned push gateway client")
             },
         )
