@@ -1670,28 +1670,34 @@ async fn event(
             device_ids.push(device_uuid(device));
         }
         // The event chain is device-global, not conversation-local. Lock all
-        // exact device rows in canonical order and read each device's
-        // predecessor in one batched roundtrip so concurrent events in
-        // different conversations cannot both select the same chain tail.
+        // exact device rows in canonical order first, then read each device's
+        // predecessor in a second statement: at READ COMMITTED a single
+        // statement keeps its pre-wait snapshot while blocking on FOR UPDATE,
+        // which would miss an event committed by the previous lock holder.
+        let locked: Vec<(String, Uuid)> = sqlx::query_as(
+            r#"
+            SELECT d.user_did, d.device_id
+              FROM unnest($1::text[], $2::uuid[]) WITH ORDINALITY AS u(user_did, device_id, ord)
+              JOIN chat.devices d
+                ON d.user_did = u.user_did AND d.device_id = u.device_id
+             ORDER BY u.ord
+               FOR UPDATE OF d
+            "#,
+        )
+        .bind(&dids)
+        .bind(&device_ids)
+        .fetch_all(&mut **transaction)
+        .await?;
+        if locked.len() != canonical.len() {
+            return Err(ExecutionContextHydrationError::AudienceMismatch);
+        }
         let predecessors: Vec<Option<i64>> = sqlx::query_scalar(
             r#"
-            WITH input AS (
-                SELECT u.ord, u.user_did, u.device_id
-                  FROM unnest($1::text[], $2::uuid[]) WITH ORDINALITY AS u(user_did, device_id, ord)
-            ),
-            locked_devices AS (
-                SELECT i.ord, d.user_did, d.device_id
-                  FROM input i
-                  JOIN chat.devices d
-                    ON d.user_did = i.user_did AND d.device_id = i.device_id
-                 ORDER BY i.ord
-                   FOR UPDATE OF d
-            )
             SELECT (SELECT max(er.event_position)
                       FROM chat.event_recipients er
-                     WHERE er.user_did = ld.user_did AND er.device_id = ld.device_id) AS predecessor
-              FROM locked_devices ld
-             ORDER BY ld.ord
+                     WHERE er.user_did = u.user_did AND er.device_id = u.device_id) AS predecessor
+              FROM unnest($1::text[], $2::uuid[]) WITH ORDINALITY AS u(user_did, device_id, ord)
+             ORDER BY u.ord
             "#,
         )
         .bind(&dids)

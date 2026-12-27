@@ -2732,6 +2732,148 @@ async fn batched_event_locks_devices_in_canonical_order_and_rejects_missing() {
     tx.rollback().await.unwrap();
 }
 
+/// At READ COMMITTED a statement keeps its pre-wait snapshot while blocking on
+/// `FOR UPDATE`. Ensure `event()` reads `chat.event_recipients` in a second
+/// statement after acquiring device locks so a concurrent committed event is
+/// visible as the predecessor.
+#[tokio::test]
+async fn batched_event_reads_predecessor_after_waiting_for_device_lock() {
+    use crate::chat_protocol::repository::delivery::{
+        append_event, insert_event_recipients, EventEntitlementKind, EventKind, EventRecipient,
+        NewEvent,
+    };
+    use crate::chat_protocol::repository::execution_context::event_for_test;
+    use crate::chat_protocol::state_machine::{DeviceIdentity, PrincipalId};
+
+    let pool = crate::common::chat_protocol::setup_chat_protocol_db(4).await;
+    let did_a = random_plc_did();
+    seed_principal(&pool, &did_a).await;
+    let (dev_a1, _, _) = seed_device(&pool, &did_a, "dev-a1-lock-wait").await;
+    let id_a1 = DeviceIdentity::new(
+        PrincipalId::new(did_a.as_bytes().to_vec()).unwrap(),
+        *dev_a1.as_bytes(),
+    )
+    .unwrap();
+
+    let now = clock_now(&pool).await;
+    let instance_id = match sqlx::query_scalar::<_, Uuid>(
+        "SELECT protocol_instance_id FROM chat.protocol_instances WHERE singleton",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap()
+    {
+        Some(existing) => existing,
+        None => {
+            let id = Uuid::new_v4();
+            let cursor_key_id: String = sqlx::query_scalar("SELECT chat.ed25519_key_id($1)")
+                .bind(random_ref())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO chat.protocol_instances(singleton, protocol_version, protocol_instance_id, cursor_key_id, created_at) \
+                 VALUES(true, '1', $1, $2, $3) ON CONFLICT DO NOTHING",
+            )
+            .bind(id)
+            .bind(&cursor_key_id)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT protocol_instance_id FROM chat.protocol_instances WHERE singleton",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    let mut first = pool.begin().await.unwrap();
+    let mut second = pool.begin().await.unwrap();
+    let owner: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *first)
+        .await
+        .unwrap();
+    let waiter: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *second)
+        .await
+        .unwrap();
+
+    // First writer locks the device row and writes a new event, without committing yet.
+    let first_fanout = event_for_test(
+        &mut first,
+        EventKind::ConversationChanged,
+        b"first".to_vec(),
+        vec![(id_a1.clone(), EventEntitlementKind::Leaf)],
+    )
+    .await
+    .expect("first writer locks device");
+    assert_eq!(
+        first_fanout.recipients,
+        vec![(id_a1.clone(), EventEntitlementKind::Leaf, None)]
+    );
+    let prior_pos = append_event(
+        &mut first,
+        &NewEvent {
+            event_id: Uuid::new_v4(),
+            event_kind: EventKind::ConversationChanged,
+            payload_bytes: b"first".to_vec(),
+            created_at: now,
+            protocol_instance_id: instance_id,
+        },
+    )
+    .await
+    .unwrap();
+    insert_event_recipients(
+        &mut first,
+        prior_pos,
+        &[EventRecipient {
+            user_did: did_a.clone(),
+            device_id: dev_a1,
+            entitlement_kind: EventEntitlementKind::Leaf,
+            audience_predecessor_position: None,
+        }],
+    )
+    .await
+    .unwrap();
+
+    // Release the first writer only after the second writer is blocked on the device lock.
+    let release_after_wait = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !sqlx::query_scalar::<_, bool>("SELECT $1 = ANY(pg_blocking_pids($2))")
+                .bind(owner)
+                .bind(waiter)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("second writer must block on first writer's device row lock");
+        first.commit().await.unwrap();
+    };
+    let (_, second_fanout) = tokio::join!(
+        release_after_wait,
+        event_for_test(
+            &mut second,
+            EventKind::ConversationChanged,
+            b"second".to_vec(),
+            vec![(id_a1.clone(), EventEntitlementKind::Leaf)],
+        )
+    );
+    let second_fanout = second_fanout.expect("second writer acquires device lock after wait");
+    assert_eq!(
+        second_fanout.recipients,
+        vec![(id_a1, EventEntitlementKind::Leaf, Some(prior_pos))],
+        "second writer must observe the first writer's committed predecessor after lock wait"
+    );
+    second.rollback().await.unwrap();
+}
+
 #[tokio::test]
 async fn batched_period_hydration_preserves_order_fallbacks_and_mismatch_errors() {
     use crate::chat_protocol::repository::execution_context::{
