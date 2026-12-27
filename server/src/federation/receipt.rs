@@ -615,8 +615,21 @@ impl TerminalCloseAuthority {
 
 const ACCOUNT_DELETED_ENTRY_TYPE: &str = "blue.catbird.chat.defs#accountDeletedEntry";
 
-/// The endpoint every `actorWrite` names: the deleting device's own `deleteAccountData`.
+/// Account deletion's first endpoint name. Released clients still sign it.
 pub const DELETE_ACCOUNT_DATA_NSID: &str = "blue.catbird.partridge.deleteAccountData";
+/// Account deletion's `blue.catbird.chat` name, which replaces the first one.
+pub const CHAT_DELETE_ACCOUNT_DATA_NSID: &str = "blue.catbird.chat.deleteAccountData";
+
+/// Whether `nsid` is one of the two endpoints an `actorWrite` may name. The two
+/// take the same signed request and mean the same thing. A request must still
+/// sign the exact endpoint it calls.
+#[must_use]
+pub fn is_delete_account_data_nsid(nsid: &str) -> bool {
+    matches!(
+        nsid,
+        DELETE_ACCOUNT_DATA_NSID | CHAT_DELETE_ACCOUNT_DATA_NSID
+    )
+}
 /// Lexicon `accountDeletionActorWrite.writeBody` maximum length.
 pub const ACTOR_WRITE_BODY_MAX_BYTES: usize = 1024;
 /// Lexicon `accountDeletionActorWrite.payloadBytes` maximum length.
@@ -745,7 +758,7 @@ impl AccountDeletionEvidence {
                 return Err("actorWrite.payloadBytes is not an empty object".to_string());
             }
         }
-        if wire.endpoint_nsid != DELETE_ACCOUNT_DATA_NSID {
+        if !is_delete_account_data_nsid(&wire.endpoint_nsid) {
             return Err("actorWrite.writeBody names another endpoint".to_string());
         }
         let op = hex::decode(&wire.operation_id)
@@ -776,11 +789,33 @@ impl AccountDeletionEvidence {
         pad_to: usize,
         key_proof: Option<Vec<u8>>,
     ) -> Self {
+        Self::signed_for_endpoint_for_test(
+            DELETE_ACCOUNT_DATA_NSID,
+            device_key,
+            device_id,
+            operation_id,
+            signed_at,
+            pad_to,
+            key_proof,
+        )
+    }
+
+    /// [`Self::signed_for_test`] for the endpoint `nsid`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn signed_for_endpoint_for_test(
+        nsid: &str,
+        device_key: &ed25519_dalek::SigningKey,
+        device_id: Uuid,
+        operation_id: [u8; 16],
+        signed_at: DateTime<Utc>,
+        pad_to: usize,
+        key_proof: Option<Vec<u8>>,
+    ) -> Self {
         use ed25519_dalek::Signer as _;
         let mut write_body = serde_json::to_vec(&serde_json::json!({
             "operationId": hex::encode(operation_id),
             "actorDeviceId": device_id.to_string(),
-            "endpointNsid": DELETE_ACCOUNT_DATA_NSID,
+            "endpointNsid": nsid,
             "payloadSha256": hex::encode(Sha256::digest(b"{}")),
             "signedAt": signed_at.to_rfc3339_opts(SecondsFormat::Millis, true),
         }))
@@ -2945,6 +2980,24 @@ mod tests {
         assert_eq!(
             AccountDeletion::from_entry(&largest_entry).unwrap().0,
             largest
+        );
+
+        // Either name of the endpoint makes valid evidence.
+        let chat_named =
+            evidenced_deletion(Some(AccountDeletionEvidence::signed_for_endpoint_for_test(
+                CHAT_DELETE_ACCOUNT_DATA_NSID,
+                &ed25519_dalek::SigningKey::from_bytes(&[9; 32]),
+                Uuid::new_v4(),
+                [0x0D; 16],
+                Utc::now(),
+                0,
+                None,
+            )));
+        assert_eq!(
+            AccountDeletion::from_entry(&chat_named.entry(&authority))
+                .unwrap()
+                .0,
+            chat_named
         );
 
         // Only lexicon-shaped evidence parses.

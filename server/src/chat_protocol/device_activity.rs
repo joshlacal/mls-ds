@@ -80,6 +80,29 @@ pub fn pending_device_expiry_hours() -> i64 {
         .max(floor)
 }
 
+/// Stamp the device that signed an admitted account deletion. The deletion may still fail
+/// on an outside lookup, and its retry needs the device awake.
+pub async fn mark_authenticated_deletion_activity(
+    conn: &mut PgConnection,
+    did: &str,
+    device_id: Uuid,
+    at: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE chat.devices \
+            SET last_active_at = GREATEST(last_active_at, $3), dormant_at = NULL \
+          WHERE user_did = $1 AND device_id = $2 \
+            AND status = 'active' AND revoked_at IS NULL \
+            AND (last_active_at < $3 OR dormant_at IS NOT NULL)",
+    )
+    .bind(did)
+    .bind(device_id)
+    .bind(coarse_activity_day(at))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::coarse_activity_day;

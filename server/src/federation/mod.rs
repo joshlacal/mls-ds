@@ -1,4 +1,5 @@
 pub mod account_deletion;
+pub mod account_deletion_admission;
 pub mod ack;
 #[cfg(not(any(test, feature = "test-support", feature = "sim")))]
 pub(crate) mod bootstrap;

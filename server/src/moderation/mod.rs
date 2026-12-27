@@ -128,6 +128,12 @@ pub fn enforcement_enabled() -> bool {
     ENFORCEMENT_ENABLED.load(Ordering::Relaxed)
 }
 
+/// Endpoints a restricted account may still call. Deleting one's own data
+/// must always work.
+pub fn exempt_from_account_restriction(endpoint_nsid: &str) -> bool {
+    crate::federation::receipt::is_delete_account_data_nsid(endpoint_nsid)
+}
+
 /// Whether `did` is currently locked out by the operator.
 pub async fn is_account_restricted(pool: &DbPool, did: &str) -> Result<bool, sqlx::Error> {
     let now = crate::sim_hooks::current_utc();

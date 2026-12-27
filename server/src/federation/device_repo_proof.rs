@@ -1189,6 +1189,54 @@ fn verified_device_revocation_instant(
     Ok(created_at.with_timezone(&chrono::Utc))
 }
 
+/// Validate a caller-supplied pre-deletion CAR using a fresh DID document.
+/// A PDS service is not required because the repository may already be gone.
+pub async fn verify_supplied_chat_device_key_proof(
+    resolver: &DsResolver,
+    did: &str,
+    device_id: &str,
+    signing_key: &[u8; 32],
+    car_bytes: &[u8],
+) -> Result<(), DeviceRepoProofError> {
+    let atproto_key = deleted_account_signing_key(resolver, did).await?;
+    verify_chat_device_key_proof(car_bytes, did, device_id, signing_key, &atproto_key)
+}
+
+/// Validate a caller-supplied `revocationProof` CAR using a fresh DID document.
+pub async fn verify_supplied_chat_device_revocation_proof(
+    resolver: &DsResolver,
+    did: &str,
+    device_id: &str,
+    signing_key: &[u8; 32],
+    expected_operation_id: &[u8; 16],
+    expected_signed_at: chrono::DateTime<chrono::Utc>,
+    car_bytes: &[u8],
+) -> Result<(), DeviceRepoProofError> {
+    let atproto_key = deleted_account_signing_key(resolver, did).await?;
+    verify_chat_device_revocation_proof(
+        car_bytes,
+        did,
+        device_id,
+        signing_key,
+        expected_operation_id,
+        expected_signed_at,
+        &atproto_key,
+    )
+}
+
+async fn deleted_account_signing_key(
+    resolver: &DsResolver,
+    did: &str,
+) -> Result<RepoVerifyingKey, DeviceRepoProofError> {
+    resolver
+        .resolve_did_to_atproto_key(did)
+        .await
+        .map_err(repo_resolution_error)?
+        .ok_or_else(|| {
+            DeviceRepoProofError::UpstreamError("deleted DID has no #atproto signing key".into())
+        })
+}
+
 fn repo_resolution_error(error: FederationError) -> DeviceRepoProofError {
     if error.is_retryable() {
         DeviceRepoProofError::UpstreamUnavailable(error.to_string())
@@ -1401,6 +1449,27 @@ fn verify_current_recovered_device(
         ));
     }
     Ok(())
+}
+
+/// Fetch a missing proof before deleting the account's server data. The PDS URL
+/// comes only from the DID document, is DNS-pinned, and receives no caller headers.
+/// An unsigned HTTP 404 cannot prove the record absent and is never accepted.
+pub async fn fetch_chat_device_key_proof(
+    resolver: &DsResolver,
+    did: &str,
+    device_id: &str,
+    signing_key: &[u8; 32],
+) -> Result<Vec<u8>, DeviceRepoProofError> {
+    let (body, atproto_key) = fetch_chat_device_repo_car(
+        resolver,
+        did,
+        "blue.catbird.chat.device",
+        device_id,
+        CHAT_DEVICE_KEY_PROOF_MAX_BYTES,
+    )
+    .await?;
+    verify_chat_device_key_proof(&body, did, device_id, signing_key, &atproto_key)?;
+    Ok(body)
 }
 
 /// Fetch and verify a missing self-deletion `blue.catbird.chat.deviceRevocation`

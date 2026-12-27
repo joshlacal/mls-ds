@@ -69,9 +69,10 @@ async fn deletion_cut(
             }
             let proof: catbird_server::federation::receipt::WriteBodyWire =
                 serde_json::from_slice(&wire.write_body.0).map_err(|_| Failure::NotEntitled)?;
-            if proof.endpoint_nsid != catbird_server::federation::receipt::DELETE_ACCOUNT_DATA_NSID
-                || Uuid::parse_str(&proof.actor_device_id).map_err(|_| Failure::NotEntitled)?
-                    == device
+            if !catbird_server::federation::receipt::is_delete_account_data_nsid(
+                &proof.endpoint_nsid,
+            ) || Uuid::parse_str(&proof.actor_device_id).map_err(|_| Failure::NotEntitled)?
+                == device
             {
                 return Err(Failure::NotEntitled);
             }

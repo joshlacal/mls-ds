@@ -380,6 +380,7 @@ pub fn classify_device_auth_endpoint(nsid: &str) -> Option<DeviceAuthEndpointCla
         | "blue.catbird.chat.cancelLeave"
         | "blue.catbird.chat.closeConversation"
         | "blue.catbird.chat.createConversation"
+        | "blue.catbird.chat.deleteAccountData"
         | "blue.catbird.chat.prepareDirectRequest"
         | "blue.catbird.chat.publishDirectRequest"
         | "blue.catbird.chat.publishDirectRequestKeys"
