@@ -8,6 +8,9 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'rustfmt.toml'
+      - 'clippy.toml'
       - 'server/**'
       - 'e2e-tests/**'
       - 'lexicon/**'
@@ -21,6 +24,9 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'rustfmt.toml'
+      - 'clippy.toml'
       - 'server/**'
       - 'e2e-tests/**'
       - 'lexicon/**'
@@ -105,12 +111,10 @@ jobs:
           git -C ../labyrinth checkout --detach "$LABYRINTH_REV"
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
-        # Pinned: newer stable rejects sqlx 0.7.4 (`!: Decode` never-type
-        # fallback). Lift with the sqlx 0.8 upgrade.
-        with:
-          toolchain: 1.97.1
-          components: rustfmt, clippy
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
@@ -344,11 +348,10 @@ jobs:
           git -C ../labyrinth checkout --detach "$LABYRINTH_REV"
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
-        # Pinned: newer stable rejects sqlx 0.7.4 (`!: Decode` never-type
-        # fallback). Lift with the sqlx 0.8 upgrade.
-        with:
-          toolchain: 1.97.1
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
