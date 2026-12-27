@@ -13,10 +13,13 @@ use governor::{
     Quota, RateLimiter,
 };
 use moka::future::Cache;
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{num::NonZeroU32, sync::Arc, time::Duration};
+use std::{
+    num::NonZeroU32,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 use thiserror::Error;
 use tracing::debug;
 
@@ -1388,7 +1391,7 @@ pub fn validate_jti_ttl_startup(raw: Option<&str>) -> Result<(), &'static str> {
     Ok(())
 }
 
-static JTI_CACHE: Lazy<moka::sync::Cache<String, ()>> = Lazy::new(|| {
+static JTI_CACHE: LazyLock<moka::sync::Cache<String, ()>> = LazyLock::new(|| {
     use std::time::Duration;
     moka::sync::Cache::builder()
         .time_to_live(Duration::from_secs(
@@ -1402,7 +1405,7 @@ static JTI_CACHE: Lazy<moka::sync::Cache<String, ()>> = Lazy::new(|| {
         .build()
 });
 
-static AUTH_MIDDLEWARE: Lazy<AuthMiddleware> = Lazy::new(AuthMiddleware::new);
+static AUTH_MIDDLEWARE: LazyLock<AuthMiddleware> = LazyLock::new(AuthMiddleware::new);
 /// Process-wide middleware, including an installed test-support HTTPS DID
 /// fixture resolver when one exists (encrypted-requests fixture processes).
 #[doc(hidden)]
@@ -1411,8 +1414,7 @@ pub fn shared_auth_middleware() -> AuthMiddleware {
 }
 
 #[cfg(feature = "test-support")]
-static TEST_AUTH_MIDDLEWARE: once_cell::sync::OnceCell<AuthMiddleware> =
-    once_cell::sync::OnceCell::new();
+static TEST_AUTH_MIDDLEWARE: std::sync::OnceLock<AuthMiddleware> = std::sync::OnceLock::new();
 
 fn shared_auth_middleware_ref() -> &'static AuthMiddleware {
     #[cfg(feature = "test-support")]
@@ -3926,7 +3928,7 @@ pub(crate) mod federation_fixture_tests {
     use tokio::sync::Mutex;
 
     /// Serializes every lib test that mutates process environment variables.
-    pub(crate) static TEST_ENV_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+    pub(crate) static TEST_ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     struct EnvVarCleanup(&'static [&'static str]);
 
