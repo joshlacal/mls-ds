@@ -1047,6 +1047,14 @@ enum InviteLinkExecError {
     Failure(ChatFailure),
 }
 
+/// Bounded attempts for invite-link mutations whose lock-free block prefetch
+/// went stale because a concurrent joiner mutated `chat.participants` before
+/// this transaction acquired `lock_active_group_head`. A simultaneous K-way
+/// burst of open redemptions commits K sequential roster additions, so the
+/// last contender can observe up to `K - 1` stale-projection rollbacks before
+/// converging on the current roster.
+const MAX_INVITE_STALE_PROJECTION_ATTEMPTS: usize = 8;
+
 async fn execute_admitted_invite_link(
     pool: &DbPool,
     runtime: &ChatRuntime,
@@ -1057,8 +1065,9 @@ async fn execute_admitted_invite_link(
     requester_home_ds_did: Option<&str>,
 ) -> Result<Response, ChatFailure> {
     let mut pending_admission = Some(admission);
-    for attempt in 0..2 {
-        let current_admission = if attempt == 0 {
+    for attempt in 0..MAX_INVITE_STALE_PROJECTION_ATTEMPTS {
+        let has_more_attempts = attempt + 1 < MAX_INVITE_STALE_PROJECTION_ATTEMPTS;
+        let current_admission = if has_more_attempts {
             pending_admission
                 .as_ref()
                 .expect("initial admission")
@@ -1080,7 +1089,7 @@ async fn execute_admitted_invite_link(
         .await
         {
             Ok(response) => return Ok(response),
-            Err(InviteLinkExecError::StaleProjection) if attempt == 0 => continue,
+            Err(InviteLinkExecError::StaleProjection) if has_more_attempts => continue,
             Err(InviteLinkExecError::StaleProjection) => {
                 return Err(ChatFailure::unavailable(endpoint));
             }
