@@ -523,7 +523,7 @@ class SiblingBuildInputTests(unittest.TestCase):
         self.assertIn("labyrinth", repos)
         jobs = re.split(r"^  (?=[\w-]+:\n)", self.workflow.split("\njobs:\n", 1)[1], flags=re.M)
         builders = [job for job in jobs if "working-directory: ./server" in job or "file: ./server/Dockerfile" in job]
-        self.assertEqual(len(builders), 3, [job.split(":", 1)[0] for job in builders])
+        self.assertEqual(len(builders), 4, [job.split(":", 1)[0] for job in builders])
         for job in builders:
             for repo in repos:
                 with self.subTest(job=job.split(":", 1)[0], repo=repo):

@@ -1,0 +1,181 @@
+name: Nightly E2E Test Matrix
+
+on:
+  schedule:
+    - cron: '15 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PETREL_REV: "75784f9d7a3b1219fb97143b9fca90e3ca1985f4"
+  PETREL_CATBIRD_REV: "51143a7354ce59a831a36bddab5e0fc56e2bcb23"
+  CATBIRD_ATPROTO_REV: "e39b06bdb7f8cb139dd7ebf9c47de6049d1c11df"
+  CATBIRD_MLS_REV: "17f7f9f56e8060113ee6da42c4fb78447cacc24c"
+  LABYRINTH_REV: "d9ca13123b900bf6e380d879424dc4bf05b14b40"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_NET_RETRY: "10"
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  e2e-matrix:
+    name: E2E (${{ matrix.category }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - category: direct-requests-core
+            targets: >-
+              encrypted_direct_requests
+              encrypted_direct_requests_notifications_c32
+              encrypted_request_binding_qualification
+              encrypted_request_c03_gaps
+              encrypted_request_c07_c09
+              encrypted_request_c08_c09
+              encrypted_request_c10
+              encrypted_request_c11
+              encrypted_request_c12
+              encrypted_request_c13_expiry
+              encrypted_request_c14_c20
+          - category: direct-requests-extended
+            targets: >-
+              encrypted_request_c21_late_device
+              encrypted_request_c22_import_expiry
+              encrypted_request_c23_c24
+              encrypted_request_c25
+              encrypted_request_c27
+              encrypted_request_c28
+              encrypted_request_capacity_abuse
+              encrypted_request_f12_consent_refusal
+              encrypted_request_live_orchestrator_send
+              encrypted_request_replay_qualification
+          - category: federation-and-spaces
+            targets: >-
+              encrypted_request_c33_federation
+              encrypted_request_c33_receipt_signer
+              encrypted_request_c33_recipient_authority
+              encrypted_request_c34_migration_rollback
+              federation_two_node_source_guard
+              space_denial_two_home_live
+              labyrinth_live_orchestrator
+          - category: lifecycle-and-limits
+            targets: >-
+              c26_maximum_device_limits
+              ipados_ios_second_device
+              leaf_recovery_reset_live
+              a7_recovery_quorum
+              auto_reset_quorum
+              auto_reset_race
+              edge_cases
+              full_flow
+              manual_reset_regression
+              multi_user
+              stress
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Reclaim runner disk for Rust test artifacts
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h /
+
+      - name: Clone pinned sibling repos
+        run: |
+          git clone --filter=blob:none https://github.com/joshlacal/Petrel.git ../Petrel
+          git -C ../Petrel checkout --detach "$PETREL_REV"
+          git clone --filter=blob:none https://github.com/joshlacal/PetrelCatbird.git ../PetrelCatbird
+          git -C ../PetrelCatbird checkout --detach "$PETREL_CATBIRD_REV"
+          git clone --filter=blob:none https://github.com/joshlacal/catbird-atproto.git ../catbird-atproto
+          git -C ../catbird-atproto checkout --detach "$CATBIRD_ATPROTO_REV"
+          git clone --filter=blob:none https://github.com/joshlacal/catbird-mls.git ../catbird-mls
+          git -C ../catbird-mls checkout --detach "$CATBIRD_MLS_REV"
+          git clone --filter=blob:none https://github.com/joshlacal/labyrinth.git ../labyrinth
+          git -C ../labyrinth checkout --detach "$LABYRINTH_REV"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake pkg-config libssl-dev
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
+        with:
+          toolchain: 1.97.1
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          workspaces: |
+            server
+            e2e-tests
+          shared-key: e2e-nightly-${{ matrix.category }}
+
+      - name: Start PostgreSQL on the host network
+        run: |
+          docker run -d --name postgres --network host \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            -e POSTGRES_USER=anonymous \
+            -e POSTGRES_DB=catbird_chat_protocol_test_20260722 \
+            postgres:16
+          for _ in $(seq 1 60); do
+            docker exec postgres pg_isready -h 127.0.0.1 -p 5432 && exit 0
+            sleep 2
+          done
+          docker logs postgres
+          exit 1
+
+      - name: Create test databases and roles
+        env:
+          MAINTENANCE_DATABASE_URL: postgresql://anonymous@127.0.0.1:5432/postgres
+        run: |
+          psql "$MAINTENANCE_DATABASE_URL" --set ON_ERROR_STOP=on --command "CREATE ROLE runner LOGIN CREATEDB"
+          psql "$MAINTENANCE_DATABASE_URL" --set ON_ERROR_STOP=on --command "CREATE ROLE catbird NOLOGIN"
+          psql "$MAINTENANCE_DATABASE_URL" --set ON_ERROR_STOP=on --command "CREATE DATABASE catbird OWNER runner"
+          psql "$MAINTENANCE_DATABASE_URL" --set ON_ERROR_STOP=on --command "CREATE DATABASE catbird_direct_requests_test_20260919 OWNER runner"
+          psql "$MAINTENANCE_DATABASE_URL" --set ON_ERROR_STOP=on --command "ALTER DATABASE catbird_chat_protocol_test_20260722 OWNER TO runner"
+
+      - name: Install sqlx-cli
+        run: |
+          cargo install sqlx-cli --no-default-features --features postgres --locked
+
+      - name: Run migrations on test databases
+        working-directory: ./server
+        env:
+          PGOPTIONS: "-c chat.operation_claim_activation_approved=handlers-and-legacy-apis-sealed"
+        run: |
+          DATABASE_URL="postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722" sqlx migrate run
+          DATABASE_URL="postgresql://127.0.0.1:5432/catbird_direct_requests_test_20260919" sqlx migrate run
+
+      - name: Build catbird-server binary
+        run: cargo build --locked --package catbird-server --bin catbird-server
+
+      - name: Run categorized E2E test suites (${{ matrix.category }})
+        working-directory: ./e2e-tests
+        env:
+          DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
+          TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
+          REQUEST_TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_direct_requests_test_20260919
+          CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
+          PGOPTIONS: "-c chat.operation_claim_activation_approved=handlers-and-legacy-apis-sealed"
+          PGUSER: anonymous
+          RUST_LOG: info
+        run: |
+          set -euo pipefail
+          args=()
+          for t in ${{ matrix.targets }}; do
+            args+=(--test "$t")
+          done
+          cargo test --locked --features labyrinth --no-fail-fast "${args[@]}" -- --test-threads=1

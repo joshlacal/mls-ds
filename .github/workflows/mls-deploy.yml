@@ -8,6 +8,7 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'codegen/**'
       - 'server/**'
       - 'e2e-tests/**'
       - 'lexicon/**'
@@ -21,6 +22,7 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'codegen/**'
       - 'server/**'
       - 'e2e-tests/**'
       - 'lexicon/**'
@@ -200,6 +202,9 @@ jobs:
           PGOPTIONS: "-c chat.operation_claim_activation_approved=handlers-and-legacy-apis-sealed"
         run: |
           sqlx migrate run
+
+      - name: Run codegen unit tests
+        run: cargo test --locked -p mls-codegen
 
       - name: Run tests
         working-directory: ./server
@@ -608,9 +613,145 @@ jobs:
           path: ${{ runner.temp }}/generated-transition-handlers
           if-no-files-found: warn
 
+  server-integration-shards:
+    name: Server integration shards (${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Reclaim runner disk for Rust test artifacts
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h /
+
+      - name: Clone pinned sibling repos
+        run: |
+          git clone --filter=blob:none https://github.com/joshlacal/Petrel.git ../Petrel
+          git -C ../Petrel checkout --detach "$PETREL_REV"
+          git clone --filter=blob:none https://github.com/joshlacal/PetrelCatbird.git ../PetrelCatbird
+          git -C ../PetrelCatbird checkout --detach "$PETREL_CATBIRD_REV"
+          git clone --filter=blob:none https://github.com/joshlacal/labyrinth.git ../labyrinth
+          git -C ../labyrinth checkout --detach "$LABYRINTH_REV"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
+        with:
+          toolchain: 1.97.1
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          workspaces: server
+          shared-key: server-integration-shard-${{ matrix.shard }}
+
+      - name: Start PostgreSQL on the host network
+        run: |
+          docker run -d --name postgres --network host \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            -e POSTGRES_USER=anonymous \
+            -e POSTGRES_DB=catbird_chat_protocol_test_20260722 \
+            postgres:16
+          for _ in $(seq 1 60); do
+            docker exec postgres pg_isready -h 127.0.0.1 -p 5432 && exit 0
+            sleep 2
+          done
+          docker logs postgres
+          exit 1
+
+      - name: Create test database roles
+        env:
+          MAINTENANCE_DATABASE_URL: postgresql://anonymous@127.0.0.1:5432/postgres
+        run: |
+          psql "$MAINTENANCE_DATABASE_URL" --set ON_ERROR_STOP=on --command "CREATE ROLE runner LOGIN CREATEDB"
+          psql "$MAINTENANCE_DATABASE_URL" --set ON_ERROR_STOP=on --command "CREATE ROLE catbird NOLOGIN"
+          psql "$MAINTENANCE_DATABASE_URL" --set ON_ERROR_STOP=on --command "CREATE DATABASE catbird OWNER runner"
+          psql "$MAINTENANCE_DATABASE_URL" --set ON_ERROR_STOP=on --command "ALTER DATABASE catbird_chat_protocol_test_20260722 OWNER TO runner"
+
+      - name: Install sqlx-cli
+        run: |
+          cargo install sqlx-cli --no-default-features --features postgres --locked
+
+      - name: Run migrations
+        working-directory: ./server
+        env:
+          DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
+          PGOPTIONS: "-c chat.operation_claim_activation_approved=handlers-and-legacy-apis-sealed"
+        run: |
+          sqlx migrate run
+
+      - name: Run server integration test shard ${{ matrix.shard }}/4
+        working-directory: ./server
+        env:
+          DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
+          TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
+          CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
+          PGOPTIONS: "-c chat.operation_claim_activation_approved=handlers-and-legacy-apis-sealed"
+          PGUSER: anonymous
+          RUST_LOG: info
+        run: |
+          set -euo pipefail
+          mapfile -t targets < <(python3 - "${{ matrix.shard }}" 4 <<'PY'
+          import pathlib, re, sys
+
+          shard, total = int(sys.argv[1]), int(sys.argv[2])
+          allowed_features = {"namespace-bluecatbird", "server-bin", "test-support", "sim"}
+          # Suites already executed with specialized isolation/exact flags in `db-integration-tests`
+          dedicated = {
+              "clean_chat_empty_preflight",
+              "db_tests",
+              "chat_protocol_generated_transition_migration",
+              "chat_send_message_routing",
+              "chat_protocol_create_conversation_handlers",
+              "w2d_multidevice_pruning_and_spaces_nov12",
+              "entry_payload_pruning_and_contiguity",
+              "moderation_labels",
+              "labyrinth_directory",
+              "labyrinth_retention",
+              "labyrinth_recovery_shares",
+              "labyrinth_account_deletion",
+              "deterministic_server_clock_test",
+              "chat_protocol_invite_links",
+          }
+          cargo = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          incompatible = set()
+          for blk in re.split(r'(?m)^\[\[test\]\]\s*$', cargo)[1:]:
+              blk = re.split(r'(?m)^\[', blk)[0]
+              m_name = re.search(r'name\s*=\s*"([^"]+)"', blk)
+              m_feat = re.search(r'required-features\s*=\s*\[([^\]]*)\]', blk)
+              if m_name and m_feat:
+                  feats = set(re.findall(r'"([^"]+)"', m_feat.group(1)))
+                  if not feats.issubset(allowed_features):
+                      incompatible.add(m_name.group(1))
+          selected = sorted(
+              p.stem for p in pathlib.Path("tests").glob("*.rs")
+              if p.stem not in incompatible and p.stem not in dedicated
+          )
+          assert len(selected) >= 80, f"expected >=80 server test targets, found {len(selected)}"
+          for idx, name in enumerate(selected):
+              if idx % total == shard:
+                  print(name)
+          PY
+          )
+          echo "Shard ${{ matrix.shard }}/4 running ${#targets[@]} targets: ${targets[*]}"
+          args=()
+          for t in "${targets[@]}"; do
+            args+=(--test "$t")
+          done
+          cargo test --locked --features test-support,sim --no-fail-fast "${args[@]}" -- --test-threads=1
+
   build:
     name: Build and Push Docker Image
-    needs: [test, db-integration-tests]
+    needs: [test, db-integration-tests, server-integration-shards]
     # Skip on pull_request events: PR refs produce malformed Docker tags
     # like `mls-server:-<sha>` (empty branch + dash + sha) and the build
     # job is meant for push-to-main/staging deploys, not PR validation.
