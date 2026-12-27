@@ -1,0 +1,65 @@
+name: Security Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-audit-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  PETREL_REV: "75784f9d7a3b1219fb97143b9fca90e3ca1985f4"
+  PETREL_CATBIRD_REV: "51143a7354ce59a831a36bddab5e0fc56e2bcb23"
+  LABYRINTH_REV: "d9ca13123b900bf6e380d879424dc4bf05b14b40"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_NET_RETRY: "10"
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
+
+jobs:
+  audit:
+    name: cargo-deny & OSV-Scanner
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned sibling repositories
+        run: |
+          set -euo pipefail
+          for pair in "Petrel:$PETREL_REV" "PetrelCatbird:$PETREL_CATBIRD_REV" "labyrinth:$LABYRINTH_REV"; do
+            name="${pair%%:*}"; rev="${pair#*:}"
+            git init -q "../$name"
+            git -C "../$name" fetch -q --depth 1 "https://github.com/joshlacal/$name" "$rev"
+            git -C "../$name" checkout -q FETCH_HEAD
+          done
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
+        with:
+          tool: cargo-deny
+
+      - name: Run cargo-deny advisories check
+        run: cargo-deny check advisories
+
+      - name: Install osv-scanner
+        run: |
+          set -euo pipefail
+          OSV_URL="$(curl -fsSL https://api.github.com/repos/google/osv-scanner/releases/latest \
+            | python3 -c "import sys,json; assets=json.load(sys.stdin)['assets']; print(next(a['browser_download_url'] for a in assets if a['name']=='osv-scanner_linux_amd64'))")"
+          curl -fsSL -o "${RUNNER_TEMP}/osv-scanner" "${OSV_URL}"
+          chmod +x "${RUNNER_TEMP}/osv-scanner"
+          echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
+
+      - name: Run OSV-Scanner on Cargo.lock
+        run: osv-scanner --lockfile=Cargo.lock --config=osv-scanner.toml

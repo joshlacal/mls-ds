@@ -302,7 +302,6 @@ jobs:
             --ignore RUSTSEC-2026-0210 \
             --ignore RUSTSEC-2026-0211 \
             --ignore RUSTSEC-2026-0212 \
-            --ignore RUSTSEC-2026-0221 \
             --ignore RUSTSEC-2026-0253 \
             --ignore RUSTSEC-2026-0543 \
             --ignore RUSTSEC-2026-0574 \
