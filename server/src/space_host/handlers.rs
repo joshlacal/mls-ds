@@ -167,6 +167,7 @@ fn parse_canonical_space_uri(raw: &str, expected_authority: &str) -> Result<Spac
     Ok(parsed)
 }
 
+#[allow(clippy::result_large_err)]
 pub(crate) async fn load_active_space_status(
     pool: &DbPool,
     space_uri: &str,
@@ -270,6 +271,7 @@ async fn recompute_space_archived_through_seq(
 }
 
 /// Active member check with ZERO `NOT c.is_remote` local-only guard (`atproto#5187` / Spec §6.2).
+#[allow(clippy::result_large_err)]
 async fn has_space_read_access(
     pool: &DbPool,
     conversation_id: Uuid,
@@ -293,6 +295,7 @@ fn space_storage_error(error: sqlx::Error) -> Response {
     )
 }
 
+#[allow(clippy::result_large_err)]
 async fn has_space_write_access(
     pool: &DbPool,
     conversation_id: Uuid,
@@ -328,6 +331,7 @@ async fn has_space_write_access(
     Ok(allowed)
 }
 
+#[allow(clippy::result_large_err)]
 async fn authenticate_credential_request(
     runtime: &SpaceHostRuntime,
     headers: &HeaderMap,
@@ -336,6 +340,7 @@ async fn authenticate_credential_request(
     authenticate_credential_request_allowing_repo_audience(runtime, headers, space_uri, None).await
 }
 
+#[allow(clippy::result_large_err)]
 async fn authenticate_credential_request_allowing_repo_audience(
     runtime: &SpaceHostRuntime,
     headers: &HeaderMap,
@@ -439,6 +444,7 @@ async fn authenticate_credential_request_allowing_repo_audience(
     Ok((status, claims))
 }
 
+#[allow(clippy::result_large_err)]
 async fn authenticate_service_jwt(
     runtime: &SpaceHostRuntime,
     headers: &HeaderMap,
@@ -597,6 +603,7 @@ struct AuthorizeSpaceSyncInput {
     notify: Option<NotifyRegistrationInput>,
 }
 
+#[allow(clippy::result_large_err)]
 async fn confirm_subscriber(
     runtime: &SpaceHostRuntime,
     space_uri: &str,
@@ -2703,6 +2710,7 @@ struct PutSpaceRecordInput {
     collection: String,
     rkey: String,
     record: Value,
+    // Accepted by deny_unknown_fields for ATProto putRecord wire compatibility.
     #[allow(dead_code)]
     validate: Option<bool>,
 }
@@ -3006,6 +3014,7 @@ async fn put_record(
         .into_response()
 }
 
+#[allow(clippy::result_large_err)]
 async fn authenticate_space_repo_read(
     runtime: &SpaceHostRuntime,
     headers: &HeaderMap,

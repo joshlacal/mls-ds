@@ -43,6 +43,8 @@ pub(crate) enum MessageDeliveryError {
     BlockedRelationship,
     RateLimited,
     BlobNotFound,
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     BlobBindingConflict,
     IdempotencyConflict,
     /// The device already sequenced a send at or after this one's signed
@@ -75,6 +77,8 @@ struct Head {
     direct_did_low: Option<String>,
     direct_did_high: Option<String>,
     is_remote: bool,
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     sequencer_ds: Option<String>,
     sequencer_term: i64,
 }
@@ -583,6 +587,7 @@ fn verified_mutation(
         .map_err(|_| MessageDeliveryError::InvalidApplicationMessage)
 }
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 pub(crate) async fn send<T: PublicTransport>(
     tx: &mut Transaction<'_, Postgres>,
@@ -600,7 +605,7 @@ pub(crate) async fn send_with_receipt_signer<T: PublicTransport>(
     relationship_authority: &RelationshipAuthority<T>,
     i13_signer: Option<&crate::federation::receipt::I13ReceiptSigner>,
 ) -> Result<(Vec<u8>, Option<i64>), MessageDeliveryError> {
-    let mutation = verified_mutation(&authority, &scope)?;
+    let mutation = verified_mutation(authority, scope)?;
     let actor_signing_public_key = scope
         .actor_signing_public_key()
         .ok_or(MessageDeliveryError::Invariant)?;
@@ -611,14 +616,14 @@ pub(crate) async fn send_with_receipt_signer<T: PublicTransport>(
         };
         let expected = coordinate(projection.prior())?;
         let head = lock_head(tx, expected).await?;
-        require_current_leaf(tx, head.coordinate, &scope).await?;
+        require_current_leaf(tx, head.coordinate, scope).await?;
         // A replica cannot allocate an authoritative group sequence. Its ordinary
         // federation outbox is intentionally disabled, so fail before any append.
         if head.kind == "group" && head.is_remote {
             return Err(MessageDeliveryError::NotAuthorized);
         }
         require_locked_application_audience(tx, head.coordinate, head.next_seq, scope).await?;
-        require_recipient_ready(tx, head.coordinate, &scope, &head).await?;
+        require_recipient_ready(tx, head.coordinate, scope, &head).await?;
         require_relationship_policy(tx, scope, head.coordinate, relationship_authority).await?;
         let message_id = Uuid::from_bytes(*projection.message_id().as_bytes());
         validate_application_message(&projection)?;
@@ -820,8 +825,11 @@ pub(crate) async fn send_with_receipt_signer<T: PublicTransport>(
     Ok((response_bytes, Some(event_position)))
 }
 
-static TYPING_LAST: OnceLock<Mutex<HashMap<(Uuid, Uuid), (bool, DateTime<Utc>)>>> = OnceLock::new();
-static TYPING_RATE: OnceLock<Mutex<HashMap<(Uuid, String, Uuid), DateTime<Utc>>>> = OnceLock::new();
+type TypingLastMap = HashMap<(Uuid, Uuid), (bool, DateTime<Utc>)>;
+type TypingRateMap = HashMap<(Uuid, String, Uuid), DateTime<Utc>>;
+
+static TYPING_LAST: OnceLock<Mutex<TypingLastMap>> = OnceLock::new();
+static TYPING_RATE: OnceLock<Mutex<TypingRateMap>> = OnceLock::new();
 
 fn admit_typing(
     conversation_id: Uuid,

@@ -1,5 +1,4 @@
 use super::delivery::*;
-use super::*;
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
@@ -44,6 +43,8 @@ struct DeliveryFixture {
     actor_did: String,
     actor_device_id: Uuid,
     actor_key_id: String,
+    // Retained for test-support / integration test harnesses.
+    #[allow(dead_code)]
     actor_public_key: Vec<u8>,
 }
 
@@ -66,6 +67,8 @@ async fn clock_now(pool: &PgPool) -> DateTime<Utc> {
         .expect("sample trusted database clock")
 }
 
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 async fn next_entry_seq(pool: &PgPool, conversation_id: Uuid) -> i64 {
     sqlx::query_scalar("SELECT next_entry_seq FROM chat.conversations WHERE conversation_id = $1")
         .bind(conversation_id)
@@ -440,6 +443,7 @@ fn application_append(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn control_append(
     fixture: &DeliveryFixture,
     kind: &str,

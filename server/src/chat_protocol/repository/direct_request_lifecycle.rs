@@ -113,34 +113,6 @@ pub(crate) async fn enforce_ordinary_mutation(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn pending_creator_and_recipient_cannot_bypass_first_message_limit() {
-        use SignedMutationKind::*;
-        for kind in [
-            ApplicationSend,
-            Typing,
-            BlobUploadPreparation,
-            BlobDeletion,
-            CommitTransition,
-            PolicyTransition,
-            ParticipantAcceptance,
-            MetadataTransition,
-            ResetRequest,
-            ResetActivation,
-            LeafRecoveryRequest,
-            LeafRecoveryFulfillment,
-        ] {
-            assert!(!allowed_while_pending(kind), "{kind:?}");
-        }
-        for kind in [ConversationClose, WelcomeAcknowledgement, WelcomeRejection] {
-            assert!(allowed_while_pending(kind), "{kind:?}");
-        }
-    }
-}
-
 /// Reconstruct the v2 request view only from retained signed publication and
 /// signed acceptance proof. Neither current membership nor a device leaf can
 /// upgrade account consent. Returns the signed publication body, verified or,
@@ -355,4 +327,32 @@ pub(crate) async fn pending_request_welcomes(
         ));
     }
     Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pending_creator_and_recipient_cannot_bypass_first_message_limit() {
+        use SignedMutationKind::*;
+        for kind in [
+            ApplicationSend,
+            Typing,
+            BlobUploadPreparation,
+            BlobDeletion,
+            CommitTransition,
+            PolicyTransition,
+            ParticipantAcceptance,
+            MetadataTransition,
+            ResetRequest,
+            ResetActivation,
+            LeafRecoveryRequest,
+            LeafRecoveryFulfillment,
+        ] {
+            assert!(!allowed_while_pending(kind), "{kind:?}");
+        }
+        for kind in [ConversationClose, WelcomeAcknowledgement, WelcomeRejection] {
+            assert!(allowed_while_pending(kind), "{kind:?}");
+        }
+    }
 }

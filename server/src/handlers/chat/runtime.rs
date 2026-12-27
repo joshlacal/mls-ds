@@ -34,14 +34,13 @@ pub const MAX_WS_PER_DEVICE: usize = 4;
 pub const MAX_WS_PER_DID: usize = 16;
 pub const MAX_WS_GLOBAL: usize = 8_192;
 
+type WsDeviceSlots = Vec<(u64, tokio::sync::watch::Sender<bool>)>;
+
 #[derive(Default)]
 struct WsRegistryState {
     total: usize,
     per_did: std::collections::HashMap<String, usize>,
-    per_device: std::collections::HashMap<
-        (String, uuid::Uuid),
-        Vec<(u64, tokio::sync::watch::Sender<bool>)>,
-    >,
+    per_device: std::collections::HashMap<(String, uuid::Uuid), WsDeviceSlots>,
     next_conn_id: u64,
 }
 
@@ -82,6 +81,11 @@ impl Drop for WsSlotGuard {
         }
     }
 }
+
+/// Returned by [`ChatRuntime::acquire_ws_slot`] when per-device, per-DID, or
+/// global WebSocket connection limits are reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WsSlotExhausted;
 
 #[derive(Default)]
 struct PreviewRateLimiterState {
@@ -455,8 +459,10 @@ impl ChatRuntime {
         self.cutover_enabled
     }
 
+    // Exposed for test-support harnesses inspecting the production relationship authority.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn relationship_authority_for_test(&self) -> &Arc<ProductionRelationshipAuthority> {
+    #[allow(dead_code)]
+    pub(crate) fn relationship_authority_for_test(&self) -> &Arc<ProductionRelationshipAuthority> {
         &self.relationship_authority
     }
 
@@ -667,7 +673,11 @@ impl ChatRuntime {
 
     /// Acquire a bounded WebSocket slot (`<= 4` per device, `<= 16` per DID,
     /// `<= 8192` global) or fail closed for `RateLimited` (`M-F05`).
-    pub fn acquire_ws_slot(&self, did: &str, device_id: uuid::Uuid) -> Result<WsSlotGuard, ()> {
+    pub fn acquire_ws_slot(
+        &self,
+        did: &str,
+        device_id: uuid::Uuid,
+    ) -> Result<WsSlotGuard, WsSlotExhausted> {
         let mut guard = self.ws_registry.lock().unwrap_or_else(|e| e.into_inner());
         let did_count = guard.per_did.get(did).copied().unwrap_or(0);
         let key = (did.to_owned(), device_id);
@@ -676,7 +686,7 @@ impl ChatRuntime {
             || did_count >= MAX_WS_PER_DID
             || dev_count >= MAX_WS_PER_DEVICE
         {
-            return Err(());
+            return Err(WsSlotExhausted);
         }
         guard.total += 1;
         *guard.per_did.entry(did.to_owned()).or_insert(0) += 1;
@@ -968,7 +978,7 @@ impl ChatRuntime {
 
     /// Post-commit S2S delivery of closed `#joinRequestEvent` notifications to
     /// remote requesters' home delivery services (`D1`).
-    pub fn spawn_post_commit_join_request_events(
+    pub(crate) fn spawn_post_commit_join_request_events(
         &self,
         pool: &DbPool,
         sequencer_did: String,
@@ -1067,6 +1077,77 @@ impl ChatRuntime {
             }),
         );
     }
+}
+
+fn env_flag(name: &str) -> bool {
+    matches!(
+        std::env::var(name).as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("YES")
+    )
+}
+
+fn build_cursor_sealer_from_env() -> Result<Option<CursorSealer>, String> {
+    let key_id = match std::env::var("CHAT_CURSOR_KEY_ID") {
+        Ok(value) => value,
+        Err(_) => return Ok(None),
+    };
+    let secret = require_var("CHAT_CURSOR_SEALING_SECRET")?;
+    let key_id = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(key_id.trim())
+        .map_err(|_| "CHAT_CURSOR_KEY_ID is not canonical base64url".to_owned())?;
+    let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(secret.trim())
+        .map_err(|_| "CHAT_CURSOR_SEALING_SECRET is not canonical base64url".to_owned())?;
+    let key_id: [u8; 32] = key_id
+        .try_into()
+        .map_err(|_| "CHAT_CURSOR_KEY_ID must decode to 32 bytes".to_owned())?;
+    let secret: [u8; 32] = secret
+        .try_into()
+        .map_err(|_| "CHAT_CURSOR_SEALING_SECRET must decode to 32 bytes".to_owned())?;
+    CursorSealer::new(key_id, Zeroizing::new(secret))
+        .map(Some)
+        .map_err(|_| "CHAT_CURSOR_SEALING_SECRET cannot be all zero".to_owned())
+}
+
+fn parse_subscription_endpoint_from_env() -> Result<Option<String>, String> {
+    let Ok(raw) = std::env::var("CHAT_SUBSCRIPTION_ENDPOINT") else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    parse_subscription_endpoint(&raw).map(Some)
+}
+
+/// Parse the one canonical endpoint used by clean-chat subscription clients.
+///
+/// This deliberately accepts only the exact XRPC `wss` URI shape. In
+/// particular, credentials and URI decorations cannot smuggle a different
+/// authority or route into startup configuration.
+fn parse_subscription_endpoint(raw: &str) -> Result<String, String> {
+    let url =
+        Url::parse(raw).map_err(|_| "CHAT_SUBSCRIPTION_ENDPOINT is not a valid URI".to_owned())?;
+    if url.scheme() != "wss"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/xrpc/blue.catbird.chat.subscribeEvents"
+        || url.as_str() != raw
+    {
+        return Err(
+            "CHAT_SUBSCRIPTION_ENDPOINT must be the exact canonical wss URI \
+             wss://<host>/xrpc/blue.catbird.chat.subscribeEvents without credentials, \
+             query, or fragment"
+                .to_owned(),
+        );
+    }
+    Ok(raw.to_owned())
+}
+
+fn require_var(name: &str) -> Result<String, String> {
+    std::env::var(name).map_err(|_| format!("{name} must be configured"))
 }
 
 #[cfg(test)]
@@ -1193,75 +1274,4 @@ mod tests {
             );
         }
     }
-}
-
-fn env_flag(name: &str) -> bool {
-    matches!(
-        std::env::var(name).as_deref(),
-        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("YES")
-    )
-}
-
-fn build_cursor_sealer_from_env() -> Result<Option<CursorSealer>, String> {
-    let key_id = match std::env::var("CHAT_CURSOR_KEY_ID") {
-        Ok(value) => value,
-        Err(_) => return Ok(None),
-    };
-    let secret = require_var("CHAT_CURSOR_SEALING_SECRET")?;
-    let key_id = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(key_id.trim())
-        .map_err(|_| "CHAT_CURSOR_KEY_ID is not canonical base64url".to_owned())?;
-    let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(secret.trim())
-        .map_err(|_| "CHAT_CURSOR_SEALING_SECRET is not canonical base64url".to_owned())?;
-    let key_id: [u8; 32] = key_id
-        .try_into()
-        .map_err(|_| "CHAT_CURSOR_KEY_ID must decode to 32 bytes".to_owned())?;
-    let secret: [u8; 32] = secret
-        .try_into()
-        .map_err(|_| "CHAT_CURSOR_SEALING_SECRET must decode to 32 bytes".to_owned())?;
-    CursorSealer::new(key_id, Zeroizing::new(secret))
-        .map(Some)
-        .map_err(|_| "CHAT_CURSOR_SEALING_SECRET cannot be all zero".to_owned())
-}
-
-fn parse_subscription_endpoint_from_env() -> Result<Option<String>, String> {
-    let Ok(raw) = std::env::var("CHAT_SUBSCRIPTION_ENDPOINT") else {
-        return Ok(None);
-    };
-    if raw.trim().is_empty() {
-        return Ok(None);
-    }
-    parse_subscription_endpoint(&raw).map(Some)
-}
-
-/// Parse the one canonical endpoint used by clean-chat subscription clients.
-///
-/// This deliberately accepts only the exact XRPC `wss` URI shape. In
-/// particular, credentials and URI decorations cannot smuggle a different
-/// authority or route into startup configuration.
-fn parse_subscription_endpoint(raw: &str) -> Result<String, String> {
-    let url =
-        Url::parse(raw).map_err(|_| "CHAT_SUBSCRIPTION_ENDPOINT is not a valid URI".to_owned())?;
-    if url.scheme() != "wss"
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.path() != "/xrpc/blue.catbird.chat.subscribeEvents"
-        || url.as_str() != raw
-    {
-        return Err(
-            "CHAT_SUBSCRIPTION_ENDPOINT must be the exact canonical wss URI \
-             wss://<host>/xrpc/blue.catbird.chat.subscribeEvents without credentials, \
-             query, or fragment"
-                .to_owned(),
-        );
-    }
-    Ok(raw.to_owned())
-}
-
-fn require_var(name: &str) -> Result<String, String> {
-    std::env::var(name).map_err(|_| format!("{name} must be configured"))
 }

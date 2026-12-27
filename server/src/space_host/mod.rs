@@ -30,6 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
 use axum::Router;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};

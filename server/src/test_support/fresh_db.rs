@@ -185,6 +185,8 @@ pub struct DisposableDatabase {
     url: String,
 }
 
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 impl DisposableDatabase {
     /// Create a database named `<prefix><32 hex>`, refusing any name rejected by
     /// [`validate_disposable_database_name`].
@@ -328,6 +330,8 @@ pub async fn fresh_fully_migrated_db(prefix: &str) -> DisposableDatabase {
 }
 
 /// Mint a disposable, fully migrated database and open a pool directly.
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 pub async fn fresh_legacy_pool(
     prefix: &str,
     max_connections: u32,
@@ -346,6 +350,8 @@ pub async fn fresh_legacy_pool(
 }
 
 /// Mint a disposable database, run the full catalog, and return an open connection pool.
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 pub async fn fresh_full_catalog_pool(
     prefix: &str,
     max_connections: u32,

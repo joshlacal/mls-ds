@@ -20,7 +20,6 @@ use crate::chat_protocol::repository::transition::{
     RegistrationRevoke, ReservationTermination, ResetReason, ResetRequestTermination,
     TransitionActorRole, TransitionCoordinates, TransitionKind, TransitionRepositoryError,
 };
-use crate::common;
 
 use crate::chat_protocol::repository::delivery::{
     close_application_interval, insert_application_interval, insert_recovery_work_item,
@@ -1702,6 +1701,7 @@ async fn application_interval_insert_and_close_are_faithful_and_cas_guarded() {
     close_application_interval(&mut tx, &close)
         .await
         .expect("close open application interval");
+    #[allow(clippy::type_complexity)]
     let (terminal_seq, closing_kind, closing_sv, closing_fp, removed_at): (
         Option<i64>,
         Option<String>,

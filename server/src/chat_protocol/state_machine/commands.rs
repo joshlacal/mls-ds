@@ -275,6 +275,7 @@ pub(in crate::chat_protocol::state_machine) fn dummy_principal() -> PrincipalId 
 }
 
 #[cfg(test)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PolicyPlanMutation {
     Principal,
     Status,
@@ -838,6 +839,8 @@ pub(crate) fn plan_accept_conversation(
 }
 
 #[cfg(test)]
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 pub(crate) fn plan_metadata(
     prior: &ConversationState,
     command: MetadataCommand,

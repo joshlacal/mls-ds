@@ -480,6 +480,7 @@ mod tests {
             let (s, r) = (skipped[0].claim_token, rest[0].claim_token);
             assert!(s.is_some() && r.is_some() && s != r);
             let lease = Some(now + chrono::TimeDelta::seconds(120));
+            #[allow(clippy::type_complexity)]
             let leases: Vec<(String, String, Option<Uuid>, Option<DateTime<Utc>>)> =
                 sqlx::query_as(
                     "SELECT id, status, claim_token, claim_expires_at FROM federation_outbox \

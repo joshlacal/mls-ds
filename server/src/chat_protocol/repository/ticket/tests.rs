@@ -1,5 +1,4 @@
 use super::ticket::*;
-use super::*;
 use crate::chat_protocol::cursor::{CursorSealer, SealerBinding, SecureRandom, SecureRandomError};
 use zeroize::Zeroizing;
 
@@ -329,6 +328,7 @@ async fn seed_session(
 
     // Completion evidence is all-or-nothing per domain; a complete-with-zero
     // domain carries count 0 and the empty-string SHA-256.
+    #[allow(clippy::type_complexity)]
     let (conv_count, conv_hash, wel_count, wel_hash, rec_count, rec_hash): (
         Option<i64>,
         Option<Vec<u8>>,
@@ -423,7 +423,7 @@ async fn seed_session(
     .bind(protocol_instance_id)
     .bind(&cursor_key_id)
     .bind(retained_floor)
-    .bind(&sealed.nonce)
+    .bind(sealed.nonce)
     .bind(&sealed.ciphertext)
     .bind(complete)
     .bind(conv_count)
@@ -1004,8 +1004,8 @@ async fn http_subscription_ticket_mints_once_consumes_once_and_denies_foreign_de
     while clock_now(&pool).await < session.created_at {
         sleep(TokioDuration::from_millis(10)).await;
     }
-    let now = clock_now(&pool).await;
-    let opaque = fresh_blob();
+    let _now = clock_now(&pool).await;
+    let _opaque = fresh_blob();
 
     let router = http::router_for_authenticated_acceptance(pool.clone()).await;
     let body = serde_json::to_vec(&serde_json::json!({

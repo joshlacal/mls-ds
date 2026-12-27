@@ -36,8 +36,9 @@ use crate::chat_protocol::state_machine::{
     ParticipantRecord, ParticipantStatus, PersistedRegistrationStatus,
 };
 use crate::chat_protocol::validation::{CanonicalTimestamp, TrustedRequestInstant};
-use crate::common;
 
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 fn observe_relationship_persistence() -> TrustedRelationshipPersistenceInstant {
     TrustedRelationshipPersistenceInstant::for_test(chrono::Utc::now())
 }
@@ -1243,7 +1244,7 @@ async fn sequence_is_unique_across_concurrency_restarts_and_rollback_gaps() {
     let burned = allocate_projection_revision(&mut rolled_back)
         .await
         .unwrap();
-    drop(burned);
+    let _ = burned;
     rolled_back.rollback().await.unwrap();
     pool.close().await;
 

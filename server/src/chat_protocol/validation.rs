@@ -293,6 +293,8 @@ impl TrustedRequestInstant {
         Ok(Self(CanonicalTimestamp::parse(&text)?))
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn from_clock(
         clock: &dyn crate::sim_hooks::DsClock,
     ) -> Result<Self, AuthPrimitiveError> {
@@ -346,6 +348,8 @@ impl NumericDate {
         self.0
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn checked_add(self, seconds: i64) -> Result<Self, AuthPrimitiveError> {
         let value = self
             .0
@@ -355,6 +359,8 @@ impl NumericDate {
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub fn enrollment_grant_expiry(
     iat: NumericDate,
     auth_time: NumericDate,
@@ -402,6 +408,8 @@ pub struct ProofJti {
 }
 
 impl ProofJti {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn parse(value: &str) -> Result<Self, AuthPrimitiveError> {
         let decoded = decode_canonical_base64url(value)?;
         if !(12..=32).contains(&decoded.len()) || !(16..=43).contains(&value.len()) {
@@ -413,6 +421,8 @@ impl ProofJti {
         })
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn as_str(&self) -> &str {
         &self.text
     }
@@ -465,9 +475,13 @@ pub fn validate_first_execution_signed_at(
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub struct TrustedExternalBase(String);
 
 impl TrustedExternalBase {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn parse(
         value: &str,
         allowed_nondefault_ports: &BTreeSet<u16>,
@@ -541,6 +555,8 @@ impl TrustedExternalBase {
         Ok(Self(canonical))
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -550,6 +566,8 @@ impl TrustedExternalBase {
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 fn origin_hostname_is_valid(host: &str) -> bool {
     host.split('.').all(|label| {
         !label.is_empty()
@@ -670,9 +688,13 @@ impl CanonicalHttpMethod {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub struct DpopAuthorization<'a>(&'a str);
 
 impl<'a> DpopAuthorization<'a> {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn parse(value: &'a str) -> Result<Self, AuthPrimitiveError> {
         let token = value
             .strip_prefix("DPoP ")

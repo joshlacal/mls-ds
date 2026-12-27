@@ -5,9 +5,7 @@
 
 use std::str::FromStr;
 
-use catbird_server::blue_catbird::chat::{
-    CommitEntry, ConversationCoordinates, DeviceId, OperationId,
-};
+use catbird_server::blue_catbird::chat::ConversationCoordinates;
 use catbird_server::blue_catbird::mls_ds::{
     deliver_message::Output as DeliverMessageOutput,
     deliver_welcome::Output as DeliverWelcomeOutput, submit_commit::Output as SubmitCommitOutput,
@@ -15,7 +13,7 @@ use catbird_server::blue_catbird::mls_ds::{
 };
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::delivery::{
@@ -40,9 +38,7 @@ use super::{
         seal_pending_add_fallback_scope,
     },
 };
-use crate::chat_protocol::dpop::VerifiedChatDeviceRequest;
 use crate::chat_protocol::relationship_policy::{PublicTransport, RelationshipAuthority};
-use crate::chat_protocol::snapshot::PublicGroupSnapshotLifecycle;
 use crate::chat_protocol::state_machine::{FederatedOperationAdmission, HydrationAuthority};
 use crate::chat_protocol::transcript::{
     build_verified_control_entry, decode_and_verify_application_entry,
@@ -50,18 +46,17 @@ use crate::chat_protocol::transcript::{
     decode_canonical_signed_mutation, rebind_persisted_application_entry,
     rebind_persisted_control_entry, CanonicalControlEntryProducts, CanonicalControlServerFields,
     CanonicalSignedMutation, CanonicalValueRef, ControlEntryKind, SignedMutationKind,
-    VerifiedApplicationEntry, VerifiedMutationProjection, VerifiedSignedMutation,
+    VerifiedMutationProjection, VerifiedSignedMutation,
 };
 use crate::chat_protocol::validation::{
     BareDid, CanonicalTimestamp, CanonicalUuidV4, KeyThumbprint, TrustedRequestInstant,
-    ValidatedChatNsid, MAX_SAFE_INTEGER,
+    ValidatedChatNsid,
 };
 use crate::federation::ack::AckSigner;
 use crate::federation::envelope::{
-    canonical_receipt_bytes, compute_commit_envelope_digest, compute_message_envelope_digest,
-    compute_welcome_envelope_digest, sign_receipt, validate_entry_locator,
-    validate_envelope_header, ValidatedEntryLocator, ValidatedEnvelopeHeader, DELIVER_MESSAGE_NSID,
-    DELIVER_WELCOME_NSID, SUBMIT_COMMIT_NSID,
+    compute_commit_envelope_digest, compute_message_envelope_digest,
+    compute_welcome_envelope_digest, sign_receipt, ValidatedEntryLocator, ValidatedEnvelopeHeader,
+    DELIVER_MESSAGE_NSID, DELIVER_WELCOME_NSID, SUBMIT_COMMIT_NSID,
 };
 use crate::federation::errors::FederationError;
 use crate::federation::receipt::{I13ControlReceiptInput, I13ReceiptSigner};
@@ -198,7 +193,7 @@ pub async fn check_delivery_receipt(
     envelope_digest: &[u8; 32],
     source_locator: Option<&ValidatedEntryLocator>,
 ) -> Result<Option<Vec<u8>>, FederationError> {
-    let row: Option<(
+    type RowTuple195 = (
         String,
         Uuid,
         String,
@@ -214,7 +209,8 @@ pub async fn check_delivery_receipt(
         Vec<u8>,
         Vec<u8>,
         DateTime<Utc>,
-    )> = sqlx::query_as(
+    );
+    let row: Option<RowTuple195> = sqlx::query_as(
         r#"
         SELECT endpoint_nsid, conversation_id, sender_ds_did, receiver_ds_did,
                sequencer_did, sequencer_term, envelope_sha256, result_sha256,
@@ -342,7 +338,7 @@ pub async fn insert_delivery_receipt(
     .bind(source_locator.seq as i64)
     .bind(&source_locator.outer_entry_fingerprint[..])
     .bind(response_bytes)
-    .bind(&response_sha256)
+    .bind(response_sha256)
     .bind(&receipt.signature.0)
     .bind(completed_at_dt)
     .execute(&mut **tx)
@@ -471,6 +467,8 @@ pub async fn deliver_welcome_mailbox(
     // welcome_deliveries, welcome_bundles, key_packages, key_package_reservations,
     // devices, participants, conversations, transitions, entries, generation_states.
     #[derive(sqlx::FromRow)]
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     struct LockedWelcomeProvenanceRow {
         d_status: String,
         d_terminal_at: Option<DateTime<Utc>>,
@@ -588,14 +586,14 @@ pub async fn deliver_welcome_mailbox(
     let p_ds_did = r.p_ds_did;
     let has_active_leaf = r.has_active_leaf;
     let kp_status = r.kp_status;
-    let kp_terminal_at = r.kp_terminal_at;
+    let _kp_terminal_at = r.kp_terminal_at;
     let kp_not_after = r.kp_not_after;
     let kp_terminal_transition_id = r.kp_terminal_transition_id;
     let kpr_status = r.kpr_status;
-    let kpr_terminal_at = r.kpr_terminal_at;
+    let _kpr_terminal_at = r.kpr_terminal_at;
     let kpr_consumed_transition_id = r.kpr_consumed_transition_id;
     let lrr_status = r.lrr_status;
-    let lrr_terminal_at = r.lrr_terminal_at;
+    let _lrr_terminal_at = r.lrr_terminal_at;
     let lrr_fulfilling_transition_id = r.lrr_fulfilling_transition_id;
     let is_remote = r.is_remote;
     let sequencer_ds = r.sequencer_ds;
@@ -956,24 +954,38 @@ pub(crate) struct FederatedOperationClaimBinding {
 }
 
 impl FederatedOperationClaimBinding {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn operation_id(&self) -> Uuid {
         self.operation_id
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn principal_did(&self) -> &str {
         &self.principal_did
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn endpoint_nsid(&self) -> &str {
         &self.endpoint_nsid
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn request_digest(&self) -> &[u8; 32] {
         &self.request_digest
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn accepted_request_sha256(&self) -> &[u8; 32] {
         &self.accepted_request_sha256
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn signature(&self) -> &[u8; 64] {
         &self.signature
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn claimed_at(&self) -> DateTime<Utc> {
         self.claimed_at
     }
@@ -1005,7 +1017,8 @@ pub(crate) async fn prepare_federated_operation(
         return Err(PreludeError::ForeignTransaction);
     }
 
-    let existing: Option<(Vec<u8>, Vec<u8>, Vec<u8>, String, String, String)> = sqlx::query_as(
+    type RowTuple1002 = (Vec<u8>, Vec<u8>, Vec<u8>, String, String, String);
+    let existing: Option<RowTuple1002> = sqlx::query_as(
         r#"
         SELECT request_digest, accepted_request_sha256, signature,
                principal_did, endpoint_nsid, mutation_kind
@@ -1234,7 +1247,18 @@ pub async fn deliver_message_replication(
         .map_err(|error| prelude_failure(error, "delivery lock acquisition failed"))?;
 
     // 1. Lock conversation and verify remote mailbox routing and exact term.
-    let convo_row: Option<(bool, Option<String>, i64, i64, i64, i64, Vec<u8>, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+    type RowTuple1231 = (
+        bool,
+        Option<String>,
+        i64,
+        i64,
+        i64,
+        i64,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+    );
+    let convo_row: Option<RowTuple1231> = sqlx::query_as(
         r#"
         SELECT c.is_remote, c.sequencer_ds, c.sequencer_term, c.current_generation,
                c.current_state_version, s.epoch, s.group_id, s.group_context_hash, s.confirmation_tag
@@ -1606,15 +1630,15 @@ pub async fn deliver_message_replication(
             _ => -1,
         };
         let prior_gid = match aad_prior.get("groupId") {
-            Some(CanonicalValueRef::Bytes(v)) if v.len() == 32 => &v[..],
+            Some(CanonicalValueRef::Bytes(v)) if v.len() == 32 => v,
             _ => &[],
         };
         let prior_gch = match aad_prior.get("groupContextHash") {
-            Some(CanonicalValueRef::Bytes(v)) if v.len() == 32 => &v[..],
+            Some(CanonicalValueRef::Bytes(v)) if v.len() == 32 => v,
             _ => &[],
         };
         let prior_ctag = match aad_prior.get("confirmationTag") {
-            Some(CanonicalValueRef::Bytes(v)) if v.len() == 32 => &v[..],
+            Some(CanonicalValueRef::Bytes(v)) if v.len() == 32 => v,
             _ => &[],
         };
 
@@ -1957,7 +1981,7 @@ pub async fn submit_commit_sequencing<T: PublicTransport>(
     ack_signer: &AckSigner,
     header: ValidatedEnvelopeHeader,
     signed_request_bytes: Vec<u8>,
-    relationship_authority: &RelationshipAuthority<T>,
+    _relationship_authority: &RelationshipAuthority<T>,
     i13_signer: Option<&I13ReceiptSigner>,
 ) -> Result<SubmitCommitOutput, FederationError> {
     lock_delivery_id(tx, header.delivery_id).await?;
@@ -2425,8 +2449,8 @@ pub async fn submit_commit_sequencing<T: PublicTransport>(
         .map_err(|error| FederationError::InvalidEnvelope {
             reason: format!("cannot capture control receipt input: {error}"),
         })?;
-    let request_digest = *entry.mutation().request_digest();
-    let signature = *entry.mutation().signature();
+    let _request_digest = *entry.mutation().request_digest();
+    let _signature = *entry.mutation().signature();
     let outer_control_fingerprint = *entry.outer_control_fingerprint();
     let products = CanonicalControlEntryProducts::mint(&entry).map_err(|e| {
         FederationError::InvalidEnvelope {
@@ -3299,8 +3323,8 @@ pub async fn enqueue_federated_message_job(
     let msg = DeliverMessage {
         header: EnvelopeHeaderV1 {
             protocol_version: catbird_server::atproto_conv::open_enum("1"),
-            delivery_id: String::from(delivery_id.hyphenated().to_string()),
-            conversation_id: String::from(conversation_id.hyphenated().to_string()),
+            delivery_id: delivery_id.hyphenated().to_string(),
+            conversation_id: conversation_id.hyphenated().to_string(),
             sender_ds_did: Did::parse(self_base_did).map_err(|_| {
                 FederationError::InvalidEnvelope {
                     reason: "invalid sender DID".to_string(),
@@ -3327,7 +3351,7 @@ pub async fn enqueue_federated_message_job(
             }
         })?,
         entry_locator: EntryLocatorV1 {
-            entry_id: String::from(locator.entry_id.hyphenated().to_string()),
+            entry_id: locator.entry_id.hyphenated().to_string(),
             seq: locator.seq as i64,
             accepted_payload_sha256: Bytes(<[u8]>::to_vec(&locator.accepted_payload_sha256)),
             outer_entry_fingerprint: Bytes(<[u8]>::to_vec(&locator.outer_entry_fingerprint)),
@@ -3495,8 +3519,8 @@ pub async fn enqueue_federated_welcome_job(
     let msg = DeliverWelcome {
         header: EnvelopeHeaderV1 {
             protocol_version: catbird_server::atproto_conv::open_enum("1"),
-            delivery_id: String::from(delivery_id.hyphenated().to_string()),
-            conversation_id: String::from(conversation_id.hyphenated().to_string()),
+            delivery_id: delivery_id.hyphenated().to_string(),
+            conversation_id: conversation_id.hyphenated().to_string(),
             sender_ds_did: Did::parse(self_base_did).map_err(|_| {
                 FederationError::InvalidEnvelope {
                     reason: "invalid sender DID".to_string(),
@@ -3522,16 +3546,16 @@ pub async fn enqueue_federated_welcome_job(
                 reason: "invalid recipient DID".to_string(),
             }
         })?,
-        recipient_device_id: String::from(recipient_device_id.hyphenated().to_string()),
-        welcome_id: String::from(welcome_id.hyphenated().to_string()),
-        recovery_request_id: String::from(recovery_request_id.hyphenated().to_string()),
+        recipient_device_id: recipient_device_id.hyphenated().to_string(),
+        welcome_id: welcome_id.hyphenated().to_string(),
+        recovery_request_id: recovery_request_id.hyphenated().to_string(),
         key_package_ref: Bytes(<[u8]>::to_vec(key_package_ref)),
         welcome_bytes: Bytes(<[u8]>::to_vec(welcome_bytes)),
         welcome_sha256: Bytes(<[u8]>::to_vec(welcome_sha256)),
         entry_bytes: Bytes(<[u8]>::to_vec(&entry.accepted_payload_bytes)),
         signed_request_bytes: Bytes(<[u8]>::to_vec(&entry.signed_request_bytes)),
         entry_locator: EntryLocatorV1 {
-            entry_id: String::from(locator.entry_id.hyphenated().to_string()),
+            entry_id: locator.entry_id.hyphenated().to_string(),
             seq: locator.seq as i64,
             accepted_payload_sha256: Bytes(<[u8]>::to_vec(&locator.accepted_payload_sha256)),
             outer_entry_fingerprint: Bytes(<[u8]>::to_vec(&locator.outer_entry_fingerprint)),
@@ -3614,8 +3638,8 @@ pub fn build_federated_commit_envelope(
     let msg = SubmitCommit {
         header: EnvelopeHeaderV1 {
             protocol_version: catbird_server::atproto_conv::open_enum("1"),
-            delivery_id: String::from(delivery_id.hyphenated().to_string()),
-            conversation_id: String::from(conversation_id.hyphenated().to_string()),
+            delivery_id: delivery_id.hyphenated().to_string(),
+            conversation_id: conversation_id.hyphenated().to_string(),
             sender_ds_did: Did::parse(self_base_did).map_err(|_| {
                 FederationError::InvalidEnvelope {
                     reason: "invalid sender DID".to_string(),

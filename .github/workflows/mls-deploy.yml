@@ -158,7 +158,7 @@ jobs:
           # code were being cleaned up; that work landed in chore/ci-cleanup.
           # Don't drop back to --lib --bins without a concrete reason; it
           # hides real lint regressions in the test suite.
-          cargo clippy --lib --bins --features namespace-bluecatbird,server-bin
+          cargo clippy --all-targets --features namespace-bluecatbird,server-bin -- -D warnings
 
       - name: Type-check every target
         working-directory: ./server
@@ -183,6 +183,7 @@ jobs:
         run: |
           ./server/scripts/check_deploy_policy.sh
           ./server/scripts/check_chat_production_proof_policy.sh
+          ./server/scripts/check_lint_policy.sh
 
       - name: Verify operations script safety
         # The local-only database reset guard, migration-log redaction, this

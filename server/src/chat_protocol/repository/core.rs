@@ -113,6 +113,8 @@ impl AllocatedProjectionRevisionGuard {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) enum LockedRecoveryPackageStatus {
     Available,
     Reserved,
@@ -204,7 +206,7 @@ impl LockedInvitationQuotaGuard {
                         || fact.recipient_live > MAX_PROTOCOL_INTEGER
                 })
             || locked_at.timestamp_millis() < 0
-            || locked_at.timestamp_subsec_nanos() % 1_000_000 != 0
+            || !locked_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
             || durable_row_digest
                 != invitation_quota_guard_digest(
                     &transaction_id,
@@ -457,9 +459,11 @@ impl LockedWelcomeGuard {
             || opaque_welcome.is_empty()
             || <[u8; 32]>::from(Sha256::digest(&opaque_welcome)) != opaque_welcome_sha256
             || expires_at.timestamp_millis() < 0
-            || expires_at.timestamp_subsec_nanos() % 1_000_000 != 0
+            || !expires_at
+                .timestamp_subsec_nanos()
+                .is_multiple_of(1_000_000)
             || locked_at.timestamp_millis() < 0
-            || locked_at.timestamp_subsec_nanos() % 1_000_000 != 0
+            || !locked_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
             || durable_row_digest
                 != locked_welcome_digest(
                     &transaction_id,
@@ -622,6 +626,8 @@ pub(crate) enum WelcomeLockError {
     #[error("clean-chat Welcome immutable or terminal graph is inconsistent")]
     ReadSetMismatch,
     #[error("clean-chat Welcome locked row is out of domain")]
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     OutOfDomain,
     #[error("clean-chat Welcome guard invariant was violated")]
     GuardInvariant,
@@ -710,7 +716,7 @@ impl LockedRevocationTargetGuard {
             || BareDid::parse(&target_did).is_err()
             || !uuid_is_canonical_v4(target_device_id)
             || locked_at.timestamp_millis() < 0
-            || locked_at.timestamp_subsec_nanos() % 1_000_000 != 0
+            || !locked_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
             || durable_row_digest
                 != revocation_target_guard_digest(
                     &transaction_id,
@@ -927,9 +933,9 @@ impl LockedRevocationPackageGuard {
             || wrapper_sha256 == [0; 32]
             || !reservation_shape
             || not_after <= locked_at
-            || not_after.timestamp_subsec_nanos() % 1_000_000 != 0
+            || !not_after.timestamp_subsec_nanos().is_multiple_of(1_000_000)
             || locked_at.timestamp_millis() < 0
-            || locked_at.timestamp_subsec_nanos() % 1_000_000 != 0
+            || !locked_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
             || durable_row_digest
                 != revocation_package_guard_digest(
                     &transaction_id,
@@ -1141,7 +1147,7 @@ impl LockedRevocationFanoutGuard {
             || BareDid::parse(&target_did).is_err()
             || !uuid_is_canonical_v4(target_device_id)
             || locked_at.timestamp_millis() < 0
-            || locked_at.timestamp_subsec_nanos() % 1_000_000 != 0
+            || !locked_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
             || conversations.windows(2).any(|pair| {
                 pair[0].conversation_id.as_bytes() >= pair[1].conversation_id.as_bytes()
             })
@@ -1223,6 +1229,8 @@ impl LockedRevocationFanoutGuard {
     }
 
     #[cfg(test)]
+    // Retained for test-support / integration test harnesses.
+    #[allow(dead_code)]
     pub(crate) fn for_test(
         transaction_id: String,
         target_did: String,
@@ -2333,6 +2341,8 @@ fn revocation_fanout_manifest_digest(
 #[derive(Debug, Error)]
 pub(crate) enum RevocationScopeHydrationError {
     #[error("revocation target device is absent")]
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     TargetMissing,
     #[error("revocation scope contains an out-of-domain durable row")]
     OutOfDomain,
@@ -2722,6 +2732,8 @@ impl LockedConversationHeadGuard {
     }
 
     #[cfg(test)]
+    // Retained for test-support / integration test harnesses.
+    #[allow(dead_code)]
     pub(crate) fn for_test(
         transaction_id: String,
         conversation_id: Uuid,
@@ -2810,7 +2822,7 @@ pub(super) fn seal_locked_public_state_hydration(
         || encoded_tree_summary.is_empty()
         || expected_tree_summary_sha256 != actual_summary_sha256
         || locked_at.timestamp_millis() < 0
-        || locked_at.timestamp_subsec_nanos() % 1_000_000 != 0
+        || !locked_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
         || locked_generation_row_digest == [0; 32]
     {
         return None;
@@ -2828,20 +2840,20 @@ pub(super) fn seal_locked_public_state_hydration(
     })
 }
 
+pub(crate) type LockedPublicStateHydrationParts = (
+    String,
+    Uuid,
+    PublicGroupSnapshotCoordinate,
+    Vec<u8>,
+    PublicGroupSnapshotBinding,
+    Vec<u8>,
+    [u8; 32],
+    DateTime<Utc>,
+    [u8; 32],
+);
+
 impl LockedPublicStateHydrationGuard {
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        String,
-        Uuid,
-        PublicGroupSnapshotCoordinate,
-        Vec<u8>,
-        PublicGroupSnapshotBinding,
-        Vec<u8>,
-        [u8; 32],
-        DateTime<Utc>,
-        [u8; 32],
-    ) {
+    pub(crate) fn into_parts(self) -> LockedPublicStateHydrationParts {
         (
             self.transaction_id,
             self.conversation_id,
@@ -2893,7 +2905,7 @@ impl LockedDirectConversationLookupGuard {
             || BareDid::parse(&did_high).is_err()
             || did_low >= did_high
             || locked_at.timestamp_millis() < 0
-            || locked_at.timestamp_subsec_nanos() % 1_000_000 != 0
+            || !locked_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
             || matches!(
                 &outcome,
                 LockedDirectLookupOutcome::Existing {
@@ -3031,6 +3043,8 @@ impl LockedConversationStateGuard {
     }
 
     #[cfg(test)]
+    // Retained for test-support / integration test harnesses.
+    #[allow(dead_code)]
     pub(crate) fn for_test(
         state: ConversationState,
         head: LockedConversationHeadGuard,
@@ -3248,6 +3262,8 @@ impl LockedRecoveryPackageGuard {
 
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
+    // Retained for test-support / integration test harnesses.
+    #[allow(dead_code)]
     pub(crate) fn for_test(
         transaction_id: String,
         conversation_id: Uuid,
@@ -3319,6 +3335,7 @@ fn uuid_is_canonical_v4(value: Uuid) -> bool {
 // digest is accepted.
 // ===========================================================================
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum RecoveryPackageHydrationError {
@@ -4234,6 +4251,7 @@ pub(crate) async fn hydrate_locked_conversation_head(
     .ok_or(ConversationHeadHydrationError::GuardInvariant)
 }
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 fn safe_protocol_u64(value: i64) -> Result<u64, ConversationHeadHydrationError> {
     u64::try_from(value)
@@ -4502,6 +4520,7 @@ pub(crate) async fn hydrate_locked_creation_head(
     .ok_or(CreationHeadHydrationError::GuardInvariant)
 }
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum InvitationQuotaHydrationError {
@@ -4532,7 +4551,7 @@ pub(crate) async fn hydrate_locked_invitation_quota(
             .any(|did| BareDid::parse(did).is_err() || did == inviter_did)
         || new_recipient_dids.windows(2).any(|pair| pair[0] >= pair[1])
         || locked_at.timestamp_millis() < 0
-        || locked_at.timestamp_subsec_nanos() % 1_000_000 != 0
+        || !locked_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
     {
         return Err(InvitationQuotaHydrationError::NonCanonicalScope);
     }
@@ -4906,6 +4925,7 @@ pub(crate) async fn hydrate_public_state_under_locked_head(
     .ok_or(PublicStateHydrationError::GuardInvariant)
 }
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 fn safe_public_state_u64(value: i64) -> Result<u64, PublicStateHydrationError> {
     u64::try_from(value)
@@ -8271,6 +8291,7 @@ fn canonical_millis(value: DateTime<Utc>) -> String {
 // no timestamp or coordinate candidate search is permitted.
 // ===========================================================================
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum WelcomeHydrationError {
@@ -9266,6 +9287,7 @@ fn canonical_welcome_coordinate_matches(
 // the re-minted evidence; no digest-only trust or placeholder evidence exists.
 // ===========================================================================
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum WorkTerminalHydrationError {
@@ -9283,6 +9305,7 @@ pub(crate) enum WorkTerminalHydrationError {
     Database(#[from] sqlx::Error),
 }
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 pub(crate) enum WorkTerminalRequestSource<'a> {
     Control {
@@ -9299,6 +9322,7 @@ pub(crate) enum WorkTerminalRequestSource<'a> {
     },
 }
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 pub(crate) enum WorkTerminalLocator<'a> {
     Transition {
@@ -10295,7 +10319,7 @@ pub(crate) async fn load_reset_request_hydration_rows(
     // `validate_reset_work` requires the collection strictly increasing by
     // `request_id`. Sort in Rust so the ordering is independent of the database's
     // `reset_request_id` collation.
-    requests.sort_by(|left, right| left.request_id.cmp(&right.request_id));
+    requests.sort_by_key(|left| left.request_id);
     Ok(requests)
 }
 
@@ -10639,6 +10663,7 @@ pub(crate) fn require_terminal_timestamp(
 // timestamp search may substitute another close transition.
 // ===========================================================================
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum TerminalProofHydrationError {
@@ -10801,6 +10826,7 @@ pub(crate) fn canonicalize_terminal_proof_hydration_rows(
     Ok(rows)
 }
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 pub(crate) async fn load_terminal_proof_hydration_rows(
     transaction: &mut Transaction<'_, Postgres>,
@@ -11409,6 +11435,7 @@ pub(crate) async fn is_conversation_quarantined(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_conversation_quarantine(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -11468,7 +11495,6 @@ pub(crate) async fn record_conversation_quarantine(
 ///
 /// The returned guard remains valid only while `transaction` remains open. This
 /// function never begins, commits, or rolls back a transaction.
-
 #[allow(dead_code)]
 pub(crate) async fn hydrate_locked_conversation_state(
     transaction: &mut Transaction<'_, Postgres>,

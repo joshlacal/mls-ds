@@ -14,6 +14,8 @@ impl ConversationState {
         self.public_state.as_ref()
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn metadata(&self) -> Option<&MetadataSnapshotBinding> {
         self.metadata.as_ref()
     }
@@ -35,6 +37,8 @@ impl ConversationState {
             .map(|index| &self.participants[index])
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn leaves(&self) -> &[LeafRecord] {
         &self.leaves
     }
@@ -47,6 +51,8 @@ impl ConversationState {
         &self.intervals
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn intervals_for(&self, device: &DeviceIdentity) -> Vec<&AccessInterval> {
         self.intervals
             .iter()
@@ -54,6 +60,8 @@ impl ConversationState {
             .collect()
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn terminal_proofs(&self) -> &[ScheduleTerminalProof] {
         &self.terminal_proofs
     }
@@ -83,6 +91,8 @@ impl ConversationState {
             .find(|reservation| reservation.request_id == *request_id)
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn reset_request(&self, request_id: &[u8; 16]) -> Option<&ResetRequest> {
         self.reset_requests
             .iter()

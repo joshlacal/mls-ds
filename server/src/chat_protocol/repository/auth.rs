@@ -81,14 +81,20 @@ pub(crate) struct ReplayAuditIds {
 }
 
 impl ReplayAuditIds {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn token(self) -> Uuid {
         self.token
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn proof(self) -> Uuid {
         self.proof
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn auth_transaction(self) -> Option<Uuid> {
         self.auth_transaction
     }
@@ -325,6 +331,7 @@ pub(crate) fn creation_existing_device_receipt_for_test(
 }
 
 #[cfg(any(test, feature = "chat-protocol-production-proof"))]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum AuthorizationOutcome {
     FirstExecution(VerifiedChatDeviceRequest),
     CompletedReplay(CompletedIdempotentResponse),
@@ -514,7 +521,8 @@ pub(crate) async fn preflight_completed_response(
     admission: &SignedOperationAdmission,
 ) -> Result<Option<CompletedResponsePreflight>, AuthRepositoryError> {
     let operation_id = admission.operation_id()?;
-    let row: Option<(Vec<u8>, i32, Option<Vec<u8>>, Vec<u8>)> = sqlx::query_as(
+    type RowTuple517 = (Vec<u8>, i32, Option<Vec<u8>>, Vec<u8>);
+    let row: Option<RowTuple517> = sqlx::query_as(
         "SELECT request_digest, completed_status, response_bytes, response_sha256
            FROM chat.idempotency_records
           WHERE principal_did = $1 AND endpoint_nsid = $2 AND operation_id = $3",
@@ -706,6 +714,8 @@ impl CanonicalOperationReservationGuard {
 /// from a repository-issued `BusinessAuthorityGuard`; no field constructor,
 /// clone, or loose-value reseal exists.
 #[derive(Debug)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) struct G6BusinessAuthorityBinding {
     transaction_id: String,
     actor_did: String,
@@ -719,43 +729,64 @@ pub(crate) struct G6BusinessAuthorityBinding {
 }
 
 impl G6BusinessAuthorityBinding {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn transaction_id(&self) -> &str {
         &self.transaction_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn actor_did(&self) -> &str {
         &self.actor_did
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn actor_device_id(&self) -> Uuid {
         self.actor_device_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn dpop_jkt(&self) -> Option<&str> {
         self.dpop_jkt.as_deref()
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn auth_generation(&self) -> i64 {
         self.auth_generation
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn key_id(&self) -> &str {
         &self.key_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn signing_public_key(&self) -> &[u8] {
         &self.signing_public_key
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn trusted_instant(&self) -> DateTime<Utc> {
         self.trusted_instant
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn domain_digest(&self) -> &[u8; 32] {
         &self.domain_digest
     }
 
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    // Retained for test-support / integration test harnesses.
+    #[allow(dead_code)]
     pub(crate) fn for_test(
         transaction_id: String,
         actor_did: String,
@@ -832,6 +863,8 @@ impl BusinessAuthorityGuard {
 
     /// Seal this already-locked authority for the G6 prelude without exposing
     /// any constructor that accepts caller-selected authority fields.
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn seal_g6_binding(&self) -> Option<G6BusinessAuthorityBinding> {
         if self.class != RepositoryAuthorityClass::ExistingDevice {
             return None;
@@ -868,6 +901,8 @@ impl BusinessAuthorityGuard {
 }
 
 #[allow(clippy::too_many_arguments)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 fn g6_business_authority_digest(
     transaction_id: &str,
     actor_did: &str,
@@ -1370,6 +1405,8 @@ pub(crate) async fn test_recheck_business_authority(
     })
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(super) async fn reserve_canonical_operation(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
@@ -2296,7 +2333,9 @@ pub(crate) async fn recheck_existing_business_authority_for_test(
         || device_bytes[6] >> 4 != 4
         || device_bytes[8] >> 6 != 2
         || trusted_instant.timestamp_millis() < 0
-        || trusted_instant.timestamp_subsec_nanos() % 1_000_000 != 0
+        || !trusted_instant
+            .timestamp_subsec_nanos()
+            .is_multiple_of(1_000_000)
     {
         return Err(AuthRepositoryError::RequestBindingMismatch);
     }
@@ -2327,7 +2366,8 @@ pub(crate) async fn recheck_existing_business_authority_for_test(
             return Err(AuthRepositoryError::RequestBindingMismatch);
         }
     }
-    let keys: Vec<(String, Vec<u8>, i64, Option<DateTime<Utc>>)> = sqlx::query_as(
+    type DeviceKeyRow = (String, Vec<u8>, i64, Option<DateTime<Utc>>);
+    let keys: Vec<DeviceKeyRow> = sqlx::query_as(
         r#"
         SELECT key_id,signing_public_key,enrollment_auth_generation,revoked_at
           FROM chat.device_keys
@@ -2418,14 +2458,16 @@ pub(crate) async fn test_arbitrate_business_idempotency(
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 async fn validate_completed_business_authority(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
 ) -> Result<(), AuthRepositoryError> {
-    if authority.endpoint().as_str() == "blue.catbird.chat.revokeDevice" {
-        if validate_completed_self_revocation_authority(transaction, authority).await? {
-            return Ok(());
-        }
+    if authority.endpoint().as_str() == "blue.catbird.chat.revokeDevice"
+        && validate_completed_self_revocation_authority(transaction, authority).await?
+    {
+        return Ok(());
     }
     let state = match lock_device_and_key(
         transaction,
@@ -2481,6 +2523,8 @@ async fn validate_completed_business_authority(
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 async fn validate_completed_self_revocation_authority(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
@@ -2786,17 +2830,16 @@ pub(super) async fn persist_enrollment_bootstrap_effects(
         Some(CanonicalValueRef::Bytes(value)) => value,
         _ => return Err(AuthRepositoryError::RequestBindingMismatch),
     };
-    if !authority.is_standard_service_auth() {
-        if mutation.key_id().as_str()
+    if !authority.is_standard_service_auth()
+        && mutation.key_id().as_str()
             != authority
                 .pre_replay()
                 .enrollment()
                 .ok_or(AuthRepositoryError::UnsupportedAuthorizationShape)?
                 .key_id()
                 .as_str()
-        {
-            return Err(AuthRepositoryError::RequestBindingMismatch);
-        }
+    {
+        return Err(AuthRepositoryError::RequestBindingMismatch);
     }
 
     let trusted_at = scope.trusted_instant();
@@ -2885,35 +2928,35 @@ async fn arbitrate_signed(
     }
 
     let material = request_material_for_canonical(pre_replay, canonical)?;
-    let completed = if let Some(material) = material.as_ref() {
+    let mut completed = if let Some(material) = material.as_ref() {
         completed_replay(transaction, pre_replay, material).await?
     } else {
         None
     };
     let exact_self_revocation = canonical_is_exact_self_target_revocation(canonical)?;
 
-    if exact_self_revocation && completed.is_some() {
-        let material = material
-            .as_ref()
-            .ok_or(AuthRepositoryError::RequestBindingMismatch)?;
-        if !validate_completed_self_revocation_material(
-            transaction,
-            material,
-            pre_replay.subject().as_str(),
-            canonical_uuid(pre_replay.device_id()),
-            pre_replay.dpop_jkt().map(|k| k.as_str()),
-            canonical.key_id().as_str(),
-            i64::try_from(canonical.auth_generation())
-                .map_err(|_| AuthRepositoryError::AuthenticationGenerationMismatch)?,
-            None,
-        )
-        .await?
-        {
-            return Err(AuthRepositoryError::CorruptIdempotencyRecord);
+    if exact_self_revocation {
+        if let Some(completed) = completed.take() {
+            let material = material
+                .as_ref()
+                .ok_or(AuthRepositoryError::RequestBindingMismatch)?;
+            if !validate_completed_self_revocation_material(
+                transaction,
+                material,
+                pre_replay.subject().as_str(),
+                canonical_uuid(pre_replay.device_id()),
+                pre_replay.dpop_jkt().map(|k| k.as_str()),
+                canonical.key_id().as_str(),
+                i64::try_from(canonical.auth_generation())
+                    .map_err(|_| AuthRepositoryError::AuthenticationGenerationMismatch)?,
+                None,
+            )
+            .await?
+            {
+                return Err(AuthRepositoryError::CorruptIdempotencyRecord);
+            }
+            return Ok(Arbitration::Completed(completed));
         }
-        return Ok(Arbitration::Completed(
-            completed.expect("completed response checked above"),
-        ));
     }
 
     let state = match lock_existing_authority(transaction, pre_replay).await {
@@ -3146,6 +3189,8 @@ async fn erased_send_outcome(
 /// Loads exact completed material and validates the current or retained
 /// terminal authority before the response capability crosses the auth module.
 /// No repository sibling can observe response bytes from an unvalidated row.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(super) async fn load_validated_completed_business_replay(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
@@ -3243,6 +3288,8 @@ pub(super) async fn load_validated_completed_replenishment_replay(
 /// transition post-state to hydrate, but the replay still uses the exact
 /// signed request material and the current actor identity lock before bytes
 /// are exposed.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(super) async fn load_validated_completed_blob_replay(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &SignedOperationReplayAuthority,
@@ -3538,6 +3585,8 @@ async fn lock_existing_authority(
     Ok(state)
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 async fn lock_device_and_key(
     transaction: &mut Transaction<'_, Postgres>,
     subject: &str,
@@ -3881,6 +3930,8 @@ fn request_material_for_canonical(
     }))
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 fn request_material_for_authority(
     authority: &VerifiedChatDeviceRequest,
 ) -> Result<RequestMaterial, AuthRepositoryError> {
@@ -3976,7 +4027,7 @@ fn operation_id_from_canonical(
 ) -> Result<Uuid, AuthRepositoryError> {
     canonical
         .operation_id()
-        .map(|operation_id| canonical_uuid(operation_id))
+        .map(canonical_uuid)
         .map_err(AuthRepositoryError::Primitive)
 }
 
@@ -4042,6 +4093,8 @@ fn locked_state_matches_receipt(
         && receipt.locked_signing_key_sha256() == Some(&signing_key_sha256)
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 fn completion_status_is_valid(status: i32) -> bool {
     (200..=599).contains(&status)
 }
@@ -4143,6 +4196,8 @@ fn endpoint_accepts_kind(endpoint: &str, kind: SignedMutationKind) -> bool {
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 fn completion_jkts(authority: &VerifiedChatDeviceRequest) -> (Option<&str>, Option<&str>) {
     if authority.is_standard_service_auth() {
         return (None, None);
@@ -4174,6 +4229,7 @@ fn is_unique_violation(error: &sqlx::Error) -> bool {
     )
 }
 
+// Compile-time trait bound assertion.
 #[allow(dead_code)]
 fn _assert_verified_mutation_is_not_clone(_: &VerifiedSignedMutation) {}
 

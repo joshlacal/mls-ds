@@ -13,9 +13,7 @@ pub mod labyrinth;
 #[path = "common/chat_protocol_harness.rs"]
 mod chat_protocol;
 
-mod repository {
-    pub(crate) use crate::chat_protocol::repository::*;
-}
+mod repository {}
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -42,8 +40,8 @@ use chat_protocol::dpop::{
 use chat_protocol::transcript::{
     build_verified_control_entry, decode_and_verify_control_entry,
     decode_and_verify_enrollment_body, decode_and_verify_signed_mutation,
-    decode_canonical_signed_mutation, decode_control_fingerprint, verify_signed_mutation,
-    CanonicalControlServerFields, ControlEntryKind, SignedMutationKind, VerifiedMutationProjection,
+    decode_canonical_signed_mutation, decode_control_fingerprint, CanonicalControlServerFields,
+    ControlEntryKind, SignedMutationKind, VerifiedMutationProjection,
 };
 use chat_protocol::validation::{
     basic_credential_identity, ed25519_key_id, enrollment_grant_expiry,
@@ -1595,7 +1593,8 @@ fn ordinary_nest_token_and_dpop_proof_verify_as_one_bound_request() {
     )
     .is_err());
 
-    for special in ["blue.catbird.chat.enrollDevice"] {
+    {
+        let special = "blue.catbird.chat.enrollDevice";
         assert!(verify_ordinary_request_auth(
             &trust,
             &format!("DPoP {token}"),

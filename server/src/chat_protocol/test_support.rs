@@ -224,6 +224,8 @@ async fn seed_application_routing_fixture_with_sequencer(
 
 /// Extended clean-slate two-member fixture exposing both devices' Ed25519 seeds/key IDs
 /// and optional `I13` `archiveCommitment` binding in `applicationSendBody.aad`.
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 pub struct CleanSlateApplicationFixture {
     pub conversation_id: uuid::Uuid,
     pub message_id: uuid::Uuid,
@@ -284,6 +286,8 @@ impl CleanSlateApplicationFixture {
             .clone()
     }
 
+    // Retained for test-support / integration test harnesses.
+    #[allow(dead_code)]
     pub(crate) fn next_recipient_signed_request(&self) -> serde_json::Value {
         let index = self
             .recipient_request_index
@@ -589,7 +593,7 @@ async fn seed_clean_slate_application_fixture_inner(
 ) -> Result<CleanSlateApplicationFixture, String> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use chrono::SecondsFormat;
-    use ed25519_dalek::Signer as _;
+
     use sha2::{Digest as _, Sha256};
 
     let at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
@@ -839,7 +843,7 @@ async fn seed_clean_slate_application_fixture_inner(
                 },
                 "originTransitionId": origin_transition_id,
                 "metadataVersion": metadata_version,
-                "nonce": STANDARD.encode(&metadata_nonce),
+                "nonce": STANDARD.encode(metadata_nonce),
                 "ciphertext": STANDARD.encode(&metadata_ciphertext),
                 "ciphertextSha256": STANDARD.encode(Sha256::digest(&metadata_ciphertext)),
                 "ciphertextSize": metadata_ciphertext.len(),
@@ -1056,8 +1060,8 @@ async fn seed_published_direct_request(
 
     let trusted_past = super::validation::TrustedRequestInstant::from_datetime(prepared_at)
         .map_err(|e| format!("trusted instant: {e:?}"))?;
-    application_routing_fixture::seed_identity(pool, &actor, &trusted_past).await?;
-    application_routing_fixture::seed_identity(pool, &recipient, &trusted_past).await?;
+    application_routing_fixture::seed_identity(pool, actor, &trusted_past).await?;
+    application_routing_fixture::seed_identity(pool, recipient, &trusted_past).await?;
 
     let request_id = Uuid::new_v4();
     let conversation_id = Uuid::new_v4();
@@ -1082,8 +1086,8 @@ async fn seed_published_direct_request(
         kp_wrapper,
         kp_init_key,
     ) = application_routing_fixture::build_c33_two_leaf_artifacts(
-        &actor,
-        &recipient,
+        actor,
+        recipient,
         conversation_id,
         request_id,
         created_at,
@@ -1309,7 +1313,7 @@ async fn seed_published_direct_request(
     .map_err(|e| format!("insert c33 generation: {e}"))?;
 
     super::repository::transition::register_conversation_space_if_migrated(
-        &mut *tx,
+        &mut tx,
         conversation_id,
         0,
         created_at,
@@ -1738,10 +1742,14 @@ pub(crate) struct GenuinePendingDirectRequest {
     pub(crate) recipient_did: String,
     pub(crate) recipient_device_id: uuid::Uuid,
     recipient: application_routing_fixture::FixtureIdentity,
+    // Retained for test-support / integration test harnesses.
+    #[allow(dead_code)]
     sender: application_routing_fixture::FixtureIdentity,
     next: serde_json::Value,
 }
 
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 impl GenuinePendingDirectRequest {
     /// `(did, deviceId, keyId, Ed25519 seed)` of the sender's device.
     pub(crate) fn sender_identity(&self) -> (String, uuid::Uuid, String, [u8; 32]) {
@@ -1837,6 +1845,8 @@ impl GenuinePendingDirectRequest {
     }
 }
 
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 fn identity(
     identity: &application_routing_fixture::FixtureIdentity,
 ) -> (String, uuid::Uuid, String, [u8; 32]) {
@@ -2401,6 +2411,7 @@ pub async fn seed_clean_slate_zero_leaf_member_at_home(
     .await
     .map_err(|e| e.to_string())?;
 
+    #[allow(clippy::type_complexity)]
     let (group_id, epoch, gch, ct, snap, snap_sha, tree, tree_sha, leaf_count): (
         Vec<u8>,
         i64,
@@ -2668,6 +2679,7 @@ pub async fn seed_clean_slate_remove_zero_leaf_member_for_test(
     .await
     .map_err(|e| e.to_string())?;
 
+    #[allow(clippy::type_complexity)]
     let (group_id, epoch, gch, ct, snap, snap_sha, tree, tree_sha, leaf_count): (
         Vec<u8>,
         i64,
@@ -2881,6 +2893,7 @@ pub async fn execute_creation_with_routing_test(
 }
 
 #[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::too_many_arguments)]
 pub async fn cas_conversation_head_test(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     conversation_id: uuid::Uuid,
@@ -3176,6 +3189,7 @@ async fn seed_deterministic_recovery_fallback(
 /// pending `reset_request_id` bound to `prior` (wire coordinate JSON), with a
 /// real single-member successor GroupInfo signed by that device's key.
 /// Callers submit it through the production router.
+#[allow(clippy::too_many_arguments)]
 pub fn sign_reset_activation_for_test(
     reset_request_id: uuid::Uuid,
     prior: &serde_json::Value,
@@ -3201,6 +3215,7 @@ pub fn sign_reset_activation_for_test(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn sign_direct_reset_activation_for_test(
     reset_request_id: uuid::Uuid,
     prior: &serde_json::Value,

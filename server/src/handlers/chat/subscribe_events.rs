@@ -384,31 +384,6 @@ fn admit_inbound_frame(
     true
 }
 
-#[cfg(test)]
-mod frame_tests {
-    use super::*;
-
-    #[test]
-    fn inbound_frame_budget_reopens_at_the_window_boundary() {
-        let start = tokio::time::Instant::now();
-        let mut window = start;
-        let mut frames = 0;
-        for _ in 0..MAX_INBOUND_FRAMES_PER_SECOND {
-            assert!(admit_inbound_frame(&mut window, &mut frames, start));
-        }
-        assert!(!admit_inbound_frame(
-            &mut window,
-            &mut frames,
-            start + Duration::from_millis(999)
-        ));
-        assert!(admit_inbound_frame(
-            &mut window,
-            &mut frames,
-            start + Duration::from_secs(1)
-        ));
-    }
-}
-
 async fn refresh_typing_receivers(
     pool: &DbPool,
     runtime: &ChatRuntime,
@@ -537,6 +512,31 @@ fn map_ticket_error(error: TicketRepositoryError) -> ChatFailure {
         }
         E::Database(_) => ChatFailure::storage(ENDPOINT),
         E::InvalidReceipt => ChatFailure::invariant(ENDPOINT),
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn inbound_frame_budget_reopens_at_the_window_boundary() {
+        let start = tokio::time::Instant::now();
+        let mut window = start;
+        let mut frames = 0;
+        for _ in 0..MAX_INBOUND_FRAMES_PER_SECOND {
+            assert!(admit_inbound_frame(&mut window, &mut frames, start));
+        }
+        assert!(!admit_inbound_frame(
+            &mut window,
+            &mut frames,
+            start + Duration::from_millis(999)
+        ));
+        assert!(admit_inbound_frame(
+            &mut window,
+            &mut frames,
+            start + Duration::from_secs(1)
+        ));
     }
 }
 

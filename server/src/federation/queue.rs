@@ -10,7 +10,7 @@ use super::group_relay::{
     deliver_join_request_event_to_remote_home, DeliverJoinRequestEventRequest, GroupRelayError,
     DELIVER_JOIN_REQUEST_EVENT_NSID,
 };
-use super::outbound::{DsResponse, OutboundClient, OutboundError};
+use super::outbound::{OutboundClient, OutboundError};
 use super::peer_policy;
 use super::receipt::result_bytes_for_receipt;
 use super::resolver::{DsResolver, ValidatedRemoteDestination};
@@ -24,6 +24,9 @@ use sqlx::{PgPool, Postgres};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
+/// Callback used by outbound queue and reconciliation workers to mint service-auth tokens.
+pub type OutboundAuthSignFn = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
+
 pub const OUTBOUND_QUEUE_PER_PEER_PENDING_CAP_ENV: &str =
     "FEDERATION_OUTBOUND_QUEUE_PER_PEER_PENDING_CAP";
 pub const OUTBOUND_QUEUE_PER_CONVO_PEER_PENDING_CAP_ENV: &str =
@@ -146,6 +149,7 @@ pub fn check_idempotent_replay(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn check_capacity_bounds(
     target_ds_did: &str,
     convo_id: &str,
@@ -528,7 +532,7 @@ impl OutboundQueue {
     pub async fn run_worker(
         &self,
         outbound: Arc<OutboundClient>,
-        auth_sign: Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>,
+        auth_sign: OutboundAuthSignFn,
         shutdown: CancellationToken,
     ) {
         let tick_ms: u64 = std::env::var("OUTBOUND_QUEUE_TICK_INTERVAL_MS")
@@ -548,10 +552,11 @@ impl OutboundQueue {
     }
 
     /// Run the background retry worker with configurable intervals and retention limits.
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_worker_with_intervals(
         &self,
         outbound: Arc<OutboundClient>,
-        auth_sign: Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>,
+        auth_sign: OutboundAuthSignFn,
         poll_interval: Duration,
         cleanup_interval: Duration,
         dead_rows_max_age: Duration,
@@ -1052,7 +1057,6 @@ impl OutboundQueue {
                                 true,
                             )
                             .await;
-                            return;
                         }
                     }
                 } else if resp.accepted {
@@ -1396,6 +1400,8 @@ impl OutboundQueue {
         }
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) async fn resolve_target_endpoint(
         &self,
         item: &QueueItem,
@@ -1465,7 +1471,7 @@ impl OutboundQueue {
     ) -> Result<bool, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
 
-        store_federation_receipt_conn(&mut *tx, receipt, response_bytes).await?;
+        store_federation_receipt_conn(&mut tx, receipt, response_bytes).await?;
 
         if !settle_item(&mut *tx, &item.id, item.claim_token, "delivered", None).await? {
             return Ok(false);
@@ -1680,7 +1686,7 @@ pub(crate) async fn claim_due_heads(
         crate::sim_hooks::mint_entry_uuid_v4(b"outbound_queue.claim", &[ids[0].as_bytes()]);
     let lease_secs = 120.0;
 
-    let rows: Vec<(
+    type RowTuple1682 = (
         String,
         String,
         String,
@@ -1692,7 +1698,8 @@ pub(crate) async fn claim_due_heads(
         Option<Vec<u8>>,
         i32,
         Option<Uuid>,
-    )> = sqlx::query_as(
+    );
+    let rows: Vec<RowTuple1682> = sqlx::query_as(
         // Neither `RETURNING` nor `ANY` keeps the candidates' order: carry it.
         "WITH claimed AS ( \
              UPDATE outbound_queue q \
@@ -1851,9 +1858,10 @@ pub(crate) async fn schedule_item_retry(
 /// 4. Atomic row and byte capacity limits:
 ///    - Per-peer pending rows and pending bytes limits.
 ///    - Per-conversation pending rows and pending bytes limits (when `convo_id` is non-empty).
-///    Both scaled adaptively by the peer's policy risk tier and rate limits.
+///      Both scaled adaptively by the peer's policy risk tier and rate limits.
 /// 5. Shared-transaction admission: runs inside caller's `tx`, guaranteeing that a full
 ///    queue rolls back the caller's transaction and never strands already committed work.
+#[allow(clippy::too_many_arguments)]
 pub async fn enqueue_c33_in_tx(
     _pool: &PgPool,
     tx: &mut sqlx::Transaction<'_, Postgres>,
@@ -2158,7 +2166,7 @@ pub async fn store_federation_receipt_conn(
     };
     let response_sha256: [u8; 32] = Sha256::digest(response_bytes).into();
 
-    let existing: Option<(
+    type RowTuple2164 = (
         String,
         Uuid,
         String,
@@ -2173,7 +2181,8 @@ pub async fn store_federation_receipt_conn(
         Vec<u8>,
         Vec<u8>,
         Vec<u8>,
-    )> = sqlx::query_as(
+    );
+    let existing: Option<RowTuple2164> = sqlx::query_as(
         "SELECT endpoint_nsid, conversation_id, sender_ds_did, receiver_ds_did, \
                 sequencer_did, sequencer_term, envelope_sha256, result_sha256, \
                 source_entry_id, source_entry_seq, source_entry_fingerprint, \
@@ -2207,15 +2216,15 @@ pub async fn store_federation_receipt_conn(
             || stored_sender != receipt.sender_ds_did.as_str()
             || stored_receiver != receipt.receiver_ds_did.as_str()
             || stored_sequencer != receipt.sequencer_did.as_str()
-            || stored_term != receipt.sequencer_term as i64
+            || stored_term != receipt.sequencer_term
             || stored_envelope_sha256 != receipt.envelope_sha256.0.as_slice()
             || stored_result_sha256 != receipt.result_sha256.0.as_slice()
             || stored_source_entry_id != source_entry_id
-            || stored_source_entry_seq != receipt.source_locator.seq as i64
+            || stored_source_entry_seq != receipt.source_locator.seq
             || stored_source_entry_fingerprint
                 != receipt.source_locator.outer_entry_fingerprint.0.as_slice()
             || stored_response_bytes != response_bytes
-            || stored_response_sha256 != &response_sha256[..]
+            || stored_response_sha256 != response_sha256[..]
             || stored_signature != receipt.signature.0.as_slice()
         {
             return Err(sqlx::Error::Protocol(format!(
@@ -2239,11 +2248,11 @@ pub async fn store_federation_receipt_conn(
     .bind(receipt.sender_ds_did.as_str())
     .bind(receipt.receiver_ds_did.as_str())
     .bind(receipt.sequencer_did.as_str())
-    .bind(receipt.sequencer_term as i64)
+    .bind(receipt.sequencer_term)
     .bind(receipt.envelope_sha256.0.as_slice())
     .bind(receipt.result_sha256.0.as_slice())
     .bind(source_entry_id)
-    .bind(receipt.source_locator.seq as i64)
+    .bind(receipt.source_locator.seq)
     .bind(receipt.source_locator.outer_entry_fingerprint.0.as_slice())
     .bind(response_bytes)
     .bind(&response_sha256[..])
@@ -2255,7 +2264,7 @@ pub async fn store_federation_receipt_conn(
     match insert_res {
         Ok(_) => Ok(()),
         Err(sqlx::Error::Database(db_err)) if db_err.is_unique_violation() => {
-            let row: Option<(
+            type RowTuple2261 = (
                 String,
                 Uuid,
                 String,
@@ -2270,7 +2279,8 @@ pub async fn store_federation_receipt_conn(
                 Vec<u8>,
                 Vec<u8>,
                 Vec<u8>,
-            )> = sqlx::query_as(
+            );
+            let row: Option<RowTuple2261> = sqlx::query_as(
                 "SELECT endpoint_nsid, conversation_id, sender_ds_did, receiver_ds_did, \
                         sequencer_did, sequencer_term, envelope_sha256, result_sha256, \
                         source_entry_id, source_entry_seq, source_entry_fingerprint, \
@@ -2304,15 +2314,15 @@ pub async fn store_federation_receipt_conn(
                     || stored_sender != receipt.sender_ds_did.as_str()
                     || stored_receiver != receipt.receiver_ds_did.as_str()
                     || stored_sequencer != receipt.sequencer_did.as_str()
-                    || stored_term != receipt.sequencer_term as i64
+                    || stored_term != receipt.sequencer_term
                     || stored_envelope_sha256 != receipt.envelope_sha256.0.as_slice()
                     || stored_result_sha256 != receipt.result_sha256.0.as_slice()
                     || stored_source_entry_id != source_entry_id
-                    || stored_source_entry_seq != receipt.source_locator.seq as i64
+                    || stored_source_entry_seq != receipt.source_locator.seq
                     || stored_source_entry_fingerprint
                         != receipt.source_locator.outer_entry_fingerprint.0.as_slice()
                     || stored_response_bytes != response_bytes
-                    || stored_response_sha256 != &response_sha256[..]
+                    || stored_response_sha256 != response_sha256[..]
                     || stored_signature != receipt.signature.0.as_slice()
                 {
                     return Err(sqlx::Error::Protocol(format!(
@@ -2416,6 +2426,142 @@ pub(crate) fn backoff_delay(retry_count: i32) -> Duration {
     let base = 5u64;
     let delay = base.saturating_mul(2u64.saturating_pow(retry_count as u32));
     Duration::from_secs(delay.min(300))
+}
+
+/// Shared pending caps enforcement helper using a connection/pool.
+pub async fn enforce_pending_caps_with_pool(
+    pool: &PgPool,
+    target_ds_did: &str,
+    convo_id: &str,
+    policy: &peer_policy::PeerPolicy,
+    per_peer_pending_cap: i64,
+    per_convo_peer_pending_cap: i64,
+) -> Result<(), FederationError> {
+    enforce_pending_caps_with_executor(
+        pool,
+        target_ds_did,
+        convo_id,
+        policy,
+        per_peer_pending_cap,
+        per_convo_peer_pending_cap,
+    )
+    .await
+}
+
+pub(crate) async fn enforce_pending_caps_with_executor<'e, E>(
+    executor: E,
+    target_ds_did: &str,
+    convo_id: &str,
+    policy: &peer_policy::PeerPolicy,
+    per_peer_pending_cap: i64,
+    per_convo_peer_pending_cap: i64,
+) -> Result<(), FederationError>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
+    let cap_ratio = policy
+        .configured_max_requests_per_minute
+        .zip(policy.max_requests_per_minute)
+        .map(|(configured, effective)| {
+            (effective as f64 / configured.max(1) as f64).clamp(0.05, 1.0)
+        })
+        .unwrap_or_else(|| match policy.risk_tier {
+            peer_policy::RiskTier::Low => 1.0,
+            peer_policy::RiskTier::Medium => 0.75,
+            peer_policy::RiskTier::High => 0.5,
+            peer_policy::RiskTier::Critical => 0.25,
+        });
+    let adaptive_peer_cap = ((per_peer_pending_cap as f64) * cap_ratio).floor().max(1.0) as i64;
+    let adaptive_convo_peer_cap = ((per_convo_peer_pending_cap as f64) * cap_ratio)
+        .floor()
+        .max(1.0) as i64;
+
+    let (peer_pending, convo_peer_pending): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*)::BIGINT AS peer_pending, \
+                COUNT(*) FILTER (WHERE convo_id = $2)::BIGINT AS convo_peer_pending \
+         FROM outbound_queue \
+         WHERE status = 'pending' AND target_ds_did = $1",
+    )
+    .bind(target_ds_did)
+    .bind(convo_id)
+    .fetch_one(executor)
+    .await
+    .map_err(FederationError::Database)?;
+    if peer_pending >= adaptive_peer_cap {
+        crate::metrics::record_federation_queue_capacity_rejection(
+            "peer",
+            policy.risk_tier.as_str(),
+        );
+        crate::metrics::record_federation_rejection_reason("queue_capacity_exceeded");
+        warn!(
+            event = "federation_outbound_queue_enqueue_rejected",
+            scope = "peer",
+            target_ds = %crate::crypto::redact_for_log(target_ds_did),
+            convo_id = %crate::crypto::redact_for_log(convo_id),
+            risk_tier = %policy.risk_tier.as_str(),
+            pending = peer_pending,
+            cap = adaptive_peer_cap,
+            configured_cap = per_peer_pending_cap,
+            "Rejected outbound queue enqueue: per-peer pending cap exceeded"
+        );
+        if peer_policy::federation_alerts_enabled() {
+            error!(
+                event = "federation_alert_hook",
+                alert_type = "queue_capacity_rejection",
+                scope = "peer",
+                target_ds = %crate::crypto::redact_for_log(target_ds_did),
+                risk_tier = %policy.risk_tier.as_str(),
+                pending = peer_pending,
+                cap = adaptive_peer_cap,
+                "Federation alert hook emitted"
+            );
+        }
+        return Err(FederationError::OutboundQueuePeerCapExceeded {
+            target_ds_did: target_ds_did.to_string(),
+            pending: peer_pending,
+            limit: adaptive_peer_cap,
+        });
+    }
+
+    if convo_peer_pending >= adaptive_convo_peer_cap {
+        crate::metrics::record_federation_queue_capacity_rejection(
+            "conversation_peer",
+            policy.risk_tier.as_str(),
+        );
+        crate::metrics::record_federation_rejection_reason("queue_capacity_exceeded");
+        warn!(
+            event = "federation_outbound_queue_enqueue_rejected",
+            scope = "conversation_peer",
+            target_ds = %crate::crypto::redact_for_log(target_ds_did),
+            convo_id = %crate::crypto::redact_for_log(convo_id),
+            risk_tier = %policy.risk_tier.as_str(),
+            pending = convo_peer_pending,
+            cap = adaptive_convo_peer_cap,
+            configured_cap = per_convo_peer_pending_cap,
+            "Rejected outbound queue enqueue: per-conversation per-peer pending cap exceeded"
+        );
+        if peer_policy::federation_alerts_enabled() {
+            error!(
+                event = "federation_alert_hook",
+                alert_type = "queue_capacity_rejection",
+                scope = "conversation_peer",
+                target_ds = %crate::crypto::redact_for_log(target_ds_did),
+                convo_id = %crate::crypto::redact_for_log(convo_id),
+                risk_tier = %policy.risk_tier.as_str(),
+                pending = convo_peer_pending,
+                cap = adaptive_convo_peer_cap,
+                "Federation alert hook emitted"
+            );
+        }
+        return Err(FederationError::OutboundQueueConvoPeerCapExceeded {
+            target_ds_did: target_ds_did.to_string(),
+            convo_id: convo_id.to_string(),
+            pending: convo_peer_pending,
+            limit: adaptive_convo_peer_cap,
+        });
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2827,16 +2973,10 @@ mod tests {
         };
 
         // New item (no prior row) -> Ok(false)
-        assert_eq!(
-            check_idempotent_replay("queue-id-1", None, &binding_a).unwrap(),
-            false
-        );
+        assert!(!check_idempotent_replay("queue-id-1", None, &binding_a).unwrap());
 
         // Same ID + exact same binding and payload -> Ok(true) (idempotent replay)
-        assert_eq!(
-            check_idempotent_replay("queue-id-1", Some(&binding_a), &binding_same).unwrap(),
-            true
-        );
+        assert!(check_idempotent_replay("queue-id-1", Some(&binding_a), &binding_same).unwrap());
 
         // Same ID + conflicting payload -> Err(InvalidRequest)
         let err = check_idempotent_replay("queue-id-1", Some(&binding_a), &binding_diff_payload)
@@ -3656,6 +3796,7 @@ mod tests {
             let (h, r) = (held[0].claim_token, rest[0].claim_token);
             assert!(h.is_some() && r.is_some() && h != r);
             let lease = Some(now + chrono::TimeDelta::seconds(120));
+            #[allow(clippy::type_complexity)]
             let leases: Vec<(String, String, Option<Uuid>, Option<DateTime<Utc>>)> =
                 sqlx::query_as(
                     "SELECT id, status, claim_token, claim_expires_at FROM outbound_queue \
@@ -3713,140 +3854,4 @@ mod tests {
         })
         .await;
     }
-}
-
-/// Shared pending caps enforcement helper using a connection/pool.
-pub async fn enforce_pending_caps_with_pool(
-    pool: &PgPool,
-    target_ds_did: &str,
-    convo_id: &str,
-    policy: &peer_policy::PeerPolicy,
-    per_peer_pending_cap: i64,
-    per_convo_peer_pending_cap: i64,
-) -> Result<(), FederationError> {
-    enforce_pending_caps_with_executor(
-        pool,
-        target_ds_did,
-        convo_id,
-        policy,
-        per_peer_pending_cap,
-        per_convo_peer_pending_cap,
-    )
-    .await
-}
-
-pub(crate) async fn enforce_pending_caps_with_executor<'e, E>(
-    executor: E,
-    target_ds_did: &str,
-    convo_id: &str,
-    policy: &peer_policy::PeerPolicy,
-    per_peer_pending_cap: i64,
-    per_convo_peer_pending_cap: i64,
-) -> Result<(), FederationError>
-where
-    E: sqlx::Executor<'e, Database = Postgres>,
-{
-    let cap_ratio = policy
-        .configured_max_requests_per_minute
-        .zip(policy.max_requests_per_minute)
-        .map(|(configured, effective)| {
-            (effective as f64 / configured.max(1) as f64).clamp(0.05, 1.0)
-        })
-        .unwrap_or_else(|| match policy.risk_tier {
-            peer_policy::RiskTier::Low => 1.0,
-            peer_policy::RiskTier::Medium => 0.75,
-            peer_policy::RiskTier::High => 0.5,
-            peer_policy::RiskTier::Critical => 0.25,
-        });
-    let adaptive_peer_cap = ((per_peer_pending_cap as f64) * cap_ratio).floor().max(1.0) as i64;
-    let adaptive_convo_peer_cap = ((per_convo_peer_pending_cap as f64) * cap_ratio)
-        .floor()
-        .max(1.0) as i64;
-
-    let (peer_pending, convo_peer_pending): (i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*)::BIGINT AS peer_pending, \
-                COUNT(*) FILTER (WHERE convo_id = $2)::BIGINT AS convo_peer_pending \
-         FROM outbound_queue \
-         WHERE status = 'pending' AND target_ds_did = $1",
-    )
-    .bind(target_ds_did)
-    .bind(convo_id)
-    .fetch_one(executor)
-    .await
-    .map_err(FederationError::Database)?;
-    if peer_pending >= adaptive_peer_cap {
-        crate::metrics::record_federation_queue_capacity_rejection(
-            "peer",
-            policy.risk_tier.as_str(),
-        );
-        crate::metrics::record_federation_rejection_reason("queue_capacity_exceeded");
-        warn!(
-            event = "federation_outbound_queue_enqueue_rejected",
-            scope = "peer",
-            target_ds = %crate::crypto::redact_for_log(target_ds_did),
-            convo_id = %crate::crypto::redact_for_log(convo_id),
-            risk_tier = %policy.risk_tier.as_str(),
-            pending = peer_pending,
-            cap = adaptive_peer_cap,
-            configured_cap = per_peer_pending_cap,
-            "Rejected outbound queue enqueue: per-peer pending cap exceeded"
-        );
-        if peer_policy::federation_alerts_enabled() {
-            error!(
-                event = "federation_alert_hook",
-                alert_type = "queue_capacity_rejection",
-                scope = "peer",
-                target_ds = %crate::crypto::redact_for_log(target_ds_did),
-                risk_tier = %policy.risk_tier.as_str(),
-                pending = peer_pending,
-                cap = adaptive_peer_cap,
-                "Federation alert hook emitted"
-            );
-        }
-        return Err(FederationError::OutboundQueuePeerCapExceeded {
-            target_ds_did: target_ds_did.to_string(),
-            pending: peer_pending,
-            limit: adaptive_peer_cap,
-        });
-    }
-
-    if convo_peer_pending >= adaptive_convo_peer_cap {
-        crate::metrics::record_federation_queue_capacity_rejection(
-            "conversation_peer",
-            policy.risk_tier.as_str(),
-        );
-        crate::metrics::record_federation_rejection_reason("queue_capacity_exceeded");
-        warn!(
-            event = "federation_outbound_queue_enqueue_rejected",
-            scope = "conversation_peer",
-            target_ds = %crate::crypto::redact_for_log(target_ds_did),
-            convo_id = %crate::crypto::redact_for_log(convo_id),
-            risk_tier = %policy.risk_tier.as_str(),
-            pending = convo_peer_pending,
-            cap = adaptive_convo_peer_cap,
-            configured_cap = per_convo_peer_pending_cap,
-            "Rejected outbound queue enqueue: per-conversation per-peer pending cap exceeded"
-        );
-        if peer_policy::federation_alerts_enabled() {
-            error!(
-                event = "federation_alert_hook",
-                alert_type = "queue_capacity_rejection",
-                scope = "conversation_peer",
-                target_ds = %crate::crypto::redact_for_log(target_ds_did),
-                convo_id = %crate::crypto::redact_for_log(convo_id),
-                risk_tier = %policy.risk_tier.as_str(),
-                pending = convo_peer_pending,
-                cap = adaptive_convo_peer_cap,
-                "Federation alert hook emitted"
-            );
-        }
-        return Err(FederationError::OutboundQueueConvoPeerCapExceeded {
-            target_ds_did: target_ds_did.to_string(),
-            convo_id: convo_id.to_string(),
-            pending: convo_peer_pending,
-            limit: adaptive_convo_peer_cap,
-        });
-    }
-
-    Ok(())
 }

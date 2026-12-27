@@ -29,6 +29,7 @@ struct PushGatewayTranscriptPayload<'a> {
 
 /// Build the canonical `CATBIRD-CHAT-PUSH-GATEWAY\0 || DAG-CBOR(...)` byte transcript
 /// signed by the enrolled device's Ed25519 key when calling `blue.catbird.chat.registerPushGateway`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_push_gateway_transcript(
     device_id: &Uuid,
     key_id: &str,

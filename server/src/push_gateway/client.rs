@@ -17,7 +17,6 @@ use std::time::Duration;
 
 use crate::blue_catbird::push::deliver::{Input as Deliver, WakePayload, WakePayloadWakeKind};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::Utc;
 use p256::ecdsa::{signature::Signer, Signature, SigningKey as P256SigningKey};
 use petrel_core::Bytes;
 use serde_json::json;
@@ -131,7 +130,7 @@ impl PushWakeDispatch {
     fn payload(&self) -> WakePayload {
         WakePayload {
             wake_kind: self.wake_kind.to_generated(),
-            conversation_id: self.conversation_id.to_string().into(),
+            conversation_id: self.conversation_id.to_string(),
             generation: self.generation,
             seq: self.seq,
             epoch: self.epoch,
@@ -353,8 +352,8 @@ impl PushGatewayClient {
         };
 
         let req_body = Deliver {
-            app_id: binding.app_id.clone().into(),
-            push_key: binding.push_key.clone().into(),
+            app_id: binding.app_id.clone(),
+            push_key: binding.push_key.clone(),
             payload: wake.payload(),
         };
         let body_bytes = catbird_server::atproto_conv::wire_json_bytes(&req_body)
@@ -747,7 +746,7 @@ mod tests {
             push_key: "pk_test_1234567890abcdef".into(),
             payload: WakePayload {
                 wake_kind: WakePayloadWakeKind::ApplicationMessage,
-                conversation_id: Uuid::nil().to_string().into(),
+                conversation_id: Uuid::nil().to_string(),
                 generation: 1,
                 seq: 42,
                 epoch: 3,

@@ -354,7 +354,8 @@ pub(crate) async fn ensure_initial_receipt(
     transaction: &mut Transaction<'_, Postgres>,
     ticket: &ConsumedTicket,
 ) -> Result<(), TicketRepositoryError> {
-    let existing: Option<(i64, Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
+    type RowTuple357 = (i64, Option<Vec<u8>>, Option<Vec<u8>>);
+    let existing: Option<RowTuple357> = sqlx::query_as(
         r#"SELECT event_position, predecessor_cursor_hash, canonical_envelope_sha256
              FROM chat.event_cursor_receipts
             WHERE cursor_hash=$1
@@ -502,7 +503,7 @@ pub(crate) async fn materialize_envelope(
     let event_created_at = event.created_at;
     let message = SubscriptionMessage::EventEnvelope(Box::new(EventEnvelope {
         created_at: chrono_to_canonical_datetime(event_created_at),
-        cursor: cursor.clone().into(),
+        cursor: cursor.clone(),
         payload: event.payload,
         previous_cursor: previous_cursor.into(),
         extra_data: None,
@@ -600,6 +601,31 @@ pub(crate) async fn materialize_envelope(
     Ok((message, cursor, cursor_hash))
 }
 
+fn event_binding(
+    ticket: &ConsumedTicket,
+    event_position: i64,
+    predecessor: Option<[u8; 32]>,
+    created_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+) -> Result<SealerBinding, TicketRepositoryError> {
+    SealerBinding::for_event_cursor_receipt(
+        ticket.inventory_session_id,
+        ticket.user_did.as_bytes(),
+        ticket.device_id,
+        ticket.jkt.as_deref().unwrap_or("").as_bytes(),
+        u64::try_from(ticket.auth_generation).map_err(|_| TicketRepositoryError::InvalidReceipt)?,
+        ticket.protocol_instance_id,
+        ticket.cursor_key_id.as_bytes(),
+        u64::try_from(event_position).map_err(|_| TicketRepositoryError::InvalidReceipt)?,
+        predecessor,
+        u64::try_from(ticket.snapshot_retained_floor)
+            .map_err(|_| TicketRepositoryError::InvalidReceipt)?,
+        u64::try_from(created_at.timestamp()).map_err(|_| TicketRepositoryError::InvalidReceipt)?,
+        u64::try_from(expires_at.timestamp()).map_err(|_| TicketRepositoryError::InvalidReceipt)?,
+    )
+    .map_err(|_| TicketRepositoryError::InvalidReceipt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,29 +680,4 @@ mod tests {
             assert_eq!(main_hash, encrypted_line_hash);
         }
     }
-}
-
-fn event_binding(
-    ticket: &ConsumedTicket,
-    event_position: i64,
-    predecessor: Option<[u8; 32]>,
-    created_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
-) -> Result<SealerBinding, TicketRepositoryError> {
-    SealerBinding::for_event_cursor_receipt(
-        ticket.inventory_session_id,
-        ticket.user_did.as_bytes(),
-        ticket.device_id,
-        ticket.jkt.as_deref().unwrap_or("").as_bytes(),
-        u64::try_from(ticket.auth_generation).map_err(|_| TicketRepositoryError::InvalidReceipt)?,
-        ticket.protocol_instance_id,
-        ticket.cursor_key_id.as_bytes(),
-        u64::try_from(event_position).map_err(|_| TicketRepositoryError::InvalidReceipt)?,
-        predecessor,
-        u64::try_from(ticket.snapshot_retained_floor)
-            .map_err(|_| TicketRepositoryError::InvalidReceipt)?,
-        u64::try_from(created_at.timestamp()).map_err(|_| TicketRepositoryError::InvalidReceipt)?,
-        u64::try_from(expires_at.timestamp()).map_err(|_| TicketRepositoryError::InvalidReceipt)?,
-    )
-    .map_err(|_| TicketRepositoryError::InvalidReceipt)
 }

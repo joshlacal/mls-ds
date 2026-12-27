@@ -13,7 +13,7 @@ use std::{
 
 use openmls::{
     group::PublicGroup,
-    prelude::{Ciphersuite, CredentialType, GroupId, ProtocolVersion},
+    prelude::{CredentialType, GroupId, ProtocolVersion},
 };
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::OpenMlsProvider;
@@ -1179,7 +1179,9 @@ fn push_u16_length_bytes(output: &mut Vec<u8>, value: &[u8]) {
     output.extend_from_slice(value);
 }
 
-fn decode_records(encoded: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, PublicGroupSnapshotError> {
+type SnapshotRecord = (Vec<u8>, Vec<u8>);
+
+fn decode_records(encoded: &[u8]) -> Result<Vec<SnapshotRecord>, PublicGroupSnapshotError> {
     if encoded.is_empty() {
         return Err(PublicGroupSnapshotError::Empty);
     }

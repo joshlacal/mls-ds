@@ -56,7 +56,7 @@ pub use runtime::ChatRuntime;
 pub use subscribe_events::{parse_query as parse_subscribe_events_query, SubscribeEventsQuery};
 
 pub(crate) use accept_conversation::execute_admitted as execute_federated_group_acceptance;
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 pub(crate) use acknowledge_entries::execute_for_principal as acknowledge_entries_for_principal;
 pub(crate) use conversation_state::execute_federated_read as execute_federated_conversation_state_read;
 pub(crate) use get_entries::{

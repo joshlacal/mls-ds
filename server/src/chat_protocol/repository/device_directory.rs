@@ -35,7 +35,7 @@
 
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Postgres, Transaction};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -84,6 +84,7 @@ pub(crate) struct DeviceDirectoryView {
 }
 
 impl DeviceDirectoryView {
+    // Retained for test-support, feature-gated proof hooks, or integration test harnesses.
     #[allow(dead_code)]
     pub(crate) fn wire_status(&self) -> &str {
         if self.status == "active" && self.dormant_at.is_some() {
@@ -374,7 +375,7 @@ fn validate_active_revocation_device_view_row(
         || row.signing_public_key.len() != 32
         || row.created_at > row.updated_at
         || locked_at.timestamp_millis() < 0
-        || locked_at.timestamp_subsec_nanos() % 1_000_000 != 0
+        || !locked_at.timestamp_subsec_nanos().is_multiple_of(1_000_000)
         || row.available_package_count < 0
         || row.reserved_package_count < 0
         || row.request_available_package_count < 0

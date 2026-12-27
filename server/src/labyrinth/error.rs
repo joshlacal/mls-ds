@@ -169,6 +169,8 @@ pub(crate) fn violated_constraint<'a>(error: &'a sqlx::Error, code: &str) -> Opt
 }
 
 /// True for a unique violation (`23505`), optionally of one named constraint.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) fn is_unique_violation(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Database(db) if db.code().as_deref() == Some("23505"))
 }
