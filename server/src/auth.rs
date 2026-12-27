@@ -42,6 +42,12 @@ fn audience_matches_expected(claimed: &str, expected: &str) -> bool {
     claimed == expected || (expected.contains('#') && claimed == canonical_did(expected))
 }
 
+fn audience_matches_any_expected(claimed: &str, expected: &[&str]) -> bool {
+    expected
+        .iter()
+        .any(|candidate| audience_matches_expected(claimed, candidate))
+}
+
 /// Authentication errors
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -648,16 +654,22 @@ impl AuthMiddleware {
         token: &str,
         expected_aud: Option<&str>,
     ) -> Result<AtProtoClaims, AuthError> {
-        self.verify_jwt_for_audience_with_key_resolver(token, expected_aud, None)
-            .await
+        let single = expected_aud.map(|aud| [aud]);
+        self.verify_jwt_for_audiences_with_key_resolver(
+            token,
+            single.as_ref().map(|auds| auds.as_slice()),
+            None,
+        )
+        .await
     }
 
-    /// Verify JWT token with an explicit expected audience and an optional local DID document
-    /// resolver hook (used by `SpaceHostRuntime` for its own authority key and test overrides).
-    pub(crate) async fn verify_jwt_for_audience_with_key_resolver(
+    /// Verify JWT token against an allowlist of expected audiences and an optional local DID
+    /// document resolver hook (used by `SpaceHostRuntime` for its own authority key and test
+    /// overrides).
+    pub(crate) async fn verify_jwt_for_audiences_with_key_resolver(
         &self,
         token: &str,
-        expected_aud: Option<&str>,
+        expected_auds: Option<&[&str]>,
         key_resolver: Option<&(dyn Fn(&str) -> Option<DidDocument> + Sync)>,
     ) -> Result<AtProtoClaims, AuthError> {
         let parts: Vec<&str> = token.split('.').collect();
@@ -712,11 +724,12 @@ impl AuthMiddleware {
         }
 
         // Audience enforcement
-        if let Some(expected) = expected_aud {
-            if !audience_matches_expected(&claims.aud, expected) {
-                tracing::warn!("JWT audience mismatch with expected audience {expected}");
+        if let Some(expected_list) = expected_auds {
+            if !audience_matches_any_expected(&claims.aud, expected_list) {
+                let expected_desc = expected_list.join(", ");
+                tracing::warn!("JWT audience mismatch with expected audience {expected_desc}");
                 return Err(AuthError::InvalidToken(format!(
-                    "aud does not match {expected}"
+                    "aud does not match {expected_desc}"
                 )));
             }
         } else if let Some(service_did) = self.configured_service_did() {
@@ -2054,20 +2067,21 @@ pub(crate) async fn verify_mls_service_principal(
         pool,
         endpoint_nsid,
         true,
-        &expected_service_ref,
+        &[expected_service_ref.as_str()],
         None,
     )
     .await
 }
 
-/// Verify a service-auth JWT against an explicit expected audience (such as a
-/// `SpaceHostRuntime::authority_did` service reference) with an optional local
-/// DID document resolver hook for self-authority keys and test overrides.
-pub(crate) async fn verify_service_principal_with_audience(
+/// Verify a service-auth JWT against an explicit allowlist of expected audiences
+/// (such as a `SpaceHostRuntime::authority_did` `#atproto_pds` / `#atproto_mls` /
+/// `#atproto_space_host` service reference) with an optional local DID document
+/// resolver hook for self-authority keys and test overrides.
+pub(crate) async fn verify_service_principal_with_audiences(
     headers: &axum::http::HeaderMap,
     pool: &crate::storage::DbPool,
     endpoint_nsid: &str,
-    expected_service_ref: &str,
+    expected_service_refs: &[&str],
     key_resolver: Option<&(dyn Fn(&str) -> Option<DidDocument> + Sync)>,
 ) -> Result<VerifiedServicePrincipal, AuthError> {
     verify_mls_service_principal_inner(
@@ -2075,7 +2089,7 @@ pub(crate) async fn verify_service_principal_with_audience(
         pool,
         endpoint_nsid,
         true,
-        expected_service_ref,
+        expected_service_refs,
         key_resolver,
     )
     .await
@@ -2099,7 +2113,7 @@ pub(crate) async fn verify_account_deletion_service_principal(
         pool,
         endpoint_nsid,
         false,
-        &expected_service_ref,
+        &[expected_service_ref.as_str()],
         None,
     )
     .await
@@ -2160,7 +2174,7 @@ async fn verify_mls_service_principal_inner(
     pool: &crate::storage::DbPool,
     endpoint_nsid: &str,
     consume_nonce: bool,
-    expected_service_ref: &str,
+    expected_service_refs: &[&str],
     key_resolver: Option<&(dyn Fn(&str) -> Option<DidDocument> + Sync)>,
 ) -> Result<VerifiedServicePrincipal, AuthError> {
     let authorization = headers
@@ -2171,11 +2185,19 @@ async fn verify_mls_service_principal_inner(
         .strip_prefix("Bearer ")
         .ok_or(AuthError::InvalidAuthFormat)?;
     let claims = shared_auth_middleware_ref()
-        .verify_jwt_for_audience_with_key_resolver(token, Some(expected_service_ref), key_resolver)
+        .verify_jwt_for_audiences_with_key_resolver(
+            token,
+            Some(expected_service_refs),
+            key_resolver,
+        )
         .await?;
     let now = crate::sim_hooks::current_utc().timestamp();
-    let (issuer, iat) =
-        validate_mls_service_claims_with_aud(&claims, endpoint_nsid, expected_service_ref, now)?;
+    let (issuer, iat) = validate_mls_service_claims_with_audiences(
+        &claims,
+        endpoint_nsid,
+        expected_service_refs,
+        now,
+    )?;
     if consume_nonce {
         enforce_standard_with_replay_store(&claims, endpoint_nsid, pool).await?;
     }
@@ -2221,18 +2243,18 @@ fn validate_mls_service_claims<'a>(
     now: i64,
 ) -> Result<(&'a str, i64), AuthError> {
     let expected_aud = expected_mls_service_ref();
-    validate_mls_service_claims_with_aud(claims, endpoint_nsid, &expected_aud, now)
+    validate_mls_service_claims_with_audiences(claims, endpoint_nsid, &[expected_aud.as_str()], now)
 }
 
-fn validate_mls_service_claims_with_aud<'a>(
+fn validate_mls_service_claims_with_audiences<'a>(
     claims: &'a AtProtoClaims,
     endpoint_nsid: &str,
-    expected_aud: &str,
+    expected_auds: &[&str],
     now: i64,
 ) -> Result<(&'a str, i64), AuthError> {
-    if !audience_matches_expected(&claims.aud, expected_aud) {
+    if !audience_matches_any_expected(&claims.aud, expected_auds) {
         return Err(AuthError::InvalidToken(
-            "aud does not match the MLS AppView service reference".into(),
+            "aud does not match the expected service reference".into(),
         ));
     }
     let issuer = canonical_valid_did(&claims.iss)
@@ -4055,6 +4077,74 @@ mod tests {
         );
         assert!(principal.exp() > principal.iat());
         assert!(principal.exp() - principal.iat() <= SERVICE_AUTH_MAX_LIFETIME_SECONDS);
+    }
+
+    #[test]
+    fn service_claims_audience_allowlist_accepts_space_host_fragments_and_rejects_foreign() {
+        let _guard = super::federation_fixture_tests::TEST_ENV_LOCK.blocking_lock();
+        std::env::remove_var("SERVICE_DID");
+        let now = 2_000_000_000;
+        let endpoint = "com.atproto.space.notifyRepoUpdate";
+        let authority = "did:web:space.example.test";
+        let allowed = [
+            format!("{authority}#atproto_pds"),
+            format!("{authority}#atproto_mls"),
+            format!("{authority}#atproto_space_host"),
+            format!("{authority}#atproto_space"),
+        ];
+        let allowed_refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
+
+        let mut base = standard_claims(now);
+        base.lxm = Some(endpoint.into());
+
+        for accepted_aud in [
+            format!("{authority}#atproto_pds"),
+            format!("{authority}#atproto_mls"),
+            format!("{authority}#atproto_space_host"),
+            format!("{authority}#atproto_space"),
+            authority.to_string(),
+        ] {
+            let mut claims = base.clone();
+            claims.aud = accepted_aud.clone();
+            assert_eq!(
+                validate_mls_service_claims_with_audiences(&claims, endpoint, &allowed_refs, now)
+                    .unwrap_or_else(|e| panic!("expected {accepted_aud} accepted, got {e:?}")),
+                ("did:plc:alice", now)
+            );
+        }
+
+        for rejected_aud in [
+            "did:web:other.example#atproto_pds",
+            "did:web:other.example#atproto_mls",
+            "did:web:other.example",
+            "did:web:space.example.test#bsky_appview",
+            "did:web:space.example.test#atproto",
+            "did:web:space.example.test#",
+            "",
+        ] {
+            let mut claims = base.clone();
+            claims.aud = rejected_aud.to_string();
+            assert!(
+                matches!(
+                    validate_mls_service_claims_with_audiences(
+                        &claims,
+                        endpoint,
+                        &allowed_refs,
+                        now
+                    ),
+                    Err(AuthError::InvalidToken(_))
+                ),
+                "expected {rejected_aud:?} to be rejected"
+            );
+        }
+
+        // Standard MLS AppView validation remains restricted to `#atproto_mls` / bare DID.
+        let mut pds_aud_for_mls = standard_claims(now);
+        pds_aud_for_mls.aud = "did:web:chat.catbird.blue#atproto_pds".into();
+        assert!(matches!(
+            validate_mls_service_claims(&pds_aud_for_mls, "blue.catbird.chat.getOwnDevices", now),
+            Err(AuthError::InvalidToken(_))
+        ));
     }
 }
 

@@ -1748,6 +1748,39 @@ async fn space_host_unifies_service_jwt_auth_and_guards_check_access() {
     assert_eq!(auth_outsider_status, StatusCode::OK);
     assert_eq!(auth_outsider_body, json!({ "read": false, "write": false }));
 
+    let member_status_pds = call_check_access(
+        &active_space,
+        &fixture.recipient_did,
+        mint_service_jwt_es256(
+            &fixture.sender_did,
+            &sender_key,
+            &format!("{authority_did}#atproto_pds"),
+            "com.atproto.managedspace.checkAccess",
+        ),
+    )
+    .await;
+    assert_eq!(member_status_pds.0, StatusCode::OK);
+    assert_eq!(member_status_pds.1, json!({ "read": true, "write": true }));
+
+    for wrong_aud in [
+        "did:web:foreign-authority.example.com#atproto_pds".to_string(),
+        format!("{authority_did}#bsky_appview"),
+    ] {
+        let (bad_aud_status, bad_aud_body) = call_check_access(
+            &active_space,
+            &fixture.sender_did,
+            mint_service_jwt_es256(
+                &fixture.sender_did,
+                &sender_key,
+                &wrong_aud,
+                "com.atproto.managedspace.checkAccess",
+            ),
+        )
+        .await;
+        assert_eq!(bad_aud_status, StatusCode::UNAUTHORIZED);
+        assert_eq!(bad_aud_body["error"], "InvalidToken");
+    }
+
     let (member_status, member_body) = call_check_access(
         &active_space,
         &fixture.recipient_did,
