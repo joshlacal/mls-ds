@@ -16,7 +16,9 @@ use super::params::{
     admit_procedure, admit_procedure_allowing_pending, begin_write, begin_write_allowing_pending,
 };
 use super::respond;
-use crate::federation::receipt::{AccountDeletionActorWrite, AccountDeletionEvidence};
+use crate::federation::receipt::{
+    AccountDeletionActorWrite, AccountDeletionEvidence, DELETE_ACCOUNT_DATA_NSID,
+};
 use crate::federation::space_read_relay::{
     fetch_chat_device_key_proof, fetch_chat_device_revocation_proof,
     verify_supplied_chat_device_key_proof, verify_supplied_chat_device_revocation_proof,
@@ -144,9 +146,22 @@ fn verify_admitted_key(
         })
 }
 
+/// `blue.catbird.partridge.deleteAccountData`, the name released clients call.
 pub async fn delete_account_data(
     State(pool): Pool,
     State(rt): Runtime,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    delete_account_data_as(DELETE_ACCOUNT_DATA_NSID, pool, rt, headers, bytes).await
+}
+
+/// Delete the account's data for a request to `nsid`. The service token and the
+/// signed request must both name `nsid`, so neither carries over to the other name.
+pub(crate) async fn delete_account_data_as(
+    nsid: &'static str,
+    pool: DbPool,
+    rt: Arc<ChatRuntime>,
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Response {
@@ -155,7 +170,7 @@ pub async fn delete_account_data(
             let adm = auth::admit_account_deletion(
                 &pool,
                 rt.cutover_enabled(),
-                crate::federation::receipt::DELETE_ACCOUNT_DATA_NSID,
+                nsid,
                 &headers,
                 &bytes,
             )

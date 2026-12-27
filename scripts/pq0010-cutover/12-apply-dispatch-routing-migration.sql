@@ -5,10 +5,10 @@
 --   server/migrations/20261226000001_chat_events_dispatch_and_routing.sql
 -- and records its exact sqlx SHA-384 checksum in public._sqlx_migrations.
 --
--- ORDER: run this only AFTER 11-apply-import-invitation-quota-migration.sql has
+-- ORDER: run this only AFTER 11b-apply-account-deletion-records-migration.sql has
 -- committed and BEFORE `catbird-deploy mls-ds` of an image that contains this
 -- migration. It is deliberately not part of the runner, for the same reason as
--- steps 05..11: 04-assert-pq0010-post-cutover.sql pins exactly 159 migrations.
+-- steps 05..11b: 04-assert-pq0010-post-cutover.sql pins exactly 159 migrations.
 --
 -- SAFETY DEFAULT: Defaults to pq0010_commit=0 (READ ONLY preflight
 -- check + ROLLBACK; never acquires DDL locks on live production). Invoke via psql -f:
@@ -39,7 +39,7 @@ SELECT set_config('pq0010.expected_db', :'expected_db', true);
 DO $dispatch_routing_mig_pre$
 DECLARE
   v_expected_db TEXT := current_setting('pq0010.expected_db');
-  v_prev_sha384 CONSTANT TEXT := 'a512e32e58d75c467cbbcf1d2e87db18fc3ffe7e341d38ee4fe7ab16f14f9c24a20e04056fcf98b131a3b8bc7dcab9c2';
+  v_prev_sha384 CONSTANT TEXT := '218375d326eac1fb2b356a53af80b6037cce607bbfec67e2250b7ae92b05010ca758ad7fe344415905bf867c80e7704e';
   v_dispatch_mig_sha384 CONSTANT TEXT := '542e140c7e9a8b277cfb34864645ef7093fd3221bd93906b76ccb4e9fa834c88f8f69f933db3f93013fb7c2cc26c6a1c';
   v_dirty_count BIGINT;
   v_mig_count BIGINT;
@@ -64,14 +64,14 @@ BEGIN
   ASSERT v_dirty_count = 0,
     format('public._sqlx_migrations contains %s dirty/failed row(s)', v_dirty_count);
 
-  -- Step 11 must already be committed with the verified checksum.
+  -- Step 11b must already be committed with the verified checksum.
   SELECT checksum INTO v_checksum
     FROM public._sqlx_migrations
-   WHERE version = 20261224000001;
+   WHERE version = 20261225000001;
   ASSERT v_checksum IS NOT NULL,
-    'Migration 20261224000001 is not recorded; run 11-apply-import-invitation-quota-migration.sql before this step';
+    'Migration 20261225000001 is not recorded; run 11b-apply-account-deletion-records-migration.sql before this step';
   ASSERT v_checksum = decode(v_prev_sha384, 'hex'),
-    'Recorded checksum for 20261224000001 does not match expected sqlx SHA-384';
+    'Recorded checksum for 20261225000001 does not match expected sqlx SHA-384';
 
   SELECT count(*), max(version)
     INTO v_mig_count, v_max_version
@@ -83,19 +83,19 @@ BEGIN
      AND table_name = 'events'
      AND column_name IN ('conversation_id', 'welcome_id');
 
-  IF v_mig_count = 170 AND v_max_version = 20261226000001 THEN
+  IF v_mig_count = 171 AND v_max_version = 20261226000001 THEN
     SELECT checksum INTO STRICT v_checksum
       FROM public._sqlx_migrations
      WHERE version = 20261226000001;
     ASSERT v_checksum = decode(v_dispatch_mig_sha384, 'hex'),
       format('Existing migration 20261226000001 checksum mismatch: got %s, expected %s',
              encode(v_checksum, 'hex'), v_dispatch_mig_sha384);
-  ELSIF v_mig_count = 169 AND v_max_version = 20261224000001 THEN
+  ELSIF v_mig_count = 170 AND v_max_version = 20261225000001 THEN
     ASSERT NOT v_has_cols,
       'chat.events routing columns are already present although migration 20261226000001 is not recorded';
   ELSE
     RAISE EXCEPTION
-      'Unexpected _sqlx_migrations state before the dispatch routing migration: count=%, max_version=% (expected 169/20261224000001 or 170/20261226000001)',
+      'Unexpected _sqlx_migrations state before the dispatch routing migration: count=%, max_version=% (expected 170/20261225000001 or 171/20261226000001)',
       v_mig_count, v_max_version;
   END IF;
 END
@@ -141,8 +141,8 @@ BEGIN
     INTO v_mig_count, v_max_version
     FROM public._sqlx_migrations
    WHERE success = TRUE;
-  ASSERT v_mig_count = 170 AND v_max_version = 20261226000001,
-    format('Expected 170 successful migrations at max 20261226000001, found count=%s max=%s',
+  ASSERT v_mig_count = 171 AND v_max_version = 20261226000001,
+    format('Expected 171 successful migrations at max 20261226000001, found count=%s max=%s',
            v_mig_count, v_max_version);
 
   SELECT checksum INTO STRICT v_checksum

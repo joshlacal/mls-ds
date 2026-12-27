@@ -4,7 +4,7 @@ This directory contains local AT Protocol lexicon JSON grouped by namespace. Can
 
 | Directory | What it describes |
 | --- | --- |
-| `chat` (`blue/catbird/chat`) | The 44 authenticated client HTTP queries and procedures in `blue.catbird.chat.authFull`, public `getInviteLinkPreview`, WebSocket `subscribeEvents`, and PDS transparency/declaration records (`declaration`, `device`, `deviceRevocation`). |
+| `chat` (`blue/catbird/chat`) | The 45 authenticated client HTTP queries and procedures in `blue.catbird.chat.authFull`, public `getInviteLinkPreview`, WebSocket `subscribeEvents`, and PDS transparency/declaration records (`declaration`, `device`, `deviceRevocation`). |
 | `mlsDS` (`blue/catbird/mlsDS`) | Server-to-server federation lexicons covering group/direct-request delivery, sequencer migration, invite-link relays, and peer administration. |
 | `bskychat` (`blue/catbird/bskychat`) | Bluesky DM polling methods used by `nest`. |
 | `labyrinth` / `partridge` | Legacy local schema copies from before the Partridge (`blue.catbird.partridge.*`, `#108`) cutover and `CB-44`–`CB-48` decoupling (history backup witness chains, recovery-share custody, and fallback Space hosting live in `labyrinth-witness`, `labyrinth-recovery`, and `atproto-spacesd`). |
