@@ -909,7 +909,7 @@ mod tests {
 
     #[tokio::test]
     async fn batch_rechecks_ownership_and_expiry_after_waiting_for_claim_locks() {
-        let (pool, _db) = fresh_db::fresh_legacy_pool("fed_claim_", 3, 1).await;
+        let (pool, _db) = fresh_db::fresh_legacy_pool("fed_queue_", 3, 1).await;
         let t0 = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
         let clock = Arc::new(ManualDsClock::new(t0));
         scope_ds_clock(clock.clone(), async {
