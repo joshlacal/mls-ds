@@ -1021,7 +1021,7 @@ fn log_direct_acceptance_storage_error(stage: &'static str, error: &sqlx::Error)
             .unwrap_or("non_database"),
         constraint = database.and_then(|e| e.constraint()).unwrap_or("none"),
         message_fingerprint = database
-            .map(|e| format!("{:x}", Sha256::digest(e.message().as_bytes())))
+            .map(|e| hex::encode(Sha256::digest(e.message().as_bytes())))
             .unwrap_or_else(|| "none".into()),
         "direct request acceptance database failure"
     );

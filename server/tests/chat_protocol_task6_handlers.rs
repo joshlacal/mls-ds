@@ -21,7 +21,7 @@ use catbird_server::{
 };
 use p256::ecdsa::SigningKey;
 use serde_json::Value;
-use tower_util::ServiceExt;
+use tower::ServiceExt;
 
 const TASK6_ENDPOINTS: &[&str] = &[
     "requestReset",

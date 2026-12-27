@@ -8,6 +8,7 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'deny.toml'
       - 'server/**'
       - 'e2e-tests/**'
       - 'lexicon/**'
@@ -21,6 +22,7 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'deny.toml'
       - 'server/**'
       - 'e2e-tests/**'
       - 'lexicon/**'
@@ -168,6 +170,14 @@ jobs:
         # next to linking them, and keeps a target that CI does not run from
         # rotting unseen.
         run: cargo check --locked --all-targets --features test-support,sim
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
+        with:
+          tool: cargo-deny
+
+      - name: Check duplicate dependency bans (cargo-deny)
+        run: cargo-deny --workspace check bans
 
       - name: Log redaction lint
         working-directory: ./server

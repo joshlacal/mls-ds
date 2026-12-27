@@ -26,7 +26,7 @@ use base64::{
     Engine as _,
 };
 use chrono::{DateTime, TimeZone as _, Utc};
-use hmac::{Hmac, Mac as _};
+use hmac::{Hmac, KeyInit as _, Mac as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -3400,7 +3400,7 @@ mod tests {
     };
     use axum::{body::Body, http::Request};
     use p256::ecdsa::SigningKey;
-    use tower_util::ServiceExt;
+    use tower::ServiceExt;
 
     /// `notifyRepoUpdate.data` is a 32-byte commitment. The reference PDS sends it as
     /// unpadded base64 (43 characters); production refused it with

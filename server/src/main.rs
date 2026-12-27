@@ -1495,7 +1495,7 @@ mod tests {
         atomic::{AtomicBool, Ordering},
         Arc,
     };
-    use tower_util::ServiceExt;
+    use tower::ServiceExt;
 
     #[test]
     fn chat_or_federation_receipt_issuance_requires_signer_at_startup() {

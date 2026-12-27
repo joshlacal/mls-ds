@@ -52,15 +52,15 @@ use catbird_server::{
     },
 };
 use chrono::{DateTime, Utc};
+use p256::elliptic_curve::rand_core::OsRng;
 use p256::{
     ecdsa::SigningKey as P256SigningKey, pkcs8::EncodePrivateKey, PublicKey as P256PublicKey,
     SecretKey as P256Secret,
 };
-use rand::rngs::OsRng;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
-use tower_util::ServiceExt;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 fn p256_pem(sk: &P256SigningKey) -> String {
