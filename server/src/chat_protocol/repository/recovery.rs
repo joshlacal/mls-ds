@@ -4424,7 +4424,9 @@ impl RecoveryRequestAuthority {
             relationship_authority,
         )
         .await?
-        .ok_or(RecoveryRepositoryError::RelationshipUnavailable)?;
+        .ok_or(RecoveryRepositoryError::Relationship(
+            RelationshipRepositoryError::StaleOrMissingProjection,
+        ))?;
         Ok(RecoveryRequestPlanInput {
             context: self.context,
             request: self.request,
@@ -4561,7 +4563,9 @@ impl RecoveryFulfillmentAuthority {
             relationship_authority,
         )
         .await?
-        .ok_or(RecoveryRepositoryError::RelationshipUnavailable)?;
+        .ok_or(RecoveryRepositoryError::Relationship(
+            RelationshipRepositoryError::StaleOrMissingProjection,
+        ))?;
         Ok(RecoveryFulfillmentPlanInput {
             context: self.context,
             request: self.request,

@@ -471,7 +471,9 @@ async fn execute_first_creation<T: PublicTransport>(
         let (relationship, decision) =
             load_fallback_relationship_projection(transaction, fallback, relationship_authority)
                 .await?
-                .ok_or(CreationFacadeError::InvalidCanonicalMaterial)?;
+                .ok_or(CreationFacadeError::Relationship(
+                    RelationshipRepositoryError::StaleOrMissingProjection,
+                ))?;
         hydration.plan_creation(
             entry,
             &registration,

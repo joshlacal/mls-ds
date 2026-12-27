@@ -812,6 +812,24 @@ pub(crate) async fn publish_direct_request_keys(
     ))
 }
 
+pub(crate) async fn preflight_recipient_chat_authority<
+    T: crate::chat_protocol::relationship_policy::PublicTransport,
+>(
+    policy: &crate::chat_protocol::relationship_policy::RelationshipAuthority<T>,
+    recipient_did: &str,
+) -> Option<DirectRequestStoreError> {
+    match policy.recipient_chat_authority(recipient_did).await {
+        Ok(Some(authority)) => crate::chat_protocol::validation::BareDid::parse(&authority)
+            .err()
+            .map(|_| DirectRequestStoreError::PolicyDenied),
+        Ok(None) => None,
+        Err(error) if crate::chat_protocol::relationship_policy::source_unavailable(error) => {
+            Some(DirectRequestStoreError::Unavailable)
+        }
+        Err(_) => Some(DirectRequestStoreError::PolicyDenied),
+    }
+}
+
 pub(crate) async fn prepare_direct_request<
     T: crate::chat_protocol::relationship_policy::PublicTransport,
 >(
@@ -971,17 +989,6 @@ pub(crate) async fn prepare_direct_request_with_pair_routing<
     // signed, replayable terminal receipt.
     if let Some(refusal) = authority_refusal {
         return Err(refusal);
-    }
-    match policy.recipient_chat_authority(&i.recipient_did).await {
-        Ok(Some(authority)) => {
-            crate::chat_protocol::validation::BareDid::parse(&authority)
-                .map_err(|_| DirectRequestStoreError::PolicyDenied)?;
-        }
-        Ok(None) => {}
-        Err(error) if crate::chat_protocol::relationship_policy::source_unavailable(error) => {
-            return Err(DirectRequestStoreError::Unavailable)
-        }
-        Err(_) => return Err(DirectRequestStoreError::PolicyDenied),
     }
     let now = request_database_instant(tx).await?;
     signed_admission::require_fresh_at(&actor, now)?;
@@ -1235,7 +1242,7 @@ fn policy_failure(
 ) -> DirectRequestStoreError {
     use super::relationship::RelationshipRepositoryError as R;
     match error {
-        R::Unavailable => DirectRequestStoreError::Unavailable,
+        R::Unavailable | R::StaleOrMissingProjection => DirectRequestStoreError::Unavailable,
         R::Database(error) => DirectRequestStoreError::Database(error),
         R::InvalidProjection | R::InvalidAuthorityConfiguration(_) => {
             DirectRequestStoreError::PolicyDenied

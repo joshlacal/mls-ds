@@ -736,48 +736,88 @@ async fn handle_inner(
         .await
         .map_err(|_| ChatFailure::storage(endpoint))?;
 
-        let mut tx = pool
-            .begin()
+        let mut accepted_bytes = None;
+        for attempt in 0..2 {
+            crate::chat_protocol::repository::relationship::prefetch_block_projection(
+                pool,
+                crate::chat_protocol::relationship_policy::ProjectionOperationScope::DirectRequestAcceptance,
+                &[creator.clone(), principal.did().to_owned()],
+                runtime.relationship_authority().as_ref(),
+            )
             .await
-            .map_err(|_| ChatFailure::storage(endpoint))?;
-        let bytes = acceptance::accept_direct_request(
-            &mut tx,
-            &principal,
-            envelope.request.get().as_bytes(),
-            signer,
-            runtime.i13_receipt_signer(),
-            runtime.relationship_authority().as_ref(),
-            now,
-        )
-        .await
-        .map_err(|error| {
-            use acceptance::DirectAcceptanceError as E;
-            use ChatProtocolErrorCode as C;
-            match error {
-                E::Retention(crate::chat_protocol::repository::direct_request_retention::RetentionError::Database(_)) => ChatFailure::storage(endpoint),
-                E::Retention(_) => ChatFailure::protocol_with_retry(endpoint,C::CapacityUnavailable,Some(30)),
-                E::Database(error) => {
-                    log_direct_acceptance_storage_error("execution", &error);
-                    ChatFailure::storage(endpoint)
-                },
-                E::InvalidSignature => ChatFailure::protocol(endpoint, C::InvalidSignature),
-                E::InvalidRequest => ChatFailure::protocol(endpoint, C::InvalidRequest),
-                E::NotPending | E::Expired => {
-                    ChatFailure::protocol(endpoint, C::InvitationNotPending)
+            .map_err(|error| {
+                use crate::chat_protocol::repository::relationship::RelationshipRepositoryError as R;
+                match error {
+                    R::Database(_) => ChatFailure::storage(endpoint),
+                    R::Unavailable | R::StaleOrMissingProjection => ChatFailure::unavailable(endpoint),
+                    R::InvalidAuthorityConfiguration(_) => ChatFailure::protocol(
+                        endpoint,
+                        ChatProtocolErrorCode::RelationshipPolicyUnavailable,
+                    ),
+                    R::InvalidProjection => ChatFailure::invariant(endpoint),
                 }
-                E::StaleCoordinates => ChatFailure::protocol(endpoint, C::StaleCoordinates),
-                E::Blocked => ChatFailure::protocol(endpoint, C::BlockedRelationship),
-                E::PolicySourceUnavailable => ChatFailure::unavailable(endpoint),
-                E::PolicyUnavailable => {
-                    ChatFailure::protocol(endpoint, C::RelationshipPolicyUnavailable)
+            })?;
+
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|_| ChatFailure::storage(endpoint))?;
+            match acceptance::accept_direct_request(
+                &mut tx,
+                &principal,
+                envelope.request.get().as_bytes(),
+                signer,
+                runtime.i13_receipt_signer(),
+                runtime.relationship_authority().as_ref(),
+                now,
+            )
+            .await
+            {
+                Ok(bytes) => {
+                    tx.commit().await.map_err(|error| {
+                        log_direct_acceptance_storage_error("commit", &error);
+                        ChatFailure::storage(endpoint)
+                    })?;
+                    accepted_bytes = Some(bytes);
+                    break;
                 }
-                E::Invariant => ChatFailure::invariant(endpoint),
+                Err(acceptance::DirectAcceptanceError::PolicySourceUnavailable) if attempt == 0 => {
+                    drop(tx);
+                    continue;
+                }
+                Err(error) => {
+                    use acceptance::DirectAcceptanceError as E;
+                    use ChatProtocolErrorCode as C;
+                    return Err(match error {
+                        E::Retention(
+                            crate::chat_protocol::repository::direct_request_retention::RetentionError::Database(_),
+                        ) => ChatFailure::storage(endpoint),
+                        E::Retention(_) => ChatFailure::protocol_with_retry(
+                            endpoint,
+                            C::CapacityUnavailable,
+                            Some(30),
+                        ),
+                        E::Database(error) => {
+                            log_direct_acceptance_storage_error("execution", &error);
+                            ChatFailure::storage(endpoint)
+                        }
+                        E::InvalidSignature => ChatFailure::protocol(endpoint, C::InvalidSignature),
+                        E::InvalidRequest => ChatFailure::protocol(endpoint, C::InvalidRequest),
+                        E::NotPending | E::Expired => {
+                            ChatFailure::protocol(endpoint, C::InvitationNotPending)
+                        }
+                        E::StaleCoordinates => ChatFailure::protocol(endpoint, C::StaleCoordinates),
+                        E::Blocked => ChatFailure::protocol(endpoint, C::BlockedRelationship),
+                        E::PolicySourceUnavailable => ChatFailure::unavailable(endpoint),
+                        E::PolicyUnavailable => {
+                            ChatFailure::protocol(endpoint, C::RelationshipPolicyUnavailable)
+                        }
+                        E::Invariant => ChatFailure::invariant(endpoint),
+                    });
+                }
             }
-        })?;
-        tx.commit().await.map_err(|error| {
-            log_direct_acceptance_storage_error("commit", &error);
-            ChatFailure::storage(endpoint)
-        })?;
+        }
+        let bytes = accepted_bytes.ok_or_else(|| ChatFailure::unavailable(endpoint))?;
         if !coord.is_sender_home {
             let sender_home = coord
                 .sender_home
@@ -844,12 +884,12 @@ async fn handle_inner(
             .map_err(|_| ChatFailure::invariant(endpoint))?,
         ));
     }
-    let admission =
-        context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?;
+    let mut admission =
+        Some(context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?);
     if let Some(output) = crate::federation::group_relay::try_relay_home_group_operation(
         pool,
-        admission.subject(),
-        admission.device_id(),
+        admission.as_ref().expect("initial admission").subject(),
+        admission.as_ref().expect("initial admission").device_id(),
         endpoint.nsid(),
         body,
     )
@@ -860,13 +900,35 @@ async fn handle_inner(
             serde_json::to_vec(&output).map_err(|_| ChatFailure::invariant(endpoint))?,
         ));
     }
-    execute_admitted(
-        pool,
-        admission,
-        runtime.relationship_authority().as_ref(),
-        runtime.i13_receipt_signer(),
-    )
-    .await
+    for attempt in 0..2 {
+        let current_admission = match admission.take() {
+            Some(admitted) => admitted,
+            None => {
+                context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?
+            }
+        };
+        match execute_admitted_with_retry_signal(
+            pool,
+            current_admission,
+            runtime.relationship_authority().as_ref(),
+            runtime.i13_receipt_signer(),
+        )
+        .await
+        {
+            Ok(response) => return Ok(response),
+            Err(AcceptExecError::StaleProjection) if attempt == 0 => continue,
+            Err(AcceptExecError::StaleProjection) => {
+                return Err(ChatFailure::unavailable(endpoint))
+            }
+            Err(AcceptExecError::Failure(failure)) => return Err(failure),
+        }
+    }
+    Err(ChatFailure::unavailable(endpoint))
+}
+
+enum AcceptExecError {
+    StaleProjection,
+    Failure(ChatFailure),
 }
 
 pub(crate) async fn execute_admitted<
@@ -877,40 +939,86 @@ pub(crate) async fn execute_admitted<
     relationship_authority: &crate::chat_protocol::relationship_policy::RelationshipAuthority<T>,
     i13_signer: Option<&crate::federation::receipt::I13ReceiptSigner>,
 ) -> Result<Response, ChatFailure> {
+    match execute_admitted_with_retry_signal(pool, admission, relationship_authority, i13_signer)
+        .await
+    {
+        Ok(response) => Ok(response),
+        Err(AcceptExecError::StaleProjection) => {
+            Err(ChatFailure::unavailable(ChatEndpoint::AcceptConversation))
+        }
+        Err(AcceptExecError::Failure(failure)) => Err(failure),
+    }
+}
+
+async fn execute_admitted_with_retry_signal<
+    T: crate::chat_protocol::relationship_policy::PublicTransport,
+>(
+    pool: &DbPool,
+    admission: crate::chat_protocol::repository::auth::SignedOperationAdmission,
+    relationship_authority: &crate::chat_protocol::relationship_policy::RelationshipAuthority<T>,
+    i13_signer: Option<&crate::federation::receipt::I13ReceiptSigner>,
+) -> Result<Response, AcceptExecError> {
     let endpoint = ChatEndpoint::AcceptConversation;
+    if let Ok(conversation_id) = admission.conversation_id() {
+        crate::chat_protocol::repository::relationship::prefetch_conversation_acceptance_projection(
+            pool,
+            conversation_id,
+            admission.subject(),
+            relationship_authority,
+        )
+        .await
+        .map_err(|error| {
+            AcceptExecError::Failure(acceptance_failure(
+                endpoint,
+                AcceptanceFacadeError::Relationship(error),
+            ))
+        })?;
+    }
     let mut transaction = pool
         .begin()
         .await
-        .map_err(|_| ChatFailure::storage(endpoint))?;
+        .map_err(|_| AcceptExecError::Failure(ChatFailure::storage(endpoint)))?;
     let prepared = crate::chat_protocol::repository::prelude::prepare_signed_operation(
         &mut transaction,
         admission,
     )
     .await
-    .map_err(|error| context::operation_prelude_failure(endpoint, error))?;
-    let outcome = acceptance::execute_prepared_acceptance(
+    .map_err(|error| {
+        AcceptExecError::Failure(context::operation_prelude_failure(endpoint, error))
+    })?;
+    let outcome = match acceptance::execute_prepared_acceptance(
         &mut transaction,
         prepared,
         relationship_authority,
         i13_signer,
     )
     .await
-    .map_err(|error| acceptance_failure(endpoint, error))?;
+    {
+        Ok(outcome) => outcome,
+        Err(AcceptanceFacadeError::Relationship(
+            crate::chat_protocol::repository::relationship::RelationshipRepositoryError::StaleOrMissingProjection,
+        )) => {
+            drop(transaction);
+            return Err(AcceptExecError::StaleProjection);
+        }
+        Err(error) => return Err(AcceptExecError::Failure(acceptance_failure(endpoint, error))),
+    };
     let response = context::canonical_json_response(
         endpoint,
         outcome.status(),
         outcome.response_bytes().to_vec(),
-    )?;
+    )
+    .map_err(AcceptExecError::Failure)?;
     let value = serde_json::from_slice(outcome.response_bytes())
-        .map_err(|_| ChatFailure::invariant(endpoint))?;
+        .map_err(|_| AcceptExecError::Failure(ChatFailure::invariant(endpoint)))?;
     let fanout =
         crate::federation::group_fanout::prepare_group_entry_fanout(&mut transaction, &value)
             .await
-            .map_err(|_| ChatFailure::storage(endpoint))?;
+            .map_err(|_| AcceptExecError::Failure(ChatFailure::storage(endpoint)))?;
     transaction
         .commit()
         .await
-        .map_err(|_| ChatFailure::storage(endpoint))?;
+        .map_err(|_| AcceptExecError::Failure(ChatFailure::storage(endpoint)))?;
     // Committed with its queued fan-out; the queue retries a failed send.
     if let Some(fanout) = fanout {
         let _ = fanout.deliver(pool, None).await;
@@ -953,7 +1061,7 @@ fn acceptance_failure(endpoint: ChatEndpoint, error: AcceptanceFacadeError) -> C
             match error {
                 R::Database(_) => ChatFailure::storage(endpoint),
                 // A relationship source that could not answer now decided nothing.
-                R::Unavailable => ChatFailure::unavailable(endpoint),
+                R::Unavailable | R::StaleOrMissingProjection => ChatFailure::unavailable(endpoint),
                 R::InvalidProjection | R::InvalidAuthorityConfiguration(_) => {
                     ChatFailure::invariant(endpoint)
                 }

@@ -25,6 +25,7 @@ use crate::chat_protocol::repository::core::{
 use crate::chat_protocol::repository::relationship::{
     allocate_projection_revision, load_fallback_relationship_projection,
     load_fallback_traffic_projection, persist_relationship_projection, persist_traffic_projection,
+    prefetch_fresh_block_projection, prefetch_relationship_projection, prefetch_traffic_projection,
     seal_acceptance_fallback_scope, seal_direct_creation_fallback_scope,
     seal_group_creation_fallback_scope, seal_pending_add_fallback_scope,
     seal_recovery_fallback_scope, seal_traffic_fallback_scope, verify_direct_request_wake_policy,
@@ -1053,21 +1054,14 @@ async fn traffic_fallback_hydrates_exact_scope_and_freshness_after_restart() {
 
     let (wrong_witness, wrong_scope) =
         lock_traffic_scope(&mut load_transaction, &wrong_members).await;
-    let (wrong_recollected, wrong_decision) =
+    assert!(
         load_fallback_traffic_projection(&mut load_transaction, wrong_witness, &authority)
             .await
             .unwrap()
-            .expect("missing traffic snapshot is recollected");
-    assert_ne!(wrong_scope, scope);
-    assert_eq!(wrong_recollected.scope(), &wrong_scope);
-    assert_eq!(
-        relationship_policy::consume_traffic_projection(
-            &wrong_recollected,
-            &authority,
-            &wrong_decision,
-        ),
-        Ok(())
+            .is_none(),
+        "missing traffic snapshot must return Ok(None) inside a locked transaction"
     );
+    assert_ne!(wrong_scope, scope);
 
     // Freshness is enforced from the loader's own post-lock observation clock
     // (`observed_at - completed_at > 60s`); the loader no longer accepts an
@@ -1078,20 +1072,12 @@ async fn traffic_fallback_hydrates_exact_scope_and_freshness_after_restart() {
     let (backdated_witness, backdated_lock_scope) =
         lock_traffic_scope(&mut load_transaction, &backdated_scope.members).await;
     assert_eq!(backdated_lock_scope, backdated_scope);
-    let (refreshed, refreshed_decision) =
+    assert!(
         load_fallback_traffic_projection(&mut load_transaction, backdated_witness, &authority)
             .await
             .unwrap()
-            .expect("stale traffic snapshot is recollected");
-    assert_eq!(refreshed.scope(), &backdated_scope);
-    assert_ne!(refreshed.projection_id(), backdated_live.projection_id());
-    assert_eq!(
-        relationship_policy::consume_traffic_projection(
-            &refreshed,
-            &authority,
-            &refreshed_decision,
-        ),
-        Ok(())
+            .is_none(),
+        "stale traffic snapshot must return Ok(None) inside a locked transaction"
     );
 
     let (future_witness, future_lock_scope) =
@@ -1120,6 +1106,54 @@ async fn traffic_fallback_hydrates_exact_scope_and_freshness_after_restart() {
         Ok(())
     );
     load_transaction.commit().await.unwrap();
+
+    // Prefetching the missing and stale scopes outside any write transaction
+    // refreshes the durable cache so subsequent locked loads succeed.
+    prefetch_traffic_projection(&restarted, &wrong_members[0], &wrong_members, &authority)
+        .await
+        .unwrap();
+    prefetch_traffic_projection(
+        &restarted,
+        &backdated_scope.actor,
+        &backdated_scope.members,
+        &authority,
+    )
+    .await
+    .unwrap();
+    let mut refreshed_tx = restarted.begin().await.unwrap();
+    let (wrong_witness, _) = lock_traffic_scope(&mut refreshed_tx, &wrong_members).await;
+    let (wrong_recollected, wrong_decision) =
+        load_fallback_traffic_projection(&mut refreshed_tx, wrong_witness, &authority)
+            .await
+            .unwrap()
+            .expect("prefetched traffic snapshot loads from cache");
+    assert_eq!(wrong_recollected.scope(), &wrong_scope);
+    assert_eq!(
+        relationship_policy::consume_traffic_projection(
+            &wrong_recollected,
+            &authority,
+            &wrong_decision,
+        ),
+        Ok(())
+    );
+    let (backdated_witness, _) =
+        lock_traffic_scope(&mut refreshed_tx, &backdated_scope.members).await;
+    let (refreshed, refreshed_decision) =
+        load_fallback_traffic_projection(&mut refreshed_tx, backdated_witness, &authority)
+            .await
+            .unwrap()
+            .expect("prefetched replacement for stale traffic snapshot loads from cache");
+    assert_eq!(refreshed.scope(), &backdated_scope);
+    assert_ne!(refreshed.projection_id(), backdated_live.projection_id());
+    assert_eq!(
+        relationship_policy::consume_traffic_projection(
+            &refreshed,
+            &authority,
+            &refreshed_decision,
+        ),
+        Ok(())
+    );
+    refreshed_tx.commit().await.unwrap();
 }
 
 #[tokio::test]
@@ -1130,12 +1164,27 @@ async fn missing_traffic_fallback_recollection_preserves_block_denial() {
     persist_principal_read_set(&pool, &members).await;
     let authority = blocked_authority();
     let mut transaction = pool.begin().await.unwrap();
+    let (witness, _expected_scope) = lock_traffic_scope(&mut transaction, &members).await;
+    assert!(
+        load_fallback_traffic_projection(&mut transaction, witness, &authority)
+            .await
+            .unwrap()
+            .is_none(),
+        "cold cache returns Ok(None) inside a transaction"
+    );
+    transaction.rollback().await.unwrap();
+
+    prefetch_traffic_projection(&pool, &members[0], &members, &authority)
+        .await
+        .unwrap();
+
+    let mut transaction = pool.begin().await.unwrap();
     let (witness, expected_scope) = lock_traffic_scope(&mut transaction, &members).await;
     let (projection, decision) =
         load_fallback_traffic_projection(&mut transaction, witness, &authority)
             .await
             .unwrap()
-            .expect("missing blocked traffic scope is recollected");
+            .expect("prefetched blocked traffic scope loads from cache");
     assert_eq!(projection.scope(), &expected_scope);
     assert_eq!(
         relationship_policy::consume_traffic_projection(&projection, &authority, &decision,),
@@ -1446,7 +1495,8 @@ async fn live_collection_failures_convert_to_typed_repository_errors() {
 }
 
 /// Every repository caller that collects live relationship evidence answers a
-/// source outage as `Unavailable` and a malformed answer as unusable evidence.
+/// source outage as `Unavailable` and a malformed answer as unusable evidence,
+/// while locked in-transaction loaders/verifiers remain strictly cache-only.
 #[tokio::test]
 async fn repository_callers_answer_a_live_source_outage_as_unavailable() {
     let db = crate::common::fresh_db::fresh_fully_migrated_db("clean_slate_").await;
@@ -1455,57 +1505,100 @@ async fn repository_callers_answer_a_live_source_outage_as_unavailable() {
     persist_principal_read_set(&pool, &members).await;
     let fault = SimSourceFault::default();
     let authority = ProductionRelationshipAuthority::sim_fault(fault.clone()).unwrap();
+    let creation_scope = ProjectionScope::Admission(AdmissionRequest {
+        inviter: members[0].clone(),
+        pending_recipients: members[1..].to_vec(),
+        roster: members.clone(),
+        operation: AdmissionOperation::Group,
+    });
+    let recovery_scope = ProjectionScope::BlockOnly(
+        relationship_policy::plan_block_only_graph(&members)
+            .unwrap()
+            .scope,
+    );
     for (answer, unavailable, how) in live_source_answers() {
         *fault.lock().unwrap() = Some(answer);
+        let error = prefetch_relationship_projection(
+            &pool,
+            ProjectionOperationScope::Creation,
+            creation_scope.clone(),
+            &authority,
+        )
+        .await
+        .err();
+        assert_classified(error, unavailable, &format!("admission prefetch, {how}"));
+        let error = prefetch_relationship_projection(
+            &pool,
+            ProjectionOperationScope::RecoveryReservation,
+            recovery_scope.clone(),
+            &authority,
+        )
+        .await
+        .err();
+        assert_classified(error, unavailable, &format!("block-only prefetch, {how}"));
+        let error = prefetch_traffic_projection(&pool, &members[0], &members, &authority)
+            .await
+            .err();
+        assert_classified(error, unavailable, &format!("traffic prefetch, {how}"));
+        let error = prefetch_fresh_block_projection(
+            &pool,
+            ProjectionOperationScope::DirectRequestPushEligibility,
+            &members[..2],
+            &authority,
+        )
+        .await
+        .err();
+        assert_classified(error, unavailable, &format!("wake policy prefetch, {how}"));
+        let error = prefetch_traffic_projection(&pool, &members[0], &members[..2], &authority)
+            .await
+            .err();
+        assert_classified(
+            error,
+            unavailable,
+            &format!("federated send prefetch, {how}"),
+        );
+
+        // Locked in-transaction loaders and verifiers must never invoke the
+        // faulty live source; they report a cold cache cleanly.
         let mut tx = pool.begin().await.unwrap();
         let (creation, _) = lock_creation_scope(&mut tx, &members).await;
-        let error = load_fallback_relationship_projection(&mut tx, creation, &authority)
-            .await
-            .err();
-        assert_classified(error, unavailable, &format!("admission loader, {how}"));
-        let (transaction_id, locked, read_set_digest) =
-            lock_principal_read_set(&mut tx, &members, b"recovery").await;
-        let recovery = LockedRelationshipFallbackScope::from_locked_read_set_for_test(
-            transaction_id,
-            ProjectionOperationScope::RecoveryReservation,
-            ProjectionScope::BlockOnly(
-                relationship_policy::plan_block_only_graph(&locked)
-                    .unwrap()
-                    .scope,
-            ),
-            read_set_digest,
+        assert!(
+            load_fallback_relationship_projection(&mut tx, creation, &authority)
+                .await
+                .unwrap()
+                .is_none()
         );
-        let error = load_fallback_relationship_projection(&mut tx, recovery, &authority)
-            .await
-            .err();
-        assert_classified(error, unavailable, &format!("block-only loader, {how}"));
         let (traffic, _) = lock_traffic_scope(&mut tx, &members).await;
-        let error = load_fallback_traffic_projection(&mut tx, traffic, &authority)
-            .await
-            .err();
-        assert_classified(error, unavailable, &format!("traffic loader, {how}"));
-        let error = verify_direct_request_wake_policy(
-            &mut tx,
-            &members[0],
-            &members[1],
-            [0x11; 32],
-            [0x22; 32],
-            &authority,
-        )
-        .await
-        .err();
-        assert_classified(error, unavailable, &format!("wake policy, {how}"));
-        let error = verify_federated_send_policy(
-            &mut tx,
-            &members[0],
-            &members[1],
-            [0x33; 32],
-            [0x44; 32],
-            &authority,
-        )
-        .await
-        .err();
-        assert_classified(error, unavailable, &format!("federated send, {how}"));
+        assert!(
+            load_fallback_traffic_projection(&mut tx, traffic, &authority)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            verify_direct_request_wake_policy(
+                &mut tx,
+                &members[0],
+                &members[1],
+                [0x11; 32],
+                [0x22; 32],
+                &authority,
+            )
+            .await,
+            Err(RelationshipRepositoryError::StaleOrMissingProjection)
+        ));
+        assert!(matches!(
+            verify_federated_send_policy(
+                &mut tx,
+                &members[0],
+                &members[1],
+                [0x33; 32],
+                [0x44; 32],
+                &authority,
+            )
+            .await,
+            Err(RelationshipRepositoryError::StaleOrMissingProjection)
+        ));
         tx.rollback().await.unwrap();
     }
 }
@@ -1517,6 +1610,18 @@ async fn policy_verifiers_keep_allow_block_and_store_failure_distinct() {
     let db = crate::common::fresh_db::fresh_fully_migrated_db("clean_slate_").await;
     let pool = db.connect(2).await;
     let members = roster(2);
+    let blocked_members = vec![did(2), did(3)];
+    let allow_auth = authority();
+    let block_auth = blocked_authority();
+
+    prefetch_fresh_block_projection(
+        &pool,
+        ProjectionOperationScope::DirectRequestPushEligibility,
+        &members,
+        &allow_auth,
+    )
+    .await
+    .unwrap();
     let mut tx = pool.begin().await.unwrap();
     let allowed = verify_direct_request_wake_policy(
         &mut tx,
@@ -1524,11 +1629,20 @@ async fn policy_verifiers_keep_allow_block_and_store_failure_distinct() {
         &members[1],
         [0x11; 32],
         [0x22; 32],
-        &authority(),
+        &allow_auth,
     )
     .await;
     assert!(matches!(allowed, Ok(true)), "wake: {allowed:?}");
     tx.rollback().await.unwrap();
+
+    prefetch_fresh_block_projection(
+        &pool,
+        ProjectionOperationScope::DirectRequestPushEligibility,
+        &members,
+        &block_auth,
+    )
+    .await
+    .unwrap();
     let mut tx = pool.begin().await.unwrap();
     let blocked = verify_direct_request_wake_policy(
         &mut tx,
@@ -1536,12 +1650,15 @@ async fn policy_verifiers_keep_allow_block_and_store_failure_distinct() {
         &members[1],
         [0x11; 32],
         [0x22; 32],
-        &blocked_authority(),
+        &block_auth,
     )
     .await;
     assert!(matches!(blocked, Ok(false)), "wake: {blocked:?}");
     tx.rollback().await.unwrap();
 
+    prefetch_traffic_projection(&pool, &members[0], &members, &allow_auth)
+        .await
+        .unwrap();
     let mut tx = pool.begin().await.unwrap();
     let allowed = verify_federated_send_policy(
         &mut tx,
@@ -1549,17 +1666,23 @@ async fn policy_verifiers_keep_allow_block_and_store_failure_distinct() {
         &members[1],
         [0x33; 32],
         [0x44; 32],
-        &authority(),
+        &allow_auth,
     )
     .await;
     assert!(matches!(allowed, Ok(true)), "federated send: {allowed:?}");
+    tx.rollback().await.unwrap();
+
+    prefetch_traffic_projection(&pool, &blocked_members[0], &blocked_members, &block_auth)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
     let blocked = verify_federated_send_policy(
         &mut tx,
-        &members[0],
-        &members[1],
+        &blocked_members[0],
+        &blocked_members[1],
         [0x33; 32],
         [0x44; 32],
-        &blocked_authority(),
+        &block_auth,
     )
     .await;
     assert!(matches!(blocked, Ok(false)), "federated send: {blocked:?}");
@@ -1576,7 +1699,7 @@ async fn policy_verifiers_keep_allow_block_and_store_failure_distinct() {
         &members[1],
         [0x33; 32],
         [0x44; 32],
-        &authority(),
+        &allow_auth,
     )
     .await;
     assert!(
@@ -1584,4 +1707,433 @@ async fn policy_verifiers_keep_allow_block_and_store_failure_distinct() {
         "federated send: {failed:?}"
     );
     tx.rollback().await.unwrap();
+}
+
+/// Static source audit verifying that no function holding a PostgreSQL
+/// `Transaction` in `relationship.rs` or `direct_request_preparation.rs`
+/// invokes any outbound HTTPS collection or `FOR UPDATE` on projection cache
+/// snapshot rows.
+#[test]
+fn no_transactional_function_in_relationship_repository_performs_live_http_collection() {
+    let relationship_source = include_str!("../relationship.rs");
+    let direct_prep_source = include_str!("../direct_request_preparation.rs");
+
+    // Verify lock_fallback_snapshot and lock_projection_children use FOR SHARE.
+    let lock_snapshot_body = relationship_source
+        .split_once("async fn lock_fallback_snapshot")
+        .expect("lock_fallback_snapshot exists")
+        .1
+        .split_once("async fn lock_projection_children")
+        .expect("lock_projection_children follows lock_fallback_snapshot")
+        .0;
+    assert!(lock_snapshot_body.contains("FOR SHARE"));
+    assert!(!lock_snapshot_body.contains("FOR UPDATE"));
+
+    let lock_children_body = relationship_source
+        .split_once("async fn lock_projection_children")
+        .expect("lock_projection_children exists")
+        .1
+        .split_once("fn relationship_values")
+        .expect("relationship_values follows lock_projection_children")
+        .0;
+    assert!(lock_children_body.contains("FOR SHARE"));
+    assert!(!lock_children_body.contains("FOR UPDATE"));
+
+    // Split relationship.rs by top-level `fn` declarations and assert no
+    // function accepting `&mut Transaction<` calls any `collect_*_projection(`
+    // or `PublicTransport::get`.
+    let forbidden_calls = [
+        "collect_admission_projection(",
+        "collect_block_projection(",
+        "collect_traffic_projection(",
+        "PublicTransport::get",
+    ];
+    let lines: Vec<&str> = relationship_source.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim_start();
+        if trimmed.starts_with("pub(crate) async fn ")
+            || trimmed.starts_with("pub async fn ")
+            || trimmed.starts_with("async fn ")
+        {
+            let start = i;
+            let mut sig = String::new();
+            let mut j = i;
+            while j < lines.len() {
+                sig.push_str(lines[j]);
+                sig.push('\n');
+                if lines[j].contains('{') {
+                    break;
+                }
+                j += 1;
+            }
+            let mut end = j + 1;
+            while end < lines.len() {
+                let next = lines[end];
+                if next.starts_with('}') {
+                    end += 1;
+                    break;
+                }
+                end += 1;
+            }
+            if sig.contains("&mut Transaction<") {
+                let body = lines[start..end].join("\n");
+                for forbidden in forbidden_calls {
+                    assert!(
+                        !body.contains(forbidden),
+                        "transactional function at line {} must not call {forbidden}:\n{sig}",
+                        start + 1
+                    );
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+
+    // Verify prepare_direct_request_with_pair_routing no longer performs live
+    // recipient_chat_authority HTTPS resolution inside its PostgreSQL transaction.
+    let prepare_fn = direct_prep_source
+        .split_once("pub(crate) async fn prepare_direct_request_with_pair_routing")
+        .expect("prepare_direct_request_with_pair_routing exists")
+        .1
+        .split_once("async fn load_acceptance_replay")
+        .expect("load_acceptance_replay follows")
+        .0;
+    assert!(
+        !prepare_fn.contains(".recipient_chat_authority("),
+        "prepare_direct_request_with_pair_routing must not call recipient_chat_authority inside its DB transaction"
+    );
+}
+
+#[derive(Clone)]
+struct CountingDelayedPublicTransport {
+    delay: Duration,
+    calls: Arc<AtomicUsize>,
+    started: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl CountingDelayedPublicTransport {
+    fn new(delay: Duration) -> (Self, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                delay,
+                calls: Arc::clone(&calls),
+                started: None,
+            },
+            calls,
+        )
+    }
+
+    fn with_start_notify(delay: Duration) -> (Self, Arc<AtomicUsize>, Arc<tokio::sync::Notify>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        (
+            Self {
+                delay,
+                calls: Arc::clone(&calls),
+                started: Some(Arc::clone(&started)),
+            },
+            calls,
+            started,
+        )
+    }
+}
+
+#[async_trait]
+impl PublicTransport for CountingDelayedPublicTransport {
+    async fn get(&self, request: PublicGet) -> Result<PublicResponse, TransportError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(notify) = &self.started {
+            notify.notify_waiters();
+        }
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+        DeterministicPublicTransport.get(request).await
+    }
+}
+
+/// A 3-second artificial delay on `PublicTransport` during a cold-cache
+/// prefetch for conversation A must not block or stall concurrent PostgreSQL
+/// transactions on conversation B.
+#[tokio::test]
+async fn delayed_public_transport_prefetch_does_not_block_concurrent_db_queries() {
+    let db = crate::common::fresh_db::fresh_fully_migrated_db("clean_slate_").await;
+    let pool = db.connect(2).await;
+
+    let convo_a_members = vec![did(10), did(11)];
+    let convo_b_members = vec![did(20), did(21)];
+    persist_principal_read_set(&pool, &convo_a_members).await;
+    persist_principal_read_set(&pool, &convo_b_members).await;
+
+    // Warm the cache for conversation B using a fast authority.
+    let fast_authority = authority();
+    prefetch_traffic_projection(
+        &pool,
+        &convo_b_members[0],
+        &convo_b_members,
+        &fast_authority,
+    )
+    .await
+    .unwrap();
+
+    // Start a cold-cache prefetch for conversation A with a 3-second HTTP delay.
+    let (slow_transport, slow_calls, started) =
+        CountingDelayedPublicTransport::with_start_notify(Duration::from_secs(3));
+    let slow_authority = Arc::new(HttpRelationshipSource::new(
+        fixed_test_config(),
+        slow_transport,
+    ));
+
+    let pool_a = pool.clone();
+    let members_a = convo_a_members.clone();
+    let auth_a = Arc::clone(&slow_authority);
+    let prefetch_task = tokio::spawn(async move {
+        prefetch_traffic_projection(&pool_a, &members_a[0], &members_a, auth_a.as_ref()).await
+    });
+
+    // Wait until the 3-second HTTP request for conversation A is actively in flight.
+    started.notified().await;
+    assert_eq!(slow_calls.load(Ordering::SeqCst), 1);
+
+    // While conversation A's 3s HTTPS request is in flight, run multiple
+    // concurrent DB transactions on conversation B across the 2-connection pool.
+    // If conversation A held a DB connection or transaction during the 3s sleep,
+    // these would stall or exhaust the pool.
+    let elapsed = std::time::Instant::now();
+    let (r1, r2) = tokio::join!(
+        async {
+            let mut tx = pool.begin().await.unwrap();
+            let (witness, _) = lock_traffic_scope(&mut tx, &convo_b_members).await;
+            let (loaded, decision) =
+                load_fallback_traffic_projection(&mut tx, witness, &fast_authority)
+                    .await
+                    .unwrap()
+                    .expect("conversation B cache hit during conversation A 3s HTTP delay");
+            relationship_policy::consume_traffic_projection(&loaded, &fast_authority, &decision)
+                .unwrap();
+            tx.commit().await.unwrap();
+        },
+        async {
+            let count: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM chat.relationship_projection_snapshots")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert!(count >= 1);
+        }
+    );
+    let _ = (r1, r2);
+    let concurrent_duration = elapsed.elapsed();
+    assert!(
+        concurrent_duration < Duration::from_secs(1),
+        "concurrent DB queries on conversation B stalled for {concurrent_duration:?} during 3s HTTP delay"
+    );
+
+    // Conversation A's prefetch finishes cleanly and persists its projection.
+    prefetch_task.await.unwrap().unwrap();
+    let mut tx_a = pool.begin().await.unwrap();
+    let (witness_a, _) = lock_traffic_scope(&mut tx_a, &convo_a_members).await;
+    let (loaded_a, decision_a) =
+        load_fallback_traffic_projection(&mut tx_a, witness_a, slow_authority.as_ref())
+            .await
+            .unwrap()
+            .expect("conversation A projection persisted after delayed prefetch");
+    relationship_policy::consume_traffic_projection(
+        &loaded_a,
+        slow_authority.as_ref(),
+        &decision_a,
+    )
+    .unwrap();
+    tx_a.commit().await.unwrap();
+    assert_eq!(
+        slow_calls.load(Ordering::SeqCst),
+        1,
+        "locked load after prefetch must not trigger any additional HTTP requests"
+    );
+}
+
+/// Simultaneous cold-cache sends for the same conversation coalesce into a
+/// single upstream HTTPS collection and all commit cleanly.
+#[tokio::test]
+async fn concurrent_cold_cache_prefetches_coalesce_to_single_upstream_collection() {
+    let db = crate::common::fresh_db::fresh_fully_migrated_db("clean_slate_").await;
+    let pool = db.connect(8).await;
+    let members = vec![did(30), did(31)];
+    persist_principal_read_set(&pool, &members).await;
+
+    let (transport, calls) = CountingDelayedPublicTransport::new(Duration::from_millis(150));
+    let auth = Arc::new(HttpRelationshipSource::new(fixed_test_config(), transport));
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let pool = pool.clone();
+        let members = members.clone();
+        let auth = Arc::clone(&auth);
+        let barrier = Arc::clone(&barrier);
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            prefetch_traffic_projection(&pool, &members[0], &members, auth.as_ref())
+                .await
+                .unwrap();
+            let mut tx = pool.begin().await.unwrap();
+            let (witness, _) = lock_traffic_scope(&mut tx, &members).await;
+            let (loaded, decision) =
+                load_fallback_traffic_projection(&mut tx, witness, auth.as_ref())
+                    .await
+                    .unwrap()
+                    .expect("coalesced prefetch must be visible to all concurrent senders");
+            relationship_policy::consume_traffic_projection(&loaded, auth.as_ref(), &decision)
+                .unwrap();
+            tx.commit().await.unwrap();
+        }));
+    }
+
+    for task in tasks {
+        task.await.unwrap();
+    }
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "8 simultaneous cold-cache sends for one conversation must coalesce into 1 upstream HTTPS collection"
+    );
+}
+
+/// A typing event hitting an expired traffic cache refreshes and persists the
+/// projection in its own standalone transaction so an immediately following
+/// message send hits the cache with zero additional upstream HTTPS calls.
+#[tokio::test]
+async fn expired_traffic_cache_refreshed_by_typing_hits_cache_on_subsequent_send() {
+    let db = crate::common::fresh_db::fresh_fully_migrated_db("clean_slate_").await;
+    let pool = db.connect(4).await;
+    let members = vec![did(40), did(41)];
+    persist_principal_read_set(&pool, &members).await;
+
+    let (transport, calls) = CountingDelayedPublicTransport::new(Duration::ZERO);
+    let auth = HttpRelationshipSource::new(fixed_test_config(), transport);
+
+    // Seed an expired (61s old) traffic projection snapshot.
+    let stale_live = relationship_policy::collect_traffic_projection(
+        &auth,
+        &StepClock::backdated(61),
+        allocated_revision(&pool).await,
+        members[0].clone(),
+        members.clone(),
+    )
+    .await
+    .unwrap();
+    let stale_persisted = stale_live
+        .export_persisted_fallback(
+            allocated_revision(&pool).await,
+            &auth,
+            &persistence_at(stale_live.completed_at()),
+        )
+        .unwrap();
+    let mut seed_tx = pool.begin().await.unwrap();
+    persist_traffic_projection(&mut seed_tx, stale_persisted)
+        .await
+        .unwrap();
+    seed_tx.commit().await.unwrap();
+
+    // Reset counter after seeding the expired row.
+    calls.store(0, Ordering::SeqCst);
+
+    // 1. Typing event: preflight refreshes the expired cache in a standalone
+    //    committed transaction, then verifies inside a read-only/rolled-back tx.
+    prefetch_traffic_projection(&pool, &members[0], &members, &auth)
+        .await
+        .unwrap();
+    let calls_after_typing = calls.load(Ordering::SeqCst);
+    assert_eq!(
+        calls_after_typing, 1,
+        "typing event on expired cache should perform exactly 1 upstream collection"
+    );
+    let mut typing_tx = pool.begin().await.unwrap();
+    let (typing_witness, _) = lock_traffic_scope(&mut typing_tx, &members).await;
+    let (typing_proj, typing_decision) =
+        load_fallback_traffic_projection(&mut typing_tx, typing_witness, &auth)
+            .await
+            .unwrap()
+            .expect("typing verification hits the freshly persisted projection");
+    relationship_policy::consume_traffic_projection(&typing_proj, &auth, &typing_decision).unwrap();
+    typing_tx.rollback().await.unwrap();
+
+    // 2. Subsequent message send: preflight sees the persisted fresh projection
+    //    and skips HTTPS; the write transaction loads from cache and commits.
+    prefetch_traffic_projection(&pool, &members[0], &members, &auth)
+        .await
+        .unwrap();
+    let mut send_tx = pool.begin().await.unwrap();
+    let (send_witness, _) = lock_traffic_scope(&mut send_tx, &members).await;
+    let (send_proj, send_decision) =
+        load_fallback_traffic_projection(&mut send_tx, send_witness, &auth)
+            .await
+            .unwrap()
+            .expect("message send after typing event must hit the persisted cache");
+    assert_eq!(send_proj.projection_id(), typing_proj.projection_id());
+    relationship_policy::consume_traffic_projection(&send_proj, &auth, &send_decision).unwrap();
+    send_tx.commit().await.unwrap();
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        calls_after_typing,
+        "message send immediately after typing event must trigger 0 additional upstream HTTPS calls"
+    );
+}
+
+/// If the conversation roster changes between lock-free preflight and the
+/// write transaction acquiring its lock, the locked cache-only loader returns
+/// `Ok(None)` without calling HTTPS, and a single bounded retry prefetches the
+/// updated roster and commits cleanly.
+#[tokio::test]
+async fn concurrent_roster_change_misses_cache_and_recovers_on_single_retry() {
+    let db = crate::common::fresh_db::fresh_fully_migrated_db("clean_slate_").await;
+    let pool = db.connect(4).await;
+    let initial_roster = vec![did(50), did(51)];
+    let updated_roster = vec![did(50), did(51), did(52)];
+    persist_principal_read_set(&pool, &updated_roster).await;
+
+    let (transport, calls) = CountingDelayedPublicTransport::new(Duration::ZERO);
+    let auth = HttpRelationshipSource::new(fixed_test_config(), transport);
+
+    // Preflight for the initial 2-member roster.
+    prefetch_traffic_projection(&pool, &initial_roster[0], &initial_roster, &auth)
+        .await
+        .unwrap();
+    let calls_after_initial = calls.load(Ordering::SeqCst);
+    assert_eq!(calls_after_initial, 1);
+
+    // Before the write transaction locks, a 3rd member joins. The locked
+    // transaction observes the 3-member roster and misses the cache without
+    // making any HTTPS call.
+    let mut tx1 = pool.begin().await.unwrap();
+    let (witness1, _) = lock_traffic_scope(&mut tx1, &updated_roster).await;
+    assert!(
+        load_fallback_traffic_projection(&mut tx1, witness1, &auth)
+            .await
+            .unwrap()
+            .is_none(),
+        "roster drift between preflight and lock must return Ok(None) without calling HTTPS"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), calls_after_initial);
+    tx1.rollback().await.unwrap();
+
+    // Bounded single retry: prefetch the updated 3-member roster outside any
+    // transaction, then re-acquire the lock and commit cleanly.
+    prefetch_traffic_projection(&pool, &updated_roster[0], &updated_roster, &auth)
+        .await
+        .unwrap();
+    let mut tx2 = pool.begin().await.unwrap();
+    let (witness2, _) = lock_traffic_scope(&mut tx2, &updated_roster).await;
+    let (loaded, decision) = load_fallback_traffic_projection(&mut tx2, witness2, &auth)
+        .await
+        .unwrap()
+        .expect("single retry after roster drift hits the refreshed cache");
+    relationship_policy::consume_traffic_projection(&loaded, &auth, &decision).unwrap();
+    tx2.commit().await.unwrap();
 }

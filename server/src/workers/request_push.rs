@@ -59,7 +59,9 @@ impl WakeFailure {
         use RelationshipRepositoryError as R;
         match error {
             R::Database(error) => Self::Retry(format!("relationship policy storage: {error}")),
-            R::Unavailable => Self::Retry("relationship policy source unavailable".to_owned()),
+            R::Unavailable | R::StaleOrMissingProjection => {
+                Self::Retry("relationship policy source unavailable".to_owned())
+            }
             R::InvalidAuthorityConfiguration(error) => {
                 Self::Retry(format!("relationship authority configuration: {error:?}"))
             }
@@ -417,10 +419,9 @@ async fn eligible_wake(
     row: &ClaimedWake,
     authority: &ProductionRelationshipAuthority,
 ) -> Result<Option<(Vec<WakeTarget>, PushWakeDispatch)>, WakeFailure> {
-    // ponytail: unlocked READ COMMITTED snapshot; an acceptance committing
+    // Unlocked READ COMMITTED snapshot; an acceptance committing
     // mid-dispatch can still be woken once (the client refetches and finds it
     // accepted). Lock the conversation row if that ever matters.
-    let mut tx = pool.begin().await?;
     let rows = match row.queue {
         Queue::Publication => {
             sqlx::query(
@@ -455,7 +456,7 @@ async fn eligible_wake(
                   ORDER BY r.recipient_device_id::text",
             )
             .bind(row.id)
-            .fetch_all(&mut *tx)
+            .fetch_all(pool)
             .await
         }
         Queue::Transport => {
@@ -469,7 +470,7 @@ async fn eligible_wake(
                     AND i.import_until>clock_timestamp() AND device.status='active'",
             )
             .bind(row.id)
-            .fetch_all(&mut *tx)
+            .fetch_all(pool)
             .await
         }
     }?;
@@ -477,9 +478,18 @@ async fn eligible_wake(
         return Ok(None);
     };
     // A block placed after publication must still stop the wake: collect the
-    // pair's live block graph now, under this transaction.
+    // pair's live block graph outside any transaction, then verify the sealed
+    // projection inside a short transaction.
     let sender: String = first.get("sender_did");
     let recipient: String = first.get("recipient_did");
+    crate::chat_protocol::repository::relationship::prefetch_fresh_block_projection(
+        pool,
+        crate::chat_protocol::relationship_policy::ProjectionOperationScope::DirectRequestPushEligibility,
+        &[sender.clone(), recipient.clone()],
+        authority,
+    )
+    .await
+    .map_err(WakeFailure::policy)?;
     let mut read_set = Sha256::new();
     read_set.update(b"CATBIRD-DIRECT-REQUEST-WAKE-POLICY-READ-SET\0");
     read_set.update(row.queue.table().as_bytes());
@@ -487,6 +497,7 @@ async fn eligible_wake(
     for device in &rows {
         read_set.update(device.get::<Uuid, _>("recipient_device_id").as_bytes());
     }
+    let mut tx = pool.begin().await?;
     let allowed =
         crate::chat_protocol::repository::relationship::verify_direct_request_wake_policy(
             &mut tx,

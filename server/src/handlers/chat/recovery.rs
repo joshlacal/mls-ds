@@ -74,15 +74,47 @@ async fn handle(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response, ChatFailure> {
-    let admission =
-        context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?;
-    if let Some(response) =
-        context::try_relay_remote_lifecycle(pool, runtime, endpoint, &admission, body).await?
+    let mut admission =
+        Some(context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?);
+    if let Some(response) = context::try_relay_remote_lifecycle(
+        pool,
+        runtime,
+        endpoint,
+        admission.as_ref().expect("initial admission"),
+        body,
+    )
+    .await?
     {
         return Ok(response);
     }
-    context::refuse_remote_sequencing(pool, endpoint, &admission).await?;
-    execute_admitted(pool, runtime, endpoint, admission, None).await
+    context::refuse_remote_sequencing(
+        pool,
+        endpoint,
+        admission.as_ref().expect("initial admission"),
+    )
+    .await?;
+    for attempt in 0..2 {
+        let current_admission = match admission.take() {
+            Some(admitted) => admitted,
+            None => {
+                context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?
+            }
+        };
+        match execute_admitted_with_retry_signal(pool, runtime, endpoint, current_admission).await {
+            Ok(response) => return Ok(response),
+            Err(RecoveryExecError::StaleProjection) if attempt == 0 => continue,
+            Err(RecoveryExecError::StaleProjection) => {
+                return Err(ChatFailure::unavailable(endpoint))
+            }
+            Err(RecoveryExecError::Failure(failure)) => return Err(failure),
+        }
+    }
+    Err(ChatFailure::unavailable(endpoint))
+}
+
+enum RecoveryExecError {
+    StaleProjection,
+    Failure(ChatFailure),
 }
 
 pub(super) async fn execute_admitted(
@@ -92,18 +124,74 @@ pub(super) async fn execute_admitted(
     admission: crate::chat_protocol::repository::auth::SignedOperationAdmission,
     _relay_home: Option<&str>,
 ) -> Result<Response, ChatFailure> {
+    match execute_admitted_with_retry_signal(pool, runtime, endpoint, admission).await {
+        Ok(response) => Ok(response),
+        Err(RecoveryExecError::StaleProjection) => Err(ChatFailure::unavailable(endpoint)),
+        Err(RecoveryExecError::Failure(failure)) => Err(failure),
+    }
+}
+
+async fn execute_admitted_with_retry_signal(
+    pool: &DbPool,
+    runtime: &ChatRuntime,
+    endpoint: ChatEndpoint,
+    admission: crate::chat_protocol::repository::auth::SignedOperationAdmission,
+) -> Result<Response, RecoveryExecError> {
+    if endpoint == ChatEndpoint::RequestLeafRecovery {
+        if let Ok(conversation_id) = admission.conversation_id() {
+            crate::chat_protocol::repository::relationship::prefetch_conversation_block_projection(
+                pool,
+                conversation_id,
+                &[],
+                crate::chat_protocol::relationship_policy::ProjectionOperationScope::RecoveryReservation,
+                runtime.relationship_authority().as_ref(),
+            )
+            .await
+            .map_err(|error| {
+                RecoveryExecError::Failure(recovery_failure(
+                    endpoint,
+                    RecoveryRepositoryError::Relationship(error),
+                ))
+            })?;
+        }
+    }
     let mut transaction = pool
         .begin()
         .await
-        .map_err(|_| ChatFailure::storage(endpoint))?;
+        .map_err(|_| RecoveryExecError::Failure(ChatFailure::storage(endpoint)))?;
     let prepared = prelude::prepare_signed_operation(&mut transaction, admission)
         .await
-        .map_err(|error| context::operation_prelude_failure(endpoint, error))?;
-    let (response, _) = execute_prepared(&mut transaction, runtime, endpoint, prepared).await?;
+        .map_err(|error| {
+            RecoveryExecError::Failure(context::operation_prelude_failure(endpoint, error))
+        })?;
+    let outcome = match recovery::execute_prepared_recovery(
+        &mut transaction,
+        prepared,
+        runtime.relationship_authority().as_ref(),
+        runtime.i13_receipt_signer(),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(RecoveryRepositoryError::Relationship(
+            RelationshipRepositoryError::StaleOrMissingProjection,
+        )) => {
+            drop(transaction);
+            return Err(RecoveryExecError::StaleProjection);
+        }
+        Err(error) => {
+            return Err(RecoveryExecError::Failure(recovery_failure(
+                endpoint, error,
+            )))
+        }
+    };
+    let bytes = outcome.response_bytes().to_vec();
+    let response = context::canonical_json_response(endpoint, outcome.status(), bytes)
+        .map_err(RecoveryExecError::Failure)?;
     transaction
         .commit()
         .await
-        .map_err(|_| ChatFailure::storage(endpoint))?;
+        .map_err(|_| RecoveryExecError::Failure(ChatFailure::storage(endpoint)))?;
     runtime.notify_events();
     Ok(response)
 }
@@ -130,7 +218,10 @@ pub(super) async fn execute_prepared(
     Ok((resp, bytes))
 }
 
-fn recovery_failure(endpoint: ChatEndpoint, error: RecoveryRepositoryError) -> ChatFailure {
+pub(super) fn recovery_failure(
+    endpoint: ChatEndpoint,
+    error: RecoveryRepositoryError,
+) -> ChatFailure {
     tracing::error!(
         "recovery_failure: endpoint={:?}, error={:?}",
         endpoint,
@@ -161,7 +252,8 @@ fn recovery_failure(endpoint: ChatEndpoint, error: RecoveryRepositoryError) -> C
             ChatFailure::protocol(endpoint, C::KeyPackageUnavailable)
         }
         // A relationship source that could not answer now decided nothing.
-        E::RelationshipUnavailable | E::Relationship(R::Unavailable) => {
+        E::RelationshipUnavailable
+        | E::Relationship(R::Unavailable | R::StaleOrMissingProjection) => {
             ChatFailure::unavailable(endpoint)
         }
         E::Relationship(R::InvalidAuthorityConfiguration(_)) => {

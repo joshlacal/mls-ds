@@ -42,20 +42,24 @@ async fn handle_inner(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response, ChatFailure> {
-    let admission =
-        context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?;
-    let completed_preflight =
-        crate::chat_protocol::repository::auth::preflight_completed_response(pool, &admission)
-            .await
-            .map_err(|e| context::auth_repository_failure(endpoint, e))?
-            .is_some();
+    let mut admission =
+        Some(context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?);
+    let completed_preflight = crate::chat_protocol::repository::auth::preflight_completed_response(
+        pool,
+        admission.as_ref().expect("initial admission"),
+    )
+    .await
+    .map_err(|e| context::auth_repository_failure(endpoint, e))?
+    .is_some();
     // The preflight is advisory only. A hit suppresses the expensive routing
     // lookup, but the canonical operation prelude still owns replay locking,
     // post-state proof, and response release inside the normal transaction.
-    let routing_intent = if completed_preflight {
-        None
+    let (creation_principals, routing_intent) = if completed_preflight {
+        (None, None)
     } else {
         let principals = admission
+            .as_ref()
+            .expect("initial admission")
             .creation_participant_dids()
             .map_err(|e| context::auth_repository_failure(endpoint, e))?;
         let routes =
@@ -78,52 +82,120 @@ async fn handle_inner(
                 tracing::warn!(?err, "createConversation remote participant staging failed");
                 context::remote_member_failure(endpoint, &err)
             })?;
-        Some(
-            crate::chat_protocol::federation_routing::ConversationRoutingIntent::local_creation(
-                routes,
+        (
+            Some(principals),
+            Some(
+                crate::chat_protocol::federation_routing::ConversationRoutingIntent::local_creation(
+                    routes,
+                ),
             ),
         )
     };
 
-    let mut transaction = pool
-        .begin()
-        .await
-        .map_err(|_| ChatFailure::storage(endpoint))?;
-    let prepared = crate::chat_protocol::repository::prelude::prepare_signed_operation(
-        &mut transaction,
-        admission,
-    )
-    .await
-    .map_err(|e| context::operation_prelude_failure(endpoint, e))?;
-    let outcome = creation::execute_prepared_creation(
-        &mut transaction,
-        prepared,
-        runtime.relationship_authority().as_ref(),
-        runtime.i13_receipt_signer(),
-        routing_intent,
-    )
-    .await
-    .map_err(|e| creation_failure(endpoint, e))?;
-    let response = context::canonical_json_response(
-        endpoint,
-        outcome.status(),
-        outcome.response_bytes().to_vec(),
-    )?;
-    let value = serde_json::from_slice(outcome.response_bytes())
-        .map_err(|_| ChatFailure::invariant(endpoint))?;
-    let fanout =
-        crate::federation::group_fanout::prepare_group_entry_fanout(&mut transaction, &value)
+    let creation_operation = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/signedRequest/body/kind")
+                .and_then(serde_json::Value::as_str)
+                .map(|kind| {
+                    if kind == "direct" {
+                        crate::chat_protocol::relationship_policy::AdmissionOperation::Direct
+                    } else {
+                        crate::chat_protocol::relationship_policy::AdmissionOperation::Group
+                    }
+                })
+        })
+        .unwrap_or(crate::chat_protocol::relationship_policy::AdmissionOperation::Group);
+
+    for attempt in 0..2 {
+        let current_admission = match admission.take() {
+            Some(admitted) => admitted,
+            None => {
+                context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?
+            }
+        };
+        if let Some(principals) = creation_principals.as_ref() {
+            let inviter = current_admission.subject().to_owned();
+            let pending_recipients: Vec<String> = principals
+                .iter()
+                .filter(|did| did.as_str() != inviter.as_str())
+                .cloned()
+                .collect();
+            if !pending_recipients.is_empty() {
+                let mut roster = principals.clone();
+                roster.sort();
+                roster.dedup();
+                let scope = crate::chat_protocol::relationship_policy::ProjectionScope::Admission(
+                    crate::chat_protocol::relationship_policy::AdmissionRequest {
+                        inviter,
+                        roster,
+                        pending_recipients,
+                        operation: creation_operation,
+                    },
+                );
+                crate::chat_protocol::repository::relationship::prefetch_relationship_projection(
+                    pool,
+                    crate::chat_protocol::relationship_policy::ProjectionOperationScope::Creation,
+                    scope,
+                    runtime.relationship_authority().as_ref(),
+                )
+                .await
+                .map_err(|e| creation_failure(endpoint, CreationFacadeError::Relationship(e)))?;
+            }
+        }
+
+        let mut transaction = pool
+            .begin()
             .await
             .map_err(|_| ChatFailure::storage(endpoint))?;
-    transaction
-        .commit()
+        let prepared = crate::chat_protocol::repository::prelude::prepare_signed_operation(
+            &mut transaction,
+            current_admission,
+        )
         .await
-        .map_err(|_| ChatFailure::storage(endpoint))?;
-    // Committed with its queued fan-out; the queue retries a failed send.
-    if let Some(fanout) = fanout {
-        let _ = fanout.deliver(pool, None).await;
+        .map_err(|e| context::operation_prelude_failure(endpoint, e))?;
+        let outcome = match creation::execute_prepared_creation(
+            &mut transaction,
+            prepared,
+            runtime.relationship_authority().as_ref(),
+            runtime.i13_receipt_signer(),
+            routing_intent.clone(),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(CreationFacadeError::Relationship(
+                RelationshipRepositoryError::StaleOrMissingProjection,
+            )) if attempt == 0 => {
+                drop(transaction);
+                continue;
+            }
+            Err(e) => return Err(creation_failure(endpoint, e)),
+        };
+        let response = context::canonical_json_response(
+            endpoint,
+            outcome.status(),
+            outcome.response_bytes().to_vec(),
+        )?;
+        let value = serde_json::from_slice(outcome.response_bytes())
+            .map_err(|_| ChatFailure::invariant(endpoint))?;
+        let fanout =
+            crate::federation::group_fanout::prepare_group_entry_fanout(&mut transaction, &value)
+                .await
+                .map_err(|_| ChatFailure::storage(endpoint))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|_| ChatFailure::storage(endpoint))?;
+        // Committed with its queued fan-out; the queue retries a failed send.
+        if let Some(fanout) = fanout {
+            let _ = fanout.deliver(pool, None).await;
+        }
+        return Ok(response);
     }
-    Ok(response)
+
+    Err(ChatFailure::unavailable(endpoint))
 }
 
 fn creation_failure(endpoint: ChatEndpoint, error: CreationFacadeError) -> ChatFailure {
@@ -160,7 +232,7 @@ fn creation_failure(endpoint: ChatEndpoint, error: CreationFacadeError) -> ChatF
         E::Relationship(error) => match error {
             R::Database(_) => ChatFailure::storage(endpoint),
             // A relationship source that could not answer now decided nothing.
-            R::Unavailable => ChatFailure::unavailable(endpoint),
+            R::Unavailable | R::StaleOrMissingProjection => ChatFailure::unavailable(endpoint),
             R::InvalidAuthorityConfiguration(_) => {
                 ChatFailure::protocol(endpoint, C::RelationshipPolicyUnavailable)
             }

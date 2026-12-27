@@ -332,7 +332,9 @@ async fn execute_first_acceptance<T: PublicTransport>(
         relationship_authority,
     )
     .await?
-    .ok_or(AcceptanceFacadeError::InvalidCanonicalMaterial)?;
+    .ok_or(AcceptanceFacadeError::Relationship(
+        super::relationship::RelationshipRepositoryError::StaleOrMissingProjection,
+    ))?;
     let server_fields = acceptance_server_fields(
         &recovery_reservation,
         &aggregate,
@@ -1117,7 +1119,9 @@ pub(crate) async fn accept_direct_request<T: PublicTransport>(
             use super::relationship::RelationshipRepositoryError as R;
             match error {
                 R::Database(error) => DirectAcceptanceError::Database(error),
-                R::Unavailable => DirectAcceptanceError::PolicySourceUnavailable,
+                R::Unavailable | R::StaleOrMissingProjection => {
+                    DirectAcceptanceError::PolicySourceUnavailable
+                }
                 R::InvalidProjection | R::InvalidAuthorityConfiguration(_) => {
                     DirectAcceptanceError::PolicyUnavailable
                 }

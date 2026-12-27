@@ -94,6 +94,7 @@ pub(crate) enum InviteLinkRepositoryError {
     KeyPackageUnavailable,
     BlockedRelationship,
     RelationshipPolicyUnavailable,
+    StaleRelationshipProjection,
     JoinRequestNotFound,
     JoinRequestAlreadyPending,
     JoinRequestAlreadyResolved,
@@ -3021,6 +3022,9 @@ async fn execute_first_redeem_invite_link<T: PublicTransport>(
     .await
     .map_err(|err| match err {
         RelationshipRepositoryError::Database(db) => InviteLinkRepositoryError::Database(db),
+        RelationshipRepositoryError::StaleOrMissingProjection => {
+            InviteLinkRepositoryError::StaleRelationshipProjection
+        }
         RelationshipRepositoryError::Unavailable => {
             InviteLinkRepositoryError::RelationshipPolicyUnavailable
         }
@@ -3991,6 +3995,9 @@ async fn execute_first_resolve_join_request<T: PublicTransport>(
             .map_err(|err| match err {
                 RelationshipRepositoryError::Database(db) => {
                     InviteLinkRepositoryError::Database(db)
+                }
+                RelationshipRepositoryError::StaleOrMissingProjection => {
+                    InviteLinkRepositoryError::StaleRelationshipProjection
                 }
                 RelationshipRepositoryError::Unavailable => {
                     InviteLinkRepositoryError::RelationshipPolicyUnavailable

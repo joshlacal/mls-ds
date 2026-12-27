@@ -2385,6 +2385,38 @@ async fn sequence_relayed_group_submit_transition(
             e,
         )
     })?;
+    if !add_principals.is_empty() {
+        crate::chat_protocol::repository::relationship::prefetch_conversation_pending_add_projection(
+            &state.pool,
+            req.conversation_id,
+            &req.actor_did,
+            &add_principals,
+            relationship_authority.as_ref(),
+        )
+        .await
+        .map_err(|error| {
+            use crate::chat_protocol::repository::relationship::RelationshipRepositoryError as R;
+            match error {
+                R::Database(e) => s2s_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "InternalServerError",
+                    e.to_string(),
+                ),
+                R::Unavailable
+                | R::StaleOrMissingProjection
+                | R::InvalidAuthorityConfiguration(_) => s2s_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "RelationshipPolicyUnavailable",
+                    "RelationshipPolicyUnavailable",
+                ),
+                R::InvalidProjection => s2s_err(
+                    StatusCode::BAD_REQUEST,
+                    "BlockedRelationship",
+                    "BlockedRelationship",
+                ),
+            }
+        })?;
+    }
     let mut tx = state.pool.begin().await.map_err(|e| {
         s2s_err(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2515,7 +2547,9 @@ fn relayed_traffic_failure(
     use crate::chat_protocol::repository::message_delivery::MessageDeliveryError as E;
     let (status, code) = match error {
         E::BlockedRelationship => (StatusCode::BAD_REQUEST, "BlockedRelationship"),
-        E::RelationshipSourceUnavailable | E::RelationshipPolicyUnavailable => (
+        E::RelationshipSourceUnavailable
+        | E::RelationshipPolicyUnavailable
+        | E::StaleRelationshipProjection => (
             StatusCode::SERVICE_UNAVAILABLE,
             "RelationshipPolicyUnavailable",
         ),
@@ -2571,6 +2605,44 @@ async fn sequence_relayed_group_application_send(
             "actor identity mismatch",
         ));
     }
+
+    let relationship_authority = state.relationship_authority().map_err(|error| {
+        tracing::error!(%error, "relayed send relationship authority unavailable");
+        s2s_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "RelationshipPolicyUnavailable",
+            "RelationshipPolicyUnavailable",
+        )
+    })?;
+    crate::chat_protocol::repository::relationship::prefetch_conversation_traffic_projection(
+        &state.pool,
+        conversation_id,
+        actor_did,
+        relationship_authority.as_ref(),
+    )
+    .await
+    .map_err(|error| {
+        use crate::chat_protocol::repository::relationship::RelationshipRepositoryError as R;
+        match error {
+            R::Database(e) => s2s_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                e.to_string(),
+            ),
+            R::Unavailable | R::StaleOrMissingProjection | R::InvalidAuthorityConfiguration(_) => {
+                s2s_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "RelationshipPolicyUnavailable",
+                    "RelationshipPolicyUnavailable",
+                )
+            }
+            R::InvalidProjection => s2s_err(
+                StatusCode::BAD_REQUEST,
+                "BlockedRelationship",
+                "BlockedRelationship",
+            ),
+        }
+    })?;
 
     let mut tx = state.pool.begin().await.map_err(|e| {
         s2s_err(
@@ -2933,14 +3005,6 @@ async fn sequence_relayed_group_application_send(
     // The traffic relationship check a local send runs, for the actor this
     // verified signature and home binding admitted, under this transaction's
     // head and device locks; nothing is written before it passes.
-    let relationship_authority = state.relationship_authority().map_err(|error| {
-        tracing::error!(%error, "relayed send relationship authority unavailable");
-        s2s_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "RelationshipPolicyUnavailable",
-            "RelationshipPolicyUnavailable",
-        )
-    })?;
     crate::chat_protocol::repository::message_delivery::require_relayed_traffic_policy(
         &mut tx,
         conversation_id,

@@ -2143,6 +2143,14 @@ async fn seed_genuine_pending_direct_request_between(
         "signedAt": text(now()?),
     });
     let prepare = sign(&actor, DirectRequestKind::Prepare, &prepare_body)?;
+    crate::chat_protocol::repository::relationship::prefetch_direct_request_preparation_projection(
+        pool,
+        &actor.did,
+        &recipient.did,
+        &policy,
+    )
+    .await
+    .map_err(|e| format!("prefetch prepare request: {e:?}"))?;
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
     let prepared = match preparation::prepare_direct_request(
         &mut tx,

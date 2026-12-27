@@ -3565,6 +3565,40 @@ pub async fn coordinator_prepare_direct_request(
         None
     };
 
+    let preflight_authority_refusal = if !has_existing_attempt {
+        let refusal = crate::chat_protocol::repository::direct_request_preparation::preflight_recipient_chat_authority(
+            runtime.relationship_authority().as_ref(),
+            recipient_did,
+        )
+        .await;
+        if let Err(error) = crate::chat_protocol::repository::relationship::prefetch_direct_request_preparation_projection(
+            pool,
+            actor_did,
+            recipient_did,
+            runtime.relationship_authority().as_ref(),
+        )
+        .await
+        {
+            use crate::chat_protocol::repository::relationship::RelationshipRepositoryError as R;
+            return Err(match error {
+                R::Database(e) => FederationError::Database(e),
+                R::Unavailable
+                | R::StaleOrMissingProjection
+                | R::InvalidAuthorityConfiguration(_) => FederationError::RemoteError {
+                    status: 503,
+                    body: format!("prepare_direct_request preflight unavailable: {error:?}"),
+                },
+                R::InvalidProjection => FederationError::RemoteError {
+                    status: 400,
+                    body: "prepare_direct_request preflight denied".into(),
+                },
+            });
+        }
+        refusal
+    } else {
+        None
+    };
+
     let mut tx = pool
         .begin()
         .await
@@ -3754,7 +3788,7 @@ pub async fn coordinator_prepare_direct_request(
             signer,
             runtime.relationship_authority().as_ref(),
             now,
-            None,
+            preflight_authority_refusal,
             Some(&attempt_pair_routing),
         )
         .await
@@ -4264,6 +4298,26 @@ pub async fn coordinator_accept_direct_request(
         "blue.catbird.chat.acceptConversation",
     );
 
+    crate::chat_protocol::repository::relationship::prefetch_block_projection(
+        pool,
+        crate::chat_protocol::relationship_policy::ProjectionOperationScope::DirectRequestAcceptance,
+        &[sender_did.clone(), actor_did.to_owned()],
+        runtime.relationship_authority().as_ref(),
+    )
+    .await
+    .map_err(|error| {
+        use crate::chat_protocol::repository::relationship::RelationshipRepositoryError as R;
+        match error {
+            R::Database(error) => FederationError::Database(error),
+            R::Unavailable
+            | R::StaleOrMissingProjection
+            | R::InvalidAuthorityConfiguration(_) => FederationError::RelationshipPolicyUnavailable {
+                reason: "acceptance relationship source could not answer".into(),
+            },
+            R::InvalidProjection => FederationError::BlockedRelationship,
+        }
+    })?;
+
     let mut tx = pool
         .begin()
         .await
@@ -4641,6 +4695,28 @@ pub async fn coordinator_handle_message(
         ));
     }
 
+    crate::chat_protocol::repository::relationship::prefetch_traffic_projection(
+        pool,
+        actor_did,
+        &[actor_did.to_owned(), peer_did.clone()],
+        runtime.relationship_authority().as_ref(),
+    )
+    .await
+    .map_err(|error| {
+        use crate::chat_protocol::repository::relationship::RelationshipRepositoryError as R;
+        match error {
+            R::Database(error) => FederationError::Database(error),
+            error @ (R::Unavailable
+            | R::StaleOrMissingProjection
+            | R::InvalidAuthorityConfiguration(_)) => {
+                FederationError::RelationshipPolicyUnavailable {
+                    reason: format!("federated send preflight: {error:?}"),
+                }
+            }
+            R::InvalidProjection => FederationError::InvalidProof,
+        }
+    })?;
+
     // 6. Idempotency check with replay redrive
     let mut tx = pool
         .begin()
@@ -4918,7 +4994,9 @@ pub async fn coordinator_handle_message(
             R::Database(error) => FederationError::Database(error),
             // A source that could not answer now, or this DS's relationship
             // authority unconfigured, decided nothing.
-            error @ (R::Unavailable | R::InvalidAuthorityConfiguration(_)) => {
+            error @ (R::Unavailable
+            | R::StaleOrMissingProjection
+            | R::InvalidAuthorityConfiguration(_)) => {
                 FederationError::RelationshipPolicyUnavailable {
                     reason: format!("federated send policy: {error:?}"),
                 }

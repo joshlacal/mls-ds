@@ -15,14 +15,16 @@
 // must derive the exact scope from locked durable state and pass it through
 // these guards to the evidence-kind-specific hydrator.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(test)]
 use std::ops::Deref;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use sha2::{Digest, Sha256};
-use sqlx::{FromRow, Postgres, QueryBuilder, Transaction};
+use sqlx::{FromRow, PgPool, Postgres, QueryBuilder, Transaction};
+use tokio::sync::watch;
 use uuid::{Uuid, Variant, Version};
 
 use super::super::relationship_policy::{
@@ -73,6 +75,10 @@ pub(crate) enum RelationshipRepositoryError {
     /// could not answer now. Nothing was decided; the identical request may
     /// retry.
     Unavailable,
+    /// No fresh (<= 60s) persisted fallback projection matched the locked
+    /// scope (e.g. cold cache, TTL expiry, or concurrent roster drift during
+    /// preflight). Callers may roll back and retry lock-free preflight once.
+    StaleOrMissingProjection,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -1442,10 +1448,11 @@ pub(crate) async fn observe_locked_traffic_decision(
     })
 }
 
-/// Load only fallback evidence for one exact operation and structural scope.
-/// The snapshot and all child rows are locked in the caller-owned business
-/// transaction. The repository mints and immediately consumes the load guard;
-/// loose SQL rows or a caller-selected digest never cross the seam.
+/// Load only persisted fallback evidence for one exact operation and structural
+/// scope. The snapshot and child rows are read with `FOR SHARE` in the
+/// caller-owned business transaction; this function never performs outbound
+/// HTTPS calls. Returns `Ok(None)` when no fresh (<= 60s) fallback snapshot
+/// exists for the locked scope.
 pub(crate) async fn load_fallback_relationship_projection<T: PublicTransport>(
     transaction: &mut Transaction<'_, Postgres>,
     locked_scope: LockedRelationshipFallbackScope,
@@ -1467,71 +1474,25 @@ pub(crate) async fn load_fallback_relationship_projection<T: PublicTransport>(
     }
     let scope_digest = relationship_scope_digest(&scope);
     let fingerprint = fixed_configuration_fingerprint()?;
-    let (snapshot, declarations, relationships) = match lock_fallback_snapshot(
+    let Some(snapshot) = lock_fallback_snapshot(
         transaction,
         operation_scope.as_persisted_str(),
         &scope_digest,
         &fingerprint,
     )
     .await?
-    {
-        Some(s)
-            if observe_post_lock_time(transaction).await? - s.completed_at
-                <= TimeDelta::seconds(60) =>
-        {
-            let (decl, rel) = lock_projection_children(transaction, s.projection_id).await?;
-            (s, decl, rel)
-        }
-        _ => {
-            let live_allocation = allocate_projection_revision(transaction).await?;
-            let fallback_allocation = allocate_projection_revision(transaction).await?;
-            let clock = anchor_projection_clock(&mut **transaction).await?;
-            let live = match &scope {
-                ProjectionScope::Admission(req) => authority
-                    .collect_admission_projection(
-                        &clock,
-                        live_allocation,
-                        operation_scope,
-                        req.clone(),
-                    )
-                    .await
-                    .inspect_err(|error| {
-                        tracing::error!(?error, "collect_admission_projection failed")
-                    })?,
-                ProjectionScope::BlockOnly(s) => authority
-                    .collect_block_projection(
-                        &clock,
-                        live_allocation,
-                        operation_scope,
-                        s.members.clone(),
-                    )
-                    .await
-                    .inspect_err(|error| {
-                        tracing::error!(?error, "collect_block_projection failed")
-                    })?,
-            };
-            let observation = observe_relationship_persistence(&clock);
-            let sealed = live
-                .export_persisted_fallback(fallback_allocation, authority, &observation)
-                .map_err(|_| RelationshipRepositoryError::InvalidProjection)?;
-            persist_relationship_projection(transaction, sealed).await?;
-            let newly_locked = lock_fallback_snapshot(
-                transaction,
-                operation_scope.as_persisted_str(),
-                &scope_digest,
-                &fingerprint,
-            )
-            .await?
-            .ok_or(RelationshipRepositoryError::InvalidProjection)?;
-            let (decl, rel) =
-                lock_projection_children(transaction, newly_locked.projection_id).await?;
-            (newly_locked, decl, rel)
-        }
+    else {
+        return Ok(None);
     };
     let observed_at = observe_post_lock_time(transaction).await?;
     if observed_at < snapshot.completed_at {
         return Err(RelationshipRepositoryError::InvalidProjection);
     }
+    if observed_at - snapshot.completed_at > TimeDelta::seconds(60) {
+        return Ok(None);
+    }
+    let (declarations, relationships) =
+        lock_projection_children(transaction, snapshot.projection_id).await?;
     let decision = TrustedRelationshipDecisionInstant::from_locked_relationship_scope(
         transaction_id.clone(),
         operation_scope,
@@ -1560,7 +1521,8 @@ pub(crate) async fn load_fallback_relationship_projection<T: PublicTransport>(
         .map_err(|_| RelationshipRepositoryError::InvalidProjection)
 }
 
-/// Traffic equivalent of `load_fallback_relationship_projection`.
+/// Traffic equivalent of `load_fallback_relationship_projection`. Cache-only:
+/// reads only persisted fallback snapshots without outbound HTTPS calls.
 pub(crate) async fn load_fallback_traffic_projection<T: PublicTransport>(
     transaction: &mut Transaction<'_, Postgres>,
     locked_scope: LockedTrafficFallbackScope,
@@ -1574,61 +1536,15 @@ pub(crate) async fn load_fallback_traffic_projection<T: PublicTransport>(
     }
     let scope_digest = traffic_scope_digest(&scope);
     let fingerprint = fixed_configuration_fingerprint()?;
-    let cached_snapshot = lock_fallback_snapshot(
+    let Some(snapshot) = lock_fallback_snapshot(
         transaction,
         ProjectionOperationScope::Traffic.as_persisted_str(),
         &scope_digest,
         &fingerprint,
     )
-    .await?;
-    let cache_observed_at = observe_post_lock_time(transaction).await?;
-    let (snapshot, relationships) = match cached_snapshot {
-        Some(snapshot)
-            if snapshot.completed_at <= cache_observed_at
-                && cache_observed_at - snapshot.completed_at <= TimeDelta::seconds(60) =>
-        {
-            let (declarations, relationships) =
-                lock_projection_children(transaction, snapshot.projection_id).await?;
-            if !declarations.is_empty() {
-                return Err(RelationshipRepositoryError::InvalidProjection);
-            }
-            (snapshot, relationships)
-        }
-        _ => {
-            let live_allocation = allocate_projection_revision(transaction).await?;
-            let fallback_allocation = allocate_projection_revision(transaction).await?;
-            let clock = anchor_projection_clock(&mut **transaction).await?;
-            let live = authority
-                .collect_traffic_projection(
-                    &clock,
-                    live_allocation,
-                    scope.actor.clone(),
-                    scope.members.clone(),
-                )
-                .await
-                .inspect_err(|error| {
-                    tracing::error!(?error, "collect_traffic_projection failed")
-                })?;
-            let observation = observe_relationship_persistence(&clock);
-            let sealed = live
-                .export_persisted_fallback(fallback_allocation, authority, &observation)
-                .map_err(|_| RelationshipRepositoryError::InvalidProjection)?;
-            persist_traffic_projection(transaction, sealed).await?;
-            let snapshot = lock_fallback_snapshot(
-                transaction,
-                ProjectionOperationScope::Traffic.as_persisted_str(),
-                &scope_digest,
-                &fingerprint,
-            )
-            .await?
-            .ok_or(RelationshipRepositoryError::InvalidProjection)?;
-            let (declarations, relationships) =
-                lock_projection_children(transaction, snapshot.projection_id).await?;
-            if !declarations.is_empty() {
-                return Err(RelationshipRepositoryError::InvalidProjection);
-            }
-            (snapshot, relationships)
-        }
+    .await?
+    else {
+        return Ok(None);
     };
     let observed_at = observe_post_lock_time(transaction).await?;
     if observed_at < snapshot.completed_at {
@@ -1636,6 +1552,11 @@ pub(crate) async fn load_fallback_traffic_projection<T: PublicTransport>(
     }
     if observed_at - snapshot.completed_at > TimeDelta::seconds(60) {
         return Ok(None);
+    }
+    let (declarations, relationships) =
+        lock_projection_children(transaction, snapshot.projection_id).await?;
+    if !declarations.is_empty() {
+        return Err(RelationshipRepositoryError::InvalidProjection);
     }
     let decision = TrustedRelationshipDecisionInstant::from_locked_traffic_scope(
         transaction_id.clone(),
@@ -1809,6 +1730,77 @@ pub(crate) fn consume_locked_traffic_projection<T: PublicTransport>(
 ) -> Result<(), RelationshipConsumptionError> {
     let current_scope = seal_traffic_fallback_scope(locked, registration)
         .map_err(|_| RelationshipConsumptionError::InvalidWitness)?;
+    if decision_guard.transaction_id != current_scope.transaction_id
+        || decision_guard.scope != current_scope.scope
+        || decision_guard.authenticated_actor_digest != current_scope.authenticated_actor_digest
+        || decision_guard.durable_read_set_digest != current_scope.durable_read_set_digest
+        || !decision_guard
+            .decision
+            .traffic_scope_matches(&current_scope.scope)
+    {
+        return Err(RelationshipConsumptionError::InvalidWitness);
+    }
+    consume_traffic_projection(projection, authority, &decision_guard.decision)
+        .map_err(|_| RelationshipConsumptionError::PolicyDenied)
+}
+
+/// Minimal locked participant-scope sealer for hot-path traffic checks (sends
+/// and typing) where the caller already holds the `FOR UPDATE` lock on
+/// `chat.conversations`. Reads only active participants from `chat.participants`
+/// instead of hydrating full MLS public state, leaves, intervals, and work items.
+pub(crate) async fn seal_minimal_traffic_fallback_scope(
+    transaction: &mut Transaction<'_, Postgres>,
+    conversation_id: Uuid,
+    actor_did: &str,
+    authenticated_actor_digest: [u8; 32],
+    locked_head_digest: [u8; 32],
+) -> Result<LockedTrafficFallbackScope, RelationshipRepositoryError> {
+    if authenticated_actor_digest == [0; 32] || locked_head_digest == [0; 32] {
+        return Err(RelationshipRepositoryError::InvalidProjection);
+    }
+    let transaction_id: String = sqlx::query_scalar("SELECT txid_current()::text")
+        .fetch_one(&mut **transaction)
+        .await?;
+    let mut roster: Vec<String> = sqlx::query_scalar(
+        "SELECT user_did FROM chat.participants \
+          WHERE conversation_id = $1 AND current_membership AND status = 'active'",
+    )
+    .bind(conversation_id)
+    .fetch_all(&mut **transaction)
+    .await?;
+    roster.sort();
+    if roster.is_empty()
+        || roster.windows(2).any(|pair| pair[0] == pair[1])
+        || !roster.iter().any(|did| did == actor_did)
+    {
+        return Err(RelationshipRepositoryError::InvalidProjection);
+    }
+    let scope = TrafficGraphScope {
+        actor: actor_did.to_owned(),
+        members: roster,
+    };
+    let durable_read_set_digest = locked_scope_witness_digest(
+        b"traffic-minimal",
+        &transaction_id,
+        &traffic_scope_digest(&scope),
+        &[&locked_head_digest, &authenticated_actor_digest],
+    );
+    LockedTrafficFallbackScope::from_locked_read_set(
+        transaction_id,
+        scope,
+        authenticated_actor_digest,
+        durable_read_set_digest,
+    )
+}
+
+/// Consume a loaded traffic projection against a resealed minimal traffic scope
+/// witness within the same locked PostgreSQL transaction.
+pub(crate) fn consume_resealed_traffic_projection<T: PublicTransport>(
+    projection: &TrafficProjection,
+    decision_guard: &LockedTrafficDecisionGuard,
+    current_scope: LockedTrafficFallbackScope,
+    authority: &RelationshipAuthority<T>,
+) -> Result<(), RelationshipConsumptionError> {
     if decision_guard.transaction_id != current_scope.transaction_id
         || decision_guard.scope != current_scope.scope
         || decision_guard.authenticated_actor_digest != current_scope.authenticated_actor_digest
@@ -2025,7 +2017,7 @@ async fn lock_fallback_snapshot(
            AND configuration_fingerprint = $3
          ORDER BY completed_at DESC, projection_revision DESC
          LIMIT 1
-         FOR UPDATE
+         FOR SHARE
         "#,
     )
     .bind(operation_scope)
@@ -2048,7 +2040,7 @@ async fn lock_projection_children(
                resolved_group_policy, evidence_kind, fetched_at
           FROM chat.relationship_projection_declarations
          WHERE projection_id = $1
-         FOR UPDATE
+         FOR SHARE
         "#,
     )
     .bind(projection_id)
@@ -2062,7 +2054,7 @@ async fn lock_projection_children(
                evidence_kind, fetched_at
           FROM chat.relationship_projection_relationships
          WHERE projection_id = $1
-         FOR UPDATE
+         FOR SHARE
         "#,
     )
     .bind(projection_id)
@@ -2554,7 +2546,7 @@ pub(super) async fn verify_direct_request_policy<T: PublicTransport>(
     let (projection, decision) =
         load_fallback_relationship_projection(transaction, make_scope()?, authority)
             .await?
-            .ok_or(RelationshipRepositoryError::InvalidProjection)?;
+            .ok_or(RelationshipRepositoryError::StaleOrMissingProjection)?;
     consume_resealed_relationship_projection(
         &projection,
         &decision,
@@ -2635,7 +2627,7 @@ pub(super) async fn verify_direct_request_acceptance_policy<T: PublicTransport>(
     let (projection, decision) =
         load_fallback_relationship_projection(transaction, make_scope()?, authority)
             .await?
-            .ok_or(RelationshipRepositoryError::InvalidProjection)?;
+            .ok_or(RelationshipRepositoryError::StaleOrMissingProjection)?;
     evaluated_decision(consume_resealed_relationship_projection(
         &projection,
         &decision,
@@ -2646,13 +2638,9 @@ pub(super) async fn verify_direct_request_acceptance_policy<T: PublicTransport>(
     ))
 }
 
-/// A direct-request wake never reads a cached/fallback projection. It collects
-/// a fresh bilateral block graph for the pair inside the wake's eligibility
-/// transaction, persists that exact live evidence, then consumes it under the
-/// same transaction. A source that could not answer now (`Unavailable`) or this
-/// server's own store failing (`Database`) decided nothing and is retryable;
-/// unusable evidence is `InvalidProjection`; an authenticated current block is
-/// a negative decision (`Ok(false)`).
+/// Evaluate bilateral block policy for a direct-request wake inside the wake's
+/// eligibility transaction using the prefetched persisted projection. Never
+/// performs outbound HTTPS calls inside the transaction.
 pub(crate) async fn verify_direct_request_wake_policy<T: PublicTransport>(
     transaction: &mut Transaction<'_, Postgres>,
     sender: &str,
@@ -2681,25 +2669,10 @@ pub(crate) async fn verify_direct_request_wake_policy<T: PublicTransport>(
             read_set_digest,
         )
     };
-    require_witness_transaction(transaction, &transaction_id).await?;
-    let allocation = allocate_projection_revision(transaction).await?;
-    // Collection stamps and the persistence observation share the database
-    // timebase of the post-lock decision below.
-    let clock = anchor_projection_clock(&mut **transaction).await?;
-    let projection = authority
-        .collect_block_projection(
-            &clock,
-            allocation,
-            ProjectionOperationScope::DirectRequestPushEligibility,
-            roster,
-        )
-        .await?;
-    let persistence = observe_relationship_persistence(&clock);
-    let sealed = projection
-        .export_persisted(authority, &persistence)
-        .map_err(|_| RelationshipRepositoryError::InvalidProjection)?;
-    persist_relationship_projection(transaction, sealed).await?;
-    let decision = observe_locked_relationship_decision(transaction, make_scope()?).await?;
+    let (projection, decision) =
+        load_fallback_relationship_projection(transaction, make_scope()?, authority)
+            .await?
+            .ok_or(RelationshipRepositoryError::StaleOrMissingProjection)?;
     evaluated_decision(consume_resealed_relationship_projection(
         &projection,
         &decision,
@@ -2710,11 +2683,9 @@ pub(crate) async fn verify_direct_request_wake_policy<T: PublicTransport>(
     ))
 }
 
-/// Reuse the production live AppView traffic graph for a coordinator-verified
+/// Evaluate the persisted AppView traffic graph for a coordinator-verified
 /// federated sender while its signed mutation and conversation head are locked.
-/// Any policy denial is a negative decision (`Ok(false)`); a graph source that
-/// could not answer now is `Unavailable` and this server's own store failing
-/// is `Database`, neither of which decided anything.
+/// Never performs outbound HTTPS calls inside the transaction.
 pub(crate) async fn verify_federated_send_policy<T: PublicTransport>(
     tx: &mut Transaction<'_, Postgres>,
     actor: &str,
@@ -2730,37 +2701,23 @@ pub(crate) async fn verify_federated_send_policy<T: PublicTransport>(
     let transaction_id: String = sqlx::query_scalar("SELECT txid_current()::text")
         .fetch_one(&mut **tx)
         .await?;
-    let revision = allocate_projection_revision(tx).await?;
-    let clock = anchor_projection_clock(&mut **tx).await?;
-    let projection = authority
-        .collect_traffic_projection(&clock, revision, actor.to_owned(), roster)
-        .await?;
-    let observed_at = observe_post_lock_time(tx).await?;
-    let decision = TrustedRelationshipDecisionInstant::from_locked_traffic_scope(
+    let locked_scope = LockedTrafficFallbackScope::from_locked_read_set(
         transaction_id,
         scope,
         authenticated_request_digest,
         locked_head_digest,
-        observed_at,
-    )
-    .ok_or(RelationshipRepositoryError::InvalidProjection)?;
-    let consumed = consume_traffic_projection(&projection, authority, &decision);
+    )?;
+    let (projection, decision) = load_fallback_traffic_projection(tx, locked_scope, authority)
+        .await?
+        .ok_or(RelationshipRepositoryError::StaleOrMissingProjection)?;
+    let consumed = consume_traffic_projection(&projection, authority, &decision.decision);
     Ok(consumed.is_ok())
 }
 
 /// Evaluate every-pair block policy for an invite-link redemption or
 /// `approvalRequired` join-request approval while the conversation head and
-/// current roster are locked.
-///
-/// Explicitly bypasses Bluesky `allowIncoming` declarations (an invite link
-/// bearer already holds the link capability), while enforcing all four Bluesky
-/// block directions across every pair in `roster` (all current participants
-/// plus the joining account).
-///
-/// Returns `Ok(true)` if no pair is blocked, `Ok(false)` if any pair is
-/// blocked (`BlockedRelationship`), `Err(Unavailable)` if the relationship
-/// authority could not be reached (`RelationshipPolicyUnavailable`), or
-/// `Err(Database(_))` on local storage failure.
+/// current roster are locked. Cache-only: reads only persisted fallback
+/// snapshots and never performs outbound HTTPS calls inside the transaction.
 pub(crate) async fn verify_invite_link_block_policy<T: PublicTransport>(
     transaction: &mut Transaction<'_, Postgres>,
     mut roster: Vec<String>,
@@ -2790,23 +2747,10 @@ pub(crate) async fn verify_invite_link_block_policy<T: PublicTransport>(
             read_set_digest,
         )
     };
-    require_witness_transaction(transaction, &transaction_id).await?;
-    let allocation = allocate_projection_revision(transaction).await?;
-    let clock = anchor_projection_clock(&mut **transaction).await?;
-    let projection = authority
-        .collect_block_projection(
-            &clock,
-            allocation,
-            ProjectionOperationScope::RecoveryReservation,
-            roster,
-        )
-        .await?;
-    let persistence = observe_relationship_persistence(&clock);
-    let sealed = projection
-        .export_persisted(authority, &persistence)
-        .map_err(|_| RelationshipRepositoryError::InvalidProjection)?;
-    persist_relationship_projection(transaction, sealed).await?;
-    let decision = observe_locked_relationship_decision(transaction, make_scope()?).await?;
+    let (projection, decision) =
+        load_fallback_relationship_projection(transaction, make_scope()?, authority)
+            .await?
+            .ok_or(RelationshipRepositoryError::StaleOrMissingProjection)?;
     evaluated_decision(consume_resealed_relationship_projection(
         &projection,
         &decision,
@@ -2815,4 +2759,520 @@ pub(crate) async fn verify_invite_link_block_policy<T: PublicTransport>(
         authority,
         false,
     ))
+}
+
+// ============================================================================
+// Lock-free preflight & singleflight coalescing (outside write transactions)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+struct InFlightPrefetchKey {
+    authority_ptr: usize,
+    operation_scope: &'static str,
+    scope_digest: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum CoalescedPrefetchOutcome {
+    Ready,
+    Unavailable,
+    InvalidProjection,
+    Database,
+    Cancelled,
+}
+
+type InFlightMap = HashMap<InFlightPrefetchKey, watch::Receiver<Option<CoalescedPrefetchOutcome>>>;
+
+static IN_FLIGHT_PREFETCH: OnceLock<Mutex<InFlightMap>> = OnceLock::new();
+
+fn in_flight_prefetch_map() -> &'static Mutex<InFlightMap> {
+    IN_FLIGHT_PREFETCH.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct InFlightLeaderGuard {
+    key: InFlightPrefetchKey,
+    sender: Option<watch::Sender<Option<CoalescedPrefetchOutcome>>>,
+}
+
+impl InFlightLeaderGuard {
+    fn finish(mut self, outcome: CoalescedPrefetchOutcome) {
+        if let Ok(mut map) = in_flight_prefetch_map().lock() {
+            map.remove(&self.key);
+        }
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(Some(outcome));
+        }
+    }
+}
+
+impl Drop for InFlightLeaderGuard {
+    fn drop(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            if let Ok(mut map) = in_flight_prefetch_map().lock() {
+                map.remove(&self.key);
+            }
+            let _ = sender.send(Some(CoalescedPrefetchOutcome::Cancelled));
+        }
+    }
+}
+
+enum PrefetchClaim {
+    Leader(InFlightLeaderGuard),
+    Follower(watch::Receiver<Option<CoalescedPrefetchOutcome>>),
+}
+
+fn claim_in_flight_prefetch(key: InFlightPrefetchKey) -> PrefetchClaim {
+    let mut map = in_flight_prefetch_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(receiver) = map.get(&key) {
+        return PrefetchClaim::Follower(receiver.clone());
+    }
+    let (sender, receiver) = watch::channel(None);
+    map.insert(key, receiver);
+    PrefetchClaim::Leader(InFlightLeaderGuard {
+        key,
+        sender: Some(sender),
+    })
+}
+
+fn classify_prefetch_error(error: &RelationshipRepositoryError) -> CoalescedPrefetchOutcome {
+    match error {
+        RelationshipRepositoryError::Unavailable => CoalescedPrefetchOutcome::Unavailable,
+        RelationshipRepositoryError::Database(_) => CoalescedPrefetchOutcome::Database,
+        RelationshipRepositoryError::InvalidProjection
+        | RelationshipRepositoryError::InvalidAuthorityConfiguration(_)
+        | RelationshipRepositoryError::StaleOrMissingProjection => {
+            CoalescedPrefetchOutcome::InvalidProjection
+        }
+    }
+}
+
+fn outcome_to_result(outcome: CoalescedPrefetchOutcome) -> Result<(), RelationshipRepositoryError> {
+    match outcome {
+        CoalescedPrefetchOutcome::Ready => Ok(()),
+        CoalescedPrefetchOutcome::Unavailable | CoalescedPrefetchOutcome::Cancelled => {
+            Err(RelationshipRepositoryError::Unavailable)
+        }
+        CoalescedPrefetchOutcome::InvalidProjection => {
+            Err(RelationshipRepositoryError::InvalidProjection)
+        }
+        CoalescedPrefetchOutcome::Database => Err(RelationshipRepositoryError::Database(
+            sqlx::Error::PoolTimedOut,
+        )),
+    }
+}
+
+async fn observe_pool_time(pool: &PgPool) -> Result<DateTime<Utc>, RelationshipRepositoryError> {
+    if crate::sim_hooks::is_deterministic_clock_active() {
+        return Ok(crate::sim_hooks::current_utc());
+    }
+    Ok(sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(pool)
+        .await?)
+}
+
+async fn allocate_projection_revision_on_pool(
+    pool: &PgPool,
+) -> Result<AllocatedProjectionRevisionGuard, RelationshipRepositoryError> {
+    let allocation = sqlx::query_as::<_, ProjectionAllocationRow>(
+        "SELECT allocation_id, projection_revision FROM chat.allocate_relationship_projection_revision()",
+    )
+    .fetch_one(pool)
+    .await?;
+    AllocatedProjectionRevisionGuard::from_database_allocation(
+        allocation.allocation_id,
+        allocation.projection_revision,
+    )
+    .ok_or(RelationshipRepositoryError::InvalidProjection)
+}
+
+/// Lock-free check for a fresh (<= 60s) persisted fallback snapshot.
+async fn has_fresh_fallback_snapshot(
+    pool: &PgPool,
+    operation_scope: &str,
+    scope_digest: &[u8; 32],
+    configuration_fingerprint: &[u8; 32],
+) -> Result<bool, RelationshipRepositoryError> {
+    let completed_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+        r#"
+        SELECT completed_at
+          FROM chat.relationship_projection_snapshots
+         WHERE operation_scope = $1
+           AND scope_digest = $2
+           AND evidence_kind = 'fallback'
+           AND configuration_fingerprint = $3
+         ORDER BY completed_at DESC, projection_revision DESC
+         LIMIT 1
+        "#,
+    )
+    .bind(operation_scope)
+    .bind(scope_digest.as_slice())
+    .bind(configuration_fingerprint.as_slice())
+    .fetch_optional(pool)
+    .await?;
+    let Some(completed_at) = completed_at else {
+        return Ok(false);
+    };
+    let now = observe_pool_time(pool).await?;
+    Ok(completed_at <= now && now - completed_at <= TimeDelta::seconds(60))
+}
+
+async fn run_coalesced_prefetch<F, Fut>(
+    key: InFlightPrefetchKey,
+    work: F,
+) -> Result<(), RelationshipRepositoryError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), RelationshipRepositoryError>>,
+{
+    match claim_in_flight_prefetch(key) {
+        PrefetchClaim::Leader(guard) => {
+            let result = work().await;
+            let outcome = match &result {
+                Ok(()) => CoalescedPrefetchOutcome::Ready,
+                Err(error) => classify_prefetch_error(error),
+            };
+            guard.finish(outcome);
+            result
+        }
+        PrefetchClaim::Follower(mut receiver) => loop {
+            if let Some(outcome) = *receiver.borrow() {
+                return outcome_to_result(outcome);
+            }
+            if receiver.changed().await.is_err() {
+                return Err(RelationshipRepositoryError::Unavailable);
+            }
+        },
+    }
+}
+
+/// Lock-free preflight for a traffic projection. Checks the persisted fallback
+/// cache without locks; on miss or >60s expiry, coalesces concurrent requests
+/// per `(Traffic, scope_digest)`, collects over HTTPS outside any transaction,
+/// and persists the sealed fallback in a short standalone transaction.
+pub(crate) async fn prefetch_traffic_projection<T: PublicTransport>(
+    pool: &PgPool,
+    actor: &str,
+    members: &[String],
+    authority: &RelationshipAuthority<T>,
+) -> Result<(), RelationshipRepositoryError> {
+    let mut canonical_members = members.to_vec();
+    canonical_members.sort();
+    canonical_members.dedup();
+    if canonical_members.is_empty() || !canonical_members.iter().any(|did| did == actor) {
+        return Ok(());
+    }
+    let scope = TrafficGraphScope {
+        actor: actor.to_owned(),
+        members: canonical_members,
+    };
+    let scope_digest = traffic_scope_digest(&scope);
+    let fingerprint = fixed_configuration_fingerprint()?;
+    let operation_scope = ProjectionOperationScope::Traffic.as_persisted_str();
+    if has_fresh_fallback_snapshot(pool, operation_scope, &scope_digest, &fingerprint).await? {
+        return Ok(());
+    }
+    let key = InFlightPrefetchKey {
+        authority_ptr: (authority as *const RelationshipAuthority<T>) as usize,
+        operation_scope,
+        scope_digest,
+    };
+    run_coalesced_prefetch(key, || async {
+        if has_fresh_fallback_snapshot(pool, operation_scope, &scope_digest, &fingerprint).await? {
+            return Ok(());
+        }
+        let live_allocation = allocate_projection_revision_on_pool(pool).await?;
+        let fallback_allocation = allocate_projection_revision_on_pool(pool).await?;
+        let clock = anchor_projection_clock(pool).await?;
+        let live = authority
+            .collect_traffic_projection(
+                &clock,
+                live_allocation,
+                scope.actor.clone(),
+                scope.members.clone(),
+            )
+            .await
+            .inspect_err(|error| {
+                tracing::error!(?error, "prefetch collect_traffic_projection failed")
+            })?;
+        let observation = observe_relationship_persistence(&clock);
+        let sealed = live
+            .export_persisted_fallback(fallback_allocation, authority, &observation)
+            .map_err(|_| RelationshipRepositoryError::InvalidProjection)?;
+        let mut tx = pool.begin().await?;
+        persist_traffic_projection(&mut tx, sealed).await?;
+        tx.commit().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Lock-free preflight for an admission or block-only relationship projection.
+pub(crate) async fn prefetch_relationship_projection<T: PublicTransport>(
+    pool: &PgPool,
+    operation_scope: ProjectionOperationScope,
+    scope: ProjectionScope,
+    authority: &RelationshipAuthority<T>,
+) -> Result<(), RelationshipRepositoryError> {
+    let scope_digest = relationship_scope_digest(&scope);
+    let fingerprint = fixed_configuration_fingerprint()?;
+    let operation_scope_str = operation_scope.as_persisted_str();
+    if has_fresh_fallback_snapshot(pool, operation_scope_str, &scope_digest, &fingerprint).await? {
+        return Ok(());
+    }
+    let key = InFlightPrefetchKey {
+        authority_ptr: (authority as *const RelationshipAuthority<T>) as usize,
+        operation_scope: operation_scope_str,
+        scope_digest,
+    };
+    run_coalesced_prefetch(key, || async {
+        if has_fresh_fallback_snapshot(pool, operation_scope_str, &scope_digest, &fingerprint)
+            .await?
+        {
+            return Ok(());
+        }
+        let live_allocation = allocate_projection_revision_on_pool(pool).await?;
+        let fallback_allocation = allocate_projection_revision_on_pool(pool).await?;
+        let clock = anchor_projection_clock(pool).await?;
+        let live = match &scope {
+            ProjectionScope::Admission(req) => authority
+                .collect_admission_projection(&clock, live_allocation, operation_scope, req.clone())
+                .await
+                .inspect_err(|error| {
+                    tracing::error!(?error, "prefetch collect_admission_projection failed")
+                })?,
+            ProjectionScope::BlockOnly(s) => authority
+                .collect_block_projection(
+                    &clock,
+                    live_allocation,
+                    operation_scope,
+                    s.members.clone(),
+                )
+                .await
+                .inspect_err(|error| {
+                    tracing::error!(?error, "prefetch collect_block_projection failed")
+                })?,
+        };
+        let observation = observe_relationship_persistence(&clock);
+        let sealed = live
+            .export_persisted_fallback(fallback_allocation, authority, &observation)
+            .map_err(|_| RelationshipRepositoryError::InvalidProjection)?;
+        let mut tx = pool.begin().await?;
+        persist_relationship_projection(&mut tx, sealed).await?;
+        tx.commit().await?;
+        Ok(())
+    })
+    .await
+}
+
+/// Lock-free preflight for a block-only projection over `roster`.
+pub(crate) async fn prefetch_block_projection<T: PublicTransport>(
+    pool: &PgPool,
+    operation_scope: ProjectionOperationScope,
+    roster: &[String],
+    authority: &RelationshipAuthority<T>,
+) -> Result<(), RelationshipRepositoryError> {
+    let mut canonical = roster.to_vec();
+    canonical.sort();
+    canonical.dedup();
+    if canonical.is_empty() {
+        return Ok(());
+    }
+    let scope = ProjectionScope::BlockOnly(
+        plan_block_only_graph(&canonical)
+            .map_err(|_| RelationshipRepositoryError::InvalidProjection)?
+            .scope,
+    );
+    prefetch_relationship_projection(pool, operation_scope, scope, authority).await
+}
+
+/// Always collect a fresh bilateral block projection outside any transaction
+/// (for direct-request push wakes that must not trust a cached snapshot), then
+/// persist it in a short standalone transaction.
+pub(crate) async fn prefetch_fresh_block_projection<T: PublicTransport>(
+    pool: &PgPool,
+    operation_scope: ProjectionOperationScope,
+    roster: &[String],
+    authority: &RelationshipAuthority<T>,
+) -> Result<(), RelationshipRepositoryError> {
+    let mut canonical = roster.to_vec();
+    canonical.sort();
+    canonical.dedup();
+    if canonical.is_empty() {
+        return Ok(());
+    }
+    let live_allocation = allocate_projection_revision_on_pool(pool).await?;
+    let fallback_allocation = allocate_projection_revision_on_pool(pool).await?;
+    let clock = anchor_projection_clock(pool).await?;
+    let live = authority
+        .collect_block_projection(&clock, live_allocation, operation_scope, canonical)
+        .await
+        .inspect_err(|error| {
+            tracing::error!(?error, "prefetch_fresh collect_block_projection failed")
+        })?;
+    let observation = observe_relationship_persistence(&clock);
+    let sealed = live
+        .export_persisted_fallback(fallback_allocation, authority, &observation)
+        .map_err(|_| RelationshipRepositoryError::InvalidProjection)?;
+    let mut tx = pool.begin().await?;
+    persist_relationship_projection(&mut tx, sealed).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Lock-free preflight for hot-path conversation traffic (message sends and
+/// typing indicators). Reads active participants without `FOR UPDATE` locks.
+pub(crate) async fn prefetch_conversation_traffic_projection<T: PublicTransport>(
+    pool: &PgPool,
+    conversation_id: Uuid,
+    actor_did: &str,
+    authority: &RelationshipAuthority<T>,
+) -> Result<(), RelationshipRepositoryError> {
+    let roster: Vec<String> = sqlx::query_scalar(
+        "SELECT user_did FROM chat.participants \
+          WHERE conversation_id = $1 AND current_membership AND status = 'active'",
+    )
+    .bind(conversation_id)
+    .fetch_all(pool)
+    .await?;
+    if roster.is_empty() || !roster.iter().any(|did| did == actor_did) {
+        return Ok(());
+    }
+    prefetch_traffic_projection(pool, actor_did, &roster, authority).await
+}
+
+/// Lock-free preflight for block-only checks over a conversation's current
+/// participants plus any `extra_dids` (e.g. invite-link joiner).
+pub(crate) async fn prefetch_conversation_block_projection<T: PublicTransport>(
+    pool: &PgPool,
+    conversation_id: Uuid,
+    extra_dids: &[String],
+    operation_scope: ProjectionOperationScope,
+    authority: &RelationshipAuthority<T>,
+) -> Result<(), RelationshipRepositoryError> {
+    let mut roster: Vec<String> = sqlx::query_scalar(
+        "SELECT user_did FROM chat.participants \
+          WHERE conversation_id = $1 AND current_membership",
+    )
+    .bind(conversation_id)
+    .fetch_all(pool)
+    .await?;
+    if roster.is_empty() {
+        return Ok(());
+    }
+    roster.extend(extra_dids.iter().cloned());
+    prefetch_block_projection(pool, operation_scope, &roster, authority).await
+}
+
+/// Lock-free preflight for `PendingAdd` policy transitions on a conversation.
+pub(crate) async fn prefetch_conversation_pending_add_projection<T: PublicTransport>(
+    pool: &PgPool,
+    conversation_id: Uuid,
+    inviter_did: &str,
+    add_principals: &[String],
+    authority: &RelationshipAuthority<T>,
+) -> Result<(), RelationshipRepositoryError> {
+    if add_principals.is_empty() {
+        return Ok(());
+    }
+    let mut roster: Vec<String> = sqlx::query_scalar(
+        "SELECT user_did FROM chat.participants \
+          WHERE conversation_id = $1 AND current_membership",
+    )
+    .bind(conversation_id)
+    .fetch_all(pool)
+    .await?;
+    if roster.is_empty() {
+        return Ok(());
+    }
+    let mut pending = add_principals.to_vec();
+    pending.sort();
+    pending.dedup();
+    roster.extend(pending.iter().cloned());
+    roster.sort();
+    roster.dedup();
+    let scope = ProjectionScope::Admission(AdmissionRequest {
+        inviter: inviter_did.to_owned(),
+        roster,
+        pending_recipients: pending,
+        operation: AdmissionOperation::Group,
+    });
+    prefetch_relationship_projection(pool, ProjectionOperationScope::PendingAdd, scope, authority)
+        .await
+}
+
+/// Lock-free preflight for `Acceptance` on a conversation (non-v2 group/direct accept).
+pub(crate) async fn prefetch_conversation_acceptance_projection<T: PublicTransport>(
+    pool: &PgPool,
+    conversation_id: Uuid,
+    accepting_did: &str,
+    authority: &RelationshipAuthority<T>,
+) -> Result<(), RelationshipRepositoryError> {
+    let kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM chat.conversations WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(kind) = kind else {
+        return Ok(());
+    };
+    let operation = match kind.as_str() {
+        "direct" => AdmissionOperation::Direct,
+        "group" => AdmissionOperation::Group,
+        _ => return Ok(()),
+    };
+    let participants: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT user_did, status, created_by_did \
+           FROM chat.participants \
+          WHERE conversation_id = $1 AND current_membership",
+    )
+    .bind(conversation_id)
+    .fetch_all(pool)
+    .await?;
+    let Some((_, _, Some(inviter))) = participants
+        .iter()
+        .find(|(did, status, _)| did == accepting_did && status == "pending")
+    else {
+        return Ok(());
+    };
+    let mut roster: Vec<String> = participants.iter().map(|(did, _, _)| did.clone()).collect();
+    roster.sort();
+    roster.dedup();
+    let scope = ProjectionScope::Admission(AdmissionRequest {
+        inviter: inviter.clone(),
+        roster,
+        pending_recipients: vec![accepting_did.to_owned()],
+        operation,
+    });
+    prefetch_relationship_projection(pool, ProjectionOperationScope::Acceptance, scope, authority)
+        .await
+}
+
+/// Lock-free preflight for `DirectRequestPreparation` over an `(actor_did, recipient_did)` pair.
+pub(crate) async fn prefetch_direct_request_preparation_projection<T: PublicTransport>(
+    pool: &PgPool,
+    actor_did: &str,
+    recipient_did: &str,
+    authority: &RelationshipAuthority<T>,
+) -> Result<(), RelationshipRepositoryError> {
+    let mut roster = vec![actor_did.to_owned(), recipient_did.to_owned()];
+    roster.sort();
+    roster.dedup();
+    if roster.len() != 2 {
+        return Ok(());
+    }
+    let scope = ProjectionScope::Admission(AdmissionRequest {
+        inviter: actor_did.to_owned(),
+        roster,
+        pending_recipients: vec![recipient_did.to_owned()],
+        operation: AdmissionOperation::Direct,
+    });
+    prefetch_relationship_projection(
+        pool,
+        ProjectionOperationScope::DirectRequestPreparation,
+        scope,
+        authority,
+    )
+    .await
 }

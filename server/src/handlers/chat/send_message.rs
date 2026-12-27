@@ -479,181 +479,232 @@ async fn send(
         }
     }
 
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|_| ChatFailure::storage(ENDPOINT))?;
-    let prepared = prelude::prepare_chat_admission(&mut tx, admission)
-        .await
-        .map_err(|e| context::operation_prelude_failure(ENDPOINT, e))?;
-    match prepared {
-        PreparedChatAdmission::Replay(replay) => {
-            let replay_bytes = replay.response_bytes().to_vec();
-            let replayed = serde_json::from_slice::<serde_json::Value>(&replay_bytes).ok();
-            // A pruned send (O7) replays its accepted entry without ciphertext:
-            // nothing is left to fan out or redeliver. It was pruned only once
-            // its audience acknowledged it, it expired, or its sender was deleted.
-            let pruned = replayed
-                .as_ref()
-                .is_some_and(|value| value["entry"]["payloadPruned"] == true);
-            let group_fanout = match replayed.as_ref().filter(|_| !pruned) {
-                Some(val) => {
-                    crate::federation::group_fanout::prepare_group_entry_fanout(&mut tx, val)
-                        .await
-                        .map_err(|_| ChatFailure::storage(ENDPOINT))?
+    let prefetch_conversation_id = admission.conversation_id().ok();
+    let prefetch_actor_did = admission.subject().to_owned();
+    let mut pending_admission = Some(admission);
+
+    for attempt in 0..2 {
+        if let Some(conversation_id) = prefetch_conversation_id {
+            crate::chat_protocol::repository::relationship::prefetch_conversation_traffic_projection(
+                pool,
+                conversation_id,
+                &prefetch_actor_did,
+                runtime.relationship_authority().as_ref(),
+            )
+            .await
+            .map_err(|error| {
+                use crate::chat_protocol::repository::relationship::RelationshipRepositoryError as R;
+                match error {
+                    R::Database(_) => ChatFailure::storage(ENDPOINT),
+                    R::Unavailable => ChatFailure::unavailable(ENDPOINT),
+                    R::InvalidProjection
+                    | R::InvalidAuthorityConfiguration(_)
+                    | R::StaleOrMissingProjection => ChatFailure::protocol(
+                        ENDPOINT,
+                        ChatProtocolErrorCode::RelationshipPolicyUnavailable,
+                    ),
                 }
-                None => None,
-            };
-            let response = context::replay_response(ENDPOINT, &replay)?;
-            let replay_status = replay.status();
-            tx.commit()
-                .await
-                .map_err(|_| ChatFailure::storage(ENDPOINT))?;
-            if let Some(fanout) = group_fanout {
-                runtime.spawn_post_commit_group_entry_fanout(pool, fanout);
+            })?;
+        }
+        let current_admission = match pending_admission.take() {
+            Some(adm) => adm,
+            None => {
+                context::admit_signed_operation_only(pool, runtime, ENDPOINT, headers, body).await?
             }
-            let actor_did = signed_req
-                .pointer("/body/actorDid")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            if !pruned {
+        };
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+        let prepared = prelude::prepare_chat_admission(&mut tx, current_admission)
+            .await
+            .map_err(|e| context::operation_prelude_failure(ENDPOINT, e))?;
+        match prepared {
+            PreparedChatAdmission::Replay(replay) => {
+                let replay_bytes = replay.response_bytes().to_vec();
+                let replayed = serde_json::from_slice::<serde_json::Value>(&replay_bytes).ok();
+                // A pruned send (O7) replays its accepted entry without ciphertext:
+                // nothing is left to fan out or redeliver. It was pruned only once
+                // its audience acknowledged it, it expired, or its sender was deleted.
+                let pruned = replayed
+                    .as_ref()
+                    .is_some_and(|value| value["entry"]["payloadPruned"] == true);
+                let group_fanout = match replayed.as_ref().filter(|_| !pruned) {
+                    Some(val) => {
+                        crate::federation::group_fanout::prepare_group_entry_fanout(&mut tx, val)
+                            .await
+                            .map_err(|_| ChatFailure::storage(ENDPOINT))?
+                    }
+                    None => None,
+                };
+                let response = context::replay_response(ENDPOINT, &replay)?;
+                let replay_status = replay.status();
+                tx.commit()
+                    .await
+                    .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+                if let Some(fanout) = group_fanout {
+                    runtime.spawn_post_commit_group_entry_fanout(pool, fanout);
+                }
+                let actor_did = signed_req
+                    .pointer("/body/actorDid")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                if !pruned {
+                    deliver_message_entry_to_remote_peers(
+                        pool,
+                        actor_did,
+                        &replay_bytes,
+                        replayed.as_ref(),
+                        known_convo_routing.as_ref().map(|(k, r)| (k.as_str(), *r)),
+                    )
+                    .await?;
+                }
+                if let Some((acked_seq, pruned_count)) =
+                    try_ack_after_accepted_send(pool, runtime, actor_did, piggybacked_ack.as_ref())
+                        .await
+                {
+                    let mut replay_val =
+                        replayed.ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
+                    replay_val["acknowledgedSeq"] = serde_json::json!(acked_seq);
+                    replay_val["prunedCount"] = serde_json::json!(pruned_count);
+                    let out_bytes = serde_json::to_vec(&replay_val)
+                        .map_err(|_| ChatFailure::invariant(ENDPOINT))?;
+                    return context::canonical_json_response(ENDPOINT, replay_status, out_bytes);
+                }
+                return Ok(response);
+            }
+            PreparedChatAdmission::First(first) => {
+                let (authority, scope, completion) = first.into_execution_parts();
+                let scope_actor_did = scope.actor_did().to_owned();
+                let scope_actor_device = scope.actor_device_id();
+                let scope_key_id = scope.actor_key_id().map(str::to_owned);
+                let scope_auth_gen = scope.actor_auth_generation();
+                let scope_pubkey = scope.actor_signing_public_key().map(|k| k.to_vec());
+                let (response_bytes, event_position) =
+                    match message_delivery::send_with_receipt_signer(
+                        &mut tx,
+                        &authority,
+                        &scope,
+                        runtime.relationship_authority().as_ref(),
+                        runtime.i13_receipt_signer(),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(MessageDeliveryError::StaleRelationshipProjection) if attempt == 0 => {
+                            let _ = tx.rollback().await;
+                            continue;
+                        }
+                        Err(e) => {
+                            tracing::error!("message_delivery::send error: {:?}", e);
+                            return Err(map_failure(e));
+                        }
+                    };
+                prelude::complete_operation(
+                    &mut tx,
+                    &authority,
+                    scope,
+                    completion,
+                    200,
+                    &response_bytes,
+                    event_position,
+                )
+                .await
+                .map_err(|e| {
+                    tracing::error!("complete_operation error: {:?}", e);
+                    context::operation_prelude_failure(ENDPOINT, e)
+                })?;
+                let response_value =
+                    serde_json::from_slice::<serde_json::Value>(&response_bytes).ok();
+                let piggybacked_outcome = if let Some(ref ack) = piggybacked_ack {
+                    let val = response_value
+                        .as_ref()
+                        .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
+                    let entry_convo = val["entry"]["conversationId"]
+                        .as_str()
+                        .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                        .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
+                    let sequenced_seq = val["entry"]["seq"]
+                        .as_i64()
+                        .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
+                    if ack.conversation_id != entry_convo
+                        || ack.actor_device_id != scope_actor_device
+                    {
+                        return Err(ChatFailure::protocol(
+                            ENDPOINT,
+                            ChatProtocolErrorCode::InvalidRequest,
+                        ));
+                    }
+                    Some(
+                        super::acknowledge_entries::apply_piggybacked_ack_in_local_send_tx(
+                            &mut tx,
+                            &scope_actor_did,
+                            scope_key_id.as_deref(),
+                            scope_auth_gen,
+                            scope_pubkey.as_deref(),
+                            ack,
+                            sequenced_seq,
+                            ENDPOINT,
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+                let group_fanout = match &response_value {
+                    Some(val) => {
+                        crate::federation::group_fanout::prepare_group_entry_fanout(&mut tx, val)
+                            .await
+                            .map_err(|_| ChatFailure::storage(ENDPOINT))?
+                    }
+                    None => None,
+                };
+                let local_push = match &response_value {
+                    Some(val) if runtime.push_gateway_client().is_some() => {
+                        crate::push_gateway::client::prepare_local_entry_wake(&mut tx, val)
+                            .await
+                            .map_err(|_| ChatFailure::storage(ENDPOINT))?
+                    }
+                    _ => None,
+                };
+                tx.commit().await.map_err(|e| {
+                    tracing::error!("tx.commit error: {:?}", e);
+                    ChatFailure::storage(ENDPOINT)
+                })?;
+                if let Some(fanout) = group_fanout {
+                    runtime.spawn_post_commit_group_entry_fanout(pool, fanout);
+                }
+                if let Some(wake) = local_push {
+                    runtime.spawn_post_commit_local_push(pool, wake);
+                }
+                runtime.notify_events();
                 deliver_message_entry_to_remote_peers(
                     pool,
-                    actor_did,
-                    &replay_bytes,
-                    replayed.as_ref(),
+                    authority.subject().as_str(),
+                    &response_bytes,
+                    response_value.as_ref(),
                     known_convo_routing.as_ref().map(|(k, r)| (k.as_str(), *r)),
                 )
                 .await?;
-            }
-            if let Some((acked_seq, pruned_count)) =
-                try_ack_after_accepted_send(pool, runtime, actor_did, piggybacked_ack.as_ref())
-                    .await
-            {
-                let mut replay_val = replayed.ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
-                replay_val["acknowledgedSeq"] = serde_json::json!(acked_seq);
-                replay_val["prunedCount"] = serde_json::json!(pruned_count);
-                let out_bytes = serde_json::to_vec(&replay_val)
-                    .map_err(|_| ChatFailure::invariant(ENDPOINT))?;
-                return context::canonical_json_response(ENDPOINT, replay_status, out_bytes);
-            }
-            Ok(response)
-        }
-        PreparedChatAdmission::First(first) => {
-            let (authority, scope, completion) = first.into_execution_parts();
-            let scope_actor_did = scope.actor_did().to_owned();
-            let scope_actor_device = scope.actor_device_id();
-            let scope_key_id = scope.actor_key_id().map(str::to_owned);
-            let scope_auth_gen = scope.actor_auth_generation();
-            let scope_pubkey = scope.actor_signing_public_key().map(|k| k.to_vec());
-            let (response_bytes, event_position) = message_delivery::send_with_receipt_signer(
-                &mut tx,
-                &authority,
-                &scope,
-                runtime.relationship_authority().as_ref(),
-                runtime.i13_receipt_signer(),
-            )
-            .await
-            .map_err(|e| {
-                tracing::error!("message_delivery::send error: {:?}", e);
-                map_failure(e)
-            })?;
-            prelude::complete_operation(
-                &mut tx,
-                &authority,
-                scope,
-                completion,
-                200,
-                &response_bytes,
-                event_position,
-            )
-            .await
-            .map_err(|e| {
-                tracing::error!("complete_operation error: {:?}", e);
-                context::operation_prelude_failure(ENDPOINT, e)
-            })?;
-            let response_value = serde_json::from_slice::<serde_json::Value>(&response_bytes).ok();
-            let piggybacked_outcome = if let Some(ref ack) = piggybacked_ack {
-                let val = response_value
-                    .as_ref()
-                    .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
-                let entry_convo = val["entry"]["conversationId"]
-                    .as_str()
-                    .and_then(|s| uuid::Uuid::parse_str(s).ok())
-                    .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
-                let sequenced_seq = val["entry"]["seq"]
-                    .as_i64()
-                    .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
-                if ack.conversation_id != entry_convo || ack.actor_device_id != scope_actor_device {
-                    return Err(ChatFailure::protocol(
-                        ENDPOINT,
-                        ChatProtocolErrorCode::InvalidRequest,
-                    ));
-                }
-                Some(
-                    super::acknowledge_entries::apply_piggybacked_ack_in_local_send_tx(
-                        &mut tx,
-                        &scope_actor_did,
-                        scope_key_id.as_deref(),
-                        scope_auth_gen,
-                        scope_pubkey.as_deref(),
-                        ack,
-                        sequenced_seq,
-                        ENDPOINT,
-                    )
-                    .await?,
-                )
-            } else {
-                None
-            };
-            let group_fanout = match &response_value {
-                Some(val) => {
-                    crate::federation::group_fanout::prepare_group_entry_fanout(&mut tx, val)
-                        .await
-                        .map_err(|_| ChatFailure::storage(ENDPOINT))?
-                }
-                None => None,
-            };
-            let local_push = match &response_value {
-                Some(val) if runtime.push_gateway_client().is_some() => {
-                    crate::push_gateway::client::prepare_local_entry_wake(&mut tx, val)
-                        .await
-                        .map_err(|_| ChatFailure::storage(ENDPOINT))?
-                }
-                _ => None,
-            };
-            tx.commit().await.map_err(|e| {
-                tracing::error!("tx.commit error: {:?}", e);
-                ChatFailure::storage(ENDPOINT)
-            })?;
-            if let Some(fanout) = group_fanout {
-                runtime.spawn_post_commit_group_entry_fanout(pool, fanout);
-            }
-            if let Some(wake) = local_push {
-                runtime.spawn_post_commit_local_push(pool, wake);
-            }
-            runtime.notify_events();
-            deliver_message_entry_to_remote_peers(
-                pool,
-                authority.subject().as_str(),
-                &response_bytes,
-                response_value.as_ref(),
-                known_convo_routing.as_ref().map(|(k, r)| (k.as_str(), *r)),
-            )
-            .await?;
 
-            if let Some((acked_seq, pruned_count)) = piggybacked_outcome {
-                let mut out_val = response_value.ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
-                out_val["acknowledgedSeq"] = serde_json::json!(acked_seq);
-                out_val["prunedCount"] = serde_json::json!(pruned_count);
-                let out_bytes =
-                    serde_json::to_vec(&out_val).map_err(|_| ChatFailure::invariant(ENDPOINT))?;
-                return context::canonical_json_response(ENDPOINT, 200, out_bytes);
-            }
+                if let Some((acked_seq, pruned_count)) = piggybacked_outcome {
+                    let mut out_val =
+                        response_value.ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
+                    out_val["acknowledgedSeq"] = serde_json::json!(acked_seq);
+                    out_val["prunedCount"] = serde_json::json!(pruned_count);
+                    let out_bytes = serde_json::to_vec(&out_val)
+                        .map_err(|_| ChatFailure::invariant(ENDPOINT))?;
+                    return context::canonical_json_response(ENDPOINT, 200, out_bytes);
+                }
 
-            context::canonical_json_response(ENDPOINT, 200, response_bytes)
+                return context::canonical_json_response(ENDPOINT, 200, response_bytes);
+            }
         }
     }
+    Err(ChatFailure::protocol(
+        ENDPOINT,
+        ChatProtocolErrorCode::RelationshipPolicyUnavailable,
+    ))
 }
 
 async fn deliver_message_entry_to_remote_peers(
@@ -920,7 +971,8 @@ fn map_failure(error: MessageDeliveryError) -> ChatFailure {
         MessageDeliveryError::RecipientNotReady => {
             ChatFailure::protocol(ENDPOINT, C::RecipientNotReady)
         }
-        MessageDeliveryError::RelationshipPolicyUnavailable => {
+        MessageDeliveryError::RelationshipPolicyUnavailable
+        | MessageDeliveryError::StaleRelationshipProjection => {
             ChatFailure::protocol(ENDPOINT, C::RelationshipPolicyUnavailable)
         }
         MessageDeliveryError::RelationshipSourceUnavailable => ChatFailure::unavailable(ENDPOINT),

@@ -19,10 +19,6 @@ use uuid::Uuid;
 use super::{delivery, prelude::ScopeBoundBusinessAuthority};
 use crate::chat_protocol::{
     relationship_policy::{PublicTransport, RelationshipAuthority},
-    state_machine::{
-        FederatedOperationAdmission, HydrationAuthority, LockedRegistrationProjection,
-        StateMachineError,
-    },
     transcript::{self, CanonicalValueRef, VerifiedSignedMutation},
     validation::CanonicalUuidV4,
 };
@@ -40,6 +36,10 @@ pub(crate) enum MessageDeliveryError {
     RelationshipPolicyUnavailable,
     /// A relationship source could not answer now: nothing was decided.
     RelationshipSourceUnavailable,
+    /// No fresh (<= 60s) persisted traffic projection matched the locked
+    /// active-participant scope (cold cache, TTL expiry, or concurrent roster
+    /// drift). Callers may roll back and retry lock-free preflight at most once.
+    StaleRelationshipProjection,
     BlockedRelationship,
     RateLimited,
     BlobNotFound,
@@ -309,18 +309,44 @@ async fn require_recipient_ready(
     }
 }
 
+fn locked_head_digest(head: &Head) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"CATBIRD-TRAFFIC-LOCKED-HEAD\0");
+    hasher.update(head.coordinate.conversation_id.as_bytes());
+    hasher.update(head.coordinate.generation.to_be_bytes());
+    hasher.update(head.coordinate.state_version.to_be_bytes());
+    hasher.update(head.coordinate.group_id);
+    hasher.update(head.coordinate.epoch.to_be_bytes());
+    hasher.update(head.coordinate.group_context_hash);
+    hasher.update(head.coordinate.confirmation_tag);
+    hasher.update(head.next_seq.to_be_bytes());
+    hasher.finalize().into()
+}
+
+fn scope_authority_actor_digest(authority: &ScopeBoundBusinessAuthority) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"CATBIRD-TRAFFIC-SCOPE-ACTOR\0");
+    hasher.update(authority.actor_did().as_bytes());
+    hasher.update(authority.actor_device_id().as_bytes());
+    if let Some(key) = authority.actor_signing_public_key() {
+        hasher.update(key);
+    }
+    hasher.finalize().into()
+}
+
 async fn require_relationship_policy<T: PublicTransport>(
     tx: &mut Transaction<'_, Postgres>,
     authority: &ScopeBoundBusinessAuthority,
-    coordinate: Coordinate,
+    head: &Head,
     relationship_authority: &RelationshipAuthority<T>,
 ) -> Result<(), MessageDeliveryError> {
     require_traffic_policy(
         tx,
-        coordinate.conversation_id,
-        authority.trusted_instant(),
+        head.coordinate.conversation_id,
+        authority.actor_did(),
+        scope_authority_actor_digest(authority),
+        locked_head_digest(head),
         relationship_authority,
-        |hydration| hydration.locked_registration_from_scope_authority(authority),
     )
     .await
 }
@@ -338,78 +364,77 @@ pub(crate) async fn require_relayed_traffic_policy<T: PublicTransport>(
     message_id: Uuid,
     entry_id: Uuid,
     signed_bytes: &[u8],
-    trusted_now: DateTime<Utc>,
+    _trusted_now: DateTime<Utc>,
     relationship_authority: &RelationshipAuthority<T>,
 ) -> Result<(), MessageDeliveryError> {
-    let transaction_id: String = sqlx::query_scalar("SELECT txid_current()::text")
-        .fetch_one(&mut **tx)
-        .await?;
-    let admission = FederatedOperationAdmission::seal(
-        mutation.actor_did().clone(),
-        mutation.actor_device_id().clone(),
-        mutation.key_id().clone(),
-        *mutation.historical_public_key(),
-        mutation.auth_generation(),
-        trusted_now,
-        transaction_id,
-        crate::identity::canonical_did(caller_ds).to_owned(),
-        conversation_id,
-        entry_id,
-        Sha256::digest(signed_bytes).into(),
-        message_id,
-        "blue.catbird.chat.sendMessage".to_owned(),
-        *mutation.request_digest(),
-        *mutation.signature(),
-    )
-    .map_err(|error| {
-        tracing::error!(?error, "relayed traffic admission failed");
-        MessageDeliveryError::RelationshipPolicyUnavailable
-    })?;
+    let mut actor_hasher = Sha256::new();
+    actor_hasher.update(b"CATBIRD-TRAFFIC-RELAYED-ACTOR\0");
+    actor_hasher.update(mutation.actor_did().as_str().as_bytes());
+    actor_hasher.update(mutation.actor_device_id().as_bytes());
+    actor_hasher.update(mutation.historical_public_key());
+    actor_hasher.update(mutation.request_digest());
+    actor_hasher.update(mutation.signature());
+    let actor_digest: [u8; 32] = actor_hasher.finalize().into();
+
+    let mut head_hasher = Sha256::new();
+    head_hasher.update(b"CATBIRD-TRAFFIC-RELAYED-HEAD\0");
+    head_hasher.update(conversation_id.as_bytes());
+    head_hasher.update(crate::identity::canonical_did(caller_ds).as_bytes());
+    head_hasher.update(entry_id.as_bytes());
+    head_hasher.update(message_id.as_bytes());
+    head_hasher.update(Sha256::digest(signed_bytes));
+    let head_digest: [u8; 32] = head_hasher.finalize().into();
+
     require_traffic_policy(
         tx,
         conversation_id,
-        trusted_now,
+        mutation.actor_did().as_str(),
+        actor_digest,
+        head_digest,
         relationship_authority,
-        |hydration| hydration.locked_registration_from_federated_admission(&admission),
     )
     .await
 }
 
-/// The traffic relationship check of the actor `registration` binds, over the
-/// conversation whose head this transaction locked: a block is
-/// `BlockedRelationship`.
+/// Minimal participant-scope traffic relationship check over the conversation
+/// whose head this transaction already locked. Reads only active participants
+/// from `chat.participants` and consumes a persisted fallback traffic snapshot
+/// without performing full conversation hydration or outbound HTTPS calls.
 async fn require_traffic_policy<T: PublicTransport>(
     tx: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
-    locked_at: DateTime<Utc>,
+    actor_did: &str,
+    authenticated_actor_digest: [u8; 32],
+    locked_head_digest: [u8; 32],
     relationship_authority: &RelationshipAuthority<T>,
-    registration: impl FnOnce(
-        &HydrationAuthority,
-    ) -> Result<LockedRegistrationProjection, StateMachineError>,
 ) -> Result<(), MessageDeliveryError> {
-    let aggregate = super::core::hydrate_locked_conversation_state(tx, conversation_id, locked_at)
-        .await
-        .map_err(hydration_failure)?;
-    let hydration = HydrationAuthority::from_locked_conversation(&aggregate).map_err(|error| {
-        tracing::error!(?error, "traffic hydration authority failed");
-        MessageDeliveryError::RelationshipPolicyUnavailable
-    })?;
-    let registration = registration(&hydration).map_err(|error| {
-        tracing::error!(?error, "traffic registration authority failed");
-        MessageDeliveryError::RelationshipPolicyUnavailable
-    })?;
-    let fallback = super::relationship::seal_traffic_fallback_scope(&aggregate, &registration)
-        .map_err(relationship_failure)?;
+    let fallback = super::relationship::seal_minimal_traffic_fallback_scope(
+        tx,
+        conversation_id,
+        actor_did,
+        authenticated_actor_digest,
+        locked_head_digest,
+    )
+    .await
+    .map_err(relationship_failure)?;
     let (projection, decision) =
         super::relationship::load_fallback_traffic_projection(tx, fallback, relationship_authority)
             .await
             .map_err(relationship_failure)?
-            .ok_or(MessageDeliveryError::RelationshipPolicyUnavailable)?;
-    super::relationship::consume_locked_traffic_projection(
+            .ok_or(MessageDeliveryError::StaleRelationshipProjection)?;
+    let resealed = super::relationship::seal_minimal_traffic_fallback_scope(
+        tx,
+        conversation_id,
+        actor_did,
+        authenticated_actor_digest,
+        locked_head_digest,
+    )
+    .await
+    .map_err(relationship_failure)?;
+    super::relationship::consume_resealed_traffic_projection(
         &projection,
         &decision,
-        &aggregate,
-        &registration,
+        resealed,
         relationship_authority,
     )
     .map_err(|error| match error {
@@ -424,6 +449,7 @@ async fn require_traffic_policy<T: PublicTransport>(
 
 /// The traffic check's conversation hydration failed. This DS's store failing,
 /// at any depth, is storage; anything else leaves the policy unevaluated.
+#[cfg(test)]
 fn hydration_failure(error: super::core::ConversationStateHydrationError) -> MessageDeliveryError {
     use super::core::{
         ConversationHeadHydrationError as Head, ConversationStateHydrationError as State,
@@ -466,6 +492,7 @@ fn relationship_failure(
     match error {
         R::Database(error) => MessageDeliveryError::Database(error),
         R::Unavailable => MessageDeliveryError::RelationshipSourceUnavailable,
+        R::StaleOrMissingProjection => MessageDeliveryError::StaleRelationshipProjection,
         error @ (R::InvalidProjection | R::InvalidAuthorityConfiguration(_)) => {
             tracing::error!(?error, "traffic relationship policy could not be evaluated");
             MessageDeliveryError::RelationshipPolicyUnavailable
@@ -619,7 +646,7 @@ pub(crate) async fn send_with_receipt_signer<T: PublicTransport>(
         }
         require_locked_application_audience(tx, head.coordinate, head.next_seq, scope).await?;
         require_recipient_ready(tx, head.coordinate, &scope, &head).await?;
-        require_relationship_policy(tx, scope, head.coordinate, relationship_authority).await?;
+        require_relationship_policy(tx, scope, &head, relationship_authority).await?;
         let message_id = Uuid::from_bytes(*projection.message_id().as_bytes());
         validate_application_message(&projection)?;
         let send_counter = i64::try_from(projection.send_counter())
@@ -884,7 +911,7 @@ pub(crate) async fn typing<T: PublicTransport>(
     let head = lock_head(tx, expected).await?;
     require_current_leaf(tx, head.coordinate, scope).await?;
     require_recipient_ready(tx, head.coordinate, scope, &head).await?;
-    require_relationship_policy(tx, scope, head.coordinate, relationship_authority).await?;
+    require_relationship_policy(tx, scope, &head, relationship_authority).await?;
     let now = scope.trusted_instant();
     let state = projection.is_typing();
     admit_typing(

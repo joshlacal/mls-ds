@@ -632,7 +632,9 @@ async fn execute_first_submit_transition<T: PublicTransport>(
                 relationship_authority,
             )
             .await?
-            .ok_or(SubmitTransitionFacadeError::InvalidCanonicalMaterial)?;
+            .ok_or(SubmitTransitionFacadeError::Relationship(
+                RelationshipRepositoryError::StaleOrMissingProjection,
+            ))?;
             hydration.plan_policy(
                 &aggregate,
                 entry,

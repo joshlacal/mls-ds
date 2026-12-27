@@ -3031,6 +3031,7 @@ pub async fn sequence_relayed_group_transition<T: PublicTransport>(
                         // A source that could not answer now, or this DS's
                         // relationship authority unconfigured, decided nothing.
                         e @ (Relationship::Unavailable
+                        | Relationship::StaleOrMissingProjection
                         | Relationship::InvalidAuthorityConfiguration(_)) => {
                             FederationError::RelationshipPolicyUnavailable {
                                 reason: format!("relationship projection failed: {e:?}"),
@@ -3039,8 +3040,8 @@ pub async fn sequence_relayed_group_transition<T: PublicTransport>(
                         // Unusable evidence refuses, as the local transition does.
                         Relationship::InvalidProjection => FederationError::BlockedRelationship,
                     })?
-                    .ok_or_else(|| FederationError::InvalidEnvelope {
-                        reason: "missing relationship projection".to_string(),
+                    .ok_or_else(|| FederationError::RelationshipPolicyUnavailable {
+                        reason: "stale or missing relationship projection".to_string(),
                     })?;
             hydration
                 .plan_policy(
