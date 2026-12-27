@@ -223,7 +223,6 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
         });
     }
 
-    let now = crate::sim_hooks::current_utc();
     let mut tx = pool.begin().await?;
 
     // 1. Bulk-check existing `outbound_queue` IDs before policy and caps.
@@ -311,11 +310,35 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
         }
     }
 
+    // Fence handoff through settlement. A token match in the INSERT alone
+    // could race a reclaim before the source UPDATE. Lock in stable ID order
+    // after the peer locks, then check expiry after any wait. A superseded or
+    // expired claim must neither consume capacity nor charge a retry.
+    let tokens: Vec<Option<Uuid>> = rows.iter().map(|row| row.claim_token).collect();
+    let locked: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT q.id, q.claim_expires_at FROM federation_outbox q \
+         JOIN unnest($1::text[], $2::uuid[]) AS t(id, claim_token) \
+           ON q.id = t.id AND q.claim_token = t.claim_token \
+         WHERE q.status = 'in_flight' AND q.claim_expires_at IS NOT NULL \
+         ORDER BY q.id FOR UPDATE OF q",
+    )
+    .bind(&all_ids)
+    .bind(&tokens)
+    .fetch_all(&mut *tx)
+    .await?;
+    let now = crate::sim_hooks::current_utc();
+    let live: HashSet<String> = locked
+        .into_iter()
+        .filter_map(|(id, deadline)| (deadline > now).then_some(id))
+        .collect();
     let mut to_insert: Vec<(&'a FederationOutboxRow, String)> = Vec::new();
     let mut accepted_candidates: Vec<&'a FederationOutboxRow> = Vec::new();
     let mut rejected: Vec<(&'a FederationOutboxRow, FederationError)> = Vec::new();
 
     for row in rows {
+        if !live.contains(&row.id) {
+            continue;
+        }
         if existing_ids.contains(&row.id) {
             accepted_candidates.push(row);
             continue;
@@ -485,6 +508,9 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
         HashSet::new()
     };
 
+    if write_err.is_none() && settled_ids.len() != accepted_candidates.len() {
+        write_err = Some(sqlx::Error::RowNotFound);
+    }
     if let Some(err) = write_err {
         let _ = tx.rollback().await;
         let err_msg = err.to_string();
@@ -514,16 +540,10 @@ async fn handoff_batch_to_outbound_queue_with_caps<'a>(
         });
     }
 
-    let mut accepted = Vec::with_capacity(settled_ids.len());
-    for row in accepted_candidates {
-        if settled_ids.contains(&row.id) {
-            accepted.push(row);
-        } else {
-            rejected.push((row, FederationError::Database(sqlx::Error::RowNotFound)));
-        }
-    }
-
-    Ok(BatchHandoffOutcome { accepted, rejected })
+    Ok(BatchHandoffOutcome {
+        accepted: accepted_candidates,
+        rejected,
+    })
 }
 
 /// Claim up to `limit` due `pending` rows, flipping them to `in_flight`
@@ -883,6 +903,93 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(stored, "stale");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn batch_rechecks_ownership_and_expiry_after_waiting_for_claim_locks() {
+        let (pool, _db) = fresh_db::fresh_legacy_pool("fed_claim_", 3, 1).await;
+        let t0 = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+        let clock = Arc::new(ManualDsClock::new(t0));
+        scope_ds_clock(clock.clone(), async {
+            sqlx::query(
+                "INSERT INTO federation_peers (ds_did, status, trust_score, max_requests_per_minute, created_at, updated_at) \
+                 VALUES ('did:web:peer.example.com', 'allow', 1000, 60, $1, $1)",
+            )
+            .bind(t0)
+            .execute(&pool)
+            .await
+            .unwrap();
+            for id in ["job-a", "job-b", "job-c"] {
+                insert_job(&pool, id, t0).await;
+            }
+            let rows = claim_due_rows(&pool, 3).await.unwrap();
+            assert_eq!(rows.len(), 3);
+            let wait = chrono::TimeDelta::seconds(5);
+            sqlx::query("UPDATE federation_outbox SET claim_expires_at = $1 WHERE id = 'job-b'")
+                .bind(t0 + wait)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            // A rival has replaced A's token but has not committed. B expires
+            // while this worker waits. Only C may take the last queue slot.
+            let mut rival = pool.begin().await.unwrap();
+            let replacement = Uuid::new_v4();
+            let blocker: i32 = sqlx::query_scalar(
+                "UPDATE federation_outbox SET claim_token = $1 WHERE id = 'job-a' RETURNING pg_backend_pid()",
+            )
+            .bind(replacement)
+            .fetch_one(&mut *rival)
+            .await
+            .unwrap();
+            let release = async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    loop {
+                        let waiting: bool = sqlx::query_scalar(
+                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                             WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                        )
+                        .bind(blocker)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                        if waiting {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the worker must wait on the rival's source row");
+                clock.advance(wait);
+                rival.commit().await.unwrap();
+            };
+            let handoff = handoff_batch_to_outbound_queue_with_caps(&pool, &rows, 1, 1);
+            let (outcome, ()) = tokio::join!(handoff, release);
+            let outcome = outcome.unwrap();
+            assert_eq!(outcome.accepted.len(), 1);
+            assert_eq!(outcome.accepted[0].id, "job-c");
+            assert!(outcome.rejected.is_empty());
+            let enqueued: Vec<String> = sqlx::query_scalar("SELECT id FROM outbound_queue")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            assert_eq!(enqueued, ["job-c"]);
+            let owner: Uuid = sqlx::query_scalar(
+                "SELECT claim_token FROM federation_outbox \
+                 WHERE id = 'job-a' AND status = 'in_flight' AND attempts = 0",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(owner, replacement);
+            assert_eq!(reclaim_stuck_in_flight(&pool, TABLE_NAME).await.unwrap(), 1);
+            let reclaimed = claim_due_rows(&pool, 3).await.unwrap();
+            assert_eq!(reclaimed.len(), 1);
+            assert_eq!(reclaimed[0].id, "job-b");
+            assert_eq!(reclaimed[0].attempts, 0);
         })
         .await;
     }
