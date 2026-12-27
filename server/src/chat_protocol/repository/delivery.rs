@@ -906,6 +906,29 @@ pub(crate) async fn insert_entry_recipients(
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct EventRoutingIds {
+    #[serde(rename = "conversationId")]
+    conversation_id: Option<String>,
+    #[serde(rename = "welcomeId")]
+    welcome_id: Option<String>,
+}
+
+fn extract_event_routing_ids(payload_bytes: &[u8]) -> (Option<Uuid>, Option<Uuid>) {
+    let Ok(parsed) = serde_json::from_slice::<EventRoutingIds>(payload_bytes) else {
+        return (None, None);
+    };
+    let conversation_id = parsed
+        .conversation_id
+        .as_deref()
+        .and_then(|value| Uuid::parse_str(value).ok());
+    let welcome_id = parsed
+        .welcome_id
+        .as_deref()
+        .and_then(|value| Uuid::parse_str(value).ok());
+    (conversation_id, welcome_id)
+}
+
 /// Append one `chat.events` row and return its DB-allocated `event_position`.
 ///
 /// `event_position` is a `GENERATED ALWAYS AS IDENTITY` column, so the database
@@ -918,13 +941,14 @@ pub(crate) async fn append_event(
     event: &NewEvent,
 ) -> Result<i64, DeliveryRepositoryError> {
     let payload_sha256 = Sha256::digest(&event.payload_bytes).to_vec();
+    let (conversation_id, welcome_id) = extract_event_routing_ids(&event.payload_bytes);
 
     let event_position: i64 = sqlx::query_scalar(
         r#"
         INSERT INTO chat.events(
             event_id, event_kind, payload_bytes, payload_sha256,
-            created_at, protocol_instance_id
-        ) VALUES ($1, $2, $3, $4, $5, $6)
+            created_at, protocol_instance_id, conversation_id, welcome_id
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         RETURNING event_position
         "#,
     )
@@ -934,6 +958,8 @@ pub(crate) async fn append_event(
     .bind(&payload_sha256)
     .bind(event.created_at)
     .bind(event.protocol_instance_id)
+    .bind(conversation_id)
+    .bind(welcome_id)
     .fetch_one(&mut **transaction)
     .await?;
 

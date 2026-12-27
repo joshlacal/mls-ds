@@ -273,15 +273,36 @@ pub(crate) struct ConsumedTicket {
     pub(crate) consumed_at: DateTime<Utc>,
 }
 
+/// Cached immutable protocol instance and rarely changing retention floor
+/// metadata, invalidated on PostgreSQL `chat_dispatch_control` updates.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CachedProtocolFence {
+    pub(crate) protocol_instance_id: Uuid,
+    pub(crate) cursor_key_id: String,
+    pub(crate) retained_floor: i64,
+}
+
 /// Revalidate a live subscription's exact authority without consuming a new
-/// ticket. Every idle/live loop calls this under fresh PostgreSQL locks before
-/// forwarding durable or ephemeral data, so revocation and auth-generation
-/// rebinds take effect even when the event high-water does not advance.
+/// ticket. Called when delivering events or on coarse safety-net reconciliation
+/// intervals. When `cached_fence` is supplied, validates protocol instance and
+/// retention floor against the invalidated in-memory cache without locking
+/// singleton rows in `chat.protocol_instances` or `chat.event_retention`.
 pub(crate) async fn revalidate_consumed_ticket(
     transaction: &mut Transaction<'_, Postgres>,
     ticket: &ConsumedTicket,
     cursor_position: i64,
     observed_at: DateTime<Utc>,
+) -> Result<(), TicketRepositoryError> {
+    revalidate_consumed_ticket_with_fence(transaction, ticket, cursor_position, observed_at, None)
+        .await
+}
+
+pub(crate) async fn revalidate_consumed_ticket_with_fence(
+    transaction: &mut Transaction<'_, Postgres>,
+    ticket: &ConsumedTicket,
+    cursor_position: i64,
+    observed_at: DateTime<Utc>,
+    cached_fence: Option<&CachedProtocolFence>,
 ) -> Result<(), TicketRepositoryError> {
     if observed_at >= ticket.expires_at {
         return Err(TicketRepositoryError::TicketExpired);
@@ -304,18 +325,26 @@ pub(crate) async fn revalidate_consumed_ticket(
     if !device_active {
         return Err(TicketRepositoryError::DeviceBindingMismatch);
     }
-    let fence: Option<(Uuid, String, i64)> = sqlx::query_as(
-        r#"SELECT protocol.protocol_instance_id, protocol.cursor_key_id,
-                  retention.retained_floor
-             FROM chat.protocol_instances protocol
-             JOIN chat.event_retention retention USING(protocol_instance_id)
-            WHERE protocol.singleton=TRUE
-            FOR SHARE OF protocol, retention"#,
-    )
-    .fetch_optional(&mut **transaction)
-    .await?;
-    let Some((protocol_instance_id, cursor_key_id, retained_floor)) = fence else {
-        return Err(TicketRepositoryError::SessionIncomplete);
+    let (protocol_instance_id, cursor_key_id, retained_floor) = if let Some(fence) = cached_fence {
+        (
+            fence.protocol_instance_id,
+            fence.cursor_key_id.clone(),
+            fence.retained_floor,
+        )
+    } else {
+        let fence: Option<(Uuid, String, i64)> = sqlx::query_as(
+            r#"SELECT protocol.protocol_instance_id, protocol.cursor_key_id,
+                      retention.retained_floor
+                 FROM chat.protocol_instances protocol
+                 JOIN chat.event_retention retention USING(protocol_instance_id)
+                WHERE protocol.singleton=TRUE"#,
+        )
+        .fetch_optional(&mut **transaction)
+        .await?;
+        let Some(fence) = fence else {
+            return Err(TicketRepositoryError::SessionIncomplete);
+        };
+        fence
     };
     if protocol_instance_id != ticket.protocol_instance_id || cursor_key_id != ticket.cursor_key_id
     {
@@ -628,6 +657,103 @@ pub(crate) async fn insert_event_cursor_receipt(
     .bind(receipt.canonical_envelope_sha256.map(|hash| hash.to_vec()))
     .bind(receipt.created_at)
     .bind(receipt.expires_at)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+/// Persist a batch of sealed event-cursor receipts in exact chain order using
+/// one set-based `INSERT ... SELECT FROM unnest(...) WITH ORDINALITY`.
+pub(crate) async fn insert_event_cursor_receipts_batch(
+    transaction: &mut Transaction<'_, Postgres>,
+    receipts: &[NewEventCursorReceipt],
+) -> Result<(), TicketRepositoryError> {
+    if receipts.is_empty() {
+        return Ok(());
+    }
+    for receipt in receipts {
+        receipt.validate()?;
+    }
+
+    let len = receipts.len();
+    let mut cursor_hashes: Vec<Vec<u8>> = Vec::with_capacity(len);
+    let mut inventory_session_ids: Vec<Uuid> = Vec::with_capacity(len);
+    let mut user_dids: Vec<&str> = Vec::with_capacity(len);
+    let mut device_ids: Vec<Uuid> = Vec::with_capacity(len);
+    let mut jkts: Vec<Option<&str>> = Vec::with_capacity(len);
+    let mut auth_generations: Vec<i64> = Vec::with_capacity(len);
+    let mut protocol_instance_ids: Vec<Uuid> = Vec::with_capacity(len);
+    let mut cursor_key_ids: Vec<&str> = Vec::with_capacity(len);
+    let mut event_positions: Vec<i64> = Vec::with_capacity(len);
+    let mut predecessor_cursor_hashes: Vec<Option<Vec<u8>>> = Vec::with_capacity(len);
+    let mut retained_floors: Vec<i64> = Vec::with_capacity(len);
+    let mut cursor_nonces: Vec<Vec<u8>> = Vec::with_capacity(len);
+    let mut cursor_ciphertexts: Vec<&[u8]> = Vec::with_capacity(len);
+    let mut canonical_envelope_sha256s: Vec<Option<Vec<u8>>> = Vec::with_capacity(len);
+    let mut created_ats: Vec<DateTime<Utc>> = Vec::with_capacity(len);
+    let mut expires_ats: Vec<DateTime<Utc>> = Vec::with_capacity(len);
+
+    for receipt in receipts {
+        cursor_hashes.push(receipt.cursor_hash.to_vec());
+        inventory_session_ids.push(receipt.inventory_session_id);
+        user_dids.push(receipt.user_did.as_str());
+        device_ids.push(receipt.device_id);
+        jkts.push(receipt.jkt.as_deref());
+        auth_generations.push(receipt.auth_generation);
+        protocol_instance_ids.push(receipt.protocol_instance_id);
+        cursor_key_ids.push(receipt.cursor_key_id.as_str());
+        event_positions.push(receipt.event_position);
+        predecessor_cursor_hashes.push(receipt.predecessor_cursor_hash.map(|h| h.to_vec()));
+        retained_floors.push(receipt.retained_floor_at_issue);
+        cursor_nonces.push(receipt.cursor_nonce.to_vec());
+        cursor_ciphertexts.push(receipt.cursor_ciphertext.as_slice());
+        canonical_envelope_sha256s.push(receipt.canonical_envelope_sha256.map(|h| h.to_vec()));
+        created_ats.push(receipt.created_at);
+        expires_ats.push(receipt.expires_at);
+    }
+
+    sqlx::query(
+        r#"
+        INSERT INTO chat.event_cursor_receipts(
+            cursor_hash, inventory_session_id, user_did, device_id, jkt,
+            auth_generation, protocol_instance_id, cursor_key_id, event_position,
+            predecessor_cursor_hash, retained_floor_at_issue, cursor_nonce,
+            cursor_ciphertext, canonical_envelope_sha256, created_at, expires_at
+        )
+        SELECT u.cursor_hash, u.inventory_session_id, u.user_did, u.device_id, u.jkt,
+               u.auth_generation, u.protocol_instance_id, u.cursor_key_id, u.event_position,
+               u.predecessor_cursor_hash, u.retained_floor_at_issue, u.cursor_nonce,
+               u.cursor_ciphertext, u.canonical_envelope_sha256, u.created_at, u.expires_at
+          FROM unnest(
+              $1::bytea[], $2::uuid[], $3::text[], $4::uuid[], $5::text[],
+              $6::bigint[], $7::uuid[], $8::text[], $9::bigint[],
+              $10::bytea[], $11::bigint[], $12::bytea[],
+              $13::bytea[], $14::bytea[], $15::timestamptz[], $16::timestamptz[]
+          ) WITH ORDINALITY AS u(
+              cursor_hash, inventory_session_id, user_did, device_id, jkt,
+              auth_generation, protocol_instance_id, cursor_key_id, event_position,
+              predecessor_cursor_hash, retained_floor_at_issue, cursor_nonce,
+              cursor_ciphertext, canonical_envelope_sha256, created_at, expires_at, ord
+          )
+         ORDER BY u.ord
+        "#,
+    )
+    .bind(&cursor_hashes)
+    .bind(&inventory_session_ids)
+    .bind(&user_dids)
+    .bind(&device_ids)
+    .bind(&jkts)
+    .bind(&auth_generations)
+    .bind(&protocol_instance_ids)
+    .bind(&cursor_key_ids)
+    .bind(&event_positions)
+    .bind(&predecessor_cursor_hashes)
+    .bind(&retained_floors)
+    .bind(&cursor_nonces)
+    .bind(&cursor_ciphertexts)
+    .bind(&canonical_envelope_sha256s)
+    .bind(&created_ats)
+    .bind(&expires_ats)
     .execute(&mut **transaction)
     .await?;
     Ok(())

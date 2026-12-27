@@ -102,6 +102,7 @@ async fn owned_database() -> (PgPool, DisposableDatabase) {
             20261215000001,
             20261215000002,
             20261224000001,
+            20261226000001,
         ],
         "reviewed migrations following the deployed stage"
     );
@@ -612,7 +613,10 @@ async fn upgraded_handler_heartbeats_survive_polling_and_control_traffic_without
         .fetch_one(&mut *blocker)
         .await
         .unwrap();
-    timeout(StdDuration::from_secs(3), async {
+    // Coarse safety-net reconciliation runs every 30s (replacing the old 250ms
+    // idle poll), so wait up to 35s for the next scheduled authority check to
+    // queue behind the fixture device's FOR UPDATE lock.
+    timeout(StdDuration::from_secs(35), async {
         loop {
             let queued: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)))")
                 .bind(blocker_pid).fetch_one(&pool).await.unwrap();

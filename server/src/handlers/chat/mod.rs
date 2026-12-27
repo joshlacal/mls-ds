@@ -21,6 +21,7 @@ mod conversation_state;
 mod create_conversation;
 mod device_views;
 mod direct_requests;
+pub(crate) mod dispatch;
 mod enroll_device;
 mod errors;
 pub(crate) mod expiry_worker;

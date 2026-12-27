@@ -770,8 +770,8 @@ pub(crate) async fn execute_publication_with_pair_routing<T: PublicTransport>(
         }
     }
     let event_id = Uuid::new_v4();
-    let position:i64=sqlx::query_scalar("INSERT INTO chat.events(event_id,event_kind,payload_bytes,payload_sha256,created_at,protocol_instance_id) SELECT $1,'conversationChanged',$2,$3,$4,protocol_instance_id FROM chat.protocol_instances RETURNING event_position")
-        .bind(event_id).bind(&event).bind(Sha256::digest(&event).as_slice()).bind(now).fetch_one(&mut **tx).await?;
+    let position:i64=sqlx::query_scalar("INSERT INTO chat.events(event_id,event_kind,payload_bytes,payload_sha256,created_at,protocol_instance_id,conversation_id) SELECT $1,'conversationChanged',$2,$3,$4,protocol_instance_id,$5 FROM chat.protocol_instances RETURNING event_position")
+        .bind(event_id).bind(&event).bind(Sha256::digest(&event).as_slice()).bind(now).bind(convo).fetch_one(&mut **tx).await?;
     sqlx::query("INSERT INTO chat.event_recipients(event_position,user_did,device_id,entitlement_kind,audience_predecessor_position) SELECT $1,r.user_did,r.device_id,CASE WHEN EXISTS(SELECT 1 FROM chat.member_devices m WHERE m.conversation_id=r.conversation_id AND m.user_did=r.user_did AND m.device_id=r.device_id AND m.joined_transition_id=$4) THEN 'leaf' ELSE 'historicalSchedule' END,(SELECT max(previous.event_position) FROM chat.event_recipients previous WHERE previous.user_did=r.user_did AND previous.device_id=r.device_id) FROM chat.entry_recipients r WHERE r.conversation_id=$2 AND r.seq=$3 ORDER BY r.user_did,r.device_id")
         .bind(position).bind(convo).bind(seq).bind(request).execute(&mut **tx).await?;
     let stream_outbox = Uuid::new_v4();
