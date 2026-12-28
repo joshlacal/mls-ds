@@ -586,7 +586,6 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
                 "10-apply-reset-sequencer-migration.sql",
                 "11-apply-import-invitation-quota-migration.sql",
                 "11b-apply-account-deletion-records-migration.sql",
-                "12-apply-dispatch-routing-migration.sql",
             ],
         )
         for sql_file in sql_files:
@@ -696,8 +695,7 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             + list(self.PAIR_PIN_MIGRATIONS.values())
             + list(self.RESET_MIGRATION_MIGRATIONS.values())
             + list(self.IMPORT_QUOTA_MIGRATIONS.values())
-            + list(self.DELETION_RECORDS_MIGRATIONS.values())
-            + list(self.DISPATCH_ROUTING_MIGRATIONS.values()),
+            + list(self.DELETION_RECORDS_MIGRATIONS.values()),
         )
         # 04 pins 159 migrations, so the runner must finish before this step.
         self.assertNotIn("05-apply-invite-link-migrations", self.runner_py.read_text())
@@ -893,37 +891,10 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
             self.assertIn(f"'{description}'", step)
         self.assertIn("tgenabled = 'D'", step)
-        # Step 12 starts from the state this step leaves.
-        dispatch_step = (
-            self.cutover_dir / "12-apply-dispatch-routing-migration.sql"
-        ).read_text()
-        newest_here = list(self.DELETION_RECORDS_MIGRATIONS.values())[-1]
-        checksum = hashlib.sha384((SERVER / "migrations" / newest_here).read_bytes()).hexdigest()
-        self.assertIn(checksum, dispatch_step)
+        newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
+        self.assertEqual(newest, list(self.DELETION_RECORDS_MIGRATIONS.values())[-1])
         self.assertNotIn("11b-apply-account-deletion-records", self.runner_py.read_text())
         self.assertNotIn("11b-apply-account-deletion-records", self.runner_sh.read_text())
-
-    DISPATCH_ROUTING_MIGRATIONS = {
-        "20261226000001": "20261226000001_chat_events_dispatch_and_routing.sql",
-    }
-
-    def test_dispatch_routing_migration_step_pins_real_checksums_and_stays_out_of_the_runner(self):
-        name = "12-apply-dispatch-routing-migration.sql"
-        step = (self.cutover_dir / name).read_text()
-        self.assertIn("170 AND v_max_version = 20261225000001", step)
-        self.assertIn("171 AND v_max_version = 20261226000001", step)
-        for version, migration in self.DISPATCH_ROUTING_MIGRATIONS.items():
-            checksum = hashlib.sha384((SERVER / "migrations" / migration).read_bytes()).hexdigest()
-            self.assertIn(checksum, step, migration)
-            self.assertIn(version, step, migration)
-            self.assertIn("\\ir ../../server/migrations/" + migration, step)
-            description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
-            self.assertIn(f"'{description}'", step)
-        self.assertIn("tgenabled = 'D'", step)
-        newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
-        self.assertEqual(newest, list(self.DISPATCH_ROUTING_MIGRATIONS.values())[-1])
-        self.assertNotIn("12-apply-dispatch-routing", self.runner_py.read_text())
-        self.assertNotIn("12-apply-dispatch-routing", self.runner_sh.read_text())
 
     def _run_cutover_with_stubs(
         self,

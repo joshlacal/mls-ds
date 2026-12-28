@@ -3,11 +3,11 @@
 //! Replaces process-wide `events_notify` fanout and per-socket 250ms polling with:
 //! 1. A per-device `(user_did, device_id)` notification registry enforcing bounded
 //!    WebSocket slots (`MAX_WS_PER_DEVICE`, `MAX_WS_PER_DID`, `MAX_WS_GLOBAL`).
-//! 2. One shared event coordinator per server process receiving PostgreSQL
-//!    `LISTEN`/`NOTIFY` commit wakeups (`chat_dispatch_events`, `chat_dispatch_control`)
-//!    with a single shared fallback poll on a dedicated PostgreSQL connection.
-//! 3. An in-memory `CachedProtocolFence` invalidated on `chat.protocol_instances`
-//!    or `chat.event_retention` updates, immediately evicting affected live sockets.
+//! 2. One shared event coordinator per server process using a single dedicated
+//!    PostgreSQL connection for local commit wakeups and shared cross-instance
+//!    reconciliation.
+//! 3. An in-memory `CachedProtocolFence` refreshed by the shared coordinator,
+//!    immediately evicting affected live sockets on protocol/retention updates.
 
 use std::{
     collections::HashMap,
@@ -18,10 +18,7 @@ use std::{
     time::Duration,
 };
 
-use sqlx::{
-    postgres::{PgConnection, PgListener},
-    Connection, Row,
-};
+use sqlx::{postgres::PgConnection, Connection, Row};
 use uuid::Uuid;
 
 use crate::{
@@ -34,12 +31,7 @@ pub const MAX_WS_PER_DEVICE: usize = 4;
 pub const MAX_WS_PER_DID: usize = 16;
 pub const MAX_WS_GLOBAL: usize = 8_192;
 
-pub(crate) const CHANNEL_EVENTS: &str = "chat_dispatch_events";
-pub(crate) const CHANNEL_CONTROL: &str = "chat_dispatch_control";
-
-const FALLBACK_POLL_HEALTHY: Duration = Duration::from_secs(2);
-const FALLBACK_POLL_DEGRADED: Duration = Duration::from_millis(250);
-const LISTENER_RECONNECT_BACKOFF: Duration = Duration::from_millis(500);
+const SHARED_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DISPATCH_EVENT_PAGE_SIZE: i64 = 256;
 
 /// Typed reason for server-initiated WebSocket eviction on `subscribeEvents`.
@@ -308,21 +300,6 @@ impl DeviceDispatchHub {
         entries.len()
     }
 
-    /// Route a typing-membership refresh exclusively to active WebSocket
-    /// connections for `(did, device_id)`.
-    pub(crate) fn notify_device_typing(&self, did: &str, device_id: Uuid) -> usize {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entries) = guard.per_device.get(&(did.to_owned(), device_id)) else {
-            return 0;
-        };
-        for slot in entries {
-            slot.wake_tx.send_modify(|state| {
-                state.typing_version = state.typing_version.wrapping_add(1);
-            });
-        }
-        entries.len()
-    }
-
     /// Update the cached protocol/retention fence and immediately evict any
     /// live WebSocket whose protocol binding mismatches or whose `scan_position`
     /// has fallen behind `retained_floor`.
@@ -447,15 +424,6 @@ async fn connect_dedicated_poll_conn(pool: &DbPool) -> Option<PgConnection> {
     PgConnection::connect_with(&options).await.ok()
 }
 
-async fn connect_listener(pool: &DbPool) -> Option<PgListener> {
-    let mut listener = PgListener::connect_with(pool).await.ok()?;
-    listener
-        .listen_all([CHANNEL_EVENTS, CHANNEL_CONTROL])
-        .await
-        .ok()?;
-    Some(listener)
-}
-
 async fn load_protocol_fence_from_conn(
     conn: &mut PgConnection,
 ) -> Result<Option<CachedProtocolFence>, sqlx::Error> {
@@ -483,57 +451,11 @@ async fn load_max_event_position(conn: &mut PgConnection) -> Result<i64, sqlx::E
         .await
 }
 
-async fn dispatch_events_range(
-    hub: &DeviceDispatchHub,
-    conn: &mut PgConnection,
-    min_position_inclusive: i64,
-    max_position_inclusive: i64,
-) -> Result<(), sqlx::Error> {
-    if !hub.has_connected_devices() || min_position_inclusive > max_position_inclusive {
-        return Ok(());
-    }
-    let rows = sqlx::query(
-        r#"SELECT e.event_position, e.event_kind, r.user_did, r.device_id
-             FROM chat.events e
-             JOIN chat.event_recipients r USING (event_position)
-            WHERE e.event_position >= $1
-              AND e.event_position <= $2
-            ORDER BY e.event_position ASC"#,
-    )
-    .bind(min_position_inclusive)
-    .bind(max_position_inclusive)
-    .fetch_all(&mut *conn)
-    .await?;
-
-    for row in rows {
-        let event_position: i64 = row.try_get("event_position")?;
-        let event_kind: String = row.try_get("event_kind")?;
-        let user_did: String = row.try_get("user_did")?;
-        let device_id: Uuid = row.try_get("device_id")?;
-        hub.notify_device_event(
-            &user_did,
-            device_id,
-            event_position,
-            event_kind_affects_typing(&event_kind),
-        );
-    }
-    Ok(())
-}
-
 async fn dispatch_new_events(
     hub: &DeviceDispatchHub,
     conn: &mut PgConnection,
     last_dispatched_position: &mut i64,
-    notified_min_pos: Option<i64>,
 ) -> Result<(), sqlx::Error> {
-    // Handle out-of-order PostgreSQL IDENTITY commits where a lower position
-    // commits after a higher position was already observed.
-    if let Some(min_pos) = notified_min_pos {
-        if min_pos > 0 && min_pos <= *last_dispatched_position {
-            dispatch_events_range(hub, conn, min_pos, *last_dispatched_position).await?;
-        }
-    }
-
     if !hub.has_connected_devices() {
         return Ok(());
     }
@@ -626,45 +548,8 @@ async fn evict_revoked_connected_devices(
     Ok(())
 }
 
-fn parse_device_target(rest: &str) -> Option<(&str, Uuid)> {
-    let (did, uuid_str) = rest.split_once('|')?;
-    let device_id = Uuid::parse_str(uuid_str).ok()?;
-    Some((did, device_id))
-}
-
-async fn handle_control_payload(
-    hub: &DeviceDispatchHub,
-    poll_conn: &mut Option<PgConnection>,
-    payload: &str,
-) {
-    if let Some(rest) = payload.strip_prefix("d:") {
-        if let Some((did, device_id)) = parse_device_target(rest) {
-            hub.disconnect_device_ws(did, device_id, WsCloseReason::DeviceRevoked);
-        }
-    } else if let Some(rest) = payload.strip_prefix("t:") {
-        if let Some((did, device_id)) = parse_device_target(rest) {
-            hub.notify_device_typing(did, device_id);
-        }
-    } else if payload.starts_with("r:") || payload == "p" {
-        if let Some(conn) = poll_conn.as_mut() {
-            match load_protocol_fence_from_conn(conn).await {
-                Ok(fence) => {
-                    hub.apply_protocol_fence_update(fence);
-                }
-                Err(_) => {
-                    hub.invalidate_protocol_fence();
-                    *poll_conn = None;
-                }
-            }
-        } else {
-            hub.invalidate_protocol_fence();
-        }
-    }
-}
-
 async fn run_coordinator_loop(weak_hub: Weak<DeviceDispatchHub>, pool: DbPool) {
     let mut poll_conn = connect_dedicated_poll_conn(&pool).await;
-    let mut listener = connect_listener(&pool).await;
     let mut last_dispatched_position = match poll_conn.as_mut() {
         Some(conn) => load_max_event_position(conn).await.unwrap_or(0),
         None => 0,
@@ -675,8 +560,6 @@ async fn run_coordinator_loop(weak_hub: Weak<DeviceDispatchHub>, pool: DbPool) {
             hub.set_protocol_fence(fence);
         }
     }
-
-    let mut next_reconnect_at = tokio::time::Instant::now();
 
     loop {
         let Some(hub) = weak_hub.upgrade() else {
@@ -690,150 +573,43 @@ async fn run_coordinator_loop(weak_hub: Weak<DeviceDispatchHub>, pool: DbPool) {
             poll_conn = connect_dedicated_poll_conn(&pool).await;
         }
 
-        if listener.is_none() && tokio::time::Instant::now() >= next_reconnect_at {
-            if let Some(reconnected) = connect_listener(&pool).await {
-                listener = Some(reconnected);
-                if let Some(conn) = poll_conn.as_mut() {
-                    if let Ok(fence) = load_protocol_fence_from_conn(conn).await {
-                        hub.apply_protocol_fence_update(fence);
-                    }
-                    let _ = evict_revoked_connected_devices(&hub, conn).await;
-                    let _ =
-                        dispatch_new_events(&hub, conn, &mut last_dispatched_position, None).await;
-                }
-            } else {
-                next_reconnect_at = tokio::time::Instant::now() + LISTENER_RECONNECT_BACKOFF;
-            }
-        }
-
-        let poll_interval = if listener.is_some() {
-            FALLBACK_POLL_HEALTHY
-        } else {
-            FALLBACK_POLL_DEGRADED
-        };
-
         let coordinator_wake = Arc::clone(&hub.coordinator_wake);
-        let sleep_fut = tokio::time::sleep(poll_interval);
+        let sleep_fut = tokio::time::sleep(SHARED_POLL_INTERVAL);
         tokio::pin!(sleep_fut);
 
-        if let Some(active_listener) = listener.as_mut() {
-            tokio::select! {
-                biased;
-                notif = active_listener.recv() => {
-                    match notif {
-                        Ok(notification) => {
-                            let channel = notification.channel();
-                            let payload = notification.payload();
-                            if channel == CHANNEL_EVENTS {
-                                let min_pos = payload.parse::<i64>().ok();
-                                if let Some(conn) = poll_conn.as_mut() {
-                                    if dispatch_new_events(
-                                        &hub,
-                                        conn,
-                                        &mut last_dispatched_position,
-                                        min_pos,
-                                    )
-                                    .await
-                                    .is_err()
-                                    {
-                                        poll_conn = None;
-                                    }
-                                }
-                            } else if channel == CHANNEL_CONTROL {
-                                handle_control_payload(&hub, &mut poll_conn, payload).await;
-                            }
-                        }
-                        Err(_) => {
-                            tracing::warn!("chat dispatch PG listener disconnected; falling back to shared poll");
-                            listener = None;
-                            next_reconnect_at = tokio::time::Instant::now() + LISTENER_RECONNECT_BACKOFF;
-                        }
-                    }
-                }
-                _ = coordinator_wake.notified() => {
-                    if let Some(conn) = poll_conn.as_mut() {
-                        if dispatch_new_events(
-                            &hub,
-                            conn,
-                            &mut last_dispatched_position,
-                            None,
-                        )
+        tokio::select! {
+            biased;
+            _ = coordinator_wake.notified() => {
+                if let Some(conn) = poll_conn.as_mut() {
+                    if dispatch_new_events(&hub, conn, &mut last_dispatched_position)
                         .await
                         .is_err()
-                        {
-                            poll_conn = None;
-                        }
-                    }
-                }
-                _ = &mut sleep_fut => {
-                    if let Some(conn) = poll_conn.as_mut() {
-                        match load_protocol_fence_from_conn(conn).await {
-                            Ok(fence) => {
-                                hub.apply_protocol_fence_update(fence);
-                            }
-                            Err(_) => {
-                                poll_conn = None;
-                                continue;
-                            }
-                        }
-                        if dispatch_new_events(
-                            &hub,
-                            conn,
-                            &mut last_dispatched_position,
-                            None,
-                        )
-                        .await
-                        .is_err()
-                        {
-                            poll_conn = None;
-                        }
+                    {
+                        poll_conn = None;
                     }
                 }
             }
-        } else {
-            tokio::select! {
-                biased;
-                _ = coordinator_wake.notified() => {
-                    if let Some(conn) = poll_conn.as_mut() {
-                        if dispatch_new_events(
-                            &hub,
-                            conn,
-                            &mut last_dispatched_position,
-                            None,
-                        )
-                        .await
-                        .is_err()
-                        {
-                            poll_conn = None;
+            _ = &mut sleep_fut => {
+                if let Some(conn) = poll_conn.as_mut() {
+                    match load_protocol_fence_from_conn(conn).await {
+                        Ok(fence) => {
+                            hub.apply_protocol_fence_update(fence);
                         }
-                    }
-                }
-                _ = &mut sleep_fut => {
-                    if let Some(conn) = poll_conn.as_mut() {
-                        match load_protocol_fence_from_conn(conn).await {
-                            Ok(fence) => {
-                                hub.apply_protocol_fence_update(fence);
-                            }
-                            Err(_) => {
-                                poll_conn = None;
-                                continue;
-                            }
-                        }
-                        if evict_revoked_connected_devices(&hub, conn).await.is_err() {
+                        Err(_) => {
+                            hub.invalidate_protocol_fence();
                             poll_conn = None;
                             continue;
                         }
-                        if dispatch_new_events(
-                            &hub,
-                            conn,
-                            &mut last_dispatched_position,
-                            None,
-                        )
+                    }
+                    if evict_revoked_connected_devices(&hub, conn).await.is_err() {
+                        poll_conn = None;
+                        continue;
+                    }
+                    if dispatch_new_events(&hub, conn, &mut last_dispatched_position)
                         .await
                         .is_err()
-                        {
-                            poll_conn = None;
-                        }
+                    {
+                        poll_conn = None;
                     }
                 }
             }

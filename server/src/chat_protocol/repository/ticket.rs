@@ -274,7 +274,7 @@ pub(crate) struct ConsumedTicket {
 }
 
 /// Cached immutable protocol instance and rarely changing retention floor
-/// metadata, invalidated on PostgreSQL `chat_dispatch_control` updates.
+/// metadata, refreshed by the shared per-process dispatch coordinator.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CachedProtocolFence {
     pub(crate) protocol_instance_id: Uuid,

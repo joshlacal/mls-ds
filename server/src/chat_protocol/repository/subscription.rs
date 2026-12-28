@@ -148,9 +148,17 @@ pub(crate) async fn visible_events_with_fence(
                    OR event.event_kind IN ('watermark', 'conversationClosed', 'joinRequest')
                    OR EXISTS (SELECT 1 FROM chat.conversations c
                        WHERE c.conversation_id = COALESCE(
-                           event.conversation_id,
+                           CASE
+                               WHEN (convert_from(event.payload_bytes, 'UTF8')::jsonb->>'conversationId')
+                                    ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                               THEN (convert_from(event.payload_bytes, 'UTF8')::jsonb->>'conversationId')::uuid
+                           END,
                            (SELECT w.conversation_id FROM chat.welcome_bundles w
-                             WHERE w.welcome_id = event.welcome_id))
+                            WHERE w.welcome_id = CASE
+                                WHEN (convert_from(event.payload_bytes, 'UTF8')::jsonb->>'welcomeId')
+                                     ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                                THEN (convert_from(event.payload_bytes, 'UTF8')::jsonb->>'welcomeId')::uuid
+                            END))
                          AND c.protocol_version = ANY(session.supported_protocol_versions)))
             ORDER BY event.event_position
             LIMIT $6"#,
@@ -203,45 +211,30 @@ pub(super) async fn current_inline_rooms(
     }
     // A sender may already hold the room lock and need our device lock to fan
     // out its event. Deliver lean notices for contended rooms without waiting,
-    // and verify open leaf membership across all candidate rooms in one query.
-    let open_rooms: Vec<uuid::Uuid> = sqlx::query_scalar(
-        r#"WITH locked_rooms AS (
-               SELECT conversation_id, lifecycle, closed_at
-                 FROM chat.conversations
-                WHERE conversation_id = ANY($1::uuid[])
-                ORDER BY conversation_id
-                  FOR UPDATE SKIP LOCKED
-           )
-           SELECT r.conversation_id
-             FROM locked_rooms r
-            WHERE r.lifecycle = 'active'
-              AND r.closed_at IS NULL
-              AND EXISTS (
-                  SELECT 1 FROM chat.application_intervals i
-                   WHERE i.conversation_id = r.conversation_id
-                     AND i.recipient_did = $2
-                     AND i.recipient_device_id = $3
-                     AND i.terminal_seq IS NULL
-              )
-              AND EXISTS (
-                  SELECT 1 FROM chat.participants p
-                   WHERE p.conversation_id = r.conversation_id
-                     AND p.user_did = $2
-                     AND p.current_membership
-              )
-              AND EXISTS (
-                  SELECT 1 FROM chat.member_devices md
-                   WHERE md.conversation_id = r.conversation_id
-                     AND md.user_did = $2
-                     AND md.device_id = $3
-                     AND md.active
-              )"#,
+    // and verify current entry-read authority through the canonical
+    // `lock_entry_membership_scope` gate (which enforces quarantine, reset,
+    // removal, and close-interval boundaries).
+    let current_rooms: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT conversation_id FROM chat.conversations
+          WHERE conversation_id = ANY($1::uuid[])
+          ORDER BY conversation_id FOR UPDATE SKIP LOCKED",
     )
     .bind(conversations)
-    .bind(user_did)
-    .bind(device_id)
     .fetch_all(&mut **transaction)
     .await?;
+    let mut open_rooms = Vec::new();
+    for room in current_rooms {
+        if let Ok((_, None)) = crate::chat_protocol::read_authority::lock_entry_membership_scope(
+            transaction,
+            user_did,
+            device_id,
+            room,
+        )
+        .await
+        {
+            open_rooms.push(room);
+        }
+    }
 
     Ok(open_rooms)
 }

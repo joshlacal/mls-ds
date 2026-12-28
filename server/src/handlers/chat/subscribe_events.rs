@@ -13,10 +13,8 @@ use axum::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use futures::StreamExt;
 use serde::Deserialize;
-use tokio_stream::{
-    wrappers::{errors::BroadcastStreamRecvError, BroadcastStream},
-    StreamMap,
-};
+use std::collections::HashMap;
+use tokio::sync::broadcast::{error::RecvError, Receiver};
 
 use crate::realtime::StreamEvent;
 use crate::{
@@ -41,7 +39,9 @@ use super::{context, errors::ChatFailure, runtime::ChatRuntime};
 const ENDPOINT: ChatEndpoint = ChatEndpoint::SubscribeEvents;
 const BATCH_SIZE: i64 = 128;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
-const DEFAULT_SAFETY_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+// Staggered slightly past HEARTBEAT_INTERVAL so safety reconciliation does not
+// fire on the exact same tick as transport Ping frames.
+const DEFAULT_SAFETY_RECONCILE_INTERVAL: Duration = Duration::from_millis(30_500);
 const MAX_INBOUND_FRAMES_PER_SECOND: u32 = 32;
 const WS_SLOT_RETRY_AFTER_SECS: NonZeroU64 = match NonZeroU64::new(5) {
     Some(secs) => secs,
@@ -390,8 +390,8 @@ async fn stream(
         }
     }
 
-    let mut typing_streams: StreamMap<String, BroadcastStream<StreamEvent>> = StreamMap::new();
-    if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_streams)
+    let mut typing_receivers: HashMap<String, Receiver<StreamEvent>> = HashMap::new();
+    if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_receivers)
         .await
         .is_err()
     {
@@ -461,7 +461,7 @@ async fn stream(
                         }
                         if wake.typing_version != last_typing_version {
                             last_typing_version = wake.typing_version;
-                            if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_streams)
+                            if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_receivers)
                                 .await
                                 .is_err()
                             {
@@ -528,7 +528,7 @@ async fn stream(
                         return;
                     }
                 }
-                if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_streams)
+                if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_receivers)
                     .await
                     .is_err()
                 {
@@ -536,13 +536,13 @@ async fn stream(
                     return;
                 }
             }
-            Some((_conv_id, item)) = typing_streams.next(), if !typing_streams.is_empty() => {
+            Some(event) = recv_next_typing(&mut typing_receivers), if !typing_receivers.is_empty() => {
                 if crate::sim_hooks::current_utc() >= ticket.expires_at {
                     send_close_frame(&mut socket, CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired").await;
                     return;
                 }
-                match item {
-                    Ok(event @ StreamEvent::CleanTypingEvent { .. }) => {
+                match event {
+                    event @ StreamEvent::CleanTypingEvent { .. } => {
                         let Some(typing) = event.clean_typing_payload() else {
                             send_close_frame(&mut socket, close_code::ERROR, "EncodingError").await;
                             return;
@@ -556,7 +556,6 @@ async fn stream(
                             return;
                         }
                     }
-                    Err(BroadcastStreamRecvError::Lagged(_)) => {}
                 }
             }
             _ = heartbeat.tick() => {
@@ -659,11 +658,38 @@ mod frame_tests {
     }
 }
 
+async fn recv_next_typing(
+    receivers: &mut HashMap<String, Receiver<StreamEvent>>,
+) -> Option<StreamEvent> {
+    if receivers.is_empty() {
+        return None;
+    }
+    loop {
+        let mut keys = Vec::with_capacity(receivers.len());
+        let mut futs = Vec::with_capacity(receivers.len());
+        for (conversation_id, rx) in receivers.iter_mut() {
+            keys.push(conversation_id.clone());
+            futs.push(Box::pin(rx.recv()));
+        }
+        let (result, idx, _) = futures::future::select_all(futs).await;
+        match result {
+            Ok(event) => return Some(event),
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => {
+                receivers.remove(&keys[idx]);
+                if receivers.is_empty() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 async fn refresh_typing_receivers(
     pool: &DbPool,
     runtime: &ChatRuntime,
     ticket: &ConsumedTicket,
-    receivers: &mut StreamMap<String, BroadcastStream<StreamEvent>>,
+    receivers: &mut HashMap<String, Receiver<StreamEvent>>,
 ) -> Result<(), sqlx::Error> {
     let conversations: Vec<uuid::Uuid> = sqlx::query_scalar(
         r#"SELECT DISTINCT conversation_id
@@ -678,18 +704,11 @@ async fn refresh_typing_receivers(
     .await?;
     let entitled: std::collections::HashSet<String> =
         conversations.into_iter().map(|id| id.to_string()).collect();
-    let stale: Vec<String> = receivers
-        .keys()
-        .filter(|conversation_id| !entitled.contains(*conversation_id))
-        .cloned()
-        .collect();
-    for conversation_id in stale {
-        receivers.remove(&conversation_id);
-    }
+    receivers.retain(|conversation_id, _| entitled.contains(conversation_id));
     for conversation_id in entitled {
-        if !receivers.contains_key(&conversation_id) {
-            let rx = runtime.subscribe_typing(&conversation_id).await;
-            receivers.insert(conversation_id, BroadcastStream::new(rx));
+        if let std::collections::hash_map::Entry::Vacant(entry) = receivers.entry(conversation_id) {
+            let rx = runtime.subscribe_typing(entry.key()).await;
+            entry.insert(rx);
         }
     }
     Ok(())
