@@ -21,15 +21,36 @@ use catbird_mls::{
         metadata_coordinate, DirectRequestBootstrap, DirectRequestBootstrapInput,
         DirectRequestWelcomeInput,
     },
-    direct_requests::DirectRequestIntent,
     metadata::GroupMetadataV1,
     DirectRequestInput,
 };
 use mls_e2e_tests::mls_engine::{DirectRequestJournal, MlsEngine};
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+#[derive(Serialize)]
+struct StagedDirectRequestIntent {
+    input: DirectRequestInput,
+    actor_did: String,
+    actor_device_id: String,
+    actor_public_key: Vec<u8>,
+    prepare_wrapper: Vec<u8>,
+    legacy_origin_snapshot: Option<Value>,
+    trusted_authority_document: Vec<u8>,
+    preparation_response: Option<Vec<u8>>,
+    cancel_wrapper: Option<Vec<u8>>,
+    publication_wrapper: Option<Vec<u8>>,
+    terminal_response: Option<Vec<u8>>,
+    publication_attempted: bool,
+    cancellation_requested: bool,
+    projection_completed: bool,
+    previous_attempts: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_not_before_ms: Option<i64>,
+}
 
 pub const PUBLISH_NSID: &str = "blue.catbird.chat.publishDirectRequest";
 pub const OUTCOME_NSID: &str = "blue.catbird.chat.getDirectRequestOutcome";
@@ -381,7 +402,7 @@ async fn stage_request_configured(
     sender
         .persist_request_publication(&request_id.to_string(), &exact_publication)
         .map_err(|error| anyhow::anyhow!("persist publication: {error}"))?;
-    let intent = DirectRequestIntent {
+    let intent = StagedDirectRequestIntent {
         input: DirectRequestInput {
             draft_id: draft_id.clone(),
             recipient_did: bob.did.clone(),
@@ -404,8 +425,9 @@ async fn stage_request_configured(
         previous_attempts: Vec::new(),
         retry_not_before_ms: None,
     };
+    let encoded_intent = serde_json::to_vec(&intent)?;
     sender
-        .compare_exchange_direct_request_intent(&draft_id, None, &intent.encode()?)
+        .compare_exchange_direct_request_intent(&draft_id, None, &encoded_intent)
         .map_err(|error| anyhow::anyhow!("persist intent: {error}"))?;
     Ok(StagedRequest {
         alice,
