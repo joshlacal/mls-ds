@@ -158,8 +158,8 @@ struct ResolvedRelayEndpoint {
 
 #[cfg(any(test, feature = "test-support"))]
 fn test_relay_targets() -> &'static RwLock<HashMap<String, String>> {
-    static TARGETS: once_cell::sync::Lazy<RwLock<HashMap<String, String>>> =
-        once_cell::sync::Lazy::new(|| RwLock::new(HashMap::new()));
+    static TARGETS: std::sync::LazyLock<RwLock<HashMap<String, String>>> =
+        std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
     &TARGETS
 }
 
@@ -180,17 +180,17 @@ const SPACE_ENDPOINT_CACHE_TTL: Duration = Duration::from_secs(60);
 const SPACE_ENDPOINT_CACHE_MAX: usize = 16_384;
 const PINNED_SPACE_CLIENTS_MAX: usize = 1_024;
 
-static SPACE_ENDPOINT_CACHE: once_cell::sync::Lazy<
+static SPACE_ENDPOINT_CACHE: std::sync::LazyLock<
     dashmap::DashMap<String, (ResolvedRelayEndpoint, std::time::Instant)>,
-> = once_cell::sync::Lazy::new(dashmap::DashMap::new);
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
 
-static SPACE_CREDENTIAL_KEY_CACHE: once_cell::sync::Lazy<
+static SPACE_CREDENTIAL_KEY_CACHE: std::sync::LazyLock<
     dashmap::DashMap<String, (SpaceVerifyingKey, std::time::Instant)>,
-> = once_cell::sync::Lazy::new(dashmap::DashMap::new);
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
 
-static PINNED_SPACE_RELAY_CLIENTS: once_cell::sync::Lazy<
+static PINNED_SPACE_RELAY_CLIENTS: std::sync::LazyLock<
     dashmap::DashMap<(String, Vec<SocketAddr>), reqwest::Client>,
-> = once_cell::sync::Lazy::new(dashmap::DashMap::new);
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
 
 async fn validate_https_url_nonblocking(
     url: &str,
@@ -2452,7 +2452,10 @@ pub mod test_car_builder {
             target_device_id: &id,
         };
         let cbor = serde_ipld_dagcbor::to_vec(&payload).unwrap();
-        let signature = signer.sign(&[PDS_DEVICE_REVOCATION_DOMAIN, cbor.as_slice()].concat());
+        let signature = ed25519_dalek::Signer::sign(
+            &signer,
+            &[PDS_DEVICE_REVOCATION_DOMAIN, cbor.as_slice()].concat(),
+        );
         let device_record = json!({"$type":"blue.catbird.chat.device", "mlsSignaturePublicKey":{"$bytes":pk}, "createdAt":created, "algorithm":"ed25519"});
         let revoked = json!({"$type":"blue.catbird.chat.deviceRevocation", "actorDeviceId":id, "targetDeviceId":id,
             "signerPublicKey":{"$bytes":pk}, "signature":{"$bytes":STANDARD.encode(signature.to_bytes())}, "createdAt":created,

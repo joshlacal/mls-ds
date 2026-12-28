@@ -1,3 +1,17 @@
+#![allow(
+    unused_imports,
+    unused_variables,
+    clippy::cloned_ref_to_slice_refs,
+    clippy::items_after_test_module,
+    clippy::large_enum_variant,
+    clippy::manual_is_multiple_of,
+    clippy::needless_borrows_for_generic_args,
+    clippy::single_element_loop,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::unnecessary_unwrap
+)]
+
 mod common;
 
 pub use catbird_server::{
@@ -2040,7 +2054,7 @@ fn sign_chat_body(body: Value, key: &Ed25519SigningKey) -> Vec<u8> {
     });
     let unsigned = serde_json::to_vec(&wrapper).unwrap();
     if let Ok(canonical) = decode_canonical_signed_mutation(&unsigned) {
-        let signature = key.sign(canonical.transcript_bytes());
+        let signature = ed25519_dalek::Signer::sign(key, canonical.transcript_bytes());
         wrapper["signature"] = json!(STANDARD.encode(signature.to_bytes()));
     }
     serde_json::to_vec(&wrapper).unwrap()

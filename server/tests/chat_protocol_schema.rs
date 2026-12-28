@@ -1,4 +1,10 @@
 //! Catalog, isolation, and fail-closed behavior contract for `blue.catbird.chat`.
+#![allow(
+    clippy::explicit_auto_deref,
+    clippy::filter_map_bool_then,
+    clippy::needless_range_loop,
+    clippy::sliced_string_as_bytes
+)]
 //!
 //! This test is intentionally destructive only inside one dedicated local
 //! database. Every run proves rollback, ordered migration boundaries, the SQLx

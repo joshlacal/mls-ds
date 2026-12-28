@@ -35,7 +35,7 @@ pub async fn setup() -> PgPool {
     let migrations: Vec<_> = direct_request_migrations::reviewed_migrations()
         .map(|entry| {
             assert_eq!(
-                format!("{:x}", sha2::Sha384::digest(entry.sql.as_bytes())),
+                hex::encode(sha2::Sha384::digest(entry.sql.as_bytes())),
                 entry.reviewed_sha384,
                 "reviewed migration checksum drift for {}",
                 entry.filename

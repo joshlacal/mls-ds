@@ -1,5 +1,5 @@
 //! Request-only package selection and immutable snapshot database boundaries.
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports, clippy::manual_is_multiple_of)]
 pub use catbird_server::{auth, chat_protocol, federation, sim_hooks};
 #[path = "common/chat_protocol.rs"]
 pub mod chat_protocol_baseline;

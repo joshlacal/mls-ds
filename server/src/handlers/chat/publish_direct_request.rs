@@ -685,7 +685,7 @@ fn trace_database_failure(stage: &'static str, error: &sqlx::Error) {
             .and_then(|error| error.constraint())
             .unwrap_or("none"),
         message_fingerprint = database
-            .map(|error| format!("{:x}", Sha256::digest(error.message().as_bytes())))
+            .map(|error| hex::encode(Sha256::digest(error.message().as_bytes())))
             .as_deref()
             .unwrap_or("none"),
         "encrypted request publication transaction failed"

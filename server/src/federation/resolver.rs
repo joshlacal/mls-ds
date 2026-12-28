@@ -3076,9 +3076,7 @@ pub(crate) fn build_pinned_client(
     if let Ok(ca_path) = std::env::var("REQUEST_FIXTURE_DID_CA_PEM") {
         if let Ok(ca_bytes) = std::fs::read(&ca_path) {
             if let Ok(cert) = reqwest::Certificate::from_pem(&ca_bytes) {
-                builder = builder
-                    .tls_built_in_root_certs(false)
-                    .add_root_certificate(cert);
+                builder = builder.tls_certs_only([cert]);
             }
         }
     }
@@ -3122,8 +3120,7 @@ pub fn build_resolver_http_client() -> reqwest::Client {
                     .redirect(reqwest::redirect::Policy::none())
                     .pool_max_idle_per_host(10)
                     .user_agent("catbird-mls-ds/1.0")
-                    .tls_built_in_root_certs(false)
-                    .add_root_certificate(cert);
+                    .tls_certs_only([cert]);
                 for host in hosts.split(',').map(str::trim).filter(|h| !h.is_empty()) {
                     builder = builder.resolve(host, loopback);
                 }

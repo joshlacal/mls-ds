@@ -1414,8 +1414,8 @@ pub(crate) fn result_bytes_for_receipt(
 mod tests {
     use super::*;
     use p256::ecdsa::SigningKey;
+    use p256::elliptic_curve::rand_core::OsRng;
     use p256::pkcs8::{EncodePrivateKey, LineEnding};
-    use rand::rngs::OsRng;
 
     #[test]
     fn every_receipted_control_kind_selects_only_its_signed_coordinate() {

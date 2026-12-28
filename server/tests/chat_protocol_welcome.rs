@@ -1,4 +1,18 @@
 //! Welcome-expiry worker + recovery-inbox read tests (Task 2, Slice 4b).
+#![allow(
+    unused_imports,
+    unused_variables,
+    clippy::clone_on_copy,
+    clippy::cloned_ref_to_slice_refs,
+    clippy::duplicated_attributes,
+    clippy::items_after_test_module,
+    clippy::large_enum_variant,
+    clippy::manual_is_multiple_of,
+    clippy::needless_borrows_for_generic_args,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::unnecessary_unwrap
+)]
 //!
 //! Two seams are exercised:
 //!   * the pure `recoveryWorkView` closed-union mapping (`map_row`) — a full

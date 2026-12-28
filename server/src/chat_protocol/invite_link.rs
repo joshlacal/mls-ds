@@ -77,13 +77,12 @@ type HmacSha256 = Hmac<Sha256>;
 /// RFC 5869 HKDF-SHA256 with empty salt (32 zero bytes per RFC 5869 §2.2), 32-byte OKM.
 pub fn hkdf_sha256_empty_salt(ikm: &[u8; 32], info: &[u8]) -> [u8; 32] {
     // Extract: PRK = HMAC-SHA256(salt = 0^32, IKM)
-    let mut extract =
-        <HmacSha256 as Mac>::new_from_slice(&[0u8; 32]).expect("HMAC accepts 32-byte key");
+    let mut extract = HmacSha256::new_from_slice(&[0u8; 32]).expect("HMAC accepts 32-byte key");
     extract.update(ikm);
     let prk = extract.finalize().into_bytes();
 
     // Expand (L = 32 = HashLen => N = 1): T(1) = HMAC-SHA256(PRK, info || 0x01)
-    let mut expand = <HmacSha256 as Mac>::new_from_slice(&prk).expect("HMAC accepts 32-byte PRK");
+    let mut expand = HmacSha256::new_from_slice(&prk).expect("HMAC accepts 32-byte PRK");
     expand.update(info);
     expand.update(&[0x01]);
     expand.finalize().into_bytes().into()
@@ -361,9 +360,10 @@ pub fn encrypt_preview(
     let aad = preview_aad(invite_link_id, sequencer_did)?;
     let cipher = Aes256Gcm::new_from_slice(preview_key)
         .map_err(|_| InviteLinkError::Invalid("preview key"))?;
+    let nonce_val = Nonce::from(*nonce);
     let ciphertext = cipher
         .encrypt(
-            Nonce::from_slice(nonce),
+            &nonce_val,
             Payload {
                 msg: &cbor,
                 aad: &aad,
@@ -392,9 +392,10 @@ pub fn decrypt_preview(
     let aad = preview_aad(invite_link_id, sequencer_did)?;
     let cipher = Aes256Gcm::new_from_slice(preview_key)
         .map_err(|_| InviteLinkError::PreviewDecryptionFailed)?;
+    let nonce_val = Nonce::from(*nonce);
     let raw = cipher
         .decrypt(
-            Nonce::from_slice(nonce),
+            &nonce_val,
             Payload {
                 msg: ciphertext,
                 aad: &aad,

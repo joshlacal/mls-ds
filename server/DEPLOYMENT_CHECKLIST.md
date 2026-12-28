@@ -134,5 +134,5 @@ sudo systemctl start catbird-mls-server
 git pull
 
 # Deploy update
-./deploy-update.sh
+../deploy.sh
 ```

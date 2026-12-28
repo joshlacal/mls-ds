@@ -1,4 +1,9 @@
 //! Validation case C07 database-level test suite.
+#![allow(
+    unused_imports,
+    clippy::manual_is_multiple_of,
+    clippy::needless_borrows_for_generic_args
+)]
 //!
 //! C07: Separate pools and grants
 //!      - V1/recovery packages, unsupported capability, unsigned/misbound/expired/disabled grants reject

@@ -62,7 +62,7 @@ use ed25519_dalek::SigningKey as EdSigningKey;
 use serde_json::{json, Value};
 use sqlx::Row as _;
 use tokio::net::TcpListener;
-use tower_util::ServiceExt as _;
+use tower::ServiceExt as _;
 use uuid::Uuid;
 
 fn fixture_device(did: &str, device_id: Uuid) -> http::Device {

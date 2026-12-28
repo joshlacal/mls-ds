@@ -809,7 +809,7 @@ async fn a_c33_senders_transport_only_home_relays_its_state_read_to_the_coordina
         p.clock.set_utc(wall.max(current_utc()));
         let (home, device, query) = (home.clone(), &device, &query);
         scope_sim_ds(Arc::clone(&p.home_hooks), async move {
-            let response = tower_util::ServiceExt::oneshot(
+            let response = tower::ServiceExt::oneshot(
                 home,
                 http::signed_get_request(
                     device,

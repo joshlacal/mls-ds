@@ -94,6 +94,7 @@ services:
       retries: 20
 
   ds1:
+    image: "${FEDERATION_TEST_IMAGE:-mls-ds-federation-test:local}"
     build:
       context: ..
       dockerfile: server/Dockerfile
@@ -195,6 +196,7 @@ services:
       retries: 20
 
   ds2:
+    image: "${FEDERATION_TEST_IMAGE:-mls-ds-federation-test:local}"
     build:
       context: ..
       dockerfile: server/Dockerfile

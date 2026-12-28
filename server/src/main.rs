@@ -21,9 +21,11 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use once_cell::sync::Lazy;
 use sqlx::PgPool;
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, LazyLock},
+};
 use tokio::{
     sync::Semaphore,
     time::{interval, timeout, Duration, Instant},
@@ -349,8 +351,8 @@ const MAX_REQUEST_BODY_READ_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_REQUEST_BODY_TOTAL_TIMEOUT_MS: u64 = 120_000;
 const DEFAULT_LARGE_BODY_TOTAL_TIMEOUT_MS: u64 = 300_000;
 const MAX_REQUEST_BODY_TOTAL_TIMEOUT_MS: u64 = 600_000;
-static INGRESS_BODY_BUDGET: Lazy<Arc<Semaphore>> =
-    Lazy::new(|| Arc::new(Semaphore::new(INGRESS_BODY_BUDGET_MIB)));
+static INGRESS_BODY_BUDGET: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(INGRESS_BODY_BUDGET_MIB)));
 
 #[derive(Clone)]
 struct IngressBodyPolicy {
@@ -1505,7 +1507,7 @@ mod tests {
         atomic::{AtomicBool, Ordering},
         Arc,
     };
-    use tower_util::ServiceExt;
+    use tower::ServiceExt;
 
     #[test]
     fn chat_or_federation_receipt_issuance_requires_signer_at_startup() {

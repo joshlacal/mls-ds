@@ -13,9 +13,9 @@ use axum::{
     response::Response,
     Extension,
 };
-use once_cell::sync::Lazy;
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::LazyLock;
 use uuid::Uuid;
 
 use super::params::{
@@ -40,8 +40,10 @@ use crate::storage::DbPool;
 type Pool = State<DbPool>;
 type Runtime = State<Arc<ChatRuntime>>;
 
-static BAD_DEVICE_LIMITER: Lazy<RateLimiter> = Lazy::new(|| RateLimiter::new(32, 32.0 / 60.0));
-static BAD_IP_LIMITER: Lazy<RateLimiter> = Lazy::new(|| RateLimiter::new(256, 256.0 / 60.0));
+static BAD_DEVICE_LIMITER: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(32, 32.0 / 60.0));
+static BAD_IP_LIMITER: LazyLock<RateLimiter> =
+    LazyLock::new(|| RateLimiter::new(256, 256.0 / 60.0));
 
 fn unavailable() -> LabyrinthError {
     LabyrinthError::new(

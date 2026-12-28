@@ -10,7 +10,7 @@ use crate::{
         build_genuine_invitee_key_package, AcceptanceInvitee,
     },
 };
-use tower_util::ServiceExt as _;
+use tower::ServiceExt as _;
 
 const FETCH: &str = "blue.catbird.mlsDS.fetchKeyPackage";
 

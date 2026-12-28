@@ -20,14 +20,7 @@ cargo run
 ```bash
 # Deploy (preserves data)
 make deploy
-# or: ./deploy-update.sh
-
-# Fresh deploy (wipes data)
-make deploy-fresh
-# or: ./deploy-fresh.sh
-
-# Quick rebuild
-./rebuild.sh
+# or: ../deploy.sh
 ```
 
 ### Service Management
@@ -57,7 +50,6 @@ server/
 │   └── ...                         # Application code
 │
 ├── scripts/
-│   ├── deploy.sh                   # Deployment script
 │   ├── init-db.sh                  # Database initialization
 │   ├── run-migrations.sh           # Run database migrations
 │   ├── backup-db.sh                # Database backup
@@ -166,7 +158,7 @@ sudo journalctl -u catbird-mls-server -o json
 ### Update Deployment
 ```bash
 # Build and deploy
-./deploy-update.sh
+../deploy.sh
 
 # Or manually
 cargo build --release

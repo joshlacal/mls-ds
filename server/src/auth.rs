@@ -13,7 +13,6 @@ use governor::{
     Quota, RateLimiter,
 };
 use moka::future::Cache;
-use once_cell::sync::Lazy;
 use petrel_crypto::{
     ATProtoKeyCurve, PublicKey as PetrelPublicKey, ReplayStoreError, ServiceAuthAudience,
     ServiceAuthError, ServiceAuthKeyResolver, ServiceAuthMethodPolicy, ServiceAuthReplayStore,
@@ -21,7 +20,11 @@ use petrel_crypto::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{num::NonZeroU32, sync::Arc, time::Duration};
+use std::{
+    num::NonZeroU32,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 use thiserror::Error;
 use tracing::debug;
 
@@ -45,6 +48,12 @@ use crate::util::outbound_body::{
 
 fn audience_matches_expected(claimed: &str, expected: &str) -> bool {
     claimed == expected || (expected.contains('#') && claimed == canonical_did(expected))
+}
+
+fn audience_matches_any_expected(claimed: &str, expected: &[&str]) -> bool {
+    expected
+        .iter()
+        .any(|candidate| audience_matches_expected(claimed, candidate))
 }
 
 /// Authentication errors
@@ -277,12 +286,34 @@ fn system_time_to_unix_secs(time: std::time::SystemTime) -> i64 {
     }
 }
 
-fn build_service_auth_audience(expected_aud: &str) -> ServiceAuthAudience {
-    if let Some((did, fragment)) = expected_aud.split_once('#') {
-        ServiceAuthAudience::service(did, fragment, true)
-    } else {
-        ServiceAuthAudience::exactly(expected_aud)
+pub(crate) type LocalDidResolverFn<'a> = &'a (dyn Fn(&str) -> Option<DidDocument> + Sync);
+
+fn build_service_auth_audiences(expected_auds: &[&str]) -> ServiceAuthAudience {
+    let mut accepted = Vec::with_capacity(expected_auds.len() * 2);
+    for &expected in expected_auds {
+        accepted.push(expected.to_owned());
+        if expected.contains('#') {
+            accepted.push(canonical_did(expected).to_owned());
+        }
     }
+    ServiceAuthAudience::any_of(accepted)
+}
+
+fn peek_jwt_issuer_did(token: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct IssuerOnly {
+        iss: String,
+    }
+    let mut parts = token.split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+    let payload: IssuerOnly = serde_json::from_slice(&payload_bytes).ok()?;
+    Some(canonical_did(&payload.iss).to_owned())
 }
 
 fn allow_development_dids() -> bool {
@@ -291,15 +322,20 @@ fn allow_development_dids() -> bool {
 
 struct MlsDidKeyResolver {
     middleware: AuthMiddleware,
+    override_doc: Option<(String, CachedDidDoc)>,
     last_error: Arc<std::sync::Mutex<Option<AuthError>>>,
 }
 
 impl MlsDidKeyResolver {
-    fn new(middleware: AuthMiddleware) -> (Self, Arc<std::sync::Mutex<Option<AuthError>>>) {
+    fn new(
+        middleware: AuthMiddleware,
+        override_doc: Option<(String, CachedDidDoc)>,
+    ) -> (Self, Arc<std::sync::Mutex<Option<AuthError>>>) {
         let last_error = Arc::new(std::sync::Mutex::new(None));
         (
             Self {
                 middleware,
+                override_doc,
                 last_error: Arc::clone(&last_error),
             },
             last_error,
@@ -319,7 +355,14 @@ impl MlsDidKeyResolver {
         did: &str,
         key_id: &str,
     ) -> Result<PetrelPublicKey, AuthError> {
-        let cached = self.middleware.resolve_cached_did(did).await?;
+        let fetched;
+        let cached = match &self.override_doc {
+            Some((override_did, doc)) if override_did == did => doc,
+            _ => {
+                fetched = self.middleware.resolve_cached_did(did).await?;
+                &fetched
+            }
+        };
         let did_doc = cached.doc.as_ref();
         if did_doc.id == did && key_id == "#atproto" {
             if let Some(ref pk) = cached.atproto_public_key {
@@ -832,8 +875,7 @@ impl AuthMiddleware {
         let mut client = reqwest::Client::builder()
             .timeout(Duration::from_secs(timeout_seconds))
             .redirect(reqwest::redirect::Policy::none())
-            .tls_built_in_root_certs(false)
-            .add_root_certificate(certificate);
+            .tls_certs_only([certificate]);
         for host in &normalized_hosts {
             client = client.resolve(host, loopback);
         }
@@ -893,10 +935,28 @@ impl AuthMiddleware {
         token: &str,
         expected_aud: Option<&str>,
     ) -> Result<AtProtoClaims, AuthError> {
-        let (audience, aud_label) = if let Some(expected) = expected_aud {
+        let single = expected_aud.map(|aud| [aud]);
+        self.verify_jwt_for_audiences_with_key_resolver(
+            token,
+            single.as_ref().map(|auds| auds.as_slice()),
+            None,
+        )
+        .await
+    }
+
+    /// Verify JWT token against an allowlist of expected audiences and an optional local DID
+    /// document resolver hook (used by `SpaceHostRuntime` for its own authority key and test
+    /// overrides).
+    pub(crate) async fn verify_jwt_for_audiences_with_key_resolver(
+        &self,
+        token: &str,
+        expected_auds: Option<&[&str]>,
+        key_resolver: Option<LocalDidResolverFn<'_>>,
+    ) -> Result<AtProtoClaims, AuthError> {
+        let (audience, aud_label) = if let Some(expected_list) = expected_auds {
             (
-                build_service_auth_audience(expected),
-                Some(expected.to_owned()),
+                build_service_auth_audiences(expected_list),
+                Some(expected_list.join(", ")),
             )
         } else if let Some(service_did) = self.configured_service_did() {
             tracing::debug!("Validating JWT audience against configured SERVICE_DID");
@@ -918,10 +978,12 @@ impl AuthMiddleware {
             None,
             aud_label.as_deref(),
             MAX_SERVICE_JWT_LIFETIME_SECS,
+            key_resolver,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn verify_with_config(
         &self,
         token: &str,
@@ -930,8 +992,17 @@ impl AuthMiddleware {
         replay_store: Option<Arc<dyn ServiceAuthReplayStore>>,
         expected_aud_label: Option<&str>,
         max_lifetime_secs: i64,
+        local_key_resolver: Option<LocalDidResolverFn<'_>>,
     ) -> Result<AtProtoClaims, AuthError> {
-        let (key_resolver, last_error) = MlsDidKeyResolver::new(self.clone());
+        let override_doc = local_key_resolver.and_then(|resolve| {
+            let issuer_did = peek_jwt_issuer_did(token)?;
+            let doc = resolve(&issuer_did)?;
+            Some((
+                issuer_did,
+                CachedDidDoc::new(doc, crate::sim_hooks::current_utc()),
+            ))
+        });
+        let (key_resolver, last_error) = MlsDidKeyResolver::new(self.clone(), override_doc.clone());
         let verifier = ServiceAuthVerifier::from_config(
             config.clone(),
             Arc::new(key_resolver),
@@ -974,6 +1045,7 @@ impl AuthMiddleware {
                     expected_aud_label,
                     max_lifetime_secs,
                     now_ts,
+                    override_doc,
                 )
                 .await?
             }
@@ -1003,6 +1075,7 @@ impl AuthMiddleware {
         expected_aud_label: Option<&str>,
         max_lifetime_secs: i64,
         now_ts: i64,
+        override_doc: Option<(String, CachedDidDoc)>,
     ) -> Result<AtProtoClaims, AuthError> {
         #[derive(Deserialize)]
         struct LegacyJwtHeader {
@@ -1137,7 +1210,7 @@ impl AuthMiddleware {
             .map_err(|e| AuthError::InvalidToken(format!("Failed to decode JWT signature: {e}")))?;
         let signing_input = format!("{header_b64}.{payload_b64}");
 
-        let (key_resolver, _) = MlsDidKeyResolver::new(self.clone());
+        let (key_resolver, _) = MlsDidKeyResolver::new(self.clone(), override_doc);
         let public_key = key_resolver
             .resolve_public_key(issuer_did, "#atproto")
             .await?;
@@ -1644,16 +1717,13 @@ pub fn extract_p256_key_from_vm(
         let y = URL_SAFE_NO_PAD
             .decode(jwk.y.as_ref().ok_or(AuthError::MissingVerificationMethod)?)
             .map_err(|e| AuthError::InvalidToken(format!("bad jwk.y: {}", e)))?;
-        if x.len() != 32 || y.len() != 32 {
-            return Err(AuthError::InvalidToken(
-                "invalid P-256 JWK coordinate length".into(),
-            ));
-        }
-        let ep = EncodedPoint::from_affine_coordinates(
-            p256::FieldBytes::from_slice(&x),
-            p256::FieldBytes::from_slice(&y),
-            false,
-        );
+        let x: [u8; 32] = x
+            .try_into()
+            .map_err(|_| AuthError::InvalidToken("invalid P-256 JWK coordinate length".into()))?;
+        let y: [u8; 32] = y
+            .try_into()
+            .map_err(|_| AuthError::InvalidToken("invalid P-256 JWK coordinate length".into()))?;
+        let ep = EncodedPoint::from_affine_coordinates(&x.into(), &y.into(), false);
         return VerifyingKey::from_encoded_point(&ep)
             .map_err(|_| AuthError::InvalidToken("invalid P-256 point".into()));
     }
@@ -1736,7 +1806,7 @@ pub fn validate_jti_ttl_startup(raw: Option<&str>) -> Result<(), &'static str> {
     Ok(())
 }
 
-static JTI_CACHE: Lazy<moka::sync::Cache<String, ()>> = Lazy::new(|| {
+static JTI_CACHE: LazyLock<moka::sync::Cache<String, ()>> = LazyLock::new(|| {
     use std::time::Duration;
     moka::sync::Cache::builder()
         .time_to_live(Duration::from_secs(
@@ -1750,7 +1820,7 @@ static JTI_CACHE: Lazy<moka::sync::Cache<String, ()>> = Lazy::new(|| {
         .build()
 });
 
-static AUTH_MIDDLEWARE: Lazy<AuthMiddleware> = Lazy::new(AuthMiddleware::new);
+static AUTH_MIDDLEWARE: LazyLock<AuthMiddleware> = LazyLock::new(AuthMiddleware::new);
 /// Process-wide middleware, including an installed test-support HTTPS DID
 /// fixture resolver when one exists (encrypted-requests fixture processes).
 #[doc(hidden)]
@@ -1759,8 +1829,7 @@ pub fn shared_auth_middleware() -> AuthMiddleware {
 }
 
 #[cfg(feature = "test-support")]
-static TEST_AUTH_MIDDLEWARE: once_cell::sync::OnceCell<AuthMiddleware> =
-    once_cell::sync::OnceCell::new();
+static TEST_AUTH_MIDDLEWARE: std::sync::OnceLock<AuthMiddleware> = std::sync::OnceLock::new();
 
 fn shared_auth_middleware_ref() -> &'static AuthMiddleware {
     #[cfg(feature = "test-support")]
@@ -2298,7 +2367,39 @@ pub(crate) async fn verify_mls_service_principal(
     pool: &crate::storage::DbPool,
     endpoint_nsid: &str,
 ) -> Result<VerifiedServicePrincipal, AuthError> {
-    verify_mls_service_principal_inner(headers, pool, endpoint_nsid, true).await
+    let expected_service_ref = expected_mls_service_ref();
+    verify_mls_service_principal_inner(
+        headers,
+        pool,
+        endpoint_nsid,
+        true,
+        &[expected_service_ref.as_str()],
+        None,
+    )
+    .await
+}
+
+/// Verify a service-auth JWT against an explicit allowlist of expected audiences
+/// (such as a `SpaceHostRuntime::authority_did` `#atproto_pds` / `#atproto_mls` /
+/// `#atproto_space_host` service reference) with an optional local DID document
+/// resolver hook for self-authority keys and test overrides.
+#[cfg(any(test, feature = "compat-servers"))]
+pub(crate) async fn verify_service_principal_with_audiences(
+    headers: &axum::http::HeaderMap,
+    pool: &crate::storage::DbPool,
+    endpoint_nsid: &str,
+    expected_service_refs: &[&str],
+    key_resolver: Option<LocalDidResolverFn<'_>>,
+) -> Result<VerifiedServicePrincipal, AuthError> {
+    verify_mls_service_principal_inner(
+        headers,
+        pool,
+        endpoint_nsid,
+        true,
+        expected_service_refs,
+        key_resolver,
+    )
+    .await
 }
 
 /// Authenticate a deletion without consuming its service nonce yet. The
@@ -2313,7 +2414,16 @@ pub(crate) async fn verify_account_deletion_service_principal(
             "deletion retry admission used for another endpoint".into(),
         ));
     }
-    verify_mls_service_principal_inner(headers, pool, endpoint_nsid, false).await
+    let expected_service_ref = expected_mls_service_ref();
+    verify_mls_service_principal_inner(
+        headers,
+        pool,
+        endpoint_nsid,
+        false,
+        &[expected_service_ref.as_str()],
+        None,
+    )
+    .await
 }
 
 /// Reserve a short-lived service nonce for this exact authenticated deletion.
@@ -2371,6 +2481,8 @@ async fn verify_mls_service_principal_inner(
     pool: &crate::storage::DbPool,
     endpoint_nsid: &str,
     consume_nonce: bool,
+    expected_service_refs: &[&str],
+    key_resolver: Option<LocalDidResolverFn<'_>>,
 ) -> Result<VerifiedServicePrincipal, AuthError> {
     let authorization = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -2379,12 +2491,11 @@ async fn verify_mls_service_principal_inner(
     let token = authorization
         .strip_prefix("Bearer ")
         .ok_or(AuthError::InvalidAuthFormat)?;
-    let expected_service_ref = expected_mls_service_ref();
     let policy = AuthEnforcementPolicy::from_env();
     let now = crate::sim_hooks::current_utc().timestamp();
 
     let mut config =
-        ServiceAuthVerifierConfig::new(build_service_auth_audience(&expected_service_ref));
+        ServiceAuthVerifierConfig::new(build_service_auth_audiences(expected_service_refs));
     config.clock_skew = Duration::from_secs(SERVICE_AUTH_FUTURE_IAT_LEEWAY_SECONDS as u64);
     config.maximum_lifetime = Duration::from_secs(SERVICE_AUTH_MAX_LIFETIME_SECONDS as u64);
     config.required_claims =
@@ -2403,18 +2514,24 @@ async fn verify_mls_service_principal_inner(
             None
         };
 
+    let expected_aud_label = expected_service_refs.join(", ");
     let claims = shared_auth_middleware_ref()
         .verify_with_config(
             token,
             config,
             &ServiceAuthMethodPolicy::Exactly(endpoint_nsid.to_owned()),
             replay_store,
-            Some(&expected_service_ref),
+            Some(&expected_aud_label),
             SERVICE_AUTH_MAX_LIFETIME_SECONDS,
+            key_resolver,
         )
         .await?;
-    let (issuer, iat) =
-        validate_mls_service_claims_with_aud(&claims, endpoint_nsid, &expected_service_ref, now)?;
+    let (issuer, iat) = validate_mls_service_claims_with_audiences(
+        &claims,
+        endpoint_nsid,
+        expected_service_refs,
+        now,
+    )?;
     // Operator takedowns (Ozone labels mirrored by `crate::moderation`). The
     // check runs after the signature and audience are proven, so an
     // unauthenticated caller learns nothing about who is restricted.
@@ -2458,18 +2575,18 @@ fn validate_mls_service_claims<'a>(
     now: i64,
 ) -> Result<(&'a str, i64), AuthError> {
     let expected_aud = expected_mls_service_ref();
-    validate_mls_service_claims_with_aud(claims, endpoint_nsid, &expected_aud, now)
+    validate_mls_service_claims_with_audiences(claims, endpoint_nsid, &[expected_aud.as_str()], now)
 }
 
-fn validate_mls_service_claims_with_aud<'a>(
+fn validate_mls_service_claims_with_audiences<'a>(
     claims: &'a AtProtoClaims,
     endpoint_nsid: &str,
-    expected_aud: &str,
+    expected_auds: &[&str],
     now: i64,
 ) -> Result<(&'a str, i64), AuthError> {
-    if !audience_matches_expected(&claims.aud, expected_aud) {
+    if !audience_matches_any_expected(&claims.aud, expected_auds) {
         return Err(AuthError::InvalidToken(
-            "aud does not match the MLS AppView service reference".into(),
+            "aud does not match the expected service reference".into(),
         ));
     }
     let issuer = canonical_valid_did(&claims.iss)
@@ -4302,6 +4419,74 @@ mod tests {
         assert!(principal.exp() > principal.iat());
         assert!(principal.exp() - principal.iat() <= SERVICE_AUTH_MAX_LIFETIME_SECONDS);
     }
+
+    #[test]
+    fn service_claims_audience_allowlist_accepts_space_host_fragments_and_rejects_foreign() {
+        let _guard = super::federation_fixture_tests::TEST_ENV_LOCK.blocking_lock();
+        std::env::remove_var("SERVICE_DID");
+        let now = 2_000_000_000;
+        let endpoint = "com.atproto.space.notifyRepoUpdate";
+        let authority = "did:web:space.example.test";
+        let allowed = [
+            format!("{authority}#atproto_pds"),
+            format!("{authority}#atproto_mls"),
+            format!("{authority}#atproto_space_host"),
+            format!("{authority}#atproto_space"),
+        ];
+        let allowed_refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
+
+        let mut base = standard_claims(now);
+        base.lxm = Some(endpoint.into());
+
+        for accepted_aud in [
+            format!("{authority}#atproto_pds"),
+            format!("{authority}#atproto_mls"),
+            format!("{authority}#atproto_space_host"),
+            format!("{authority}#atproto_space"),
+            authority.to_string(),
+        ] {
+            let mut claims = base.clone();
+            claims.aud = accepted_aud.clone();
+            assert_eq!(
+                validate_mls_service_claims_with_audiences(&claims, endpoint, &allowed_refs, now)
+                    .unwrap_or_else(|e| panic!("expected {accepted_aud} accepted, got {e:?}")),
+                ("did:plc:alice", now)
+            );
+        }
+
+        for rejected_aud in [
+            "did:web:other.example#atproto_pds",
+            "did:web:other.example#atproto_mls",
+            "did:web:other.example",
+            "did:web:space.example.test#bsky_appview",
+            "did:web:space.example.test#atproto",
+            "did:web:space.example.test#",
+            "",
+        ] {
+            let mut claims = base.clone();
+            claims.aud = rejected_aud.to_string();
+            assert!(
+                matches!(
+                    validate_mls_service_claims_with_audiences(
+                        &claims,
+                        endpoint,
+                        &allowed_refs,
+                        now
+                    ),
+                    Err(AuthError::InvalidToken(_))
+                ),
+                "expected {rejected_aud:?} to be rejected"
+            );
+        }
+
+        // Standard MLS AppView validation remains restricted to `#atproto_mls` / bare DID.
+        let mut pds_aud_for_mls = standard_claims(now);
+        pds_aud_for_mls.aud = "did:web:chat.catbird.blue#atproto_pds".into();
+        assert!(matches!(
+            validate_mls_service_claims(&pds_aud_for_mls, "blue.catbird.chat.getOwnDevices", now),
+            Err(AuthError::InvalidToken(_))
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -4312,7 +4497,7 @@ pub(crate) mod federation_fixture_tests {
     use tokio::sync::Mutex;
 
     /// Serializes every lib test that mutates process environment variables.
-    pub(crate) static TEST_ENV_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+    pub(crate) static TEST_ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     struct EnvVarCleanup(&'static [&'static str]);
 
