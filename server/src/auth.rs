@@ -1003,11 +1003,14 @@ impl AuthMiddleware {
             ))
         });
         let (key_resolver, last_error) = MlsDidKeyResolver::new(self.clone(), override_doc.clone());
-        let verifier = ServiceAuthVerifier::from_config(
-            config.clone(),
-            Arc::new(key_resolver),
-            replay_store.clone(),
-        );
+        // Verify signature and claims without consuming the replay store first:
+        // `ServiceAuthVerifier` applies `config.clock_skew` symmetrically to both
+        // `iat` and `exp`, so passing `replay_store` into `ServiceAuthVerifier`
+        // would claim nonces (and hit Postgres) for expired tokens whose `exp`
+        // falls within `[now - clock_skew, now)`. Enforce `exp < now_ts` and
+        // lifetime checks fail-closed before touching `replay_store`.
+        let verifier =
+            ServiceAuthVerifier::from_config(config.clone(), Arc::new(key_resolver), None);
         let now_ts = crate::sim_hooks::current_utc().timestamp();
         let claims = match verifier
             .verify_token_at(token, method, unix_secs_to_system_time(now_ts))
@@ -1015,14 +1018,6 @@ impl AuthMiddleware {
         {
             Ok(verified) => {
                 let claims = verified.claims;
-                if claims.exp < now_ts {
-                    return Err(AuthError::TokenExpired);
-                }
-                if claims.iat.is_none() && claims.exp.saturating_sub(now_ts) > max_lifetime_secs {
-                    return Err(AuthError::InvalidToken(format!(
-                        "JWT lifetime exceeds maximum ({max_lifetime_secs}s)"
-                    )));
-                }
                 let sub = extract_verified_sub_claim(token)?;
                 AtProtoClaims {
                     iss: claims.iss,
@@ -1041,7 +1036,7 @@ impl AuthMiddleware {
                     token,
                     &config,
                     method,
-                    replay_store.as_deref(),
+                    replay_store.is_some(),
                     expected_aud_label,
                     max_lifetime_secs,
                     now_ts,
@@ -1052,7 +1047,44 @@ impl AuthMiddleware {
             Err(err) => return Err(map_service_auth_error(err, &last_error, expected_aud_label)),
         };
 
+        let max_life = i64::try_from(config.maximum_lifetime.as_secs())
+            .unwrap_or(max_lifetime_secs)
+            .min(max_lifetime_secs);
+        if claims.exp < now_ts {
+            return Err(AuthError::TokenExpired);
+        }
+        if let Some(iat) = claims.iat {
+            if claims.exp < iat {
+                return Err(AuthError::InvalidToken("exp is earlier than iat".into()));
+            }
+            if claims.exp.saturating_sub(iat) > max_life {
+                return Err(AuthError::InvalidToken(format!(
+                    "JWT lifetime exceeds maximum ({max_life}s)"
+                )));
+            }
+        } else if claims.exp.saturating_sub(now_ts) > max_life {
+            return Err(AuthError::InvalidToken(format!(
+                "JWT lifetime exceeds maximum ({max_life}s)"
+            )));
+        }
+
         let issuer_did = canonical_did(&claims.iss);
+        if let Some(store) = replay_store {
+            let nonce = claims
+                .jti
+                .as_deref()
+                .filter(|j| !j.is_empty())
+                .ok_or(AuthError::MissingJti)?;
+            let skew_secs = i64::try_from(config.clock_skew.as_secs()).unwrap_or(0);
+            let replay_exp = claims.exp.saturating_add(skew_secs).saturating_add(1);
+            let first_use = store
+                .claim(nonce, issuer_did, unix_secs_to_system_time(replay_exp))
+                .await
+                .map_err(|e| AuthError::Internal(format!("shared jti store failed: {e}")))?;
+            if !first_use {
+                return Err(AuthError::ReplayDetected);
+            }
+        }
         tracing::debug!(
             iss = %crate::crypto::redact_for_log(issuer_did),
             aud = %crate::crypto::redact_for_log(&claims.aud),
@@ -1071,7 +1103,7 @@ impl AuthMiddleware {
         token: &str,
         config: &ServiceAuthVerifierConfig,
         method: &ServiceAuthMethodPolicy,
-        replay_store: Option<&dyn ServiceAuthReplayStore>,
+        require_nonce: bool,
         expected_aud_label: Option<&str>,
         max_lifetime_secs: i64,
         now_ts: i64,
@@ -1192,7 +1224,7 @@ impl AuthMiddleware {
         if (config
             .required_claims
             .contains(ServiceAuthRequiredClaims::NONCE)
-            || replay_store.is_some())
+            || require_nonce)
             && claims.jti.as_deref().is_none_or(str::is_empty)
         {
             return Err(AuthError::MissingJti);
@@ -1222,19 +1254,6 @@ impl AuthMiddleware {
             )
         {
             return Err(AuthError::InvalidSignature);
-        }
-
-        if let Some(store) = replay_store {
-            if let Some(nonce) = claims.jti.as_deref().filter(|j| !j.is_empty()) {
-                let replay_exp = claims.exp.saturating_add(skew_secs).saturating_add(1);
-                let first_use = store
-                    .claim(nonce, issuer_did, unix_secs_to_system_time(replay_exp))
-                    .await
-                    .map_err(|e| AuthError::Internal(format!("shared jti store failed: {e}")))?;
-                if !first_use {
-                    return Err(AuthError::ReplayDetected);
-                }
-            }
         }
 
         Ok(claims)
@@ -4879,6 +4898,255 @@ pub(crate) mod federation_fixture_tests {
             .await
             .expect("valid bounded JWT must verify");
         assert_eq!(verified.iss, issuer);
+    }
+
+    #[tokio::test]
+    async fn expired_and_overlong_service_auth_tokens_fail_closed_before_replay_store_claim() {
+        use k256::ecdsa::{signature::Signer, Signature};
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RecordingReplayStore {
+            claim_calls: AtomicUsize,
+            seen: std::sync::Mutex<HashSet<(String, String)>>,
+        }
+
+        impl RecordingReplayStore {
+            fn new() -> Self {
+                Self {
+                    claim_calls: AtomicUsize::new(0),
+                    seen: std::sync::Mutex::new(HashSet::new()),
+                }
+            }
+
+            fn calls(&self) -> usize {
+                self.claim_calls.load(Ordering::SeqCst)
+            }
+        }
+
+        impl ServiceAuthReplayStore for RecordingReplayStore {
+            fn claim<'a>(
+                &'a self,
+                nonce: &'a str,
+                issuer: &'a str,
+                _expires_at: std::time::SystemTime,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<bool, ReplayStoreError>> + Send + 'a>,
+            > {
+                self.claim_calls.fetch_add(1, Ordering::SeqCst);
+                let inserted = self
+                    .seen
+                    .lock()
+                    .unwrap()
+                    .insert((issuer.to_owned(), nonce.to_owned()));
+                Box::pin(async move { Ok(inserted) })
+            }
+        }
+
+        let issuer = "did:plc:replayorderfixture222222";
+        let audience = "did:web:mls.example.com#atproto_mls";
+        let method = "blue.catbird.chat.getMessages";
+        let mut scalar = [0_u8; 32];
+        scalar[31] = 9;
+        let signing_key = k256::ecdsa::SigningKey::from_slice(&scalar).unwrap();
+        let point = signing_key.verifying_key().to_encoded_point(false);
+        let doc = DidDocument {
+            id: issuer.into(),
+            verification_method: vec![VerificationMethod {
+                id: "#atproto".into(),
+                key_type: "EcdsaSecp256k1VerificationKey2019".into(),
+                controller: issuer.into(),
+                public_key_multibase: Some(multibase::encode(
+                    multibase::Base::Base58Btc,
+                    point.as_bytes(),
+                )),
+                public_key_jwk: None,
+            }],
+            service: None,
+        };
+
+        let middleware = AuthMiddleware::with_config(300, 100, 60);
+        middleware
+            .did_cache
+            .insert(issuer.to_string(), CachedDidDoc::new(doc, Utc::now()))
+            .await;
+
+        let sign_claims = |kid: &str, claims_val: serde_json::Value| -> String {
+            let header = URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&json!({"alg": "ES256K", "typ": "JWT", "kid": kid})).unwrap(),
+            );
+            let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims_val).unwrap());
+            let signing_input = format!("{header}.{payload}");
+            let sig: Signature = signing_key.sign(signing_input.as_bytes());
+            format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+        };
+
+        let make_config = || {
+            let mut config =
+                ServiceAuthVerifierConfig::new(build_service_auth_audiences(&[audience]));
+            config.clock_skew = Duration::from_secs(SERVICE_AUTH_FUTURE_IAT_LEEWAY_SECONDS as u64);
+            config.maximum_lifetime = Duration::from_secs(SERVICE_AUTH_MAX_LIFETIME_SECONDS as u64);
+            config.required_claims =
+                ServiceAuthRequiredClaims::ISSUED_AT | ServiceAuthRequiredClaims::NONCE;
+            config.allow_development_dids = true;
+            config
+        };
+
+        let replay_store = Arc::new(RecordingReplayStore::new());
+        let replay_dyn: Arc<dyn ServiceAuthReplayStore> = replay_store.clone();
+        let method_policy = ServiceAuthMethodPolicy::Exactly(method.to_owned());
+        let now = crate::sim_hooks::current_utc().timestamp();
+
+        // 1. Expired JWT whose `exp` is within `clock_skew` (`now - 60` and `now - 1`)
+        //    must return `TokenExpired` without invoking `replay_store.claim`.
+        for (iat_offset, exp_offset, jti) in [
+            (-120, -60, "jti-expired-at-skew-boundary"),
+            (-61, -1, "jti-expired-one-second-ago"),
+        ] {
+            let expired = sign_claims(
+                "#atproto",
+                json!({
+                    "iss": issuer,
+                    "aud": audience,
+                    "lxm": method,
+                    "iat": now + iat_offset,
+                    "exp": now + exp_offset,
+                    "jti": jti,
+                }),
+            );
+            let err = middleware
+                .verify_with_config(
+                    &expired,
+                    make_config(),
+                    &method_policy,
+                    Some(replay_dyn.clone()),
+                    Some(audience),
+                    SERVICE_AUTH_MAX_LIFETIME_SECONDS,
+                    None,
+                )
+                .await
+                .expect_err("expired service-auth JWT must be rejected");
+            assert!(
+                matches!(err, AuthError::TokenExpired),
+                "expected TokenExpired for {jti}, got {err:?}"
+            );
+            assert_eq!(
+                replay_store.calls(),
+                0,
+                "replay_store.claim must not be called for expired JWT {jti}"
+            );
+        }
+
+        // 2. Over-lifetime JWT must fail closed before touching `replay_store`.
+        let overlong = sign_claims(
+            "#atproto",
+            json!({
+                "iss": issuer,
+                "aud": audience,
+                "lxm": method,
+                "iat": now,
+                "exp": now + SERVICE_AUTH_MAX_LIFETIME_SECONDS + 1,
+                "jti": "jti-overlong",
+            }),
+        );
+        let err = middleware
+            .verify_with_config(
+                &overlong,
+                make_config(),
+                &method_policy,
+                Some(replay_dyn.clone()),
+                Some(audience),
+                SERVICE_AUTH_MAX_LIFETIME_SECONDS,
+                None,
+            )
+            .await
+            .expect_err("over-lifetime JWT must be rejected");
+        assert!(
+            matches!(err, AuthError::InvalidToken(_)),
+            "expected InvalidToken for overlong JWT, got {err:?}"
+        );
+        assert_eq!(
+            replay_store.calls(),
+            0,
+            "replay_store.claim must not be called for over-lifetime JWT"
+        );
+
+        // 3. Valid JWT with future `iat` within `SERVICE_AUTH_FUTURE_IAT_LEEWAY_SECONDS`
+        //    is accepted and claims the nonce exactly once; replaying it returns ReplayDetected.
+        let future_iat_valid = sign_claims(
+            "#atproto",
+            json!({
+                "iss": issuer,
+                "aud": audience,
+                "lxm": method,
+                "iat": now + 30,
+                "exp": now + 90,
+                "jti": "jti-future-iat-ok",
+            }),
+        );
+        let claims = middleware
+            .verify_with_config(
+                &future_iat_valid,
+                make_config(),
+                &method_policy,
+                Some(replay_dyn.clone()),
+                Some(audience),
+                SERVICE_AUTH_MAX_LIFETIME_SECONDS,
+                None,
+            )
+            .await
+            .expect("valid future-iat JWT within leeway must succeed");
+        assert_eq!(claims.iss, issuer);
+        assert_eq!(replay_store.calls(), 1);
+
+        let replay_err = middleware
+            .verify_with_config(
+                &future_iat_valid,
+                make_config(),
+                &method_policy,
+                Some(replay_dyn.clone()),
+                Some(audience),
+                SERVICE_AUTH_MAX_LIFETIME_SECONDS,
+                None,
+            )
+            .await
+            .expect_err("replayed JWT must be rejected");
+        assert!(
+            matches!(replay_err, AuthError::ReplayDetected),
+            "expected ReplayDetected on replay, got {replay_err:?}"
+        );
+        assert_eq!(replay_store.calls(), 2);
+
+        // 4. Legacy absolute `kid` path also preserves fail-closed expiry before replay claim.
+        let legacy_expired = sign_claims(
+            &format!("{issuer}#atproto"),
+            json!({
+                "iss": issuer,
+                "aud": audience,
+                "lxm": method,
+                "iat": now - 120,
+                "exp": now - 60,
+                "jti": "jti-legacy-expired",
+            }),
+        );
+        let legacy_err = middleware
+            .verify_with_config(
+                &legacy_expired,
+                make_config(),
+                &method_policy,
+                Some(replay_dyn.clone()),
+                Some(audience),
+                SERVICE_AUTH_MAX_LIFETIME_SECONDS,
+                None,
+            )
+            .await
+            .expect_err("expired legacy-kid JWT must be rejected");
+        assert!(matches!(legacy_err, AuthError::TokenExpired));
+        assert_eq!(
+            replay_store.calls(),
+            2,
+            "replay_store.claim must not be called for expired legacy-kid JWT"
+        );
     }
 }
 
