@@ -468,33 +468,85 @@ class FederationComposeTests(unittest.TestCase):
 
 
 class SiblingBuildInputTests(unittest.TestCase):
-    """Every build gets the sibling checkouts server/Cargo.toml's path dependencies need."""
+    """Every build gets the sibling checkouts Cargo.toml's path dependencies need."""
 
     dockerfile = (SERVER / "Dockerfile").read_text()
     workflow = WORKFLOW.read_text()
+    security_audit_workflow = (REPO / ".github" / "workflows" / "security-audit.yml").read_text()
+    manifest_path = REPO / ".github" / "sibling-pins.json"
+    pin_checker = REPO / ".github" / "scripts" / "check-sibling-pins.py"
     pins = {
         "Petrel": "PETREL_REV",
         "PetrelCatbird": "PETREL_CATBIRD_REV",
+        "catbird-atproto": "CATBIRD_ATPROTO_REV",
         "catbird-mls": "CATBIRD_MLS_REV",
         "labyrinth": "LABYRINTH_REV",
     }
 
-    def test_sibling_revisions_have_one_explicit_pin_source(self):
-        for repo, variable in self.pins.items():
+    def test_sibling_pins_manifest_is_valid_and_complete(self):
+        self.assertTrue(self.manifest_path.is_file(), self.manifest_path)
+        manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(set(manifest.keys()), set(self.pins.keys()))
+        for repo, sha in manifest.items():
             with self.subTest(repo=repo):
-                declarations = re.findall(
-                    rf'^  {variable}: "[0-9a-f]{{40}}"$',
-                    self.workflow,
-                    re.M,
-                )
-                self.assertEqual(len(declarations), 1, declarations)
-                checkouts = re.findall(
-                    rf"^ +git -C \.\./{repo} checkout --detach (.+)$",
-                    self.workflow,
-                    re.M,
-                )
-                self.assertTrue(checkouts)
-                self.assertEqual(set(checkouts), {f'"${variable}"'})
+                self.assertRegex(sha, r"^[0-9a-f]{40}$")
+
+    def test_sibling_revisions_have_one_explicit_pin_source(self):
+        result = subprocess.run(
+            ["python3", str(self.pin_checker), "--root", str(REPO)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        workflows_dir = REPO / ".github" / "workflows"
+        for wf in sorted(workflows_dir.glob("*.yml")):
+            text = wf.read_text(encoding="utf-8")
+            for repo, variable in self.pins.items():
+                with self.subTest(workflow=wf.name, repo=repo):
+                    self.assertNotRegex(
+                        text,
+                        rf"^\s*{variable}\s*:\s*[\"']?[0-9a-f]{{40}}[\"']?",
+                    )
+                    self.assertNotRegex(
+                        text,
+                        rf"git clone[^\n]*github\.com/joshlacal/{re.escape(repo)}(?:\.git)?",
+                    )
+
+    def test_pin_checker_rejects_injected_hardcoded_sha_and_unknown_sibling(self):
+        with tempfile.TemporaryDirectory(prefix="mls-sibling-pins-") as tmp:
+            root = Path(tmp)
+            (root / ".github" / "workflows").mkdir(parents=True)
+            shutil.copy2(self.manifest_path, root / ".github" / "sibling-pins.json")
+            bad_wf = root / ".github" / "workflows" / "bad.yml"
+
+            # Case 1: hardcoded *_REV env var
+            bad_wf.write_text(
+                'env:\n  CATBIRD_ATPROTO_REV: "e39b06bdb7f8cb139dd7ebf9c47de6049d1c11df"\n',
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                ["python3", str(self.pin_checker), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("CATBIRD_ATPROTO_REV", res.stderr)
+
+            # Case 2: unknown sibling passed to checkout-siblings.sh
+            bad_wf.write_text(
+                "jobs:\n  t:\n    steps:\n      - run: ./.github/scripts/checkout-siblings.sh Petrel unknown-repo\n",
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                ["python3", str(self.pin_checker), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("unknown-repo", res.stderr)
 
     def test_every_image_build_supplies_each_named_context_the_dockerfile_copies(self):
         stages = set(re.findall(r"^FROM \S+ AS (\S+)", self.dockerfile, re.M))
@@ -526,14 +578,21 @@ class SiblingBuildInputTests(unittest.TestCase):
         builders = [job for job in jobs if "working-directory: ./server" in job or "file: ./server/Dockerfile" in job]
         self.assertEqual(len(builders), 3, [job.split(":", 1)[0] for job in builders])
         for job in builders:
+            match = re.search(r"\./\.github/scripts/checkout-siblings\.sh\s+([^\n]+)", job)
+            self.assertIsNotNone(match, job.split(":", 1)[0])
+            requested = set(shlex.split(match.group(1)))
             for repo in repos:
                 with self.subTest(job=job.split(":", 1)[0], repo=repo):
-                    variable = self.pins[repo]
-                    self.assertRegex(
-                        job,
-                        rf"git clone --filter=blob:none https://github\.com/joshlacal/{repo}\.git "
-                        rf'\.\./{repo}\n +git -C \.\./{repo} checkout --detach "\${variable}"\n',
-                    )
+                    self.assertIn(repo, requested)
+
+    def test_security_audit_workflow_checks_out_all_pinned_siblings_via_helper(self):
+        match = re.search(
+            r"\./\.github/scripts/checkout-siblings\.sh\s+([^\n]+)",
+            self.security_audit_workflow,
+        )
+        self.assertIsNotNone(match)
+        requested = set(shlex.split(match.group(1)))
+        self.assertEqual(requested, set(self.pins.keys()))
 
 
 class DestructiveRouteTests(unittest.TestCase):

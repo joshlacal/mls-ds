@@ -1,20 +1,19 @@
 name: Sibling heads
 
-# mls-deploy.yml builds this repository against the sibling commits pinned in its
-# `env` block, so it cannot see a sibling's `main` moving away from this code.
-# This workflow builds and tests the same tree against each sibling's current
-# `main`, on every pull request and once a day.
+# mls-deploy.yml builds this repository against the sibling commits pinned in
+# .github/sibling-pins.json, so it cannot see a sibling's `main` moving away
+# from this code. This workflow builds and tests the same tree against each
+# sibling's current `main` on pull requests (scheduled daily repins live in
+# sibling-repin.yml).
 #
 # It is not a merge gate. A failure here means the tree no longer fits what the
-# siblings look like today, and the next repin in mls-deploy.yml will hit it.
+# siblings look like today, and the next repin will hit it.
 
 on:
   pull_request:
     branches:
       - main
       - staging
-  schedule:
-    - cron: '23 7 * * *'
   workflow_dispatch:
 
 permissions:
