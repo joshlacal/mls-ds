@@ -22,21 +22,18 @@ use base64::{
     Engine as _,
 };
 use catbird_mls::{
+    canonical_transport::canonical_application_aad_bytes,
     chat_v2::transcript::{
         decode_strict_json,
         direct_request::{self as protocol, DirectRequestKind},
         project_signed_body, SignedMutationKind, SigningTranscript, VerifiedMutation,
     },
-    metadata::GroupMetadataV1,
-    orchestrator::{
-        canonical_application_aad_bytes,
-        direct_request_bootstrap::{
-            metadata_coordinate, DirectRequestBootstrapInput, DirectRequestIntroductionResult,
-            DirectRequestWelcomeInput,
-        },
-        MLSMessagePayload,
+    direct_request_bootstrap::{
+        metadata_coordinate, DirectRequestBootstrapInput, DirectRequestIntroductionResult,
+        DirectRequestWelcomeInput,
     },
-    GroupInvitationReference,
+    metadata::GroupMetadataV1,
+    GroupInvitationReference, MLSMessagePayload,
 };
 use encrypted_requests::{
     canonical_future, canonical_now, connect_guarded_request_database, request_database_snapshot,

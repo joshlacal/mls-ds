@@ -1,48 +1,154 @@
-//! A real `MLSOrchestrator` over the live shipping fixture, used to read the
-//! exact `DirectRequestView` an app renders (`refresh_request_preview`).
+//! A real `CatbirdMlsClient` over the live shipping fixture, used by the
+//! direct-request and live-messaging e2e suites.
 //!
-//! Real: the device's native MLS context and store, the shared-core request
-//! projection, and every HTTP exchange (client-produced XRPC forwarded through
-//! the normal scoped service-auth verifier). Only app-metadata storage and the
-//! credential record are the canonical core-test mocks from
-//! `catbird-mls/tests`, exactly as every core orchestrator test uses them.
-//! Transport methods outside the request projection fail loudly.
+//! Real: the device's native encrypted `MlsAccountDb` + `OpenMlsKvStorage`,
+//! `CatbirdMlsClient`, and every HTTP exchange (client-produced XRPC forwarded
+//! through the normal scoped service-auth verifier).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use catbird_mls::orchestrator::{
-    api_client::MLSAPIClient,
-    canonical_transport::{GatewayResponse, PreparedRequest},
-    CredentialStore, MLSOrchestrator, OrchestratorConfig, OrchestratorError,
+use anyhow::Context as _;
+use catbird_mls::client::{
+    CatbirdMlsClient, CatbirdMlsClientConfig, PlatformHttpHeader, PlatformHttpRequest,
+    PlatformHttpResponse, PlatformKeyStore, PlatformTransport,
 };
-use catbird_mls::MLSContext;
-
-#[path = "../../../../catbird-mls/tests/mock_credentials.rs"]
-pub mod mock_credentials;
-#[path = "../../../../catbird-mls/tests/mock_storage.rs"]
-pub mod mock_storage;
-
-use mock_credentials::MockCredentials;
-use mock_storage::MockStorage;
+use catbird_mls::storage::{ConversationRow, MessageRow, RequestRow};
+use catbird_mls::MLSError;
+use serde_json::Value;
 
 /// One forwarded exchange: (NSID, request body, status, response body).
-type Exchange = (String, Option<Vec<u8>>, u16, Vec<u8>);
+pub type Exchange = (String, Option<Vec<u8>>, u16, Vec<u8>);
 
-pub struct LiveApiClient {
+/// In-memory `PlatformKeyStore` for e2e tests. Optionally persists the 32-byte
+/// database key and signer keypair on disk when constructed with a directory so
+/// multi-process tests (C11) can reopen the exact same encrypted store.
+pub struct LiveKeyStore {
+    persist_dir: Option<PathBuf>,
+    db_keys: Mutex<HashMap<String, Vec<u8>>>,
+    signers: Mutex<HashMap<String, Vec<u8>>>,
+    tokens: Mutex<HashMap<String, String>>,
+}
+
+impl Default for LiveKeyStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveKeyStore {
+    pub fn new() -> Self {
+        Self {
+            persist_dir: None,
+            db_keys: Mutex::new(HashMap::new()),
+            signers: Mutex::new(HashMap::new()),
+            tokens: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn persistent(dir: PathBuf) -> Self {
+        let _ = std::fs::create_dir_all(&dir);
+        Self {
+            persist_dir: Some(dir),
+            db_keys: Mutex::new(HashMap::new()),
+            signers: Mutex::new(HashMap::new()),
+            tokens: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn key_file(&self, prefix: &str, id: &str) -> Option<PathBuf> {
+        self.persist_dir
+            .as_ref()
+            .map(|dir| dir.join(format!("{prefix}-{}", hex::encode(id.as_bytes()))))
+    }
+}
+
+impl PlatformKeyStore for LiveKeyStore {
+    fn load_or_create_db_key(&self, account_did_hash: String) -> Result<Vec<u8>, MLSError> {
+        if let Some(path) = self.key_file("dbkey", &account_did_hash) {
+            if let Ok(bytes) = std::fs::read(&path) {
+                if bytes.len() == 32 {
+                    return Ok(bytes);
+                }
+            }
+            let key: [u8; 32] = rand::random();
+            std::fs::write(&path, key).map_err(|_| MLSError::StorageFailed)?;
+            return Ok(key.to_vec());
+        }
+        let mut guard = self.db_keys.lock().unwrap();
+        Ok(guard
+            .entry(account_did_hash)
+            .or_insert_with(|| rand::random::<[u8; 32]>().to_vec())
+            .clone())
+    }
+
+    fn load_signature_keypair(&self, key_id: String) -> Result<Option<Vec<u8>>, MLSError> {
+        if let Some(path) = self.key_file("signer", &key_id) {
+            match std::fs::read(&path) {
+                Ok(bytes) => return Ok(Some(bytes)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(_) => return Err(MLSError::StorageFailed),
+            }
+        }
+        Ok(self.signers.lock().unwrap().get(&key_id).cloned())
+    }
+
+    fn store_signature_keypair(
+        &self,
+        key_id: String,
+        keypair_bytes: Vec<u8>,
+    ) -> Result<(), MLSError> {
+        if let Some(path) = self.key_file("signer", &key_id) {
+            std::fs::write(&path, &keypair_bytes).map_err(|_| MLSError::StorageFailed)?;
+            return Ok(());
+        }
+        self.signers.lock().unwrap().insert(key_id, keypair_bytes);
+        Ok(())
+    }
+
+    fn delete_account_keys(&self, account_did_hash: String) -> Result<(), MLSError> {
+        self.db_keys.lock().unwrap().remove(&account_did_hash);
+        self.tokens.lock().unwrap().remove(&account_did_hash);
+        Ok(())
+    }
+
+    fn load_cached_chat_dpop_token(
+        &self,
+        account_did_hash: String,
+    ) -> Result<Option<String>, MLSError> {
+        Ok(self.tokens.lock().unwrap().get(&account_did_hash).cloned())
+    }
+
+    fn store_cached_chat_dpop_token(
+        &self,
+        account_did_hash: String,
+        token: String,
+        _expires_at_ms: i64,
+    ) -> Result<(), MLSError> {
+        self.tokens.lock().unwrap().insert(account_did_hash, token);
+        Ok(())
+    }
+}
+
+type ResponseOverride = Box<dyn Fn(&str, Option<&str>) -> Option<(u16, Vec<u8>)> + Send + Sync>;
+
+/// `PlatformTransport` forwarding `CatbirdMlsClient` HTTP requests to the live
+/// shipping fixture with scoped service-auth JWTs, recording every exchange.
+pub struct LivePlatformTransport {
     service: crate::encrypted_requests::ServiceIdentity,
     client: reqwest::Client,
     base_url: String,
-    /// Recipient packages the test obtained out of band; the router has no
-    /// ordinary package-claim read.
-    key_packages: Vec<catbird_mls::orchestrator::KeyPackageRef>,
-    /// Every forwarded exchange, in order.
-    exchanges: std::sync::Mutex<Vec<Exchange>>,
+    receipt_authority_document: Option<Vec<u8>>,
+    did_documents: Mutex<HashMap<String, Vec<u8>>>,
+    override_fn: Mutex<Option<ResponseOverride>>,
+    exchanges: Mutex<Vec<Exchange>>,
+    paths: Mutex<Vec<String>>,
+    v1_only: bool,
 }
 
-impl LiveApiClient {
-    /// A standalone host transport for `service`, for reading the live pages
-    /// a production host would hand to the core.
-    pub fn for_test(
+impl LivePlatformTransport {
+    pub fn new(
         service: &crate::encrypted_requests::ServiceIdentity,
         client: &reqwest::Client,
         base_url: &str,
@@ -51,9 +157,34 @@ impl LiveApiClient {
             service: service.clone(),
             client: client.clone(),
             base_url: base_url.to_owned(),
-            key_packages: Vec::new(),
-            exchanges: Default::default(),
+            receipt_authority_document: None,
+            did_documents: Mutex::new(HashMap::new()),
+            override_fn: Mutex::new(None),
+            exchanges: Mutex::new(Vec::new()),
+            paths: Mutex::new(Vec::new()),
+            v1_only: false,
         }
+    }
+
+    pub fn with_receipt_authority_document(mut self, doc: Vec<u8>) -> Self {
+        self.receipt_authority_document = Some(doc);
+        self
+    }
+
+    pub fn with_v1_only(mut self, v1_only: bool) -> Self {
+        self.v1_only = v1_only;
+        self
+    }
+
+    pub fn register_did_document(&self, did: &str, doc: Vec<u8>) {
+        self.did_documents
+            .lock()
+            .unwrap()
+            .insert(did.to_owned(), doc);
+    }
+
+    pub fn set_response_override(&self, f: Option<ResponseOverride>) {
+        *self.override_fn.lock().unwrap() = f;
     }
 
     /// The recorded responses to `nsid`, oldest first.
@@ -96,410 +227,375 @@ impl LiveApiClient {
             .and_then(|(_, req, _, _)| req.clone())
     }
 
-    /// The Labyrinth gateway's request, without the recording
-    /// (`MLSAPIClient::submit_labyrinth_request`).
-    #[cfg(feature = "labyrinth")]
-    async fn send_labyrinth_request(
-        &self,
-        request: &catbird_mls::labyrinth::LabyrinthRequest,
-    ) -> ApiResult<GatewayResponse> {
-        let api = |message: String| OrchestratorError::Api(message);
-        let endpoint = request
-            .nsid
-            .strip_prefix("blue.catbird.labyrinth.")
-            .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric()));
-        if endpoint.is_none() {
-            return Err(api(format!("not a Labyrinth endpoint: {}", request.nsid)));
-        }
-        let (path, query) = match request.path.split_once('?') {
-            Some((path, query)) => (path, Some(query)),
-            None => (request.path.as_str(), None),
-        };
-        if path != format!("/xrpc/{}", request.nsid) {
-            return Err(api(format!("path {path} does not name {}", request.nsid)));
-        }
-        let method = match (request.method.as_str(), &request.body) {
-            ("GET", None) => reqwest::Method::GET,
-            ("POST", Some(_)) => reqwest::Method::POST,
-            (other, _) => return Err(api(format!("Labyrinth {other} request shape"))),
-        };
-        let mut url = format!("{}{path}", self.base_url);
-        if let Some(query) = query.filter(|query| !query.is_empty()) {
-            url.push('?');
-            url.push_str(query);
-        }
-        let mut builder = self.client.request(method, url).bearer_auth(
-            self.service
-                .scoped_jwt_with_jti(&request.nsid, uuid::Uuid::new_v4()),
-        );
-        for (name, value) in &request.headers {
-            // Only the core's own admission headers; never transport or auth.
-            if !name.starts_with("catbird-labyrinth-") {
-                return Err(api(format!("unexpected Labyrinth header {name}")));
+    /// Every recorded `/xrpc/...` path (with query if present), in order.
+    pub fn paths(&self) -> Vec<String> {
+        self.paths.lock().unwrap().clone()
+    }
+}
+
+impl PlatformTransport for LivePlatformTransport {
+    fn execute_http(&self, request: PlatformHttpRequest) -> Result<PlatformHttpResponse, MLSError> {
+        // Serve registered DID documents and the receipt authority document in memory.
+        if request.method == "GET" && request.url.ends_with("/.well-known/did.json") {
+            let host = request
+                .url
+                .strip_prefix("https://")
+                .or_else(|| request.url.strip_prefix("http://"))
+                .and_then(|rest| rest.strip_suffix("/.well-known/did.json"))
+                .unwrap_or_default();
+            let did = format!("did:web:{host}");
+            if let Some(doc) = self.did_documents.lock().unwrap().get(&did).cloned() {
+                return Ok(PlatformHttpResponse {
+                    status: 200,
+                    headers: vec![PlatformHttpHeader {
+                        name: "content-type".into(),
+                        value: "application/json".into(),
+                    }],
+                    body: doc,
+                });
             }
-            builder = builder.header(name.as_str(), value.as_str());
+            if host == "chat.catbird.blue" {
+                if let Some(doc) = &self.receipt_authority_document {
+                    return Ok(PlatformHttpResponse {
+                        status: 200,
+                        headers: vec![PlatformHttpHeader {
+                            name: "content-type".into(),
+                            value: "application/json".into(),
+                        }],
+                        body: doc.clone(),
+                    });
+                }
+            }
         }
-        if let Some(body) = &request.body {
-            builder = builder
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body.clone());
-        }
-        let response = builder
-            .send()
-            .await
-            .map_err(|error| api(format!("Labyrinth transport: {error}")))?;
-        let status = response.status().as_u16();
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let body = response
-            .bytes()
-            .await
-            .map_err(|error| api(format!("Labyrinth response body: {error}")))?
-            .to_vec();
-        Ok(GatewayResponse {
-            status,
-            content_type,
-            body,
-        })
-    }
-}
 
-fn outside_projection(method: &str) -> OrchestratorError {
-    OrchestratorError::Api(format!(
-        "{method} is outside the direct-request projection path"
-    ))
-}
-
-type ApiResult<T> = catbird_mls::orchestrator::Result<T>;
-
-#[async_trait::async_trait]
-impl MLSAPIClient for LiveApiClient {
-    async fn is_authenticated_as(&self, did: &str) -> bool {
-        did == self.service.did
-    }
-
-    async fn current_did(&self) -> Option<String> {
-        Some(self.service.did.clone())
-    }
-
-    async fn submit_prepared_request(
-        &self,
-        request: PreparedRequest,
-    ) -> ApiResult<GatewayResponse> {
-        let (path, query) = match request.path.split_once('?') {
-            Some((path, query)) => (path, Some(query)),
-            None => (request.path.as_str(), None),
+        let Some(xrpc_idx) = request.url.find("/xrpc/") else {
+            return Err(MLSError::Internal(format!(
+                "LivePlatformTransport: unexpected non-XRPC URL {}",
+                request.url
+            )));
+        };
+        let path_and_query = &request.url[xrpc_idx..];
+        let (path, raw_query) = match path_and_query.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (path_and_query, None),
         };
         let nsid = path
             .strip_prefix("/xrpc/")
-            .ok_or_else(|| OrchestratorError::Api(format!("unexpected path {path}")))?;
+            .ok_or_else(|| MLSError::Internal(format!("unexpected path {path}")))?;
+
+        let query_owned = if self.v1_only && nsid == "blue.catbird.chat.getConversations" {
+            raw_query.map(|q| {
+                q.replace("&supportedProtocolVersions=2", "")
+                    .replace("supportedProtocolVersions=2&", "")
+            })
+        } else {
+            raw_query.map(str::to_owned)
+        };
+        let query = query_owned.as_deref();
+
+        self.paths.lock().unwrap().push(match query {
+            Some(q) if !q.is_empty() => format!("{path}?{q}"),
+            _ => path.to_owned(),
+        });
+
+        if let Some(override_resp) = self
+            .override_fn
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|f| f(nsid, query))
+        {
+            self.exchanges.lock().unwrap().push((
+                nsid.to_owned(),
+                request.body.clone(),
+                override_resp.0,
+                override_resp.1.clone(),
+            ));
+            return Ok(PlatformHttpResponse {
+                status: override_resp.0,
+                headers: vec![PlatformHttpHeader {
+                    name: "content-type".into(),
+                    value: "application/json".into(),
+                }],
+                body: override_resp.1,
+            });
+        }
+
         let method = match request.method.as_str() {
             "GET" => reqwest::Method::GET,
             "POST" => reqwest::Method::POST,
-            other => return Err(OrchestratorError::Api(format!("method {other}"))),
+            other => {
+                return Err(MLSError::Internal(format!(
+                    "LivePlatformTransport: unsupported method {other}"
+                )))
+            }
         };
-        let (status, body) = self
-            .service
-            .forward_exact_service_request(
+
+        let (status, body) = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(self.service.forward_exact_service_request(
                 &self.client,
                 &self.base_url,
                 method,
                 nsid,
                 query,
                 request.body.as_deref(),
-            )
-            .await
-            .map_err(|error| OrchestratorError::Api(format!("{error:#}")))?;
+            ))
+        })
+        .map_err(|e| MLSError::Internal(format!("LivePlatformTransport {nsid}: {e:#}")))?;
+
         self.exchanges.lock().unwrap().push((
             nsid.to_owned(),
             request.body.clone(),
             status.as_u16(),
             body.clone(),
         ));
-        Ok(GatewayResponse {
+        Ok(PlatformHttpResponse {
             status: status.as_u16(),
-            content_type: Some("application/json".into()),
+            headers: vec![PlatformHttpHeader {
+                name: "content-type".into(),
+                value: "application/json".into(),
+            }],
             body,
         })
     }
 
-    /// The platform Labyrinth gateway: the same scoped service-auth bearer as
-    /// the clean-chat forwarding (`lxm` = the Labyrinth NSID), the request's
-    /// admission headers (signed `labyrinthWriteBody` on procedures, the
-    /// device-signed read claim on queries) forwarded verbatim, and the raw
-    /// response returned. Query strings and bodies are the core's exact bytes.
-    ///
-    /// Every outcome is recorded for [`LiveApiClient::failures`]: a request
-    /// this gateway refuses, or one that fails in transport, as status 0.
-    #[cfg(feature = "labyrinth")]
-    async fn submit_labyrinth_request(
+    fn connect_realtime_stream(
         &self,
-        request: catbird_mls::labyrinth::LabyrinthRequest,
-    ) -> ApiResult<GatewayResponse> {
-        let result = self.send_labyrinth_request(&request).await;
-        let (status, body) = match &result {
-            Ok(response) => (response.status, response.body.clone()),
-            Err(error) => (0, error.to_string().into_bytes()),
-        };
-        self.exchanges.lock().unwrap().push((
-            request.nsid.clone(),
-            request.body.clone(),
-            status,
-            body,
+        _home_ds_endpoint: String,
+        _cursor_seq: Option<i64>,
+    ) -> Result<(), MLSError> {
+        Ok(())
+    }
+
+    fn disconnect_realtime_stream(&self) -> Result<(), MLSError> {
+        Ok(())
+    }
+}
+
+/// Live `CatbirdMlsClient` wrapper over the shipping fixture.
+pub struct LiveClient {
+    pub client: Arc<CatbirdMlsClient>,
+    pub transport: Arc<LivePlatformTransport>,
+    pub keystore: Arc<LiveKeyStore>,
+    temp_dir: Option<PathBuf>,
+}
+
+impl Drop for LiveClient {
+    fn drop(&mut self) {
+        if let Some(dir) = self.temp_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+impl LiveClient {
+    pub async fn open_temp(
+        label: &str,
+        service: &crate::encrypted_requests::ServiceIdentity,
+        http: &reqwest::Client,
+        base_url: &str,
+        receipt_authority_document: Option<Vec<u8>>,
+    ) -> anyhow::Result<Self> {
+        let dir = std::env::temp_dir().join(format!(
+            "catbird-live-client-{label}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
         ));
-        result
+        std::fs::create_dir_all(&dir)?;
+        let mut transport = LivePlatformTransport::new(service, http, base_url);
+        if let Some(doc) = receipt_authority_document {
+            transport = transport.with_receipt_authority_document(doc);
+        }
+        let mut live = Self::open_at_dir(
+            &dir,
+            service,
+            Arc::new(transport),
+            Arc::new(LiveKeyStore::new()),
+        )
+        .await?;
+        live.temp_dir = Some(dir);
+        Ok(live)
     }
 
-    /// Canonical `getConversations` inventory mapped to host views, as a
-    /// production host does (the canonical state is the core's own decoder).
-    async fn get_conversations(
-        &self,
-        _limit: u32,
-        _cursor: Option<&str>,
-    ) -> ApiResult<catbird_mls::orchestrator::ConversationListPage> {
-        use base64::Engine as _;
-        use catbird_mls::orchestrator::{ConversationView, MemberRole, MemberView};
-        let query = format!(
-            "actorDeviceId={}&limit=100&supportedProtocolVersions=1&supportedProtocolVersions=2",
-            self.service.device_id
-        );
-        let (status, body) = self
-            .service
-            .forward_exact_service_request(
-                &self.client,
-                &self.base_url,
-                reqwest::Method::GET,
-                "blue.catbird.chat.getConversations",
-                Some(&query),
-                None,
-            )
-            .await
-            .map_err(|error| OrchestratorError::Api(format!("{error:#}")))?;
-        if status != reqwest::StatusCode::OK {
-            return Err(OrchestratorError::ServerError {
-                status: status.as_u16(),
-                body: String::from_utf8_lossy(&body).into(),
-            });
-        }
-        let invalid = |what: &str| OrchestratorError::Serialization(format!("inventory {what}"));
-        let page: serde_json::Value = serde_json::from_slice(&body).map_err(|_| invalid("JSON"))?;
-        let mut conversations = Vec::new();
-        for item in page["items"].as_array().into_iter().flatten() {
-            if item["$type"] != "blue.catbird.chat.defs#conversationInventoryState" {
-                continue;
-            }
-            let state = &item["state"];
-            let coordinates = &state["coordinates"];
-            let group = coordinates["groupId"]["$bytes"]
-                .as_str()
-                .or_else(|| coordinates["groupId"].as_str())
-                .ok_or_else(|| invalid("groupId"))?;
-            let group = base64::engine::general_purpose::STANDARD
-                .decode(group)
-                .map_err(|_| invalid("groupId"))?;
-            let canonical =
-                catbird_mls::orchestrator::canonical_transport::decode_conversation_state(
-                    &serde_json::to_vec(state).map_err(|_| invalid("state"))?,
-                )
-                .map_err(|error| invalid(&error.to_string()))?;
-            conversations.push(ConversationView {
-                group_id: hex::encode(group),
-                conversation_id: coordinates["conversationId"]
-                    .as_str()
-                    .ok_or_else(|| invalid("conversationId"))?
-                    .to_owned(),
-                epoch: coordinates["epoch"]
-                    .as_u64()
-                    .ok_or_else(|| invalid("epoch"))?,
-                members: state["participants"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|participant| {
-                        Some(MemberView {
-                            did: participant["userDid"].as_str()?.to_owned(),
-                            role: if participant["role"] == "admin" {
-                                MemberRole::Admin
-                            } else {
-                                MemberRole::Member
-                            },
-                        })
-                    })
-                    .collect(),
-                metadata: None,
-                created_at: None,
-                updated_at: None,
-                sequencer_did: None,
-                canonical_state: Some(canonical),
-            });
-        }
-        Ok(catbird_mls::orchestrator::ConversationListPage {
-            conversations,
-            cursor: None,
+    pub async fn open_at_dir(
+        dir: &Path,
+        service: &crate::encrypted_requests::ServiceIdentity,
+        transport: Arc<LivePlatformTransport>,
+        keystore: Arc<LiveKeyStore>,
+    ) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let config = CatbirdMlsClientConfig {
+            storage_root: dir.to_string_lossy().into_owned(),
+            account_did: service.did.clone(),
+            device_id: service.device_id.to_string(),
+            home_ds_did: "did:web:chat.catbird.blue".into(),
+            home_ds_endpoint: transport.base_url.clone(),
+            pds_endpoint: transport.base_url.clone(),
+        };
+        let ks = keystore.clone();
+        let tp = transport.clone();
+        let client =
+            tokio::task::spawn_blocking(move || CatbirdMlsClient::open(config, ks, tp, None))
+                .await?
+                .context("CatbirdMlsClient::open")?;
+        Ok(Self {
+            client,
+            transport,
+            keystore,
+            temp_dir: None,
         })
     }
 
-    /// Canonical `getEntries` page mapped exactly as a production host does:
-    /// every presented entry goes through `IncomingEnvelope::from_canonical_entry`.
-    async fn get_messages(
+    pub async fn run<T: Send + 'static>(
         &self,
-        convo_id: &str,
-        cursor: Option<&str>,
-        limit: u32,
-        _message_type: Option<&str>,
-        _from_epoch: Option<u32>,
-        _to_epoch: Option<u32>,
-    ) -> ApiResult<(
-        Vec<catbird_mls::orchestrator::IncomingEnvelope>,
-        Option<String>,
-    )> {
-        let after = cursor.unwrap_or("0");
-        let query = format!(
-            "actorDeviceId={}&conversationId={convo_id}&afterSeq={after}&limit={}",
-            self.service.device_id,
-            limit.clamp(1, 100)
-        );
-        let (status, body) = self
-            .service
-            .forward_exact_service_request(
-                &self.client,
-                &self.base_url,
-                reqwest::Method::GET,
-                "blue.catbird.chat.getEntries",
-                Some(&query),
-                None,
-            )
+        call: impl FnOnce(&CatbirdMlsClient) -> Result<T, MLSError> + Send + 'static,
+    ) -> Result<T, MLSError> {
+        let client = self.client.clone();
+        tokio::task::spawn_blocking(move || call(&client))
             .await
-            .map_err(|error| OrchestratorError::Api(format!("{error:#}")))?;
-        if status != reqwest::StatusCode::OK {
-            return Err(OrchestratorError::ServerError {
-                status: status.as_u16(),
-                body: String::from_utf8_lossy(&body).into(),
-            });
-        }
-        let page: serde_json::Value = serde_json::from_slice(&body)
-            .map_err(|error| OrchestratorError::Serialization(error.to_string()))?;
-        let mut envelopes = Vec::new();
-        for entry in page["entries"].as_array().into_iter().flatten() {
-            if let Some(envelope) =
-                catbird_mls::orchestrator::IncomingEnvelope::from_canonical_entry(entry, convo_id)?
-            {
-                envelopes.push(envelope);
-            }
-        }
-        let next = (page["hasMore"] == true)
-            .then(|| page["nextAfterSeq"].as_u64().map(|seq| seq.to_string()))
-            .flatten();
-        Ok((envelopes, next))
+            .map_err(|e| MLSError::Internal(format!("spawn_blocking: {e}")))?
     }
 
-    async fn get_key_packages(
+    pub async fn enroll(&self, _device_name: &str) -> anyhow::Result<()> {
+        self.run(move |c| c.enroll_device(&[]))
+            .await
+            .context("enroll_device")?;
+        Ok(())
+    }
+
+    pub async fn sync(&self) -> Result<u32, MLSError> {
+        self.run(|c| c.sync()).await
+    }
+
+    pub async fn sync_conversation(&self, cid: &str) -> Result<u32, MLSError> {
+        let cid = cid.to_owned();
+        self.run(move |c| c.sync_conversation(&cid)).await
+    }
+
+    pub async fn create_group(
         &self,
-        _actor_device_id: &str,
-        dids: &[String],
-    ) -> ApiResult<Vec<catbird_mls::orchestrator::KeyPackageRef>> {
-        if self.key_packages.is_empty() {
-            return Err(outside_projection("get_key_packages"));
-        }
-        Ok(self
-            .key_packages
-            .iter()
-            .filter(|package| dids.contains(&package.did))
-            .cloned()
-            .collect())
-    }
-
-    async fn get_key_package_stats(&self) -> ApiResult<catbird_mls::orchestrator::KeyPackageStats> {
-        Err(outside_projection("get_key_package_stats"))
-    }
-
-    async fn sync_key_packages(
-        &self,
-        _local_hashes: &[String],
-        _device_id: &str,
-    ) -> ApiResult<catbird_mls::orchestrator::KeyPackageSyncResult> {
-        Err(outside_projection("sync_key_packages"))
-    }
-
-    async fn list_devices(
-        &self,
-        _actor_device_id: &str,
-    ) -> ApiResult<Vec<catbird_mls::orchestrator::DeviceInfo>> {
-        Err(outside_projection("list_devices"))
-    }
-
-    async fn get_group_info(&self, _convo_id: &str) -> ApiResult<Vec<u8>> {
-        Err(outside_projection("get_group_info"))
-    }
-}
-
-pub type LiveOrchestrator =
-    MLSOrchestrator<MockStorage, LiveApiClient, MockCredentials, MLSContext>;
-
-/// An initialized orchestrator for `service`'s exact device over `context`,
-/// trusting the fixture's published receipt authority document. Its credential
-/// store answers each account's repository-published device keys, the only
-/// first-contact device authority the core accepts.
-pub async fn live_orchestrator(
-    context: Arc<MLSContext>,
-    service: &crate::encrypted_requests::ServiceIdentity,
-    client: &reqwest::Client,
-    base_url: &str,
-    receipt_authority_document: Vec<u8>,
-    authorized_device_keys: &[(&str, Vec<Vec<u8>>)],
-) -> anyhow::Result<LiveOrchestrator> {
-    let credentials = MockCredentials::new();
-    credentials.set_request_authority_document(receipt_authority_document);
-    for (did, keys) in authorized_device_keys {
-        credentials.set_authorized_device_keys(did, keys.clone());
-    }
-    live_orchestrator_with_credentials(context, service, client, base_url, credentials).await
-}
-
-/// Same as `live_orchestrator`, over caller-populated credentials (for example
-/// authorized device keys read from the live `getDeviceKey` RPC).
-pub async fn live_orchestrator_with_credentials(
-    context: Arc<MLSContext>,
-    service: &crate::encrypted_requests::ServiceIdentity,
-    client: &reqwest::Client,
-    base_url: &str,
-    credentials: MockCredentials,
-) -> anyhow::Result<LiveOrchestrator> {
-    live_orchestrator_with_key_packages(context, service, client, base_url, credentials, Vec::new())
+        conversation_id: &str,
+        member_dids: Vec<String>,
+        title: Option<String>,
+        description: Option<String>,
+    ) -> Result<ConversationRow, MLSError> {
+        let cid = conversation_id.to_owned();
+        self.run(move |c| {
+            c.create_group(
+                &cid,
+                "did:web:chat.catbird.blue",
+                member_dids,
+                title,
+                description,
+            )
+        })
         .await
+    }
+
+    pub async fn add_group_members(
+        &self,
+        conversation_id: &str,
+        member_dids: Vec<String>,
+    ) -> Result<(), MLSError> {
+        let cid = conversation_id.to_owned();
+        self.run(move |c| c.add_group_members(&cid, member_dids).map(|_| ()))
+            .await
+    }
+
+    pub async fn send_message(
+        &self,
+        conversation_id: &str,
+        text: &str,
+    ) -> Result<MessageRow, MLSError> {
+        let cid = conversation_id.to_owned();
+        let text = text.to_owned();
+        let msg_id = uuid::Uuid::new_v4().to_string();
+        self.run(move |c| c.send_message(&cid, &msg_id, &text))
+            .await
+    }
+
+    pub async fn list_conversations(&self) -> Result<Vec<ConversationRow>, MLSError> {
+        self.run(|c| c.list_conversations(None, 200)).await
+    }
+
+    pub async fn list_requests(&self) -> Result<Vec<RequestRow>, MLSError> {
+        self.run(|c| c.list_requests(None)).await
+    }
+
+    pub async fn accept_direct_request(&self, request_id: &str) -> Result<(), MLSError> {
+        let id = request_id.to_owned();
+        self.run(move |c| c.accept_direct_request(&id)).await
+    }
+
+    pub async fn replenish_key_packages(&self, count: u32) -> Result<u32, MLSError> {
+        self.run(move |c| c.replenish_key_packages(count)).await
+    }
+
+    pub async fn prepare_subscription_ticket(&self) -> Result<String, MLSError> {
+        self.run(|c| c.prepare_subscription_ticket()).await
+    }
+
+    pub fn transport(&self) -> &Arc<LivePlatformTransport> {
+        &self.transport
+    }
 }
 
-/// Same, with recipient key packages the test provisioned out of band.
-pub async fn live_orchestrator_with_key_packages(
-    context: Arc<MLSContext>,
+/// Fetch raw `getConversations` JSON page for `service` directly from the fixture.
+pub async fn fetch_conversations_page(
     service: &crate::encrypted_requests::ServiceIdentity,
     client: &reqwest::Client,
     base_url: &str,
-    credentials: MockCredentials,
-    key_packages: Vec<catbird_mls::orchestrator::KeyPackageRef>,
-) -> anyhow::Result<LiveOrchestrator> {
-    credentials
-        .store_device_uuid(&service.did, &service.device_id.to_string())
-        .await?;
-    credentials
-        .store_mls_did(&service.did, &service.did)
-        .await?;
-    let orchestrator = MLSOrchestrator::new(
-        context,
-        Arc::new(MockStorage::new()),
-        Arc::new(LiveApiClient {
-            service: service.clone(),
-            client: client.clone(),
-            base_url: base_url.to_owned(),
-            key_packages,
-            exchanges: Default::default(),
-        }),
-        Arc::new(credentials),
-        OrchestratorConfig::default(),
+) -> anyhow::Result<Value> {
+    let query = format!(
+        "actorDeviceId={}&limit=100&supportedProtocolVersions=1&supportedProtocolVersions=2",
+        service.device_id
     );
-    orchestrator.initialize(&service.did).await?;
-    Ok(orchestrator)
+    let (status, body) = service
+        .forward_exact_service_request(
+            client,
+            base_url,
+            reqwest::Method::GET,
+            "blue.catbird.chat.getConversations",
+            Some(&query),
+            None,
+        )
+        .await?;
+    anyhow::ensure!(
+        status == reqwest::StatusCode::OK,
+        "getConversations failed {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    Ok(serde_json::from_slice(&body)?)
+}
+
+/// Fetch raw `getEntries` JSON page for `service` directly from the fixture.
+pub async fn fetch_entries_page(
+    service: &crate::encrypted_requests::ServiceIdentity,
+    client: &reqwest::Client,
+    base_url: &str,
+    convo_id: &str,
+    after_seq: u64,
+    limit: u32,
+) -> anyhow::Result<Value> {
+    let query = format!(
+        "actorDeviceId={}&conversationId={convo_id}&afterSeq={after_seq}&limit={}",
+        service.device_id,
+        limit.clamp(1, 100)
+    );
+    let (status, body) = service
+        .forward_exact_service_request(
+            client,
+            base_url,
+            reqwest::Method::GET,
+            "blue.catbird.chat.getEntries",
+            Some(&query),
+            None,
+        )
+        .await?;
+    anyhow::ensure!(
+        status == reqwest::StatusCode::OK,
+        "getEntries failed {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    Ok(serde_json::from_slice(&body)?)
 }
