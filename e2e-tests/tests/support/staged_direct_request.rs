@@ -21,12 +21,11 @@ use catbird_mls::{
         metadata_coordinate, DirectRequestBootstrap, DirectRequestBootstrapInput,
         DirectRequestWelcomeInput,
     },
-    direct_request_journal::DirectRequestJournal,
     direct_requests::DirectRequestIntent,
     metadata::GroupMetadataV1,
     DirectRequestInput,
 };
-use mls_e2e_tests::mls_engine::MlsEngine;
+use mls_e2e_tests::mls_engine::{DirectRequestJournal, MlsEngine};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};

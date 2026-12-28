@@ -23,11 +23,11 @@ use anyhow::Context as _;
 use catbird_mls::{
     chat_v2::transcript::direct_request as protocol,
     direct_request_bootstrap::DirectRequestIntroductionResult,
-    direct_request_journal::DirectRequestJournalPhase,
 };
 use encrypted_requests::{
     request_database_url, route_to_dedicated_database, DeterministicFaultTransport,
 };
+use mls_e2e_tests::mls_engine::DirectRequestJournalPhase;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use uuid::Uuid;

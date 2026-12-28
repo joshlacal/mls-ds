@@ -152,15 +152,11 @@ fn record_uri(owner: &str, collection: &str) -> String {
 fn control_payloads() -> Vec<(&'static str, MLSMessagePayload)> {
     let target = Uuid::new_v4().to_string();
     let control = |message_type: MLSMessageType, delivery_ack: Option<MLSDeliveryAckPayload>| {
-        MLSMessagePayload {
-            version: 1,
-            message_type,
-            text: None,
-            embed: None,
-            reaction: None,
-            delivery_ack,
-            recovery_request: None,
-        }
+        let mut payload = MLSMessagePayload::text("");
+        payload.message_type = message_type;
+        payload.text = None;
+        payload.delivery_ack = delivery_ack;
+        payload
     };
     vec![
         (

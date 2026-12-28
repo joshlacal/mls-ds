@@ -12,25 +12,203 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use catbird_mls::direct_request_bootstrap::{
-    self, DirectRequestBootstrapInput, DirectRequestIntroductionResult, DirectRequestWelcomeInput,
+    self, DirectRequestBootstrap, DirectRequestBootstrapInput, DirectRequestIntroductionResult,
+    DirectRequestWelcomeInput,
 };
-use catbird_mls::direct_request_journal::{DirectRequestJournal, DirectRequestJournalPhase};
 use catbird_mls::direct_request_shared_crypto;
 use catbird_mls::storage::{derive_db_key_32_from_str, MlsAccountDb, OpenMode};
 use catbird_mls::{
-    clean_chat_capabilities, CredentialData, DecryptContentType, DecryptResult, GroupConfig,
-    ProcessedContent, CLEAN_CHAT_CIPHERSUITE,
+    CredentialData, DecryptContentType, DecryptResult, GroupConfig, ProcessedContent,
+    CLEAN_CHAT_CIPHERSUITE,
 };
 use openmls::prelude::{
-    BasicCredential, CredentialWithKey, GroupId, KeyPackage, KeyPackageIn, Lifetime, MlsGroup,
-    MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, MlsMessageOut,
-    ProcessedMessageContent, ProtocolMessage, ProtocolVersion, Sender, StagedCommit, StagedWelcome,
-    PURE_PLAINTEXT_WIRE_FORMAT_POLICY,
+    BasicCredential, Capabilities, CredentialType, CredentialWithKey, GroupId, KeyPackage,
+    KeyPackageIn, Lifetime, MlsGroup, MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn,
+    MlsMessageIn, MlsMessageOut, ProcessedMessageContent, ProtocolMessage, ProtocolVersion, Sender,
+    StagedCommit, StagedWelcome, PURE_PLAINTEXT_WIRE_FORMAT_POLICY,
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::signatures::Signer as _;
 use openmls_traits::OpenMlsProvider as _;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use tls_codec::{Deserialize as _, Serialize as _};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DirectRequestJournalPhase {
+    PreparedCrypto,
+    OutcomeUnknown,
+    PublishedAwaitingProjection,
+    RequestSent,
+    RetiredPublished,
+    TerminalNotPublished,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DirectRequestJournal {
+    pub request_id: String,
+    pub draft_id: String,
+    pub actor_did: String,
+    pub actor_device_id: String,
+    pub first_message_id: String,
+    pub conversation_id: String,
+    pub input_sha256: [u8; 32],
+    pub preparation_request_digest: [u8; 32],
+    pub receipt_authority_key: Vec<u8>,
+    pub sequencer_did: String,
+    pub sequencer_receipt_authority_key: Vec<u8>,
+    pub bootstrap: DirectRequestBootstrap,
+    pub phase: DirectRequestJournalPhase,
+    pub publish_request: Option<Vec<u8>>,
+    pub publish_request_sha256: Option<[u8; 32]>,
+    pub publication_digest: Option<[u8; 32]>,
+    pub terminal_receipt: Option<Vec<u8>>,
+    pub terminal_authority_key: Option<Vec<u8>>,
+}
+
+impl DirectRequestJournal {
+    pub fn from_prepared(
+        input: &DirectRequestBootstrapInput,
+        bootstrap: DirectRequestBootstrap,
+    ) -> std::result::Result<Self, catbird_mls::MLSError> {
+        let (ctx, _) = direct_request_bootstrap::context(&input.context_json)?;
+        let req_str = |key: &str| -> std::result::Result<String, catbird_mls::MLSError> {
+            ctx[key]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or(catbird_mls::MLSError::SerializationError)
+        };
+        let input_sha256: [u8; 32] = Sha256::digest(
+            serde_json::to_vec(input).map_err(|_| catbird_mls::MLSError::SerializationError)?,
+        )
+        .into();
+        Ok(Self {
+            request_id: req_str("requestId")?,
+            draft_id: input.draft_id.clone(),
+            actor_did: req_str("actorDid")?,
+            actor_device_id: req_str("actorDeviceId")?,
+            first_message_id: req_str("firstMessageId")?,
+            conversation_id: req_str("conversationId")?,
+            input_sha256,
+            preparation_request_digest: input.preparation_request_digest,
+            receipt_authority_key: input.receipt_authority_key.clone(),
+            sequencer_did: input.sequencer_did.clone(),
+            sequencer_receipt_authority_key: input.sequencer_receipt_authority_key.clone(),
+            bootstrap,
+            phase: DirectRequestJournalPhase::PreparedCrypto,
+            publish_request: None,
+            publish_request_sha256: None,
+            publication_digest: None,
+            terminal_receipt: None,
+            terminal_authority_key: None,
+        })
+    }
+
+    pub fn validate(&self) -> std::result::Result<(), catbird_mls::MLSError> {
+        let (ctx, hash) = direct_request_bootstrap::context(&self.bootstrap.context_json)?;
+        if hash != self.bootstrap.context_hash
+            || ctx["requestId"] != self.request_id
+            || ctx["actorDid"] != self.actor_did
+            || ctx["actorDeviceId"] != self.actor_device_id
+            || ctx["firstMessageId"] != self.first_message_id
+            || ctx["conversationId"] != self.conversation_id
+            || uuid::Uuid::parse_str(&self.draft_id).is_err()
+        {
+            return Err(catbird_mls::MLSError::StorageFailed);
+        }
+        self.bootstrap
+            .opening
+            .as_ref()
+            .ok_or(catbird_mls::MLSError::StorageFailed)?
+            .verify(&self.bootstrap.archive_commitment)
+            .map_err(|_| catbird_mls::MLSError::StorageFailed)?;
+        if self
+            .publish_request
+            .as_ref()
+            .map(|b| <[u8; 32]>::from(Sha256::digest(b)))
+            != self.publish_request_sha256
+        {
+            return Err(catbird_mls::MLSError::StorageFailed);
+        }
+        if self.publish_request.is_some() != self.publication_digest.is_some()
+            || (self.phase == DirectRequestJournalPhase::PreparedCrypto
+                && self.publish_request.is_some())
+        {
+            return Err(catbird_mls::MLSError::StorageFailed);
+        }
+        let terminal = matches!(
+            self.phase,
+            DirectRequestJournalPhase::PublishedAwaitingProjection
+                | DirectRequestJournalPhase::RequestSent
+                | DirectRequestJournalPhase::RetiredPublished
+                | DirectRequestJournalPhase::TerminalNotPublished
+        );
+        if terminal != self.terminal_receipt.is_some()
+            || terminal != self.terminal_authority_key.is_some()
+            || (matches!(
+                self.phase,
+                DirectRequestJournalPhase::OutcomeUnknown
+                    | DirectRequestJournalPhase::PublishedAwaitingProjection
+                    | DirectRequestJournalPhase::RequestSent
+                    | DirectRequestJournalPhase::RetiredPublished
+            ) && self.publish_request.is_none())
+        {
+            return Err(catbird_mls::MLSError::StorageFailed);
+        }
+        if let (Some(receipt), Some(key)) = (&self.terminal_receipt, &self.terminal_authority_key) {
+            let wrapper: serde_json::Value = serde_json::from_slice(receipt)
+                .map_err(|_| catbird_mls::MLSError::StorageFailed)?;
+            let authority_did = wrapper["body"]["authorityDid"]
+                .as_str()
+                .ok_or(catbird_mls::MLSError::StorageFailed)?;
+            let verified = catbird_mls::chat_v2::transcript::direct_request::verify_received_signed_request_for_authority(
+                authority_did,
+                catbird_mls::chat_v2::transcript::direct_request::DirectRequestKind::Outcome,
+                receipt,
+                key,
+            )
+            .map_err(|_| catbird_mls::MLSError::StorageFailed)?;
+            let proof = &verified.body()["receipt"];
+            let published = matches!(
+                self.phase,
+                DirectRequestJournalPhase::PublishedAwaitingProjection
+                    | DirectRequestJournalPhase::RequestSent
+                    | DirectRequestJournalPhase::RetiredPublished
+            );
+            if proof["requestId"] != self.request_id
+                || verified.body()["authorityDid"] != self.sequencer_did
+                || proof["preparationRequestDigest"].as_str()
+                    != Some(
+                        base64::engine::general_purpose::STANDARD
+                            .encode(self.preparation_request_digest)
+                            .as_str(),
+                    )
+                || published
+                    != (proof["$type"] == "blue.catbird.chat.defs#directRequestPublishedReceipt")
+                || (published
+                    && (proof["coordinates"] != self.bootstrap.coordinates
+                        || proof["requestDigest"].as_str()
+                            != self
+                                .publication_digest
+                                .map(|d| base64::engine::general_purpose::STANDARD.encode(d))
+                                .as_deref()))
+            {
+                return Err(catbird_mls::MLSError::StorageFailed);
+            }
+            if published {
+                direct_request_bootstrap::verify_opening_receipt(
+                    &self.bootstrap,
+                    &proof["sequencerReceipt"],
+                    &self.sequencer_did,
+                    &self.sequencer_receipt_authority_key,
+                )
+                .map_err(|_| catbird_mls::MLSError::StorageFailed)?;
+            }
+        }
+        Ok(())
+    }
+}
 
 const SIGNER_META_PREFIX: &str = "e2e_signer:";
 const DR_JOURNAL_PREFIX: &str = "direct_request_v2:";
@@ -66,11 +244,21 @@ fn projection_meta_key(cid: &str) -> String {
     format!("{DR_PROJECTION_PREFIX}{cid}")
 }
 
+fn clean_chat_capabilities() -> Capabilities {
+    Capabilities::new(
+        Some(&[ProtocolVersion::Mls10]),
+        Some(&[CLEAN_CHAT_CIPHERSUITE]),
+        Some(&[]),
+        Some(&[]),
+        Some(&[CredentialType::Basic]),
+    )
+}
+
 fn default_group_create_config() -> MlsGroupCreateConfig {
     let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
     MlsGroupCreateConfig::builder()
         .ciphersuite(CLEAN_CHAT_CIPHERSUITE)
-        .capabilities(clean_chat_capabilities(false))
+        .capabilities(clean_chat_capabilities())
         .lifetime(Lifetime::init(
             now_secs.saturating_sub(60),
             now_secs + 29 * 86_400,
@@ -383,7 +571,7 @@ impl MlsEngine {
                 };
                 let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
                 let kp_bundle = KeyPackage::builder()
-                    .leaf_node_capabilities(clean_chat_capabilities(false))
+                    .leaf_node_capabilities(clean_chat_capabilities())
                     .key_package_lifetime(Lifetime::init(
                         now_secs.saturating_sub(60),
                         now_secs + 30 * 86_400,

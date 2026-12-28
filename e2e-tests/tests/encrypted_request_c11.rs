@@ -24,12 +24,12 @@ use base64::{
 use catbird_mls::{
     chat_v2::transcript::direct_request::{self as protocol, DirectRequestKind},
     direct_request_bootstrap::DirectRequestIntroductionResult,
-    direct_request_journal::{DirectRequestJournal, DirectRequestJournalPhase},
 };
 use encrypted_requests::{
     canonical_now, request_database_snapshot, request_database_url, signed_mls_request,
     DeterministicFaultTransport, FaultBoundary,
 };
+use mls_e2e_tests::mls_engine::{DirectRequestJournal, DirectRequestJournalPhase};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{io::BufRead as _, path::PathBuf, process::Stdio, time::Duration};
