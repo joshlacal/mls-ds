@@ -237,6 +237,14 @@ async fn inner(
         None
     };
 
+    let policy_prefetch = direct_request_publication::prefetch_publication_policy(
+        pool,
+        request_id,
+        actor_did,
+        recipient_did,
+        runtime.relationship_authority().as_ref(),
+    )
+    .await;
     let mut tx = pool.begin().await.map_err(|error| {
         tracing::error!(%error, "publish_direct_request pool.begin failed");
         ChatFailure::storage(endpoint)
@@ -307,6 +315,7 @@ async fn inner(
         runtime.relationship_authority().as_ref(),
         now,
         runtime.request_producers_enabled(),
+        policy_prefetch,
     )
     .await
     .map_err(failure)?;
@@ -676,7 +685,7 @@ fn trace_database_failure(stage: &'static str, error: &sqlx::Error) {
             .and_then(|error| error.constraint())
             .unwrap_or("none"),
         message_fingerprint = database
-            .map(|error| format!("{:x}", Sha256::digest(error.message().as_bytes())))
+            .map(|error| hex::encode(Sha256::digest(error.message().as_bytes())))
             .as_deref()
             .unwrap_or("none"),
         "encrypted request publication transaction failed"

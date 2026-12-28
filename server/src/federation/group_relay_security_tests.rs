@@ -566,6 +566,16 @@ async fn a_relayed_policy_add_across_a_block_is_the_local_refusal() {
             .unwrap(),
         BlockingGraph,
     );
+    let prefetched =
+        crate::chat_protocol::repository::relationship::collect_conversation_pending_add_projection(
+            &pool,
+            fixture.conversation_id,
+            &fixture.sender_did,
+            std::slice::from_ref(&invitee),
+            &authority,
+        )
+        .await
+        .expect("lock-free pending add projection collection");
     let mut tx = pool.begin().await.unwrap();
     // As the sequencer HOME: its identity scopes the relayed sequencing.
     let refused = scope_sim_ds(
@@ -574,9 +584,10 @@ async fn a_relayed_policy_add_across_a_block_is_the_local_refusal() {
             &mut tx,
             SOURCE,
             fixture.conversation_id,
-            signed,
+            &signed,
             None,
             &authority,
+            Ok(prefetched),
             None,
         ),
     )
@@ -936,7 +947,7 @@ async fn account_deletion_key_outage_stays_retryable() {
 /// user's device is still refused with `NotAuthorized`.
 #[tokio::test]
 async fn member_home_directory_answers_a_pds_outage_retryably() {
-    use tower_util::ServiceExt as _;
+    use tower::ServiceExt as _;
     const DIRECTORY: &str = "blue.catbird.mlsDS.resolveGroupDevices";
     const DID_DOCUMENT: &str = /* did-web-test */ "/.well-known/did.json";
     crate::federation::open_federation_for_test();

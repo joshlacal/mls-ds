@@ -28,7 +28,6 @@ use axum::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use parking_lot::Mutex;
-use rand::{rngs::OsRng, RngCore as _};
 use serde_json::json;
 use zeroize::Zeroize as _;
 
@@ -292,7 +291,7 @@ fn is_valid_channel_id(id: &str) -> bool {
 
 fn generate_channel_id() -> String {
     let mut raw = [0u8; 32];
-    OsRng.fill_bytes(&mut raw);
+    getrandom::fill(&mut raw).expect("OS CSPRNG");
     URL_SAFE_NO_PAD.encode(raw)
 }
 
@@ -620,7 +619,7 @@ async fn delete_channel(
 mod tests {
     use super::*;
     use axum::{body::Body, http::Request};
-    use tower_util::ServiceExt as _;
+    use tower::ServiceExt as _;
 
     struct FakeClock {
         now: Mutex<Instant>,

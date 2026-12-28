@@ -29,7 +29,7 @@ use openmls_traits::OpenMlsProvider;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
-use tower_util::ServiceExt;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 use catbird_server::{
