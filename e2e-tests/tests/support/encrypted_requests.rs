@@ -39,7 +39,7 @@ use base64::{
 };
 use catbird_mls::chat_v2::transcript::direct_request::{self as protocol, DirectRequestKind};
 use catbird_mls::client::chat_wire;
-use catbird_mls::orchestrator::direct_request_bootstrap::DirectRequestBootstrap;
+use catbird_mls::direct_request_bootstrap::DirectRequestBootstrap;
 use mls_e2e_tests::mls_engine::MlsEngine;
 use openmls_basic_credential::SignatureKeyPair;
 use p256::{
@@ -896,15 +896,11 @@ impl ServiceIdentity {
     /// Bind the same MLS key this synthetic device used to enroll. Multiple
     /// devices may share an account JWT key, but their read signers stay distinct.
     pub fn bind_read_signer(&self, engine: &MlsEngine, identity: &str) -> Result<()> {
-        self.bind_read_context(&engine.context(), identity)
-    }
-
-    pub fn bind_read_context(&self, ctx: &catbird_mls::MLSContext, identity: &str) -> Result<()> {
         anyhow::ensure!(
             identity == format!("{}#{}", self.did, self.device_id),
             "fixture MLS identity differs from the read device"
         );
-        let raw = ctx.export_identity_key(identity.to_owned())?;
+        let raw = engine.export_identity_key(identity)?;
         let signer: SignatureKeyPair = serde_json::from_slice(&raw)?;
         self.read_signers
             .lock()

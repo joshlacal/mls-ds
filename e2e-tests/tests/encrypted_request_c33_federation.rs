@@ -24,15 +24,13 @@ use base64::{
 };
 use catbird_mls::{
     chat_v2::transcript::direct_request::{self as protocol, DirectRequestKind},
+    direct_request_bootstrap::{
+        metadata_coordinate, DirectRequestBootstrap, DirectRequestBootstrapInput,
+        DirectRequestIntroductionResult, DirectRequestWelcomeInput,
+    },
     messaging::receive::OriginalSenderArchiveAttestationEnvelope,
     metadata::GroupMetadataV1,
-    orchestrator::{
-        direct_request_bootstrap::{
-            metadata_coordinate, DirectRequestBootstrap, DirectRequestBootstrapInput,
-            DirectRequestIntroductionResult, DirectRequestWelcomeInput,
-        },
-        MLSMessagePayload,
-    },
+    MLSMessagePayload,
 };
 use encrypted_requests::{
     canonical_future, canonical_now, signed_mls_request, DeterministicFaultTransport,

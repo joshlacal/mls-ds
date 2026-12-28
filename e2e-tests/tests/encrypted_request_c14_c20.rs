@@ -11,20 +11,19 @@ use base64::{
     Engine as _,
 };
 use catbird_mls::{
+    canonical_transport::canonical_application_aad_bytes,
     chat_v2::transcript::{
         decode_strict_json,
         direct_request::{self as protocol, DirectRequestKind},
         project_signed_body, SignedMutationKind, SigningTranscript,
     },
-    metadata::GroupMetadataV1,
-    orchestrator::direct_request_bootstrap::{
+    direct_request_bootstrap::{
         metadata_coordinate, DirectRequestBootstrapInput, DirectRequestIntroductionResult,
         DirectRequestWelcomeInput,
     },
-    orchestrator::{
-        canonical_application_aad_bytes, MLSDeliveryAckPayload, MLSMessagePayload, MLSMessageType,
-        ReactionAction,
-    },
+    metadata::GroupMetadataV1,
+    payload_types::MLSDeliveryAckPayload,
+    MLSMessagePayload, MLSMessageType, ReactionAction,
 };
 use encrypted_requests::{
     canonical_future, canonical_now, connect_guarded_request_database,
@@ -153,16 +152,11 @@ fn record_uri(owner: &str, collection: &str) -> String {
 fn control_payloads() -> Vec<(&'static str, MLSMessagePayload)> {
     let target = Uuid::new_v4().to_string();
     let control = |message_type: MLSMessageType, delivery_ack: Option<MLSDeliveryAckPayload>| {
-        MLSMessagePayload {
-            version: 1,
-            message_type,
-            text: None,
-            embed: None,
-            reply_to: None,
-            reaction: None,
-            delivery_ack,
-            recovery_request: None,
-        }
+        let mut payload = MLSMessagePayload::text("");
+        payload.message_type = message_type;
+        payload.text = None;
+        payload.delivery_ack = delivery_ack;
+        payload
     };
     vec![
         (
