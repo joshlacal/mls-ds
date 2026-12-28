@@ -266,6 +266,232 @@ pub(crate) async fn load_request_projection(
     Ok(Some((body.clone(), view)))
 }
 
+/// Batched equivalent of [`load_request_projection`] for a set of protocol v2
+/// conversation IDs. Produces byte-identical `DirectRequestState` views using
+/// constant set-based queries (`= ANY($1)` / `UNNEST`).
+pub(crate) async fn load_request_projections_batch(
+    tx: &mut Transaction<'_, Postgres>,
+    conversation_ids: &[Uuid],
+    requester_did: &str,
+) -> Result<
+    std::collections::HashMap<
+        Uuid,
+        (
+            serde_json::Value,
+            catbird_server::blue_catbird::chat::DirectRequestState,
+        ),
+    >,
+    super::inventory::InventoryRepositoryError,
+> {
+    use super::inventory::InventoryRepositoryError as E;
+    use crate::chat_protocol::direct_request_transcript::{
+        verify_received_direct_request_acceptance_proof_with_i13, verify_signed_request,
+        DirectRequestKind,
+    };
+    use serde_json::{json, Value};
+    use sqlx::Row;
+    use std::collections::HashMap;
+
+    if conversation_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let rows = sqlx::query(
+        "SELECT DISTINCT ON (p.conversation_id) \
+                p.conversation_id, p.signed_publication, p.request_id, p.recipient_did, \
+                k.signing_public_key, l.consent, l.acceptance_proof, \
+                CASE WHEN p.signed_publication IS NULL AND p.pruned_at IS NULL THEN \
+                    (SELECT e.pruned_payload_bytes FROM chat.entries e \
+                      WHERE e.conversation_id = p.conversation_id \
+                        AND e.transition_id = p.request_id) \
+                END AS pruned_opening \
+           FROM chat.direct_request_publications p \
+           JOIN chat.device_keys k \
+             ON k.user_did = p.actor_did \
+            AND k.device_id = p.actor_device_id \
+            AND k.key_id = p.actor_key_id \
+           LEFT JOIN chat.direct_request_lifecycle l USING(request_id) \
+          WHERE p.conversation_id = ANY($1) \
+          ORDER BY p.conversation_id, p.generation DESC",
+    )
+    .bind(conversation_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    struct PendingProjection {
+        conversation_id: Uuid,
+        body: Value,
+        recipient: String,
+        consent: Option<String>,
+        proof: Option<(Vec<u8>, Uuid, String, String)>,
+    }
+
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    let mut pending = Vec::with_capacity(rows.len());
+    let mut key_user_dids: Vec<String> = Vec::new();
+    let mut key_device_ids: Vec<Uuid> = Vec::new();
+    let mut key_ids: Vec<String> = Vec::new();
+    let mut authority_key_ids: Vec<String> = Vec::new();
+
+    for row in rows {
+        let conversation_id: Uuid = row.try_get("conversation_id")?;
+        seen.insert(conversation_id);
+        let signed: Option<Vec<u8>> = row.try_get("signed_publication")?;
+        let pruned: Option<Vec<u8>> = row.try_get("pruned_opening")?;
+        let body = match (signed, pruned) {
+            (Some(signed), _) => {
+                let key: Vec<u8> = row.try_get("signing_public_key")?;
+                verify_signed_request(DirectRequestKind::Publish, &signed, &key)
+                    .map_err(|_| E::InvalidMaterialization)?
+                    .body()
+                    .clone()
+            }
+            (None, Some(redacted)) => serde_json::from_slice::<Value>(&redacted)
+                .map_err(|_| E::InvalidMaterialization)?["signedRequest"]["body"]
+                .clone(),
+            (None, None) => continue,
+        };
+        let request_id: Uuid = row.try_get("request_id")?;
+        if body["conversationId"].as_str() != Some(conversation_id.to_string().as_str())
+            || body["requestId"].as_str() != Some(request_id.to_string().as_str())
+        {
+            return Err(E::InvalidMaterialization);
+        }
+        let recipient: String = row.try_get("recipient_did")?;
+        let consent: Option<String> = row.try_get("consent")?;
+        let proof_bytes: Option<Vec<u8>> = row.try_get("acceptance_proof")?;
+        let proof = match proof_bytes {
+            Some(bytes) => {
+                let parsed: Value =
+                    serde_json::from_slice(&bytes).map_err(|_| E::InvalidMaterialization)?;
+                let device = Uuid::parse_str(
+                    parsed["entry"]["signedRequest"]["body"]["actorDeviceId"]
+                        .as_str()
+                        .ok_or(E::InvalidMaterialization)?,
+                )
+                .map_err(|_| E::InvalidMaterialization)?;
+                let key_id = parsed["entry"]["signedRequest"]["body"]["keyId"]
+                    .as_str()
+                    .ok_or(E::InvalidMaterialization)?
+                    .to_owned();
+                let authority_key_id = parsed["receipt"]["body"]["keyId"]
+                    .as_str()
+                    .ok_or(E::InvalidMaterialization)?
+                    .to_owned();
+                key_user_dids.push(recipient.clone());
+                key_device_ids.push(device);
+                key_ids.push(key_id.clone());
+                authority_key_ids.push(authority_key_id.clone());
+                Some((bytes, device, key_id, authority_key_id))
+            }
+            None => None,
+        };
+        pending.push(PendingProjection {
+            conversation_id,
+            body,
+            recipient,
+            consent,
+            proof,
+        });
+    }
+
+    if conversation_ids.iter().any(|id| !seen.contains(id)) {
+        return Err(E::InvalidMaterialization);
+    }
+
+    let mut recipient_keys: HashMap<(String, Uuid, String), Vec<u8>> = HashMap::new();
+    if !key_user_dids.is_empty() {
+        let key_rows: Vec<(String, Uuid, String, Vec<u8>)> = sqlx::query_as(
+            "SELECT k.user_did, k.device_id, k.key_id, k.signing_public_key \
+               FROM chat.device_keys k \
+               JOIN UNNEST($1::text[], $2::uuid[], $3::text[]) AS req(user_did, device_id, key_id) \
+                 ON k.user_did = req.user_did \
+                AND k.device_id = req.device_id \
+                AND k.key_id = req.key_id",
+        )
+        .bind(&key_user_dids)
+        .bind(&key_device_ids)
+        .bind(&key_ids)
+        .fetch_all(&mut **tx)
+        .await?;
+        for (user_did, device_id, key_id, signing_public_key) in key_rows {
+            recipient_keys.insert((user_did, device_id, key_id), signing_public_key);
+        }
+    }
+
+    let mut authority_keys: HashMap<String, Vec<u8>> = HashMap::new();
+    if !authority_key_ids.is_empty() {
+        let auth_rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
+            "SELECT key_id, public_key \
+               FROM chat.direct_request_receipt_keys \
+              WHERE key_id = ANY($1)",
+        )
+        .bind(&authority_key_ids)
+        .fetch_all(&mut **tx)
+        .await?;
+        for (key_id, public_key) in auth_rows {
+            authority_keys.insert(key_id, public_key);
+        }
+    }
+
+    let mut result = HashMap::with_capacity(pending.len());
+    for item in pending {
+        let acceptance_proof = match item.proof {
+            Some((bytes, device, key_id, authority_key_id)) => {
+                let recipient_key = recipient_keys
+                    .get(&(item.recipient.clone(), device, key_id))
+                    .ok_or(E::Database(sqlx::Error::RowNotFound))?;
+                let authority_key = authority_keys
+                    .get(&authority_key_id)
+                    .ok_or(E::Database(sqlx::Error::RowNotFound))?;
+                let verified = verify_received_direct_request_acceptance_proof_with_i13(
+                    &bytes,
+                    authority_key,
+                    recipient_key,
+                )
+                .map_err(|_| E::InvalidMaterialization)?;
+                if verified["entry"]["signedRequest"]["body"]["actorDid"] != item.recipient
+                    || verified["receipt"]["body"]["requestId"] != item.body["requestId"]
+                {
+                    return Err(E::InvalidMaterialization);
+                }
+                Some(verified)
+            }
+            None => None,
+        };
+        let consent = match item.consent.as_deref() {
+            None if requester_did == item.recipient => "incomingPending",
+            None => "outgoingPending",
+            Some("accepted") if acceptance_proof.is_some() => "accepted",
+            Some("closed") => "closed",
+            Some("expired") => "closed",
+            _ => return Err(E::InvalidMaterialization),
+        };
+        let mut value = json!({
+            "requestId": item.body["requestId"],
+            "senderDid": item.body["actorDid"],
+            "recipientDid": item.body["recipientDid"],
+            "firstMessageId": item.body["firstMessageId"],
+            "contextHash": item.body["contextHash"],
+            "preparationDigest": item.body["preparationDigest"],
+            "importUntil": item.body["importUntil"],
+            "consent": consent
+        });
+        if let Some(proof) = acceptance_proof {
+            value["acceptanceProof"] = proof;
+        }
+        let view = crate::chat_protocol::transcript::decode_direct_request_generated_view(
+            &serde_json::to_vec(&value).map_err(|_| E::InvalidMaterialization)?,
+            "directRequestState",
+            false,
+        )
+        .map_err(|_| E::InvalidMaterialization)?;
+        result.insert(item.conversation_id, (item.body, view));
+    }
+
+    Ok(result)
+}
+
 pub(crate) async fn pending_request_welcomes(
     tx: &mut Transaction<'_, Postgres>,
     user_did: &str,
