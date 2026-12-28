@@ -8,8 +8,64 @@
 //! store the UTC day only.
 
 use chrono::{DateTime, Duration, DurationRound, Utc};
+use moka::sync::Cache;
 use sqlx::PgConnection;
+use std::sync::LazyLock;
 use uuid::Uuid;
+
+const DAILY_ACTIVITY_CACHE_MAX_ENTRIES: u64 = 100_000;
+
+/// Bounded in-process cache keyed by `(user_did, device_id, coarse_activity_day)`
+/// so active devices execute the daily `UPDATE chat.devices SET last_active_at`
+/// round-trip at most once per UTC day per server instance.
+static DAILY_ACTIVITY_CACHE: LazyLock<Cache<(String, Uuid, DateTime<Utc>), ()>> =
+    LazyLock::new(|| {
+        Cache::builder()
+            .max_capacity(DAILY_ACTIVITY_CACHE_MAX_ENTRIES)
+            .time_to_live(std::time::Duration::from_secs(24 * 60 * 60))
+            .build()
+    });
+
+/// Record that an active device was authenticated on the UTC day of `at`,
+/// executing the `UPDATE chat.devices` round-trip at most once per
+/// `(user_did, device_id, coarse_activity_day)` per server instance.
+///
+/// Returns `true` if a database `UPDATE` was executed, or `false` if skipped
+/// via the in-process cache (or if the update failed).
+pub(crate) async fn record_active_device_day(
+    pool: &crate::storage::DbPool,
+    user_did: &str,
+    device_id: Uuid,
+    at: DateTime<Utc>,
+) -> bool {
+    let day = coarse_activity_day(at);
+    let key = (user_did.to_owned(), device_id, day);
+    if DAILY_ACTIVITY_CACHE.get(&key).is_some() {
+        return false;
+    }
+    let res = sqlx::query(
+        "UPDATE chat.devices \
+         SET last_active_at = $3, dormant_at = NULL \
+         WHERE user_did = $1 AND device_id = $2 AND status = 'active' \
+           AND (last_active_at IS DISTINCT FROM $3 OR dormant_at IS NOT NULL)",
+    )
+    .bind(user_did)
+    .bind(device_id)
+    .bind(day)
+    .execute(pool)
+    .await;
+    if res.is_ok() {
+        DAILY_ACTIVITY_CACHE.insert(key, ());
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn clear_daily_activity_cache() {
+    DAILY_ACTIVITY_CACHE.invalidate_all();
+}
 
 /// Truncate `instant` to the start of its UTC day.
 ///

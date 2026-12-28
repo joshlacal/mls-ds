@@ -59,6 +59,8 @@ pub(crate) enum AuthRepositoryError {
     MissingAcceptedRequestBytes,
     #[error("clean-chat endpoint does not accept this authorization shape")]
     UnsupportedAuthorizationShape,
+    #[error("clean-chat read-auth header signature failed verification")]
+    ReadProofInvalid,
     #[error("invalid clean-chat completion record")]
     InvalidCompletion,
     #[error(transparent)]
@@ -1034,6 +1036,7 @@ struct DeviceKeyRow {
 struct LockedDeviceAuthority {
     did: String,
     device_id: Uuid,
+    status: String,
     dpop_jkt: Option<String>,
     auth_generation: i64,
     key_id: String,
@@ -1169,6 +1172,15 @@ pub(crate) async fn authorize_unsigned_request(
     pool: &PgPool,
     pre_replay: PreReplayCryptographicVerification,
 ) -> Result<VerifiedChatDeviceRequest, AuthRepositoryError> {
+    let (authority, _) = authorize_unsigned_request_with_read_proof(pool, pre_replay, None).await?;
+    Ok(authority)
+}
+
+pub(crate) async fn authorize_unsigned_request_with_read_proof(
+    pool: &PgPool,
+    pre_replay: PreReplayCryptographicVerification,
+    read_proof: Option<&crate::chat_protocol::read_auth::ParsedChatReadProof>,
+) -> Result<(VerifiedChatDeviceRequest, bool), AuthRepositoryError> {
     let unsupported_shape = endpoint_accepts_signed_mutation(pre_replay.endpoint().as_str())
         || pre_replay.enrollment_body().is_some();
 
@@ -1178,18 +1190,45 @@ pub(crate) async fn authorize_unsigned_request(
         Err(AuthRepositoryError::UnsupportedAuthorizationShape)
     } else {
         match lock_existing_authority(&mut transaction, &pre_replay).await {
-            Ok(state) => Ok(RepositoryAuthorityReceipt::existing(
-                replay_ids,
-                None,
-                &state,
-                RepositoryAuthorityClass::ExistingDevice,
-            )),
+            Ok(state) => {
+                if let Some(proof) = read_proof {
+                    if proof
+                        .verify_with_signing_key(&state.signing_public_key)
+                        .is_err()
+                    {
+                        Err(AuthRepositoryError::ReadProofInvalid)
+                    } else {
+                        let is_active = state.status == "active";
+                        Ok((
+                            RepositoryAuthorityReceipt::existing(
+                                replay_ids,
+                                None,
+                                &state,
+                                RepositoryAuthorityClass::ExistingDevice,
+                            ),
+                            is_active,
+                        ))
+                    }
+                } else {
+                    let is_active = state.status == "active";
+                    Ok((
+                        RepositoryAuthorityReceipt::existing(
+                            replay_ids,
+                            None,
+                            &state,
+                            RepositoryAuthorityClass::ExistingDevice,
+                        ),
+                        is_active,
+                    ))
+                }
+            }
             Err(error) => Err(error),
         }
     };
-    let receipt = commit_semantic_decision(transaction, decision).await?;
-    Ok(dpop::mint_unsigned_repository_authority(
-        pre_replay, receipt,
+    let (receipt, is_active) = commit_semantic_decision(transaction, decision).await?;
+    Ok((
+        dpop::mint_unsigned_repository_authority(pre_replay, receipt),
+        is_active,
     ))
 }
 
@@ -1317,6 +1356,7 @@ pub(crate) async fn authorize_signed_operation_only(
                 LockedDeviceAuthority {
                     did: pre_replay.subject().as_str().to_owned(),
                     device_id: canonical_uuid(pre_replay.device_id()),
+                    status: "revoked".to_owned(),
                     dpop_jkt: pre_replay.dpop_jkt().map(|k| k.as_str().to_owned()),
                     auth_generation: generation,
                     key_id: canonical.key_id().as_str().to_owned(),
@@ -3627,7 +3667,7 @@ async fn lock_device_and_key_with_pending_policy(
         SELECT status, dpop_jkt, auth_generation
         FROM chat.devices
         WHERE user_did = $1 AND device_id = $2
-        FOR UPDATE
+        FOR SHARE
         "#,
     )
     .bind(subject)
@@ -3648,7 +3688,7 @@ async fn lock_device_and_key_with_pending_policy(
         FROM chat.device_keys
         WHERE user_did = $1 AND device_id = $2 AND enrollment_auth_generation <= $3
         ORDER BY enrollment_auth_generation DESC LIMIT 1
-        FOR UPDATE
+        FOR SHARE
         "#,
     )
     .bind(subject)
@@ -3663,6 +3703,7 @@ async fn lock_device_and_key_with_pending_policy(
     Ok(LockedDeviceAuthority {
         did: subject.to_owned(),
         device_id,
+        status: device.status,
         dpop_jkt: device.dpop_jkt,
         auth_generation: device.auth_generation,
         key_id: key.key_id,
@@ -4501,6 +4542,7 @@ mod tests {
         let state = LockedDeviceAuthority {
             did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
             device_id: Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap(),
+            status: "active".to_owned(),
             dpop_jkt: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned()),
             auth_generation: 1,
             key_id: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA".to_owned(),

@@ -1075,3 +1075,500 @@ mod accept_admission_contention {
         );
     }
 }
+
+mod read_lock_and_replay_tests {
+    use super::*;
+    use crate::auth::VerifiedServicePrincipal;
+    use crate::chat_protocol::{
+        device_activity,
+        dpop::{self, seal_read_admission},
+        error::ChatEndpoint,
+        read_auth::{
+            parse_and_validate_chat_read_headers, ReadClaim, CHAT_READ_DOMAIN, CHAT_READ_HEADER,
+            CHAT_READ_SIG_HEADER, INTERNAL_CANONICAL_QUERY_HEADER,
+        },
+        read_authority::{
+            into_single_read_admission, lock_read_device_authority_once, OrdinaryReadEndpoint,
+            ReadAuthorityError,
+        },
+        repository::auth::{authorize_unsigned_request_with_read_proof, AuthRepositoryError},
+        validation::{CanonicalHttpMethod, TrustedRequestInstant},
+    };
+    use axum::http::{HeaderMap, HeaderValue};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use ed25519_dalek::{Signer, SigningKey};
+
+    async fn seed_ed25519_actor(pool: &PgPool) -> (String, Uuid, SigningKey) {
+        let actor_did = random_plc_did();
+        let actor_device_id = Uuid::new_v4();
+        let signing_key = SigningKey::from_bytes(&[42_u8; 32]);
+        let verifying_bytes = signing_key.verifying_key().to_bytes().to_vec();
+        let actor_key_id: String = sqlx::query_scalar("SELECT chat.ed25519_key_id($1)")
+            .bind(&verifying_bytes)
+            .fetch_one(pool)
+            .await
+            .expect("derive actor key id");
+        let at = clock_now(pool).await;
+        sqlx::query("INSERT INTO chat.principals(user_did,created_at) VALUES($1,$2)")
+            .bind(&actor_did)
+            .bind(at)
+            .execute(pool)
+            .await
+            .expect("insert principal");
+        sqlx::query(
+            "INSERT INTO chat.devices(user_did,device_id,device_name,status,dpop_jkt,auth_generation,capabilities,created_at,updated_at) \
+             VALUES($1,$2,'read-lock-actor','active',$3,1,chat.protocol_capabilities(),$4,$4)",
+        )
+        .bind(&actor_did)
+        .bind(actor_device_id)
+        .bind(format!("{:042}A", 1_u128))
+        .bind(at)
+        .execute(pool)
+        .await
+        .expect("insert actor device");
+        sqlx::query(
+            "INSERT INTO chat.device_keys(user_did,device_id,key_id,signing_public_key,enrollment_auth_generation,created_at) \
+             VALUES($1,$2,$3,$4,1,$5)",
+        )
+        .bind(&actor_did)
+        .bind(actor_device_id)
+        .bind(&actor_key_id)
+        .bind(&verifying_bytes)
+        .bind(at)
+        .execute(pool)
+        .await
+        .expect("insert actor device key");
+        (actor_did, actor_device_id, signing_key)
+    }
+
+    fn build_read_headers(
+        endpoint: ChatEndpoint,
+        did: &str,
+        device_id: Uuid,
+        signing_key: &SigningKey,
+        tamper_sig: bool,
+    ) -> HeaderMap {
+        let query = format!("actorDeviceId={device_id}");
+        let claim = ReadClaim {
+            v: 1,
+            nsid: endpoint.nsid().to_owned(),
+            query: query.clone(),
+            did: did.to_owned(),
+            device_id: device_id.to_string(),
+            issued_at: crate::sim_hooks::current_utc().timestamp_millis(),
+        };
+        let claim_bytes = serde_json::to_vec(&claim).expect("serialize ReadClaim");
+        let mut transcript = Vec::with_capacity(CHAT_READ_DOMAIN.len() + claim_bytes.len());
+        transcript.extend_from_slice(CHAT_READ_DOMAIN);
+        transcript.extend_from_slice(&claim_bytes);
+        let mut sig_bytes = signing_key.sign(&transcript).to_bytes();
+        if tamper_sig {
+            sig_bytes[0] ^= 0xff;
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CHAT_READ_HEADER,
+            HeaderValue::from_str(&URL_SAFE_NO_PAD.encode(&claim_bytes)).unwrap(),
+        );
+        headers.insert(
+            CHAT_READ_SIG_HEADER,
+            HeaderValue::from_str(&URL_SAFE_NO_PAD.encode(sig_bytes)).unwrap(),
+        );
+        headers.insert(
+            INTERNAL_CANONICAL_QUERY_HEADER,
+            HeaderValue::from_str(&query).unwrap(),
+        );
+        headers
+    }
+
+    fn make_service_principal(
+        did: &str,
+        endpoint: ChatEndpoint,
+        jti: &str,
+    ) -> VerifiedServicePrincipal {
+        VerifiedServicePrincipal::for_test_with_jti(did, endpoint.nsid(), jti)
+    }
+
+    /// Parallel GET reads from the same device acquire `FOR SHARE` row locks
+    /// without serializing behind each other, allocate zero PostgreSQL 32-bit
+    /// write XIDs (`pg_current_xact_id_if_assigned() IS NULL`), and still fence
+    /// a concurrent revocation until active readers complete, after which new
+    /// reads fail with `DeviceRevoked`.
+    #[tokio::test]
+    async fn parallel_get_reads_share_device_locks_zero_xid_and_fence_revocation() {
+        let (pool, _db_guard) = concurrency_db(8).await;
+        let (actor_did, actor_device_id, signing_key) = seed_ed25519_actor(&pool).await;
+        let endpoint = ChatEndpoint::GetConversationState;
+        let method = CanonicalHttpMethod::parse("GET").unwrap();
+        let actor_device_str = actor_device_id.to_string();
+
+        // Folded read-proof verification rejects a tampered signature without a
+        // separate device/key query.
+        let bad_headers =
+            build_read_headers(endpoint, &actor_did, actor_device_id, &signing_key, true);
+        let bad_proof = parse_and_validate_chat_read_headers(
+            endpoint,
+            &actor_did,
+            &actor_device_str,
+            &bad_headers,
+        )
+        .expect("syntactically valid headers");
+        let bad_pre_replay = dpop::standard_service_auth_evidence(
+            make_service_principal(&actor_did, endpoint, "jti-bad-sig"),
+            &actor_device_str,
+            method.clone(),
+            TrustedRequestInstant::capture().unwrap(),
+            None,
+        )
+        .unwrap();
+        let bad_outcome =
+            authorize_unsigned_request_with_read_proof(&pool, bad_pre_replay, Some(&bad_proof))
+                .await;
+        assert!(
+            matches!(bad_outcome, Err(AuthRepositoryError::ReadProofInvalid)),
+            "tampered read-auth signature must fail with ReadProofInvalid, got: {bad_outcome:?}"
+        );
+
+        // Admit two independent GET requests for the same device.
+        let good_headers =
+            build_read_headers(endpoint, &actor_did, actor_device_id, &signing_key, false);
+        let good_proof = parse_and_validate_chat_read_headers(
+            endpoint,
+            &actor_did,
+            &actor_device_str,
+            &good_headers,
+        )
+        .expect("valid read proof");
+
+        let pre1 = dpop::standard_service_auth_evidence(
+            make_service_principal(&actor_did, endpoint, "jti-read-1"),
+            &actor_device_str,
+            method.clone(),
+            TrustedRequestInstant::capture().unwrap(),
+            None,
+        )
+        .unwrap();
+        let (auth1, is_active1) =
+            authorize_unsigned_request_with_read_proof(&pool, pre1, Some(&good_proof))
+                .await
+                .expect("first GET admission succeeds");
+        assert!(is_active1);
+        let attempt1 = into_single_read_admission(
+            seal_read_admission(auth1).unwrap(),
+            OrdinaryReadEndpoint::GetConversationState,
+        )
+        .unwrap()
+        .into_attempt();
+
+        let pre2 = dpop::standard_service_auth_evidence(
+            make_service_principal(&actor_did, endpoint, "jti-read-2"),
+            &actor_device_str,
+            method.clone(),
+            TrustedRequestInstant::capture().unwrap(),
+            None,
+        )
+        .unwrap();
+        let (auth2, is_active2) =
+            authorize_unsigned_request_with_read_proof(&pool, pre2, Some(&good_proof))
+                .await
+                .expect("second GET admission succeeds");
+        assert!(is_active2);
+        let attempt2 = into_single_read_admission(
+            seal_read_admission(auth2).unwrap(),
+            OrdinaryReadEndpoint::GetConversationState,
+        )
+        .unwrap()
+        .into_attempt();
+
+        // Admit a third request now so we can test post-revocation drift on read lock.
+        let pre3 = dpop::standard_service_auth_evidence(
+            make_service_principal(&actor_did, endpoint, "jti-read-3"),
+            &actor_device_str,
+            method.clone(),
+            TrustedRequestInstant::capture().unwrap(),
+            None,
+        )
+        .unwrap();
+        let (auth3, _) = authorize_unsigned_request_with_read_proof(&pool, pre3, Some(&good_proof))
+            .await
+            .expect("third GET admission succeeds");
+        let attempt3 = into_single_read_admission(
+            seal_read_admission(auth3).unwrap(),
+            OrdinaryReadEndpoint::GetConversationState,
+        )
+        .unwrap()
+        .into_attempt();
+
+        // Transaction 0: verify that read transaction identity acquisition
+        // (`current_read_transaction_id`) allocates ZERO PostgreSQL 32-bit
+        // write XIDs (`pg_current_xact_id_if_assigned() IS NULL`).
+        let mut xid_check_tx = pool.begin().await.unwrap();
+        let id_first =
+            crate::chat_protocol::read_authority::current_read_transaction_id(&mut xid_check_tx)
+                .await
+                .expect("acquire non-XID read transaction identity");
+        let id_second =
+            crate::chat_protocol::read_authority::current_read_transaction_id(&mut xid_check_tx)
+                .await
+                .expect("re-read same non-XID transaction identity");
+        assert_eq!(id_first, id_second);
+        let assigned_xid: Option<String> =
+            sqlx::query_scalar("SELECT pg_current_xact_id_if_assigned()::text")
+                .fetch_one(&mut *xid_check_tx)
+                .await
+                .unwrap();
+        assert!(
+            assigned_xid.is_none(),
+            "current_read_transaction_id must allocate zero 32-bit write XIDs, got {assigned_xid:?}"
+        );
+        xid_check_tx.rollback().await.unwrap();
+
+        // Transaction 1 acquires FOR SHARE on chat.devices & chat.device_keys.
+        let mut tx1 = pool.begin().await.unwrap();
+        let guard1 = lock_read_device_authority_once(&mut tx1, attempt1)
+            .await
+            .expect("tx1 acquires FOR SHARE read lock");
+
+        // Transaction 2 must acquire FOR SHARE on the SAME device & key concurrently
+        // without blocking on tx1 (enforced with a tight lock_timeout).
+        let mut tx2 = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL lock_timeout = '500ms'")
+            .execute(&mut *tx2)
+            .await
+            .unwrap();
+        let guard2 = lock_read_device_authority_once(&mut tx2, attempt2)
+            .await
+            .expect("tx2 must acquire FOR SHARE concurrently without waiting on tx1");
+        assert_ne!(
+            guard1.txid(),
+            guard2.txid(),
+            "distinct read transactions must receive distinct non-XID transaction identities"
+        );
+
+        // Concurrent revocation UPDATE must block against active FOR SHARE locks!
+        let mut revoke_blocked_tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL lock_timeout = '150ms'")
+            .execute(&mut *revoke_blocked_tx)
+            .await
+            .unwrap();
+        let blocked_res = sqlx::query(
+            "UPDATE chat.devices SET status = 'revoked', revoked_at = clock_timestamp() \
+             WHERE user_did = $1 AND device_id = $2",
+        )
+        .bind(&actor_did)
+        .bind(actor_device_id)
+        .execute(&mut *revoke_blocked_tx)
+        .await;
+        assert!(
+            matches!(
+                &blocked_res,
+                Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some("55P03")
+            ),
+            "revocation UPDATE must block against active FOR SHARE readers: {blocked_res:?}"
+        );
+        revoke_blocked_tx.rollback().await.unwrap();
+
+        // Release both readers; revocation now commits cleanly.
+        tx1.rollback().await.unwrap();
+        tx2.rollback().await.unwrap();
+
+        sqlx::query(
+            "UPDATE chat.devices SET status = 'revoked', revoked_at = clock_timestamp() \
+             WHERE user_did = $1 AND device_id = $2",
+        )
+        .bind(&actor_did)
+        .bind(actor_device_id)
+        .execute(&pool)
+        .await
+        .expect("revocation commits once readers release FOR SHARE");
+
+        // Pre-admitted read attempt now fails with DeviceRevoked on read lock.
+        let mut tx3 = pool.begin().await.unwrap();
+        let drift_res = lock_read_device_authority_once(&mut tx3, attempt3).await;
+        tx3.rollback().await.unwrap();
+        assert!(
+            matches!(drift_res, Err(ReadAuthorityError::DeviceRevoked)),
+            "post-revocation read lock must fail with DeviceRevoked"
+        );
+
+        // Fresh GET admission also fails with DeviceRevoked.
+        let pre4 = dpop::standard_service_auth_evidence(
+            make_service_principal(&actor_did, endpoint, "jti-read-4"),
+            &actor_device_str,
+            method,
+            TrustedRequestInstant::capture().unwrap(),
+            None,
+        )
+        .unwrap();
+        let post_revoke =
+            authorize_unsigned_request_with_read_proof(&pool, pre4, Some(&good_proof)).await;
+        assert!(
+            matches!(post_revoke, Err(AuthRepositoryError::DeviceRevoked)),
+            "fresh admission after revocation must fail with DeviceRevoked, got {post_revoke:?}"
+        );
+    }
+
+    /// Clean-chat admission inserts zero rows into `auth_jti_nonce` and exactly
+    /// one row into `chat.service_auth_admissions`, and replaying the same JWT
+    /// fails with `ReplayDetected`.
+    #[tokio::test]
+    async fn clean_chat_jti_replay_inserts_only_service_auth_admissions_and_rejects_replay() {
+        let (pool, _db_guard) = concurrency_db(4).await;
+        let (actor_did, actor_device_id, signing_key) = seed_ed25519_actor(&pool).await;
+        let endpoint = ChatEndpoint::GetConversationState;
+        let method = CanonicalHttpMethod::parse("GET").unwrap();
+        let actor_device_str = actor_device_id.to_string();
+        let headers =
+            build_read_headers(endpoint, &actor_did, actor_device_id, &signing_key, false);
+        let proof =
+            parse_and_validate_chat_read_headers(endpoint, &actor_did, &actor_device_str, &headers)
+                .unwrap();
+
+        let jti = format!("jti-single-store-{}", Uuid::new_v4());
+        let pre1 = dpop::standard_service_auth_evidence(
+            make_service_principal(&actor_did, endpoint, &jti),
+            &actor_device_str,
+            method.clone(),
+            TrustedRequestInstant::capture().unwrap(),
+            None,
+        )
+        .unwrap();
+        authorize_unsigned_request_with_read_proof(&pool, pre1, Some(&proof))
+            .await
+            .expect("first clean-chat request succeeds");
+
+        let admissions_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM chat.service_auth_admissions WHERE issuer_did = $1",
+        )
+        .bind(&actor_did)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(admissions_count, 1);
+
+        let has_legacy_jti_table: bool =
+            sqlx::query_scalar("SELECT to_regclass('auth_jti_nonce') IS NOT NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        if has_legacy_jti_table {
+            let legacy_count: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM auth_jti_nonce WHERE issuer_did = $1")
+                    .bind(&actor_did)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                legacy_count, 0,
+                "clean-chat requests must insert zero rows into auth_jti_nonce"
+            );
+        }
+
+        // Replaying the exact same JWT JTI must fail with ReplayDetected.
+        let pre_replay = dpop::standard_service_auth_evidence(
+            make_service_principal(&actor_did, endpoint, &jti),
+            &actor_device_str,
+            method,
+            TrustedRequestInstant::capture().unwrap(),
+            None,
+        )
+        .unwrap();
+        let replay_outcome =
+            authorize_unsigned_request_with_read_proof(&pool, pre_replay, Some(&proof)).await;
+        assert!(
+            matches!(replay_outcome, Err(AuthRepositoryError::ReplayDetected)),
+            "replaying the same JWT must fail with ReplayDetected, got {replay_outcome:?}"
+        );
+    }
+
+    /// Startup/first-probe schema table presence caching and bounded daily
+    /// activity caching skip redundant database round-trips.
+    #[tokio::test]
+    async fn schema_presence_cache_and_daily_activity_cache_skip_redundant_round_trips() {
+        let (pool, _db_guard) = concurrency_db(4).await;
+        // `fresh_clean_protocol_db` installs the 14 core migrations; add the
+        // dormancy columns and update the immutability trigger as in
+        // `20261031200001_clean_slate_spaces_only.sql` so the daily activity
+        // UPDATE executes cleanly here.
+        sqlx::query(
+            "ALTER TABLE chat.devices \
+             ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ, \
+             ADD COLUMN IF NOT EXISTS dormant_at TIMESTAMPTZ",
+        )
+        .execute(&pool)
+        .await
+        .expect("ensure dormancy columns exist");
+        sqlx::query("DROP TRIGGER IF EXISTS devices_identity_immutable ON chat.devices")
+            .execute(&pool)
+            .await
+            .expect("drop old devices_identity_immutable trigger");
+        sqlx::query(
+            "CREATE TRIGGER devices_identity_immutable \
+             BEFORE UPDATE OR DELETE ON chat.devices \
+             FOR EACH ROW EXECUTE FUNCTION chat.enforce_immutable_identity( \
+                 'device_name', 'status', 'dpop_jkt', 'auth_generation', 'capabilities', \
+                 'last_active_at', 'dormant_at', 'updated_at', 'revoked_at', 'revocation_id' \
+             )",
+        )
+        .execute(&pool)
+        .await
+        .expect("recreate devices_identity_immutable trigger");
+        let (actor_did, actor_device_id, _) = seed_ed25519_actor(&pool).await;
+
+        let probed = crate::db::probe_and_cache_chat_schema_tables(&pool)
+            .await
+            .expect("probe schema table presence");
+        assert!(crate::db::is_chat_schema_table_presence_cached(&pool));
+        let cached = crate::db::chat_schema_table_presence(&pool)
+            .await
+            .expect("read cached schema table presence");
+        assert_eq!(probed, cached);
+
+        let day1 = Utc::now();
+        let first_hit =
+            device_activity::record_active_device_day(&pool, &actor_did, actor_device_id, day1)
+                .await;
+        assert!(first_hit, "first request on UTC day must execute UPDATE");
+        let recorded_day1: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT last_active_at FROM chat.devices WHERE user_did = $1 AND device_id = $2",
+        )
+        .bind(&actor_did)
+        .bind(actor_device_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            recorded_day1,
+            Some(device_activity::coarse_activity_day(day1))
+        );
+
+        let second_hit_same_day =
+            device_activity::record_active_device_day(&pool, &actor_did, actor_device_id, day1)
+                .await;
+        assert!(
+            !second_hit_same_day,
+            "second request on same UTC day must skip UPDATE via bounded cache"
+        );
+
+        let day2 = day1 + Duration::days(1);
+        let next_day_hit =
+            device_activity::record_active_device_day(&pool, &actor_did, actor_device_id, day2)
+                .await;
+        assert!(
+            next_day_hit,
+            "first request on next UTC day must execute UPDATE again"
+        );
+        let recorded_day2: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT last_active_at FROM chat.devices WHERE user_did = $1 AND device_id = $2",
+        )
+        .bind(&actor_did)
+        .bind(actor_device_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            recorded_day2,
+            Some(device_activity::coarse_activity_day(day2))
+        );
+    }
+}

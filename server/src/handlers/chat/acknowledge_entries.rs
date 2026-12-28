@@ -663,7 +663,8 @@ async fn execute(
             ChatProtocolErrorCode::InvalidRequest,
         ));
     }
-    let principal = context::verify_service_principal(pool, ENDPOINT, headers).await?;
+    let principal =
+        context::verify_service_principal_for_chat_admission(pool, ENDPOINT, headers).await?;
     execute_ack(pool, principal, body, runtime.resolver().map(Arc::as_ref)).await
 }
 

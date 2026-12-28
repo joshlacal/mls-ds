@@ -424,6 +424,19 @@ impl VerifiedServicePrincipal {
             token: "federated-s2s-token".to_string(),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_jti(did: &str, endpoint_nsid: &str, jti: &str) -> Self {
+        let now = crate::sim_hooks::current_utc().timestamp();
+        Self {
+            did: did.to_string(),
+            endpoint_nsid: endpoint_nsid.to_string(),
+            jti: jti.to_string(),
+            iat: now,
+            exp: now + SERVICE_AUTH_MAX_LIFETIME_SECONDS,
+            token: format!("test.jwt.{jti}"),
+        }
+    }
 }
 
 /// Opaque exact bearer artifact produced only after `AuthMiddleware` accepts
@@ -1990,6 +2003,27 @@ pub(crate) async fn verify_mls_service_principal(
         pool,
         endpoint_nsid,
         true,
+        &[expected_service_ref.as_str()],
+        None,
+    )
+    .await
+}
+
+/// Verify the standard account-to-AppView service-auth contract for clean-chat
+/// admission routes that consume the JWT JTI atomically in
+/// `chat.service_auth_admissions`, avoiding a duplicate insert into
+/// `auth_jti_nonce`.
+pub(crate) async fn verify_chat_service_principal(
+    headers: &axum::http::HeaderMap,
+    pool: &crate::storage::DbPool,
+    endpoint_nsid: &str,
+) -> Result<VerifiedServicePrincipal, AuthError> {
+    let expected_service_ref = expected_mls_service_ref();
+    verify_mls_service_principal_inner(
+        headers,
+        pool,
+        endpoint_nsid,
+        false,
         &[expected_service_ref.as_str()],
         None,
     )

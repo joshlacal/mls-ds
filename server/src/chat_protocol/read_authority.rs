@@ -92,7 +92,58 @@
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, Postgres, Transaction};
+use std::sync::atomic::{AtomicI64, Ordering};
 use uuid::Uuid;
+
+/// Monotonic non-zero transaction-identity generator for read-only transactions.
+/// Starts at `1 << 40` so read transaction identities remain disjoint from
+/// 32-bit PostgreSQL write XIDs without calling `txid_current()`.
+static NEXT_READ_TX_ID: AtomicI64 = AtomicI64::new(1_i64 << 40);
+
+/// Return a stable, non-XID-allocating identity for `tx` using a
+/// transaction-local PostgreSQL GUC (`set_config(..., true)`).
+///
+/// The first call in a transaction binds a fresh monotonic `i64` to
+/// `catbird.read_tx_id` for the lifetime of `tx` only; subsequent calls in the
+/// same transaction return the exact same value, while any different
+/// transaction observes a distinct value. `pg_current_xact_id_if_assigned()`
+/// remains `NULL`.
+pub(in crate::chat_protocol) async fn current_read_transaction_id(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<i64, sqlx::Error> {
+    let candidate = NEXT_READ_TX_ID.fetch_add(1, Ordering::Relaxed);
+    let raw: String = sqlx::query_scalar(
+        "SELECT COALESCE(\
+            NULLIF(current_setting('catbird.read_tx_id', true), ''), \
+            set_config('catbird.read_tx_id', $1, true)\
+         )",
+    )
+    .bind(candidate.to_string())
+    .fetch_one(&mut **tx)
+    .await?;
+    raw.parse::<i64>()
+        .map_err(|e| sqlx::Error::Protocol(format!("invalid catbird.read_tx_id: {e}")))
+}
+
+/// Read the transaction-local identity previously bound to `tx` without
+/// allocating a new identity or a PostgreSQL write XID. Returns `Ok(None)` if
+/// `tx` never bound a read transaction identity.
+async fn peek_read_transaction_id(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<Option<i64>, ReadAuthorityError> {
+    let raw: Option<String> =
+        sqlx::query_scalar("SELECT NULLIF(current_setting('catbird.read_tx_id', true), '')")
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|_| ReadAuthorityError::Storage)?;
+    match raw {
+        Some(value) => value
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| ReadAuthorityError::Invariant),
+        None => Ok(None),
+    }
+}
 
 use crate::chat_protocol::{
     dpop::{
@@ -301,13 +352,13 @@ impl LockedReadDeviceAuthority {
 
 /// The exact requester `chat.devices` row. Deliberately a single-table
 /// statement: the device barrier must complete before the key statement is
-/// even issued, and a joined `FOR UPDATE OF device, device_key` is not proof
+/// even issued, and a joined `FOR SHARE OF device, device_key` is not proof
 /// of that order (BREAD-06).
 const LOCK_READ_DEVICE_SQL: &str = r#"
     SELECT user_did, device_id, status, dpop_jkt, auth_generation
       FROM chat.devices
      WHERE user_did = $1 AND device_id = $2
-     FOR UPDATE
+     FOR SHARE
 "#;
 
 /// The exact requester `chat.device_keys` row, in a SEPARATE statement issued
@@ -318,7 +369,7 @@ const LOCK_READ_DEVICE_KEY_SQL: &str = r#"
      WHERE user_did = $1 AND device_id = $2
        AND enrollment_auth_generation <= $3
      ORDER BY enrollment_auth_generation DESC LIMIT 1
-     FOR UPDATE
+     FOR SHARE
 "#;
 
 #[derive(FromRow)]
@@ -405,13 +456,10 @@ pub(in crate::chat_protocol) async fn lock_read_device_authority_once(
         (coordinates.did.to_owned(), coordinates.device_id)
     };
 
-    let transaction_id: String = sqlx::query_scalar("SELECT txid_current()::text")
-        .fetch_one(&mut **tx)
+    let txid = current_read_transaction_id(tx)
         .await
         .map_err(|_| ReadAuthorityError::Storage)?;
-    let txid: i64 = transaction_id
-        .parse()
-        .map_err(|_| ReadAuthorityError::Invariant)?;
+    let transaction_id = txid.to_string();
 
     // BARRIER 1 — the exact requester device row.
     let device: Option<LockedReadRequesterDeviceRow> = sqlx::query_as(LOCK_READ_DEVICE_SQL)
@@ -492,21 +540,16 @@ pub(in crate::chat_protocol) async fn lock_read_device_authority_once(
     })
 }
 
-/// Read the current `txid_current()` and refuse any authority minted under a
-/// different transaction. Every downstream authority runs this BEFORE any
-/// conversation existence, state, entry, inventory, or fence query.
+/// Read the current transaction-local read identity and refuse any authority
+/// minted under a different transaction. Every downstream authority runs this
+/// BEFORE any conversation existence, state, entry, inventory, or fence query.
 async fn assert_same_transaction(
     tx: &mut Transaction<'_, Postgres>,
     expected: i64,
 ) -> Result<(), ReadAuthorityError> {
-    let current: i64 = sqlx::query_scalar("SELECT txid_current()::bigint")
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|_| ReadAuthorityError::Storage)?;
-    if current == expected {
-        Ok(())
-    } else {
-        Err(ReadAuthorityError::Invariant)
+    match peek_read_transaction_id(tx).await? {
+        Some(current) if current == expected => Ok(()),
+        _ => Err(ReadAuthorityError::Invariant),
     }
 }
 
@@ -2058,10 +2101,9 @@ async fn revalidate_fence_after_heads(
     }
 
     // The device lock and the fence remain the same transaction.
-    let current: i64 = sqlx::query_scalar("SELECT txid_current()::bigint")
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|_| ReadAuthorityError::Storage)?;
+    let current = peek_read_transaction_id(tx)
+        .await?
+        .ok_or(ReadAuthorityError::Invariant)?;
     fence.verify_same_transaction(current)
 }
 
