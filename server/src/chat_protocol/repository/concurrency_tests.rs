@@ -1101,7 +1101,10 @@ mod read_lock_and_replay_tests {
     async fn seed_ed25519_actor(pool: &PgPool) -> (String, Uuid, SigningKey) {
         let actor_did = random_plc_did();
         let actor_device_id = Uuid::new_v4();
-        let signing_key = SigningKey::from_bytes(&[42_u8; 32]);
+        let mut seed_bytes = [0_u8; 32];
+        seed_bytes[..16].copy_from_slice(actor_device_id.as_bytes());
+        seed_bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+        let signing_key = SigningKey::from_bytes(&seed_bytes);
         let verifying_bytes = signing_key.verifying_key().to_bytes().to_vec();
         let actor_key_id: String = sqlx::query_scalar("SELECT chat.ed25519_key_id($1)")
             .bind(&verifying_bytes)
@@ -1514,5 +1517,363 @@ mod read_lock_and_replay_tests {
             recorded_day2,
             Some(device_activity::coarse_activity_day(day2))
         );
+    }
+
+    /// Overlapping first requests for the same `(user_did, device_id, utc_day)`
+    /// coalesce onto a single PostgreSQL `UPDATE`, unrelated devices do not
+    /// serialize on one another, and a failed `UPDATE` is not cached so a
+    /// subsequent request retries cleanly.
+    #[tokio::test]
+    async fn overlapping_daily_activity_updates_coalesce_retry_after_failure_and_do_not_serialize_other_devices(
+    ) {
+        let (pool, _db_guard) = concurrency_db(8).await;
+        sqlx::query(
+            "ALTER TABLE chat.devices \
+             ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ, \
+             ADD COLUMN IF NOT EXISTS dormant_at TIMESTAMPTZ",
+        )
+        .execute(&pool)
+        .await
+        .expect("ensure dormancy columns exist");
+        sqlx::query("DROP TRIGGER IF EXISTS devices_identity_immutable ON chat.devices")
+            .execute(&pool)
+            .await
+            .expect("drop old devices_identity_immutable trigger");
+        sqlx::query(
+            "CREATE TRIGGER devices_identity_immutable \
+             BEFORE UPDATE OR DELETE ON chat.devices \
+             FOR EACH ROW EXECUTE FUNCTION chat.enforce_immutable_identity( \
+                 'device_name', 'status', 'dpop_jkt', 'auth_generation', 'capabilities', \
+                 'last_active_at', 'dormant_at', 'updated_at', 'revoked_at', 'revocation_id' \
+             )",
+        )
+        .execute(&pool)
+        .await
+        .expect("recreate devices_identity_immutable trigger");
+
+        let (actor_did, actor_device_id, _) = seed_ed25519_actor(&pool).await;
+        let (other_did, other_device_id, _) = seed_ed25519_actor(&pool).await;
+
+        // Non-transactional sequence counts every attempted UPDATE on
+        // `actor_device_id`, including attempts that fail and roll back.
+        sqlx::query("CREATE SEQUENCE chat.test_activity_update_attempts START 1")
+            .execute(&pool)
+            .await
+            .expect("create attempt counter sequence");
+        sqlx::query(
+            "CREATE TABLE chat.test_activity_fail_control ( \
+                 device_id UUID PRIMARY KEY, \
+                 fail_next BOOLEAN NOT NULL DEFAULT FALSE \
+             )",
+        )
+        .execute(&pool)
+        .await
+        .expect("create fail control table");
+        sqlx::query(
+            "INSERT INTO chat.test_activity_fail_control (device_id, fail_next) VALUES ($1, FALSE)",
+        )
+        .bind(actor_device_id)
+        .execute(&pool)
+        .await
+        .expect("seed fail control row");
+        sqlx::query(
+            "CREATE FUNCTION chat.test_count_activity_updates() RETURNS trigger AS $$ \
+             DECLARE should_fail BOOLEAN; \
+             BEGIN \
+                 SELECT fail_next INTO should_fail \
+                   FROM chat.test_activity_fail_control \
+                  WHERE device_id = NEW.device_id; \
+                 IF FOUND THEN \
+                     PERFORM nextval('chat.test_activity_update_attempts'); \
+                     IF should_fail THEN \
+                         RAISE EXCEPTION 'simulated transient activity update failure'; \
+                     END IF; \
+                 END IF; \
+                 RETURN NEW; \
+             END; \
+             $$ LANGUAGE plpgsql",
+        )
+        .execute(&pool)
+        .await
+        .expect("create activity update counting trigger function");
+        sqlx::query(
+            "CREATE TRIGGER z_test_count_activity_updates \
+             BEFORE UPDATE ON chat.devices \
+             FOR EACH ROW EXECUTE FUNCTION chat.test_count_activity_updates()",
+        )
+        .execute(&pool)
+        .await
+        .expect("attach activity update counting trigger");
+
+        let attempt_count = |pool: PgPool| async move {
+            let (last_value, is_called): (i64, bool) = sqlx::query_as(
+                "SELECT last_value, is_called FROM chat.test_activity_update_attempts",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("read attempt sequence");
+            if is_called {
+                last_value
+            } else {
+                0
+            }
+        };
+
+        let wait_until_blocked_by = |pool: PgPool, holder_pid: i32| async move {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let blocked: Option<i32> = sqlx::query_scalar(
+                        "SELECT pid FROM pg_stat_activity \
+                          WHERE datname = current_database() \
+                            AND $1 = ANY(pg_blocking_pids(pid)) \
+                          LIMIT 1",
+                    )
+                    .bind(holder_pid)
+                    .fetch_optional(&pool)
+                    .await
+                    .expect("query pg_stat_activity");
+                    if blocked.is_some() {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("first activity UPDATE never blocked on holder lock");
+        };
+
+        let day1 = Utc::now();
+
+        // 1. Overlapping first requests for `actor_device_id` on `day1`, while an
+        //    unrelated device (`other_device_id`) runs concurrently without waiting.
+        let mut blocker_tx = pool.begin().await.expect("begin blocker tx");
+        let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *blocker_tx)
+            .await
+            .expect("read holder pid");
+        sqlx::query("SELECT 1 FROM chat.devices WHERE user_did = $1 AND device_id = $2 FOR UPDATE")
+            .bind(&actor_did)
+            .bind(actor_device_id)
+            .fetch_one(&mut *blocker_tx)
+            .await
+            .expect("lock actor device row");
+
+        let task_a1 = {
+            let pool = pool.clone();
+            let did = actor_did.clone();
+            tokio::spawn(async move {
+                device_activity::record_active_device_day(&pool, &did, actor_device_id, day1).await
+            })
+        };
+        wait_until_blocked_by(pool.clone(), holder_pid).await;
+
+        let task_a2 = {
+            let pool = pool.clone();
+            let did = actor_did.clone();
+            tokio::spawn(async move {
+                device_activity::record_active_device_day(&pool, &did, actor_device_id, day1).await
+            })
+        };
+        let task_a3 = {
+            let pool = pool.clone();
+            let did = actor_did.clone();
+            tokio::spawn(async move {
+                device_activity::record_active_device_day(&pool, &did, actor_device_id, day1).await
+            })
+        };
+        // Give coalesced callers time to attach to the in-flight waiter.
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        // Unrelated device must complete immediately while `actor_device_id` is still blocked.
+        let other_executed = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            device_activity::record_active_device_day(&pool, &other_did, other_device_id, day1),
+        )
+        .await
+        .expect("unrelated device must not serialize behind blocked device");
+        assert!(
+            other_executed,
+            "unrelated device first request must execute its own UPDATE"
+        );
+        assert!(
+            !task_a1.is_finished(),
+            "actor device UPDATE must still be blocked until blocker_tx releases"
+        );
+
+        blocker_tx.rollback().await.expect("release blocker tx");
+        let results_day1 = [
+            task_a1.await.expect("task_a1"),
+            task_a2.await.expect("task_a2"),
+            task_a3.await.expect("task_a3"),
+        ];
+        assert_eq!(
+            results_day1.into_iter().filter(|&v| v).count(),
+            1,
+            "exactly one overlapping first request must report executing the UPDATE"
+        );
+        assert_eq!(
+            attempt_count(pool.clone()).await,
+            1,
+            "three overlapping first requests must issue exactly one PostgreSQL UPDATE"
+        );
+        let recorded_day1: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT last_active_at FROM chat.devices WHERE user_did = $1 AND device_id = $2",
+        )
+        .bind(&actor_did)
+        .bind(actor_device_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            recorded_day1,
+            Some(device_activity::coarse_activity_day(day1))
+        );
+
+        // Subsequent request on same day hits the cache with zero additional UPDATEs.
+        assert!(
+            !device_activity::record_active_device_day(&pool, &actor_did, actor_device_id, day1)
+                .await
+        );
+        assert_eq!(attempt_count(pool.clone()).await, 1);
+
+        // 2. Overlapping first requests on `day2` where the database UPDATE fails:
+        //    only one UPDATE is attempted, all overlapping callers return `false`,
+        //    and the key is not cached.
+        let day2 = day1 + Duration::days(1);
+        sqlx::query(
+            "UPDATE chat.test_activity_fail_control SET fail_next = TRUE WHERE device_id = $1",
+        )
+        .bind(actor_device_id)
+        .execute(&pool)
+        .await
+        .expect("arm simulated failure");
+
+        let mut blocker_tx2 = pool.begin().await.expect("begin blocker tx2");
+        let holder_pid2: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *blocker_tx2)
+            .await
+            .expect("read holder pid2");
+        sqlx::query("SELECT 1 FROM chat.devices WHERE user_did = $1 AND device_id = $2 FOR UPDATE")
+            .bind(&actor_did)
+            .bind(actor_device_id)
+            .fetch_one(&mut *blocker_tx2)
+            .await
+            .expect("lock actor device row for failure test");
+
+        let fail_1 = {
+            let pool = pool.clone();
+            let did = actor_did.clone();
+            tokio::spawn(async move {
+                device_activity::record_active_device_day(&pool, &did, actor_device_id, day2).await
+            })
+        };
+        wait_until_blocked_by(pool.clone(), holder_pid2).await;
+
+        let fail_2 = {
+            let pool = pool.clone();
+            let did = actor_did.clone();
+            tokio::spawn(async move {
+                device_activity::record_active_device_day(&pool, &did, actor_device_id, day2).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        blocker_tx2.rollback().await.expect("release blocker tx2");
+        assert!(!fail_1.await.expect("fail_1"));
+        assert!(!fail_2.await.expect("fail_2"));
+        assert_eq!(
+            attempt_count(pool.clone()).await,
+            2,
+            "overlapping failed requests must issue exactly one attempted UPDATE"
+        );
+        let still_day1: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT last_active_at FROM chat.devices WHERE user_did = $1 AND device_id = $2",
+        )
+        .bind(&actor_did)
+        .bind(actor_device_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            still_day1,
+            Some(device_activity::coarse_activity_day(day1)),
+            "failed UPDATE must not advance last_active_at"
+        );
+
+        // 3. Retry after failure: disarm the trigger failure and run two
+        //    overlapping retry requests for `day2`; they coalesce onto one
+        //    successful UPDATE and populate the cache.
+        sqlx::query(
+            "UPDATE chat.test_activity_fail_control SET fail_next = FALSE WHERE device_id = $1",
+        )
+        .bind(actor_device_id)
+        .execute(&pool)
+        .await
+        .expect("disarm simulated failure");
+
+        let mut blocker_tx3 = pool.begin().await.expect("begin blocker tx3");
+        let holder_pid3: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *blocker_tx3)
+            .await
+            .expect("read holder pid3");
+        sqlx::query("SELECT 1 FROM chat.devices WHERE user_did = $1 AND device_id = $2 FOR UPDATE")
+            .bind(&actor_did)
+            .bind(actor_device_id)
+            .fetch_one(&mut *blocker_tx3)
+            .await
+            .expect("lock actor device row for retry test");
+
+        let retry_1 = {
+            let pool = pool.clone();
+            let did = actor_did.clone();
+            tokio::spawn(async move {
+                device_activity::record_active_device_day(&pool, &did, actor_device_id, day2).await
+            })
+        };
+        wait_until_blocked_by(pool.clone(), holder_pid3).await;
+
+        let retry_2 = {
+            let pool = pool.clone();
+            let did = actor_did.clone();
+            tokio::spawn(async move {
+                device_activity::record_active_device_day(&pool, &did, actor_device_id, day2).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        blocker_tx3.rollback().await.expect("release blocker tx3");
+        let retry_results = [
+            retry_1.await.expect("retry_1"),
+            retry_2.await.expect("retry_2"),
+        ];
+        assert_eq!(
+            retry_results.into_iter().filter(|&v| v).count(),
+            1,
+            "overlapping retry after failure must execute once and succeed"
+        );
+        assert_eq!(
+            attempt_count(pool.clone()).await,
+            3,
+            "overlapping retry must issue exactly one additional UPDATE"
+        );
+        let recorded_day2: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT last_active_at FROM chat.devices WHERE user_did = $1 AND device_id = $2",
+        )
+        .bind(&actor_did)
+        .bind(actor_device_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            recorded_day2,
+            Some(device_activity::coarse_activity_day(day2))
+        );
+
+        // Subsequent request after successful retry hits the cache.
+        assert!(
+            !device_activity::record_active_device_day(&pool, &actor_did, actor_device_id, day2)
+                .await
+        );
+        assert_eq!(attempt_count(pool.clone()).await, 3);
     }
 }
