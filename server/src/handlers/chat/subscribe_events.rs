@@ -1,6 +1,6 @@
 //! `blue.catbird.chat.subscribeEvents` ticket-only WebSocket compositor.
 
-use std::{collections::HashMap, num::NonZeroU64, sync::Arc, time::Duration};
+use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
 use crate::blue_catbird::chat::SubscriptionMessage;
 use axum::{
@@ -13,6 +13,8 @@ use axum::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use futures::StreamExt;
 use serde::Deserialize;
+use std::collections::HashMap;
+use tokio::sync::broadcast::{error::RecvError, Receiver};
 
 use crate::realtime::StreamEvent;
 use crate::{
@@ -20,7 +22,8 @@ use crate::{
         error::{ChatEndpoint, ChatProtocolErrorCode},
         repository::{
             subscription::{
-                ensure_initial_receipt, materialize_envelope, replay_high_water, visible_events,
+                device_replay_high_water, ensure_initial_receipt, materialize_envelopes_batch,
+                visible_events_with_fence,
             },
             ticket::{
                 consume_subscription_ticket, ticket_hash, ConsumedTicket, TicketRepositoryError,
@@ -36,7 +39,9 @@ use super::{context, errors::ChatFailure, runtime::ChatRuntime};
 const ENDPOINT: ChatEndpoint = ChatEndpoint::SubscribeEvents;
 const BATCH_SIZE: i64 = 128;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
-const RECONCILE_INTERVAL: Duration = Duration::from_millis(250);
+// Staggered slightly past HEARTBEAT_INTERVAL so safety reconciliation does not
+// fire on the exact same tick as transport Ping frames.
+const DEFAULT_SAFETY_RECONCILE_INTERVAL: Duration = Duration::from_millis(30_500);
 const MAX_INBOUND_FRAMES_PER_SECOND: u32 = 32;
 const WS_SLOT_RETRY_AFTER_SECS: NonZeroU64 = match NonZeroU64::new(5) {
     Some(secs) => secs,
@@ -77,6 +82,15 @@ fn ticket_error_close_code_and_reason(error: &TicketRepositoryError) -> (u16, &'
     }
 }
 
+fn safety_reconcile_interval() -> Duration {
+    std::env::var("CHAT_WS_SAFETY_RECONCILE_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_SAFETY_RECONCILE_INTERVAL)
+}
+
 /// ATProto subscriptions carry two consecutive DAG-CBOR maps in one binary
 /// WebSocket message. Serialize the generated inner DTO directly: this moves
 /// only the outer union discriminator to the header and preserves nested union
@@ -110,26 +124,28 @@ pub(super) async fn handle(
         Err(failure) => return failure.into_response(),
     };
     match authorize(&pool, &runtime, &parsed).await {
-        Ok((ticket, replay_through, ws_guard)) => ws
-            .max_message_size(65_536)
-            .max_frame_size(65_536)
-            .on_upgrade(move |socket| {
-                // Axum polls the upgraded connection in a separate task.
-                let clock = Arc::clone(runtime.clock());
-                crate::sim_hooks::scope_ds_clock(
-                    clock,
-                    stream(
-                        socket,
-                        pool,
-                        runtime,
-                        ticket,
-                        parsed.cursor,
-                        replay_through,
-                        ws_guard,
-                    ),
-                )
-            })
-            .into_response(),
+        Ok((ticket, replay_through, ws_guard)) => {
+            runtime.ensure_event_coordinator_started(&pool);
+            ws.max_message_size(65_536)
+                .max_frame_size(65_536)
+                .on_upgrade(move |socket| {
+                    // Axum polls the upgraded connection in a separate task.
+                    let clock = Arc::clone(runtime.clock());
+                    crate::sim_hooks::scope_ds_clock(
+                        clock,
+                        stream(
+                            socket,
+                            pool,
+                            runtime,
+                            ticket,
+                            parsed.cursor,
+                            replay_through,
+                            ws_guard,
+                        ),
+                    )
+                })
+                .into_response()
+        }
         Err(failure) => failure.into_response(),
     }
 }
@@ -244,9 +260,15 @@ async fn authorize(
     ensure_initial_receipt(&mut transaction, &ticket)
         .await
         .map_err(map_ticket_error)?;
-    let replay_through = replay_high_water(&mut transaction, &ticket)
-        .await
-        .map_err(map_ticket_error)?;
+    let cached_fence = runtime.cached_protocol_fence();
+    let replay_through = device_replay_high_water(
+        &mut transaction,
+        &ticket,
+        ticket.event_position,
+        cached_fence.as_ref(),
+    )
+    .await
+    .map_err(map_ticket_error)?;
     // Acquire the in-memory WebSocket slot while the ticket-consumption
     // transaction is still open so slot exhaustion rolls back cleanly without
     // burning the one-use ticket.
@@ -284,18 +306,27 @@ async fn stream(
     let mut previous_cursor = initial_cursor;
     let mut previous_hash = ticket.event_cursor_hash;
 
+    ws_guard.bind_stream(
+        scan_position,
+        ticket.protocol_instance_id,
+        ticket.cursor_key_id.clone(),
+    );
+
     // Replay to the transaction-frozen high-water first. New commits can race
     // this phase safely: they are strictly above `replay_through` and are read
-    // by the immediate reconciliation pass below.
+    // by the immediate post-replay reconciliation pass below.
     if let Err(err) = send_through(
         &mut socket,
         &pool,
+        &runtime,
         &ticket,
         sealer,
+        &ws_guard,
         &mut scan_position,
         &mut previous_cursor,
         &mut previous_hash,
         replay_through,
+        true,
     )
     .await
     {
@@ -304,23 +335,10 @@ async fn stream(
         }
         return;
     }
-    let mut typing_receivers = HashMap::new();
-    let mut last_typing_refresh: Option<(i64, tokio::time::Instant)> = None;
-    // Keep one transport timer across polling and incoming control frames.
-    let mut heartbeat = tokio::time::interval_at(
-        tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
-        HEARTBEAT_INTERVAL,
-    );
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut frame_window = tokio::time::Instant::now();
-    let mut frames_in_window = 0;
-
-    loop {
-        // Reconcile the replay/live race before waiting. Subsequent passes use
-        // the same monotonic predicate, so durable events are neither missed
-        // nor duplicated even though PostgreSQL is the live notification
-        // authority rather than the legacy socket store.
+    // Reconcile the window between authorize() and acquire_ws_slot() once
+    // before entering the idle event-driven wait loop.
+    {
         let mut transaction = match pool.begin().await {
             Ok(transaction) => transaction,
             Err(_) => {
@@ -328,7 +346,15 @@ async fn stream(
                 return;
             }
         };
-        let through = match replay_high_water(&mut transaction, &ticket).await {
+        let cached_fence = runtime.cached_protocol_fence();
+        let through = match device_replay_high_water(
+            &mut transaction,
+            &ticket,
+            scan_position,
+            cached_fence.as_ref(),
+        )
+        .await
+        {
             Ok(value) => value,
             Err(error) => {
                 let (code, reason) = ticket_error_close_code_and_reason(&error);
@@ -340,44 +366,183 @@ async fn stream(
             send_close_frame(&mut socket, close_code::ERROR, "StorageError").await;
             return;
         }
-        if let Err(err) = send_through(
-            &mut socket,
-            &pool,
-            &ticket,
-            sealer,
-            &mut scan_position,
-            &mut previous_cursor,
-            &mut previous_hash,
-            through,
-        )
-        .await
-        {
-            if let StreamCloseError::CloseFrame(code, reason) = err {
-                send_close_frame(&mut socket, code, reason).await;
-            }
-            return;
-        }
-
-        let should_refresh_typing = match last_typing_refresh {
-            Some((last_through, refreshed_at)) => {
-                through != last_through || refreshed_at.elapsed() >= Duration::from_secs(2)
-            }
-            None => true,
-        };
-        if should_refresh_typing {
-            if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_receivers)
-                .await
-                .is_err()
+        if through > scan_position {
+            if let Err(err) = send_through(
+                &mut socket,
+                &pool,
+                &runtime,
+                &ticket,
+                sealer,
+                &ws_guard,
+                &mut scan_position,
+                &mut previous_cursor,
+                &mut previous_hash,
+                through,
+                true,
+            )
+            .await
             {
-                send_close_frame(&mut socket, close_code::ERROR, "StorageError").await;
+                if let StreamCloseError::CloseFrame(code, reason) = err {
+                    send_close_frame(&mut socket, code, reason).await;
+                }
                 return;
             }
-            last_typing_refresh = Some((through, tokio::time::Instant::now()));
         }
-        for receiver in typing_receivers.values_mut() {
-            loop {
-                match receiver.try_recv() {
-                    Ok(event @ StreamEvent::CleanTypingEvent { .. }) => {
+    }
+
+    let mut typing_receivers: HashMap<String, Receiver<StreamEvent>> = HashMap::new();
+    if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_receivers)
+        .await
+        .is_err()
+    {
+        send_close_frame(&mut socket, close_code::ERROR, "StorageError").await;
+        return;
+    }
+    let mut last_typing_version = ws_guard.current_wake_state().typing_version;
+
+    // Keep one transport heartbeat timer and one coarse safety-net reconciliation timer.
+    let mut heartbeat = tokio::time::interval_at(
+        tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+        HEARTBEAT_INTERVAL,
+    );
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let safety_interval = safety_reconcile_interval();
+    let mut safety_reconcile = tokio::time::interval_at(
+        tokio::time::Instant::now() + safety_interval,
+        safety_interval,
+    );
+    safety_reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut frame_window = tokio::time::Instant::now();
+    let mut frames_in_window = 0;
+
+    loop {
+        let now = crate::sim_hooks::current_utc();
+        if now >= ticket.expires_at {
+            send_close_frame(&mut socket, CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired").await;
+            return;
+        }
+        let until_expiry = (ticket.expires_at - now).to_std().unwrap_or(Duration::ZERO);
+        let ticket_expiry = tokio::time::sleep(until_expiry);
+        tokio::pin!(ticket_expiry);
+
+        tokio::select! {
+            biased;
+            signal = ws_guard.next_signal() => {
+                match signal {
+                    super::dispatch::WsSignal::Cancelled(reason) => {
+                        let (code, reason_text) = reason.close_code_and_reason();
+                        send_close_frame(&mut socket, code, reason_text).await;
+                        return;
+                    }
+                    super::dispatch::WsSignal::Wakeup(wake) => {
+                        if wake.target_position > scan_position {
+                            if let Err(err) = send_through(
+                                &mut socket,
+                                &pool,
+                                &runtime,
+                                &ticket,
+                                sealer,
+                                &ws_guard,
+                                &mut scan_position,
+                                &mut previous_cursor,
+                                &mut previous_hash,
+                                wake.target_position,
+                                true,
+                            )
+                            .await
+                            {
+                                if let StreamCloseError::CloseFrame(code, reason) = err {
+                                    send_close_frame(&mut socket, code, reason).await;
+                                }
+                                return;
+                            }
+                        }
+                        if wake.typing_version != last_typing_version {
+                            last_typing_version = wake.typing_version;
+                            if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_receivers)
+                                .await
+                                .is_err()
+                            {
+                                send_close_frame(&mut socket, close_code::ERROR, "StorageError").await;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            _ = &mut ticket_expiry => {
+                send_close_frame(&mut socket, CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired").await;
+                return;
+            }
+            _ = safety_reconcile.tick() => {
+                // Coarse safety-net reconciliation: verify device, ticket, and
+                // protocol/retention fence directly against PostgreSQL and drain
+                // any durable events or typing membership changes.
+                let mut transaction = match pool.begin().await {
+                    Ok(transaction) => transaction,
+                    Err(_) => {
+                        send_close_frame(&mut socket, close_code::ERROR, "StorageError").await;
+                        return;
+                    }
+                };
+                let through = match device_replay_high_water(
+                    &mut transaction,
+                    &ticket,
+                    scan_position,
+                    None,
+                )
+                .await
+                {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let (code, reason) = ticket_error_close_code_and_reason(&error);
+                        send_close_frame(&mut socket, code, reason).await;
+                        return;
+                    }
+                };
+                if transaction.commit().await.is_err() {
+                    send_close_frame(&mut socket, close_code::ERROR, "StorageError").await;
+                    return;
+                }
+                if through > scan_position {
+                    if let Err(err) = send_through(
+                        &mut socket,
+                        &pool,
+                        &runtime,
+                        &ticket,
+                        sealer,
+                        &ws_guard,
+                        &mut scan_position,
+                        &mut previous_cursor,
+                        &mut previous_hash,
+                        through,
+                        false,
+                    )
+                    .await
+                    {
+                        if let StreamCloseError::CloseFrame(code, reason) = err {
+                            send_close_frame(&mut socket, code, reason).await;
+                        }
+                        return;
+                    }
+                }
+                if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_receivers)
+                    .await
+                    .is_err()
+                {
+                    send_close_frame(&mut socket, close_code::ERROR, "StorageError").await;
+                    return;
+                }
+            }
+            Some(event) = recv_next_typing(&mut typing_receivers), if !typing_receivers.is_empty() => {
+                if crate::sim_hooks::current_utc() >= ticket.expires_at {
+                    send_close_frame(&mut socket, CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired").await;
+                    return;
+                }
+                match event {
+                    event @ StreamEvent::CleanTypingEvent { .. } => {
                         let Some(typing) = event.clean_typing_payload() else {
                             send_close_frame(&mut socket, close_code::ERROR, "EncodingError").await;
                             return;
@@ -391,45 +556,25 @@ async fn stream(
                             return;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
-                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
                 }
             }
-        }
-
-        // Register once so transport traffic cannot restart the timeout or
-        // trigger another database reconciliation. Notify and expiry win over
-        // incoming frames when both are ready.
-        let reconcile = runtime.wait_for_events_or_timeout(RECONCILE_INTERVAL);
-        tokio::pin!(reconcile);
-        loop {
-            tokio::select! {
-                biased;
-                reason = ws_guard.cancelled() => {
-                    let (code, reason_text) = reason.close_code_and_reason();
-                    send_close_frame(&mut socket, code, reason_text).await;
+            _ = heartbeat.tick() => {
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
                     return;
                 }
-                _ = &mut reconcile => break,
-                _ = heartbeat.tick() => {
-                    if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
-                        return;
-                    }
+            }
+            incoming = socket.next() => {
+                let Some(Ok(frame)) = incoming else { return };
+                if !admit_inbound_frame(&mut frame_window, &mut frames_in_window, tokio::time::Instant::now()) {
+                    send_close_frame(&mut socket, close_code::POLICY, "InboundFrameRateExceeded").await;
+                    return;
                 }
-                incoming = socket.next() => {
-                    let Some(Ok(frame)) = incoming else { return };
-                    if !admit_inbound_frame(&mut frame_window, &mut frames_in_window, tokio::time::Instant::now()) {
-                        send_close_frame(&mut socket, close_code::POLICY, "InboundFrameRateExceeded").await;
-                        return;
+                match frame {
+                    Message::Close(_) => return,
+                    Message::Ping(payload) => {
+                        if socket.send(Message::Pong(payload)).await.is_err() { return; }
                     }
-                    match frame {
-                        Message::Close(_) => return,
-                        Message::Ping(payload) => {
-                            if socket.send(Message::Pong(payload)).await.is_err() { return; }
-                        }
-                        _ => {}
-                    }
+                    _ => {}
                 }
             }
         }
@@ -513,11 +658,38 @@ mod frame_tests {
     }
 }
 
+async fn recv_next_typing(
+    receivers: &mut HashMap<String, Receiver<StreamEvent>>,
+) -> Option<StreamEvent> {
+    if receivers.is_empty() {
+        return None;
+    }
+    loop {
+        let mut keys = Vec::with_capacity(receivers.len());
+        let mut futs = Vec::with_capacity(receivers.len());
+        for (conversation_id, rx) in receivers.iter_mut() {
+            keys.push(conversation_id.clone());
+            futs.push(Box::pin(rx.recv()));
+        }
+        let (result, idx, _) = futures::future::select_all(futs).await;
+        match result {
+            Ok(event) => return Some(event),
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => {
+                receivers.remove(&keys[idx]);
+                if receivers.is_empty() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 async fn refresh_typing_receivers(
     pool: &DbPool,
     runtime: &ChatRuntime,
     ticket: &ConsumedTicket,
-    receivers: &mut HashMap<String, tokio::sync::broadcast::Receiver<StreamEvent>>,
+    receivers: &mut HashMap<String, Receiver<StreamEvent>>,
 ) -> Result<(), sqlx::Error> {
     let conversations: Vec<uuid::Uuid> = sqlx::query_scalar(
         r#"SELECT DISTINCT conversation_id
@@ -534,11 +706,9 @@ async fn refresh_typing_receivers(
         conversations.into_iter().map(|id| id.to_string()).collect();
     receivers.retain(|conversation_id, _| entitled.contains(conversation_id));
     for conversation_id in entitled {
-        if !receivers.contains_key(&conversation_id) {
-            receivers.insert(
-                conversation_id.clone(),
-                runtime.subscribe_typing(&conversation_id).await,
-            );
+        if let std::collections::hash_map::Entry::Vacant(entry) = receivers.entry(conversation_id) {
+            let rx = runtime.subscribe_typing(entry.key()).await;
+            entry.insert(rx);
         }
     }
     Ok(())
@@ -548,24 +718,33 @@ async fn refresh_typing_receivers(
 async fn send_through(
     socket: &mut WebSocket,
     pool: &DbPool,
+    runtime: &ChatRuntime,
     ticket: &ConsumedTicket,
     sealer: &crate::chat_protocol::CursorSealer,
+    ws_guard: &super::runtime::WsSlotGuard,
     scan_position: &mut i64,
     previous_cursor: &mut String,
     previous_hash: &mut [u8; 32],
     through_position: i64,
+    use_cached_fence: bool,
 ) -> Result<(), StreamCloseError> {
     while *scan_position < through_position {
         let mut transaction = pool
             .begin()
             .await
             .map_err(|_| StreamCloseError::CloseFrame(close_code::ERROR, "StorageError"))?;
-        let events = visible_events(
+        let cached_fence = if use_cached_fence {
+            runtime.cached_protocol_fence()
+        } else {
+            None
+        };
+        let events = visible_events_with_fence(
             &mut transaction,
             ticket,
             *scan_position,
             through_position,
             BATCH_SIZE,
+            cached_fence.as_ref(),
         )
         .await
         .map_err(|error| {
@@ -578,35 +757,46 @@ async fn send_through(
                 .await
                 .map_err(|_| StreamCloseError::CloseFrame(close_code::ERROR, "StorageError"))?;
             *scan_position = through_position;
+            ws_guard.set_scan_position(*scan_position);
             break;
         }
 
-        let mut frames = Vec::with_capacity(events.len());
-        for event in events {
-            *scan_position = event.event_position;
-            let (message, cursor, cursor_hash) = materialize_envelope(
-                &mut transaction,
-                ticket,
-                event,
-                previous_cursor,
-                *previous_hash,
-                sealer,
-            )
-            .await
-            .map_err(|error| {
-                let (code, reason) = ticket_error_close_code_and_reason(&error);
-                StreamCloseError::CloseFrame(code, reason)
-            })?;
+        let batch_last_position = events
+            .last()
+            .map(|event| event.event_position)
+            .unwrap_or(*scan_position);
+        let materialized = materialize_envelopes_batch(
+            &mut transaction,
+            ticket,
+            events,
+            previous_cursor,
+            *previous_hash,
+            sealer,
+        )
+        .await
+        .map_err(|error| {
+            let (code, reason) = ticket_error_close_code_and_reason(&error);
+            StreamCloseError::CloseFrame(code, reason)
+        })?;
+
+        let mut frames = Vec::with_capacity(materialized.len());
+        let mut next_cursor = previous_cursor.clone();
+        let mut next_hash = *previous_hash;
+        for (message, cursor, cursor_hash) in materialized {
             let frame = encode_subscription_frame(&message)
                 .map_err(|()| StreamCloseError::CloseFrame(close_code::ERROR, "EncodingError"))?;
-            *previous_cursor = cursor;
-            *previous_hash = cursor_hash;
+            next_cursor = cursor;
+            next_hash = cursor_hash;
             frames.push(frame);
         }
         transaction
             .commit()
             .await
             .map_err(|_| StreamCloseError::CloseFrame(close_code::ERROR, "StorageError"))?;
+        *scan_position = batch_last_position;
+        *previous_cursor = next_cursor;
+        *previous_hash = next_hash;
+        ws_guard.set_scan_position(*scan_position);
         // Receipt commit precedes each frame. A lost response is replayed from
         // the sealed receipt; the client never observes an uncommitted cursor.
         for frame in frames {

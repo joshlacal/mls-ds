@@ -46,11 +46,11 @@ use base64::{
 };
 use catbird_mls::{
     chat_v2::transcript::direct_request::{self as protocol, DirectRequestKind},
-    metadata::GroupMetadataV1,
-    orchestrator::direct_request_bootstrap::{
+    direct_request_bootstrap::{
         metadata_coordinate, DirectRequestBootstrapInput, DirectRequestIntroductionResult,
         DirectRequestWelcomeInput,
     },
+    metadata::GroupMetadataV1,
 };
 use mls_e2e_tests::mls_engine::MlsEngine;
 use p256::{

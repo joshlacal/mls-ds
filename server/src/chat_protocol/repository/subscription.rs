@@ -12,9 +12,12 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Row, Transaction};
 
+#[cfg(test)]
+use super::ticket::revalidate_consumed_ticket;
 use super::ticket::{
-    insert_event_cursor_receipt, revalidate_consumed_ticket, ConsumedTicket, NewEventCursorReceipt,
-    TicketRepositoryError,
+    insert_event_cursor_receipt, insert_event_cursor_receipts_batch,
+    revalidate_consumed_ticket_with_fence, CachedProtocolFence, ConsumedTicket,
+    NewEventCursorReceipt, TicketRepositoryError,
 };
 use crate::{
     atproto_conv::{chrono_to_canonical_datetime, chrono_to_datetime},
@@ -40,6 +43,7 @@ pub(crate) struct VisibleEvent {
 /// Freeze the durable replay boundary after the ticket/device/protocol locks
 /// have been acquired. Events appended after this value are reconciled by the
 /// live polling phase using the same strict `event_position > last` predicate.
+#[cfg(test)]
 pub(crate) async fn replay_high_water(
     transaction: &mut Transaction<'_, Postgres>,
     ticket: &ConsumedTicket,
@@ -55,15 +59,68 @@ pub(crate) async fn replay_high_water(
     Ok(high_water.max(ticket.event_position))
 }
 
+/// Freeze the durable replay boundary for this exact device after authority
+/// validation. Scoped to `(user_did, device_id)` in `chat.event_recipients` so
+/// unrelated conversations do not advance this device's high-water mark.
+pub(crate) async fn device_replay_high_water(
+    transaction: &mut Transaction<'_, Postgres>,
+    ticket: &ConsumedTicket,
+    after_position: i64,
+    cached_fence: Option<&CachedProtocolFence>,
+) -> Result<i64, TicketRepositoryError> {
+    let high_water: i64 = sqlx::query_scalar(
+        r#"SELECT coalesce(max(event_position), 0)::bigint
+             FROM chat.event_recipients
+            WHERE user_did = $1
+              AND device_id = $2
+              AND event_position > $3"#,
+    )
+    .bind(&ticket.user_did)
+    .bind(ticket.device_id)
+    .bind(after_position)
+    .fetch_one(&mut **transaction)
+    .await?;
+    let observed_at = crate::sim_hooks::current_utc();
+    revalidate_consumed_ticket_with_fence(
+        transaction,
+        ticket,
+        after_position,
+        observed_at,
+        cached_fence,
+    )
+    .await?;
+    Ok(high_water.max(after_position))
+}
+
 /// Read one ordered, exact-device-visible batch. `through_position` is an
 /// explicit replay/live fence; callers use a frozen high-water for replay and
-/// a freshly sampled high-water for each live reconciliation pass.
+/// a targeted coordinator high-water for live delivery.
+#[cfg(test)]
 pub(crate) async fn visible_events(
     transaction: &mut Transaction<'_, Postgres>,
     ticket: &ConsumedTicket,
     after_position: i64,
     through_position: i64,
     limit: i64,
+) -> Result<Vec<VisibleEvent>, TicketRepositoryError> {
+    visible_events_with_fence(
+        transaction,
+        ticket,
+        after_position,
+        through_position,
+        limit,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn visible_events_with_fence(
+    transaction: &mut Transaction<'_, Postgres>,
+    ticket: &ConsumedTicket,
+    after_position: i64,
+    through_position: i64,
+    limit: i64,
+    cached_fence: Option<&CachedProtocolFence>,
 ) -> Result<Vec<VisibleEvent>, TicketRepositoryError> {
     if after_position < ticket.event_position
         || through_position < after_position
@@ -72,7 +129,14 @@ pub(crate) async fn visible_events(
         return Err(TicketRepositoryError::InvalidReceipt);
     }
     let observed_at = crate::sim_hooks::current_utc();
-    revalidate_consumed_ticket(transaction, ticket, after_position, observed_at).await?;
+    revalidate_consumed_ticket_with_fence(
+        transaction,
+        ticket,
+        after_position,
+        observed_at,
+        cached_fence,
+    )
+    .await?;
     let rows = sqlx::query(
         r#"SELECT event.event_position, event.payload_bytes,
                   event.payload_sha256, event.created_at
@@ -146,8 +210,14 @@ pub(super) async fn current_inline_rooms(
     device_id: uuid::Uuid,
     conversations: &[uuid::Uuid],
 ) -> Result<Vec<uuid::Uuid>, sqlx::Error> {
+    if conversations.is_empty() {
+        return Ok(Vec::new());
+    }
     // A sender may already hold the room lock and need our device lock to fan
-    // out its event. Deliver lean notices for contended rooms without waiting.
+    // out its event. Deliver lean notices for contended rooms without waiting,
+    // and verify current entry-read authority through the canonical
+    // `lock_entry_membership_scope` gate (which enforces quarantine, reset,
+    // removal, and close-interval boundaries).
     let current_rooms: Vec<uuid::Uuid> = sqlx::query_scalar(
         "SELECT conversation_id FROM chat.conversations
           WHERE conversation_id = ANY($1::uuid[])
@@ -398,11 +468,10 @@ pub(crate) async fn ensure_initial_receipt(
     .await
 }
 
-/// Materialize or replay the next cursor-bound generated envelope. The
-/// receipt is committed before the caller writes the frame. Its immutable
-/// producer digest is verified on replay, including the one historical
-/// microsecond-timestamp producer. Transport always emits canonical millis;
-/// compatibility never rewrites the retained digest, cursor, or deadline.
+/// Materialize or replay one cursor-bound generated envelope. Delegates to
+/// [`materialize_envelopes_batch`] so single-event callers share the exact same
+/// receipt verification and sealing logic.
+#[cfg(test)]
 pub(crate) async fn materialize_envelope(
     transaction: &mut Transaction<'_, Postgres>,
     ticket: &ConsumedTicket,
@@ -411,9 +480,37 @@ pub(crate) async fn materialize_envelope(
     previous_cursor_hash: [u8; 32],
     sealer: &CursorSealer,
 ) -> Result<(SubscriptionMessage, String, [u8; 32]), TicketRepositoryError> {
-    // Same-session streams must share one committed successor. The caller has
-    // already revalidated device/protocol authority; lock the retained parent
-    // before looking for a receipt, including when that receipt is absent.
+    let mut batch = materialize_envelopes_batch(
+        transaction,
+        ticket,
+        vec![event],
+        previous_cursor,
+        previous_cursor_hash,
+        sealer,
+    )
+    .await?;
+    batch.pop().ok_or(TicketRepositoryError::InvalidReceipt)
+}
+
+/// Materialize or replay a batch of cursor-bound generated envelopes in one
+/// transaction: locks `chat.inventory_sessions` once, fetches all existing
+/// receipts for the batch in one set-based query, verifies/seals the cursor
+/// chain in order, and inserts all new receipts in one batch query.
+pub(crate) async fn materialize_envelopes_batch(
+    transaction: &mut Transaction<'_, Postgres>,
+    ticket: &ConsumedTicket,
+    events: Vec<VisibleEvent>,
+    initial_previous_cursor: &str,
+    initial_previous_cursor_hash: [u8; 32],
+    sealer: &CursorSealer,
+) -> Result<Vec<(SubscriptionMessage, String, [u8; 32])>, TicketRepositoryError> {
+    if events.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Same-session streams must share one committed successor. Lock the
+    // retained inventory session once for the entire batch before reading or
+    // writing receipts.
     let session_present: Option<uuid::Uuid> = sqlx::query_scalar(
         "SELECT inventory_session_id FROM chat.inventory_sessions WHERE inventory_session_id=$1 FOR UPDATE",
     )
@@ -423,161 +520,178 @@ pub(crate) async fn materialize_envelope(
     if session_present.is_none() {
         return Err(TicketRepositoryError::SessionMissing);
     }
-    let existing = sqlx::query(
-        r#"SELECT cursor_hash, predecessor_cursor_hash, retained_floor_at_issue,
+
+    let event_positions: Vec<i64> = events.iter().map(|e| e.event_position).collect();
+    let existing_rows = sqlx::query(
+        r#"SELECT event_position, cursor_hash, predecessor_cursor_hash, retained_floor_at_issue,
                   cursor_nonce, cursor_ciphertext, canonical_envelope_sha256,
                   created_at, expires_at
              FROM chat.event_cursor_receipts
-            WHERE inventory_session_id=$1 AND device_id=$2 AND event_position=$3
+            WHERE inventory_session_id=$1
+              AND device_id=$2
+              AND event_position = ANY($3::bigint[])
+            ORDER BY event_position
             FOR UPDATE"#,
     )
     .bind(ticket.inventory_session_id)
     .bind(ticket.device_id)
-    .bind(event.event_position)
-    .fetch_optional(&mut **transaction)
+    .bind(&event_positions)
+    .fetch_all(&mut **transaction)
     .await?;
 
+    let mut existing_by_position = std::collections::HashMap::with_capacity(existing_rows.len());
+    for row in existing_rows {
+        let pos: i64 = row.try_get("event_position")?;
+        existing_by_position.insert(pos, row);
+    }
+
     let created_at = crate::sim_hooks::current_utc();
-    let (cursor, cursor_hash, expected_envelope_hash) = if let Some(row) = existing {
-        let cursor_hash: [u8; 32] = row
-            .try_get::<Vec<u8>, _>("cursor_hash")?
-            .try_into()
-            .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
-        let predecessor: [u8; 32] = row
-            .try_get::<Vec<u8>, _>("predecessor_cursor_hash")?
-            .try_into()
-            .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
-        let retained_floor: i64 = row.try_get("retained_floor_at_issue")?;
-        let created_at: DateTime<Utc> = row.try_get("created_at")?;
-        let expires_at: DateTime<Utc> = row.try_get("expires_at")?;
-        if predecessor != previous_cursor_hash
-            || retained_floor != ticket.snapshot_retained_floor
-            || expires_at != ticket.expires_at
-        {
-            return Err(TicketRepositoryError::InvalidReceipt);
-        }
-        let binding = event_binding(
-            ticket,
-            event.event_position,
-            Some(predecessor),
-            created_at,
-            expires_at,
-        )?;
-        let nonce: [u8; 12] = row
-            .try_get::<Vec<u8>, _>("cursor_nonce")?
-            .try_into()
-            .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
-        let plaintext = sealer
-            .verify_successor(
-                &SealedCapability {
-                    nonce,
-                    ciphertext: row.try_get::<Vec<u8>, _>("cursor_ciphertext")?,
-                },
-                &binding,
-            )
-            .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
-        if <[u8; 32]>::from(Sha256::digest(plaintext.as_slice())) != cursor_hash {
-            return Err(TicketRepositoryError::InvalidReceipt);
-        }
-        let expected_hash: [u8; 32] = row
-            .try_get::<Vec<u8>, _>("canonical_envelope_sha256")?
-            .try_into()
-            .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
-        (
-            URL_SAFE_NO_PAD.encode(plaintext.as_slice()),
-            cursor_hash,
-            expected_hash,
-        )
-    } else {
-        if created_at >= ticket.expires_at {
-            return Err(TicketRepositoryError::TicketExpired);
-        }
-        let token = mint_capability_token(&mut OsSecureRandom::new())
-            .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
-        let cursor = token.encode();
-        let cursor_hash = token.lookup_hash();
-        // The envelope hash is filled after serializing the canonical wire frame.
-        (cursor, cursor_hash, [0; 32])
-    };
+    let mut prev_cursor = initial_previous_cursor.to_owned();
+    let mut prev_hash = initial_previous_cursor_hash;
+    let mut results = Vec::with_capacity(events.len());
+    let mut new_receipts = Vec::new();
 
-    let event_created_at = event.created_at;
-    let message = SubscriptionMessage::EventEnvelope(Box::new(EventEnvelope {
-        created_at: chrono_to_canonical_datetime(event_created_at),
-        cursor: cursor.clone(),
-        payload: event.payload,
-        previous_cursor: previous_cursor.into(),
-        extra_data: None,
-    }));
-    let canonical_bytes = catbird_server::atproto_conv::wire_json_bytes(&message)
-        .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
-    let envelope_hash: [u8; 32] = Sha256::digest(&canonical_bytes).into();
+    for event in events {
+        let (cursor, cursor_hash, expected_envelope_hash) =
+            if let Some(row) = existing_by_position.remove(&event.event_position) {
+                let cursor_hash: [u8; 32] = row
+                    .try_get::<Vec<u8>, _>("cursor_hash")?
+                    .try_into()
+                    .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
+                let predecessor: [u8; 32] = row
+                    .try_get::<Vec<u8>, _>("predecessor_cursor_hash")?
+                    .try_into()
+                    .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
+                let retained_floor: i64 = row.try_get("retained_floor_at_issue")?;
+                let row_created_at: DateTime<Utc> = row.try_get("created_at")?;
+                let expires_at: DateTime<Utc> = row.try_get("expires_at")?;
+                if predecessor != prev_hash
+                    || retained_floor != ticket.snapshot_retained_floor
+                    || expires_at != ticket.expires_at
+                {
+                    return Err(TicketRepositoryError::InvalidReceipt);
+                }
+                let binding = event_binding(
+                    ticket,
+                    event.event_position,
+                    Some(predecessor),
+                    row_created_at,
+                    expires_at,
+                )?;
+                let nonce: [u8; 12] = row
+                    .try_get::<Vec<u8>, _>("cursor_nonce")?
+                    .try_into()
+                    .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
+                let plaintext = sealer
+                    .verify_successor(
+                        &SealedCapability {
+                            nonce,
+                            ciphertext: row.try_get::<Vec<u8>, _>("cursor_ciphertext")?,
+                        },
+                        &binding,
+                    )
+                    .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
+                if <[u8; 32]>::from(Sha256::digest(plaintext.as_slice())) != cursor_hash {
+                    return Err(TicketRepositoryError::InvalidReceipt);
+                }
+                let expected_hash: [u8; 32] = row
+                    .try_get::<Vec<u8>, _>("canonical_envelope_sha256")?
+                    .try_into()
+                    .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
+                (
+                    URL_SAFE_NO_PAD.encode(plaintext.as_slice()),
+                    cursor_hash,
+                    expected_hash,
+                )
+            } else {
+                if created_at >= ticket.expires_at {
+                    return Err(TicketRepositoryError::TicketExpired);
+                }
+                let token = mint_capability_token(&mut OsSecureRandom::new())
+                    .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
+                let cursor = token.encode();
+                let cursor_hash = token.lookup_hash();
+                // The envelope hash is filled after serializing the canonical wire frame.
+                (cursor, cursor_hash, [0; 32])
+            };
 
-    if expected_envelope_hash != [0; 32] {
-        if expected_envelope_hash != envelope_hash {
-            let matches_known_variant =
-                |candidate: &SubscriptionMessage| -> Result<bool, TicketRepositoryError> {
-                    let bytes = catbird_server::atproto_conv::wire_json_bytes(candidate)
-                        .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
-                    if <[u8; 32]>::from(Sha256::digest(&bytes)) == expected_envelope_hash {
-                        return Ok(true);
-                    }
-                    let mut legacy = candidate.clone();
-                    let SubscriptionMessage::EventEnvelope(env) = &mut legacy else {
-                        return Err(TicketRepositoryError::InvalidReceipt);
+        let event_created_at = event.created_at;
+        let message = SubscriptionMessage::EventEnvelope(Box::new(EventEnvelope {
+            created_at: chrono_to_canonical_datetime(event_created_at),
+            cursor: cursor.clone(),
+            payload: event.payload,
+            previous_cursor: prev_cursor.as_str().into(),
+            extra_data: None,
+        }));
+        let canonical_bytes = catbird_server::atproto_conv::wire_json_bytes(&message)
+            .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
+        let envelope_hash: [u8; 32] = Sha256::digest(&canonical_bytes).into();
+
+        if expected_envelope_hash != [0; 32] {
+            if expected_envelope_hash != envelope_hash {
+                let matches_known_variant =
+                    |candidate: &SubscriptionMessage| -> Result<bool, TicketRepositoryError> {
+                        let bytes = catbird_server::atproto_conv::wire_json_bytes(candidate)
+                            .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
+                        if <[u8; 32]>::from(Sha256::digest(&bytes)) == expected_envelope_hash {
+                            return Ok(true);
+                        }
+                        let mut legacy = candidate.clone();
+                        let SubscriptionMessage::EventEnvelope(env) = &mut legacy else {
+                            return Err(TicketRepositoryError::InvalidReceipt);
+                        };
+                        env.created_at = chrono_to_datetime(event_created_at);
+                        let legacy_bytes = catbird_server::atproto_conv::wire_json_bytes(&legacy)
+                            .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
+                        Ok(<[u8; 32]>::from(Sha256::digest(&legacy_bytes))
+                            == expected_envelope_hash)
                     };
-                    env.created_at = chrono_to_datetime(event_created_at);
-                    let legacy_bytes = catbird_server::atproto_conv::wire_json_bytes(&legacy)
-                        .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
-                    Ok(<[u8; 32]>::from(Sha256::digest(&legacy_bytes)) == expected_envelope_hash)
-                };
 
-            let mut matched = matches_known_variant(&message)?;
-            if !matched {
-                // Pre-WP-1 receipts were sealed over the lean `{conversationId, seq}`
-                // `messageAvailableEvent` before inline `entry` hydration existed.
-                let mut stripped = message.clone();
-                if let SubscriptionMessage::EventEnvelope(env) = &mut stripped {
-                    if let ProtocolEventPayload::MessageAvailableEvent(msg) = &mut env.payload {
-                        if msg.entry.is_some() || msg.sequencer_receipt.is_some() {
-                            msg.entry = None;
-                            msg.sequencer_receipt = None;
-                            matched = matches_known_variant(&stripped)?;
+                let mut matched = matches_known_variant(&message)?;
+                if !matched {
+                    // Pre-WP-1 receipts were sealed over the lean `{conversationId, seq}`
+                    // `messageAvailableEvent` before inline `entry` hydration existed.
+                    let mut stripped = message.clone();
+                    if let SubscriptionMessage::EventEnvelope(env) = &mut stripped {
+                        if let ProtocolEventPayload::MessageAvailableEvent(msg) = &mut env.payload {
+                            if msg.entry.is_some() || msg.sequencer_receipt.is_some() {
+                                msg.entry = None;
+                                msg.sequencer_receipt = None;
+                                matched = matches_known_variant(&stripped)?;
+                            }
                         }
                     }
                 }
-            }
-            if !matched {
-                if let Some(previous_payload) = event.previous_inline_projection {
-                    // A current membership change can narrow this replay. Verify
-                    // the original digest privately, then return the lean message.
-                    let mut previous = message.clone();
-                    if let SubscriptionMessage::EventEnvelope(env) = &mut previous {
-                        env.payload = *previous_payload;
-                        matched = matches_known_variant(&previous)?;
+                if !matched {
+                    if let Some(previous_payload) = event.previous_inline_projection {
+                        // A current membership change can narrow this replay. Verify
+                        // the original digest privately, then return the lean message.
+                        let mut previous = message.clone();
+                        if let SubscriptionMessage::EventEnvelope(env) = &mut previous {
+                            env.payload = *previous_payload;
+                            matched = matches_known_variant(&previous)?;
+                        }
                     }
                 }
+                if !matched && !event.entry_was_pruned {
+                    return Err(TicketRepositoryError::InvalidReceipt);
+                }
             }
-            if !matched && !event.entry_was_pruned {
-                return Err(TicketRepositoryError::InvalidReceipt);
-            }
-        }
-    } else {
-        let decoded = URL_SAFE_NO_PAD
-            .decode(&cursor)
-            .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
-        let binding = event_binding(
-            ticket,
-            event.event_position,
-            Some(previous_cursor_hash),
-            created_at,
-            ticket.expires_at,
-        )?;
-        let sealed = sealer
-            .seal_successor(&decoded, &binding, &mut OsSecureRandom::new())
-            .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
-        insert_event_cursor_receipt(
-            transaction,
-            &NewEventCursorReceipt {
+        } else {
+            let decoded = URL_SAFE_NO_PAD
+                .decode(&cursor)
+                .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
+            let binding = event_binding(
+                ticket,
+                event.event_position,
+                Some(prev_hash),
+                created_at,
+                ticket.expires_at,
+            )?;
+            let sealed = sealer
+                .seal_successor(&decoded, &binding, &mut OsSecureRandom::new())
+                .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
+            new_receipts.push(NewEventCursorReceipt {
                 cursor_hash,
                 inventory_session_id: ticket.inventory_session_id,
                 user_did: ticket.user_did.clone(),
@@ -587,18 +701,26 @@ pub(crate) async fn materialize_envelope(
                 protocol_instance_id: ticket.protocol_instance_id,
                 cursor_key_id: ticket.cursor_key_id.clone(),
                 event_position: event.event_position,
-                predecessor_cursor_hash: Some(previous_cursor_hash),
+                predecessor_cursor_hash: Some(prev_hash),
                 retained_floor_at_issue: ticket.snapshot_retained_floor,
                 cursor_nonce: sealed.nonce,
                 cursor_ciphertext: sealed.ciphertext,
                 canonical_envelope_sha256: Some(envelope_hash),
                 created_at,
                 expires_at: ticket.expires_at,
-            },
-        )
-        .await?;
+            });
+        }
+
+        prev_cursor = cursor.clone();
+        prev_hash = cursor_hash;
+        results.push((message, cursor, cursor_hash));
     }
-    Ok((message, cursor, cursor_hash))
+
+    if !new_receipts.is_empty() {
+        insert_event_cursor_receipts_batch(transaction, &new_receipts).await?;
+    }
+
+    Ok(results)
 }
 
 #[cfg(test)]
