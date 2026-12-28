@@ -711,7 +711,7 @@ async fn publish_request_variant_configured(
         preparation_request_digest: *verified_prepare.request_digest(),
     };
     if import_recipient {
-        use catbird_mls::orchestrator::{RequestCapabilities, RequestConsent, RequestCrypto};
+        use catbird_mls::{RequestCapabilities, RequestConsent, RequestCrypto};
         let state_query = &[("conversationId".into(), conversation_id.to_string())];
         let (before_status, before_bytes) = bob
             .get(
@@ -869,7 +869,7 @@ pub async fn accept_reply_offline(
     future_signed_at: bool,
 ) -> anyhow::Result<()> {
     use catbird_mls::chat_v2::transcript::{decode_strict_json, VerifiedApplicationEntry};
-    use catbird_mls::orchestrator::MLSMessagePayload;
+    use catbird_mls::MLSMessagePayload;
     // Both scenarios start with an unimported recipient. The sender must be
     // offline before the first recipient Welcome import, not merely before
     // acceptance and reply.
@@ -1398,7 +1398,7 @@ pub async fn accept_reply_offline(
     assert_generated_accepted_reads(&f, &state_bytes, &bytes).await
 }
 pub async fn accept_reply_offline_with_followup() -> anyhow::Result<Uuid> {
-    use catbird_mls::orchestrator::MLSMessagePayload;
+    use catbird_mls::MLSMessagePayload;
     let mut f = publish_request(false).await?;
     let (pending_status, pending_bytes) = f
         .bob

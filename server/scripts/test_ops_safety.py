@@ -1992,6 +1992,87 @@ class PurgeHelperSessionRoutingTests(unittest.TestCase):
         self.assertTrue(all(m == "GET" for m, _p, _q, _b in pds.requests))
 
 
+class WorkflowRolloutSafetyTests(unittest.TestCase):
+    workflows_dir = REPO / ".github" / "workflows"
+    workflow_text = WORKFLOW.read_text()
+
+    @staticmethod
+    def _extract_top_level_block(text, key):
+        match = re.search(rf"^{re.escape(key)}:\s*$", text, re.M)
+        if not match:
+            return ""
+        start = match.end()
+        next_top = re.search(r"^\S", text[start:], re.M)
+        end = start + next_top.start() if next_top else len(text)
+        return text[start:end]
+
+    def test_legacy_conflicting_server_scripts_are_removed_and_rollout_preserved(self):
+        for name in ("deploy-update.sh", "deploy.sh", "redeploy.sh", "rebuild.sh"):
+            self.assertFalse((SERVER / name).exists(), f"legacy script server/{name} must be removed")
+        self.assertTrue((REPO / "deploy.sh").is_file(), "canonical root deploy.sh must be preserved")
+        makefile = (SERVER / "Makefile").read_text()
+        self.assertRegex(makefile, r"(?m)^deploy:\n\t\.\./deploy\.sh$")
+
+    def test_mls_deploy_workflow_limits_main_pushes_to_validation_and_image_build(self):
+        on_block = self._extract_top_level_block(self.workflow_text, "on")
+        self.assertRegex(on_block, r"(?m)^  push:$")
+        self.assertNotRegex(on_block, r"(?m)^    tags:")
+
+        jobs_block = self._extract_top_level_block(self.workflow_text, "jobs")
+        job_names = set(re.findall(r"^  ([a-zA-Z0-9_-]+):\s*$", jobs_block, re.M))
+        self.assertEqual(
+            job_names,
+            {"test", "db-integration-tests", "build", "security-scan-pr", "security-scan"},
+        )
+        for match in re.finditer(r"^\s*-?\s*uses:\s*(\S+)", self.workflow_text, re.M):
+            self.assertRegex(match.group(1), r"@[0-9a-f]{40}$", match.group(1))
+
+    def test_ordinary_push_workflows_never_deploy_or_publish_release_assets(self):
+        push_workflows = []
+        for wf in sorted(self.workflows_dir.glob("*.yml")):
+            text = wf.read_text()
+            on_block = self._extract_top_level_block(text, "on")
+            if not re.search(r"(?m)^  push:", on_block):
+                continue
+            push_workflows.append(wf.name)
+            self.assertNotRegex(
+                on_block,
+                r"(?m)^    tags:",
+                f"{wf.name}: push workflow must not trigger on version tags",
+            )
+            jobs_block = self._extract_top_level_block(text, "jobs")
+            self.assertNotRegex(
+                jobs_block,
+                r"(?m)^    environment:",
+                f"{wf.name}: push workflow must not run environment deployment jobs",
+            )
+            self.assertNotRegex(
+                text,
+                r"(?m)^\s*contents:\s*write\b",
+                f"{wf.name}: push workflow must not request contents: write",
+            )
+            self.assertNotRegex(
+                text,
+                r"\bgh\s+release\b|softprops/action-gh-release|actions/create-release|actions/upload-release-asset",
+                f"{wf.name}: push workflow must not publish or replace release assets",
+            )
+        self.assertIn("mls-deploy.yml", push_workflows)
+
+    def test_workflow_audit_remains_enabled_without_new_exceptions(self):
+        lint_wf = (self.workflows_dir / "workflow-lint.yml").read_text()
+        self.assertIn("zizmorcore/zizmor-action@", lint_wf)
+        self.assertIn("inputs: .github/workflows", lint_wf)
+        self.assertNotIn("zizmor: ignore", self.workflow_text)
+        for wf in sorted(self.workflows_dir.glob("*.yml")):
+            if wf.name == "claude.yml":
+                continue
+            self.assertNotIn(
+                "zizmor: ignore",
+                wf.read_text(),
+                f"{wf.name} must not add zizmor ignore exceptions",
+            )
+
+
 class RepoHygieneTests(unittest.TestCase):
     script = SCRIPTS / "check_repo_hygiene.py"
 

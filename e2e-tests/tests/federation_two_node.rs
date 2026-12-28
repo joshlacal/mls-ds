@@ -12,7 +12,7 @@ use catbird_mls::chat_v2::transcript::strict_json::decode_strict_json;
 use catbird_mls::chat_v2::transcript::{
     project_signed_body, SignedMutationKind, SigningTranscript,
 };
-use catbird_mls::orchestrator::{canonical_commit_aad_bytes, MLSMessagePayload};
+use catbird_mls::{canonical_transport::canonical_commit_aad_bytes, MLSMessagePayload};
 use chrono::{DateTime, SecondsFormat, Utc};
 use mls_e2e_tests::federation::{boot_two_node_cluster, TwoNodeCluster};
 use mls_e2e_tests::mls_engine::MlsEngine;
