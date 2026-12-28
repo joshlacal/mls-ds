@@ -5866,7 +5866,7 @@ fn read_admission_exposes_no_generation_getter_or_raw_tuple_constructor() {
             let index = from + offset;
             let before = &B_AUTH_DPOP_SOURCE[..index];
             if before.ends_with("struct ") || before.ends_with("pub(crate) struct ") {
-                let declaration_start = before.rfind("#[derive(").map_or(index, |d| d);
+                let declaration_start = before.rfind("#[derive(").unwrap_or(index);
                 let declaration = &B_AUTH_DPOP_SOURCE[declaration_start..index + type_name.len()];
                 assert!(
                     !declaration.contains("Serialize") && !declaration.contains("Deserialize"),

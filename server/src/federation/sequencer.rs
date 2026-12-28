@@ -212,7 +212,7 @@ impl Sequencer {
 #[cfg(test)]
 mod local_receipt_tests {
     use p256::ecdsa::SigningKey;
-    use rand::rngs::OsRng;
+    use p256::elliptic_curve::rand_core::OsRng;
 
     use super::*;
 

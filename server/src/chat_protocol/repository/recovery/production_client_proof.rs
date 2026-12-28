@@ -158,11 +158,7 @@ async fn prepare_request(
         .await
         .map_err(|error| format!("load immutable client Recovery fallback: {error:?}"))?;
     let i13_signer = proof_i13_signer();
-    plan_recovery_request(
-        input,
-        &proof.relationship_authority,
-        Some(&i13_signer),
-    )
+    plan_recovery_request(input, &proof.relationship_authority, Some(&i13_signer))
         .map_err(|error| format!("plan client Recovery request: {error:?}"))
 }
 
