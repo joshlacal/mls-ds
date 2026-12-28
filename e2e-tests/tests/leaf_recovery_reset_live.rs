@@ -424,6 +424,61 @@ impl DeviceUnderTest {
         );
         Ok(serde_json::from_slice(&response.body)?)
     }
+
+    /// Sign and submit a `blue.catbird.chat.requestReset` bound to `prior_coordinates`
+    /// directly to the DS without syncing first, exercising the server's stale-generation
+    /// reset guard deterministically (without invoking the client's P1-3 zero-leaf reset
+    /// recovery path against the successor generation).
+    async fn submit_stale_reset_request(
+        &self,
+        prior_coordinates: &Value,
+    ) -> Result<PlatformHttpResponse> {
+        let raw = PlatformKeyStore::load_signature_keypair(
+            &*self.keys,
+            format!("mls-signer:{}", self.client.account_did_hash()),
+        )?
+        .context("enrolled signer")?;
+        let signer: SignatureKeyPair = serde_json::from_slice(&raw)?;
+        let auth_gen: i64 = self
+            .run(|c| c.db().read_tx(|tx| tx.get_account_meta("auth_generation")))
+            .await?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        let id = Uuid::new_v4().to_string();
+        let prior = chat_wire::canonicalize_wire_coordinate(prior_coordinates, None)?;
+        let body = serde_json::json!({
+            "$type": "blue.catbird.chat.defs#resetRequestBody",
+            "signatureDomain": "CATBIRD-CHAT-RESET-REQUEST\0",
+            "resetRequestId": id,
+            "idempotencyKey": id,
+            "actorDid": self.client.account_did(),
+            "actorDeviceId": self.device_id,
+            "keyId": catbird_mls::orchestrator::canonical_transport::derive_key_id(signer.public()),
+            "authGeneration": auth_gen,
+            "prior": prior,
+            "reason": "manualRecovery",
+            "signedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        });
+        let prepared = chat_wire::sign_clean_chat_mutation(
+            self.client.account_did(),
+            &self.device_id,
+            Some(auth_gen),
+            catbird_mls::orchestrator::canonical_transport::CanonicalOperation::RequestReset,
+            &body,
+            &signer,
+        )?;
+        let request = PlatformHttpRequest {
+            method: prepared.method,
+            url: format!("{}{}", self.ds_url, prepared.path),
+            headers: vec![catbird_mls::client::PlatformHttpHeader {
+                name: "content-type".into(),
+                value: "application/json".into(),
+            }],
+            body: prepared.body,
+        };
+        let transport = self.transport.clone();
+        Ok(tokio::task::spawn_blocking(move || transport.execute_http(request)).await??)
+    }
 }
 
 fn pair() -> BTreeSet<String> {
@@ -888,6 +943,7 @@ async fn concurrent_admin_reset_activations_serialize_and_reject_stale_generatio
 
     let prior = alice1.row(&cid).await?;
     let prior_alice2 = alice2.row(&cid).await?;
+    let prior_coordinates = alice1.conversation_state(&cid).await?["state"]["coordinates"].clone();
     anyhow::ensure!(
         prior_alice2.generation == prior.generation && prior_alice2.group_id == prior.group_id,
         "both admin devices must start on the same generation: {prior:?} vs {prior_alice2:?}"
@@ -931,23 +987,31 @@ async fn concurrent_admin_reset_activations_serialize_and_reject_stale_generatio
         "successor generation must hold only the winning admin leaf"
     );
 
-    // Post-reset guard: a second reset attempt from the unsynced losing admin device against the
-    // already-activated generation must be refused without activating a second reset or advancing
-    // the conversation generation.
-    let duplicate_reset = loser.reset(&cid).await;
-    let duplicate_err = match duplicate_reset {
-        Ok(()) => anyhow::bail!(
-            "unsynced admin device must not activate a duplicate reset on a retired generation"
-        ),
-        Err(err) => err,
-    };
+    // Post-reset guard: a stale-generation `requestReset` signed by the losing admin device
+    // against the retired `prior` generation must be refused by the DS without advancing
+    // generation, mutating stateVersion, or recording a second reset request/activation.
+    let stale_reset_response = loser.submit_stale_reset_request(&prior_coordinates).await?;
+    anyhow::ensure!(
+        (400..500).contains(&stale_reset_response.status),
+        "DS must refuse stale-generation requestReset from losing admin ({}), got HTTP {}: {}",
+        loser.label,
+        stale_reset_response.status,
+        String::from_utf8_lossy(&stale_reset_response.body)
+    );
+    println!(
+        "stale-generation reset refused ({}): HTTP {} {}",
+        loser.label,
+        stale_reset_response.status,
+        String::from_utf8_lossy(&stale_reset_response.body)
+    );
     let after_duplicate = net.ledger(&cid).await?;
-    println!("duplicate reset refused ({}): {duplicate_err}", loser.label);
     anyhow::ensure!(
         after_duplicate["generation"] == after_race["generation"]
             && after_duplicate["stateVersion"] == after_race["stateVersion"]
+            && after_duplicate["nextEntrySeq"] == after_race["nextEntrySeq"]
+            && after_duplicate["resetRequests"] == after_race["resetRequests"]
             && count(&after_duplicate, "resetActivation") == 1,
-        "refused duplicate reset must not advance generation or activate a second reset:\nbefore={after_race}\nafter={after_duplicate}"
+        "refused stale-generation reset must not advance generation or mutate DS ledger:\nbefore={after_race}\nafter={after_duplicate}"
     );
 
     // Post-reset messaging guard: a send from Bob into the retired generation is refused and

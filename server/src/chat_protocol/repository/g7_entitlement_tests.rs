@@ -3705,8 +3705,8 @@ fn b_auth_read_authority_privacy_and_call_graph_guards() {
         .expect("the B-auth read section banner");
     let read_section = &B_AUTH_DPOP_SOURCE[read_section_start..];
     let read_section_end = read_section
-        .find("#[derive(Debug, Deserialize)]")
-        .expect("the read section ends before the pre-existing JWT types");
+        .find("// ---------------------------------------------------------------------------\n// B-read seam (seam authority amendment")
+        .expect("the read section ends before the B-read seam");
     let read_section = &read_section[..read_section_end];
     //
     // THE FILTER IS DELIBERATELY LIBERAL. An earlier version matched only
@@ -4304,8 +4304,8 @@ fn b_auth_read_authority_privacy_and_call_graph_guards() {
         .expect("the B-auth read section banner");
     let window_end = read_section_start
         + B_AUTH_DPOP_SOURCE[read_section_start..]
-            .find("#[derive(Debug, Deserialize)]")
-            .expect("the read section ends before the pre-existing JWT types");
+            .find("// ---------------------------------------------------------------------------\n// B-read seam (seam authority amendment")
+            .expect("the read section ends before the B-read seam");
     let seam_start = B_AUTH_DPOP_SOURCE
         .find("// B-read seam (seam authority amendment")
         .expect("the B-read seam banner");
@@ -5665,8 +5665,8 @@ fn read_section_of_dpop() -> &'static str {
         .expect("the B-auth read section banner");
     let section = &B_AUTH_DPOP_SOURCE[start..];
     let end = section
-        .find("#[derive(Debug, Deserialize)]")
-        .expect("the read section ends before the pre-existing JWT types");
+        .find("// ---------------------------------------------------------------------------\n// B-read seam (seam authority amendment")
+        .expect("the read section ends before the B-read seam");
     &section[..end]
 }
 
