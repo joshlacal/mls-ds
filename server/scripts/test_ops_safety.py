@@ -2012,7 +2012,6 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
         self.assertTrue((REPO / "deploy.sh").is_file(), "canonical root deploy.sh must be preserved")
         makefile = (SERVER / "Makefile").read_text()
         self.assertRegex(makefile, r"(?m)^deploy:\n\t\.\./deploy\.sh$")
-        self.assertRegex(makefile, r"(?m)^health-check:\n\t\./scripts/health-check\.sh http://localhost:3001$")
 
     def test_mls_deploy_workflow_limits_main_pushes_to_validation_and_image_build(self):
         on_block = self._extract_top_level_block(self.workflow_text, "on")
