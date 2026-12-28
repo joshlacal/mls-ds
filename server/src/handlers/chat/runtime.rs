@@ -31,7 +31,9 @@ use crate::db::DbPool;
 use crate::realtime::{SseState, StreamEvent};
 
 use super::dispatch::DeviceDispatchHub;
-pub use super::dispatch::{WsSlotGuard, MAX_WS_GLOBAL, MAX_WS_PER_DEVICE, MAX_WS_PER_DID};
+pub use super::dispatch::{
+    WsCloseReason, WsSlotGuard, MAX_WS_GLOBAL, MAX_WS_PER_DEVICE, MAX_WS_PER_DID,
+};
 
 #[derive(Default)]
 struct PreviewRateLimiterState {
@@ -626,9 +628,16 @@ impl ChatRuntime {
         self.device_dispatch.acquire_ws_slot(did, device_id)
     }
 
-    /// Evict all active WebSocket connections for `(did, device_id)` (`M-F08`).
-    pub fn disconnect_device_ws(&self, did: &str, device_id: uuid::Uuid) -> usize {
-        self.device_dispatch.disconnect_device_ws(did, device_id)
+    /// Evict all active WebSocket connections for `(did, device_id)` (`M-F08`)
+    /// with a typed close reason.
+    pub fn disconnect_device_ws(
+        &self,
+        did: &str,
+        device_id: uuid::Uuid,
+        reason: WsCloseReason,
+    ) -> usize {
+        self.device_dispatch
+            .disconnect_device_ws(did, device_id, reason)
     }
 
     /// Nudge the single shared event coordinator immediately after durable event commits (`M-F05`).
@@ -1206,4 +1215,45 @@ fn parse_subscription_endpoint(raw: &str) -> Result<String, String> {
 
 fn require_var(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|_| format!("{name} must be configured"))
+}
+
+#[cfg(test)]
+mod ws_lifecycle_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn disconnect_device_ws_delivers_typed_close_reasons() {
+        let runtime = ChatRuntime::from_env(Arc::new(SseState::new(16))).unwrap();
+        let did = "did:plc:ws-close-reason-test";
+        let dev_revoked = uuid::Uuid::new_v4();
+        let dev_expired = uuid::Uuid::new_v4();
+
+        let mut guard_revoked = runtime
+            .acquire_ws_slot(did, dev_revoked)
+            .expect("slot for revoked device");
+        let mut guard_expired = runtime
+            .acquire_ws_slot(did, dev_expired)
+            .expect("slot for expired device");
+
+        assert_eq!(
+            runtime.disconnect_device_ws(did, dev_revoked, WsCloseReason::DeviceRevoked),
+            1
+        );
+        assert_eq!(
+            runtime.disconnect_device_ws(did, dev_expired, WsCloseReason::DeviceExpired),
+            1
+        );
+
+        let revoked_reason = guard_revoked.cancelled().await;
+        assert_eq!(revoked_reason, WsCloseReason::DeviceRevoked);
+        let (revoked_code, revoked_text) = revoked_reason.close_code_and_reason();
+        assert_eq!(revoked_code, 4001);
+        assert!(!revoked_text.is_empty());
+
+        let expired_reason = guard_expired.cancelled().await;
+        assert_eq!(expired_reason, WsCloseReason::DeviceExpired);
+        let (expired_code, expired_text) = expired_reason.close_code_and_reason();
+        assert_eq!(expired_code, 4002);
+        assert!(!expired_text.is_empty());
+    }
 }

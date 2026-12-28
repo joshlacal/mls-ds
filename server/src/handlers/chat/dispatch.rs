@@ -42,6 +42,29 @@ const FALLBACK_POLL_DEGRADED: Duration = Duration::from_millis(250);
 const LISTENER_RECONNECT_BACKOFF: Duration = Duration::from_millis(500);
 const DISPATCH_EVENT_PAGE_SIZE: i64 = 256;
 
+/// Typed reason for server-initiated WebSocket eviction on `subscribeEvents`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsCloseReason {
+    /// The device was explicitly revoked (`revokeDevice`).
+    DeviceRevoked,
+    /// A pending device expired without approval.
+    DeviceExpired,
+    /// The protocol instance, cursor key, or retained event floor advanced past this socket.
+    CursorExpired,
+}
+
+impl WsCloseReason {
+    /// RFC 6455 close code (4000-4999 private application range) and short
+    /// UTF-8 reason string.
+    pub fn close_code_and_reason(self) -> (u16, &'static str) {
+        match self {
+            Self::DeviceRevoked => (4001, "DeviceRevoked"),
+            Self::DeviceExpired => (4002, "DeviceExpired"),
+            Self::CursorExpired => (4003, "CursorExpired"),
+        }
+    }
+}
+
 /// Per-device monotonic wakeup state routed by the shared coordinator.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct DeviceWakeState {
@@ -51,7 +74,7 @@ pub(crate) struct DeviceWakeState {
 
 struct ConnectionSlot {
     conn_id: u64,
-    cancel_tx: tokio::sync::watch::Sender<bool>,
+    cancel_tx: tokio::sync::watch::Sender<Option<WsCloseReason>>,
     wake_tx: tokio::sync::watch::Sender<DeviceWakeState>,
     scan_position: Arc<AtomicI64>,
     fence_binding: Arc<Mutex<Option<(Uuid, String)>>>,
@@ -71,7 +94,7 @@ pub struct WsSlotGuard {
     did: String,
     device_id: Uuid,
     conn_id: u64,
-    cancel_rx: tokio::sync::watch::Receiver<bool>,
+    cancel_rx: tokio::sync::watch::Receiver<Option<WsCloseReason>>,
     wake_rx: tokio::sync::watch::Receiver<DeviceWakeState>,
     scan_position: Arc<AtomicI64>,
     fence_binding: Arc<Mutex<Option<(Uuid, String)>>>,
@@ -80,16 +103,20 @@ pub struct WsSlotGuard {
 /// Signal delivered to a live `subscribeEvents` WebSocket connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WsSignal {
-    Cancelled,
+    Cancelled(WsCloseReason),
     Wakeup(DeviceWakeState),
 }
 
 impl WsSlotGuard {
-    pub async fn cancelled(&mut self) {
-        if *self.cancel_rx.borrow() {
-            return;
+    pub async fn cancelled(&mut self) -> WsCloseReason {
+        loop {
+            if let Some(reason) = *self.cancel_rx.borrow() {
+                return reason;
+            }
+            if self.cancel_rx.changed().await.is_err() {
+                return WsCloseReason::DeviceRevoked;
+            }
         }
-        let _ = self.cancel_rx.changed().await;
     }
 
     pub(crate) fn bind_stream(
@@ -122,17 +149,26 @@ impl WsSlotGuard {
     /// Wait for either connection eviction (`Cancelled`) or a targeted
     /// per-device wakeup (`Wakeup`). Eviction always takes priority.
     pub(crate) async fn next_signal(&mut self) -> WsSignal {
-        if *self.cancel_rx.borrow() {
-            return WsSignal::Cancelled;
+        if let Some(reason) = *self.cancel_rx.borrow() {
+            return WsSignal::Cancelled(reason);
         }
         let cancel_rx = &mut self.cancel_rx;
         let wake_rx = &mut self.wake_rx;
-        tokio::select! {
-            biased;
-            _ = cancel_rx.changed() => WsSignal::Cancelled,
-            res = wake_rx.changed() => match res {
-                Ok(()) => WsSignal::Wakeup(*wake_rx.borrow()),
-                Err(_) => WsSignal::Cancelled,
+        loop {
+            tokio::select! {
+                biased;
+                res = cancel_rx.changed() => match res {
+                    Ok(()) => {
+                        if let Some(reason) = *cancel_rx.borrow() {
+                            return WsSignal::Cancelled(reason);
+                        }
+                    }
+                    Err(_) => return WsSignal::Cancelled(WsCloseReason::DeviceRevoked),
+                },
+                res = wake_rx.changed() => match res {
+                    Ok(()) => return WsSignal::Wakeup(*wake_rx.borrow()),
+                    Err(_) => return WsSignal::Cancelled(WsCloseReason::DeviceRevoked),
+                }
             }
         }
     }
@@ -197,7 +233,7 @@ impl DeviceDispatchHub {
         *guard.per_did.entry(did.to_owned()).or_insert(0) += 1;
         guard.next_conn_id += 1;
         let conn_id = guard.next_conn_id;
-        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
         let (wake_tx, wake_rx) = tokio::sync::watch::channel(DeviceWakeState::default());
         let scan_position = Arc::new(AtomicI64::new(0));
         let fence_binding = Arc::new(Mutex::new(None));
@@ -224,14 +260,20 @@ impl DeviceDispatchHub {
         })
     }
 
-    /// Evict all active WebSocket connections for `(did, device_id)` (`M-F08`).
-    pub(crate) fn disconnect_device_ws(&self, did: &str, device_id: Uuid) -> usize {
+    /// Evict all active WebSocket connections for `(did, device_id)` (`M-F08`)
+    /// with a typed close reason.
+    pub(crate) fn disconnect_device_ws(
+        &self,
+        did: &str,
+        device_id: Uuid,
+        reason: WsCloseReason,
+    ) -> usize {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entries) = guard.per_device.get(&(did.to_owned(), device_id)) else {
             return 0;
         };
         for slot in entries {
-            let _ = slot.cancel_tx.send(true);
+            let _ = slot.cancel_tx.send(Some(reason));
         }
         entries.len()
     }
@@ -319,7 +361,7 @@ impl DeviceDispatchHub {
                     }
                 };
                 if should_evict {
-                    let _ = slot.cancel_tx.send(true);
+                    let _ = slot.cancel_tx.send(Some(WsCloseReason::CursorExpired));
                     evicted += 1;
                 }
             }
@@ -579,7 +621,7 @@ async fn evict_revoked_connected_devices(
     .await?;
 
     for (user_did, device_id) in revoked {
-        hub.disconnect_device_ws(&user_did, device_id);
+        hub.disconnect_device_ws(&user_did, device_id, WsCloseReason::DeviceRevoked);
     }
     Ok(())
 }
@@ -597,7 +639,7 @@ async fn handle_control_payload(
 ) {
     if let Some(rest) = payload.strip_prefix("d:") {
         if let Some((did, device_id)) = parse_device_target(rest) {
-            hub.disconnect_device_ws(did, device_id);
+            hub.disconnect_device_ws(did, device_id, WsCloseReason::DeviceRevoked);
         }
     } else if let Some(rest) = payload.strip_prefix("t:") {
         if let Some((did, device_id)) = parse_device_target(rest) {

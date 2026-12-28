@@ -2021,6 +2021,27 @@ async fn seed_genuine_pending_direct_request_between(
     actor: application_routing_fixture::FixtureIdentity,
     recipient: application_routing_fixture::FixtureIdentity,
 ) -> Result<GenuinePendingDirectRequest, String> {
+    seed_genuine_publication(pool, actor, recipient, || {})
+        .await
+        .map(|(request, _)| request)
+}
+
+#[cfg(test)]
+#[path = "direct_request_publication_tests.rs"]
+mod direct_request_publication_tests;
+
+async fn seed_genuine_publication(
+    pool: &sqlx::PgPool,
+    actor: application_routing_fixture::FixtureIdentity,
+    recipient: application_routing_fixture::FixtureIdentity,
+    after_preparation: impl FnOnce(),
+) -> Result<
+    (
+        GenuinePendingDirectRequest,
+        super::repository::direct_request_receipts::DirectRequestReceiptSigner,
+    ),
+    String,
+> {
     use super::direct_request_transcript::{
         direct_request_context_hash, direct_request_signing_bytes, verify_signed_request,
         DirectRequestKind,
@@ -2143,6 +2164,14 @@ async fn seed_genuine_pending_direct_request_between(
         "signedAt": text(now()?),
     });
     let prepare = sign(&actor, DirectRequestKind::Prepare, &prepare_body)?;
+    crate::chat_protocol::repository::relationship::prefetch_direct_request_preparation_projection(
+        pool,
+        &actor.did,
+        &recipient.did,
+        &policy,
+    )
+    .await
+    .map_err(|e| format!("prefetch prepare request: {e:?}"))?;
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
     let prepared = match preparation::prepare_direct_request(
         &mut tx,
@@ -2177,6 +2206,7 @@ async fn seed_genuine_pending_direct_request_between(
         return Err(format!("preparation selected another audience: {snapshot}"));
     }
     let preparation_digest = snapshot["preparationDigest"].clone();
+    after_preparation();
 
     // 3. The sender client's MLS bootstrap for that exact preparation.
     let context = json!({
@@ -2300,7 +2330,15 @@ async fn seed_genuine_pending_direct_request_between(
     });
     let signed_publication = sign(&actor, DirectRequestKind::Publish, &publish_body)?;
 
-    // 4. The production publication planner and executor, one transaction.
+    // 4. Refresh outside the production planner and executor's transaction.
+    let policy_prefetch = publication::prefetch_publication_policy(
+        pool,
+        request_id,
+        &actor.did,
+        &recipient.did,
+        &policy,
+    )
+    .await;
     let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
     let receipt = match publication::prepare_publication(
         &mut tx,
@@ -2310,6 +2348,7 @@ async fn seed_genuine_pending_direct_request_between(
         &policy,
         now()?,
         true,
+        policy_prefetch,
     )
     .await
     .map_err(|e| format!("plan publication: {e:?}"))?
@@ -2332,15 +2371,18 @@ async fn seed_genuine_pending_direct_request_between(
         return Err(format!("publication rejected: {receipt}"));
     }
     tx.commit().await.map_err(|e| e.to_string())?;
-    Ok(GenuinePendingDirectRequest {
-        request_id,
-        conversation_id,
-        recipient_did: recipient.did.clone(),
-        recipient_device_id: recipient.device_id,
-        recipient,
-        sender: actor,
-        next: bootstrap.next,
-    })
+    Ok((
+        GenuinePendingDirectRequest {
+            request_id,
+            conversation_id,
+            recipient_did: recipient.did.clone(),
+            recipient_device_id: recipient.device_id,
+            recipient,
+            sender: actor,
+            next: bootstrap.next,
+        },
+        signer,
+    ))
 }
 
 /// Seed a 3rd active zero-leaf participant into an existing clean-slate group conversation
@@ -2873,6 +2915,7 @@ pub async fn execute_creation_with_routing_test(
         runtime.relationship_authority().as_ref(),
         runtime.i13_receipt_signer(),
         routing,
+        Ok(()),
     )
     .await
     .map_err(|e| format!("creation error: {e:?}"))?;

@@ -448,7 +448,7 @@ pub async fn rate_limit_middleware(request: Request, next: Next) -> Result<Respo
         if let Some(retry_after) =
             RECOVERY_SHARE_INGRESS_FAILURE_LIMITER.retry_after_if_exhausted(&client_ip)
         {
-            return Ok(rate_limited_response(retry_after));
+            return Ok(rate_limited_response(&path, retry_after));
         }
         let response = next.run(request).await;
         if recovery_ingress_failure(response.status()) {
@@ -471,7 +471,7 @@ pub async fn rate_limit_middleware(request: Request, next: Next) -> Result<Respo
                 log_path,
                 retry_after
             );
-            Ok(rate_limited_response(retry_after))
+            Ok(rate_limited_response(&path, retry_after))
         }
     }
 }
@@ -484,19 +484,33 @@ fn recovery_ingress_failure(status: StatusCode) -> bool {
         )
 }
 
-fn rate_limited_response(retry_after: u64) -> Response {
+fn is_clean_chat_route(path: &str) -> bool {
+    path.starts_with("/xrpc/blue.catbird.chat.")
+}
+
+fn rate_limited_response(path: &str, retry_after: u64) -> Response {
+    let retry_after = retry_after.max(1);
+    let error_code = if is_clean_chat_route(path) {
+        "RateLimited"
+    } else {
+        "RateLimitExceeded"
+    };
     let body = Json(json!({
-        "error": "RateLimitExceeded",
+        "error": error_code,
         "message": format!(
             "Too many requests from this IP. Retry after {} second(s).",
             retry_after
         ),
     }));
     let mut response = (StatusCode::TOO_MANY_REQUESTS, body).into_response();
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(
         axum::http::header::RETRY_AFTER,
-        axum::http::HeaderValue::from_str(&retry_after.to_string())
-            .unwrap_or(axum::http::HeaderValue::from_static("1")),
+        axum::http::HeaderValue::from(retry_after),
+    );
+    headers.append(
+        axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        axum::http::HeaderValue::from_static("Retry-After"),
     );
     response
 }
@@ -773,5 +787,54 @@ mod tests {
             assert!(TRUSTED_PROXY_CIDRS.is_empty());
             assert_eq!(extract_client_ip(&request), "127.0.0.1");
         }
+    }
+
+    #[tokio::test]
+    async fn rate_limited_response_uses_lexicon_code_on_clean_chat_and_exposes_retry_after() {
+        use axum::http::header;
+
+        let chat_resp = rate_limited_response("/xrpc/blue.catbird.chat.sendMessage", 7);
+        assert_eq!(chat_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            chat_resp
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("7")
+        );
+        assert_eq!(
+            chat_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                .and_then(|v| v.to_str().ok()),
+            Some("Retry-After")
+        );
+        let chat_body = axum::body::to_bytes(chat_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let chat_json: serde_json::Value = serde_json::from_slice(&chat_body).unwrap();
+        assert_eq!(chat_json["error"], "RateLimited");
+
+        let legacy_resp = rate_limited_response("/xrpc/blue.catbird.partridge.getRecoveryShare", 0);
+        assert_eq!(legacy_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            legacy_resp
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(
+            legacy_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                .and_then(|v| v.to_str().ok()),
+            Some("Retry-After")
+        );
+        let legacy_body = axum::body::to_bytes(legacy_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let legacy_json: serde_json::Value = serde_json::from_slice(&legacy_body).unwrap();
+        assert_eq!(legacy_json["error"], "RateLimitExceeded");
     }
 }
