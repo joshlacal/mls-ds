@@ -947,7 +947,7 @@ async fn account_deletion_key_outage_stays_retryable() {
 /// user's device is still refused with `NotAuthorized`.
 #[tokio::test]
 async fn member_home_directory_answers_a_pds_outage_retryably() {
-    use tower_util::ServiceExt as _;
+    use tower::ServiceExt as _;
     const DIRECTORY: &str = "blue.catbird.mlsDS.resolveGroupDevices";
     const DID_DOCUMENT: &str = /* did-web-test */ "/.well-known/did.json";
     crate::federation::open_federation_for_test();

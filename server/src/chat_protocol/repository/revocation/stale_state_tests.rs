@@ -21,7 +21,7 @@ pub(crate) async fn revoke_own_device(
     key_id: &str,
     signing_key: &SigningKey,
 ) -> (StatusCode, Option<String>, Value) {
-    use tower_util::ServiceExt as _;
+    use tower::ServiceExt as _;
 
     http::ensure_fence(pool).await;
     let auth_key = http::random_p256();

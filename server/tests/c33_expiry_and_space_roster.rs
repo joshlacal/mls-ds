@@ -17,8 +17,8 @@ use catbird_server::{
     },
     federation::canonical_relay::check_pair_owner_fence,
 };
+use p256::elliptic_curve::rand_core::OsRng;
 use p256::{ecdsa::SigningKey as P256SigningKey, pkcs8::EncodePrivateKey, SecretKey as P256Secret};
-use rand::rngs::OsRng;
 use uuid::Uuid;
 
 fn p256_pem(sk: &P256SigningKey) -> String {

@@ -26,7 +26,7 @@ use base64::{
 };
 use chrono::SecondsFormat;
 #[cfg(any(test, feature = "test-support"))]
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit as _, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -5402,7 +5402,7 @@ mod tests {
             .expect_err("another peer's secret must not authenticate a forged caller DID");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
-    use tower_util::ServiceExt;
+    use tower::ServiceExt;
 
     #[tokio::test]
     async fn group_relay_handler_keeps_state_clock_across_awaits() {

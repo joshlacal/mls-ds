@@ -93,14 +93,14 @@ pub fn validate_chat_protocol_database_url(
 ) -> Result<&'static str, &'static str> {
     match value {
         Some(CHAT_PROTOCOL_TEST_DATABASE_URL) => Ok(CHAT_PROTOCOL_TEST_DATABASE_NAME),
-        _ => Err("TEST_DATABASE_URL must exactly equal the reviewed literal local clean-chat target"),
+        _ => {
+            Err("TEST_DATABASE_URL must exactly equal the reviewed literal local clean-chat target")
+        }
     }
 }
 
 /// Validates that the operation-claim activation approval token matches the reviewed value.
-pub fn validate_chat_protocol_activation_approval(
-    value: Option<&str>,
-) -> Result<(), &'static str> {
+pub fn validate_chat_protocol_activation_approval(value: Option<&str>) -> Result<(), &'static str> {
     match value {
         Some(CHAT_OPERATION_CLAIM_ACTIVATION_APPROVAL) => Ok(()),
         _ => Err(
@@ -138,15 +138,15 @@ fn validate_private_loopback_maintenance_url(database_url: &str) -> Option<url::
 pub fn maintenance_url_from_env() -> Result<String, String> {
     let database_url = std::env::var("TEST_DATABASE_URL")
         .map_err(|_| "TEST_DATABASE_URL is not set".to_owned())?;
-    let mut parsed = if let Some(private_url) =
-        validate_private_loopback_maintenance_url(&database_url)
-    {
-        private_url
-    } else {
-        validate_chat_protocol_database_url(Some(&database_url))
-            .map_err(|error| format!("unsafe TEST_DATABASE_URL for the disposable-DB harness: {error}"))?;
-        url::Url::parse(&database_url).map_err(|error| error.to_string())?
-    };
+    let mut parsed =
+        if let Some(private_url) = validate_private_loopback_maintenance_url(&database_url) {
+            private_url
+        } else {
+            validate_chat_protocol_database_url(Some(&database_url)).map_err(|error| {
+                format!("unsafe TEST_DATABASE_URL for the disposable-DB harness: {error}")
+            })?;
+            url::Url::parse(&database_url).map_err(|error| error.to_string())?
+        };
     let activation_approval = std::env::var("CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED")
         .map_err(|_| "CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED is not set".to_owned())?;
     validate_chat_protocol_activation_approval(Some(&activation_approval))
@@ -227,7 +227,10 @@ impl DisposableDatabase {
 
     /// Open a connection pool against this disposable database.
     pub async fn connect(&self, max_connections: u32) -> PgPool {
-        assert!(max_connections > 0, "pool must have at least one connection");
+        assert!(
+            max_connections > 0,
+            "pool must have at least one connection"
+        );
         PgPoolOptions::new()
             .max_connections(max_connections)
             .connect(&self.url)
@@ -360,4 +363,3 @@ pub async fn fresh_full_catalog_pool(
     let pool = database.connect(max_connections).await;
     (pool, database)
 }
-

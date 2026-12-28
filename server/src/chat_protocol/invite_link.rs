@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
-    Aes256Gcm, Nonce,
+    Aes256Gcm,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
@@ -77,13 +77,12 @@ type HmacSha256 = Hmac<Sha256>;
 /// RFC 5869 HKDF-SHA256 with empty salt (32 zero bytes per RFC 5869 §2.2), 32-byte OKM.
 pub fn hkdf_sha256_empty_salt(ikm: &[u8; 32], info: &[u8]) -> [u8; 32] {
     // Extract: PRK = HMAC-SHA256(salt = 0^32, IKM)
-    let mut extract =
-        <HmacSha256 as Mac>::new_from_slice(&[0u8; 32]).expect("HMAC accepts 32-byte key");
+    let mut extract = HmacSha256::new_from_slice(&[0u8; 32]).expect("HMAC accepts 32-byte key");
     extract.update(ikm);
     let prk = extract.finalize().into_bytes();
 
     // Expand (L = 32 = HashLen => N = 1): T(1) = HMAC-SHA256(PRK, info || 0x01)
-    let mut expand = <HmacSha256 as Mac>::new_from_slice(&prk).expect("HMAC accepts 32-byte PRK");
+    let mut expand = HmacSha256::new_from_slice(&prk).expect("HMAC accepts 32-byte PRK");
     expand.update(info);
     expand.update(&[0x01]);
     expand.finalize().into_bytes().into()
@@ -363,7 +362,7 @@ pub fn encrypt_preview(
         .map_err(|_| InviteLinkError::Invalid("preview key"))?;
     let ciphertext = cipher
         .encrypt(
-            Nonce::from_slice(nonce),
+            nonce.into(),
             Payload {
                 msg: &cbor,
                 aad: &aad,
@@ -394,7 +393,7 @@ pub fn decrypt_preview(
         .map_err(|_| InviteLinkError::PreviewDecryptionFailed)?;
     let raw = cipher
         .decrypt(
-            Nonce::from_slice(nonce),
+            nonce.into(),
             Payload {
                 msg: ciphertext,
                 aad: &aad,

@@ -595,9 +595,9 @@ pub fn record_device_auth_policy(outcome: DeviceAuthPolicyMetricOutcome) {
 mod tests {
     use super::{metrics_response_with_token, validate_metrics_startup, MetricsRecorder};
     use axum::http::{header::AUTHORIZATION, HeaderMap, HeaderValue, StatusCode};
-    use once_cell::sync::Lazy;
+    use std::sync::LazyLock;
 
-    static TEST_RECORDER: Lazy<MetricsRecorder> = Lazy::new(MetricsRecorder::new);
+    static TEST_RECORDER: LazyLock<MetricsRecorder> = LazyLock::new(MetricsRecorder::new);
 
     #[test]
     fn key_package_safety_metrics_are_visible_at_zero_baseline() {
@@ -627,7 +627,7 @@ mod tests {
 
     #[test]
     fn recorded_counters_reach_the_prometheus_exporter() {
-        Lazy::force(&TEST_RECORDER);
+        LazyLock::force(&TEST_RECORDER);
         super::record_federation_rejection_reason("recorder_wiring_test");
 
         let rendered = super::render_prometheus_metrics(TEST_RECORDER.handle());

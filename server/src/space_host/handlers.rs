@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 
-use super::tokens::{verify_compact, SpaceTokenClaims, SpaceTokenKind};
+use super::tokens::{SpaceTokenClaims, SpaceTokenKind};
 use super::wire::{
     self, parse_accept_signature, sign_commit_mac, sign_record_mac, ACCEPT_SIGNATURE_HEADER,
     MAX_RECORD_BYTES,
@@ -26,7 +26,7 @@ use base64::{
     Engine as _,
 };
 use chrono::{DateTime, TimeZone as _, Utc};
-use hmac::{Hmac, Mac as _};
+use hmac::{Hmac, KeyInit as _, Mac as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -444,130 +444,108 @@ async fn authenticate_credential_request_allowing_repo_audience(
     Ok((status, claims))
 }
 
+fn map_service_auth_error(err: crate::auth::AuthError) -> Response {
+    use crate::auth::AuthError;
+    match err {
+        AuthError::MissingAuthHeader => xrpc_err(
+            StatusCode::UNAUTHORIZED,
+            "AuthMissing",
+            "missing Bearer Authorization header",
+        ),
+        AuthError::InvalidAuthFormat => xrpc_err(
+            StatusCode::UNAUTHORIZED,
+            "AuthMissing",
+            "expected Bearer token",
+        ),
+        AuthError::TokenExpired => xrpc_err(
+            StatusCode::UNAUTHORIZED,
+            "TokenExpired",
+            "service JWT expired",
+        ),
+        AuthError::ReplayDetected => {
+            xrpc_err(StatusCode::UNAUTHORIZED, "ReplayDetected", err.to_string())
+        }
+        AuthError::AccountTakendown => {
+            xrpc_err(StatusCode::FORBIDDEN, "AccountTakedown", err.to_string())
+        }
+        AuthError::RateLimitExceeded { retry_after_secs } => {
+            let mut resp = xrpc_err(
+                StatusCode::TOO_MANY_REQUESTS,
+                "RateLimitExceeded",
+                err.to_string(),
+            );
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                HeaderValue::from(retry_after_secs),
+            );
+            resp
+        }
+        AuthError::DidResolutionUnavailable(_) => {
+            let mut resp = xrpc_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "DidResolutionUnavailable",
+                err.to_string(),
+            );
+            resp.headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, HeaderValue::from(5_u64));
+            resp
+        }
+        AuthError::Internal(_) => xrpc_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalServerError",
+            err.to_string(),
+        ),
+        AuthError::InvalidToken(_)
+        | AuthError::InvalidSignature
+        | AuthError::InvalidDid(_)
+        | AuthError::DidResolutionFailed(_)
+        | AuthError::MissingVerificationMethod
+        | AuthError::UnsupportedKeyType(_)
+        | AuthError::MissingJti
+        | AuthError::MissingLxm
+        | AuthError::LxmMismatch
+        | AuthError::DeviceAuthorizationDenied => {
+            xrpc_err(StatusCode::UNAUTHORIZED, "InvalidToken", err.to_string())
+        }
+    }
+}
+
+/// Accepted service-auth JWT `aud` values for SpaceHost XRPC endpoints.
+///
+/// `mls-ds` advertises both `#atproto_pds` (Option A SpaceHost per ATProto Spaces /
+/// Swan) and `#atproto_mls` in its DID document (`identity::did_doc`), while open-interop
+/// Space clients may address `#atproto_space_host` or legacy `#atproto_space`. Bare
+/// `<authority_did>` is also accepted because every entry contains a `#fragment`;
+/// foreign authorities and unrelated service fragments are rejected.
+fn space_host_expected_audiences(authority_did: &str) -> [String; 4] {
+    let authority = crate::identity::canonical_did(authority_did);
+    [
+        format!("{authority}#atproto_pds"),
+        format!("{authority}#atproto_mls"),
+        format!("{authority}#atproto_space_host"),
+        format!("{authority}#atproto_space"),
+    ]
+}
+
 #[allow(clippy::result_large_err)]
 async fn authenticate_service_jwt(
     runtime: &SpaceHostRuntime,
     headers: &HeaderMap,
     expected_lxm: &str,
 ) -> Result<String, Response> {
-    let auth_hdr = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .ok_or_else(|| {
-            xrpc_err(
-                StatusCode::UNAUTHORIZED,
-                "AuthMissing",
-                "missing Bearer Authorization header",
-            )
-        })?;
-    let Some(jwt) = auth_hdr.strip_prefix("Bearer ").map(str::trim) else {
-        return Err(xrpc_err(
-            StatusCode::UNAUTHORIZED,
-            "AuthMissing",
-            "expected Bearer token",
-        ));
-    };
-    let parts: Vec<&str> = jwt.split('.').collect();
-    if parts.len() != 3 {
-        return Err(xrpc_err(
-            StatusCode::UNAUTHORIZED,
-            "InvalidToken",
-            "malformed JWT",
-        ));
-    }
-    let header_json: Value = serde_json::from_slice(
-        &URL_SAFE_NO_PAD
-            .decode(parts[0])
-            .map_err(|_| xrpc_err(StatusCode::UNAUTHORIZED, "InvalidToken", "bad JWT header"))?,
+    let expected_owned = space_host_expected_audiences(runtime.authority_did());
+    let expected_refs: Vec<&str> = expected_owned.iter().map(String::as_str).collect();
+    let key_resolver = |did: &str| runtime.local_service_auth_did_document(did);
+    let principal = crate::auth::verify_service_principal_with_audiences(
+        headers,
+        runtime.pool(),
+        expected_lxm,
+        &expected_refs,
+        Some(&key_resolver),
     )
-    .map_err(|_| {
-        xrpc_err(
-            StatusCode::UNAUTHORIZED,
-            "InvalidToken",
-            "bad JWT header JSON",
-        )
-    })?;
-    let claims_json: Value = serde_json::from_slice(
-        &URL_SAFE_NO_PAD
-            .decode(parts[1])
-            .map_err(|_| xrpc_err(StatusCode::UNAUTHORIZED, "InvalidToken", "bad JWT claims"))?,
-    )
-    .map_err(|_| {
-        xrpc_err(
-            StatusCode::UNAUTHORIZED,
-            "InvalidToken",
-            "bad JWT claims JSON",
-        )
-    })?;
-    let sig_bytes = URL_SAFE_NO_PAD.decode(parts[2]).map_err(|_| {
-        xrpc_err(
-            StatusCode::UNAUTHORIZED,
-            "InvalidToken",
-            "bad JWT signature",
-        )
-    })?;
-
-    let alg = header_json
-        .get("alg")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let iss = claims_json
-        .get("iss")
-        .and_then(Value::as_str)
-        .ok_or_else(|| xrpc_err(StatusCode::UNAUTHORIZED, "InvalidToken", "missing iss"))?;
-    let aud = claims_json
-        .get("aud")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let lxm = claims_json
-        .get("lxm")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let exp = claims_json.get("exp").and_then(Value::as_i64).unwrap_or(0);
-    let now = crate::sim_hooks::current_utc().timestamp();
-    if exp + 30 < now {
-        return Err(xrpc_err(
-            StatusCode::UNAUTHORIZED,
-            "TokenExpired",
-            "service JWT expired",
-        ));
-    }
-    if lxm != expected_lxm {
-        return Err(xrpc_err(
-            StatusCode::UNAUTHORIZED,
-            "InvalidToken",
-            "service JWT lxm mismatch",
-        ));
-    }
-    if crate::identity::canonical_did(aud) != runtime.authority_did() {
-        return Err(xrpc_err(
-            StatusCode::UNAUTHORIZED,
-            "InvalidToken",
-            "service JWT aud mismatch",
-        ));
-    }
-
-    let signing_input = format!("{}.{}", parts[0], parts[1]);
-    let (vk, _, _) = runtime
-        .resolve_did_entry(iss, false)
-        .await
-        .map_err(|e| xrpc_err(StatusCode::UNAUTHORIZED, "InvalidToken", e.to_string()))?;
-    if !verify_compact(&vk, alg, signing_input.as_bytes(), &sig_bytes) {
-        let (vk_refreshed, _, _) = runtime
-            .resolve_did_entry(iss, true)
-            .await
-            .map_err(|e| xrpc_err(StatusCode::UNAUTHORIZED, "InvalidToken", e.to_string()))?;
-        if !verify_compact(&vk_refreshed, alg, signing_input.as_bytes(), &sig_bytes) {
-            return Err(xrpc_err(
-                StatusCode::UNAUTHORIZED,
-                "InvalidToken",
-                "service JWT signature verification failed",
-            ));
-        }
-    }
-
-    Ok(crate::identity::canonical_did(iss).to_string())
+    .await
+    .map_err(map_service_auth_error)?;
+    Ok(principal.did().to_owned())
 }
 
 #[derive(Debug, Deserialize)]
@@ -2487,11 +2465,13 @@ async fn check_access(
         return xrpc_err(StatusCode::BAD_REQUEST, "InvalidRequest", "missing space");
     };
 
-    if let Err(resp) =
-        authenticate_service_jwt(&runtime, &headers, "com.atproto.managedspace.checkAccess").await
-    {
-        return resp;
-    }
+    let caller_did =
+        match authenticate_service_jwt(&runtime, &headers, "com.atproto.managedspace.checkAccess")
+            .await
+        {
+            Ok(d) => d,
+            Err(resp) => return resp,
+        };
 
     let parsed_space = match parse_canonical_space_uri(raw_space, runtime.authority_did()) {
         Ok(s) => s,
@@ -2499,10 +2479,40 @@ async fn check_access(
     };
     let space_uri = parsed_space.as_str();
 
+    let not_authorized = || {
+        xrpc_err(
+            StatusCode::FORBIDDEN,
+            "NotAuthorized",
+            "caller is not authorized to check access for this Space",
+        )
+    };
+
     let status = match load_active_space_status(runtime.pool(), space_uri).await {
         Ok(s) => s,
-        Err(resp) => return resp,
+        Err(resp) => {
+            if resp.status() == StatusCode::INTERNAL_SERVER_ERROR
+                || caller_did == runtime.authority_did()
+            {
+                return resp;
+            }
+            return not_authorized();
+        }
     };
+
+    if caller_did != status.authority_did {
+        match has_space_read_access(
+            runtime.pool(),
+            status.conversation_id,
+            space_uri,
+            &caller_did,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => return not_authorized(),
+            Err(resp) => return resp,
+        }
+    }
 
     if let Some(client_id) = params.get("clientId") {
         let valid_client = url::Url::parse(client_id)
@@ -3588,7 +3598,7 @@ mod tests {
     };
     use axum::{body::Body, http::Request};
     use p256::ecdsa::SigningKey;
-    use tower_util::ServiceExt;
+    use tower::ServiceExt;
 
     /// `notifyRepoUpdate.data` is a 32-byte commitment. The reference PDS sends it as
     /// unpadded base64 (43 characters); production refused it with
@@ -3673,16 +3683,281 @@ mod tests {
             .body(Body::from("{"))
             .unwrap();
         let ambient = Arc::new(ManualDsClock::new(now + chrono::Duration::days(1)));
-        let response = scope_ds_clock(ambient, space_host_router(runtime).oneshot(request))
-            .await
-            .unwrap();
+        let response = scope_ds_clock(
+            ambient.clone(),
+            space_host_router(runtime.clone()).oneshot(request),
+        )
+        .await
+        .unwrap();
 
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // With `runtime.clock()` scoped by `ClockScoped`, the JWT passes time,
+        // audience, and signature verification and proceeds to the `auth_jti_nonce`
+        // replay store (which fails to connect on the lazy test pool, rather than
+        // returning `401 TokenExpired` under the ambient +1 day clock).
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let bytes = axum::body::to_bytes(response.into_body(), 1024)
             .await
             .unwrap();
         let error: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(error["error"], "InvalidRequest");
+        assert_eq!(error["error"], "InternalServerError");
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("shared jti store failed")),
+            "expected replay-store failure after passing clock check, got: {error}"
+        );
+
+        // Conversely, a JWT expired under `runtime.clock()` is rejected before touching the DB.
+        let expired_jwt = with_ds_clock(
+            Arc::new(ManualDsClock::new(now - chrono::Duration::seconds(120))),
+            || {
+                runtime
+                    .mint_service_jwt(authority, "com.atproto.space.notifyRepoUpdate")
+                    .unwrap()
+            },
+        );
+        let expired_request = Request::builder()
+            .method("POST")
+            .uri("/xrpc/com.atproto.space.notifyRepoUpdate")
+            .header("authorization", format!("Bearer {expired_jwt}"))
+            .body(Body::from("{"))
+            .unwrap();
+        let expired_response =
+            scope_ds_clock(ambient, space_host_router(runtime).oneshot(expired_request))
+                .await
+                .unwrap();
+        assert_eq!(expired_response.status(), StatusCode::UNAUTHORIZED);
+        let expired_bytes = axum::body::to_bytes(expired_response.into_body(), 1024)
+            .await
+            .unwrap();
+        let expired_error: Value = serde_json::from_slice(&expired_bytes).unwrap();
+        assert_eq!(expired_error["error"], "TokenExpired");
+    }
+
+    #[tokio::test]
+    async fn space_host_service_auth_accepts_atproto_pds_and_rejects_wrong_audiences() {
+        let now = chrono::DateTime::from_timestamp(1_600_000_000, 0).unwrap();
+        let clock = Arc::new(ManualDsClock::new(now));
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1/space_aud_test")
+            .unwrap();
+        let authority = "did:web:space-aud.test";
+        let runtime = Arc::new(
+            SpaceHostRuntime::new(
+                pool,
+                SpaceHostConfig::for_test(
+                    authority.to_string(),
+                    SigningKey::from_slice(&[7; 32]).unwrap(),
+                ),
+            )
+            .with_clock(clock.clone()),
+        );
+        let app = space_host_router(runtime.clone());
+
+        for accepted_aud in [
+            format!("{authority}#atproto_pds"),
+            format!("{authority}#atproto_mls"),
+            format!("{authority}#atproto_space_host"),
+            format!("{authority}#atproto_space"),
+            authority.to_string(),
+        ] {
+            let jwt = with_ds_clock(clock.clone(), || {
+                runtime
+                    .mint_service_jwt(&accepted_aud, "com.atproto.space.notifyRepoUpdate")
+                    .unwrap()
+            });
+            let req = Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.notifyRepoUpdate")
+                .header("authorization", format!("Bearer {jwt}"))
+                .body(Body::from("{}"))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "expected aud={accepted_aud} to pass JWT verification and reach replay store"
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+            let error: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(error["error"], "InternalServerError");
+            assert!(
+                error["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("shared jti store failed")),
+                "expected replay-store failure for aud={accepted_aud}, got: {error}"
+            );
+        }
+
+        for rejected_aud in [
+            "did:web:foreign-authority.test#atproto_pds",
+            "did:web:foreign-authority.test#atproto_mls",
+            "did:web:foreign-authority.test",
+            &format!("{authority}#bsky_appview"),
+            &format!("{authority}#atproto"),
+            &format!("{authority}#"),
+        ] {
+            let jwt = with_ds_clock(clock.clone(), || {
+                runtime
+                    .mint_service_jwt(rejected_aud, "com.atproto.space.notifyRepoUpdate")
+                    .unwrap()
+            });
+            let req = Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.notifyRepoUpdate")
+                .header("authorization", format!("Bearer {jwt}"))
+                .body(Body::from("{}"))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected aud={rejected_aud} to be rejected with 401"
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+            let error: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                error["error"], "InvalidToken",
+                "expected InvalidToken for aud={rejected_aud}, got: {error}"
+            );
+        }
+    }
+
+    #[cfg(feature = "sim")]
+    #[tokio::test]
+    async fn service_auth_forged_signatures_do_not_trigger_unthrottled_did_refreshes() {
+        use crate::sim_hooks::{scope_ds_clock, scope_sim_ds, DsClock as _, SimDsHooks};
+        use p256::ecdsa::signature::Signer as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        const ISSUER: &str = "did:web:forged-caller.example";
+        const AUTHORITY: &str = "did:web:space-throttle.example";
+
+        let now = chrono::DateTime::from_timestamp(1_600_000_000, 0).unwrap();
+        let clock = Arc::new(ManualDsClock::new(now));
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1/space_throttle_test")
+            .unwrap();
+        let runtime = Arc::new(
+            SpaceHostRuntime::new(
+                pool,
+                SpaceHostConfig::for_test(
+                    AUTHORITY.to_string(),
+                    SigningKey::from_slice(&[11; 32]).unwrap(),
+                ),
+            )
+            .with_clock(clock.clone()),
+        );
+        let published_key = SigningKey::from_slice(&[22; 32]).unwrap();
+        let forged_key = SigningKey::from_slice(&[33; 32]).unwrap();
+        let document = serde_json::to_vec(&json!({
+            "id": ISSUER,
+            "verificationMethod": [{
+                "id": "#atproto",
+                "type": "Multikey",
+                "controller": ISSUER,
+                "publicKeyMultibase": crate::identity::did_doc::encode_p256_multikey(published_key.verifying_key()),
+            }],
+        }))
+        .unwrap();
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let transport_calls = Arc::clone(&calls);
+        let hooks = Arc::new(SimDsHooks {
+            service_did: AUTHORITY.to_string(),
+            self_endpoint: "https://space-throttle.example".to_string(),
+            signing_key_pem: None,
+            group_relay_hmac_secret: None,
+            http_transport: Arc::new(move |_| {
+                transport_calls.fetch_add(1, Ordering::SeqCst);
+                let body = document.clone();
+                Box::pin(async move {
+                    Ok(http::Response::builder()
+                        .header("content-type", "application/json")
+                        .body(body)
+                        .unwrap())
+                })
+            }),
+            dns_resolver: Arc::new(|_| Ok(vec!["93.184.216.34".parse().unwrap()])),
+            retain_application_ciphertext: false,
+        });
+
+        let mint_forged = |ts: i64, idx: usize| {
+            let header =
+                URL_SAFE_NO_PAD.encode(br##"{"alg":"ES256","typ":"JWT","kid":"#atproto"}"##);
+            let claims = URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&json!({
+                    "iss": ISSUER,
+                    "aud": format!("{AUTHORITY}#atproto_mls"),
+                    "lxm": "com.atproto.managedspace.checkAccess",
+                    "iat": ts,
+                    "exp": ts + 60,
+                    "jti": format!("forged-jti-{idx}"),
+                }))
+                .unwrap(),
+            );
+            let signing_input = format!("{header}.{claims}");
+            let sig: p256::ecdsa::Signature = forged_key.sign(signing_input.as_bytes());
+            let norm = sig.normalize_s().unwrap_or(sig);
+            format!(
+                "{signing_input}.{}",
+                URL_SAFE_NO_PAD.encode(norm.to_bytes())
+            )
+        };
+
+        scope_ds_clock(
+            clock.clone(),
+            scope_sim_ds(hooks, async {
+                let app = space_host_router(runtime);
+                let space_uri = format!(
+                    "at:space/{AUTHORITY}/blue.catbird.partridge.conversation/test-0"
+                );
+                let encoded_space = urlencoding::encode(&space_uri);
+                for idx in 0..5 {
+                    let jwt = mint_forged(clock.now_utc().timestamp(), idx);
+                    let req = Request::builder()
+                        .method("GET")
+                        .uri(format!(
+                            "/xrpc/com.atproto.managedspace.checkAccess?space={encoded_space}"
+                        ))
+                        .header("authorization", format!("Bearer {jwt}"))
+                        .body(Body::empty())
+                        .unwrap();
+                    let resp = app.clone().oneshot(req).await.unwrap();
+                    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                    let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+                    let err: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(err["error"], "InvalidToken");
+                }
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    1,
+                    "repeated forged signatures must reuse cached DID document without unthrottled refreshes"
+                );
+
+                // After cache TTL (300s) expires, one bounded refresh occurs.
+                clock.advance(chrono::TimeDelta::seconds(301));
+                for idx in 5..8 {
+                    let jwt = mint_forged(clock.now_utc().timestamp(), idx);
+                    let req = Request::builder()
+                        .method("GET")
+                        .uri(format!(
+                            "/xrpc/com.atproto.managedspace.checkAccess?space={encoded_space}"
+                        ))
+                        .header("authorization", format!("Bearer {jwt}"))
+                        .body(Body::empty())
+                        .unwrap();
+                    let resp = app.clone().oneshot(req).await.unwrap();
+                    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                }
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    2,
+                    "cache expiry allows one bounded refresh, then caches again"
+                );
+            }),
+        )
+        .await;
     }
 
     #[test]
