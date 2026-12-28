@@ -713,7 +713,7 @@ impl MlsEngine {
         out.context("decrypt_direct_request produced no result")
     }
 
-    /// Create a real MLS group. Returns binary group_id.
+    /// Create a real MLS group with a 32-byte random group ID. Returns binary group_id.
     pub fn create_group(&self, identity: &str) -> Result<Vec<u8>> {
         let identity = identity.to_owned();
         let mut group_id_out: Option<Vec<u8>> = None;
@@ -726,8 +726,21 @@ impl MlsEngine {
                     credential: BasicCredential::new(identity.as_bytes().to_vec()).into(),
                     signature_key: signer.public().into(),
                 };
-                let group = MlsGroup::new(&provider, &signer, &default_group_create_config(), cred)
-                    .map_err(|e| catbird_mls::MLSError::Internal(format!("MlsGroup::new: {e}")))?;
+                use openmls_traits::random::OpenMlsRand;
+                let group_id_bytes = provider.rand().random_vec(32).map_err(|e| {
+                    catbird_mls::MLSError::Internal(format!("generate 32-byte group_id: {e}"))
+                })?;
+                let group_id = GroupId::from_slice(&group_id_bytes);
+                let group = MlsGroup::new_with_group_id(
+                    &provider,
+                    &signer,
+                    &default_group_create_config(),
+                    group_id,
+                    cred,
+                )
+                .map_err(|e| {
+                    catbird_mls::MLSError::Internal(format!("MlsGroup::new_with_group_id: {e}"))
+                })?;
                 group_id_out = Some(group.group_id().as_slice().to_vec());
                 Ok(())
             })
@@ -1422,5 +1435,19 @@ impl ClosedMlsEngine {
         let owned = self.owned_temp_dir;
         self.owned_temp_dir = false;
         MlsEngine::open_internal(path, db_key, owned)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_group_returns_32_byte_group_id() {
+        let engine = MlsEngine::new("group-id-len").expect("create engine");
+        let group_id = engine
+            .create_group("did:web:alice.example#device-1")
+            .expect("create_group");
+        assert_eq!(group_id.len(), 32);
     }
 }
