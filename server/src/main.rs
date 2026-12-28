@@ -1085,6 +1085,8 @@ async fn main() -> anyhow::Result<()> {
                 tracing::error!("clean-chat protocol fence rejected: {error}");
                 std::process::exit(1);
             });
+        chat_runtime.ensure_event_coordinator_started(&db_pool);
+        tracing::info!("Clean-chat device dispatch event coordinator started (cutover enabled)");
         let chat_expiry_pool = db_pool.clone();
         let chat_expiry_runtime = chat_runtime.clone();
         tokio::spawn(async move {
