@@ -1054,13 +1054,51 @@ mod tests {
             wakes: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
         }
 
-        async fn gateway(statuses: &[u16]) -> Gateway {
-            gateway_with_first_wave_barrier(statuses, None).await
+        /// Test-only hold for the first `count` gateway arrivals: signals when
+        /// all expected handlers have arrived and releases them via a separate
+        /// broadcast signal so inspecting lease state never depends on every
+        /// handler reaching a second barrier rendezvous while HTTP attempt
+        /// timeouts are running.
+        struct FirstWaveHold {
+            count: usize,
+            arrived_tx: tokio::sync::watch::Sender<usize>,
+            release_tx: tokio::sync::watch::Sender<bool>,
         }
 
-        async fn gateway_with_first_wave_barrier(
+        impl FirstWaveHold {
+            fn new(count: usize) -> Arc<Self> {
+                let (arrived_tx, _) = tokio::sync::watch::channel(0);
+                let (release_tx, _) = tokio::sync::watch::channel(false);
+                Arc::new(Self {
+                    count,
+                    arrived_tx,
+                    release_tx,
+                })
+            }
+
+            async fn arrive_and_wait(&self) {
+                let mut release_rx = self.release_tx.subscribe();
+                self.arrived_tx.send_modify(|arrived| *arrived += 1);
+                let _ = release_rx.wait_for(|&released| released).await;
+            }
+
+            async fn wait_for_arrivals(&self) {
+                let mut arrived_rx = self.arrived_tx.subscribe();
+                let _ = arrived_rx.wait_for(|&arrived| arrived >= self.count).await;
+            }
+
+            fn release(&self) {
+                self.release_tx.send_replace(true);
+            }
+        }
+
+        async fn gateway(statuses: &[u16]) -> Gateway {
+            gateway_with_first_wave_hold(statuses, None).await
+        }
+
+        async fn gateway_with_first_wave_hold(
             statuses: &[u16],
-            barrier: Option<(usize, Arc<tokio::sync::Barrier>)>,
+            hold: Option<Arc<FirstWaveHold>>,
         ) -> Gateway {
             let wakes = Arc::new(Mutex::new(Vec::new()));
             let queued = Arc::new(Mutex::new(
@@ -1072,7 +1110,7 @@ mod tests {
                 post(move |headers: HeaderMap, body: Bytes| {
                     let recorded = recorded.clone();
                     let queued = queued.clone();
-                    let barrier = barrier.clone();
+                    let hold = hold.clone();
                     async move {
                         let auth = headers
                             .get("authorization")
@@ -1084,9 +1122,8 @@ mod tests {
                             wakes.push((auth, body.to_vec()));
                             wakes.len()
                         };
-                        if let Some((_, gate)) = barrier.filter(|(count, _)| arrival <= *count) {
-                            gate.wait().await;
-                            gate.wait().await;
+                        if let Some(gate) = hold.filter(|gate| arrival <= gate.count) {
+                            gate.arrive_and_wait().await;
                         }
                         let status = queued.lock().unwrap().pop_front().unwrap_or(202);
                         axum::http::StatusCode::from_u16(status).unwrap()
@@ -1687,10 +1724,8 @@ mod tests {
         #[tokio::test]
         async fn slow_first_wave_leaves_later_wakes_unleased_until_dispatch() {
             let (_database, pool) = database().await;
-            let barrier = Arc::new(tokio::sync::Barrier::new(WAKE_CONCURRENCY + 1));
-            let gateway =
-                gateway_with_first_wave_barrier(&[], Some((WAKE_CONCURRENCY, barrier.clone())))
-                    .await;
+            let hold = FirstWaveHold::new(WAKE_CONCURRENCY);
+            let gateway = gateway_with_first_wave_hold(&[], Some(hold.clone())).await;
             let mut fixture = pending(&pool).await;
             register(&pool, &fixture, &gateway.url, true).await;
             let runtime = wake_runtime();
@@ -1721,7 +1756,7 @@ mod tests {
             // Pause the first eight responses until we inspect the ninth row.
             // Observe the actual lease state instead of sleeping until timeout.
             let observe = async {
-                tokio::time::timeout(PUSH_ATTEMPT_TIMEOUT, barrier.wait())
+                tokio::time::timeout(PUSH_ATTEMPT_TIMEOUT, hold.wait_for_arrivals())
                     .await
                     .expect("the first dispatch wave should reach the gateway");
                 let pending: i64 = sqlx::query_scalar(
@@ -1731,9 +1766,7 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-                tokio::time::timeout(PUSH_ATTEMPT_TIMEOUT, barrier.wait())
-                    .await
-                    .expect("the first dispatch wave should finish");
+                hold.release();
                 pending
             };
             let drain = drain_queue(
@@ -2094,15 +2127,15 @@ mod tests {
         #[tokio::test]
         async fn cancelled_publication_retries_only_the_device_still_waiting() {
             let (_database, pool) = database().await;
-            let barrier = Arc::new(tokio::sync::Barrier::new(2));
-            let gateway = gateway_with_first_wave_barrier(&[], Some((1, barrier.clone()))).await;
+            let hold = FirstWaveHold::new(1);
+            let gateway = gateway_with_first_wave_hold(&[], Some(hold.clone())).await;
             let (event, outbox) = three_device_publication(&pool, &gateway.url).await;
             let client = wake_runtime();
             {
                 let send = run_request_push_event_once_for_test(&pool, &client, event);
                 tokio::pin!(send);
                 let wait_for_two = async {
-                    barrier.wait().await;
+                    hold.wait_for_arrivals().await;
                     loop {
                         let count: i64 = sqlx::query_scalar(
                             "SELECT count(*) FROM chat.direct_request_push_recipient_results \
@@ -2126,9 +2159,7 @@ mod tests {
                 }
                 // Let the gateway finish but cancel the sender without polling it
                 // for the outstanding reply. The replacement worker sees two results.
-                tokio::time::timeout(PUSH_ATTEMPT_TIMEOUT, barrier.wait())
-                    .await
-                    .expect("the outstanding gateway response should be released");
+                hold.release();
             }
             assert_eq!(gateway.wakes.lock().unwrap().len(), 3);
             let expired = sqlx::query(
