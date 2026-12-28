@@ -84,7 +84,7 @@ where
 /// `UPDATE`, or `false` if skipped via the in-process cache, coalesced onto an
 /// in-flight update for the same key, or if the update failed.
 pub(crate) async fn record_active_device_day(
-    pool: &crate::storage::DbPool,
+    pool: &sqlx::PgPool,
     user_did: &str,
     device_id: Uuid,
     at: DateTime<Utc>,

@@ -150,6 +150,40 @@ async fn peek_read_transaction_id(
     }
 }
 
+/// Purely parsed and claim-validated `catbird-chat-read` proof ready to be
+/// verified against the device's active Ed25519 signing key during admission
+/// without a separate database round-trip.
+pub(crate) struct ParsedChatReadProof {
+    pub(crate) device_uuid: Uuid,
+    transcript: Vec<u8>,
+    signature: [u8; 64],
+}
+
+impl ParsedChatReadProof {
+    pub(crate) fn new(device_uuid: Uuid, transcript: Vec<u8>, signature: [u8; 64]) -> Self {
+        Self {
+            device_uuid,
+            transcript,
+            signature,
+        }
+    }
+
+    pub(crate) fn verify_with_signing_key(
+        &self,
+        signing_public_key: &[u8],
+    ) -> Result<(), crate::chat_protocol::error::ChatProtocolErrorCode> {
+        if signing_public_key.len() != 32 {
+            return Err(crate::chat_protocol::error::ChatProtocolErrorCode::NotAuthorized);
+        }
+        crate::chat_protocol::transcript::verify_ed25519_strict(
+            signing_public_key,
+            &self.transcript,
+            &self.signature,
+        )
+        .map_err(|_| crate::chat_protocol::error::ChatProtocolErrorCode::NotAuthorized)
+    }
+}
+
 use crate::chat_protocol::{
     dpop::{
         LockedReadDatabaseRow, ReadAdmissionAttempt, ReadAdmissionBindingError,

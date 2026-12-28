@@ -191,7 +191,7 @@ pub(crate) async fn get_entries_for_admission_with_options(
         EntryReadFacadeError::Invariant
     })?
     .into_attempt();
-    let schema_tables = crate::db::chat_schema_table_presence(pool)
+    let schema_tables = catbird_server::db::chat_schema_table_presence(pool)
         .await
         .map_err(|_| EntryReadFacadeError::Storage)?;
     let mut transaction = pool
@@ -236,7 +236,7 @@ async fn read_entries_in_transaction(
     read_local_state: bool,
     deletions_after: Option<i64>,
     pre_relayed_state_bytes: Option<Vec<u8>>,
-    schema_tables: crate::db::ChatSchemaTablePresence,
+    schema_tables: catbird_server::db::ChatSchemaTablePresence,
 ) -> Result<CanonicalEntriesResponse, EntryReadFacadeError> {
     let device = read_authority::lock_read_device_authority_once(transaction, attempt)
         .await

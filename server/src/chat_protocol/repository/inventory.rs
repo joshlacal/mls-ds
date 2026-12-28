@@ -5386,7 +5386,7 @@ pub(crate) async fn create_inventory_snapshot_and_first_page(
     sealer: &CursorSealer,
     random: &mut (dyn SecureRandom + Send),
 ) -> Result<CanonicalInventoryResponse, InventoryRepositoryError> {
-    let schema_tables = crate::db::chat_schema_table_presence(pool)
+    let schema_tables = catbird_server::db::chat_schema_table_presence(pool)
         .await
         .map_err(InventoryRepositoryError::Database)?;
     let attempts = admission

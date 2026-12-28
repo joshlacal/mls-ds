@@ -1179,7 +1179,7 @@ pub(crate) async fn authorize_unsigned_request(
 pub(crate) async fn authorize_unsigned_request_with_read_proof(
     pool: &PgPool,
     pre_replay: PreReplayCryptographicVerification,
-    read_proof: Option<&crate::chat_protocol::read_auth::ParsedChatReadProof>,
+    read_proof: Option<&crate::chat_protocol::read_authority::ParsedChatReadProof>,
 ) -> Result<(VerifiedChatDeviceRequest, bool), AuthRepositoryError> {
     let unsupported_shape = endpoint_accepts_signed_mutation(pre_replay.endpoint().as_str())
         || pre_replay.enrollment_body().is_some();

@@ -12,10 +12,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    chat_protocol::{
-        error::{ChatEndpoint, ChatProtocolErrorCode},
-        transcript::verify_ed25519_strict,
-    },
+    chat_protocol::error::{ChatEndpoint, ChatProtocolErrorCode},
     handlers::chat::ChatFailure,
     storage::DbPool,
 };
@@ -62,27 +59,7 @@ pub(crate) fn has_any_read_auth_header(headers: &HeaderMap) -> bool {
     headers.contains_key(CHAT_READ_HEADER) || headers.contains_key(CHAT_READ_SIG_HEADER)
 }
 
-/// Purely parsed and claim-validated `catbird-chat-read` proof ready to be
-/// verified against the device's active Ed25519 signing key during admission
-/// without a separate database round-trip.
-pub(crate) struct ParsedChatReadProof {
-    pub(crate) device_uuid: Uuid,
-    transcript: Vec<u8>,
-    signature: [u8; 64],
-}
-
-impl ParsedChatReadProof {
-    pub(crate) fn verify_with_signing_key(
-        &self,
-        signing_public_key: &[u8],
-    ) -> Result<(), ChatProtocolErrorCode> {
-        if signing_public_key.len() != 32 {
-            return Err(ChatProtocolErrorCode::NotAuthorized);
-        }
-        verify_ed25519_strict(signing_public_key, &self.transcript, &self.signature)
-            .map_err(|_| ChatProtocolErrorCode::NotAuthorized)
-    }
-}
+pub(crate) use super::read_authority::ParsedChatReadProof;
 
 pub(crate) fn parse_and_validate_chat_read_headers(
     endpoint: ChatEndpoint,
@@ -155,11 +132,7 @@ pub(crate) fn parse_and_validate_chat_read_headers(
     transcript.extend_from_slice(CHAT_READ_DOMAIN);
     transcript.extend_from_slice(&claim_bytes);
 
-    Ok(ParsedChatReadProof {
-        device_uuid,
-        transcript,
-        signature,
-    })
+    Ok(ParsedChatReadProof::new(device_uuid, transcript, signature))
 }
 
 pub(crate) async fn verify_chat_read_headers(
