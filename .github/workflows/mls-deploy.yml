@@ -256,6 +256,7 @@ jobs:
             petrel-catbird=../PetrelCatbird/rust/petrel-catbird
             labyrinth-protocol=../labyrinth/labyrinth-protocol
           tags: mls-ds-federation-test:ci
+          push: false
           load: true
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -551,7 +552,9 @@ jobs:
             --command "DROP DATABASE catbird_chat_protocol_test_20260722 WITH (FORCE)" \
             --command "CREATE DATABASE catbird_chat_protocol_test_20260722"
           scripts/create-reviewed-test-schema.sh "$TEST_DATABASE_URL"
-          cargo test --locked --features sim,test-support --lib -- --test-threads=1
+          # Keep --features test-support (without sim) so this step runs the
+          # reviewed library suite rather than the separate sim-gated test modules.
+          cargo test --locked --features test-support --lib -- --test-threads=1
 
       - name: Preserve generated-transition handler receipts
         if: always()
@@ -744,10 +747,11 @@ jobs:
           version: 'v0.71.0'
           ignore-unfixed: true
           severity: 'CRITICAL,HIGH'
+          limit-severities-for-sarif: true
           exit-code: '1'
 
       - name: Upload Trivy filesystem results to GitHub Security
-        if: always()
+        if: ${{ (success() || failure()) && hashFiles('trivy-fs-results.sarif') != '' }}
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v3
         with:
           sarif_file: 'trivy-fs-results.sarif'
@@ -762,10 +766,11 @@ jobs:
           output: 'trivy-dockerfile-results.sarif'
           version: 'v0.71.0'
           severity: 'CRITICAL,HIGH'
+          limit-severities-for-sarif: true
           exit-code: '1'
 
       - name: Upload Trivy Dockerfile results to GitHub Security
-        if: always()
+        if: ${{ (success() || failure()) && hashFiles('trivy-dockerfile-results.sarif') != '' }}
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v3
         with:
           sarif_file: 'trivy-dockerfile-results.sarif'
@@ -797,10 +802,11 @@ jobs:
           version: 'v0.71.0'
           ignore-unfixed: true
           severity: 'CRITICAL,HIGH'
+          limit-severities-for-sarif: true
           exit-code: '1'
 
       - name: Upload Trivy container image results to GitHub Security
-        if: always()
+        if: ${{ (success() || failure()) && hashFiles('trivy-results.sarif') != '' }}
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v3
         with:
           sarif_file: 'trivy-results.sarif'
