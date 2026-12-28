@@ -594,6 +594,14 @@ class SiblingBuildInputTests(unittest.TestCase):
         requested = set(shlex.split(match.group(1)))
         self.assertEqual(requested, set(self.pins.keys()))
 
+    def test_sibling_repin_workflow_is_read_only(self):
+        repin_wf = (REPO / ".github" / "workflows" / "sibling-repin.yml").read_text(encoding="utf-8")
+        self.assertIn("contents: read", repin_wf)
+        self.assertNotIn("contents: write", repin_wf)
+        self.assertNotIn("pull-requests: write", repin_wf)
+        self.assertNotIn("push --force", repin_wf)
+        self.assertNotIn("gh pr create", repin_wf)
+
 
 class DestructiveRouteTests(unittest.TestCase):
     def test_no_script_runs_destructive_sql_through_doppler(self):

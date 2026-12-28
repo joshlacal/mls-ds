@@ -3,8 +3,8 @@ name: Sibling heads
 # mls-deploy.yml builds this repository against the sibling commits pinned in
 # .github/sibling-pins.json, so it cannot see a sibling's `main` moving away
 # from this code. This workflow builds and tests the same tree against each
-# sibling's current `main` on pull requests (scheduled daily repins live in
-# sibling-repin.yml).
+# sibling's current `main` on pull requests (scheduled daily drift validation
+# lives in sibling-repin.yml).
 #
 # It is not a merge gate. A failure here means the tree no longer fits what the
 # siblings look like today, and the next repin will hit it.
