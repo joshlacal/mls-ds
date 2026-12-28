@@ -299,11 +299,10 @@ async fn proxy_remote_invite_preview(
     };
     enforce_direct_call_peer_policy(pool, sequencer_did)
         .await
-        .map_err(|error| {
+        .map_err(|_| {
             tracing::warn!(
                 endpoint = ENDPOINT.nsid(),
                 sequencer_did = %crate::crypto::redact_for_log(sequencer_did),
-                ?error,
                 "invite preview proxy denied by federation peer policy"
             );
             ChatFailure::protocol(ENDPOINT, ChatProtocolErrorCode::FederationRelayUnavailable)
