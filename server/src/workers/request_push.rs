@@ -1691,13 +1691,20 @@ mod tests {
             let gateway =
                 gateway_with_first_wave_barrier(&[], Some((WAKE_CONCURRENCY, barrier.clone())))
                     .await;
-            let fixture = pending(&pool).await;
+            let mut fixture = pending(&pool).await;
             register(&pool, &fixture, &gateway.url, true).await;
             let runtime = wake_runtime();
             let (client, authority) = test_parts(&runtime).unwrap();
             let total = WAKE_CONCURRENCY + 1;
             let mut deliveries = Vec::with_capacity(total);
-            for _ in 0..total {
+            for index in 0..total {
+                // Give each queued transport wake a distinct sender DID so
+                // concurrent first-wave eligibility checks do not race on the
+                // same relationship projection scope.
+                fixture.actor_did = format!(
+                    "did:web:alice-{index}-{}.request-push.catbird.blue",
+                    Uuid::new_v4().simple()
+                );
                 let delivery = deliver_to_transport_home(
                     &pool,
                     &fixture,
