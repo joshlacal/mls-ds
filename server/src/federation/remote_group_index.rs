@@ -188,6 +188,7 @@ fn actor_signed_control_entry_bytes(
     })
 }
 
+#[allow(clippy::result_large_err)]
 pub(super) async fn verify_membership_evidence(
     state: &GroupRelayState,
     req: &DeliverGroupEntryRequest,
@@ -329,6 +330,7 @@ pub(super) async fn verify_membership_evidence(
 
 /// The actor key that was current at `generation`: retained here, or vouched
 /// for by the actor's home when this DS never staged that device.
+#[allow(clippy::result_large_err)]
 async fn actor_signing_key(
     state: &GroupRelayState,
     actor: &str,
@@ -571,12 +573,23 @@ async fn relayed_conversations(
             return Vec::new();
         }
     };
+    use futures::stream::{self, StreamExt};
+
+    let to_fetch: Vec<Uuid> = groups
+        .into_iter()
+        .filter(|conversation_id| !listed.contains(&conversation_id.to_string().as_str()))
+        .collect();
+    let concurrency = crate::federation::fanout_concurrency();
     let mut items = Vec::new();
-    for conversation_id in groups {
-        if listed.contains(&conversation_id.to_string().as_str()) {
-            continue;
-        }
-        match membership::try_relay_group_state(pool, user_did, device_id, conversation_id).await {
+    let mut relays = stream::iter(to_fetch)
+        .map(|conversation_id| async move {
+            let outcome =
+                membership::try_relay_group_state(pool, user_did, device_id, conversation_id).await;
+            (conversation_id, outcome)
+        })
+        .buffered(concurrency);
+    while let Some((conversation_id, outcome)) = relays.next().await {
+        match outcome {
             Ok(Some(bytes)) => match serde_json::from_slice::<Value>(&bytes) {
                 Ok(mut body) if body.get("state").is_some() => items.push(json!({
                     "$type": CONVERSATION_INVENTORY_STATE,

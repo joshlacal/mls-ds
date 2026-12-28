@@ -42,20 +42,24 @@ async fn handle_inner(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response, ChatFailure> {
-    let admission =
-        context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?;
-    let completed_preflight =
-        crate::chat_protocol::repository::auth::preflight_completed_response(pool, &admission)
-            .await
-            .map_err(|e| context::auth_repository_failure(endpoint, e))?
-            .is_some();
+    let mut admission =
+        Some(context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?);
+    let completed_preflight = crate::chat_protocol::repository::auth::preflight_completed_response(
+        pool,
+        admission.as_ref().expect("initial admission"),
+    )
+    .await
+    .map_err(|e| context::auth_repository_failure(endpoint, e))?
+    .is_some();
     // The preflight is advisory only. A hit suppresses the expensive routing
     // lookup, but the canonical operation prelude still owns replay locking,
     // post-state proof, and response release inside the normal transaction.
-    let routing_intent = if completed_preflight {
-        None
+    let (creation_principals, routing_intent) = if completed_preflight {
+        (None, None)
     } else {
         let principals = admission
+            .as_ref()
+            .expect("initial admission")
             .creation_participant_dids()
             .map_err(|e| context::auth_repository_failure(endpoint, e))?;
         let routes =
@@ -78,52 +82,146 @@ async fn handle_inner(
                 tracing::warn!(?err, "createConversation remote participant staging failed");
                 context::remote_member_failure(endpoint, &err)
             })?;
-        Some(
-            crate::chat_protocol::federation_routing::ConversationRoutingIntent::local_creation(
-                routes,
+        (
+            Some(principals),
+            Some(
+                crate::chat_protocol::federation_routing::ConversationRoutingIntent::local_creation(
+                    routes,
+                ),
             ),
         )
     };
 
-    let mut transaction = pool
-        .begin()
-        .await
-        .map_err(|_| ChatFailure::storage(endpoint))?;
-    let prepared = crate::chat_protocol::repository::prelude::prepare_signed_operation(
-        &mut transaction,
-        admission,
-    )
-    .await
-    .map_err(|e| context::operation_prelude_failure(endpoint, e))?;
-    let outcome = creation::execute_prepared_creation(
-        &mut transaction,
-        prepared,
-        runtime.relationship_authority().as_ref(),
-        runtime.i13_receipt_signer(),
-        routing_intent,
-    )
-    .await
-    .map_err(|e| creation_failure(endpoint, e))?;
-    let response = context::canonical_json_response(
-        endpoint,
-        outcome.status(),
-        outcome.response_bytes().to_vec(),
-    )?;
-    let value = serde_json::from_slice(outcome.response_bytes())
-        .map_err(|_| ChatFailure::invariant(endpoint))?;
-    let fanout =
-        crate::federation::group_fanout::prepare_group_entry_fanout(&mut transaction, &value)
+    let creation_operation = admission
+        .as_ref()
+        .expect("initial admission")
+        .creation_conversation_kind()
+        .ok()
+        .map(creation_admission_operation);
+
+    for attempt in 0..2 {
+        let current_admission = if attempt == 0 {
+            admission
+                .as_ref()
+                .expect("initial admission")
+                .clone_for_rolled_back_retry()
+        } else {
+            admission
+                .take()
+                .expect("rolled-back retry preserves initial admission")
+        };
+        // A concurrent completion or existing direct pair takes precedence.
+        // Only fresh admission consumes this result after the locked lookup.
+        let scope = creation_principals
+            .as_ref()
+            .zip(creation_operation)
+            .and_then(|(principals, operation)| {
+                build_creation_admission_scope(current_admission.subject(), principals, operation)
+            });
+        let relationship_prefetch = if let Some(scope) = scope {
+            crate::chat_protocol::repository::relationship::prefetch_relationship_projection(
+                pool,
+                crate::chat_protocol::relationship_policy::ProjectionOperationScope::Creation,
+                scope,
+                runtime.relationship_authority().as_ref(),
+            )
+            .await
+        } else {
+            Ok(())
+        };
+
+        let mut transaction = pool
+            .begin()
             .await
             .map_err(|_| ChatFailure::storage(endpoint))?;
-    transaction
-        .commit()
+        let prepared = crate::chat_protocol::repository::prelude::prepare_signed_operation(
+            &mut transaction,
+            current_admission,
+        )
         .await
-        .map_err(|_| ChatFailure::storage(endpoint))?;
-    // Committed with its queued fan-out; the queue retries a failed send.
-    if let Some(fanout) = fanout {
-        let _ = fanout.deliver(pool, None).await;
+        .map_err(|e| context::operation_prelude_failure(endpoint, e))?;
+        let outcome = match creation::execute_prepared_creation(
+            &mut transaction,
+            prepared,
+            runtime.relationship_authority().as_ref(),
+            runtime.i13_receipt_signer(),
+            routing_intent.clone(),
+            relationship_prefetch,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(CreationFacadeError::Relationship(
+                RelationshipRepositoryError::StaleOrMissingProjection,
+            )) if attempt == 0 => {
+                drop(transaction);
+                continue;
+            }
+            Err(e) => return Err(creation_failure(endpoint, e)),
+        };
+        let response = context::canonical_json_response(
+            endpoint,
+            outcome.status(),
+            outcome.response_bytes().to_vec(),
+        )?;
+        let value = serde_json::from_slice(outcome.response_bytes())
+            .map_err(|_| ChatFailure::invariant(endpoint))?;
+        let fanout =
+            crate::federation::group_fanout::prepare_group_entry_fanout(&mut transaction, &value)
+                .await
+                .map_err(|_| ChatFailure::storage(endpoint))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|_| ChatFailure::storage(endpoint))?;
+        // Committed with its queued fan-out; the queue retries a failed send.
+        if let Some(fanout) = fanout {
+            let _ = fanout.deliver(pool, None).await;
+        }
+        return Ok(response);
     }
-    Ok(response)
+
+    Err(ChatFailure::unavailable(endpoint))
+}
+
+fn creation_admission_operation(
+    conversation_kind: &str,
+) -> crate::chat_protocol::relationship_policy::AdmissionOperation {
+    if conversation_kind == "direct" {
+        crate::chat_protocol::relationship_policy::AdmissionOperation::Direct
+    } else {
+        crate::chat_protocol::relationship_policy::AdmissionOperation::Group
+    }
+}
+
+fn build_creation_admission_scope(
+    inviter: &str,
+    principals: &[String],
+    operation: crate::chat_protocol::relationship_policy::AdmissionOperation,
+) -> Option<crate::chat_protocol::relationship_policy::ProjectionScope> {
+    let mut pending_recipients: Vec<String> = principals
+        .iter()
+        .filter(|did| did.as_str() != inviter)
+        .cloned()
+        .collect();
+    pending_recipients.sort();
+    pending_recipients.dedup();
+    if pending_recipients.is_empty() {
+        return None;
+    }
+    let mut roster = principals.to_vec();
+    roster.sort();
+    roster.dedup();
+    Some(
+        crate::chat_protocol::relationship_policy::ProjectionScope::Admission(
+            crate::chat_protocol::relationship_policy::AdmissionRequest {
+                inviter: inviter.to_owned(),
+                roster,
+                pending_recipients,
+                operation,
+            },
+        ),
+    )
 }
 
 fn creation_failure(endpoint: ChatEndpoint, error: CreationFacadeError) -> ChatFailure {
@@ -159,8 +257,9 @@ fn creation_failure(endpoint: ChatEndpoint, error: CreationFacadeError) -> ChatF
         },
         E::Relationship(error) => match error {
             R::Database(_) => ChatFailure::storage(endpoint),
+            R::Blocked => ChatFailure::protocol(endpoint, C::BlockedRelationship),
             // A relationship source that could not answer now decided nothing.
-            R::Unavailable => ChatFailure::unavailable(endpoint),
+            R::Unavailable | R::StaleOrMissingProjection => ChatFailure::unavailable(endpoint),
             R::InvalidAuthorityConfiguration(_) => {
                 ChatFailure::protocol(endpoint, C::RelationshipPolicyUnavailable)
             }
@@ -270,5 +369,161 @@ mod tests {
             (503, false, Some("RelationshipPolicyUnavailable"))
         );
         assert_eq!(wire(R::InvalidProjection), (500, false, None));
+    }
+
+    #[test]
+    fn creation_admission_operation_maps_direct_and_group_and_sorts_pending_recipients() {
+        use crate::chat_protocol::relationship_policy::{
+            AdmissionOperation, AdmissionRequest, ProjectionScope,
+        };
+
+        assert_eq!(
+            creation_admission_operation("direct"),
+            AdmissionOperation::Direct
+        );
+        assert_eq!(
+            creation_admission_operation("group"),
+            AdmissionOperation::Group
+        );
+
+        let inviter = "did:plc:alicefixtureaaaaaaaaaaaa";
+        // Unsorted participant list with duplicates must canonicalize both
+        // `roster` and `pending_recipients` identically to `seal_creation_fallback_scope`.
+        let principals = vec![
+            "did:plc:charliefxtureaaaaaaaaaaa".to_string(),
+            inviter.to_string(),
+            "did:plc:bobfixtureaaaaaaaaaaaaaa".to_string(),
+            "did:plc:charliefxtureaaaaaaaaaaa".to_string(),
+        ];
+        let scope = build_creation_admission_scope(inviter, &principals, AdmissionOperation::Group)
+            .expect("non-empty pending recipients produce an admission scope");
+        assert_eq!(
+            scope,
+            ProjectionScope::Admission(AdmissionRequest {
+                inviter: inviter.to_string(),
+                roster: vec![
+                    "did:plc:alicefixtureaaaaaaaaaaaa".to_string(),
+                    "did:plc:bobfixtureaaaaaaaaaaaaaa".to_string(),
+                    "did:plc:charliefxtureaaaaaaaaaaa".to_string(),
+                ],
+                pending_recipients: vec![
+                    "did:plc:bobfixtureaaaaaaaaaaaaaa".to_string(),
+                    "did:plc:charliefxtureaaaaaaaaaaa".to_string(),
+                ],
+                operation: AdmissionOperation::Group,
+            })
+        );
+    }
+
+    #[test]
+    fn direct_conversation_creation_canonical_mutation_selects_direct_admission_operation() {
+        use crate::chat_protocol::relationship_policy::AdmissionOperation;
+        use crate::chat_protocol::transcript::decode_canonical_signed_mutation;
+        use base64::Engine as _;
+        use sha2::{Digest as _, Sha256};
+
+        let make_creation_wrapper = |conversation_kind: &str| {
+            let b64_32 = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
+            let b64_hash =
+                base64::engine::general_purpose::STANDARD.encode(Sha256::digest([0x42u8; 32]));
+            let cid = "11111111-1111-4111-9111-111111111111";
+            let tid = "22222222-2222-4222-9222-222222222222";
+            let did_a = "did:plc:alicefixtureaaaaaaaaaaaa";
+            let did_b = "did:plc:bobfixtureaaaaaaaaaaaaaa";
+            let dev_a = "70707070-7070-4070-b070-707070707070";
+            let key_id = "KQLZhgER2qO_IONmgFTzed9UBVZAelmChZDKQ-_gagQ";
+            json!({
+                "body": {
+                    "$type": "blue.catbird.chat.defs#creationBody",
+                    "signatureDomain": "CATBIRD-CHAT-CREATE\u{0000}",
+                    "conversationId": cid,
+                    "transitionId": tid,
+                    "conversationKind": conversation_kind,
+                    "absence": true,
+                    "actorDid": did_a,
+                    "actorDeviceId": dev_a,
+                    "authGeneration": 1,
+                    "idempotencyKey": "33333333-3333-4333-9333-333333333333",
+                    "keyId": key_id,
+                    "signedAt": "2026-07-22T14:05:09.123Z",
+                    "manifest": {
+                        "actorLeaf": {
+                            "userDid": did_a,
+                            "deviceId": dev_a,
+                            "leafOrigin": "genesis"
+                        },
+                        "participants": [
+                            { "userDid": did_a, "status": "active", "role": "admin" },
+                            { "userDid": did_b, "status": "active", "role": "admin" }
+                        ]
+                    },
+                    "genesisGroupInfo": {
+                        "framing": "mlsMessage",
+                        "contentType": "groupInfo",
+                        "bytes": b64_32,
+                        "sha256": b64_hash
+                    },
+                    "next": {
+                        "conversationId": cid,
+                        "generation": 0,
+                        "stateVersion": 0,
+                        "groupId": b64_32,
+                        "epoch": 0,
+                        "groupContextHash": b64_32,
+                        "confirmationTag": b64_32,
+                        "lifecycle": "active"
+                    },
+                    "metadataSnapshot": {
+                        "coordinate": {
+                            "conversationId": base64::engine::general_purpose::STANDARD.encode(uuid::Uuid::parse_str(cid).unwrap().as_bytes()),
+                            "generation": 0,
+                            "groupId": b64_32,
+                            "epoch": 0,
+                            "groupContextHash": b64_32,
+                            "confirmationTag": b64_32
+                        },
+                        "originTransitionId": tid,
+                        "metadataVersion": 1,
+                        "nonce": base64::engine::general_purpose::STANDARD.encode([0x73u8; 12]),
+                        "ciphertext": b64_32,
+                        "ciphertextSha256": b64_hash,
+                        "ciphertextSize": 32,
+                        "authorProof": {
+                            "authorDid": did_a,
+                            "authorDeviceId": dev_a,
+                            "authorKeyId": key_id,
+                            "signaturePublicKey": b64_32,
+                            "authGenerationAtOrigin": 1,
+                            "originTransitionId": tid,
+                            "originSeq": 1,
+                            "roleAtOrigin": "admin",
+                            "deviceStatusAtOrigin": "active"
+                        }
+                    }
+                },
+                "signature": base64::engine::general_purpose::STANDARD.encode([0u8; 64])
+            })
+        };
+
+        let direct_bytes = serde_json::to_vec(&make_creation_wrapper("direct")).unwrap();
+        let direct_canonical = decode_canonical_signed_mutation(&direct_bytes).unwrap();
+        assert_eq!(
+            direct_canonical.creation_conversation_kind().unwrap(),
+            "direct"
+        );
+        assert_eq!(
+            creation_admission_operation(direct_canonical.creation_conversation_kind().unwrap()),
+            AdmissionOperation::Direct
+        );
+        let cloned = direct_canonical.clone_for_rolled_back_retry();
+        assert_eq!(cloned.creation_conversation_kind().unwrap(), "direct");
+        assert_eq!(cloned.request_digest(), direct_canonical.request_digest());
+
+        let group_bytes = serde_json::to_vec(&make_creation_wrapper("group")).unwrap();
+        let group_canonical = decode_canonical_signed_mutation(&group_bytes).unwrap();
+        assert_eq!(
+            creation_admission_operation(group_canonical.creation_conversation_kind().unwrap()),
+            AdmissionOperation::Group
+        );
     }
 }

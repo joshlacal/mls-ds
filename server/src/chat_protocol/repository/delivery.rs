@@ -651,11 +651,7 @@ pub(crate) async fn compare_exact_application_entry(
         _ => false,
     };
 
-    if status != "accepted" || accepted_entry_seq != Some(seq_i64) || !send_payload_matches {
-        return Ok(false);
-    }
-
-    Ok(true)
+    Ok(status == "accepted" && accepted_entry_seq == Some(seq_i64) && send_payload_matches)
 }
 
 // ===========================================================================
@@ -1028,6 +1024,70 @@ pub(crate) async fn enqueue_outbox(
     .await?;
     Ok(())
 }
+/// Lock a canonically ordered, deduplicated audience and return the devices
+/// that still exist. Callers decide whether missing devices are permissible.
+///
+/// At READ COMMITTED a statement keeps its original snapshot while waiting
+/// for a row lock. Read the device-global chain tails in a second statement
+/// so a concurrent writer's committed event is visible after the wait.
+pub(super) async fn lock_event_recipients(
+    transaction: &mut Transaction<'_, Postgres>,
+    audience: &[(String, Uuid)],
+    entitlement_kind: EventEntitlementKind,
+) -> Result<Vec<EventRecipient>, sqlx::Error> {
+    let (dids, ids): (Vec<_>, Vec<_>) =
+        audience.iter().map(|(did, id)| (did.as_str(), *id)).unzip();
+    let locked: Vec<(String, Uuid)> = sqlx::query_as(
+        r#"
+        SELECT d.user_did, d.device_id
+          FROM unnest($1::text[], $2::uuid[]) WITH ORDINALITY AS u(user_did, device_id, ord)
+          JOIN chat.devices d ON d.user_did = u.user_did AND d.device_id = u.device_id
+         ORDER BY u.ord
+           FOR UPDATE OF d
+        "#,
+    )
+    .bind(&dids)
+    .bind(&ids)
+    .fetch_all(&mut **transaction)
+    .await?;
+    if locked.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Bind only locked identities. A new device appearing between the two
+    // statements must not join this event's audience.
+    let (locked_dids, locked_ids): (Vec<_>, Vec<_>) =
+        locked.iter().map(|(did, id)| (did.as_str(), *id)).unzip();
+    let predecessors: Vec<Option<i64>> = sqlx::query_scalar(
+        r#"
+        SELECT (SELECT max(er.event_position)
+                  FROM chat.event_recipients er
+                 WHERE er.user_did = u.user_did AND er.device_id = u.device_id)
+          FROM unnest($1::text[], $2::uuid[]) WITH ORDINALITY AS u(user_did, device_id, ord)
+         ORDER BY u.ord
+        "#,
+    )
+    .bind(&locked_dids)
+    .bind(&locked_ids)
+    .fetch_all(&mut **transaction)
+    .await?;
+    if predecessors.len() != locked.len() {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    Ok(locked
+        .into_iter()
+        .zip(predecessors)
+        .map(
+            |((user_did, device_id), audience_predecessor_position)| EventRecipient {
+                user_did,
+                device_id,
+                entitlement_kind,
+                audience_predecessor_position,
+            },
+        )
+        .collect())
+}
+
 /// Append the durable `messageAvailable` event for one accepted application
 /// entry. Its frozen audience is exactly the leaf application intervals that
 /// span `seq`; device-row locks serialize each device-global predecessor chain.
@@ -1072,56 +1132,11 @@ pub(crate) async fn append_message_available_event(
         return Err(DeliveryRepositoryError::NonCanonicalRecipients);
     }
 
-    let audience_len = audience.len();
-    let mut audience_dids = Vec::with_capacity(audience_len);
-    let mut audience_devices = Vec::with_capacity(audience_len);
-    for (user_did, device_id) in &audience {
-        audience_dids.push(user_did.as_str());
-        audience_devices.push(*device_id);
-    }
-
-    // Lock all recipient devices in canonical `(user_did, device_id)` order and
-    // read each device's predecessor event position in one batched roundtrip.
-    let locked_rows: Vec<(String, Uuid, Option<i64>)> = sqlx::query_as(
-        r#"
-        WITH input AS (
-            SELECT u.ord, u.user_did, u.device_id
-              FROM unnest($1::text[], $2::uuid[]) WITH ORDINALITY AS u(user_did, device_id, ord)
-        ),
-        locked_devices AS (
-            SELECT i.ord, d.user_did, d.device_id
-              FROM input i
-              JOIN chat.devices d
-                ON d.user_did = i.user_did AND d.device_id = i.device_id
-             ORDER BY i.ord
-               FOR UPDATE OF d
-        )
-        SELECT ld.user_did,
-               ld.device_id,
-               (SELECT max(er.event_position)
-                  FROM chat.event_recipients er
-                 WHERE er.user_did = ld.user_did AND er.device_id = ld.device_id) AS predecessor
-          FROM locked_devices ld
-         ORDER BY ld.ord
-        "#,
-    )
-    .bind(&audience_dids)
-    .bind(&audience_devices)
-    .fetch_all(&mut **transaction)
-    .await?;
-    if locked_rows.len() != audience_len {
+    let recipients =
+        lock_event_recipients(transaction, &audience, EventEntitlementKind::Leaf).await?;
+    if recipients.len() != audience.len() {
         return Err(sqlx::Error::RowNotFound.into());
     }
-
-    let recipients: Vec<EventRecipient> = locked_rows
-        .into_iter()
-        .map(|(user_did, device_id, predecessor)| EventRecipient {
-            user_did,
-            device_id,
-            entitlement_kind: EventEntitlementKind::Leaf,
-            audience_predecessor_position: predecessor,
-        })
-        .collect();
 
     let payload_bytes = format!(
         r#"{{"$type":"blue.catbird.chat.defs#messageAvailableEvent","conversationId":"{}","seq":{seq}}}"#,

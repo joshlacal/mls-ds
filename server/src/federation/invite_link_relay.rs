@@ -486,6 +486,7 @@ pub(crate) async fn deliver_join_request_event_to_remote_home(
     }
 }
 
+#[allow(clippy::result_large_err)]
 async fn verify_caller_is_actor_home(
     state: &GroupRelayState,
     caller_ds: &str,
@@ -959,6 +960,7 @@ fn join_request_delivery_not_found() -> Response {
     )
 }
 
+#[allow(clippy::result_large_err)]
 async fn accept_remote_admin_join_request_event(
     tx: &mut Transaction<'_, Postgres>,
     caller_ds: &str,
@@ -1018,6 +1020,7 @@ async fn accept_remote_admin_join_request_event(
     Ok(insert.rows_affected() == 1)
 }
 
+#[allow(clippy::result_large_err)]
 async fn apply_remote_join_request_event(
     tx: &mut Transaction<'_, Postgres>,
     caller_ds: &str,

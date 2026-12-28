@@ -57,6 +57,31 @@ pub struct PreReplayCryptographicVerification {
 }
 
 impl PreReplayCryptographicVerification {
+    /// Replicate pre-replay verification evidence solely when retrying a
+    /// `SignedOperationAdmission` after a rolled-back transaction (for example,
+    /// on `StaleOrMissingProjection`), avoiding double replay-nonce consumption.
+    /// `PreReplayCryptographicVerification` intentionally remains `!Clone`.
+    pub(crate) fn clone_for_rolled_back_retry(&self) -> Self {
+        let PreReplayAuthenticationEvidence::StandardService(e) = &self.evidence;
+        let evidence = PreReplayAuthenticationEvidence::StandardService(StandardServiceEvidence {
+            principal: e.principal.clone(),
+            subject: e.subject.clone(),
+            device_id: e.device_id.clone(),
+            endpoint: e.endpoint.clone(),
+            method: e.method.clone(),
+            trusted_instant: e.trusted_instant.clone(),
+            enrollment_body: e
+                .enrollment_body
+                .as_ref()
+                .map(VerifiedEnrollmentBody::clone_for_rolled_back_retry),
+            token_iat: e.token_iat,
+            token_exp: e.token_exp,
+            token_sha256: e.token_sha256,
+            jti_sha256: e.jti_sha256,
+        });
+        Self { evidence }
+    }
+
     pub const fn is_standard_service_auth(&self) -> bool {
         matches!(
             self.evidence,

@@ -21,7 +21,7 @@ use p256::ecdsa::{Signature as P256Signature, SigningKey as P256Key};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use tower_util::ServiceExt;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 use catbird_server::federation::group_relay::{group_relay_router, GroupRelayState};
@@ -749,7 +749,8 @@ impl Device {
             URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap()),
             URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
         );
-        let sig: P256Signature = self.jwt_key.sign(input.as_bytes());
+        let sig: P256Signature =
+            p256::ecdsa::signature::Signer::sign(&self.jwt_key, input.as_bytes());
         format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
     }
 

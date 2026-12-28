@@ -739,17 +739,17 @@ pub async fn boot_two_node_cluster_with(config: HarnessConfig) -> Result<TwoNode
         "Booting two-node federation cluster via docker-compose..."
     );
 
-    // 1. Run docker compose up -d
+    // 1. Run docker compose up -d (skip building when using a pre-built CI image)
+    let prebuilt_image = std::env::var("FEDERATION_TEST_IMAGE")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    let up_args = compose_up_args(
+        &config.project_name,
+        config.compose_file.to_str().unwrap(),
+        prebuilt_image.is_some(),
+    );
     let up_status = Command::new("docker")
-        .args([
-            "compose",
-            "-p",
-            &config.project_name,
-            "-f",
-            config.compose_file.to_str().unwrap(),
-            "up",
-            "-d",
-        ])
+        .args(&up_args)
         .current_dir(repo_root)
         .status()
         .context("run docker compose up -d")?;
@@ -874,4 +874,75 @@ pub async fn boot_two_node_cluster_with(config: HarnessConfig) -> Result<TwoNode
         "Timed out waiting for two-node federation cluster readiness after {:?}",
         config.boot_timeout
     );
+}
+
+fn compose_up_args<'a>(
+    project_name: &'a str,
+    compose_file: &'a str,
+    use_prebuilt_image: bool,
+) -> Vec<&'a str> {
+    let mut args = vec![
+        "compose",
+        "-p",
+        project_name,
+        "-f",
+        compose_file,
+        "up",
+        "-d",
+    ];
+    if use_prebuilt_image {
+        args.push("--no-build");
+    } else {
+        args.push("--build");
+    }
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compose_up_args;
+
+    #[test]
+    fn compose_up_args_passes_no_build_when_prebuilt_image_is_set() {
+        let args = compose_up_args(
+            "mls-fed-test",
+            "e2e-tests/docker-compose.federation.yml",
+            true,
+        );
+        assert_eq!(
+            args,
+            vec![
+                "compose",
+                "-p",
+                "mls-fed-test",
+                "-f",
+                "e2e-tests/docker-compose.federation.yml",
+                "up",
+                "-d",
+                "--no-build",
+            ]
+        );
+    }
+
+    #[test]
+    fn compose_up_args_passes_build_when_prebuilt_image_is_unset() {
+        let args = compose_up_args(
+            "mls-fed-test",
+            "e2e-tests/docker-compose.federation.yml",
+            false,
+        );
+        assert_eq!(
+            args,
+            vec![
+                "compose",
+                "-p",
+                "mls-fed-test",
+                "-f",
+                "e2e-tests/docker-compose.federation.yml",
+                "up",
+                "-d",
+                "--build",
+            ]
+        );
+    }
 }

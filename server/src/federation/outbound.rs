@@ -102,9 +102,7 @@ impl OutboundClient {
             if let (Ok(port), Ok(ca_pem)) = (port_str.parse::<u16>(), std::fs::read(&ca_path)) {
                 if let Ok(cert) = reqwest::Certificate::from_pem(&ca_pem) {
                     let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-                    builder = builder
-                        .tls_built_in_root_certs(false)
-                        .add_root_certificate(cert);
+                    builder = builder.tls_certs_only([cert]);
                     for host in hosts.split(',').map(str::trim).filter(|h| !h.is_empty()) {
                         builder = builder.resolve(host, loopback);
                     }
@@ -186,7 +184,7 @@ impl OutboundClient {
         debug!(method, host = %destination.host, "Outbound pinned DS call");
         let deadline = self.deadline(method)?;
 
-        let client = self.build_pinned_client(destination)?;
+        let client = self.get_pinned_client(destination).await?;
         let send = client
             .post(&url)
             .header("Authorization", format!("Bearer {auth_token}"))
@@ -214,7 +212,7 @@ impl OutboundClient {
         let url = format!("{}/xrpc/{}", endpoint, method);
         debug!(method, host = %destination.host, "Outbound pinned DS call (raw)");
         let deadline = self.deadline(method)?;
-        let client = self.build_pinned_client(destination)?;
+        let client = self.get_pinned_client(destination).await?;
         let send = client
             .post(&url)
             .header("Authorization", format!("Bearer {auth_token}"))
@@ -251,7 +249,7 @@ impl OutboundClient {
         debug!(method, host = %destination.host, "Outbound pinned DS query (raw json)");
         let deadline = self.deadline(method)?;
 
-        let client = self.build_pinned_client(destination)?;
+        let client = self.get_pinned_client(destination).await?;
         let send = client
             .get(&url)
             .header("Authorization", format!("Bearer {auth_token}"))
@@ -329,20 +327,21 @@ impl OutboundClient {
         decode_raw_json_response(resp, method, deadline, endpoint).await
     }
 
-    /// One pinned-client builder for both merged lines: production config is
-    /// main's (no proxy, no redirects, resolve_to_addrs); test-support builds
-    /// additionally honor installed HTTPS fixtures.
-    fn build_pinned_client(
+    /// Obtain a pooled pinned HTTP client for `destination` after enforcing the
+    /// federation gate: production config preserves `no_proxy()`, no redirects,
+    /// and `resolve_to_addrs`; test-support builds honor installed HTTPS fixtures.
+    async fn get_pinned_client(
         &self,
         destination: &ValidatedRemoteDestination,
     ) -> Result<Client, OutboundError> {
         ensure_federation_open()?;
-        super::resolver::build_pinned_client(
+        get_or_build_pinned_client(
             &destination.host,
             &destination.addrs,
             self.connect_timeout,
             self.request_timeout,
         )
+        .await
         .map_err(|e| OutboundError::RequestFailed {
             endpoint: destination.host.clone(),
             reason: format!("Failed to build pinned HTTP client: {e}"),
@@ -1309,7 +1308,7 @@ mod tests {
     async fn pinned_query_connects_only_to_validated_addresses() {
         crate::federation::open_federation_for_test();
         use axum::http::HeaderMap;
-        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+        use std::net::{Ipv4Addr, Ipv6Addr};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
@@ -1338,14 +1337,23 @@ mod tests {
             }),
         );
 
-        // Bind decoy to 127.0.0.1:<port>
-        let decoy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = decoy_listener.local_addr().unwrap().port();
-        let decoy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-
-        // Bind approved to [::1]:<same port>
-        let approved_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
-        let approved_listener = TcpListener::bind(approved_addr).await.unwrap();
+        // A free IPv4 port may already be occupied on IPv6. Keep both
+        // listeners on the same port and retry only that allocation race.
+        let mut retries = 16;
+        let (decoy_listener, approved_listener) = loop {
+            let decoy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let port = decoy.local_addr().unwrap().port();
+            match TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await {
+                Ok(approved) => break (decoy, approved),
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse && retries > 0 => {
+                    retries -= 1;
+                }
+                Err(err) => panic!("cannot bind approved listener on [::1]:{port}: {err}"),
+            }
+        };
+        let decoy_addr = decoy_listener.local_addr().unwrap();
+        let approved_addr = approved_listener.local_addr().unwrap();
+        let port = decoy_addr.port();
 
         tokio::spawn(async move {
             axum::serve(approved_listener, approved_router)
@@ -1369,8 +1377,10 @@ mod tests {
 
         let test_url = format!("http://peer.example:{port}/xrpc/{TEST_METHOD}");
 
-        // Hostile control client resolves peer.example to decoy_addr on the same port
+        // The control must reach the decoy directly even while the proxy
+        // regression tests change ALL_PROXY in this process.
         let hostile_dns_client = Client::builder()
+            .no_proxy()
             .resolve_to_addrs("peer.example", &[decoy_addr])
             .build()
             .unwrap();
@@ -1474,5 +1484,246 @@ mod tests {
                 if reason.contains("Redirect rejected") && reason.contains("302")
         ));
         assert_eq!(decoy_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_pinned_rpc_methods_and_push_reuse_cached_client() {
+        use super::super::resolver::pinned_client_pool_build_count;
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        use serde_json::json;
+        use tokio::net::TcpListener;
+
+        super::super::open_federation_for_test();
+        let router = Router::new()
+            .route(
+                "/xrpc/test.proc",
+                post(|| async { Json(json!({ "accepted": true })) }),
+            )
+            .route(
+                "/xrpc/test.procRaw",
+                post(|| async { Json(json!({ "ok": true })) }),
+            )
+            .route(
+                "/xrpc/test.query",
+                get(|| async { Json(json!({ "status": "ok" })) }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = OutboundClient::new(2, 5);
+        let suffix = uuid::Uuid::new_v4();
+
+        // 1. call_procedure_pinned reuses cached client on second call
+        let proc_dest = ValidatedRemoteDestination {
+            url: url::Url::parse(&format!("http://proc-{suffix}.example:{}/", addr.port()))
+                .unwrap(),
+            host: format!("proc-{suffix}.example"),
+            addrs: vec![addr],
+        };
+        let _ = client
+            .call_procedure_pinned(&proc_dest, "test.proc", "tok", &json!({}))
+            .await
+            .unwrap();
+        let after_first_proc = pinned_client_pool_build_count(&proc_dest.host);
+        assert_eq!(after_first_proc, 1);
+        let _ = client
+            .call_procedure_pinned(&proc_dest, "test.proc", "tok", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            pinned_client_pool_build_count(&proc_dest.host),
+            after_first_proc,
+            "second call_procedure_pinned must reuse cached client without rebuilding"
+        );
+
+        // 2. call_procedure_pinned_raw reuses cached client on second call
+        let raw_dest = ValidatedRemoteDestination {
+            url: url::Url::parse(&format!("http://raw-{suffix}.example:{}/", addr.port())).unwrap(),
+            host: format!("raw-{suffix}.example"),
+            addrs: vec![addr],
+        };
+        let (status1, _) = client
+            .call_procedure_pinned_raw(&raw_dest, "test.procRaw", "tok", &json!({}), 1024)
+            .await
+            .unwrap();
+        assert_eq!(status1, 200);
+        let after_first_raw = pinned_client_pool_build_count(&raw_dest.host);
+        assert_eq!(after_first_raw, 1);
+        let (status2, _) = client
+            .call_procedure_pinned_raw(&raw_dest, "test.procRaw", "tok", &json!({}), 1024)
+            .await
+            .unwrap();
+        assert_eq!(status2, 200);
+        assert_eq!(
+            pinned_client_pool_build_count(&raw_dest.host),
+            after_first_raw,
+            "second call_procedure_pinned_raw must reuse cached client without rebuilding"
+        );
+
+        // 3. call_query_json_pinned reuses cached client on second call
+        let query_dest = ValidatedRemoteDestination {
+            url: url::Url::parse(&format!("http://query-{suffix}.example:{}/", addr.port()))
+                .unwrap(),
+            host: format!("query-{suffix}.example"),
+            addrs: vec![addr],
+        };
+        let _ = client
+            .call_query_json_pinned(&query_dest, "test.query", "tok", &[])
+            .await
+            .unwrap();
+        let after_first_query = pinned_client_pool_build_count(&query_dest.host);
+        assert_eq!(after_first_query, 1);
+        let _ = client
+            .call_query_json_pinned(&query_dest, "test.query", "tok", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            pinned_client_pool_build_count(&query_dest.host),
+            after_first_query,
+            "second call_query_json_pinned must reuse cached client without rebuilding"
+        );
+
+        // 4. Pinned push gateway client parameters (5s connect, 10s request) reuse cached client
+        let push_host = format!("push-{suffix}.example");
+        let _ = super::super::resolver::get_or_build_pinned_client(
+            &push_host,
+            &[addr],
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        let after_first_push = pinned_client_pool_build_count(&push_host);
+        assert_eq!(after_first_push, 1);
+        let _ = super::super::resolver::get_or_build_pinned_client(
+            &push_host,
+            &[addr],
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            pinned_client_pool_build_count(&push_host),
+            after_first_push,
+            "second pinned push client lookup must reuse cached client without rebuilding"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_concurrent_fanout_completes_healthy_peers_without_waiting_for_stalled_peer() {
+        use axum::{routing::post, Json, Router};
+        use futures::stream::{self, StreamExt};
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        super::super::open_federation_for_test();
+
+        let arrived = Arc::new(Mutex::new(Vec::<(String, i64)>::new()));
+        let release_stalled = Arc::new(tokio::sync::Notify::new());
+        let arrived_cb = Arc::clone(&arrived);
+        let release_cb = Arc::clone(&release_stalled);
+        let router = Router::new().route(
+            "/xrpc/test.deliver",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let arrived = Arc::clone(&arrived_cb);
+                let release = Arc::clone(&release_cb);
+                async move {
+                    let peer = body["peer"].as_str().unwrap().to_string();
+                    let seq = body["seq"].as_i64().unwrap();
+                    if peer == "stalled" && seq == 1 {
+                        release.notified().await;
+                    }
+                    arrived.lock().unwrap().push((peer, seq));
+                    Json(json!({ "accepted": true }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = OutboundClient::new(2, 5);
+        let concurrency = super::super::fanout_concurrency();
+        assert!(concurrency >= 2);
+
+        // One stalled peer first, followed by two healthy peers, each with ordered stream [1, 2, 3].
+        // Because the stalled peer blocks on `release_stalled` until BOTH healthy peers finish,
+        // this test would deadlock (and time out) if fanout were sequential.
+        let peers = vec!["stalled", "healthy-1", "healthy-2"];
+        let healthy_finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let mut fanout = stream::iter(peers)
+            .map(|peer| {
+                let client = &client;
+                let healthy_finished = Arc::clone(&healthy_finished);
+                let release_stalled = Arc::clone(&release_stalled);
+                async move {
+                    let dest = ValidatedRemoteDestination {
+                        url: url::Url::parse(&format!("http://{peer}.example:{}/", addr.port()))
+                            .unwrap(),
+                        host: format!("{peer}.example"),
+                        addrs: vec![addr],
+                    };
+                    // Strict per-stream FIFO loop inside each peer task.
+                    for seq in 1..=3_i64 {
+                        client
+                            .call_procedure_pinned(
+                                &dest,
+                                "test.deliver",
+                                "tok",
+                                &json!({ "peer": peer, "seq": seq }),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    if peer != "stalled"
+                        && healthy_finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+                            == 2
+                    {
+                        release_stalled.notify_one();
+                    }
+                }
+            })
+            .buffer_unordered(concurrency);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fanout.next().await.is_some() {}
+        })
+        .await
+        .expect("healthy peers must finish concurrently without waiting for the stalled peer");
+
+        assert_eq!(
+            healthy_finished.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+
+        // Verify strict FIFO sequence order within each peer's stream.
+        let recorded = arrived.lock().unwrap().clone();
+        for peer in ["stalled", "healthy-1", "healthy-2"] {
+            let seqs: Vec<i64> = recorded
+                .iter()
+                .filter(|(p, _)| p == peer)
+                .map(|(_, s)| *s)
+                .collect();
+            assert_eq!(
+                seqs,
+                vec![1, 2, 3],
+                "entries for peer {peer} must arrive in strict FIFO order"
+            );
+        }
+
+        server.abort();
     }
 }
