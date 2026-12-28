@@ -350,6 +350,7 @@ fn is_relayed_control_kind(kind: crate::chat_protocol::transcript::SignedMutatio
     )
 }
 
+#[allow(clippy::result_large_err)]
 async fn resolve_control_receipt_key(
     resolver: &DsResolver,
     caller: &str,
@@ -463,6 +464,7 @@ fn verify_receipted_control_entry(
 /// Apply a C33 coordinator's signed control entry at this transport-only home.
 /// Every check precedes every effect; an entry that does not yet continue the
 /// stored seq chain is refused retryably, as a predecessor gap.
+#[allow(clippy::result_large_err)]
 pub(crate) async fn accept_transport_control_entry(
     state: &GroupRelayState,
     caller: &str,
@@ -722,6 +724,7 @@ pub(crate) async fn accept_transport_control_entry(
 /// Prune every application payload and direct-request opening the deleted
 /// account sent that this home holds, exactly as the sequencer's prune notice
 /// does.
+#[allow(clippy::result_large_err)]
 async fn prune_deleted_account_payloads(
     tx: &mut Transaction<'_, Postgres>,
     deletion: &AccountDeletion,

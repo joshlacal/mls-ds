@@ -368,7 +368,7 @@ impl Pair {
         let wall = DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap();
         self.clock.set_utc(wall.max(current_utc()));
         use ed25519_dalek::Signer as _;
-        use tower_util::ServiceExt as _;
+        use tower::ServiceExt as _;
 
         let (
             generation,
@@ -541,7 +541,7 @@ impl Pair {
         nsid: &str,
         signed_request: &Value,
     ) -> (StatusCode, Value) {
-        use tower_util::ServiceExt as _;
+        use tower::ServiceExt as _;
 
         let p256 = p256::ecdsa::SigningKey::from_slice(&Sha256::digest([0xa7_u8; 32])).unwrap();
         let jwk = http::public_jwk(&p256);
@@ -588,7 +588,7 @@ impl Pair {
         nsid: &str,
         signed_request: &Value,
     ) -> (StatusCode, Value) {
-        use tower_util::ServiceExt as _;
+        use tower::ServiceExt as _;
 
         let p256 = p256::ecdsa::SigningKey::from_slice(&Sha256::digest([0xa6_u8; 32])).unwrap();
         let jwk = http::public_jwk(&p256);

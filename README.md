@@ -14,12 +14,11 @@ Each AT Protocol account declares a home delivery service in `blue.catbird.chat.
 - **Deterministic Pair coordinator & sequencer migration (`#109`):** Pins the deterministic 1:1 Pair coordinator (lowest-sorting normalized `mls-ds` DID) and peer home DS immutably per generation (`20261215000001`), rate-limits `activateReset`, supports admin-signed `generation + 1` sequencer migration via `newSequencerDid` (`P2-5a`, `20261215000002`), and emits control-seq continuity markers (`P2-6`) across generation resets.
 - **Application payload retention (`I14`).** Routine cleanup requires both the recipient acknowledgements and a 72-hour minimum age. The expiry sweep prunes remaining application ciphertext at 30 days and preserves sequence numbers, digests and receipts. Device dormancy uses 60 days of inactivity plus one day to account for timestamps rounded to UTC days. Abandoned pending approvals expire after seven days by default. See [retention and dormancy](SELF_HOSTING.md#6-retention-active-device-cleanup-and-dormancy-g6-i14).
 - **Blind push wakes (`SealedWake` v2):** Dispatches ES256-signed wake metadata to the account's registered push gateway (`nest`), which seals and pads the APNs or FCM payload without exposing plaintext or raw push tokens to `mls-ds`.
-- **Petrel Rust SDK & memory safety:** Built on Axum 0.8, PostgreSQL 16 (`sslmode=verify-full` on remote hosts; no Redis), and the `Petrel` / `PetrelCatbird` Rust crates (`petrel-core`, `petrel-crypto`, `petrel-lexicon`, `petrel-spaces`, `petrel-catbird`), enforcing `#![forbid(unsafe_code)]` across `server` and `codegen`.
+- **Petrel Rust SDK & memory safety:** Built on Axum 0.8, PostgreSQL 16 (`sslmode=verify-full` on remote hosts; no Redis), and the `Petrel` / `PetrelCatbird` Rust crates (`petrel-core`, `petrel-crypto`, `petrel-lexicon`, `petrel-spaces`, `petrel-catbird`), enforcing `#![forbid(unsafe_code)]` in `server`.
 
 ## Workspace Layout
 
-- [`server/`](server/README.md) (`catbird-server`): Production Rust/Axum MLS delivery service and sequencer.
-- [`codegen/`](codegen/README.md) (`mls-codegen`): Standalone CLI (`gen-lexicons`) retained for explicit local lexicon generation (`catbird-server` consumes canonical generated types from `petrel-catbird`).
+- [`server/`](server/README.md) (`catbird-server`): Production Rust/Axum MLS delivery service and sequencer (`catbird-server` consumes canonical generated types from `petrel-catbird`).
 - `e2e-tests/` (`mls-e2e-tests`) & `e2e-birdaemon/`: Standalone multi-home federation and end-to-end encrypted chat integration suites.
 
 ## Documentation
@@ -29,6 +28,5 @@ Each AT Protocol account declares a home delivery service in `blue.catbird.chat.
 - Deployment quickstart & cutover steps: [DEPLOYMENT_QUICK_START.md](DEPLOYMENT_QUICK_START.md) · [scripts/pq0010-cutover/README.md](scripts/pq0010-cutover/README.md)
 - Build and test the service: [DEVELOPER_QUICKSTART.md](DEVELOPER_QUICKSTART.md)
 - Current routes and runtime settings: [server/README.md](server/README.md)
-- Lexicon codegen tool: [codegen/README.md](codegen/README.md)
 - Current migration catalog: `server/migrations/README.md`
 - Security policy & coordinated disclosure: [SECURITY.md](SECURITY.md)

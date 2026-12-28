@@ -3342,7 +3342,7 @@ async fn historical_authority_fails_on_signer_drift_and_revocation() {
             return;
         };
         seed_protocol_instance(&rebound_pool).await;
-        let diff_signing_key = SigningKey::generate(&mut rand::thread_rng());
+        let diff_signing_key = SigningKey::from_bytes(&rand::random());
         let diff_public_key = diff_signing_key.verifying_key().to_bytes();
         seed_actor_at(
             &rebound_pool,
@@ -3410,7 +3410,7 @@ async fn historical_authority_fails_on_package_graph_drift() {
 
     let (bob_device_identity, bob_did) = fresh_bob();
     let bob_device = Uuid::from_bytes(*bob_device_identity.device_id());
-    let bob_signing_key = SigningKey::generate(&mut rand::thread_rng());
+    let bob_signing_key = SigningKey::from_bytes(&rand::random());
     let bob_public_key = bob_signing_key.verifying_key().to_bytes();
 
     let selector =
@@ -3873,7 +3873,7 @@ async fn generic_historical_bootstrap_still_rejects_direct_creation() {
     let actor_created_at = dynamic_fixture_instant(0) - chrono::Duration::hours(1);
     let (invitee_device, invitee_did) = fresh_bob();
     let invitee_device = Uuid::from_bytes(*invitee_device.device_id());
-    let invitee_signing_key = SigningKey::generate(&mut rand::thread_rng());
+    let invitee_signing_key = SigningKey::from_bytes(&rand::random());
     let invitee = AcceptanceInvitee {
         did: invitee_did,
         device_id: invitee_device,
@@ -3965,7 +3965,7 @@ async fn historical_planners_positive_pipeline_succeeds_with_zero_side_effects()
 
     let (bob_device_identity, bob_did) = fresh_bob();
     let bob_device = Uuid::from_bytes(*bob_device_identity.device_id());
-    let bob_signing_key = SigningKey::generate(&mut rand::thread_rng());
+    let bob_signing_key = SigningKey::from_bytes(&rand::random());
     let bob_public_key = bob_signing_key.verifying_key().to_bytes();
     let bob_key_id = seed_actor_at(
         &pool,
@@ -4330,7 +4330,7 @@ async fn historical_bootstrap_ignores_exhausted_live_invitation_quota_and_mutate
 
     let (bob_device_identity, bob_did) = fresh_bob();
     let bob_device = Uuid::from_bytes(*bob_device_identity.device_id());
-    let bob_signing_key = SigningKey::generate(&mut rand::thread_rng());
+    let bob_signing_key = SigningKey::from_bytes(&rand::random());
     let bob_public_key = bob_signing_key.verifying_key().to_bytes();
     seed_actor_at(
         &pool,
@@ -4600,7 +4600,7 @@ async fn invitation_quota_exemption_cannot_be_claimed_outside_an_import() {
         &pool,
         &bob_did,
         Uuid::from_bytes(*bob_identity.device_id()),
-        &SigningKey::generate(&mut rand::thread_rng())
+        &SigningKey::from_bytes(&rand::random())
             .verifying_key()
             .to_bytes(),
         actor_created_at,
@@ -4729,7 +4729,7 @@ async fn hostile_custom_guc_is_completely_inert() {
     .await;
     let (bob_identity, bob_did) = fresh_bob();
     let bob_device = Uuid::from_bytes(*bob_identity.device_id());
-    let bob_signing_key = SigningKey::generate(&mut rand::thread_rng());
+    let bob_signing_key = SigningKey::from_bytes(&rand::random());
     seed_actor_at(
         &pool,
         &bob_did,
@@ -5172,7 +5172,7 @@ fn build_full_5_event_prefix_fixture(
 
     let (bob_device_identity, bob_did) = fresh_bob();
     let bob_device = Uuid::from_bytes(*bob_device_identity.device_id());
-    let bob_signing_key = SigningKey::generate(&mut rand::thread_rng());
+    let bob_signing_key = SigningKey::from_bytes(&rand::random());
     let bob_public_key = bob_signing_key.verifying_key().to_bytes().to_vec();
     let bob_key_id = crate::chat_protocol::validation::ed25519_key_id(&bob_public_key)
         .unwrap()

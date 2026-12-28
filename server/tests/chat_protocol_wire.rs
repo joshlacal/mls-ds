@@ -22,7 +22,7 @@ use catbird_server::chat_protocol::wire::{
 use openmls::prelude::{tls_codec::Serialize as TlsSerialize, *};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::{signatures::Signer, OpenMlsProvider};
-use rand::{rngs::StdRng, RngCore, SeedableRng};
+use rand::{rngs::StdRng, Rng, SeedableRng};
 use sha2::{Digest, Sha256};
 use tls_codec::{Deserialize as TlsDeserialize, VLBytes};
 

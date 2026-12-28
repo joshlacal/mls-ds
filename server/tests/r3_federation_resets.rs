@@ -2180,7 +2180,7 @@ async fn get_convo_events_keeps_serving_a_group_after_an_account_deletion() {
     use catbird_server::auth::{
         cache_test_did_document, DidDocument, PublicKeyJwk, VerificationMethod,
     };
-    use tower_util::ServiceExt as _;
+    use tower::ServiceExt as _;
 
     std::env::set_var("SERVICE_DID", SEQUENCER);
     std::env::set_var("SELF_ENDPOINT", "https://r3-reset-sequencer.example.com");

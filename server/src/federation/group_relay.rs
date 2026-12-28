@@ -26,7 +26,7 @@ use base64::{
 };
 use chrono::SecondsFormat;
 #[cfg(any(test, feature = "test-support"))]
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit as _, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -423,6 +423,7 @@ fn require_exact_s2s_scope(
     }
 }
 
+#[allow(clippy::result_large_err)]
 async fn verify_s2s_caller(
     state: &GroupRelayState,
     headers: &HeaderMap,
@@ -499,6 +500,7 @@ fn s2s_auth_failure(error: crate::auth::AuthError) -> Response {
 
 /// This DS's peer-policy store failing decided nothing (500); a policy that
 /// refuses the authenticated caller is `403 NotAuthorized`.
+#[allow(clippy::result_large_err)]
 async fn authorize_s2s_peer(state: &GroupRelayState, caller: &str) -> Result<String, Response> {
     let caller = crate::identity::canonical_did(caller).to_string();
     super::peer_policy::enforce_inbound_peer_policy(&state.pool, &caller)
@@ -2198,6 +2200,7 @@ async fn sequence_relayed_lifecycle(
     .await
 }
 
+#[allow(clippy::result_large_err)]
 async fn sequence_relayed_group_submit_transition(
     state: &GroupRelayState,
     caller_ds: &str,
@@ -2592,6 +2595,7 @@ fn relayed_traffic_failure(
 /// relationship prefetch. Replays, conflicts, unauthorized callers, and invalid
 /// signatures skip prefetch so they neither invoke external sources nor persist
 /// relationship snapshots before the locked transaction rejects or replays them.
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
 async fn should_prefetch_relayed_group_application_send(
     pool: &DbPool,
     caller_ds: &str,
@@ -2682,6 +2686,7 @@ async fn should_prefetch_relayed_group_application_send(
         ))
 }
 
+#[allow(clippy::result_large_err)]
 async fn sequence_relayed_group_application_send(
     state: &GroupRelayState,
     caller_ds: &str,
@@ -3858,6 +3863,7 @@ async fn handle_deliver_group_entry(
 /// entry, bound to this conversation and signed with the calling sequencer's retained
 /// receipt method its authority names, is stored, verbatim. Resolution completes before
 /// any transaction.
+#[allow(clippy::result_large_err)]
 async fn verify_account_deletion(
     state: &GroupRelayState,
     sequencer_ds: &str,
@@ -4677,6 +4683,7 @@ async fn verify_and_apply_remote_sequencer_migration(
     (StatusCode::OK, Json(json!({ "accepted": true }))).into_response()
 }
 
+#[allow(clippy::result_large_err)]
 async fn verify_and_wipe_remote_closed_conversation(
     state: &GroupRelayState,
     sequencer_ds: &str,
@@ -5389,7 +5396,7 @@ mod tests {
             .expect_err("another peer's secret must not authenticate a forged caller DID");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
-    use tower_util::ServiceExt;
+    use tower::ServiceExt;
 
     #[tokio::test]
     async fn group_relay_handler_keeps_state_clock_across_awaits() {

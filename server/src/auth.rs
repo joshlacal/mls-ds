@@ -13,10 +13,13 @@ use governor::{
     Quota, RateLimiter,
 };
 use moka::future::Cache;
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{num::NonZeroU32, sync::Arc, time::Duration};
+use std::{
+    num::NonZeroU32,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 use thiserror::Error;
 use tracing::debug;
 
@@ -587,8 +590,7 @@ impl AuthMiddleware {
         let mut client = reqwest::Client::builder()
             .timeout(Duration::from_secs(timeout_seconds))
             .redirect(reqwest::redirect::Policy::none())
-            .tls_built_in_root_certs(false)
-            .add_root_certificate(certificate);
+            .tls_certs_only([certificate]);
         for host in &normalized_hosts {
             client = client.resolve(host, loopback);
         }
@@ -1388,7 +1390,7 @@ pub fn validate_jti_ttl_startup(raw: Option<&str>) -> Result<(), &'static str> {
     Ok(())
 }
 
-static JTI_CACHE: Lazy<moka::sync::Cache<String, ()>> = Lazy::new(|| {
+static JTI_CACHE: LazyLock<moka::sync::Cache<String, ()>> = LazyLock::new(|| {
     use std::time::Duration;
     moka::sync::Cache::builder()
         .time_to_live(Duration::from_secs(
@@ -1402,7 +1404,7 @@ static JTI_CACHE: Lazy<moka::sync::Cache<String, ()>> = Lazy::new(|| {
         .build()
 });
 
-static AUTH_MIDDLEWARE: Lazy<AuthMiddleware> = Lazy::new(AuthMiddleware::new);
+static AUTH_MIDDLEWARE: LazyLock<AuthMiddleware> = LazyLock::new(AuthMiddleware::new);
 /// Process-wide middleware, including an installed test-support HTTPS DID
 /// fixture resolver when one exists (encrypted-requests fixture processes).
 #[doc(hidden)]
@@ -1411,8 +1413,7 @@ pub fn shared_auth_middleware() -> AuthMiddleware {
 }
 
 #[cfg(feature = "test-support")]
-static TEST_AUTH_MIDDLEWARE: once_cell::sync::OnceCell<AuthMiddleware> =
-    once_cell::sync::OnceCell::new();
+static TEST_AUTH_MIDDLEWARE: std::sync::OnceLock<AuthMiddleware> = std::sync::OnceLock::new();
 
 fn shared_auth_middleware_ref() -> &'static AuthMiddleware {
     #[cfg(feature = "test-support")]
@@ -3909,6 +3910,20 @@ mod tests {
         assert!(principal.exp() > principal.iat());
         assert!(principal.exp() - principal.iat() <= SERVICE_AUTH_MAX_LIFETIME_SECONDS);
     }
+
+    #[test]
+    fn service_claims_reject_other_service_fragments_on_the_same_did() {
+        let _guard = super::federation_fixture_tests::TEST_ENV_LOCK.blocking_lock();
+        std::env::remove_var("SERVICE_DID");
+        let now = 2_000_000_000;
+        // MLS validation is restricted to `#atproto_mls` or the bare DID.
+        let mut claims = standard_claims(now);
+        claims.aud = "did:web:chat.catbird.blue#atproto_pds".into();
+        assert!(matches!(
+            validate_mls_service_claims(&claims, "blue.catbird.chat.getOwnDevices", now),
+            Err(AuthError::InvalidToken(_))
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -3919,7 +3934,7 @@ pub(crate) mod federation_fixture_tests {
     use tokio::sync::Mutex;
 
     /// Serializes every lib test that mutates process environment variables.
-    pub(crate) static TEST_ENV_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+    pub(crate) static TEST_ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     struct EnvVarCleanup(&'static [&'static str]);
 

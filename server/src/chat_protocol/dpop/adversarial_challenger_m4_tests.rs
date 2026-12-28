@@ -27,7 +27,7 @@ use ed25519_dalek::SigningKey as Ed25519SigningKey;
 use p256::ecdsa::{signature::Signer, Signature as P256Signature, SigningKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tower_util::ServiceExt;
+use tower::ServiceExt;
 
 use crate::{
     chat_protocol::{
@@ -116,7 +116,7 @@ fn sign_chat_body(body: Value, key: &Ed25519SigningKey) -> Vec<u8> {
     });
     let unsigned = serde_json::to_vec(&wrapper).unwrap();
     if let Ok(canonical) = decode_canonical_signed_mutation(&unsigned) {
-        let signature = key.sign(canonical.transcript_bytes());
+        let signature = ed25519_dalek::Signer::sign(key, canonical.transcript_bytes());
         wrapper["signature"] = json!(STANDARD.encode(signature.to_bytes()));
     }
     serde_json::to_vec(&wrapper).unwrap()

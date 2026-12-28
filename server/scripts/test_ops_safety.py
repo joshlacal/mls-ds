@@ -505,8 +505,9 @@ class SiblingBuildInputTests(unittest.TestCase):
                 builds.append((compose.relative_to(REPO), set(re.findall(r"^ +([\w-]+): \S+$", block[2], re.M))))
         for block in re.finditer(r"^( *)build-contexts: \|\n((?:\1 +\S.*\n)+)", self.workflow, re.M):
             builds.append((WORKFLOW.name, set(re.findall(r"^ +([\w-]+)=\S+$", block[2], re.M))))
-        # The root compose's shared build anchor, the two e2e homes, the CI image.
-        self.assertEqual(len(builds), 4, builds)
+        # The root compose's shared build anchor, the two e2e homes, the
+        # federation-test CI pre-build, and the release CI image.
+        self.assertEqual(len(builds), 5, builds)
         for name, supplied in builds:
             self.assertEqual(supplied, contexts, name)
 
@@ -2022,6 +2023,92 @@ class PurgeHelperSessionRoutingTests(unittest.TestCase):
         self.assertIn("HTTP 401", cp.stderr)
         self.assertIn("--targets mailbox-keys", cp.stderr)
         self.assertTrue(all(m == "GET" for m, _p, _q, _b in pds.requests))
+
+
+class RepoHygieneTests(unittest.TestCase):
+    script = SCRIPTS / "check_repo_hygiene.py"
+
+    def _run_hygiene(self, repo, *extra_args):
+        import sys
+
+        return subprocess.run(
+            [sys.executable, str(self.script), "--repo", str(repo), *extra_args],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def _init_temp_repo(self, root):
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
+
+    def test_workflow_invokes_repo_hygiene_check(self):
+        self.assertIn("python3 server/scripts/check_repo_hygiene.py", WORKFLOW.read_text())
+
+    def test_passes_on_current_repository(self):
+        result = self._run_hygiene(REPO)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_rejects_tracked_elf_binary(self):
+        with tempfile.TemporaryDirectory(prefix="mls-hygiene-elf-") as tmp:
+            repo = Path(tmp)
+            self._init_temp_repo(repo)
+            binary = repo / "server" / "catbird-server"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 64)
+            subprocess.run(["git", "-C", str(repo), "add", "-f", "server/catbird-server"], check=True)
+            result = self._run_hygiene(repo)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("ELF executable", result.stderr)
+
+    def test_rejects_tracked_macho_binaries(self):
+        for label, header in (
+            ("macho64-le", b"\xcf\xfa\xed\xfe\x07\x00\x00\x01"),
+            ("macho-fat", b"\xca\xfe\xba\xbe\x00\x00\x00\x02"),
+        ):
+            with self.subTest(label=label):
+                with tempfile.TemporaryDirectory(prefix="mls-hygiene-macho-") as tmp:
+                    repo = Path(tmp)
+                    self._init_temp_repo(repo)
+                    binary = repo / "bin_tool"
+                    binary.write_bytes(header + b"\x00" * 64)
+                    subprocess.run(["git", "-C", str(repo), "add", "-f", "bin_tool"], check=True)
+                    result = self._run_hygiene(repo)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Mach-O", result.stderr)
+
+    def test_rejects_tracked_test_token_file(self):
+        with tempfile.TemporaryDirectory(prefix="mls-hygiene-token-") as tmp:
+            repo = Path(tmp)
+            self._init_temp_repo(repo)
+            token = repo / "server" / "test_token_24h.txt"
+            token.parent.mkdir(parents=True)
+            token.write_text("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig\n")
+            subprocess.run(["git", "-C", str(repo), "add", "-f", "server/test_token_24h.txt"], check=True)
+            result = self._run_hygiene(repo)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("test_token_*.txt", result.stderr)
+
+    def test_rejects_oversized_tracked_file(self):
+        with tempfile.TemporaryDirectory(prefix="mls-hygiene-size-") as tmp:
+            repo = Path(tmp)
+            self._init_temp_repo(repo)
+            blob = repo / "oversized.dat"
+            blob.write_bytes(b"a" * 1025)
+            subprocess.run(["git", "-C", str(repo), "add", "oversized.dat"], check=True)
+            result = self._run_hygiene(repo, "--max-bytes", "1024")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("exceeds limit", result.stderr)
+
+    def test_accepts_clean_text_repository(self):
+        with tempfile.TemporaryDirectory(prefix="mls-hygiene-clean-") as tmp:
+            repo = Path(tmp)
+            self._init_temp_repo(repo)
+            (repo / "README.md").write_text("# Clean repo\n")
+            subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+            result = self._run_hygiene(repo)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":
