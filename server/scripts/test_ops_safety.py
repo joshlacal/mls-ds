@@ -606,7 +606,11 @@ class SiblingBuildInputTests(unittest.TestCase):
         checkout_helper = REPO / ".github" / "scripts" / "checkout-siblings.sh"
         clone_heads_helper = REPO / ".github" / "scripts" / "clone-sibling-heads.sh"
         for helper in (checkout_helper, clone_heads_helper):
-            self.assertNotIn("rm -rf", helper.read_text(encoding="utf-8"), helper.name)
+            text = helper.read_text(encoding="utf-8")
+            self.assertNotIn("rm -rf", text, helper.name)
+            # macOS ships Bash 3.2.57 which lacks Bash 4+ mapfile/readarray builtins.
+            self.assertNotIn("mapfile", text, helper.name)
+            self.assertNotIn("readarray", text, helper.name)
 
         offline_env = {**os.environ, "SIBLING_GIT_BASE_URL": "file:///nonexistent-offline-remote"}
 
@@ -619,18 +623,23 @@ class SiblingBuildInputTests(unittest.TestCase):
             sentinel_body = "uncommitted-local-work\n"
             sentinel.write_text(sentinel_body, encoding="utf-8")
 
-            # Request labyrinth BEFORE Petrel to prove refusal happens before any checkout starts.
-            res = subprocess.run(
+            # Request labyrinth BEFORE Petrel (and also test --all) to prove refusal happens before any checkout starts.
+            for cmd in (
                 [str(checkout_helper), "--dest", str(dest), "labyrinth", "Petrel"],
-                env=offline_env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(res.returncode, 0, res.stdout)
-            self.assertIn("already exists", res.stderr)
-            self.assertEqual(sentinel.read_text(encoding="utf-8"), sentinel_body)
-            self.assertFalse((dest / "labyrinth").exists())
+                [str(checkout_helper), "--dest", str(dest), "--all"],
+            ):
+                with self.subTest(case="existing-dir", cmd=cmd[1:]):
+                    res = subprocess.run(
+                        cmd,
+                        env=offline_env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(res.returncode, 0, res.stdout)
+                    self.assertIn("already exists", res.stderr)
+                    self.assertEqual(sentinel.read_text(encoding="utf-8"), sentinel_body)
+                    self.assertFalse((dest / "labyrinth").exists())
 
             summary = Path(tmp) / "summary.md"
             res = subprocess.run(
@@ -660,9 +669,10 @@ class SiblingBuildInputTests(unittest.TestCase):
 
             for cmd in (
                 [str(checkout_helper), "--dest", str(dest), "labyrinth", "Petrel"],
+                [str(checkout_helper), "--dest", str(dest), "--all"],
                 [str(clone_heads_helper), "--dest", str(dest)],
             ):
-                with self.subTest(case="valid-symlink", helper=Path(cmd[0]).name):
+                with self.subTest(case="valid-symlink", helper=Path(cmd[0]).name, args=cmd[1:]):
                     res = subprocess.run(
                         cmd,
                         env={**offline_env, "GITHUB_STEP_SUMMARY": str(Path(tmp) / "summary.md")},
@@ -685,9 +695,10 @@ class SiblingBuildInputTests(unittest.TestCase):
 
             for cmd in (
                 [str(checkout_helper), "--dest", str(dest), "labyrinth", "Petrel"],
+                [str(checkout_helper), "--dest", str(dest), "--all"],
                 [str(clone_heads_helper), "--dest", str(dest)],
             ):
-                with self.subTest(case="dangling-symlink", helper=Path(cmd[0]).name):
+                with self.subTest(case="dangling-symlink", helper=Path(cmd[0]).name, args=cmd[1:]):
                     res = subprocess.run(
                         cmd,
                         env={**offline_env, "GITHUB_STEP_SUMMARY": str(Path(tmp) / "summary.md")},
@@ -760,6 +771,17 @@ class SiblingBuildInputTests(unittest.TestCase):
             self.assertFalse((parent / "beta").exists())
 
             res = subprocess.run(
+                [str(checkout_copy), "--all"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0, res.stdout)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep-me\n")
+            self.assertFalse((parent / "beta").exists())
+
+            res = subprocess.run(
                 [str(clone_copy)],
                 env={**env, "GITHUB_STEP_SUMMARY": str(root / "refused-summary.md")},
                 capture_output=True,
@@ -770,28 +792,32 @@ class SiblingBuildInputTests(unittest.TestCase):
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep-me\n")
             self.assertFalse((parent / "beta").exists())
 
-            # Fresh destinations succeed cleanly offline for both helpers.
-            fresh_pinned = root / "fresh-pinned"
-            res = subprocess.run(
-                [str(checkout_copy), "--dest", str(fresh_pinned), "alpha", "beta"],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertEqual(
-                subprocess.check_output(
-                    ["git", "-C", str(fresh_pinned / "alpha"), "rev-parse", "HEAD"], text=True
-                ).strip(),
-                alpha_sha,
-            )
-            self.assertEqual(
-                subprocess.check_output(
-                    ["git", "-C", str(fresh_pinned / "beta"), "rev-parse", "HEAD"], text=True
-                ).strip(),
-                beta_sha,
-            )
+            # Fresh destinations succeed cleanly offline for both helpers (explicit args and --all).
+            for fresh_name, args in (
+                ("fresh-pinned", ["alpha", "beta"]),
+                ("fresh-pinned-all", ["--all"]),
+            ):
+                fresh_pinned = root / fresh_name
+                res = subprocess.run(
+                    [str(checkout_copy), "--dest", str(fresh_pinned), *args],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(
+                    subprocess.check_output(
+                        ["git", "-C", str(fresh_pinned / "alpha"), "rev-parse", "HEAD"], text=True
+                    ).strip(),
+                    alpha_sha,
+                )
+                self.assertEqual(
+                    subprocess.check_output(
+                        ["git", "-C", str(fresh_pinned / "beta"), "rev-parse", "HEAD"], text=True
+                    ).strip(),
+                    beta_sha,
+                )
 
             fresh_heads = root / "fresh-heads"
             heads_json_path = root / "heads.json"
@@ -810,6 +836,48 @@ class SiblingBuildInputTests(unittest.TestCase):
             )
             self.assertIn("| alpha |", summary_path.read_text(encoding="utf-8"))
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep-me\n")
+
+    def test_sibling_helpers_stop_on_manifest_parse_error_before_any_checkout(self):
+        valid_sha = "a" * 40
+        cases = (
+            ("broken-json", "{not valid json\n"),
+            ("empty-object", "{}\n"),
+            ("invalid-later-sha", json.dumps({"alpha": valid_sha, "beta": "not-a-sha"}) + "\n"),
+            ("invalid-repo-name", json.dumps({"alpha": valid_sha, "../escape": valid_sha}) + "\n"),
+        )
+        for case_name, manifest_body in cases:
+            with tempfile.TemporaryDirectory(prefix=f"mls-sibling-bad-manifest-{case_name}-") as tmp:
+                root = Path(tmp)
+                fake_repo = root / "mls-ds"
+                scripts_dir = fake_repo / ".github" / "scripts"
+                scripts_dir.mkdir(parents=True)
+                checkout_copy = scripts_dir / "checkout-siblings.sh"
+                clone_copy = scripts_dir / "clone-sibling-heads.sh"
+                shutil.copy2(REPO / ".github" / "scripts" / "checkout-siblings.sh", checkout_copy)
+                shutil.copy2(REPO / ".github" / "scripts" / "clone-sibling-heads.sh", clone_copy)
+                (fake_repo / ".github" / "sibling-pins.json").write_text(
+                    manifest_body, encoding="utf-8"
+                )
+
+                env = {**os.environ, "SIBLING_GIT_BASE_URL": "file:///nonexistent-offline-remote"}
+                for label, cmd in (
+                    ("checkout-all", [str(checkout_copy), "--dest", str(root / "dest-all"), "--all"]),
+                    ("checkout-explicit", [str(checkout_copy), "--dest", str(root / "dest-explicit"), "alpha", "beta"]),
+                    ("clone-heads", [str(clone_copy), "--dest", str(root / "dest-heads")]),
+                ):
+                    dest = Path(cmd[cmd.index("--dest") + 1])
+                    summary = root / f"summary-{label}.md"
+                    with self.subTest(case=case_name, helper=label):
+                        res = subprocess.run(
+                            cmd,
+                            env={**env, "GITHUB_STEP_SUMMARY": str(summary)},
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertNotEqual(res.returncode, 0, res.stdout)
+                        self.assertFalse(dest.exists(), f"{dest} should not be created on manifest error")
+                        self.assertFalse(summary.exists(), f"{summary} should not be written on manifest error")
 
 
 class DestructiveRouteTests(unittest.TestCase):

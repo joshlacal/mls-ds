@@ -63,16 +63,29 @@ if [[ "${checkout_all}" == "true" ]]; then
     echo "error: --all cannot be combined with explicit repository names" >&2
     exit 2
   fi
-  mapfile -t repos < <(python3 - "${manifest}" <<'PY'
-import json, sys
+  if ! manifest_repos=$(python3 - "${manifest}" <<'PY'
+import json, re, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     data = json.load(fh)
 if not isinstance(data, dict) or not data:
     sys.exit("sibling-pins.json must be a non-empty JSON object")
+keys = []
 for key in sorted(data):
+    if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", key):
+        sys.exit(f"error: invalid sibling repository name: {key!r}")
+    sha = data[key]
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        sys.exit(f"error: invalid 40-char lowercase hex SHA for '{key}': {sha!r}")
+    keys.append(key)
+for key in keys:
     print(key)
 PY
-  )
+  ); then
+    exit 1
+  fi
+  while IFS= read -r repo; do
+    [[ -n "${repo}" ]] && repos+=("${repo}")
+  done <<< "${manifest_repos}"
 fi
 
 if [[ ${#repos[@]} -eq 0 ]]; then
@@ -86,10 +99,12 @@ for repo in "${repos[@]}"; do
     echo "error: invalid sibling repository name: ${repo}" >&2
     exit 1
   fi
-  rev=$(python3 - "${manifest}" "${repo}" <<'PY'
+  if ! rev=$(python3 - "${manifest}" "${repo}" <<'PY'
 import json, re, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     data = json.load(fh)
+if not isinstance(data, dict) or not data:
+    sys.exit("sibling-pins.json must be a non-empty JSON object")
 repo = sys.argv[2]
 if repo not in data:
     sys.exit(f"error: sibling '{repo}' is not pinned in {sys.argv[1]}")
@@ -98,7 +113,9 @@ if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
     sys.exit(f"error: invalid 40-char lowercase hex SHA for '{repo}': {sha!r}")
 print(sha)
 PY
-  )
+  ); then
+    exit 1
+  fi
   target="${dest}/${repo}"
   if [[ -e "${target}" || -L "${target}" ]]; then
     echo "error: destination already exists: ${target}; refusing to overwrite or delete existing sibling (pass --dest <fresh-dir> to use a separate workspace)" >&2
