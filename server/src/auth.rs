@@ -2009,27 +2009,6 @@ pub(crate) async fn verify_mls_service_principal(
     .await
 }
 
-/// Verify the standard account-to-AppView service-auth contract for clean-chat
-/// admission routes that consume the JWT JTI atomically in
-/// `chat.service_auth_admissions`, avoiding a duplicate insert into
-/// `auth_jti_nonce`.
-pub(crate) async fn verify_chat_service_principal(
-    headers: &axum::http::HeaderMap,
-    pool: &crate::storage::DbPool,
-    endpoint_nsid: &str,
-) -> Result<VerifiedServicePrincipal, AuthError> {
-    let expected_service_ref = expected_mls_service_ref();
-    verify_mls_service_principal_inner(
-        headers,
-        pool,
-        endpoint_nsid,
-        false,
-        &[expected_service_ref.as_str()],
-        None,
-    )
-    .await
-}
-
 /// Verify a service-auth JWT against an explicit allowlist of expected audiences
 /// (such as a `SpaceHostRuntime::authority_did` `#atproto_pds` / `#atproto_mls` /
 /// `#atproto_space_host` service reference) with an optional local DID document

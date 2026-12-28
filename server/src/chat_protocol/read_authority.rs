@@ -95,19 +95,24 @@ use sqlx::{FromRow, Postgres, Transaction};
 use std::sync::atomic::{AtomicI64, Ordering};
 use uuid::Uuid;
 
-/// Monotonic non-zero transaction-identity generator for read-only transactions.
-/// Starts at `1 << 40` so read transaction identities remain disjoint from
-/// 32-bit PostgreSQL write XIDs without calling `txid_current()`.
+/// Monotonic non-zero transaction-identity generator for read transactions.
+/// Starts at `1 << 40` so transaction-local read identities remain disjoint from
+/// 32-bit PostgreSQL XIDs without eagerly calling `txid_current()`.
 static NEXT_READ_TX_ID: AtomicI64 = AtomicI64::new(1_i64 << 40);
 
-/// Return a stable, non-XID-allocating identity for `tx` using a
-/// transaction-local PostgreSQL GUC (`set_config(..., true)`).
+/// Return a stable identity for `tx` using a transaction-local PostgreSQL GUC
+/// (`set_config(..., true)`), avoiding the eager XID assignment of
+/// `txid_current()`.
 ///
 /// The first call in a transaction binds a fresh monotonic `i64` to
 /// `catbird.read_tx_id` for the lifetime of `tx` only; subsequent calls in the
 /// same transaction return the exact same value, while any different
-/// transaction observes a distinct value. `pg_current_xact_id_if_assigned()`
-/// remains `NULL`.
+/// transaction observes a distinct value.
+///
+/// Calling this helper alone leaves `pg_current_xact_id_if_assigned()` as
+/// `NULL`. Note that once a subsequent statement executes `SELECT ... FOR SHARE`
+/// on a real row (for example in `lock_read_device_authority_once`), PostgreSQL
+/// itself assigns a transaction XID to record the tuple lock.
 pub(in crate::chat_protocol) async fn current_read_transaction_id(
     tx: &mut Transaction<'_, Postgres>,
 ) -> Result<i64, sqlx::Error> {
@@ -126,7 +131,7 @@ pub(in crate::chat_protocol) async fn current_read_transaction_id(
 }
 
 /// Read the transaction-local identity previously bound to `tx` without
-/// allocating a new identity or a PostgreSQL write XID. Returns `Ok(None)` if
+/// allocating a new identity or calling `txid_current()`. Returns `Ok(None)` if
 /// `tx` never bound a read transaction identity.
 async fn peek_read_transaction_id(
     tx: &mut Transaction<'_, Postgres>,

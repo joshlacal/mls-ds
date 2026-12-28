@@ -80,19 +80,6 @@ pub(crate) async fn verify_service_principal(
         .map_err(|error| service_auth_failure(endpoint, error))
 }
 
-/// Verify service-auth JWT for clean-chat endpoints whose admission consumes
-/// the JTI atomically in `chat.service_auth_admissions`, skipping the duplicate
-/// write to `auth_jti_nonce`.
-pub(crate) async fn verify_service_principal_for_chat_admission(
-    pool: &DbPool,
-    endpoint: ChatEndpoint,
-    headers: &HeaderMap,
-) -> Result<crate::auth::VerifiedServicePrincipal, ChatFailure> {
-    service_auth::verify_chat_service_principal(headers, pool, endpoint.nsid())
-        .await
-        .map_err(|error| service_auth_failure(endpoint, error))
-}
-
 fn service_auth_failure(endpoint: ChatEndpoint, error: AuthError) -> ChatFailure {
     tracing::warn!(
         endpoint = endpoint.nsid(),
@@ -205,7 +192,7 @@ pub(crate) async fn admit_unsigned_read_for_subject(
     actor_device_id: &str,
 ) -> Result<(VerifiedReadAdmission, String), ChatFailure> {
     require_cutover(runtime, endpoint)?;
-    let principal = verify_service_principal_for_chat_admission(pool, endpoint, headers).await?;
+    let principal = verify_service_principal(pool, endpoint, headers).await?;
     // Every GET read requires cryptographic device-key proof (`catbird-chat-read*`).
     // Non-GET read admissions (e.g. `POST getSubscriptionTicket`) verify device-signed
     // headers whenever supplied; unsigned calls NEVER stamp `last_active_at` or clear
@@ -292,7 +279,7 @@ pub(crate) async fn admit_signed_operation_only(
     body: &[u8],
 ) -> Result<SignedOperationAdmission, ChatFailure> {
     require_cutover(runtime, endpoint)?;
-    let principal = verify_service_principal_for_chat_admission(pool, endpoint, headers).await?;
+    let principal = verify_service_principal(pool, endpoint, headers).await?;
     let signed_bytes = signed_request_bytes(body, endpoint)?;
     let canonical = transcript::decode_canonical_signed_mutation(&signed_bytes)
         .map_err(|_| ChatFailure::protocol(endpoint, ChatProtocolErrorCode::InvalidRequest))?;
@@ -575,7 +562,7 @@ pub(crate) async fn admit_enrollment_operation_only(
     body: &[u8],
 ) -> Result<EnrollmentOperationAdmission, ChatFailure> {
     require_cutover(runtime, endpoint)?;
-    let principal = verify_service_principal_for_chat_admission(pool, endpoint, headers).await?;
+    let principal = verify_service_principal(pool, endpoint, headers).await?;
     let signed_bytes = signed_request_bytes(body, endpoint)?;
     let enrollment_body =
         transcript::decode_and_verify_enrollment_body(&signed_bytes).map_err(|_| {
@@ -613,7 +600,7 @@ pub(crate) async fn admit_replenishment_operation_only(
     body: &[u8],
 ) -> Result<SignedOperationAdmission, ChatFailure> {
     require_cutover(runtime, endpoint)?;
-    let principal = verify_service_principal_for_chat_admission(pool, endpoint, headers).await?;
+    let principal = verify_service_principal(pool, endpoint, headers).await?;
     let signed_bytes = signed_request_bytes(body, endpoint)?;
     let canonical = transcript::decode_canonical_signed_mutation(&signed_bytes)
         .map_err(|_| ChatFailure::protocol(endpoint, ChatProtocolErrorCode::InvalidRequest))?;

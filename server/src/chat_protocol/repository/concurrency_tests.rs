@@ -1190,12 +1190,17 @@ mod read_lock_and_replay_tests {
     }
 
     /// Parallel GET reads from the same device acquire `FOR SHARE` row locks
-    /// without serializing behind each other, allocate zero PostgreSQL 32-bit
-    /// write XIDs (`pg_current_xact_id_if_assigned() IS NULL`), and still fence
-    /// a concurrent revocation until active readers complete, after which new
-    /// reads fail with `DeviceRevoked`.
+    /// without serializing behind each other and still fence a concurrent
+    /// revocation until active readers complete, after which new reads fail
+    /// with `DeviceRevoked`.
+    ///
+    /// Also distinguishes PostgreSQL XID allocation across the read lock path:
+    /// `current_read_transaction_id` alone leaves `pg_current_xact_id_if_assigned()`
+    /// as `NULL`, whereas locking a real row via `SELECT ... FOR SHARE` in
+    /// `lock_read_device_authority_once` causes PostgreSQL to assign a
+    /// transaction XID to record the tuple lock.
     #[tokio::test]
-    async fn parallel_get_reads_share_device_locks_zero_xid_and_fence_revocation() {
+    async fn parallel_get_reads_share_device_locks_and_fence_revocation() {
         let (pool, _db_guard) = concurrency_db(8).await;
         let (actor_did, actor_device_id, signing_key) = seed_ed25519_actor(&pool).await;
         let endpoint = ChatEndpoint::GetConversationState;
@@ -1299,35 +1304,47 @@ mod read_lock_and_replay_tests {
         .unwrap()
         .into_attempt();
 
-        // Transaction 0: verify that read transaction identity acquisition
-        // (`current_read_transaction_id`) allocates ZERO PostgreSQL 32-bit
-        // write XIDs (`pg_current_xact_id_if_assigned() IS NULL`).
-        let mut xid_check_tx = pool.begin().await.unwrap();
-        let id_first =
-            crate::chat_protocol::read_authority::current_read_transaction_id(&mut xid_check_tx)
-                .await
-                .expect("acquire non-XID read transaction identity");
-        let id_second =
-            crate::chat_protocol::read_authority::current_read_transaction_id(&mut xid_check_tx)
-                .await
-                .expect("re-read same non-XID transaction identity");
+        // Transaction 1: measure XID assignment across the actual lock path.
+        // Step A: the transaction-local identity helper alone leaves
+        // `pg_current_xact_id_if_assigned()` as NULL (no eager XID from txid_current()).
+        let mut tx1 = pool.begin().await.unwrap();
+        let id_first = crate::chat_protocol::read_authority::current_read_transaction_id(&mut tx1)
+            .await
+            .expect("acquire transaction-local read identity");
+        let id_second = crate::chat_protocol::read_authority::current_read_transaction_id(&mut tx1)
+            .await
+            .expect("re-read same transaction-local read identity");
         assert_eq!(id_first, id_second);
-        let assigned_xid: Option<String> =
+        let assigned_xid_before_lock: Option<String> =
             sqlx::query_scalar("SELECT pg_current_xact_id_if_assigned()::text")
-                .fetch_one(&mut *xid_check_tx)
+                .fetch_one(&mut *tx1)
                 .await
                 .unwrap();
         assert!(
-            assigned_xid.is_none(),
-            "current_read_transaction_id must allocate zero 32-bit write XIDs, got {assigned_xid:?}"
+            assigned_xid_before_lock.is_none(),
+            "current_read_transaction_id alone must leave pg_current_xact_id_if_assigned() NULL, got {assigned_xid_before_lock:?}"
         );
-        xid_check_tx.rollback().await.unwrap();
 
-        // Transaction 1 acquires FOR SHARE on chat.devices & chat.device_keys.
-        let mut tx1 = pool.begin().await.unwrap();
+        // Step B: acquiring `SELECT ... FOR SHARE` on real rows in the same
+        // transaction reuses the bound read identity and causes PostgreSQL to
+        // assign an XID to record the tuple lock.
         let guard1 = lock_read_device_authority_once(&mut tx1, attempt1)
             .await
             .expect("tx1 acquires FOR SHARE read lock");
+        assert_eq!(
+            guard1.txid(),
+            id_first,
+            "lock_read_device_authority_once must reuse the transaction-local identity"
+        );
+        let assigned_xid_after_lock: Option<String> =
+            sqlx::query_scalar("SELECT pg_current_xact_id_if_assigned()::text")
+                .fetch_one(&mut *tx1)
+                .await
+                .unwrap();
+        assert!(
+            assigned_xid_after_lock.is_some(),
+            "SELECT ... FOR SHARE on a real row causes PostgreSQL to assign a transaction XID"
+        );
 
         // Transaction 2 must acquire FOR SHARE on the SAME device & key concurrently
         // without blocking on tx1 (enforced with a tight lock_timeout).
@@ -1405,79 +1422,6 @@ mod read_lock_and_replay_tests {
         assert!(
             matches!(post_revoke, Err(AuthRepositoryError::DeviceRevoked)),
             "fresh admission after revocation must fail with DeviceRevoked, got {post_revoke:?}"
-        );
-    }
-
-    /// Clean-chat admission inserts zero rows into `auth_jti_nonce` and exactly
-    /// one row into `chat.service_auth_admissions`, and replaying the same JWT
-    /// fails with `ReplayDetected`.
-    #[tokio::test]
-    async fn clean_chat_jti_replay_inserts_only_service_auth_admissions_and_rejects_replay() {
-        let (pool, _db_guard) = concurrency_db(4).await;
-        let (actor_did, actor_device_id, signing_key) = seed_ed25519_actor(&pool).await;
-        let endpoint = ChatEndpoint::GetConversationState;
-        let method = CanonicalHttpMethod::parse("GET").unwrap();
-        let actor_device_str = actor_device_id.to_string();
-        let headers =
-            build_read_headers(endpoint, &actor_did, actor_device_id, &signing_key, false);
-        let proof =
-            parse_and_validate_chat_read_headers(endpoint, &actor_did, &actor_device_str, &headers)
-                .unwrap();
-
-        let jti = format!("jti-single-store-{}", Uuid::new_v4());
-        let pre1 = dpop::standard_service_auth_evidence(
-            make_service_principal(&actor_did, endpoint, &jti),
-            &actor_device_str,
-            method.clone(),
-            TrustedRequestInstant::capture().unwrap(),
-            None,
-        )
-        .unwrap();
-        authorize_unsigned_request_with_read_proof(&pool, pre1, Some(&proof))
-            .await
-            .expect("first clean-chat request succeeds");
-
-        let admissions_count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM chat.service_auth_admissions WHERE issuer_did = $1",
-        )
-        .bind(&actor_did)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(admissions_count, 1);
-
-        let has_legacy_jti_table: bool =
-            sqlx::query_scalar("SELECT to_regclass('auth_jti_nonce') IS NOT NULL")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        if has_legacy_jti_table {
-            let legacy_count: i64 =
-                sqlx::query_scalar("SELECT count(*) FROM auth_jti_nonce WHERE issuer_did = $1")
-                    .bind(&actor_did)
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
-            assert_eq!(
-                legacy_count, 0,
-                "clean-chat requests must insert zero rows into auth_jti_nonce"
-            );
-        }
-
-        // Replaying the exact same JWT JTI must fail with ReplayDetected.
-        let pre_replay = dpop::standard_service_auth_evidence(
-            make_service_principal(&actor_did, endpoint, &jti),
-            &actor_device_str,
-            method,
-            TrustedRequestInstant::capture().unwrap(),
-            None,
-        )
-        .unwrap();
-        let replay_outcome =
-            authorize_unsigned_request_with_read_proof(&pool, pre_replay, Some(&proof)).await;
-        assert!(
-            matches!(replay_outcome, Err(AuthRepositoryError::ReplayDetected)),
-            "replaying the same JWT must fail with ReplayDetected, got {replay_outcome:?}"
         );
     }
 
