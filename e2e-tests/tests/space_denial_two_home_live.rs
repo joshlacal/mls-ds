@@ -272,9 +272,9 @@ async fn removed_members_restore_only_on_the_authoritys_signed_denial_relayed_by
     directory.publish(&ds_a.service_did, ds_a.did_document.clone());
     directory.publish(&ds_b.service_did, ds_b.did_document.clone());
     let pds = SpacesPds::start(PDS_DID, true, directory).await;
-    let alice_key = SigningKey::random(&mut rand::rngs::OsRng);
-    let bob_key = SigningKey::random(&mut rand::rngs::OsRng);
-    let carol_key = SigningKey::random(&mut rand::rngs::OsRng);
+    let alice_key = <SigningKey as p256::elliptic_curve::Generate>::generate();
+    let bob_key = <SigningKey as p256::elliptic_curve::Generate>::generate();
+    let carol_key = <SigningKey as p256::elliptic_curve::Generate>::generate();
     let session = |did: &str, device: &str| format!("{did}-{device}-oauth");
     for (did, key) in [(ALICE, &alice_key), (BOB, &bob_key), (CAROL, &carol_key)] {
         pds.add_account(did, key.clone(), &session(did, "phone"));

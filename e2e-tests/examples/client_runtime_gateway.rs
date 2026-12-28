@@ -336,7 +336,7 @@ fn ds_did_document(did: &str, server_url: &str, seed_byte: u8) -> Result<(Value,
     let receipt_key = SigningKey::from_bytes((&[seed_byte; 32]).into())?;
     let service_key = SigningKey::from_bytes((&[seed_byte + 1; 32]).into())?;
     let sequencer_receipt_key = SigningKey::from_bytes((&[seed_byte + 2; 32]).into())?;
-    let receipt_point = receipt_key.verifying_key().to_encoded_point(true);
+    let receipt_point = receipt_key.verifying_key().to_sec1_point(true);
     let receipt_key_id = format!(
         "{}#chat-request-receipt-{}",
         did,
@@ -349,11 +349,11 @@ fn ds_did_document(did: &str, server_url: &str, seed_byte: u8) -> Result<(Value,
     sequencer_multikey.extend_from_slice(
         sequencer_receipt_key
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes(),
     );
 
-    let service_point = service_key.verifying_key().to_encoded_point(false);
+    let service_point = service_key.verifying_key().to_sec1_point(false);
     let service_jwk = json!({
         "kty": "EC",
         "crv": "P-256",

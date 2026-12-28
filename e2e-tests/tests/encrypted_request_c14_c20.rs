@@ -158,6 +158,7 @@ fn control_payloads() -> Vec<(&'static str, MLSMessagePayload)> {
             message_type,
             text: None,
             embed: None,
+            reply_to: None,
             reaction: None,
             delivery_ack,
             recovery_request: None,

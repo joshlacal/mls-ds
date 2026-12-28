@@ -147,7 +147,7 @@ impl Net {
         let pds = SpacesPds::start(PDS_DID, true, directory).await;
         let mut keys = Vec::new();
         for did in [ALICE, BOB] {
-            let key = SigningKey::random(&mut rand::rngs::OsRng);
+            let key = <SigningKey as p256::elliptic_curve::Generate>::generate();
             pds.add_account(did, key.clone(), &format!("{did}-oauth"));
             ds.register_did(&http, did, key.verifying_key(), &pds.base_url)
                 .await?;

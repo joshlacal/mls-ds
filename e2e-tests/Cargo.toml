@@ -35,7 +35,7 @@ petrel-catbird = { path = "../../PetrelCatbird/rust/petrel-catbird" }
 petrel-core = { path = "../../Petrel/rust/petrel-core" }
 hex = "0.4"
 ulid = "1.2.1"
-p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
+p256 = { version = "0.14", features = ["ecdsa", "pem", "pkcs8"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 sha2 = "0.10"
 labyrinth-protocol = { path = "../../labyrinth/labyrinth-protocol" }
