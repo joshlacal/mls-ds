@@ -49,7 +49,7 @@ clean:
 
 # Deploy (preserve data)
 deploy:
-	./deploy-update.sh
+	../deploy.sh
 
 # Run migrations
 migrate:

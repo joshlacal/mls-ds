@@ -651,11 +651,7 @@ pub(crate) async fn compare_exact_application_entry(
         _ => false,
     };
 
-    if status != "accepted" || accepted_entry_seq != Some(seq_i64) || !send_payload_matches {
-        return Ok(false);
-    }
-
-    Ok(true)
+    Ok(status == "accepted" && accepted_entry_seq == Some(seq_i64) && send_payload_matches)
 }
 
 // ===========================================================================

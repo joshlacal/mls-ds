@@ -767,9 +767,8 @@ pub(crate) struct TestHttpsRelationshipTransport {
 }
 
 #[cfg(feature = "test-support")]
-static TEST_HTTPS_RELATIONSHIP_TRANSPORT: once_cell::sync::OnceCell<
-    TestHttpsRelationshipTransport,
-> = once_cell::sync::OnceCell::new();
+static TEST_HTTPS_RELATIONSHIP_TRANSPORT: std::sync::OnceLock<TestHttpsRelationshipTransport> =
+    std::sync::OnceLock::new();
 
 /// Install one CA-validated HTTPS authority for the external-process request
 /// harness. This does not seed relationship evidence or alter the projection
@@ -806,8 +805,7 @@ pub(crate) fn install_test_https_relationship_transport(
     let mut client = reqwest::Client::builder()
         .no_proxy()
         .redirect(RedirectPolicy::none())
-        .tls_built_in_root_certs(false)
-        .add_root_certificate(certificate);
+        .tls_certs_only([certificate]);
     for host in &hosts {
         client = client.resolve(host, loopback);
     }
@@ -4833,10 +4831,7 @@ fn block_projection_fence_valid_at<T: PublicTransport>(
                     .zip(&evidence.relationships)
                     .all(|(target, row)| row.actor == request.actor && row.target == *target)
         });
-    if !valid || kinds.len() > 1 || (!plan.requests.is_empty() && kinds.len() != 1) {
-        return false;
-    }
-    true
+    valid && kinds.len() <= 1 && (plan.requests.is_empty() || kinds.len() == 1)
 }
 
 pub fn consume_traffic_projection<T: PublicTransport>(
@@ -4937,10 +4932,7 @@ fn traffic_projection_fence_valid_at<T: PublicTransport>(
                     .zip(&evidence.relationships)
                     .all(|(target, row)| row.actor == request.actor && row.target == *target)
         });
-    if !valid || (kinds.len() > 1) {
-        return false;
-    }
-    true
+    valid && kinds.len() <= 1
 }
 
 #[cfg(test)]

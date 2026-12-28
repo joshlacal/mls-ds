@@ -23,20 +23,15 @@ reqwest = { version = "0.12", features = ["json"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-jsonwebtoken = "9"
 uuid = { version = "1", features = ["v4"] }
 rand = "0.8"
 chrono = "0.4"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 base64 = "0.22"
 anyhow = "1"
 async-trait = "0.1"
 catbird_mls = { path = "../../catbird-mls", features = ["e2e-aad", "legacy-orchestrator"] }
-petrel-catbird = { path = "../../PetrelCatbird/rust/petrel-catbird" }
 petrel-core = { path = "../../Petrel/rust/petrel-core" }
 hex = "0.4"
-ulid = "1.2.1"
 p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 sha2 = "0.10"
@@ -58,3 +53,8 @@ aes-gcm = "0.10"
 hmac = "0.12"
 urlencoding = "2"
 bird-daemon = { path = "../../BIRDaemon", default-features = false, features = ["test-support"] }
+
+[package.metadata.cargo-machete]
+# Active via `#[path = "../../e2e-tests/tests/support/native_spaces.rs"]`
+# in `tests/federation_spaces_full_cutover.rs`, which cargo-machete does not follow.
+ignored = ["petrel-core", "multibase"]

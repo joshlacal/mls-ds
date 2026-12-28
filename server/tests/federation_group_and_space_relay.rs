@@ -509,7 +509,7 @@ async fn a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_hom
     use serde_json::Value;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::{future::Future, pin::Pin};
-    use tower_util::ServiceExt as _;
+    use tower::ServiceExt as _;
     type Reply = Pin<Box<dyn Future<Output = Result<::http::Response<Vec<u8>>, String>> + Send>>;
     const SEQ: &str = "did:web:relay-seq.example.com";
     const HOME: &str = "did:web:relay-sender-home.example.com";
@@ -1258,7 +1258,7 @@ async fn send_at(
     device: &http::Device,
     signed: &serde_json::Value,
 ) -> (StatusCode, Option<String>, serde_json::Value) {
-    use tower_util::ServiceExt as _;
+    use tower::ServiceExt as _;
     let body = serde_json::to_vec(&json!({ "signedRequest": signed })).unwrap();
     catbird_server::sim_hooks::scope_sim_ds(Arc::clone(hooks), async {
         let request = http::unsigned_json_request(device, "blue.catbird.chat.sendMessage", body);
@@ -1672,7 +1672,7 @@ async fn stateless_3a_space_credential_and_read_relays_preserve_headers_reject_s
         }))
         .unwrap(),
     );
-    let read_resp = tower_util::ServiceExt::oneshot(home_router, read_req)
+    let read_resp = tower::ServiceExt::oneshot(home_router, read_req)
         .await
         .unwrap();
     assert_eq!(read_resp.status(), StatusCode::OK);

@@ -1,5 +1,9 @@
 /target
 
+# Compiled server binaries outside /target and local test tokens
+catbird-server
+test_token_*.txt
+
 # Environment files with secrets
 .env
 .env.local
