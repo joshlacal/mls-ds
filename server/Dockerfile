@@ -15,7 +15,9 @@ FROM chef AS planner
 COPY --from=petrel --exclude=target / /Petrel/rust
 COPY --from=petrel-catbird --exclude=target / /PetrelCatbird/rust/petrel-catbird
 # server/Cargo.toml: labyrinth-protocol = { path = "../../labyrinth/labyrinth-protocol" }
-COPY --from=labyrinth-protocol / /labyrinth/labyrinth-protocol
+# labyrinth-protocol/Cargo.toml inherits dependencies from ../Cargo.toml, so the
+# context supplies the labyrinth workspace root rather than the subdirectory alone.
+COPY --from=labyrinth-protocol --exclude=target / /labyrinth
 
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo .cargo
@@ -28,7 +30,7 @@ FROM chef AS cacher
 
 COPY --from=petrel --exclude=target / /Petrel/rust
 COPY --from=petrel-catbird --exclude=target / /PetrelCatbird/rust/petrel-catbird
-COPY --from=labyrinth-protocol / /labyrinth/labyrinth-protocol
+COPY --from=labyrinth-protocol --exclude=target / /labyrinth
 
 COPY --from=planner /build/recipe.json recipe.json
 COPY .cargo .cargo
