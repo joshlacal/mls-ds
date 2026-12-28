@@ -1406,7 +1406,6 @@ mod tests {
     use super::*;
     use p256::ecdsa::SigningKey;
     use p256::pkcs8::{EncodePrivateKey, LineEnding};
-    use rand::rngs::OsRng;
 
     #[test]
     fn every_receipted_control_kind_selects_only_its_signed_coordinate() {

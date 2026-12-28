@@ -16,7 +16,7 @@ use catbird_server::{
 use p256::ecdsa::{signature::Signer as _, Signature, SigningKey};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tower_util::ServiceExt;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 pub const ISSUER: &str = "did:web:api.catbird.blue";

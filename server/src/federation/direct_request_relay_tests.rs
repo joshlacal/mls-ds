@@ -793,6 +793,100 @@ async fn c33_lost_prepare_answer_replays_the_retained_prepared_outcome() {
     );
 }
 
+/// The winner has a good projection and waits for the operation lock.
+/// Its duplicate sees no receipt yet and fails its unlocked observation.
+/// Restore the fixture table before the lock is released so only the
+/// duplicate's preflight fails, never the locked work of either caller.
+pub(super) async fn duplicate_during_projection_outage<T, F>(
+    pool: &DbPool,
+    lock_key: String,
+    request: impl Fn() -> F,
+) -> (T, T)
+where
+    F: std::future::Future<Output = T>,
+{
+    async fn wait_for_admission(pool: &DbPool, count: i64) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+                     AND wait_event = 'advisory' AND cardinality(pg_blocking_pids(pid)) > 0",
+                )
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                if waiting == count {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected {count} direct requests waiting on admission"));
+    }
+
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(lock_key)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let (winner, (duplicate, ())) = tokio::join!(request(), async {
+        wait_for_admission(pool, 1).await;
+        rename(
+            pool,
+            "relationship_projection_snapshots",
+            "offline_snapshots",
+        )
+        .await;
+        tokio::join!(request(), async {
+            wait_for_admission(pool, 2).await;
+            rename(
+                pool,
+                "offline_snapshots",
+                "relationship_projection_snapshots",
+            )
+            .await;
+            holder.commit().await.unwrap();
+        })
+    });
+    (winner, duplicate)
+}
+
+#[tokio::test]
+async fn a_concurrent_prepare_replays_even_if_its_projection_lookup_failed() {
+    let (_db, pool, network, sender, _, hooks, router, _) = relay_home(None).await;
+    let recipient = format!(
+        "did:web:dr-relay-local-{}.example.com",
+        Uuid::new_v4().simple()
+    );
+    network.declare_user(&recipient, SENDER_DS);
+    seed_published_request_keys(&pool, &recipient, 2)
+        .await
+        .unwrap();
+    let request_id = Uuid::new_v4();
+    let signed = sender.sign(DirectRequestKind::Prepare, &recipient, request_id);
+    let mut pair = [sender.device.did.as_str(), recipient.as_str()];
+    pair.sort();
+    let lock = format!("chat-direct-request-pair:{}:{}", pair[0], pair[1]);
+    let (winner, duplicate) = duplicate_during_projection_outage(&pool, lock, || {
+        call(&router, &hooks, &sender, PREPARE, &signed)
+    })
+    .await;
+    assert_eq!(winner.0, StatusCode::OK, "winner: {winner:?}");
+    assert_eq!(
+        winner.2["outcome"]["preparation"]["requestId"],
+        json!(request_id)
+    );
+    assert_eq!(duplicate, winner);
+    assert_eq!(
+        package_refs(&pool, "direct_request_selected_devices", request_id)
+            .await
+            .len(),
+        1
+    );
+}
+
 /// This home coordinates a pair it also homes. A DID document its policy
 /// source does not find is an authoritative answer: the durable signed
 /// `RequestPolicyDenied`, which replays after the source recovers. While that

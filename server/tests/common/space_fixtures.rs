@@ -4,7 +4,7 @@
 use anyhow::{ensure, Context, Result};
 use axum::http::HeaderMap;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use p256::{ecdsa::SigningKey, elliptic_curve::sec1::ToEncodedPoint, PublicKey, SecretKey};
+use p256::{ecdsa::SigningKey, elliptic_curve::sec1::ToSec1Point, PublicKey, SecretKey};
 use petrel_spaces::{MacProfile, SigningKeyPair, SpaceRequestHeaders, VerifiedCommitMac};
 use serde_json::{json, Value};
 

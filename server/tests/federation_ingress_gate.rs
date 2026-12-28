@@ -25,7 +25,7 @@ use catbird_server::{
     storage::DbPool,
 };
 use serde_json::Value;
-use tower_util::ServiceExt;
+use tower::ServiceExt;
 
 const KILL_SWITCH: &str = "FEDERATION_EMERGENCY_KILL_SWITCH";
 const SELF_DID: &str = "did:web:ingress-gate.example";

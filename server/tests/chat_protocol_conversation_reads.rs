@@ -25,7 +25,7 @@ use catbird_server::{
 };
 use p256::ecdsa::SigningKey;
 use serde_json::Value;
-use tower_util::ServiceExt;
+use tower::ServiceExt;
 
 #[derive(Clone)]
 struct TestState {

@@ -95,8 +95,10 @@ async fn ensure_federation_peers_table(pool: &PgPool) {
 }
 
 fn test_signer(did: &str) -> (AckSigner, p256::ecdsa::VerifyingKey, SigningKey) {
-    let mut rng = rand::thread_rng();
-    let signing_key = SigningKey::random(&mut rng);
+    let signing_key = {
+        use p256::elliptic_curve::Generate;
+        SigningKey::generate()
+    };
     let verifying_key = *signing_key.verifying_key();
     let signer = AckSigner::new(signing_key.clone(), did.to_string());
     (signer, verifying_key, signing_key)

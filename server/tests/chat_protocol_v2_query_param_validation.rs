@@ -25,7 +25,7 @@ use catbird_server::{
 };
 use p256::ecdsa::SigningKey;
 use serde_json::Value;
-use tower_util::ServiceExt;
+use tower::ServiceExt;
 
 #[derive(Clone)]
 struct TestState {
@@ -749,11 +749,10 @@ async fn get_subscription_ticket_rejects_malformed_content_type_params() {
 #[tokio::test]
 async fn inventory_session_capability_round_trip_emitter_to_consumers() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    use rand::{rngs::OsRng, RngCore};
 
     // Generate a fresh random 32-byte secret capability as getConversations does at runtime
     let mut random_bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut random_bytes);
+    getrandom::fill(&mut random_bytes).expect("OS CSPRNG");
     let emitted_capability = URL_SAFE_NO_PAD.encode(random_bytes);
     assert_eq!(emitted_capability.len(), 43);
 

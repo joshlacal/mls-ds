@@ -60,7 +60,7 @@ use p256::ecdsa::{Signature as P256Signature, SigningKey as P256SigningKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::Row as _;
-use tower_util::ServiceExt;
+use tower::ServiceExt;
 use transcript::{
     build_verified_application_entry, build_verified_control_entry,
     decode_and_verify_signed_mutation, decode_canonical_signed_mutation,

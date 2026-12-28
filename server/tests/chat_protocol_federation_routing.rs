@@ -60,7 +60,7 @@ use p256::ecdsa::{Signature as P256Signature, SigningKey as P256SigningKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tls_codec::{Deserialize as _, VLBytes};
-use tower_util::ServiceExt;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 use catbird_server::chat_protocol::federation_routing::{
@@ -289,7 +289,8 @@ fn sign_jwt(header: Value, claims: Value, key: &P256SigningKey) -> String {
     let encoded_header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
     let encoded_claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
     let signing_input = format!("{encoded_header}.{encoded_claims}");
-    let signature: P256Signature = key.sign(signing_input.as_bytes());
+    let signature: P256Signature =
+        p256::ecdsa::signature::Signer::sign(key, signing_input.as_bytes());
     format!(
         "{signing_input}.{}",
         URL_SAFE_NO_PAD.encode(signature.to_bytes())

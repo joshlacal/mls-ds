@@ -1,8 +1,6 @@
 [workspace]
-# Build the delivery service by default. The legacy lexicon generator remains
-# available to the explicit code-generation command.
 default-members = ["server"]
-members = ["server", "codegen"]
+members = ["server"]
 exclude = ["e2e-tests", "e2e-birdaemon"]
 resolver = "2"
 
@@ -13,6 +11,37 @@ authors = ["Catbird Team"]
 license = "MIT"
 
 [workspace.dependencies]
+aes-gcm = "0.11"
+anyhow = "1"
+axum = { version = "0.8", features = ["macros", "ws"] }
+base64 = "0.23"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+cid = { version = "0.11", features = ["serde"] }
+curve25519-dalek = "5"
+ed25519-dalek = { version = "3", features = ["rand_core"] }
+futures = "0.3"
+getrandom = "0.4"
+hex = "0.4.3"
+hmac = "0.13"
+http = "1.0"
+multibase = "0.9"
+rand = "0.10"
+reqwest = { version = "0.13", features = ["json", "query"] }
 serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+serde_ipld_dagcbor = "0.6"
 serde_json = "1"
+sha2 = "0.11"
+subtle = "2"
+tempfile = "3"
+thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace", "cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
+zeroize = "1"

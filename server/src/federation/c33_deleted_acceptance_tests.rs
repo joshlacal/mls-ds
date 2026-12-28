@@ -472,7 +472,7 @@ impl PendingPair {
     ) -> (StatusCode, Option<String>, Vec<u8>) {
         let body = serde_json::to_vec(&json!({ "directRequest": acceptance })).unwrap();
         let response = scope_sim_ds(Arc::clone(hooks), async {
-            tower_util::ServiceExt::oneshot(
+            tower::ServiceExt::oneshot(
                 router.clone(),
                 http::unsigned_json_request(&self.device, ACCEPT_CONVERSATION, body),
             )
@@ -1134,6 +1134,74 @@ fn answered(
     answer: &(StatusCode, Option<String>, Value),
 ) -> (StatusCode, Option<&str>, Option<&str>) {
     (answer.0, answer.1.as_deref(), answer.2["error"].as_str())
+}
+
+#[tokio::test]
+async fn a_concurrent_acceptance_replays_even_if_its_projection_lookup_failed() {
+    use super::super::super::direct_request_relay::duplicate_during_projection_outage;
+
+    let p = PendingPair::new(C33_HOME).await;
+    scope_ds_clock(p.clock.clone(), async {
+        let acceptance = p.acceptance();
+        let lock = format!("chat-operation-id:{}", p.fixture.request_id);
+        let (winner, duplicate) = duplicate_during_projection_outage(&p.seq_pool, lock, || {
+            p.raw_answer_at(&p.seq_router, &p.seq_hooks, &acceptance)
+        })
+        .await;
+        assert_eq!(winner.0, StatusCode::OK);
+        assert_eq!(duplicate, winner, "replay must return the stored bytes");
+        assert_eq!(p.coordinator_state().await.0, [1, 2]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn malformed_acceptance_evidence_is_not_an_observed_block() {
+    let p = PendingPair::new(C33_HOME).await;
+    scope_ds_clock(p.clock.clone(), async {
+        let (acceptance, before) = (p.acceptance(), p.coordinator_state().await);
+        *p.relationships.lock().unwrap() = Some(Ok(PublicResponse::json(200, json!({}))));
+        let answer = p.answer_at(&p.seq_router, &p.seq_hooks, &acceptance).await;
+        assert_eq!(
+            answered(&answer),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                None,
+                Some("RelationshipPolicyUnavailable")
+            ),
+            "malformed evidence: {}",
+            answer.2
+        );
+        assert_eq!(p.coordinator_state().await, before);
+    })
+    .await;
+
+    let p = PendingPair::new(C33_SEQ).await;
+    scope_ds_clock(p.clock.clone(), async {
+        let (acceptance, before) = (p.acceptance(), p.coordinator_state().await);
+        *p.relationships.lock().unwrap() = Some(Ok(PublicResponse::json(200, json!({}))));
+        let failure = scope_sim_ds(
+            Arc::clone(&p.seq_hooks),
+            coordinator_accept_direct_request(
+                &p.seq_pool,
+                &p.seq_runtime,
+                C33_HOME,
+                p.fixture.conversation_id,
+                &acceptance,
+            ),
+        )
+        .await
+        .expect_err("malformed evidence");
+        assert!(
+            matches!(
+                &failure,
+                crate::federation::FederationError::RemoteError { status: 400, .. }
+            ),
+            "malformed evidence: {failure:?}"
+        );
+        assert_eq!(p.coordinator_state().await, before);
+    })
+    .await;
 }
 
 /// P accepts at its coordinator while the pair is blocked: the declared

@@ -7,6 +7,9 @@ use super::direct_request_preparation::{
 };
 use super::direct_request_receipts::DirectRequestReceiptSigner;
 use super::direct_request_retention;
+use super::relationship::{
+    prefetch_direct_request_preparation_projection, RelationshipRepositoryError,
+};
 use crate::chat_protocol::{
     relationship_policy::{PublicTransport, RelationshipAuthority},
     request_push::request_push_event_payload_digest,
@@ -17,7 +20,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 #[path = "direct_request_publication_charge.rs"]
@@ -122,6 +125,31 @@ async fn terminal(
     ))
 }
 
+/// A preparation outlives its relationship evidence. Refresh the same pair's
+/// projection before taking the pair or operation locks. The unlocked probe
+/// only avoids network work for replays and requests without a preparation.
+pub(crate) async fn prefetch_publication_policy<T: PublicTransport>(
+    pool: &PgPool,
+    request_id: Uuid,
+    actor_did: &str,
+    recipient_did: &str,
+    policy: &RelationshipAuthority<T>,
+) -> Result<(), RelationshipRepositoryError> {
+    let prepared: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM chat.direct_request_attempts \
+         WHERE request_id=$1 AND actor_did=$2 AND recipient_did=$3 AND status='prepared')",
+    )
+    .bind(request_id)
+    .bind(actor_did)
+    .bind(recipient_did)
+    .fetch_one(pool)
+    .await?;
+    if !prepared {
+        return Ok(());
+    }
+    prefetch_direct_request_preparation_projection(pool, actor_did, recipient_did, policy).await
+}
+
 /// Does not write a candidate conversation. Terminal decisions are durably
 /// recorded under the same operation lock as cancel; caller commits that result.
 pub(crate) async fn prepare_publication<T: PublicTransport>(
@@ -132,6 +160,7 @@ pub(crate) async fn prepare_publication<T: PublicTransport>(
     policy: &RelationshipAuthority<T>,
     now: DateTime<Utc>,
     producers_enabled: bool,
+    policy_prefetch: Result<(), RelationshipRepositoryError>,
 ) -> Result<PublicationPreparation, PublicationError> {
     let candidate = match preparation::admit_publication(tx, principal, raw, now).await? {
         DirectRequestPublicationAdmission::Terminal(bytes) => {
@@ -159,7 +188,13 @@ pub(crate) async fn prepare_publication<T: PublicTransport>(
         )
         .await;
     }
-    if let Err(error) = candidate.validate_policy(tx, policy).await {
+    // A completed replay or preparation conflict above outranks a failed
+    // refresh. Success still needs the locked read set and quota check.
+    let decision = match policy_prefetch {
+        Ok(()) => candidate.validate_policy(tx, policy).await,
+        Err(error) => Err(preparation::policy_failure(error)),
+    };
+    if let Err(error) = decision {
         // An unavailable policy source or database decided nothing.
         if error.is_transient() {
             return Err(error.into());

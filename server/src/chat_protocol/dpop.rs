@@ -208,6 +208,76 @@ pub struct PreReplayCryptographicVerification {
 }
 
 impl PreReplayCryptographicVerification {
+    /// Replicate pre-replay verification evidence solely when retrying a
+    /// `SignedOperationAdmission` after a rolled-back transaction (for example,
+    /// on `StaleOrMissingProjection`), avoiding double replay-nonce consumption.
+    /// `PreReplayCryptographicVerification` intentionally remains `!Clone`.
+    pub(crate) fn clone_for_rolled_back_retry(&self) -> Self {
+        let evidence = match &self.evidence {
+            PreReplayAuthenticationEvidence::StandardService(e) => {
+                PreReplayAuthenticationEvidence::StandardService(StandardServiceEvidence {
+                    principal: e.principal.clone(),
+                    subject: e.subject.clone(),
+                    device_id: e.device_id.clone(),
+                    endpoint: e.endpoint.clone(),
+                    method: e.method.clone(),
+                    trusted_instant: e.trusted_instant.clone(),
+                    enrollment_body: e
+                        .enrollment_body
+                        .as_ref()
+                        .map(VerifiedEnrollmentBody::clone_for_rolled_back_retry),
+                    token_iat: e.token_iat,
+                    token_exp: e.token_exp,
+                    token_sha256: e.token_sha256,
+                    jti_sha256: e.jti_sha256,
+                })
+            }
+            PreReplayAuthenticationEvidence::LegacyDpop(e) => {
+                PreReplayAuthenticationEvidence::LegacyDpop(LegacyDpopEvidence {
+                    subject: e.subject.clone(),
+                    audience: e.audience.clone(),
+                    device_id: e.device_id.clone(),
+                    dpop_jkt: e.dpop_jkt.clone(),
+                    token_replay: TokenReplayIdentity {
+                        issuer: e.token_replay.issuer.clone(),
+                        jti: e.token_replay.jti.clone(),
+                    },
+                    proof_replay: ProofReplayIdentity {
+                        jkt: e.proof_replay.jkt.clone(),
+                        jti: e.proof_replay.jti.clone(),
+                    },
+                    auth_transaction_replay: e.auth_transaction_replay.as_ref().map(|t| {
+                        AuthTransactionReplayIdentity {
+                            issuer: t.issuer.clone(),
+                            auth_txn: t.auth_txn.clone(),
+                        }
+                    }),
+                    enrollment: e.enrollment.as_ref().map(|g| EnrollmentGrantEvidence {
+                        key_id: g.key_id.clone(),
+                        signing_key_sha256: g.signing_key_sha256,
+                        enrollment_transcript_sha256: g.enrollment_transcript_sha256,
+                        auth_time: g.auth_time,
+                    }),
+                    enrollment_body: e
+                        .enrollment_body
+                        .as_ref()
+                        .map(VerifiedEnrollmentBody::clone_for_rolled_back_retry),
+                    endpoint: e.endpoint.clone(),
+                    method: e.method.clone(),
+                    htu: e.htu.clone(),
+                    trusted_instant: e.trusted_instant.clone(),
+                    chat_instance: e.chat_instance.clone(),
+                    token_iat: e.token_iat,
+                    token_exp: e.token_exp,
+                    proof_iat: e.proof_iat,
+                    token_sha256: e.token_sha256,
+                    proof_sha256: e.proof_sha256,
+                })
+            }
+        };
+        Self { evidence }
+    }
+
     pub const fn is_standard_service_auth(&self) -> bool {
         matches!(
             self.evidence,

@@ -27,7 +27,7 @@ use ed25519_dalek::SigningKey as Ed25519SigningKey;
 use p256::ecdsa::{signature::Signer, Signature as P256Signature, SigningKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tower_util::ServiceExt;
+use tower::ServiceExt;
 
 use crate::{
     chat_protocol::{

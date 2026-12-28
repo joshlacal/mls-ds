@@ -48,19 +48,19 @@ use catbird_server::{
             revoke_inactive_space_credentials_for_conversation,
             revoke_user_space_credentials_across_conversations,
         },
-        space_host_router, SpaceHostConfig, SpaceHostRuntime,
+        space_host_router, SpaceHostConfig, SpaceHostLimits, SpaceHostRuntime,
     },
 };
 use chrono::{DateTime, Utc};
+use p256::elliptic_curve::Generate;
 use p256::{
     ecdsa::SigningKey as P256SigningKey, pkcs8::EncodePrivateKey, PublicKey as P256PublicKey,
     SecretKey as P256Secret,
 };
-use rand::rngs::OsRng;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
-use tower_util::ServiceExt;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 fn p256_pem(sk: &P256SigningKey) -> String {
@@ -451,8 +451,8 @@ async fn space_host_enforces_active_vs_historical_rosters_replay_revocation_and_
     let recip_cred = recip_cred_json["credential"].as_str().unwrap().to_string();
 
     // 2. Pending / unaccepted C33 direct-request target MUST be denied authorizeSpaceSync & excluded from listWriters!
-    let receipt_key = P256SigningKey::random(&mut OsRng);
-    let service_key = P256SigningKey::random(&mut OsRng);
+    let receipt_key = P256SigningKey::generate();
+    let service_key = P256SigningKey::generate();
     let receipt_doc = catbird_server::identity::did_doc::build_direct_request_receipt_did_document(
         authority_did,
         receipt_key.verifying_key(),
@@ -860,7 +860,7 @@ async fn space_host_enforces_active_vs_historical_rosters_replay_revocation_and_
         charlie_did,
         Utc::now(),
         Some(&catbird_server::federation::receipt::I13ReceiptSigner::new(
-            P256SigningKey::random(&mut OsRng),
+            P256SigningKey::generate(),
             authority_did.to_owned(),
         )),
     )
@@ -1381,9 +1381,9 @@ async fn grant_removed_during_callback_confirmation_cannot_issue_a_credential() 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, callback).await.unwrap() });
-    let authority_key = P256SigningKey::random(&mut OsRng);
-    let reader_key = P256SigningKey::random(&mut OsRng);
-    let pop = P256SigningKey::random(&mut OsRng);
+    let authority_key = P256SigningKey::generate();
+    let reader_key = P256SigningKey::generate();
+    let pop = P256SigningKey::generate();
     let host = Arc::new(SpaceHostRuntime::new(
         pool.clone(),
         SpaceHostConfig::for_test(authority.to_owned(), authority_key.clone()),
@@ -1441,9 +1441,9 @@ async fn shared_callback_retains_only_independently_authorized_readers() {
         "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0"
     ).bind(fixture.conversation_id).fetch_one(&pool).await.unwrap();
     let (endpoint, notices) = start_mock_pds_and_syncer().await;
-    let authority_key = P256SigningKey::random(&mut OsRng);
-    let key = P256SigningKey::random(&mut OsRng);
-    let pop = P256SigningKey::random(&mut OsRng);
+    let authority_key = P256SigningKey::generate();
+    let key = P256SigningKey::generate();
+    let pop = P256SigningKey::generate();
     let host = Arc::new(SpaceHostRuntime::new(
         pool.clone(),
         SpaceHostConfig::for_test(authority.to_owned(), authority_key),
@@ -1584,4 +1584,705 @@ async fn shared_callback_retains_only_independently_authorized_readers() {
         .map(|n| n.body["token"].clone())
         .collect();
     assert_eq!(updates, vec![json!("shared-confirmed-registration")]);
+}
+
+#[tokio::test]
+async fn put_record_enforces_writer_and_space_quotas_and_net_overwrite_delta() {
+    let _env = SPACE_HOST_ENV.lock().await;
+    let authority = "did:web:ds-space.example.com";
+    std::env::set_var("SERVICE_DID", authority);
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
+    let pool = db.connect(4).await;
+    common::http_acceptance::ensure_fence(&pool).await;
+    let fixture = seed_clean_slate_application_fixture(&pool, false, authority, None)
+        .await
+        .unwrap();
+    let space: String = sqlx::query_scalar(
+        "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
+    )
+    .bind(fixture.conversation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let authority_key = P256SigningKey::generate();
+    let sender_key = P256SigningKey::generate();
+    let recipient_key = P256SigningKey::generate();
+
+    // Measure the encoded CBOR size of a small payload (~120 bytes) so our byte quotas are exact.
+    let limits = SpaceHostLimits {
+        max_writer_records: 2,
+        max_writer_bytes: 320,
+        max_space_records: 3,
+        max_space_bytes: 430,
+        ..SpaceHostLimits::default()
+    };
+    let host = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority.to_owned(), authority_key.clone()).with_limits(limits),
+    ));
+    host.register_test_did_endpoint(
+        &fixture.sender_did,
+        sender_key.verifying_key(),
+        "https://sender.example.test",
+    );
+    host.register_test_did_endpoint(
+        &fixture.recipient_did,
+        recipient_key.verifying_key(),
+        "https://recipient.example.test",
+    );
+    let app = space_host_router(host.clone());
+
+    let put_record = |writer_did: &str, writer_key: &P256SigningKey, rkey: &str, pad: usize| {
+        let app = app.clone();
+        let space = space.clone();
+        let writer_did = writer_did.to_owned();
+        let rkey = rkey.to_owned();
+        let jwt = mint_service_jwt_es256(
+            &writer_did,
+            writer_key,
+            &format!("{authority}#atproto_mls"),
+            "com.atproto.space.putRecord",
+        );
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.putRecord")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {jwt}"))
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space,
+                        "repo": writer_did,
+                        "collection": "blue.catbird.partridge.test",
+                        "rkey": rkey,
+                        "record": {
+                            "$type": "blue.catbird.partridge.test",
+                            "payload": "x".repeat(pad),
+                        },
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 65_536)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            (status, body)
+        }
+    };
+
+    // 1. Writer 1 writes 2 records (~115 bytes each, total ~230 bytes <= 320).
+    let (status, _) = put_record(&fixture.sender_did, &sender_key, "3k2quota0001", 60).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = put_record(&fixture.sender_did, &sender_key, "3k2quota0002", 60).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 2. Third distinct record for writer 1 exceeds max_writer_records (2).
+    let (status, body) = put_record(&fixture.sender_did, &sender_key, "3k2quota0003", 10).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["error"], "QuotaExceeded");
+
+    // 3. Overwriting an existing record at the writer record cap is allowed when net byte delta fits.
+    //    Record 1 grows from 60 -> 120 bytes (+60 net, total ~290 <= 320).
+    let (status, _) = put_record(&fixture.sender_did, &sender_key, "3k2quota0001", 120).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 4. Overwriting an existing record that pushes net writer bytes over max_writer_bytes (320) is rejected.
+    let (status, body) = put_record(&fixture.sender_did, &sender_key, "3k2quota0001", 200).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["error"], "QuotaExceeded");
+
+    // 5. Writer 2 tries to write a record that fits writer 2's own byte cap (320),
+    //    but pushes total Space bytes (~290 + ~210 = ~500) above max_space_bytes (430).
+    let (status, body) =
+        put_record(&fixture.recipient_did, &recipient_key, "3k2quota000a", 160).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["error"], "QuotaExceeded");
+
+    // 6. Writer 2 writes a smaller record (~95 bytes, Space total ~385 <= 430, Space records = 3).
+    let (status, _) = put_record(&fixture.recipient_did, &recipient_key, "3k2quota000a", 40).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 7. Writer 2 writes a second record: fits writer 2's record cap (2) and byte cap,
+    //    but exceeds max_space_records (3).
+    let (status, body) =
+        put_record(&fixture.recipient_did, &recipient_key, "3k2quota000b", 10).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["error"], "QuotaExceeded");
+}
+
+#[tokio::test]
+async fn get_repo_enforces_export_concurrency_and_size_caps() {
+    let _env = SPACE_HOST_ENV.lock().await;
+    let authority = "did:web:ds-space.example.com";
+    std::env::set_var("SERVICE_DID", authority);
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
+    let pool = db.connect(4).await;
+    common::http_acceptance::ensure_fence(&pool).await;
+    let fixture = seed_clean_slate_application_fixture(&pool, false, authority, None)
+        .await
+        .unwrap();
+    let space: String = sqlx::query_scalar(
+        "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
+    )
+    .bind(fixture.conversation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let (endpoint, _notices) = start_mock_pds_and_syncer().await;
+    let authority_key = P256SigningKey::generate();
+    let sender_key = P256SigningKey::generate();
+    let pop_key = P256SigningKey::generate();
+
+    let host = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority.to_owned(), authority_key.clone()).with_limits(
+            SpaceHostLimits {
+                max_export_concurrency: 1,
+                max_export_records: 10,
+                max_export_bytes: 16 * 1024,
+                ..SpaceHostLimits::default()
+            },
+        ),
+    ));
+    host.register_test_did_endpoint(&fixture.sender_did, sender_key.verifying_key(), &endpoint);
+    let app = space_host_router(host.clone());
+
+    // Authorize a Space read credential for sender_did.
+    let auth_resp = reader_subscription(
+        app.clone(),
+        &space,
+        &fixture.sender_did,
+        &sender_key,
+        &pop_key,
+        &endpoint,
+        "export-cap-test-token",
+    )
+    .await;
+    assert_eq!(auth_resp.status(), StatusCode::OK);
+    let auth_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(auth_resp.into_body(), 65_536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let credential = auth_body["credential"].as_str().unwrap().to_owned();
+
+    // Seed two hosted records for sender_did via putRecord.
+    for (rkey, pad) in [("3k2exp000001", 80), ("3k2exp000002", 80)] {
+        let jwt = mint_service_jwt_es256(
+            &fixture.sender_did,
+            &sender_key,
+            &format!("{authority}#atproto_mls"),
+            "com.atproto.space.putRecord",
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/xrpc/com.atproto.space.putRecord")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {jwt}"))
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "space": space,
+                    "repo": fixture.sender_did,
+                    "collection": "blue.catbird.partridge.test",
+                    "rkey": rkey,
+                    "record": {
+                        "$type": "blue.catbird.partridge.test",
+                        "payload": "z".repeat(pad),
+                    },
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    let call_get_repo = |router: &Router| {
+        let router = router.clone();
+        let space = space.clone();
+        let repo = fixture.sender_did.clone();
+        let credential = credential.clone();
+        let pop_key = pop_key.clone();
+        async move {
+            let mut req = Request::builder()
+                .uri(format!(
+                    "/xrpc/com.atproto.space.getRepo?space={}&repo={}",
+                    urlencoding::encode(&space),
+                    urlencoding::encode(&repo),
+                ))
+                .body(Body::empty())
+                .unwrap();
+            *req.headers_mut() = build_signed_space_headers(
+                &pop_key,
+                &credential,
+                authority,
+                Utc::now().timestamp() as u64,
+                &Uuid::new_v4().to_string(),
+            );
+            router.oneshot(req).await.unwrap()
+        }
+    };
+
+    // 1. Concurrency cap: saturate the single export permit -> 503 ExportOverloaded with Retry-After.
+    let held_permit = host
+        .try_acquire_export_permit()
+        .expect("single export permit available");
+    let overloaded = call_get_repo(&app).await;
+    assert_eq!(overloaded.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(overloaded.headers().contains_key("retry-after"));
+    let overloaded_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(overloaded.into_body(), 65_536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(overloaded_body["error"], "ExportOverloaded");
+    drop(held_permit);
+
+    // 2. Once permit is released, get_repo returns 200 OK with a valid .star archive.
+    let ok_resp = call_get_repo(&app).await;
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(
+        ok_resp.headers().get("content-type").unwrap(),
+        "application/vnd.dasl.star"
+    );
+    let star_bytes = axum::body::to_bytes(ok_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert!(petrel_spaces::read_star_metadata(&star_bytes).is_ok());
+
+    // 3. Export row cap: max_export_records = 1 rejects a 2-record repo before buffering.
+    let row_capped_host = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority.to_owned(), authority_key.clone()).with_limits(
+            SpaceHostLimits {
+                max_export_records: 1,
+                max_export_bytes: 16 * 1024,
+                ..SpaceHostLimits::default()
+            },
+        ),
+    ));
+    row_capped_host.register_test_did_endpoint(
+        &fixture.sender_did,
+        sender_key.verifying_key(),
+        &endpoint,
+    );
+    let row_capped_resp = call_get_repo(&space_host_router(row_capped_host)).await;
+    assert_eq!(row_capped_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let row_capped_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(row_capped_resp.into_body(), 65_536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(row_capped_body["error"], "RepoTooLarge");
+
+    // 4. Export byte cap: max_export_bytes = 64 rejects the ~260-byte repo before buffering.
+    let byte_capped_host = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority.to_owned(), authority_key).with_limits(
+            SpaceHostLimits {
+                max_export_records: 10,
+                max_export_bytes: 64,
+                ..SpaceHostLimits::default()
+            },
+        ),
+    ));
+    byte_capped_host.register_test_did_endpoint(
+        &fixture.sender_did,
+        sender_key.verifying_key(),
+        &endpoint,
+    );
+    let byte_capped_resp = call_get_repo(&space_host_router(byte_capped_host)).await;
+    assert_eq!(byte_capped_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let byte_capped_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(byte_capped_resp.into_body(), 65_536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(byte_capped_body["error"], "RepoTooLarge");
+}
+
+fn sign_custom_service_jwt_es256(key: &P256SigningKey, claims: Value) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use p256::ecdsa::{signature::Signer, Signature};
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","typ":"JWT"}"#);
+    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+    let signing_input = format!("{header}.{payload}");
+    let sig: Signature = key.sign(signing_input.as_bytes());
+    let norm = sig.normalize_s();
+    format!(
+        "{signing_input}.{}",
+        URL_SAFE_NO_PAD.encode(norm.to_bytes())
+    )
+}
+
+#[tokio::test]
+async fn space_host_unifies_service_jwt_auth_and_guards_check_access() {
+    let _env = SPACE_HOST_ENV.lock().await;
+    let authority_did = "did:web:ds-space-auth-guard.example.com";
+    std::env::set_var("SERVICE_DID", authority_did);
+    std::env::set_var("SELF_ENDPOINT", "https://ds-space-auth-guard.example.com");
+
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
+    let pool = db.connect(4).await;
+    common::http_acceptance::ensure_fence(&pool).await;
+
+    let fixture = seed_clean_slate_application_fixture(&pool, false, authority_did, None)
+        .await
+        .expect("seed active conversation");
+    let deleted_fixture = seed_clean_slate_application_fixture(&pool, false, authority_did, None)
+        .await
+        .expect("seed conversation to delete");
+
+    let active_space: String = sqlx::query_scalar(
+        "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
+    )
+    .bind(fixture.conversation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let deleted_space: String = sqlx::query_scalar(
+        "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
+    )
+    .bind(deleted_fixture.conversation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE chat.conversation_spaces SET deleted_at = NOW() WHERE space_uri = $1")
+        .bind(&deleted_space)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let nonexistent_space = format!(
+        "at:space/{authority_did}/blue.catbird.partridge.conversation/{}-0",
+        Uuid::new_v4()
+    );
+
+    let authority_key = P256SigningKey::from_bytes((&[0x61u8; 32]).into()).unwrap();
+    let sender_key = P256SigningKey::from_bytes((&[0x62u8; 32]).into()).unwrap();
+    let outsider_key = P256SigningKey::from_bytes((&[0x63u8; 32]).into()).unwrap();
+    let outsider_did = "did:web:outsider-prober.example.com";
+
+    let host_runtime = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority_did.to_string(), authority_key.clone()),
+    ));
+    host_runtime.register_test_did_endpoint(
+        &fixture.sender_did,
+        sender_key.verifying_key(),
+        "https://sender.example.test",
+    );
+    host_runtime.register_test_did_endpoint(
+        outsider_did,
+        outsider_key.verifying_key(),
+        "https://outsider.example.test",
+    );
+    let app = space_host_router(host_runtime);
+    let aud = format!("{authority_did}#atproto_mls");
+
+    let call_check_access = |space: &str, repo: &str, jwt: String| {
+        let app = app.clone();
+        let uri = format!(
+            "/xrpc/com.atproto.managedspace.checkAccess?space={}&repo={}",
+            urlencoding::encode(space),
+            urlencoding::encode(repo)
+        );
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .header("authorization", format!("Bearer {jwt}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 65536).await.unwrap(),
+            )
+            .unwrap();
+            (status, body)
+        }
+    };
+
+    // 1. Authenticated non-member gets uniform 403 NotAuthorized for active, deleted, and nonexistent Spaces.
+    let mut outsider_bodies = Vec::new();
+    for space in [&active_space, &deleted_space, &nonexistent_space] {
+        let jwt = mint_service_jwt_es256(
+            outsider_did,
+            &outsider_key,
+            &aud,
+            "com.atproto.managedspace.checkAccess",
+        );
+        let (status, body) = call_check_access(space, &fixture.sender_did, jwt).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "non-member must receive 403 for {space}, got {body}"
+        );
+        assert_eq!(body["error"], "NotAuthorized");
+        outsider_bodies.push(body);
+    }
+    assert_eq!(
+        outsider_bodies[0], outsider_bodies[1],
+        "active and deleted Space errors must be indistinguishable to non-members"
+    );
+    assert_eq!(
+        outsider_bodies[0], outsider_bodies[2],
+        "active and nonexistent Space errors must be indistinguishable to non-members"
+    );
+
+    // 2. Space authority and active Space reader get 200 OK with accurate read/write flags.
+    let (auth_status, auth_body) = call_check_access(
+        &active_space,
+        &fixture.sender_did,
+        mint_service_jwt_es256(
+            authority_did,
+            &authority_key,
+            &aud,
+            "com.atproto.managedspace.checkAccess",
+        ),
+    )
+    .await;
+    assert_eq!(auth_status, StatusCode::OK);
+    assert_eq!(auth_body, json!({ "read": true, "write": true }));
+
+    let (auth_outsider_status, auth_outsider_body) = call_check_access(
+        &active_space,
+        outsider_did,
+        mint_service_jwt_es256(
+            authority_did,
+            &authority_key,
+            &aud,
+            "com.atproto.managedspace.checkAccess",
+        ),
+    )
+    .await;
+    assert_eq!(auth_outsider_status, StatusCode::OK);
+    assert_eq!(auth_outsider_body, json!({ "read": false, "write": false }));
+
+    let member_status_pds = call_check_access(
+        &active_space,
+        &fixture.recipient_did,
+        mint_service_jwt_es256(
+            &fixture.sender_did,
+            &sender_key,
+            &format!("{authority_did}#atproto_pds"),
+            "com.atproto.managedspace.checkAccess",
+        ),
+    )
+    .await;
+    assert_eq!(member_status_pds.0, StatusCode::OK);
+    assert_eq!(member_status_pds.1, json!({ "read": true, "write": true }));
+
+    for wrong_aud in [
+        "did:web:foreign-authority.example.com#atproto_pds".to_string(),
+        format!("{authority_did}#bsky_appview"),
+    ] {
+        let (bad_aud_status, bad_aud_body) = call_check_access(
+            &active_space,
+            &fixture.sender_did,
+            mint_service_jwt_es256(
+                &fixture.sender_did,
+                &sender_key,
+                &wrong_aud,
+                "com.atproto.managedspace.checkAccess",
+            ),
+        )
+        .await;
+        assert_eq!(bad_aud_status, StatusCode::UNAUTHORIZED);
+        assert_eq!(bad_aud_body["error"], "InvalidToken");
+    }
+
+    let (member_status, member_body) = call_check_access(
+        &active_space,
+        &fixture.recipient_did,
+        mint_service_jwt_es256(
+            &fixture.sender_did,
+            &sender_key,
+            &aud,
+            "com.atproto.managedspace.checkAccess",
+        ),
+    )
+    .await;
+    assert_eq!(member_status, StatusCode::OK);
+    assert_eq!(member_body, json!({ "read": true, "write": true }));
+
+    // Authority still sees 404 SpaceNotFound and 410 SpaceDeleted.
+    let (auth_missing_status, auth_missing_body) = call_check_access(
+        &nonexistent_space,
+        &fixture.sender_did,
+        mint_service_jwt_es256(
+            authority_did,
+            &authority_key,
+            &aud,
+            "com.atproto.managedspace.checkAccess",
+        ),
+    )
+    .await;
+    assert_eq!(auth_missing_status, StatusCode::NOT_FOUND);
+    assert_eq!(auth_missing_body["error"], "SpaceNotFound");
+
+    let (auth_deleted_status, auth_deleted_body) = call_check_access(
+        &deleted_space,
+        &fixture.sender_did,
+        mint_service_jwt_es256(
+            authority_did,
+            &authority_key,
+            &aud,
+            "com.atproto.managedspace.checkAccess",
+        ),
+    )
+    .await;
+    assert_eq!(auth_deleted_status, StatusCode::GONE);
+    assert_eq!(auth_deleted_body["error"], "SpaceDeleted");
+
+    // 3. Replaying the same service JWT `jti` returns 401 ReplayDetected on the second request.
+    let replay_jwt = mint_service_jwt_es256(
+        &fixture.sender_did,
+        &sender_key,
+        &aud,
+        "com.atproto.managedspace.checkAccess",
+    );
+    let (first_status, _) =
+        call_check_access(&active_space, &fixture.sender_did, replay_jwt.clone()).await;
+    assert_eq!(first_status, StatusCode::OK);
+    let (second_status, second_body) =
+        call_check_access(&active_space, &fixture.sender_did, replay_jwt).await;
+    assert_eq!(second_status, StatusCode::UNAUTHORIZED);
+    assert_eq!(second_body["error"], "ReplayDetected");
+
+    // 4. Missing `iat`, lifetime > 60s, and future `iat` > now + 60s are all rejected with 401.
+    let now = Utc::now().timestamp();
+    let missing_iat_jwt = sign_custom_service_jwt_es256(
+        &sender_key,
+        json!({
+            "iss": fixture.sender_did,
+            "aud": aud,
+            "lxm": "com.atproto.managedspace.checkAccess",
+            "exp": now + 60,
+            "jti": Uuid::new_v4().to_string(),
+        }),
+    );
+    let (status, body) =
+        call_check_access(&active_space, &fixture.sender_did, missing_iat_jwt).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"], "InvalidToken");
+
+    let overlong_lifetime_jwt = sign_custom_service_jwt_es256(
+        &sender_key,
+        json!({
+            "iss": fixture.sender_did,
+            "aud": aud,
+            "lxm": "com.atproto.managedspace.checkAccess",
+            "iat": now,
+            "exp": now + 61,
+            "jti": Uuid::new_v4().to_string(),
+        }),
+    );
+    let (status, body) =
+        call_check_access(&active_space, &fixture.sender_did, overlong_lifetime_jwt).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"], "InvalidToken");
+
+    let future_iat_jwt = sign_custom_service_jwt_es256(
+        &sender_key,
+        json!({
+            "iss": fixture.sender_did,
+            "aud": aud,
+            "lxm": "com.atproto.managedspace.checkAccess",
+            "iat": now + 120,
+            "exp": now + 150,
+            "jti": Uuid::new_v4().to_string(),
+        }),
+    );
+    let (status, body) =
+        call_check_access(&active_space, &fixture.sender_did, future_iat_jwt).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"], "InvalidToken");
+
+    // 5. Taken-down accounts are rejected with 403 AccountTakedown on SpaceHost endpoints.
+    struct ModerationEnforcementReset(bool);
+    impl Drop for ModerationEnforcementReset {
+        fn drop(&mut self) {
+            catbird_server::moderation::set_enforcement_enabled(self.0);
+        }
+    }
+    let _reset = ModerationEnforcementReset(catbird_server::moderation::enforcement_enabled());
+    catbird_server::moderation::set_enforcement_enabled(true);
+
+    catbird_server::moderation::apply_label_event(
+        &pool,
+        &catbird_server::moderation::labels::AccountLabelEvent {
+            src: "did:web:ozone.example.com".to_string(),
+            did: fixture.sender_did.clone(),
+            val: "!takedown".to_string(),
+            neg: false,
+            cts: Utc::now(),
+            exp: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let (takedown_status, takedown_body) = call_check_access(
+        &active_space,
+        &fixture.sender_did,
+        mint_service_jwt_es256(
+            &fixture.sender_did,
+            &sender_key,
+            &aud,
+            "com.atproto.managedspace.checkAccess",
+        ),
+    )
+    .await;
+    assert_eq!(takedown_status, StatusCode::FORBIDDEN);
+    assert_eq!(takedown_body["error"], "AccountTakedown");
+
+    // Also verify another SpaceHost endpoint (`listMembers`) rejects the taken-down account.
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/xrpc/com.atproto.memberspace.listMembers?space={}",
+                    urlencoding::encode(&active_space)
+                ))
+                .header(
+                    "authorization",
+                    format!(
+                        "Bearer {}",
+                        mint_service_jwt_es256(
+                            &fixture.sender_did,
+                            &sender_key,
+                            &aud,
+                            "com.atproto.memberspace.listMembers",
+                        )
+                    ),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::FORBIDDEN);
+    let list_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(list_resp.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(list_body["error"], "AccountTakedown");
 }

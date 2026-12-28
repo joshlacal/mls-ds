@@ -30,8 +30,8 @@ use chrono::{Duration, SecondsFormat, Utc};
 use common::http_acceptance as http;
 use ed25519_dalek::{Signer as _, SigningKey as EdSigningKey};
 use labyrinth_protocol::receipt::{verify_sequencer_receipt, SequencerReceiptPayload};
+use p256::elliptic_curve::Generate;
 use p256::{ecdsa::SigningKey as P256SigningKey, pkcs8::EncodePrivateKey, SecretKey as P256Secret};
-use rand::rngs::OsRng;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
@@ -97,8 +97,8 @@ fn sign_ack_entries_request(
 
 #[test]
 fn dynamic_service_did_doc_and_i13_receipt_signer_support_self_hosted_web_and_plc_dids() {
-    let service_auth_key = P256SigningKey::random(&mut OsRng);
-    let receipt_key = P256SigningKey::random(&mut OsRng);
+    let service_auth_key = P256SigningKey::generate();
+    let receipt_key = P256SigningKey::generate();
 
     for (service_did, endpoint, expected_web_path) in [
         (

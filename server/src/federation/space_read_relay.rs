@@ -155,8 +155,8 @@ struct ResolvedRelayEndpoint {
 
 #[cfg(any(test, feature = "test-support"))]
 fn test_relay_targets() -> &'static RwLock<HashMap<String, String>> {
-    static TARGETS: once_cell::sync::Lazy<RwLock<HashMap<String, String>>> =
-        once_cell::sync::Lazy::new(|| RwLock::new(HashMap::new()));
+    static TARGETS: std::sync::LazyLock<RwLock<HashMap<String, String>>> =
+        std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
     &TARGETS
 }
 
@@ -177,17 +177,17 @@ const SPACE_ENDPOINT_CACHE_TTL: Duration = Duration::from_secs(60);
 const SPACE_ENDPOINT_CACHE_MAX: usize = 16_384;
 const PINNED_SPACE_CLIENTS_MAX: usize = 1_024;
 
-static SPACE_ENDPOINT_CACHE: once_cell::sync::Lazy<
+static SPACE_ENDPOINT_CACHE: std::sync::LazyLock<
     dashmap::DashMap<String, (ResolvedRelayEndpoint, std::time::Instant)>,
-> = once_cell::sync::Lazy::new(dashmap::DashMap::new);
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
 
-static SPACE_CREDENTIAL_KEY_CACHE: once_cell::sync::Lazy<
+static SPACE_CREDENTIAL_KEY_CACHE: std::sync::LazyLock<
     dashmap::DashMap<String, (SpaceVerifyingKey, std::time::Instant)>,
-> = once_cell::sync::Lazy::new(dashmap::DashMap::new);
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
 
-static PINNED_SPACE_RELAY_CLIENTS: once_cell::sync::Lazy<
+static PINNED_SPACE_RELAY_CLIENTS: std::sync::LazyLock<
     dashmap::DashMap<(String, Vec<SocketAddr>), reqwest::Client>,
-> = once_cell::sync::Lazy::new(dashmap::DashMap::new);
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
 
 async fn validate_https_url_nonblocking(
     url: &str,

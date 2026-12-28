@@ -17,8 +17,8 @@ use catbird_server::{
     },
     federation::canonical_relay::check_pair_owner_fence,
 };
+use p256::elliptic_curve::Generate;
 use p256::{ecdsa::SigningKey as P256SigningKey, pkcs8::EncodePrivateKey, SecretKey as P256Secret};
-use rand::rngs::OsRng;
 use uuid::Uuid;
 
 fn p256_pem(sk: &P256SigningKey) -> String {
@@ -42,8 +42,8 @@ async fn c33_published_direct_request_expiry_supersedes_conversation_and_unblock
     let pool = db.connect(4).await;
     common::http_acceptance::ensure_fence(&pool).await;
 
-    let receipt_key = P256SigningKey::random(&mut OsRng);
-    let service_key = P256SigningKey::random(&mut OsRng);
+    let receipt_key = P256SigningKey::generate();
+    let service_key = P256SigningKey::generate();
     let doc = catbird_server::identity::did_doc::build_direct_request_receipt_did_document(
         "did:web:chat.catbird.blue",
         receipt_key.verifying_key(),

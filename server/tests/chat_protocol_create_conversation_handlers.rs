@@ -53,7 +53,7 @@ use openmls_traits::OpenMlsProvider;
 use p256::ecdsa::{Signature as P256Signature, SigningKey as P256SigningKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tower_util::ServiceExt;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 use catbird_server::handlers::chat::{chat_router, ChatRuntime};
@@ -313,7 +313,8 @@ fn sign_jwt(header: Value, claims: Value, key: &P256SigningKey) -> String {
     let encoded_header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
     let encoded_claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
     let signing_input = format!("{encoded_header}.{encoded_claims}");
-    let signature: P256Signature = key.sign(signing_input.as_bytes());
+    let signature: P256Signature =
+        p256::ecdsa::signature::Signer::sign(key, signing_input.as_bytes());
     format!(
         "{signing_input}.{}",
         URL_SAFE_NO_PAD.encode(signature.to_bytes())
@@ -368,12 +369,13 @@ fn random_did() -> String {
 }
 
 fn build_test_creation_fixture(trusted_at: DateTime<Utc>) -> CreationTestFixture {
-    build_test_creation_fixture_with_invitee(trusted_at, None)
+    build_test_creation_fixture_with_invitee(trusted_at, None, "group")
 }
 
 fn build_test_creation_fixture_with_invitee(
     trusted_at: DateTime<Utc>,
     invitee_did: Option<&str>,
+    kind: &str,
 ) -> CreationTestFixture {
     let cid = Uuid::new_v4();
     let transition_id = Uuid::new_v4();
@@ -463,7 +465,7 @@ fn build_test_creation_fixture_with_invitee(
         "signatureDomain": "CATBIRD-CHAT-CREATE\u{0000}",
         "conversationId": cid.hyphenated().to_string(),
         "transitionId": transition_id.hyphenated().to_string(),
-        "conversationKind": "group",
+        "conversationKind": kind,
         "absence": true,
         "actorDid": &actor_did,
         "actorDeviceId": actor_device_id.hyphenated().to_string(),
@@ -495,11 +497,25 @@ fn build_test_creation_fixture_with_invitee(
                             "status": "active",
                             "role": "admin"
                         }),
-                        json!({
-                            "userDid": invitee,
-                            "status": "pending",
-                            "role": "member"
-                        }),
+                        if kind == "direct" {
+                            // Match the pending direct invite used by the two-node lifecycle.
+                            json!({
+                                "userDid": invitee,
+                                "status": "pending",
+                                "role": "admin",
+                                "invitationProvenance": {
+                                    "invitationTransitionId": transition_id.to_string(),
+                                    "invitedByDid": &actor_did,
+                                    "invitedByDeviceId": actor_device_id.to_string(),
+                                },
+                            })
+                        } else {
+                            json!({
+                                "userDid": invitee,
+                                "status": "pending",
+                                "role": "member"
+                            })
+                        },
                     ];
                     list.sort_by(|a, b| a["userDid"].as_str().cmp(&b["userDid"].as_str()));
                     json!(list)
@@ -1735,6 +1751,18 @@ async fn submit_transition_policy_add_against_production_router_replays_byte_ide
 #[ignore = "requires the dedicated clean-chat gate database"]
 async fn create_then_list_returns_conversation_for_both_creator_and_invitee() {
     let pool = common::chat_protocol::setup_chat_protocol_db(4).await;
+    assert_creation_visible_to_both(pool, "group").await;
+}
+
+#[tokio::test]
+async fn direct_creation_with_pending_invitee_is_visible_to_both_parties() {
+    let database = common::fresh_db::fresh_fully_migrated_db("chat_convhandlers_").await;
+    let pool = database.connect(4).await;
+    assert_exact_full_catalog_ledger(&pool).await;
+    assert_creation_visible_to_both(pool, "direct").await;
+}
+
+async fn assert_creation_visible_to_both(pool: DbPool, kind: &str) {
     let trusted_at: DateTime<Utc> =
         sqlx::query_scalar("SELECT date_trunc('milliseconds', clock_timestamp())")
             .fetch_one(&pool)
@@ -1766,7 +1794,7 @@ async fn create_then_list_returns_conversation_for_both_creator_and_invitee() {
     )
     .await;
 
-    let fixture = build_test_creation_fixture_with_invitee(trusted_at, Some(&invitee_did));
+    let fixture = build_test_creation_fixture_with_invitee(trusted_at, Some(&invitee_did), kind);
     let dpop_key = random_p256();
     let dpop_jwk = public_jwk(&dpop_key);
     let dpop_jkt = jwk_thumbprint(&dpop_jwk);
@@ -1785,7 +1813,19 @@ async fn create_then_list_returns_conversation_for_both_creator_and_invitee() {
     let payload = json!({
         "signedRequest": fixture.signed_request_json,
     });
-    let router = router_with(pool.clone(), true).await;
+    let router = if kind == "direct" {
+        // Match the offline relationship responses in the two-node direct fixture.
+        let test_runtime = Arc::try_unwrap(runtime(&pool, true).await)
+            .unwrap_or_else(|_| panic!("new test runtime must be privately owned"))
+            .with_sim_allow_all_relationships()
+            .expect("deterministic relationship fixture");
+        chat_router::<TestState>().with_state(TestState {
+            pool: pool.clone(),
+            runtime: Arc::new(test_runtime),
+        })
+    } else {
+        router_with(pool.clone(), true).await
+    };
     let create_request = build_authenticated_request(
         &fixture.actor_did,
         fixture.actor_device_id,

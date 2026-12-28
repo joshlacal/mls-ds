@@ -99,7 +99,7 @@ async fn bench_mls_ds_auth_jwt_cached_did_verify() {
     // 2. ES256K (secp256k1 Multikey — standard Bluesky PLC `#atproto` format)
     let k256_did = "did:plc:benchk256useraaaaaaaaaaa";
     let k256_sk = K256SigningKey::from_bytes((&[0x44u8; 32]).into()).unwrap();
-    let k256_compressed = k256_sk.verifying_key().to_sec1_point(true);
+    let k256_compressed = k256_sk.verifying_key().to_encoded_point(true);
     let mut multicodec_bytes = vec![0xe7, 0x01];
     multicodec_bytes.extend_from_slice(k256_compressed.as_bytes());
     let k256_multibase = multibase::encode(multibase::Base::Base58Btc, &multicodec_bytes);
