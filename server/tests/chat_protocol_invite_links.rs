@@ -3114,31 +3114,9 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
 
 #[tokio::test]
 async fn closed_group_returns_closed_preview_and_conversation_closed_across_invite_endpoints() {
-    let db = fresh_fully_migrated_db("chat_invite_links_closed_").await;
-    let pool = db.connect(8).await;
-    http::ensure_fence(&pool).await;
-    let fixture = seed_clean_slate_application_fixture(&pool, false, DEFAULT_DS_DID, None)
-        .await
-        .expect("seed group fixture");
+    let (_db, pool, router, _runtime, fixture, admin, _member) =
+        seed_group_env("chat_invite_links_").await;
     let cid = fixture.conversation_id;
-
-    let admin = Identity::from_fixture_party(
-        &fixture.sender_did,
-        fixture.sender_device_id,
-        &fixture.sender_key_id,
-        &fixture.sender_ed25519_seed,
-    )
-    .await;
-    sqlx::query("UPDATE chat.devices SET dpop_jkt = NULL WHERE user_did = $1")
-        .bind(&admin.device.did)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-    let router = http::router_for_authenticated_acceptance_with(pool.clone(), |rt| {
-        rt.with_sim_allow_all_relationships().unwrap()
-    })
-    .await;
 
     let link = create_invite_link_ok(
         &pool,
@@ -3154,16 +3132,33 @@ async fn closed_group_returns_closed_preview_and_conversation_closed_across_invi
     .await;
     let (_, pre_close_prior) = load_head_coord(&pool, cid).await;
 
-    let outsider = Identity::enroll(&pool, "did:plc:closedgroupoutsideraaa").await;
+    let outsider = Identity::enroll(&pool, "active").await;
     let kp = outsider.mint_key_package(Utc::now(), 24);
 
-    // Simulate a closed conversation whose invite link row is still present (before operational wipe):
-    // preview must return inactiveReason = "closed" while unknown UUIDs still return "unavailable".
-    sqlx::query("UPDATE chat.conversations SET lifecycle = 'closed' WHERE conversation_id = $1")
-        .bind(cid)
-        .execute(&pool)
+    // Simulate a closed (`superseded`) conversation whose invite link row is still present
+    // (before operational wipe): preview must return inactiveReason = "closed" while unknown
+    // UUIDs still return "unavailable".
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
         .await
         .unwrap();
+    sqlx::query(
+        "UPDATE chat.conversations \
+            SET lifecycle = 'superseded', \
+                close_transition_id = $2, \
+                close_generation = current_generation, \
+                close_state_version = current_state_version, \
+                close_seq = next_entry_seq, \
+                closed_at = clock_timestamp() \
+          WHERE conversation_id = $1",
+    )
+    .bind(cid)
+    .bind(Uuid::new_v4())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
 
     let (st, closed_preview) = http::send(
         router.clone(),
