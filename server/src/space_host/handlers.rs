@@ -190,13 +190,7 @@ pub(crate) async fn load_active_space_status(
     .bind(space_uri)
     .fetch_optional(pool)
     .await
-    .map_err(|e| {
-        xrpc_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        )
-    })?;
+    .map_err(space_storage_error)?;
 
     let Some(row) = row else {
         return Err(xrpc_err(
@@ -288,10 +282,11 @@ async fn has_space_read_access(
 }
 
 fn space_storage_error(error: sqlx::Error) -> Response {
+    tracing::error!(error = %error, "space_host storage error");
     xrpc_err(
         StatusCode::INTERNAL_SERVER_ERROR,
         "InternalServerError",
-        error.to_string(),
+        "internal storage error",
     )
 }
 
@@ -321,13 +316,7 @@ async fn has_space_write_access(
     .bind(space_uri)
     .fetch_one(pool)
     .await
-    .map_err(|e| {
-        xrpc_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        )
-    })?;
+    .map_err(space_storage_error)?;
     Ok(allowed)
 }
 
@@ -847,13 +836,7 @@ async fn authorize_space_sync(
     .await
     {
         Ok(res) => res.rows_affected(),
-        Err(e) => {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
-        }
+        Err(e) => return space_storage_error(e),
     };
     if inserted == 0 {
         return xrpc_err(
@@ -1587,13 +1570,7 @@ async fn list_writers(
     .await
     {
         Ok(r) => r,
-        Err(e) => {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
-        }
+        Err(e) => return space_storage_error(e),
     };
 
     let has_more = rows.len() as i64 > limit;
@@ -1664,13 +1641,7 @@ async fn get_space(
     .await
     {
         Ok(m) => m,
-        Err(e) => {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
-        }
+        Err(e) => return space_storage_error(e),
     };
 
     let mut out = json!({
@@ -1787,23 +1758,53 @@ async fn notify_repo_update(
         );
     };
 
+    let mut tx = match runtime.pool().begin().await {
+        Ok(tx) => tx,
+        Err(e) => return space_storage_error(e),
+    };
+
+    // Acquire parent Space lock before child writer lock (same order as `put_record`)
+    // so concurrent writers and first-time writer inserts serialize cleanly without deadlocks.
+    let space_row: Option<(Option<String>, Option<DateTime<Utc>>)> = match sqlx::query_as(
+        "SELECT latest_space_rev, deleted_at \
+           FROM chat.conversation_spaces \
+          WHERE space_uri = $1 \
+          FOR UPDATE",
+    )
+    .bind(space_uri)
+    .fetch_optional(&mut *tx)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return space_storage_error(e),
+    };
+    let Some((prev_space_rev, deleted_at)) = space_row else {
+        return xrpc_err(
+            StatusCode::NOT_FOUND,
+            "SpaceNotFound",
+            format!("space not found: {space_uri}"),
+        );
+    };
+    if deleted_at.is_some() {
+        return xrpc_err(
+            StatusCode::GONE,
+            "SpaceDeleted",
+            format!("space has been closed/deleted: {space_uri}"),
+        );
+    }
+
     let existing_repo_rev: Option<String> = match sqlx::query_scalar(
         "SELECT repo_rev FROM chat.conversation_space_writers \
-          WHERE space_uri = $1 AND writer_did = $2 AND removed_at IS NULL",
+          WHERE space_uri = $1 AND writer_did = $2 AND removed_at IS NULL \
+          FOR UPDATE",
     )
     .bind(space_uri)
     .bind(&caller_did)
-    .fetch_optional(runtime.pool())
+    .fetch_optional(&mut *tx)
     .await
     {
         Ok(v) => v.flatten(),
-        Err(e) => {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
-        }
+        Err(e) => return space_storage_error(e),
     };
     if let Some(prev_repo_rev) = existing_repo_rev {
         if input.repo_rev <= prev_repo_rev {
@@ -1815,19 +1816,7 @@ async fn notify_repo_update(
         }
     }
 
-    let prev_space_rev = status.latest_space_rev.clone();
     let space_rev = runtime.next_monotonic_tid(now_sec, prev_space_rev.as_deref());
-
-    let mut tx = match runtime.pool().begin().await {
-        Ok(tx) => tx,
-        Err(e) => {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
-        }
-    };
 
     if let Err(e) = sqlx::query(
         "INSERT INTO chat.conversation_space_writers ( \
@@ -1851,11 +1840,7 @@ async fn notify_repo_update(
     .execute(&mut *tx)
     .await
     {
-        return xrpc_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        );
+        return space_storage_error(e);
     }
 
     if let Err(e) = sqlx::query(
@@ -1866,19 +1851,11 @@ async fn notify_repo_update(
     .execute(&mut *tx)
     .await
     {
-        return xrpc_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        );
+        return space_storage_error(e);
     }
 
     if let Err(e) = tx.commit().await {
-        return xrpc_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        );
+        return space_storage_error(e);
     }
 
     // Post-commit best-effort fan-out to confirmed subscribers (never inside open SQL tx, M-F04)
@@ -1957,13 +1934,7 @@ async fn remove_writer(
 
     let mut tx = match runtime.pool().begin().await {
         Ok(tx) => tx,
-        Err(e) => {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
-        }
+        Err(e) => return space_storage_error(e),
     };
 
     let updated = match sqlx::query(
@@ -1985,13 +1956,7 @@ async fn remove_writer(
     .await
     {
         Ok(res) => res.rows_affected(),
-        Err(e) => {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
-        }
+        Err(e) => return space_storage_error(e),
     };
 
     if let Err(e) = sqlx::query(
@@ -2002,11 +1967,7 @@ async fn remove_writer(
     .execute(&mut *tx)
     .await
     {
-        return xrpc_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        );
+        return space_storage_error(e);
     }
 
     if let Err(e) = recompute_space_archived_through_seq(
@@ -2017,11 +1978,7 @@ async fn remove_writer(
     )
     .await
     {
-        return xrpc_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        );
+        return space_storage_error(e);
     }
 
     if updated > 0 {
@@ -2033,20 +1990,12 @@ async fn remove_writer(
         .execute(&mut *tx)
         .await
         {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
+            return space_storage_error(e);
         }
     }
 
     if let Err(e) = tx.commit().await {
-        return xrpc_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        );
+        return space_storage_error(e);
     }
 
     let _ = super::revocation_fanout::revoke_member_space_credentials_and_fan_out(
@@ -2145,13 +2094,7 @@ async fn put_members(
     let now = crate::sim_hooks::current_utc();
     let mut tx = match runtime.pool().begin().await {
         Ok(tx) => tx,
-        Err(e) => {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
-        }
+        Err(e) => return space_storage_error(e),
     };
     for (did, can_read, can_write) in &normalized {
         if let Err(e) = sqlx::query(
@@ -2170,19 +2113,11 @@ async fn put_members(
         .execute(&mut *tx)
         .await
         {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
+            return space_storage_error(e);
         }
     }
     if let Err(e) = tx.commit().await {
-        return xrpc_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        );
+        return space_storage_error(e);
     }
 
     for (did, can_read, _) in &normalized {
@@ -2272,11 +2207,7 @@ async fn remove_members(
         .execute(runtime.pool())
         .await
         {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
+            return space_storage_error(e);
         }
     }
 
@@ -2410,13 +2341,7 @@ async fn list_members(
     .await
     {
         Ok(r) => r,
-        Err(e) => {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
-        }
+        Err(e) => return space_storage_error(e),
     };
 
     let has_more = rows.len() as i64 > limit;
@@ -2813,14 +2738,38 @@ async fn put_record(
 
     let mut tx = match runtime.pool().begin().await {
         Ok(tx) => tx,
-        Err(e) => {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
-        }
+        Err(e) => return space_storage_error(e),
     };
+
+    // Acquire parent Space lock before child writer lock (same order as `notify_repo_update`)
+    // to prevent deadlocks between concurrent `put_record` and `notify_repo_update` transactions.
+    let space_row: Option<(Option<String>, Option<DateTime<Utc>>)> = match sqlx::query_as(
+        "SELECT latest_space_rev, deleted_at \
+           FROM chat.conversation_spaces \
+          WHERE space_uri = $1 \
+          FOR UPDATE",
+    )
+    .bind(space_uri)
+    .fetch_optional(&mut *tx)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return space_storage_error(e),
+    };
+    let Some((prev_space_rev, deleted_at)) = space_row else {
+        return xrpc_err(
+            StatusCode::NOT_FOUND,
+            "SpaceNotFound",
+            format!("space not found: {space_uri}"),
+        );
+    };
+    if deleted_at.is_some() {
+        return xrpc_err(
+            StatusCode::GONE,
+            "SpaceDeleted",
+            format!("space has been closed/deleted: {space_uri}"),
+        );
+    }
 
     let prev_repo_rev: Option<String> = match sqlx::query_scalar(
         "SELECT repo_rev FROM chat.conversation_space_writers \
@@ -2833,30 +2782,7 @@ async fn put_record(
     .await
     {
         Ok(v) => v.flatten(),
-        Err(e) => {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
-        }
-    };
-
-    let prev_space_rev: Option<String> = match sqlx::query_scalar(
-        "SELECT latest_space_rev FROM chat.conversation_spaces WHERE space_uri = $1 FOR UPDATE",
-    )
-    .bind(space_uri)
-    .fetch_optional(&mut *tx)
-    .await
-    {
-        Ok(v) => v.flatten(),
-        Err(e) => {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
-        }
+        Err(e) => return space_storage_error(e),
     };
 
     let repo_rev = runtime.next_monotonic_tid(now_sec, prev_repo_rev.as_deref());
@@ -2876,13 +2802,7 @@ async fn put_record(
     .await
     {
         Ok(v) => v,
-        Err(e) => {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
-        }
+        Err(e) => return space_storage_error(e),
     };
 
     let (writer_records, writer_bytes, space_records, space_bytes): (i64, i64, i64, i64) =
@@ -2901,13 +2821,7 @@ async fn put_record(
         .await
         {
             Ok(v) => v,
-            Err(e) => {
-                return xrpc_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "InternalServerError",
-                    e.to_string(),
-                );
-            }
+            Err(e) => return space_storage_error(e),
         };
 
     let added_records: u64 = if existing_record_bytes.is_some() {
@@ -2999,11 +2913,7 @@ async fn put_record(
     .execute(&mut *tx)
     .await
     {
-        return xrpc_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        );
+        return space_storage_error(e);
     }
 
     if let Err(e) = recompute_space_archived_through_seq(
@@ -3014,11 +2924,7 @@ async fn put_record(
     )
     .await
     {
-        return xrpc_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        );
+        return space_storage_error(e);
     }
 
     let all_records: Vec<(String, String, String)> = match sqlx::query_as(
@@ -3033,13 +2939,7 @@ async fn put_record(
     .await
     {
         Ok(r) => r,
-        Err(e) => {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
-        }
+        Err(e) => return space_storage_error(e),
     };
 
     let mut lt = LtHash::new();
@@ -3077,11 +2977,7 @@ async fn put_record(
     .execute(&mut *tx)
     .await
     {
-        return xrpc_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        );
+        return space_storage_error(e);
     }
 
     if let Err(e) = sqlx::query(
@@ -3092,19 +2988,11 @@ async fn put_record(
     .execute(&mut *tx)
     .await
     {
-        return xrpc_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        );
+        return space_storage_error(e);
     }
 
     if let Err(e) = tx.commit().await {
-        return xrpc_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalServerError",
-            e.to_string(),
-        );
+        return space_storage_error(e);
     }
 
     let _ = super::revocation_fanout::fan_out_repo_write_to_subscribers(
@@ -3276,13 +3164,7 @@ async fn get_record(
     .await
     {
         Ok(r) => r,
-        Err(e) => {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
-        }
+        Err(e) => return space_storage_error(e),
     };
     let Some((cid, record_cbor)) = row else {
         return xrpc_err(
@@ -3424,13 +3306,7 @@ async fn get_repo(
     .await
     {
         Ok(r) => r,
-        Err(e) => {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
-        }
+        Err(e) => return space_storage_error(e),
     };
     let Some((Some(repo_rev), Some(raw_data_cid))) = writer_row else {
         return xrpc_err(
@@ -3472,13 +3348,7 @@ async fn get_repo(
     .await
     {
         Ok(v) => v,
-        Err(e) => {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
-        }
+        Err(e) => return space_storage_error(e),
     };
     let repo_record_count = repo_record_count.max(0) as u64;
     let repo_total_bytes = repo_total_bytes.max(0) as u64;
@@ -3519,13 +3389,7 @@ async fn get_repo(
     .await
     {
         Ok(r) => r,
-        Err(e) => {
-            return xrpc_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalServerError",
-                e.to_string(),
-            );
-        }
+        Err(e) => return space_storage_error(e),
     };
     let fetched_bytes: u64 = record_rows.iter().fold(0u64, |acc, (_, _, cbor)| {
         acc.saturating_add(cbor.len() as u64)

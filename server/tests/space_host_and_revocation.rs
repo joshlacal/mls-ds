@@ -2286,3 +2286,522 @@ async fn space_host_unifies_service_jwt_auth_and_guards_check_access() {
     .unwrap();
     assert_eq!(list_body["error"], "AccountTakedown");
 }
+
+#[tokio::test]
+async fn notify_repo_update_serializes_concurrent_writes_monotonically() {
+    let _env = SPACE_HOST_ENV.lock().await;
+    let authority_did = "did:web:ds-space-concurrency.example.com";
+    std::env::set_var("SERVICE_DID", authority_did);
+    std::env::set_var("SELF_ENDPOINT", "https://ds-space-concurrency.example.com");
+
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
+    let pool = db.connect(16).await;
+    common::http_acceptance::ensure_fence(&pool).await;
+
+    let fixture = seed_clean_slate_application_fixture(&pool, false, authority_did, None)
+        .await
+        .expect("seed group conversation");
+    let charlie_did = "did:web:charlie-concurrent.routing.example.com".to_string();
+    seed_clean_slate_active_zero_leaf_member_for_test(
+        &pool,
+        fixture.conversation_id,
+        &fixture.sender_did,
+        &charlie_did,
+    )
+    .await
+    .expect("seed charlie member");
+
+    let space_uri: String = sqlx::query_scalar(
+        "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
+    )
+    .bind(fixture.conversation_id)
+    .fetch_one(&pool)
+    .await
+    .expect("conversation_spaces row");
+
+    let (mock_url, _notices) = start_mock_pds_and_syncer().await;
+    let authority_key = P256SigningKey::from_bytes((&[0x51u8; 32]).into()).unwrap();
+    let sender_key = P256SigningKey::from_bytes((&[0x52u8; 32]).into()).unwrap();
+    let recipient_key = P256SigningKey::from_bytes((&[0x53u8; 32]).into()).unwrap();
+    let charlie_key = P256SigningKey::from_bytes((&[0x54u8; 32]).into()).unwrap();
+
+    let host_runtime = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority_did.to_string(), authority_key),
+    ));
+    host_runtime.register_test_did_endpoint(
+        &fixture.sender_did,
+        sender_key.verifying_key(),
+        &mock_url,
+    );
+    host_runtime.register_test_did_endpoint(
+        &fixture.recipient_did,
+        recipient_key.verifying_key(),
+        &mock_url,
+    );
+    host_runtime.register_test_did_endpoint(&charlie_did, charlie_key.verifying_key(), &mock_url);
+
+    let app = space_host_router(host_runtime.clone());
+    let aud = format!("{authority_did}#atproto_mls");
+
+    // 1. Concurrent same-writer requests (including first-time insert race and duplicate repoRev).
+    let same_writer_revs = [
+        ("3k2aaaaaaaaaa", 0x10u8),
+        ("3k2aaaaaaaaab", 0x11u8),
+        ("3k2aaaaaaaaab", 0x12u8), // duplicate repoRev
+        ("3k2aaaaaaaaac", 0x13u8),
+        ("3k2aaaaaaaaad", 0x14u8),
+        ("3k2aaaaaaaaae", 0x15u8),
+    ];
+    let barrier = Arc::new(tokio::sync::Barrier::new(same_writer_revs.len()));
+    let mut handles = Vec::with_capacity(same_writer_revs.len());
+    for (repo_rev, fill) in same_writer_revs {
+        let app = app.clone();
+        let barrier = barrier.clone();
+        let did = fixture.sender_did.clone();
+        let key = sender_key.clone();
+        let aud = aud.clone();
+        let space_uri = space_uri.clone();
+        handles.push(tokio::spawn(async move {
+            let jwt =
+                mint_service_jwt_es256(&did, &key, &aud, "com.atproto.space.notifyRepoUpdate");
+            let payload = serde_json::to_vec(&json!({
+                "space": space_uri,
+                "repo": did,
+                "repoRev": repo_rev,
+                "data": { "$bytes": base64::engine::general_purpose::STANDARD.encode([fill; 32]) },
+            }))
+            .unwrap();
+            barrier.wait().await;
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/xrpc/com.atproto.space.notifyRepoUpdate")
+                        .header("authorization", format!("Bearer {jwt}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 65536).await.unwrap(),
+            )
+            .unwrap();
+            (repo_rev.to_string(), status, body)
+        }));
+    }
+
+    let mut succeeded_revs = Vec::new();
+    let mut succeeded_space_revs = std::collections::BTreeSet::new();
+    let mut dup_ok_count = 0usize;
+    for h in handles {
+        let (repo_rev, status, body) = h.await.unwrap();
+        if status == StatusCode::OK {
+            if repo_rev == "3k2aaaaaaaaab" {
+                dup_ok_count += 1;
+            }
+            let space_rev = body["spaceRev"]
+                .as_str()
+                .expect("200 OK must include spaceRev")
+                .to_string();
+            assert!(
+                succeeded_space_revs.insert(space_rev),
+                "concurrent same-writer notifyRepoUpdate produced duplicate spaceRev"
+            );
+            succeeded_revs.push(repo_rev);
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "unexpected status: {body}");
+            assert_eq!(body["error"], "FutureRev", "unexpected error body: {body}");
+        }
+    }
+    assert!(
+        !succeeded_revs.is_empty(),
+        "at least one concurrent notifyRepoUpdate must succeed"
+    );
+    assert!(
+        dup_ok_count <= 1,
+        "duplicate repoRev must succeed at most once"
+    );
+
+    let max_succeeded_repo_rev = succeeded_revs.iter().max().unwrap().clone();
+    let max_succeeded_space_rev = succeeded_space_revs.iter().next_back().unwrap().clone();
+    let db_writer_rev: String = sqlx::query_scalar(
+        "SELECT repo_rev FROM chat.conversation_space_writers \
+          WHERE space_uri = $1 AND writer_did = $2",
+    )
+    .bind(&space_uri)
+    .bind(&fixture.sender_did)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        db_writer_rev, max_succeeded_repo_rev,
+        "persisted repo_rev must match the highest committed revision"
+    );
+    let db_latest_space_rev: String = sqlx::query_scalar(
+        "SELECT latest_space_rev FROM chat.conversation_spaces WHERE space_uri = $1",
+    )
+    .bind(&space_uri)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        db_latest_space_rev, max_succeeded_space_rev,
+        "latest_space_rev must match the highest committed spaceRev"
+    );
+
+    // 2. Concurrent distinct writers on the same Space must all receive unique, strictly monotonic spaceRevs.
+    let writers = [
+        (
+            fixture.sender_did.clone(),
+            sender_key.clone(),
+            "3k2aaaaaaaab",
+        ),
+        (
+            fixture.recipient_did.clone(),
+            recipient_key.clone(),
+            "3k2aaaaaaaab",
+        ),
+        (charlie_did.clone(), charlie_key.clone(), "3k2aaaaaaaab"),
+    ];
+    let mut all_space_revs = succeeded_space_revs;
+    for (round_idx, suffix) in ['a', 'b', 'c', 'd'].into_iter().enumerate() {
+        let round_barrier = Arc::new(tokio::sync::Barrier::new(writers.len()));
+        let mut round_handles = Vec::with_capacity(writers.len());
+        for (writer_idx, (did, key, prefix)) in writers.iter().enumerate() {
+            let app = app.clone();
+            let round_barrier = round_barrier.clone();
+            let did = did.clone();
+            let key = key.clone();
+            let aud = aud.clone();
+            let space_uri = space_uri.clone();
+            let repo_rev = format!("{prefix}{suffix}");
+            let fill = ((round_idx * 10 + writer_idx + 1) as u8).max(1);
+            round_handles.push(tokio::spawn(async move {
+                let jwt =
+                    mint_service_jwt_es256(&did, &key, &aud, "com.atproto.space.notifyRepoUpdate");
+                let payload = serde_json::to_vec(&json!({
+                    "space": space_uri,
+                    "repo": did,
+                    "repoRev": repo_rev,
+                    "data": { "$bytes": base64::engine::general_purpose::STANDARD.encode([fill; 32]) },
+                }))
+                .unwrap();
+                round_barrier.wait().await;
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/xrpc/com.atproto.space.notifyRepoUpdate")
+                            .header("authorization", format!("Bearer {jwt}"))
+                            .header("content-type", "application/json")
+                            .body(Body::from(payload))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let body: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(resp.into_body(), 65536)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                (status, body)
+            }));
+        }
+        for h in round_handles {
+            let (status, body) = h.await.unwrap();
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "distinct-writer concurrent notifyRepoUpdate failed: {body}"
+            );
+            let space_rev = body["spaceRev"]
+                .as_str()
+                .expect("spaceRev string")
+                .to_string();
+            assert!(
+                all_space_revs.insert(space_rev),
+                "concurrent distinct-writer notifyRepoUpdate produced colliding spaceRev"
+            );
+        }
+    }
+
+    let final_latest_space_rev: String = sqlx::query_scalar(
+        "SELECT latest_space_rev FROM chat.conversation_spaces WHERE space_uri = $1",
+    )
+    .bind(&space_uri)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let expected_max_space_rev = all_space_revs.iter().next_back().unwrap().clone();
+    assert_eq!(
+        final_latest_space_rev, expected_max_space_rev,
+        "latest_space_rev must equal the maximum spaceRev across all concurrent writers"
+    );
+
+    // 3. Concurrent putRecord and notifyRepoUpdate on the same Space must share lock order without deadlocking.
+    for (round, notify_rev) in [
+        (0usize, "3k2aaaaaaaac2"),
+        (1usize, "3k2aaaaaaaac3"),
+        (2usize, "3k2aaaaaaaac4"),
+    ] {
+        let mix_barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+        let put_app = app.clone();
+        let put_barrier = mix_barrier.clone();
+        let put_did = fixture.sender_did.clone();
+        let put_key = sender_key.clone();
+        let put_aud = aud.clone();
+        let put_space = space_uri.clone();
+        let put_handle = tokio::spawn(async move {
+            let jwt =
+                mint_service_jwt_es256(&put_did, &put_key, &put_aud, "com.atproto.space.putRecord");
+            let payload = serde_json::to_vec(&json!({
+                "space": put_space,
+                "repo": put_did,
+                "collection": "blue.catbird.partridge.testRecord",
+                "rkey": format!("concurrent-rkey-{round}"),
+                "record": { "$type": "blue.catbird.partridge.testRecord", "round": round },
+            }))
+            .unwrap();
+            put_barrier.wait().await;
+            let resp = put_app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/xrpc/com.atproto.space.putRecord")
+                        .header("authorization", format!("Bearer {jwt}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 65536).await.unwrap(),
+            )
+            .unwrap();
+            (status, body)
+        });
+
+        let notify_app = app.clone();
+        let notify_barrier = mix_barrier.clone();
+        let notify_did = fixture.recipient_did.clone();
+        let notify_key = recipient_key.clone();
+        let notify_aud = aud.clone();
+        let notify_space = space_uri.clone();
+        let notify_handle = tokio::spawn(async move {
+            let jwt = mint_service_jwt_es256(
+                &notify_did,
+                &notify_key,
+                &notify_aud,
+                "com.atproto.space.notifyRepoUpdate",
+            );
+            let payload = serde_json::to_vec(&json!({
+                "space": notify_space,
+                "repo": notify_did,
+                "repoRev": notify_rev,
+                "data": { "$bytes": base64::engine::general_purpose::STANDARD.encode([0x77u8; 32]) },
+            }))
+            .unwrap();
+            notify_barrier.wait().await;
+            let resp = notify_app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/xrpc/com.atproto.space.notifyRepoUpdate")
+                        .header("authorization", format!("Bearer {jwt}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 65536).await.unwrap(),
+            )
+            .unwrap();
+            (status, body)
+        });
+
+        let (put_status, put_body) = put_handle.await.unwrap();
+        let (notify_status, notify_body) = notify_handle.await.unwrap();
+        assert_eq!(
+            put_status,
+            StatusCode::OK,
+            "concurrent putRecord failed: {put_body}"
+        );
+        assert_eq!(
+            notify_status,
+            StatusCode::OK,
+            "concurrent notifyRepoUpdate failed: {notify_body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn space_host_storage_errors_are_sanitized() {
+    let _env = SPACE_HOST_ENV.lock().await;
+    let authority_did = "did:web:ds-space-sanitize.example.com";
+    std::env::set_var("SERVICE_DID", authority_did);
+    std::env::set_var("SELF_ENDPOINT", "https://ds-space-sanitize.example.com");
+
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
+    let pool = db.connect(4).await;
+    common::http_acceptance::ensure_fence(&pool).await;
+
+    let fixture = seed_clean_slate_application_fixture(&pool, false, authority_did, None)
+        .await
+        .expect("seed group conversation");
+    let space_uri: String = sqlx::query_scalar(
+        "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
+    )
+    .bind(fixture.conversation_id)
+    .fetch_one(&pool)
+    .await
+    .expect("conversation_spaces row");
+
+    let (mock_url, _notices) = start_mock_pds_and_syncer().await;
+    let authority_key = P256SigningKey::from_bytes((&[0x61u8; 32]).into()).unwrap();
+    let sender_key = P256SigningKey::from_bytes((&[0x62u8; 32]).into()).unwrap();
+
+    let host_runtime = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority_did.to_string(), authority_key),
+    ));
+    host_runtime.register_test_did_endpoint(
+        &fixture.sender_did,
+        sender_key.verifying_key(),
+        &mock_url,
+    );
+
+    let app = space_host_router(host_runtime);
+    let aud = format!("{authority_did}#atproto_mls");
+
+    // 1. Trigger a PostgreSQL error inside notifyRepoUpdate's transaction via a trigger
+    //    referencing internal table and constraint names.
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION chat.fail_space_writer_upsert() RETURNS trigger AS $$ \
+         BEGIN \
+             RAISE EXCEPTION 'simulated violation on chat.conversation_space_writers_pkey'; \
+         END; \
+         $$ LANGUAGE plpgsql",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fail_space_writer_upsert_trig \
+         BEFORE INSERT OR UPDATE ON chat.conversation_space_writers \
+         FOR EACH ROW EXECUTE FUNCTION chat.fail_space_writer_upsert()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let notify_jwt = mint_service_jwt_es256(
+        &fixture.sender_did,
+        &sender_key,
+        &aud,
+        "com.atproto.space.notifyRepoUpdate",
+    );
+    let notify_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.notifyRepoUpdate")
+                .header("authorization", format!("Bearer {notify_jwt}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space_uri,
+                        "repo": fixture.sender_did,
+                        "repoRev": "3k2aaaaaaaaaa",
+                        "data": { "$bytes": base64::engine::general_purpose::STANDARD.encode([0x44u8; 32]) },
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(notify_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let notify_bytes = axum::body::to_bytes(notify_resp.into_body(), 65536)
+        .await
+        .unwrap();
+    let notify_text = String::from_utf8(notify_bytes.to_vec()).unwrap();
+    let notify_body: Value = serde_json::from_str(&notify_text).unwrap();
+    assert_eq!(
+        notify_body,
+        json!({
+            "error": "InternalServerError",
+            "message": "internal storage error",
+        })
+    );
+    for forbidden in [
+        "conversation_space_writers",
+        "pkey",
+        "simulated violation",
+        "chat.",
+    ] {
+        assert!(
+            !notify_text.contains(forbidden),
+            "notifyRepoUpdate 500 body leaked `{forbidden}`: {notify_text}"
+        );
+    }
+
+    // 2. Drop the Space table in this disposable DB so `load_active_space_status` hits a raw
+    //    PostgreSQL `relation ... does not exist` error and verify it is also sanitized.
+    sqlx::query("DROP TABLE chat.conversation_spaces CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let list_jwt = mint_service_jwt_es256(
+        &fixture.sender_did,
+        &sender_key,
+        &aud,
+        "com.atproto.memberspace.listMembers",
+    );
+    let list_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/xrpc/com.atproto.memberspace.listMembers?space={}",
+                    urlencoding::encode(&space_uri)
+                ))
+                .header("authorization", format!("Bearer {list_jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let list_bytes = axum::body::to_bytes(list_resp.into_body(), 65536)
+        .await
+        .unwrap();
+    let list_text = String::from_utf8(list_bytes.to_vec()).unwrap();
+    let list_body: Value = serde_json::from_str(&list_text).unwrap();
+    assert_eq!(
+        list_body,
+        json!({
+            "error": "InternalServerError",
+            "message": "internal storage error",
+        })
+    );
+    for forbidden in ["conversation_spaces", "relation", "does not exist", "chat."] {
+        assert!(
+            !list_text.contains(forbidden),
+            "listMembers 500 body leaked `{forbidden}`: {list_text}"
+        );
+    }
+}
