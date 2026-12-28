@@ -18,6 +18,7 @@ pub struct ChatSchemaTablePresence {
     pub group_transport_entry_recipients: bool,
     pub direct_request_transport_inbox: bool,
     pub remote_group_memberships: bool,
+    pub devices_dormant_at: bool,
 }
 
 static CHAT_SCHEMA_TABLE_PRESENCE_CACHE: LazyLock<DashMap<String, ChatSchemaTablePresence>> =
@@ -42,10 +43,18 @@ pub async fn probe_and_cache_chat_schema_tables(
         group_transport_entry_recipients,
         direct_request_transport_inbox,
         remote_group_memberships,
-    ): (bool, bool, bool) = sqlx::query_as(
+        devices_dormant_at,
+    ): (bool, bool, bool, bool) = sqlx::query_as(
         "SELECT to_regclass('chat.group_transport_entry_recipients') IS NOT NULL, \
                 to_regclass('chat.direct_request_transport_inbox') IS NOT NULL, \
-                to_regclass('chat.remote_group_memberships') IS NOT NULL",
+                to_regclass('chat.remote_group_memberships') IS NOT NULL, \
+                EXISTS ( \
+                    SELECT 1 \
+                      FROM information_schema.columns \
+                     WHERE table_schema = 'chat' \
+                       AND table_name = 'devices' \
+                       AND column_name = 'dormant_at' \
+                )",
     )
     .fetch_one(pool)
     .await?;
@@ -53,6 +62,7 @@ pub async fn probe_and_cache_chat_schema_tables(
         group_transport_entry_recipients,
         direct_request_transport_inbox,
         remote_group_memberships,
+        devices_dormant_at,
     };
     CHAT_SCHEMA_TABLE_PRESENCE_CACHE.insert(pool_schema_cache_key(pool), presence);
     Ok(presence)

@@ -145,27 +145,57 @@ pub(crate) async fn verify_chat_read_headers(
     let proof =
         parse_and_validate_chat_read_headers(endpoint, principal_did, actor_device_id, headers)?;
 
-    let key_row: Option<(String, Option<Vec<u8>>)> = sqlx::query_as(
-        "SELECT d.status, dk.signing_public_key \
-         FROM chat.devices d \
-         LEFT JOIN chat.device_keys dk \
-           ON dk.user_did = d.user_did \
-          AND dk.device_id = d.device_id \
-          AND dk.enrollment_auth_generation <= d.auth_generation \
-          AND NOT EXISTS (SELECT 1 FROM chat.device_keys newer \
-              WHERE newer.user_did=dk.user_did AND newer.device_id=dk.device_id \
-                AND newer.enrollment_auth_generation>dk.enrollment_auth_generation \
-                AND newer.enrollment_auth_generation<=d.auth_generation) \
-          AND dk.revoked_at IS NULL \
-         WHERE d.user_did = $1 AND d.device_id = $2",
-    )
-    .bind(principal_did)
-    .bind(proof.device_uuid)
-    .fetch_optional(pool)
-    .await
-    .map_err(|_| ChatFailure::storage(endpoint))?;
+    let has_dormant_at = crate::db::chat_schema_table_presence(pool)
+        .await
+        .map_err(|_| ChatFailure::storage(endpoint))?
+        .devices_dormant_at;
+    let key_row: Option<(
+        String,
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<Vec<u8>>,
+    )> = if has_dormant_at {
+        sqlx::query_as(
+            "SELECT d.status, d.dormant_at, dk.signing_public_key \
+                 FROM chat.devices d \
+                 LEFT JOIN chat.device_keys dk \
+                   ON dk.user_did = d.user_did \
+                  AND dk.device_id = d.device_id \
+                  AND dk.enrollment_auth_generation <= d.auth_generation \
+                  AND NOT EXISTS (SELECT 1 FROM chat.device_keys newer \
+                      WHERE newer.user_did=dk.user_did AND newer.device_id=dk.device_id \
+                        AND newer.enrollment_auth_generation>dk.enrollment_auth_generation \
+                        AND newer.enrollment_auth_generation<=d.auth_generation) \
+                  AND dk.revoked_at IS NULL \
+                 WHERE d.user_did = $1 AND d.device_id = $2",
+        )
+        .bind(principal_did)
+        .bind(proof.device_uuid)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| ChatFailure::storage(endpoint))?
+    } else {
+        sqlx::query_as(
+            "SELECT d.status, NULL::timestamptz, dk.signing_public_key \
+                 FROM chat.devices d \
+                 LEFT JOIN chat.device_keys dk \
+                   ON dk.user_did = d.user_did \
+                  AND dk.device_id = d.device_id \
+                  AND dk.enrollment_auth_generation <= d.auth_generation \
+                  AND NOT EXISTS (SELECT 1 FROM chat.device_keys newer \
+                      WHERE newer.user_did=dk.user_did AND newer.device_id=dk.device_id \
+                        AND newer.enrollment_auth_generation>dk.enrollment_auth_generation \
+                        AND newer.enrollment_auth_generation<=d.auth_generation) \
+                  AND dk.revoked_at IS NULL \
+                 WHERE d.user_did = $1 AND d.device_id = $2",
+        )
+        .bind(principal_did)
+        .bind(proof.device_uuid)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| ChatFailure::storage(endpoint))?
+    };
 
-    let Some((status, pubkey_opt)) = key_row else {
+    let Some((status, dormant_at, pubkey_opt)) = key_row else {
         return Err(ChatFailure::protocol(
             endpoint,
             ChatProtocolErrorCode::DeviceNotRegistered,
@@ -197,11 +227,12 @@ pub(crate) async fn verify_chat_read_headers(
         .map_err(|code| ChatFailure::protocol(endpoint, code))?;
 
     if status == "active" {
-        let _ = crate::chat_protocol::device_activity::record_active_device_day(
+        let _ = crate::chat_protocol::device_activity::record_active_device_day_for_state(
             pool,
             principal_did,
             proof.device_uuid,
             crate::sim_hooks::current_utc(),
+            dormant_at.is_some(),
         )
         .await;
     }

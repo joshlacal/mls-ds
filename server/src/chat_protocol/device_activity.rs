@@ -36,6 +36,11 @@ type DailyActivityKey = (String, Uuid, DateTime<Utc>);
 ///   request for an evicted key to execute another idempotent `UPDATE` round-trip.
 /// - **Retry after failure**: Failed `UPDATE` attempts are not cached, so a
 ///   subsequent request retries the database write.
+/// - **Dormancy wake-up**: `mark_inactive_devices` evicts newly dormant devices
+///   from this cache, and callers that observe `dormant_at IS NOT NULL` on the
+///   locked `chat.devices` row force-refresh the entry so the next valid device
+///   request always clears `dormant_at` even if the same UTC day was cached
+///   before dormancy (or marked dormant by another process).
 static DAILY_ACTIVITY_CACHE: LazyLock<Cache<DailyActivityKey, ()>> = LazyLock::new(|| {
     Cache::builder()
         .max_capacity(DAILY_ACTIVITY_CACHE_MAX_ENTRIES)
@@ -48,6 +53,7 @@ async fn record_active_device_day_with<F, Fut, E>(
     user_did: &str,
     device_id: Uuid,
     at: DateTime<Utc>,
+    force_refresh: bool,
     update: F,
 ) -> bool
 where
@@ -57,6 +63,9 @@ where
 {
     let day = coarse_activity_day(at);
     let key = (user_did.to_owned(), device_id, day);
+    if force_refresh {
+        cache.invalidate(&key).await;
+    }
     let mut executed = false;
     let res = cache
         .try_get_with(key, async {
@@ -74,6 +83,11 @@ where
 /// `UPDATE chat.devices` round-trips while the key remains resident in the
 /// bounded in-process cache.
 ///
+/// When `device_is_dormant` is `true` (observed on the locked `chat.devices`
+/// row), any warm cache entry for `(user_did, device_id, coarse_activity_day)`
+/// is invalidated first so the wake-up `UPDATE` always executes and clears
+/// `dormant_at`.
+///
 /// Unrelated devices or UTC days run concurrently without serializing on each
 /// other. Failed updates are not cached so subsequent requests retry. Because
 /// the cache is process-local, bounded to 100,000 entries, and expires entries
@@ -83,17 +97,19 @@ where
 /// Returns `true` for the call that executed and succeeded on the database
 /// `UPDATE`, or `false` if skipped via the in-process cache, coalesced onto an
 /// in-flight update for the same key, or if the update failed.
-pub(crate) async fn record_active_device_day(
+pub(crate) async fn record_active_device_day_for_state(
     pool: &sqlx::PgPool,
     user_did: &str,
     device_id: Uuid,
     at: DateTime<Utc>,
+    device_is_dormant: bool,
 ) -> bool {
     record_active_device_day_with(
         &DAILY_ACTIVITY_CACHE,
         user_did,
         device_id,
         at,
+        device_is_dormant,
         |day| async move {
             sqlx::query(
                 "UPDATE chat.devices \
@@ -110,6 +126,36 @@ pub(crate) async fn record_active_device_day(
         },
     )
     .await
+}
+
+/// Record that a non-dormant active device was authenticated on the UTC day of
+/// `at`. See [`record_active_device_day_for_state`] for dormancy wake-up
+/// semantics.
+pub(crate) async fn record_active_device_day(
+    pool: &sqlx::PgPool,
+    user_did: &str,
+    device_id: Uuid,
+    at: DateTime<Utc>,
+) -> bool {
+    record_active_device_day_for_state(pool, user_did, device_id, at, false).await
+}
+
+/// Evict cached daily-activity entries for devices that just transitioned to
+/// dormancy so the next authenticated read or signed operation wakes them up
+/// even if the cache already held the same UTC day.
+pub(crate) async fn invalidate_dormant_devices(devices: &[(String, Uuid)], at: DateTime<Utc>) {
+    let sweep_day = coarse_activity_day(at);
+    let now_day = coarse_activity_day(Utc::now());
+    for (user_did, device_id) in devices {
+        DAILY_ACTIVITY_CACHE
+            .invalidate(&(user_did.clone(), *device_id, sweep_day))
+            .await;
+        if now_day != sweep_day {
+            DAILY_ACTIVITY_CACHE
+                .invalidate(&(user_did.clone(), *device_id, now_day))
+                .await;
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -268,7 +314,7 @@ mod tests {
             let started = Arc::clone(&started_fail);
             let release = Arc::clone(&release_fail);
             fail_tasks.push(tokio::spawn(async move {
-                record_active_device_day_with(&cache, did, device_id, day1, |_| async move {
+                record_active_device_day_with(&cache, did, device_id, day1, false, |_| async move {
                     attempts.fetch_add(1, Ordering::SeqCst);
                     started.notify_one();
                     release.notified().await;
@@ -302,7 +348,7 @@ mod tests {
             let started = Arc::clone(&started_ok);
             let release = Arc::clone(&release_ok);
             retry_tasks.push(tokio::spawn(async move {
-                record_active_device_day_with(&cache, did, device_id, day1, |_| async move {
+                record_active_device_day_with(&cache, did, device_id, day1, false, |_| async move {
                     attempts.fetch_add(1, Ordering::SeqCst);
                     started.notify_one();
                     release.notified().await;
@@ -330,7 +376,7 @@ mod tests {
         );
 
         // Subsequent request on same UTC day hits the cache without running the updater.
-        let hit = record_active_device_day_with(&cache, did, device_id, day1, |_| async {
+        let hit = record_active_device_day_with(&cache, did, device_id, day1, false, |_| async {
             attempts.fetch_add(1, Ordering::SeqCst);
             Ok::<(), &'static str>(())
         })
@@ -338,15 +384,36 @@ mod tests {
         assert!(!hit);
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
 
-        // Next UTC day runs a fresh update.
-        let day2 = day1 + Duration::days(1);
-        let next_day = record_active_device_day_with(&cache, did, device_id, day2, |_| async {
+        // If the device transitioned to dormant on the same UTC day, force_refresh
+        // bypasses the warm cache entry and runs the wake-up update, then re-caches.
+        let woke = record_active_device_day_with(&cache, did, device_id, day1, true, |_| async {
             attempts.fetch_add(1, Ordering::SeqCst);
             Ok::<(), &'static str>(())
         })
         .await;
-        assert!(next_day);
+        assert!(woke);
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        // Subsequent non-dormant request on the same UTC day hits the cache again.
+        let after_wake =
+            record_active_device_day_with(&cache, did, device_id, day1, false, |_| async {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), &'static str>(())
+            })
+            .await;
+        assert!(!after_wake);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        // Next UTC day runs a fresh update.
+        let day2 = day1 + Duration::days(1);
+        let next_day =
+            record_active_device_day_with(&cache, did, device_id, day2, false, |_| async {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), &'static str>(())
+            })
+            .await;
+        assert!(next_day);
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]
@@ -373,6 +440,7 @@ mod tests {
                     "did:plc:device-a",
                     device_a,
                     day,
+                    false,
                     |_| async move {
                         started.notify_one();
                         release.notified().await;
@@ -387,9 +455,14 @@ mod tests {
 
         let device_b_ran = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            record_active_device_day_with(&cache, "did:plc:device-b", device_b, day, |_| async {
-                Ok::<(), &'static str>(())
-            }),
+            record_active_device_day_with(
+                &cache,
+                "did:plc:device-b",
+                device_b,
+                day,
+                false,
+                |_| async { Ok::<(), &'static str>(()) },
+            ),
         )
         .await
         .expect("unrelated device must not block on device A");

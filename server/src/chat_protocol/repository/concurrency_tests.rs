@@ -1256,11 +1256,12 @@ mod read_lock_and_replay_tests {
             None,
         )
         .unwrap();
-        let (auth1, is_active1) =
+        let (auth1, activity1) =
             authorize_unsigned_request_with_read_proof(&pool, pre1, Some(&good_proof))
                 .await
                 .expect("first GET admission succeeds");
-        assert!(is_active1);
+        assert!(activity1.is_active);
+        assert!(!activity1.is_dormant);
         let attempt1 = into_single_read_admission(
             seal_read_admission(auth1).unwrap(),
             OrdinaryReadEndpoint::GetConversationState,
@@ -1276,11 +1277,12 @@ mod read_lock_and_replay_tests {
             None,
         )
         .unwrap();
-        let (auth2, is_active2) =
+        let (auth2, activity2) =
             authorize_unsigned_request_with_read_proof(&pool, pre2, Some(&good_proof))
                 .await
                 .expect("second GET admission succeeds");
-        assert!(is_active2);
+        assert!(activity2.is_active);
+        assert!(!activity2.is_dormant);
         let attempt2 = into_single_read_admission(
             seal_read_admission(auth2).unwrap(),
             OrdinaryReadEndpoint::GetConversationState,
@@ -1495,6 +1497,45 @@ mod read_lock_and_replay_tests {
         assert!(
             !second_hit_same_day,
             "second request on same UTC day must skip UPDATE via bounded cache"
+        );
+
+        // If the device transitions to dormant on the same UTC day while the
+        // cache is warm, a dormancy-aware wake-up clears `dormant_at` in DB
+        // and re-caches the day.
+        sqlx::query(
+            "UPDATE chat.devices SET dormant_at = $3 WHERE user_did = $1 AND device_id = $2",
+        )
+        .bind(&actor_did)
+        .bind(actor_device_id)
+        .bind(day1)
+        .execute(&pool)
+        .await
+        .expect("mark device dormant");
+        let woke = device_activity::record_active_device_day_for_state(
+            &pool,
+            &actor_did,
+            actor_device_id,
+            day1,
+            true,
+        )
+        .await;
+        assert!(
+            woke,
+            "dormant device wake-up must execute UPDATE even when cache holds same UTC day"
+        );
+        let dormant_after_wake: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT dormant_at FROM chat.devices WHERE user_did = $1 AND device_id = $2",
+        )
+        .bind(&actor_did)
+        .bind(actor_device_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(dormant_after_wake, None);
+        assert!(
+            !device_activity::record_active_device_day(&pool, &actor_did, actor_device_id, day1)
+                .await,
+            "subsequent non-dormant request on same UTC day must hit cache again"
         );
 
         let day2 = day1 + Duration::days(1);

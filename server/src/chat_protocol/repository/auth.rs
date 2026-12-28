@@ -1019,11 +1019,18 @@ struct FirstSignedExecution {
     signing_public_key: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AuthorizedDeviceActivity {
+    pub(crate) is_active: bool,
+    pub(crate) is_dormant: bool,
+}
+
 #[derive(Debug, FromRow)]
 struct DeviceRow {
     status: String,
     dpop_jkt: Option<String>,
     auth_generation: i64,
+    dormant_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, FromRow)]
@@ -1041,6 +1048,7 @@ struct LockedDeviceAuthority {
     auth_generation: i64,
     key_id: String,
     signing_public_key: Vec<u8>,
+    is_dormant: bool,
 }
 
 /// Hand-written and deliberately empty of content.
@@ -1180,16 +1188,21 @@ pub(crate) async fn authorize_unsigned_request_with_read_proof(
     pool: &PgPool,
     pre_replay: PreReplayCryptographicVerification,
     read_proof: Option<&crate::chat_protocol::read_authority::ParsedChatReadProof>,
-) -> Result<(VerifiedChatDeviceRequest, bool), AuthRepositoryError> {
+) -> Result<(VerifiedChatDeviceRequest, AuthorizedDeviceActivity), AuthRepositoryError> {
     let unsupported_shape = endpoint_accepts_signed_mutation(pre_replay.endpoint().as_str())
         || pre_replay.enrollment_body().is_some();
+    let has_dormant_at = catbird_server::db::chat_schema_table_presence(pool)
+        .await?
+        .devices_dormant_at;
 
     let mut transaction = pool.begin().await?;
     let replay_ids = consume_replay_set(&mut transaction, &pre_replay).await?;
     let decision = if unsupported_shape {
         Err(AuthRepositoryError::UnsupportedAuthorizationShape)
     } else {
-        match lock_existing_authority(&mut transaction, &pre_replay).await {
+        match lock_existing_authority_with_dormancy(&mut transaction, &pre_replay, has_dormant_at)
+            .await
+        {
             Ok(state) => {
                 if let Some(proof) = read_proof {
                     if proof
@@ -1198,7 +1211,10 @@ pub(crate) async fn authorize_unsigned_request_with_read_proof(
                     {
                         Err(AuthRepositoryError::ReadProofInvalid)
                     } else {
-                        let is_active = state.status == "active";
+                        let activity = AuthorizedDeviceActivity {
+                            is_active: state.status == "active",
+                            is_dormant: state.is_dormant,
+                        };
                         Ok((
                             RepositoryAuthorityReceipt::existing(
                                 replay_ids,
@@ -1206,11 +1222,14 @@ pub(crate) async fn authorize_unsigned_request_with_read_proof(
                                 &state,
                                 RepositoryAuthorityClass::ExistingDevice,
                             ),
-                            is_active,
+                            activity,
                         ))
                     }
                 } else {
-                    let is_active = state.status == "active";
+                    let activity = AuthorizedDeviceActivity {
+                        is_active: state.status == "active",
+                        is_dormant: state.is_dormant,
+                    };
                     Ok((
                         RepositoryAuthorityReceipt::existing(
                             replay_ids,
@@ -1218,17 +1237,17 @@ pub(crate) async fn authorize_unsigned_request_with_read_proof(
                             &state,
                             RepositoryAuthorityClass::ExistingDevice,
                         ),
-                        is_active,
+                        activity,
                     ))
                 }
             }
             Err(error) => Err(error),
         }
     };
-    let (receipt, is_active) = commit_semantic_decision(transaction, decision).await?;
+    let (receipt, activity) = commit_semantic_decision(transaction, decision).await?;
     Ok((
         dpop::mint_unsigned_repository_authority(pre_replay, receipt),
-        is_active,
+        activity,
     ))
 }
 
@@ -1306,11 +1325,24 @@ pub(crate) async fn authorize_signed_operation_only(
     pre_replay: PreReplayCryptographicVerification,
     canonical: CanonicalSignedMutation,
 ) -> Result<SignedOperationAdmission, AuthRepositoryError> {
+    authorize_signed_operation_only_with_activity(pool, pre_replay, canonical)
+        .await
+        .map(|(admission, _)| admission)
+}
+
+pub(crate) async fn authorize_signed_operation_only_with_activity(
+    pool: &PgPool,
+    pre_replay: PreReplayCryptographicVerification,
+    canonical: CanonicalSignedMutation,
+) -> Result<(SignedOperationAdmission, AuthorizedDeviceActivity), AuthRepositoryError> {
     let unsupported_shape = !endpoint_accepts_operation_only_signed_kind(
         pre_replay.endpoint().as_str(),
         canonical.kind(),
     ) || pre_replay.enrollment_body().is_some()
         || pre_replay.auth_transaction_replay().is_some();
+    let has_dormant_at = catbird_server::db::chat_schema_table_presence(pool)
+        .await?
+        .devices_dormant_at;
     let mut transaction = pool.begin().await?;
     let replay_ids = consume_replay_set(&mut transaction, &pre_replay).await?;
     let decision = async {
@@ -1325,7 +1357,13 @@ pub(crate) async fn authorize_signed_operation_only(
         let generation = i64::try_from(canonical.auth_generation())
             .map_err(|_| AuthRepositoryError::AuthenticationGenerationMismatch)?;
         let exact_self_revocation = canonical_is_exact_self_target_revocation(&canonical)?;
-        let state = match lock_existing_authority(&mut transaction, &pre_replay).await {
+        let state = match lock_existing_authority_with_dormancy(
+            &mut transaction,
+            &pre_replay,
+            has_dormant_at,
+        )
+        .await
+        {
             Ok(state) => state,
             Err(AuthRepositoryError::DeviceRevoked) if exact_self_revocation => {
                 if !completed_request_material_matches_without_response(
@@ -1361,6 +1399,7 @@ pub(crate) async fn authorize_signed_operation_only(
                     auth_generation: generation,
                     key_id: canonical.key_id().as_str().to_owned(),
                     signing_public_key,
+                    is_dormant: false,
                 }
             }
             Err(error) => return Err(error),
@@ -1379,22 +1418,30 @@ pub(crate) async fn authorize_signed_operation_only(
             canonical.transcript_bytes(),
             canonical.signature(),
         )?;
+        let activity = AuthorizedDeviceActivity {
+            is_active: state.status == "active",
+            is_dormant: state.is_dormant,
+        };
         let receipt = RepositoryAuthorityReceipt::existing(
             replay_ids,
             Some(operation_id),
             &state,
             RepositoryAuthorityClass::ExistingDevice,
         );
-        Ok((receipt, state.signing_public_key))
+        Ok((receipt, state.signing_public_key, activity))
     }
     .await;
-    let (receipt, signing_public_key) = commit_semantic_decision(transaction, decision).await?;
-    Ok(SignedOperationAdmission {
-        pre_replay,
-        canonical,
-        signing_public_key,
-        receipt,
-    })
+    let (receipt, signing_public_key, activity) =
+        commit_semantic_decision(transaction, decision).await?;
+    Ok((
+        SignedOperationAdmission {
+            pre_replay,
+            canonical,
+            signing_public_key,
+            receipt,
+        },
+        activity,
+    ))
 }
 
 /// Consumes ordinary replay evidence and seals an exact replenishment request
@@ -3624,12 +3671,21 @@ async fn lock_existing_authority(
     transaction: &mut Transaction<'_, Postgres>,
     pre_replay: &PreReplayCryptographicVerification,
 ) -> Result<LockedDeviceAuthority, AuthRepositoryError> {
+    lock_existing_authority_with_dormancy(transaction, pre_replay, false).await
+}
+
+async fn lock_existing_authority_with_dormancy(
+    transaction: &mut Transaction<'_, Postgres>,
+    pre_replay: &PreReplayCryptographicVerification,
+    has_dormant_at: bool,
+) -> Result<LockedDeviceAuthority, AuthRepositoryError> {
     let allow_pending = pre_replay.endpoint().as_str() == "blue.catbird.chat.getOwnDevices";
     let state = lock_device_and_key_with_pending_policy(
         transaction,
         pre_replay.subject().as_str(),
         canonical_uuid(pre_replay.device_id()),
         allow_pending,
+        has_dormant_at,
     )
     .await?;
     if !pre_replay.is_standard_service_auth()
@@ -3645,7 +3701,7 @@ async fn lock_device_and_key(
     subject: &str,
     device_id: Uuid,
 ) -> Result<LockedDeviceAuthority, AuthRepositoryError> {
-    lock_device_and_key_with_pending_policy(transaction, subject, device_id, false).await
+    lock_device_and_key_with_pending_policy(transaction, subject, device_id, false, false).await
 }
 
 async fn lock_enrolled_device_and_key(
@@ -3653,7 +3709,7 @@ async fn lock_enrolled_device_and_key(
     subject: &str,
     device_id: Uuid,
 ) -> Result<LockedDeviceAuthority, AuthRepositoryError> {
-    lock_device_and_key_with_pending_policy(transaction, subject, device_id, true).await
+    lock_device_and_key_with_pending_policy(transaction, subject, device_id, true, false).await
 }
 
 async fn lock_device_and_key_with_pending_policy(
@@ -3661,19 +3717,35 @@ async fn lock_device_and_key_with_pending_policy(
     subject: &str,
     device_id: Uuid,
     allow_pending_approval: bool,
+    has_dormant_at: bool,
 ) -> Result<LockedDeviceAuthority, AuthRepositoryError> {
-    let device: Option<DeviceRow> = sqlx::query_as(
-        r#"
-        SELECT status, dpop_jkt, auth_generation
-        FROM chat.devices
-        WHERE user_did = $1 AND device_id = $2
-        FOR SHARE
-        "#,
-    )
-    .bind(subject)
-    .bind(device_id)
-    .fetch_optional(&mut **transaction)
-    .await?;
+    let device: Option<DeviceRow> = if has_dormant_at {
+        sqlx::query_as(
+            r#"
+            SELECT status, dpop_jkt, auth_generation, dormant_at
+            FROM chat.devices
+            WHERE user_did = $1 AND device_id = $2
+            FOR SHARE
+            "#,
+        )
+        .bind(subject)
+        .bind(device_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+    } else {
+        sqlx::query_as(
+            r#"
+            SELECT status, dpop_jkt, auth_generation, NULL::timestamptz AS dormant_at
+            FROM chat.devices
+            WHERE user_did = $1 AND device_id = $2
+            FOR SHARE
+            "#,
+        )
+        .bind(subject)
+        .bind(device_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+    };
     let device = device.ok_or(AuthRepositoryError::DeviceNotRegistered)?;
     match device.status.as_str() {
         "active" => {}
@@ -3708,6 +3780,7 @@ async fn lock_device_and_key_with_pending_policy(
         auth_generation: device.auth_generation,
         key_id: key.key_id,
         signing_public_key: key.signing_public_key,
+        is_dormant: device.dormant_at.is_some(),
     })
 }
 
@@ -4547,6 +4620,7 @@ mod tests {
             auth_generation: 1,
             key_id: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA".to_owned(),
             signing_public_key: vec![7; 32],
+            is_dormant: false,
         };
         let receipt = RepositoryAuthorityReceipt::existing(
             ReplayAuditIds {
