@@ -105,7 +105,6 @@ fi
 shipping_paths=(
   "$REPO_DIR/.github/workflows"
   "$REPO_DIR/deploy.sh"
-  "$REPO_DIR/scripts/deploy-mls-release.sh"
   "$SERVER_DIR/Dockerfile"
   "$SERVER_DIR/catbird-mls-server.service"
 )

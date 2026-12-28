@@ -5,8 +5,6 @@ on:
     branches:
       - main
       - staging
-    tags:
-      - 'v*'
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -131,7 +129,7 @@ jobs:
           rustup show active-toolchain
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # zizmor: ignore[cache-poisoning] (v2.9.3; test-only job, release image is built separately in Docker)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             server
@@ -307,7 +305,7 @@ jobs:
           rustup show active-toolchain
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # zizmor: ignore[cache-poisoning] (v2.9.3; test-only job, release image is built separately in Docker)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: server
 
@@ -587,8 +585,6 @@ jobs:
       image-tag: ${{ steps.meta.outputs.tags }}
       image-digest: ${{ steps.build.outputs.digest }}
       image_ref: ${{ steps.image_ref.outputs.ref }}
-      newest_migration: ${{ steps.release_manifest.outputs.newest_migration }}
-      binary_sha256: ${{ steps.release_manifest.outputs.binary_sha256 }}
 
     steps:
       - name: Checkout code
@@ -667,7 +663,6 @@ jobs:
       # not been migrated to (production runs with SKIP_MIGRATIONS=1), and the
       # runtime uid must match the owner of /var/lib/catbird-mls (999).
       - name: Write release manifest
-        id: release_manifest
         env:
           IMAGE_REF: ${{ steps.image_ref.outputs.ref }}
         run: |
@@ -681,8 +676,6 @@ jobs:
           # SQLx orders versions numerically. Fail closed on an empty catalog.
           newest=$(printf '%s\n' server/migrations/*.sql | sed -nE 's|^server/migrations/([0-9]+)_.*[.]sql$|\1|p' | sort -n | tail -n1)
           test -n "$newest"
-          echo "newest_migration=${newest}" >> "$GITHUB_OUTPUT"
-          echo "binary_sha256=${binary_sha}" >> "$GITHUB_OUTPUT"
           mkdir -p release
           jq -n \
             --arg service mls-ds \
@@ -818,201 +811,3 @@ jobs:
         with:
           sarif_file: 'trivy-results.sarif'
           category: 'trivy-image'
-
-  release:
-    name: Publish GitHub Release
-    needs: [build, security-scan]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write
-      actions: read
-
-    steps:
-      - name: Download release artifacts
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          gh run download "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" --name release-manifest --dir dist
-          gh run download "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" --name sbom --dir dist
-          test -f dist/release-manifest.json
-          test -f dist/sbom.spdx.json
-          (cd dist && sha256sum release-manifest.json sbom.spdx.json > SHA256SUMS.txt)
-          cat dist/SHA256SUMS.txt
-
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          IMAGE_REF: ${{ needs.build.outputs.image_ref }}
-          BINARY_SHA256: ${{ needs.build.outputs.binary_sha256 }}
-          NEWEST_MIGRATION: ${{ needs.build.outputs.newest_migration }}
-        run: |
-          set -euo pipefail
-          cat > release-notes.md <<EOF
-          ## mls-ds ${GITHUB_REF_NAME}
-
-          - **Immutable GHCR Image**: \`${IMAGE_REF}\`
-          - **Server Binary SHA-256**: \`${BINARY_SHA256}\`
-          - **Required Schema Migration**: \`${NEWEST_MIGRATION}\`
-
-          ### Attached Artifacts
-          - \`release-manifest.json\`
-          - \`sbom.spdx.json\`
-          - \`SHA256SUMS.txt\`
-          EOF
-          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --clobber \
-              dist/release-manifest.json dist/sbom.spdx.json dist/SHA256SUMS.txt
-            gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --notes-file release-notes.md
-          else
-            gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" \
-              --title "mls-ds ${GITHUB_REF_NAME}" \
-              --notes-file release-notes.md \
-              --verify-tag \
-              dist/release-manifest.json dist/sbom.spdx.json dist/SHA256SUMS.txt
-          fi
-
-  deploy-staging:
-    name: Deploy to Staging
-    needs: [build, security-scan]
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/staging' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    environment:
-      name: staging
-      url: ${{ vars.STAGING_URL }}
-    permissions:
-      contents: read
-      actions: read
-
-    steps:
-      - name: Checkout deploy script
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Download release manifest
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          mkdir -p release
-          gh run download "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" --name release-manifest --dir release
-          test -f release/release-manifest.json
-
-      - name: Deploy pinned digest to staging host
-        env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_HOST_KNOWN_HOSTS: ${{ secrets.DEPLOY_HOST_KNOWN_HOSTS }}
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          DEPLOY_CMD: ${{ vars.DEPLOY_CMD }}
-          STATE_FILE: ${{ vars.DEPLOY_STATE_FILE }}
-          IMAGE_REF: ${{ needs.build.outputs.image_ref }}
-        run: |
-          set -euo pipefail
-          for req in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY DEPLOY_HOST_KNOWN_HOSTS DATABASE_URL; do
-            if [ -z "${!req}" ]; then
-              echo "ERROR: Missing required staging environment secret: ${req}" >&2
-              exit 1
-            fi
-          done
-          ssh_dir="$(mktemp -d)"
-          trap 'rm -rf "$ssh_dir"' EXIT
-          chmod 700 "$ssh_dir"
-          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/id_ed25519"
-          chmod 600 "$ssh_dir/id_ed25519"
-          printf '%s\n' "$DEPLOY_HOST_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
-          chmod 644 "$ssh_dir/known_hosts"
-          port="${DEPLOY_PORT:-22}"
-          remote_dir="/tmp/mls-ds-deploy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          ssh_opts=(-i "$ssh_dir/id_ed25519" -o UserKnownHostsFile="$ssh_dir/known_hosts" -o StrictHostKeyChecking=yes -p "$port")
-          scp_opts=(-i "$ssh_dir/id_ed25519" -o UserKnownHostsFile="$ssh_dir/known_hosts" -o StrictHostKeyChecking=yes -P "$port")
-          ssh "${ssh_opts[@]}" "${DEPLOY_USER}@${DEPLOY_HOST}" "mkdir -p '${remote_dir}' && chmod 700 '${remote_dir}'"
-          scp "${scp_opts[@]}" release/release-manifest.json scripts/deploy-mls-release.sh "${DEPLOY_USER}@${DEPLOY_HOST}:${remote_dir}/"
-          ssh "${ssh_opts[@]}" "${DEPLOY_USER}@${DEPLOY_HOST}" \
-            "DATABASE_URL=$(printf '%q' "$DATABASE_URL") \
-             MANIFEST_PATH='${remote_dir}/release-manifest.json' \
-             DEPLOY_CMD=$(printf '%q' "${DEPLOY_CMD:-catbird-deploy}") \
-             STATE_FILE=$(printf '%q' "${STATE_FILE:-/var/lib/catbird-mls/current-image-digest}") \
-             SKIP_MIGRATIONS=1 \
-             HEALTH_PORT=3001 \
-             EXPECTED_RUNTIME_UID=999 \
-             bash '${remote_dir}/deploy-mls-release.sh'; status=\$?; rm -rf '${remote_dir}'; exit \$status"
-
-  deploy-production:
-    name: Deploy to Production
-    needs: [build, security-scan, deploy-staging]
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    # Configure the `production` GitHub Environment with required reviewers so
-    # every production rollout pauses for manual approval before executing.
-    environment:
-      name: production
-      url: ${{ vars.PRODUCTION_URL }}
-    permissions:
-      contents: read
-      actions: read
-
-    steps:
-      - name: Checkout deploy script
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Download release manifest
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          mkdir -p release
-          gh run download "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" --name release-manifest --dir release
-          test -f release/release-manifest.json
-
-      - name: Deploy pinned digest to production host
-        env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_HOST_KNOWN_HOSTS: ${{ secrets.DEPLOY_HOST_KNOWN_HOSTS }}
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          DEPLOY_CMD: ${{ vars.DEPLOY_CMD }}
-          STATE_FILE: ${{ vars.DEPLOY_STATE_FILE }}
-          IMAGE_REF: ${{ needs.build.outputs.image_ref }}
-        run: |
-          set -euo pipefail
-          for req in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY DEPLOY_HOST_KNOWN_HOSTS DATABASE_URL; do
-            if [ -z "${!req}" ]; then
-              echo "ERROR: Missing required production environment secret: ${req}" >&2
-              exit 1
-            fi
-          done
-          ssh_dir="$(mktemp -d)"
-          trap 'rm -rf "$ssh_dir"' EXIT
-          chmod 700 "$ssh_dir"
-          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/id_ed25519"
-          chmod 600 "$ssh_dir/id_ed25519"
-          printf '%s\n' "$DEPLOY_HOST_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
-          chmod 644 "$ssh_dir/known_hosts"
-          port="${DEPLOY_PORT:-22}"
-          remote_dir="/tmp/mls-ds-deploy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          ssh_opts=(-i "$ssh_dir/id_ed25519" -o UserKnownHostsFile="$ssh_dir/known_hosts" -o StrictHostKeyChecking=yes -p "$port")
-          scp_opts=(-i "$ssh_dir/id_ed25519" -o UserKnownHostsFile="$ssh_dir/known_hosts" -o StrictHostKeyChecking=yes -P "$port")
-          ssh "${ssh_opts[@]}" "${DEPLOY_USER}@${DEPLOY_HOST}" "mkdir -p '${remote_dir}' && chmod 700 '${remote_dir}'"
-          scp "${scp_opts[@]}" release/release-manifest.json scripts/deploy-mls-release.sh "${DEPLOY_USER}@${DEPLOY_HOST}:${remote_dir}/"
-          ssh "${ssh_opts[@]}" "${DEPLOY_USER}@${DEPLOY_HOST}" \
-            "DATABASE_URL=$(printf '%q' "$DATABASE_URL") \
-             MANIFEST_PATH='${remote_dir}/release-manifest.json' \
-             DEPLOY_CMD=$(printf '%q' "${DEPLOY_CMD:-catbird-deploy}") \
-             STATE_FILE=$(printf '%q' "${STATE_FILE:-/var/lib/catbird-mls/current-image-digest}") \
-             SKIP_MIGRATIONS=1 \
-             HEALTH_PORT=3001 \
-             EXPECTED_RUNTIME_UID=999 \
-             bash '${remote_dir}/deploy-mls-release.sh'; status=\$?; rm -rf '${remote_dir}'; exit \$status"

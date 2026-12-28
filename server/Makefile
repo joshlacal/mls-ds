@@ -47,10 +47,9 @@ test:
 clean:
 	cargo clean
 
-# Deploy (managed via GitHub Actions mls-deploy.yml / scripts/deploy-mls-release.sh)
+# Deploy (preserve data)
 deploy:
-	@echo "Use the GitHub Actions mls-deploy.yml workflow or ../scripts/deploy-mls-release.sh"
-	@exit 1
+	../deploy.sh
 
 # Run migrations
 migrate:

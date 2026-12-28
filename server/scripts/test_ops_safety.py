@@ -1992,134 +1992,86 @@ class PurgeHelperSessionRoutingTests(unittest.TestCase):
         self.assertTrue(all(m == "GET" for m, _p, _q, _b in pds.requests))
 
 
-class ReleaseDeploymentTests(unittest.TestCase):
-    deploy_script = REPO / "scripts" / "deploy-mls-release.sh"
+class WorkflowRolloutSafetyTests(unittest.TestCase):
+    workflows_dir = REPO / ".github" / "workflows"
     workflow_text = WORKFLOW.read_text()
 
-    def _run_deploy(self, db_migration, health_mode="ok", runtime_id="uid=999(catbird) gid=999(catbird)",
-                    previous_image=None, skip_migrations="1"):
-        with tempfile.TemporaryDirectory(prefix="mls-release-deploy-") as tmp:
-            root = Path(tmp)
-            stubs = root / "bin"
-            stubs.mkdir()
-            log = root / "calls.log"
-            log.touch()
-            active_file = root / "active-image.txt"
-            state_file = root / "current-image-digest"
-            if previous_image is not None:
-                state_file.write_text(previous_image + "\n")
-                active_file.write_text(previous_image + "\n")
+    @staticmethod
+    def _extract_top_level_block(text, key):
+        match = re.search(rf"^{re.escape(key)}:\s*$", text, re.M)
+        if not match:
+            return ""
+        start = match.end()
+        next_top = re.search(r"^\S", text[start:], re.M)
+        end = start + next_top.start() if next_top else len(text)
+        return text[start:end]
 
-            new_image = "ghcr.io/joshlacal/mls-ds/mls-server@sha256:" + ("a" * 64)
-            manifest = root / "release-manifest.json"
-            manifest.write_text(json.dumps({
-                "schema": 1,
-                "service": "mls-ds",
-                "image": new_image,
-                "runtime_id": runtime_id,
-                "newest_migration": "20261225000001",
-            }))
-
-            (stubs / "psql").write_text(
-                "#!/bin/sh\n"
-                "printf 'psql %s\\n' \"$*\" >> \"$STUB_LOG\"\n"
-                "printf '%s\\n' \"$STUB_DB_MIGRATION\"\n"
-            )
-            (stubs / "catbird-deploy").write_text(
-                "#!/bin/sh\n"
-                "printf 'catbird-deploy SKIP_MIGRATIONS=%s SERVER_PORT=%s %s\\n' "
-                "\"${SKIP_MIGRATIONS:-}\" \"${SERVER_PORT:-}\" \"$*\" >> \"$STUB_LOG\"\n"
-                "printf '%s\\n' \"$1\" > \"$STUB_ACTIVE_FILE\"\n"
-            )
-            (stubs / "curl").write_text(
-                "#!/bin/sh\n"
-                "printf 'curl %s\\n' \"$*\" >> \"$STUB_LOG\"\n"
-                "active=$(cat \"$STUB_ACTIVE_FILE\" 2>/dev/null || true)\n"
-                "if [ \"$STUB_HEALTH_MODE\" = 'fail-new' ] && [ \"$active\" = \"$STUB_NEW_IMAGE\" ]; then\n"
-                "  exit 22\n"
-                "fi\n"
-                "exit 0\n"
-            )
-            for name in ("psql", "catbird-deploy", "curl"):
-                (stubs / name).chmod(0o755)
-
-            env = {
-                "PATH": f"{stubs}{os.pathsep}/usr/bin{os.pathsep}/bin",
-                "STUB_LOG": str(log),
-                "STUB_DB_MIGRATION": str(db_migration),
-                "STUB_HEALTH_MODE": health_mode,
-                "STUB_ACTIVE_FILE": str(active_file),
-                "STUB_NEW_IMAGE": new_image,
-                "MANIFEST_PATH": str(manifest),
-                "STATE_FILE": str(state_file),
-                "DATABASE_URL": f"postgresql://catbird:{SECRET}@127.0.0.1:5432/catbird_mls",
-                "HEALTH_RETRIES": "2",
-                "HEALTH_INTERVAL_SECS": "0",
-                "SKIP_MIGRATIONS": skip_migrations,
-            }
-            cp = subprocess.run(
-                ["bash", str(self.deploy_script)],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            return cp, log.read_text(), state_file.read_text().strip() if state_file.exists() else "", new_image
-
-    def test_legacy_conflicting_server_scripts_are_removed(self):
+    def test_legacy_conflicting_server_scripts_are_removed_and_rollout_preserved(self):
         for name in ("deploy-update.sh", "deploy.sh", "redeploy.sh", "rebuild.sh"):
             self.assertFalse((SERVER / name).exists(), f"legacy script server/{name} must be removed")
+        self.assertTrue((REPO / "deploy.sh").is_file(), "canonical root deploy.sh must be preserved")
+        makefile = (SERVER / "Makefile").read_text()
+        self.assertRegex(makefile, r"(?m)^deploy:\n\t\.\./deploy\.sh$")
+        self.assertRegex(makefile, r"(?m)^health-check:\n\t\./scripts/health-check\.sh http://localhost:3001$")
 
-    def test_workflow_defines_tag_trigger_release_and_environments(self):
-        self.assertIn("- 'v*'", self.workflow_text)
-        self.assertIn("deploy-staging:", self.workflow_text)
-        self.assertIn("deploy-production:", self.workflow_text)
-        self.assertIn("name: staging", self.workflow_text)
-        self.assertIn("name: production", self.workflow_text)
-        self.assertIn("needs: [build, security-scan, deploy-staging]", self.workflow_text)
-        self.assertIn("release:", self.workflow_text)
+    def test_mls_deploy_workflow_limits_main_pushes_to_validation_and_image_build(self):
+        on_block = self._extract_top_level_block(self.workflow_text, "on")
+        self.assertRegex(on_block, r"(?m)^  push:$")
+        self.assertNotRegex(on_block, r"(?m)^    tags:")
+
+        jobs_block = self._extract_top_level_block(self.workflow_text, "jobs")
+        job_names = set(re.findall(r"^  ([a-zA-Z0-9_-]+):\s*$", jobs_block, re.M))
+        self.assertEqual(
+            job_names,
+            {"test", "db-integration-tests", "build", "security-scan-pr", "security-scan"},
+        )
         for match in re.finditer(r"^\s*-?\s*uses:\s*(\S+)", self.workflow_text, re.M):
             self.assertRegex(match.group(1), r"@[0-9a-f]{40}$", match.group(1))
 
-    def test_refuses_deploy_when_schema_is_behind_or_runtime_uid_differs(self):
-        cp, calls, _, _ = self._run_deploy(db_migration="20261224000001")
-        self.assertNotEqual(cp.returncode, 0)
-        self.assertIn("behind release requirement", cp.stderr)
-        self.assertNotIn("catbird-deploy", calls)
+    def test_ordinary_push_workflows_never_deploy_or_publish_release_assets(self):
+        push_workflows = []
+        for wf in sorted(self.workflows_dir.glob("*.yml")):
+            text = wf.read_text()
+            on_block = self._extract_top_level_block(text, "on")
+            if not re.search(r"(?m)^  push:", on_block):
+                continue
+            push_workflows.append(wf.name)
+            self.assertNotRegex(
+                on_block,
+                r"(?m)^    tags:",
+                f"{wf.name}: push workflow must not trigger on version tags",
+            )
+            jobs_block = self._extract_top_level_block(text, "jobs")
+            self.assertNotRegex(
+                jobs_block,
+                r"(?m)^    environment:",
+                f"{wf.name}: push workflow must not run environment deployment jobs",
+            )
+            self.assertNotRegex(
+                text,
+                r"(?m)^\s*contents:\s*write\b",
+                f"{wf.name}: push workflow must not request contents: write",
+            )
+            self.assertNotRegex(
+                text,
+                r"\bgh\s+release\b|softprops/action-gh-release|actions/create-release|actions/upload-release-asset",
+                f"{wf.name}: push workflow must not publish or replace release assets",
+            )
+        self.assertIn("mls-deploy.yml", push_workflows)
 
-        cp, calls, _, _ = self._run_deploy(db_migration="20261225000001", runtime_id="uid=0(root) gid=0(root)")
-        self.assertNotEqual(cp.returncode, 0)
-        self.assertIn("Runtime UID mismatch", cp.stderr)
-        self.assertNotIn("catbird-deploy", calls)
-
-        cp, calls, _, _ = self._run_deploy(db_migration="20261225000001", skip_migrations="0")
-        self.assertNotEqual(cp.returncode, 0)
-        self.assertNotIn("catbird-deploy", calls)
-
-    def test_deploys_verifies_port_3001_health_and_records_digest(self):
-        prev = "ghcr.io/joshlacal/mls-ds/mls-server@sha256:" + ("0" * 64)
-        cp, calls, recorded, new_image = self._run_deploy(
-            db_migration="20261225000001",
-            health_mode="ok",
-            previous_image=prev,
-        )
-        self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
-        self.assertIn(f"catbird-deploy SKIP_MIGRATIONS=1 SERVER_PORT=3001 {new_image}", calls)
-        self.assertIn("http://127.0.0.1:3001/health", calls)
-        self.assertEqual(recorded, new_image)
-
-    def test_rolls_back_to_previous_digest_when_port_3001_health_fails(self):
-        prev = "ghcr.io/joshlacal/mls-ds/mls-server@sha256:" + ("0" * 64)
-        cp, calls, recorded, new_image = self._run_deploy(
-            db_migration="20261225000001",
-            health_mode="fail-new",
-            previous_image=prev,
-        )
-        self.assertNotEqual(cp.returncode, 0)
-        self.assertIn(f"catbird-deploy SKIP_MIGRATIONS=1 SERVER_PORT=3001 {new_image}", calls)
-        self.assertIn(f"catbird-deploy SKIP_MIGRATIONS=1 SERVER_PORT=3001 {prev}", calls)
-        self.assertLess(calls.index(new_image), calls.index(prev))
-        self.assertEqual(recorded, prev)
+    def test_workflow_audit_remains_enabled_without_new_exceptions(self):
+        lint_wf = (self.workflows_dir / "workflow-lint.yml").read_text()
+        self.assertIn("zizmorcore/zizmor-action@", lint_wf)
+        self.assertIn("inputs: .github/workflows", lint_wf)
+        self.assertNotIn("zizmor: ignore", self.workflow_text)
+        for wf in sorted(self.workflows_dir.glob("*.yml")):
+            if wf.name == "claude.yml":
+                continue
+            self.assertNotIn(
+                "zizmor: ignore",
+                wf.read_text(),
+                f"{wf.name} must not add zizmor ignore exceptions",
+            )
 
 
 class RepoHygieneTests(unittest.TestCase):
