@@ -34,14 +34,15 @@ async fn execute(
         crate::chat_protocol::repository::submit_transition::execute_prepared_submit_transition(
             &mut tx, prepared, relationship, None, None,
             crate::chat_protocol::repository::submit_transition::RemoteCommitPreflightOutcome::NotRemoteOrDeferred,
+            Ok(None),
         ).await.map_err(|e| format!("execute {endpoint}: {e:?}"))?;
         (outcome.status(), outcome.response_bytes().to_vec())
     } else {
         let signer = proof_i13_signer();
         let outcome =
-            execute_prepared_recovery(&mut tx, prepared, relationship, Some(&signer))
-            .await
-            .map_err(|e| format!("execute {endpoint}: {e:?}"))?;
+            execute_prepared_recovery(&mut tx, prepared, relationship, Some(&signer), Ok(None))
+                .await
+                .map_err(|e| format!("execute {endpoint}: {e:?}"))?;
         (outcome.status(), outcome.response_bytes().to_vec())
     };
     if status != 200 {

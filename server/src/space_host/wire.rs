@@ -225,7 +225,12 @@ pub fn add_inventory_entry(
     h.update(data);
     let mut mask = [0u8; 2048];
     h.finalize_xof().fill(&mut mask);
-    for (lane, delta) in state.chunks_exact_mut(2).zip(mask.chunks_exact(2)) {
+    for (lane, delta) in state
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(mask.as_chunks::<2>().0.iter())
+    {
         let v = u16::from_le_bytes([lane[0], lane[1]])
             .wrapping_add(u16::from_le_bytes([delta[0], delta[1]]));
         lane.copy_from_slice(&v.to_le_bytes());

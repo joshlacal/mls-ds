@@ -1,0 +1,17 @@
+pre-commit:
+  parallel: true
+  commands:
+    merge-conflicts:
+      run: |
+        if grep -nE '^(<{7} |\|{7} |>{7} )' {staged_files}; then
+          echo "Merge conflict markers detected in staged files." >&2
+          exit 1
+        fi
+    rustfmt:
+      # Scoped to staged Rust files so baseline full-repository formatting debt
+      # tracked in .github/workflows/mls-deploy.yml does not block commits.
+      glob: "*.rs"
+      run: rustfmt --edition 2021 --check {staged_files}
+    clippy:
+      glob: "*.rs"
+      run: cargo clippy --locked --manifest-path server/Cargo.toml --lib --bins --features namespace-bluecatbird,server-bin

@@ -77,3 +77,7 @@ e2e-tests/target/
 e2e-birdaemon/target/
 __pycache__/
 *.py[cod]
+
+# Compiled server binaries outside /target and local test tokens
+catbird-server
+test_token_*.txt

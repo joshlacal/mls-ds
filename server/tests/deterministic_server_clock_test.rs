@@ -32,7 +32,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use sqlx::postgres::PgPoolOptions;
-use tower_util::ServiceExt;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 use catbird_server::{
@@ -193,7 +193,8 @@ impl SimActorDevice {
             .expect("encode JWT claims"),
         );
         let signing_input = format!("{header}.{claims}");
-        let sig: P256Signature = self.service_signing.sign(signing_input.as_bytes());
+        let sig: P256Signature =
+            p256::ecdsa::signature::Signer::sign(&self.service_signing, signing_input.as_bytes());
         format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
     }
 

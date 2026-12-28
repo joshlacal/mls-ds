@@ -5,9 +5,7 @@ use std::{error::Error, fmt};
 use aes_gcm::aead::{Aead, Nonce, Payload};
 use aes_gcm::{Aes256Gcm, Key};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use hmac::{Hmac, Mac as _};
-use rand::rngs::OsRng;
-use rand::RngCore as _;
+use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::{Digest as _, Sha256};
 use uuid::{Uuid, Variant, Version};
 use zeroize::Zeroizing;
@@ -1557,12 +1555,12 @@ impl Error for SecureRandomError {}
 
 /// Operating-system entropy, or a clock-local deterministic stream in simulation.
 #[allow(dead_code)]
-pub(crate) struct OsSecureRandom(OsRng);
+pub(crate) struct OsSecureRandom;
 
 #[allow(dead_code)]
 impl OsSecureRandom {
     pub(crate) fn new() -> Self {
-        Self(OsRng)
+        Self
     }
 }
 
@@ -1583,7 +1581,7 @@ impl SecureRandom for OsSecureRandom {
         if crate::sim_hooks::deterministic_entropy(b"chat.capability", out) {
             return Ok(());
         }
-        self.0.try_fill_bytes(out).map_err(|_| SecureRandomError)
+        getrandom::fill(out).map_err(|_| SecureRandomError)
     }
 }
 
