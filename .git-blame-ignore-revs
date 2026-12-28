@@ -1,0 +1,3 @@
+# Bulk rustfmt formatting commits ignored by `git blame`.
+# Apply rustfmt across remaining server sources
+48f8f6904edb1150a9e675b7020952499fd4b091

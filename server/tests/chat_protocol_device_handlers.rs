@@ -57,7 +57,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use p256::ecdsa::SigningKey;
 use serde_json::Value;
-use tower_util::ServiceExt;
+use tower::ServiceExt;
 
 use catbird_server::handlers::chat::{chat_router, ChatRuntime};
 use catbird_server::storage::DbPool;

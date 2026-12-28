@@ -199,6 +199,7 @@ async fn relay_account_deletion(
 
 /// Resolve the user's own repository key before any SQL mutation. A home or sequencer
 /// attestation cannot substitute for device authority on a destructive operation.
+#[allow(clippy::result_large_err)]
 pub(super) async fn verify_user_deletion(
     resolver: &DsResolver,
     did: &str,
@@ -239,6 +240,7 @@ fn deletion_proof_error(
 
 /// Record the first scope an authorized operation acquired. Duplicate delivery is an
 /// acknowledgement, including when a former participant no longer needs a sequence entry.
+#[allow(clippy::result_large_err)]
 pub(super) async fn claim_deletion_operation(
     tx: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -268,6 +270,7 @@ pub(super) async fn claim_deletion_operation(
 
 /// Apply a relayed account deletion from an authenticated `caller` at this
 /// sequencer exactly as a local deletion, once per deletion.
+#[allow(clippy::result_large_err)]
 pub(crate) async fn accept_account_deletion_relay(
     state: &GroupRelayState,
     caller: &str,

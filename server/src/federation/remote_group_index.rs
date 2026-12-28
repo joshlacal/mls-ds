@@ -188,6 +188,7 @@ fn actor_signed_control_entry_bytes(
     })
 }
 
+#[allow(clippy::result_large_err)]
 pub(super) async fn verify_membership_evidence(
     state: &GroupRelayState,
     req: &DeliverGroupEntryRequest,
@@ -329,6 +330,7 @@ pub(super) async fn verify_membership_evidence(
 
 /// The actor key that was current at `generation`: retained here, or vouched
 /// for by the actor's home when this DS never staged that device.
+#[allow(clippy::result_large_err)]
 async fn actor_signing_key(
     state: &GroupRelayState,
     actor: &str,

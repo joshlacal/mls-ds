@@ -48,7 +48,7 @@ use std::{
         Mutex,
     },
 };
-use tower_util::ServiceExt as _;
+use tower::ServiceExt as _;
 
 const SEQ: &str = "did:web:ack-sequencer.example.com";
 const HOME: &str = "did:web:ack-home.example.com";

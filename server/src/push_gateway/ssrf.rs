@@ -50,9 +50,9 @@ pub enum PushGatewaySsrfError {
 #[cfg(any(test, feature = "test-support"))]
 fn test_gateway_overrides() -> &'static std::sync::RwLock<std::collections::HashMap<String, String>>
 {
-    static OVERRIDES: once_cell::sync::Lazy<
+    static OVERRIDES: std::sync::LazyLock<
         std::sync::RwLock<std::collections::HashMap<String, String>>,
-    > = once_cell::sync::Lazy::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    > = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
     &OVERRIDES
 }
 

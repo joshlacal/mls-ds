@@ -138,7 +138,7 @@ fn home_hooks(
 /// handler runs inside the caller's DS scope; every other request is refused.
 #[cfg(feature = "sim")]
 fn in_process_deliveries(router: axum::Router) -> crate::sim_hooks::SimHttpTransport {
-    use tower_util::ServiceExt as _;
+    use tower::ServiceExt as _;
     std::sync::Arc::new(move |request: crate::sim_hooks::SimHttpRequest| {
         let router = router.clone();
         Box::pin(async move {
