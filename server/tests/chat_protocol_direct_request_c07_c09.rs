@@ -18,6 +18,7 @@ mod common {
 }
 
 mod repository {
+    #[allow(unused_imports, clippy::manual_is_multiple_of)]
     mod device_directory {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),

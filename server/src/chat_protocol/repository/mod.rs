@@ -41,11 +41,14 @@ pub(crate) mod device_approval;
 pub mod device_approval;
 
 // Submodule exposes helpers used by test-support and integration test harnesses.
-#[allow(dead_code)]
+// device_directory.rs is pinned by the reviewed clean-cutover SHA-256 surface
+// check in g7_entitlement_tests.rs, so narrow lint allows live on the module
+// declaration rather than modifying the reviewed file.
+#[allow(dead_code, unused_imports, clippy::manual_is_multiple_of)]
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod device_directory;
 // Submodule exposes helpers used by test-support and integration test harnesses.
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports, clippy::manual_is_multiple_of)]
 #[cfg(any(test, feature = "test-support"))]
 pub mod device_directory;
 

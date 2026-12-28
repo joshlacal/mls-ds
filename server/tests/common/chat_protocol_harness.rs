@@ -108,6 +108,7 @@ pub mod repository {
     pub mod delivery;
     #[path = "../../../server/src/chat_protocol/repository/device_approval.rs"]
     pub mod device_approval;
+    #[allow(unused_imports, clippy::manual_is_multiple_of)]
     #[path = "../../../server/src/chat_protocol/repository/device_directory.rs"]
     pub mod device_directory;
     #[path = "../../../server/src/chat_protocol/repository/direct_request_lifecycle.rs"]

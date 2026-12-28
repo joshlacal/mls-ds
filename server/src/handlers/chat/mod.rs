@@ -20,6 +20,10 @@ mod context;
 mod conversation_state;
 mod create_conversation;
 mod delete_account_data;
+// device_views.rs is pinned by the reviewed clean-cutover SHA-256 surface check
+// in g7_entitlement_tests.rs, so narrow lint allows live on the module
+// declaration rather than modifying the reviewed file.
+#[allow(dead_code, clippy::useless_conversion)]
 mod device_views;
 mod direct_requests;
 mod enroll_device;

@@ -3042,9 +3042,9 @@ impl LockedConversationStateGuard {
         self.locked_snapshot_digest.as_ref()
     }
 
-    #[cfg(test)]
     // Retained for test-support / integration test harnesses.
     #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn for_test(
         state: ConversationState,
         head: LockedConversationHeadGuard,

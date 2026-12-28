@@ -2990,35 +2990,36 @@ async fn arbitrate_signed(
     }
 
     let material = request_material_for_canonical(pre_replay, canonical)?;
-    let mut completed = if let Some(material) = material.as_ref() {
+    let completed = if let Some(material) = material.as_ref() {
         completed_replay(transaction, pre_replay, material).await?
     } else {
         None
     };
     let exact_self_revocation = canonical_is_exact_self_target_revocation(canonical)?;
 
-    if exact_self_revocation {
-        if let Some(completed) = completed.take() {
-            let material = material
-                .as_ref()
-                .ok_or(AuthRepositoryError::RequestBindingMismatch)?;
-            if !validate_completed_self_revocation_material(
-                transaction,
-                material,
-                pre_replay.subject().as_str(),
-                canonical_uuid(pre_replay.device_id()),
-                pre_replay.dpop_jkt().map(|k| k.as_str()),
-                canonical.key_id().as_str(),
-                i64::try_from(canonical.auth_generation())
-                    .map_err(|_| AuthRepositoryError::AuthenticationGenerationMismatch)?,
-                None,
-            )
-            .await?
-            {
-                return Err(AuthRepositoryError::CorruptIdempotencyRecord);
-            }
-            return Ok(Arbitration::Completed(completed));
+    #[allow(clippy::unnecessary_unwrap)]
+    if exact_self_revocation && completed.is_some() {
+        let material = material
+            .as_ref()
+            .ok_or(AuthRepositoryError::RequestBindingMismatch)?;
+        if !validate_completed_self_revocation_material(
+            transaction,
+            material,
+            pre_replay.subject().as_str(),
+            canonical_uuid(pre_replay.device_id()),
+            pre_replay.dpop_jkt().map(|k| k.as_str()),
+            canonical.key_id().as_str(),
+            i64::try_from(canonical.auth_generation())
+                .map_err(|_| AuthRepositoryError::AuthenticationGenerationMismatch)?,
+            None,
+        )
+        .await?
+        {
+            return Err(AuthRepositoryError::CorruptIdempotencyRecord);
         }
+        return Ok(Arbitration::Completed(
+            completed.expect("completed response checked above"),
+        ));
     }
 
     let state = match lock_existing_authority(transaction, pre_replay).await {
