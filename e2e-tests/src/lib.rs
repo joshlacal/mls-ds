@@ -23,7 +23,7 @@ pub mod gateway_tampered_request;
 /// id/epoch and every server-side digest stay valid, and the publication is
 /// re-signed after this, so only the recipient's real OpenMLS AEAD can reject it.
 pub fn tamper_introduction_ciphertext(
-    bootstrap: &mut catbird_mls::orchestrator::direct_request_bootstrap::DirectRequestBootstrap,
+    bootstrap: &mut catbird_mls::direct_request_bootstrap::DirectRequestBootstrap,
 ) -> anyhow::Result<()> {
     let raw = &mut bootstrap.initial_ciphertext;
     anyhow::ensure!(!raw.is_empty(), "prepared introduction ciphertext is empty");
@@ -42,7 +42,7 @@ use mls_engine::MlsEngine;
 /// direct-request bootstrap into its publication body.
 pub fn bind_publication_original_sender_attestation(
     body: &mut Value,
-    bootstrap: &catbird_mls::orchestrator::direct_request_bootstrap::DirectRequestBootstrap,
+    bootstrap: &catbird_mls::direct_request_bootstrap::DirectRequestBootstrap,
 ) -> Result<()> {
     let conversation_id = body["conversationId"]
         .as_str()
@@ -196,7 +196,7 @@ pub fn archive_bound_application(
             .encode(&attestation.sender_transport_public_key),
         "signature": base64::engine::general_purpose::STANDARD.encode(&attestation.signature),
     });
-    let aad_bytes = catbird_mls::orchestrator::canonical_application_aad_bytes(&aad)
+    let aad_bytes = catbird_mls::canonical_transport::canonical_application_aad_bytes(&aad)
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let plaintext = PrivateMessagePlaintextEnvelope {
         frame_nonce,

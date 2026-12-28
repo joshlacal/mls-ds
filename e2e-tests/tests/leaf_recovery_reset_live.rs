@@ -453,7 +453,7 @@ impl DeviceUnderTest {
             "idempotencyKey": id,
             "actorDid": self.client.account_did(),
             "actorDeviceId": self.device_id,
-            "keyId": catbird_mls::orchestrator::canonical_transport::derive_key_id(signer.public()),
+            "keyId": catbird_mls::canonical_transport::derive_key_id(signer.public()),
             "authGeneration": auth_gen,
             "prior": prior,
             "reason": "manualRecovery",
@@ -463,7 +463,7 @@ impl DeviceUnderTest {
             self.client.account_did(),
             &self.device_id,
             Some(auth_gen),
-            catbird_mls::orchestrator::canonical_transport::CanonicalOperation::RequestReset,
+            catbird_mls::canonical_transport::CanonicalOperation::RequestReset,
             &body,
             &signer,
         )?;

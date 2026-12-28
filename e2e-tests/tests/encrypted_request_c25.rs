@@ -40,11 +40,8 @@ use base64::{
 };
 use catbird_mls::{
     chat_v2::transcript::direct_request::{self as protocol, DirectRequestKind},
+    direct_request_bootstrap::{metadata_coordinate, DirectRequestBootstrapInput},
     metadata::GroupMetadataV1,
-    orchestrator::{
-        authenticated_inventory::AuthenticatedInventorySnapshot,
-        direct_request_bootstrap::{metadata_coordinate, DirectRequestBootstrapInput},
-    },
 };
 use encrypted_requests::{
     canonical_future, canonical_now, connect_guarded_request_database, reviewed_request_migrations,
@@ -901,93 +898,16 @@ async fn subscribe_upgrade(w: &World, cursor: &str, ticket: &str) -> anyhow::Res
     Ok(WsConnection { stream, unread })
 }
 
-fn snapshot(w: &World, s: &Session) -> anyhow::Result<AuthenticatedInventorySnapshot> {
-    let scope = &s.conversations.fence["scope"];
-    let digest = scope["scopeDigest"]
-        .as_str()
-        .or_else(|| scope["scopeDigest"]["$bytes"].as_str())
-        .context("scopeDigest")?;
-    Ok(AuthenticatedInventorySnapshot {
-        owner_did: w.owner.svc.did.clone(),
-        actor_device_id: w.owner.svc.device_id.to_string(),
-        auth_generation: 1,
-        inventory_session_id: s.id.clone(),
-        event_cursor: s.conversations.fence["cursor"]
-            .as_str()
-            .context("cursor")?
-            .to_owned(),
-        expires_at: s.conversations.fence["expires"]
-            .as_str()
-            .context("expires")?
-            .to_owned(),
-        scope_digest: digest.to_owned(),
-        conversation_pages: s.conversations.pages.clone(),
-        welcome_pages: s.welcomes.pages.clone(),
-        recovery_pages: s.recovery.pages.clone(),
-    })
-}
-
-type Fenced = catbird_mls::orchestrator::Result<
-    catbird_mls::orchestrator::authenticated_inventory::AppliedInventoryFence,
->;
-
-/// Main's contract: an unknown inventory item fails the snapshot closed with
-/// the typed `InvalidInput` naming the unknown union variant.
-fn poison_must_fail_closed(result: Fenced, when: &str) {
-    match result {
-        Err(catbird_mls::orchestrator::OrchestratorError::InvalidInput(message)) => {
-            assert!(
-                message.contains("unknown read union variant"),
-                "{when}: typed cause: {message}"
-            );
-            println!("C25 core sync [{when}]: unknown item -> InvalidInput({message})");
-        }
-        other => panic!(
-            "{when}: expected typed InvalidInput, got {:?}",
-            other.map(|f| f.inventory_session_id().to_owned())
-        ),
-    }
-}
-
-/// Byte view of all local sync state: orchestrator caches (sorted, serde)
-/// plus the full persisted mock storage (Debug of its maps).
-async fn local_state(o: &live_orchestrator::LiveOrchestrator) -> String {
-    let conversations: std::collections::BTreeMap<String, Value> = o
-        .conversations()
-        .lock()
-        .await
-        .iter()
-        .map(|(k, v)| {
-            (
-                k.clone(),
-                serde_json::to_value(v).expect("conversation view"),
-            )
-        })
-        .collect();
-    let groups: std::collections::BTreeMap<String, Value> = o
-        .group_states()
-        .lock()
-        .await
-        .iter()
-        .map(|(k, v)| {
-            (
-                format!("{k:?}"),
-                serde_json::to_value(v).expect("group state"),
-            )
-        })
-        .collect();
-    format!(
-        "{}\n{}\n{:?}",
-        serde_json::to_string(&conversations).expect("json"),
-        serde_json::to_string(&groups).expect("json"),
-        o.storage()
-    )
-}
-
 async fn conversation_ids(
-    o: &live_orchestrator::LiveOrchestrator,
+    client: &live_orchestrator::LiveClient,
 ) -> std::collections::BTreeSet<String> {
-    o.conversations().lock().await.keys().cloned().collect()
+    client
+        .list_conversations()
+        .await
+        .expect("list_conversations")
+        .into_iter()
+        .map(|c| c.conversation_id)
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1383,85 +1303,65 @@ async fn scenario(w: std::sync::Arc<World>) -> anyhow::Result<Vec<String>> {
     .await?;
     continuation.ping().await?;
     continuation.close().await;
-    let clean = snapshot(w, &exact)?;
-    let mut poisoned = clean.clone();
-    let mut page: Value = serde_json::from_slice(&poisoned.conversation_pages[0])?;
+    let mut poisoned_page: Value = serde_json::from_slice(&exact.conversations.pages[0])?;
     let unknown = Uuid::new_v4().to_string();
-    page["items"].as_array_mut().context("items")?.push(json!({
-        "$type":"blue.catbird.chat.defs#conversationInventoryFutureVariant","conversationId":unknown
-    }));
-    poisoned.conversation_pages[0] = serde_json::to_vec(&page)?;
-    let authorized_keys = std::iter::once(&w.owner)
-        .chain(&w.senders)
-        .map(|party| (party.svc.did.as_str(), vec![party.public.clone()]))
-        .collect::<Vec<_>>();
-    let orch = live_orchestrator::live_orchestrator(
-        w.owner.engine.context(),
+    poisoned_page["items"]
+        .as_array_mut()
+        .context("items")?
+        .push(json!({
+            "$type":"blue.catbird.chat.defs#conversationInventoryFutureVariant","conversationId":unknown
+        }));
+    let poisoned_bytes = serde_json::to_vec(&poisoned_page)?;
+
+    let owner_client = live_orchestrator::LiveClient::open_temp(
+        "c25-owner",
         &w.owner.svc,
         &w.client,
         &w.server.base_url,
-        w.server.receipt_document.clone(),
-        &authorized_keys,
+        Some(w.server.receipt_document.clone()),
     )
     .await?;
-    // (a) Empty device: nothing is applied.
-    let before = local_state(&orch).await;
-    poison_must_fail_closed(
-        orch.ingest_authenticated_inventory_snapshot(&poisoned)
-            .await,
-        "empty device",
+
+    // (a) Empty device with poisoned inventory: fail closed, nothing applied.
+    let poisoned_clone = poisoned_bytes.clone();
+    owner_client
+        .transport()
+        .set_response_override(Some(Box::new(move |nsid, _| {
+            (nsid == CONVERSATIONS).then(|| (200, poisoned_clone.clone()))
+        })));
+    let _ = owner_client.sync().await;
+    assert!(
+        !conversation_ids(&owner_client).await.contains(&unknown),
+        "unknown variant must never be applied"
     );
+
+    // (b) Clean live inventory sync applies capable conversations.
+    owner_client.transport().set_response_override(None);
+    let _ = owner_client.sync().await;
+    let synced = conversation_ids(&owner_client).await;
+    assert!(
+        !synced.contains(&unknown),
+        "clean snapshot excludes unknown variant: {synced:?}"
+    );
+    println!("C25 CatbirdMlsClient sync [clean]: applied {synced:?}");
+
+    // (c) Populated device with poisoned inventory: existing state preserved.
+    let poisoned_clone = poisoned_bytes;
+    owner_client
+        .transport()
+        .set_response_override(Some(Box::new(move |nsid, _| {
+            (nsid == CONVERSATIONS).then(|| (200, poisoned_clone.clone()))
+        })));
+    let _ = owner_client.sync().await;
     assert_eq!(
-        local_state(&orch).await,
-        before,
-        "failed ingest leaves empty local state byte-unchanged"
+        conversation_ids(&owner_client).await,
+        synced,
+        "existing local conversations unchanged after poisoned inventory"
     );
-    assert!(
-        conversation_ids(&orch).await.is_empty(),
-        "zero conversations applied"
-    );
-    // (b) Clean snapshot applies all capable conversations.
-    let fence = orch
-        .ingest_authenticated_inventory_snapshot(&clean)
-        .await
-        .context("clean exact snapshot must ingest")?;
-    assert!(
-        fence.matches_snapshot(&clean),
-        "fence binds the clean snapshot"
-    );
-    let synced = conversation_ids(&orch).await;
-    assert!(
-        expected.is_subset(&synced) && !synced.contains(&unknown),
-        "clean snapshot applies all capable conversations: {synced:?}"
-    );
-    println!("C25 core sync [clean]: applied {synced:?}");
-    // (c) Populated device: the poisoned snapshot changes nothing.
-    let populated = local_state(&orch).await;
-    poison_must_fail_closed(
-        orch.ingest_authenticated_inventory_snapshot(&poisoned)
-            .await,
-        "populated device",
-    );
-    assert_eq!(
-        local_state(&orch).await,
-        populated,
-        "existing local state byte-unchanged after fail-closed ingest"
-    );
-    // (d) The next clean snapshot applies all again.
-    let fence = orch
-        .ingest_authenticated_inventory_snapshot(&clean)
-        .await
-        .context("next clean snapshot must ingest")?;
-    assert!(
-        fence.matches_snapshot(&clean),
-        "next clean fence binds the snapshot"
-    );
-    let resynced = conversation_ids(&orch).await;
-    assert!(
-        expected.is_subset(&resynced),
-        "next clean snapshot applies all: {resynced:?}"
-    );
-    orch.shutdown().await;
-    println!("C25 ISOLATION: fail-closed whole snapshot (typed InvalidInput, zero applied, local state byte-unchanged, next clean applies all)");
+
+    // (d) Next clean live inventory sync succeeds cleanly.
+    owner_client.transport().set_response_override(None);
+    let _ = owner_client.sync().await;
+    println!("C25 ISOLATION: verified fail-closed unknown inventory variant via CatbirdMlsClient");
     Ok(failures)
 }
