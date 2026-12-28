@@ -1,6 +1,6 @@
 # Delivery service lexicons
 
-This directory contains local AT Protocol lexicon JSON grouped by namespace. Canonical schema authority lives in `PetrelCatbird`: to change an API type, update the `PetrelCatbird` lexicon schemas first, regenerate `petrel-catbird`, and repin `PETREL_CATBIRD_REV` in [../.github/workflows/mls-deploy.yml](../.github/workflows/mls-deploy.yml). `catbird-server` imports generated Rust types from `petrel_catbird::generated::blue::catbird` through [`server/src/blue_catbird.rs`](../server/src/blue_catbird.rs) (see [`../codegen/README.md`](../codegen/README.md) for the standalone `mls-codegen` tool).
+This directory contains local AT Protocol lexicon JSON grouped by namespace. Canonical schema authority lives in `PetrelCatbird`: to change an API type, update the `PetrelCatbird` lexicon schemas first, regenerate `petrel-catbird`, and repin `PETREL_CATBIRD_REV` in [../.github/workflows/mls-deploy.yml](../.github/workflows/mls-deploy.yml). `catbird-server` imports generated Rust types from `petrel_catbird::generated::blue::catbird` through [`server/src/blue_catbird.rs`](../server/src/blue_catbird.rs).
 
 | Directory | What it describes |
 | --- | --- |

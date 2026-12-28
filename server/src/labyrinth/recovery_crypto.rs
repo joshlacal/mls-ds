@@ -14,7 +14,6 @@ pub use labyrinth_protocol::recovery_transit::{
     validate_recovery_recipient_public_key, RECOVERY_SHARE_PQ_SUITE,
     RECOVERY_SHARE_TRANSIT_PROTOCOL_VERSION,
 };
-use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -91,11 +90,11 @@ impl RecoveryCrypto {
             key: Zeroizing::new(key),
         };
         let mut nonce = [0u8; 12];
-        OsRng.fill_bytes(&mut nonce);
+        getrandom::fill(&mut nonce).map_err(|_| "OS CSPRNG failed")?;
         let cipher = this
             .cipher()
             .encrypt(
-                Nonce::from_slice(&nonce),
+                &Nonce::from(nonce),
                 Payload {
                     msg: CANARY,
                     aad: STORAGE_AAD,
@@ -105,7 +104,7 @@ impl RecoveryCrypto {
         let opened = this
             .cipher()
             .decrypt(
-                Nonce::from_slice(&nonce),
+                &Nonce::from(nonce),
                 Payload {
                     msg: &cipher,
                     aad: STORAGE_AAD,
@@ -153,11 +152,11 @@ impl RecoveryCrypto {
         share: &[u8; 32],
     ) -> LabyrinthResult<([u8; 12], Vec<u8>)> {
         let mut nonce = [0u8; 12];
-        OsRng.fill_bytes(&mut nonce);
+        getrandom::fill(&mut nonce).map_err(|_| LabyrinthError::internal())?;
         let sealed = self
             .cipher()
             .encrypt(
-                Nonce::from_slice(&nonce),
+                &Nonce::from(nonce),
                 Payload {
                     msg: share,
                     aad: &self.storage_aad(did, vid),
@@ -194,10 +193,11 @@ impl RecoveryCrypto {
         if key_id != self.key_id || nonce.len() != 12 || ciphertext.len() != 48 {
             return Err(LabyrinthError::internal());
         }
+        let nonce: [u8; 12] = nonce.try_into().map_err(|_| LabyrinthError::internal())?;
         let opened = self
             .cipher()
             .decrypt(
-                Nonce::from_slice(nonce),
+                &Nonce::from(nonce),
                 Payload {
                     msg: ciphertext,
                     aad: &self.storage_aad(did, vid),

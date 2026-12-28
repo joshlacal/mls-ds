@@ -36,7 +36,7 @@ use super::{
     core::hydrate_locked_invitation_quota,
     prelude,
     relationship::{
-        load_fallback_relationship_projection, seal_non_add_policy_no_pending_admission,
+        load_transition_projection, seal_non_add_policy_no_pending_admission,
         seal_pending_add_fallback_scope,
     },
 };
@@ -2628,21 +2628,24 @@ pub async fn submit_commit_sequencing<T: PublicTransport>(
 /// Execute a relayed `blue.catbird.chat.submitTransition` mutation (Commit, Metadata, Policy,
 /// or LeaveCommitFulfillment) on the authoritative sequencer DS via the canonical transition
 /// planner and executor, returning the exact canonical `SubmitTransitionOutput` JSON bytes.
-pub async fn sequence_relayed_group_transition<T: PublicTransport>(
+/// A stale roster or expired projection returns `Ok(None)`: roll back the
+/// entire operation before collecting the new roster outside the transaction.
+pub(crate) async fn sequence_relayed_group_transition<T: PublicTransport>(
     tx: &mut Transaction<'_, Postgres>,
     caller_ds_did: &str,
     conversation_id: Uuid,
-    signed_request_bytes: Vec<u8>,
+    signed_request_bytes: &[u8],
     routing: Option<crate::chat_protocol::federation_routing::ParticipantRoutingIntent>,
     relationship_authority: &RelationshipAuthority<T>,
+    prefetched_pending_add: super::relationship::TransitionPrefetch,
     i13_signer: Option<&I13ReceiptSigner>,
-) -> Result<Vec<u8>, FederationError> {
+) -> Result<Option<Vec<u8>>, FederationError> {
     // This store failing decided nothing: each typed store failure below stays
     // `Database` (the relay answers 5xx); every other failure is the request's.
     use super::core::InvitationQuotaHydrationError as Quota;
     use super::execution_context::ExecutionContextHydrationError as Context;
     use super::relationship::RelationshipRepositoryError as Relationship;
-    let canonical = decode_canonical_signed_mutation(&signed_request_bytes).map_err(|e| {
+    let canonical = decode_canonical_signed_mutation(signed_request_bytes).map_err(|e| {
         FederationError::InvalidEnvelope {
             reason: format!("invalid signed mutation: {e}"),
         }
@@ -2792,7 +2795,7 @@ pub async fn sequence_relayed_group_transition<T: PublicTransport>(
     }
 
     let mutation =
-        decode_and_verify_signed_mutation(&signed_request_bytes, &public_key).map_err(|e| {
+        decode_and_verify_signed_mutation(signed_request_bytes, &public_key).map_err(|e| {
             FederationError::InvalidEnvelope {
                 reason: format!("mutation signature verification failed: {e}"),
             }
@@ -2854,7 +2857,7 @@ pub async fn sequence_relayed_group_transition<T: PublicTransport>(
             })?;
     let delivery_id =
         derive_submit_commit_delivery_id(conversation_id, parsed.transition_id, &self_base_did);
-    let envelope_digest: [u8; 32] = Sha256::digest(&signed_request_bytes).into();
+    let envelope_digest: [u8; 32] = Sha256::digest(signed_request_bytes).into();
     let admission = FederatedOperationAdmission::seal(
         bare_did,
         canon_device_id,
@@ -2899,7 +2902,7 @@ pub async fn sequence_relayed_group_transition<T: PublicTransport>(
     let transcript_bytes = mutation.transcript_bytes().to_vec();
 
     let operation_binding =
-        match prepare_federated_operation(tx, &admission, &mutation, &signed_request_bytes)
+        match prepare_federated_operation(tx, &admission, &mutation, signed_request_bytes)
             .await
             .map_err(|e| prelude_failure(e, "federated operation arbitration failed"))?
         {
@@ -2917,7 +2920,7 @@ pub async fn sequence_relayed_group_transition<T: PublicTransport>(
                         current_epoch: aggregate.state().coordinate().epoch() as i32,
                     });
                 }
-                return Ok(response.response_bytes().to_vec());
+                return Ok(Some(response.response_bytes().to_vec()));
             }
         };
 
@@ -3023,25 +3026,29 @@ pub async fn sequence_relayed_group_transition<T: PublicTransport>(
                 .map_err(|e| FederationError::InvalidEnvelope {
                     reason: format!("pending add scope seal failed: {e:?}"),
                 })?;
-            let (relationship, relationship_decision) =
-                load_fallback_relationship_projection(tx, fallback_scope, relationship_authority)
-                    .await
-                    .map_err(|e| match e {
-                        Relationship::Database(e) => FederationError::Database(e),
-                        // A source that could not answer now, or this DS's
-                        // relationship authority unconfigured, decided nothing.
-                        e @ (Relationship::Unavailable
-                        | Relationship::InvalidAuthorityConfiguration(_)) => {
-                            FederationError::RelationshipPolicyUnavailable {
-                                reason: format!("relationship projection failed: {e:?}"),
-                            }
-                        }
-                        // Unusable evidence refuses, as the local transition does.
-                        Relationship::InvalidProjection => FederationError::BlockedRelationship,
-                    })?
-                    .ok_or_else(|| FederationError::InvalidEnvelope {
-                        reason: "missing relationship projection".to_string(),
-                    })?;
+            let (relationship, relationship_decision) = match load_transition_projection(
+                tx,
+                fallback_scope,
+                relationship_authority,
+                prefetched_pending_add,
+            )
+            .await
+            {
+                Ok(loaded) => loaded,
+                Err(Relationship::StaleOrMissingProjection) => return Ok(None),
+                Err(Relationship::Database(e)) => return Err(FederationError::Database(e)),
+                Err(
+                    error @ (Relationship::Unavailable
+                    | Relationship::InvalidAuthorityConfiguration(_)),
+                ) => {
+                    return Err(FederationError::RelationshipPolicyUnavailable {
+                        reason: format!("relationship projection failed: {error:?}"),
+                    });
+                }
+                Err(Relationship::Blocked | Relationship::InvalidProjection) => {
+                    return Err(FederationError::BlockedRelationship);
+                }
+            };
             hydration
                 .plan_policy(
                     &aggregate,
@@ -3149,7 +3156,7 @@ pub async fn sequence_relayed_group_transition<T: PublicTransport>(
     complete_federated_operation(
         tx,
         &operation_binding,
-        &signed_request_bytes,
+        signed_request_bytes,
         &transcript_bytes,
         200,
         &response_bytes,
@@ -3166,7 +3173,7 @@ pub async fn sequence_relayed_group_transition<T: PublicTransport>(
         other => prelude_failure(other, "federated operation completion failed"),
     })?;
 
-    Ok(response_bytes)
+    Ok(Some(response_bytes))
 }
 
 /// Insert a typed source job into `federation_outbox` in the same transaction as state.

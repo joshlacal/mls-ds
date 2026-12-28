@@ -54,7 +54,7 @@ nano .env
 
 3. **Build and deploy:**
 ```bash
-./deploy-update.sh
+../deploy.sh
 ```
 
 4. **Verify deployment:**
@@ -91,21 +91,12 @@ sudo systemctl status catbird-mls-server
 sudo journalctl -u catbird-mls-server -f
 ```
 
-### Deployment Scripts
+### Deployment Script
 
-**Update deployment (preserves data):**
+**Host deployment (preserves data):**
 ```bash
-./deploy-update.sh
-```
-
-**Fresh deployment (wipes data):**
-```bash
-./deploy-fresh.sh
-```
-
-**Quick rebuild:**
-```bash
-./rebuild.sh
+../deploy.sh
+# or: make deploy
 ```
 
 ## Database Management

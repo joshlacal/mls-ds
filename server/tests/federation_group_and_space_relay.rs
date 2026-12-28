@@ -509,7 +509,7 @@ async fn a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_hom
     use serde_json::Value;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     use std::{future::Future, pin::Pin};
-    use tower_util::ServiceExt as _;
+    use tower::ServiceExt as _;
     type Reply = Pin<Box<dyn Future<Output = Result<::http::Response<Vec<u8>>, String>> + Send>>;
     const SEQ: &str = "did:web:relay-seq.example.com";
     const HOME: &str = "did:web:relay-sender-home.example.com";
@@ -755,6 +755,16 @@ async fn a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_hom
             "source unreachable",
         ),
         (
+            Err(TransportError::Deadline),
+            retryable.clone(),
+            "relationship lookup timed out",
+        ),
+        (
+            Ok(PublicResponse::json(200, json!({"relationships": []}))),
+            retryable.clone(),
+            "missing relationship row is not a block",
+        ),
+        (
             Ok(PublicResponse::new(503, Vec::new())),
             retryable.clone(),
             "source answering 503",
@@ -978,8 +988,112 @@ async fn a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_hom
     )
     .await;
 
+    // Hold the conversation head so the first writer cannot complete yet.
+    // Two other callers see no accepted row, then fail the same lookup as
+    // the storage test above. Their locked replay or conflict must win.
+    let mut holder = seq_pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM chat.conversations WHERE conversation_id = $1 FOR UPDATE")
+        .bind(fixture.conversation_id)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let observer = db_seq.connect(1).await;
+    let raced = fixture.next_sender_signed_request();
+    let mut changed = raced["body"].clone();
+    changed["signedAt"] = json!(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    let other = sign_mutation_json_for_test(&changed, &sender_ed).unwrap();
+    let (winner, (duplicate, conflict, ())) = tokio::join!(
+        send_at(&home, &home_hooks, &sender, &raced),
+        async {
+            wait_for_relay_writers(&observer, 1).await;
+            sqlx::query("ALTER TABLE chat.relationship_projection_snapshots RENAME TO relationship_projection_offline")
+                .execute(&observer)
+                .await
+                .unwrap();
+            tokio::join!(
+                send_at(&home, &home_hooks, &sender, &raced),
+                send_at(&home, &home_hooks, &sender, &other),
+                async {
+                    wait_for_relay_writers(&observer, 3).await;
+                    sqlx::query("ALTER TABLE chat.relationship_projection_offline RENAME TO relationship_projection_snapshots")
+                        .execute(&observer)
+                        .await
+                        .unwrap();
+                    holder.commit().await.unwrap();
+                }
+            )
+        }
+    );
+    observer.close().await;
+    assert_eq!(winner.0, StatusCode::OK, "first concurrent writer");
+    assert_eq!(duplicate, winner, "a concurrent identical request replays");
+    assert_eq!(
+        answer(&conflict),
+        (
+            StatusCode::BAD_REQUEST,
+            None,
+            Some("IdempotencyConflict".to_owned())
+        ),
+        "a concurrent conflicting request is rejected"
+    );
+    assert_eq!(entries().await, sequenced_entries + 2);
+
+    // A quarantined sequencer must not accept a new entry, even when
+    // the same roster has a recent allow snapshot. Keep accepted retries.
+    sqlx::query(
+        "INSERT INTO federation_sync_state \
+            (convo_id, sequencer_ds_did, sequencer_term, last_seq, last_epoch, last_digest, \
+             last_reconciled_at, drift_count, updated_at, status, quarantined_at, \
+             quarantine_reason, first_mismatch_seq) \
+         VALUES ($1, $2, 1, $3, 0, repeat('0', 64), NOW(), 1, NOW(), 'quarantined', \
+                 NOW(), 'prefix_mismatch', $3) \
+         ON CONFLICT (convo_id, sequencer_ds_did) DO UPDATE SET status = 'quarantined', \
+             quarantined_at = NOW(), quarantine_reason = 'prefix_mismatch', first_mismatch_seq = $3",
+    )
+    .bind(fixture.conversation_id.to_string())
+    .bind(SEQ)
+    .bind(seq + 2)
+    .execute(&seq_pool)
+    .await
+    .unwrap();
+    let before_quarantine_attempt = state().await;
+    let fresh = fixture.next_sender_signed_request();
+    let refused = send_at(&home, &home_hooks, &sender, &fresh).await;
+    assert_eq!(answer(&refused), retryable, "quarantined sequencer");
+    assert!(
+        state().await == before_quarantine_attempt,
+        "a quarantined send must neither persist state nor fan out"
+    );
+    let (status, _, replayed) = send_at(&home, &home_hooks, &sender, &signed).await;
+    assert_eq!((status, &replayed), (StatusCode::OK, &sequenced));
+    assert_eq!(entries().await, sequenced_entries + 2);
+
     seq_pool.close().await;
     home_pool.close().await;
+}
+
+/// Wait for the expected senders at the real PostgreSQL head lock. Use
+/// the private test database and an independent observer connection.
+#[cfg(feature = "sim")]
+async fn wait_for_relay_writers(observer: &sqlx::PgPool, expected: i64) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+                 AND query LIKE 'SELECT c.next_entry_seq%FOR UPDATE%' \
+                 AND cardinality(pg_blocking_pids(pid)) > 0",
+            )
+            .fetch_one(observer)
+            .await
+            .unwrap();
+            if waiting == expected {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected {expected} relayed sends waiting for the head lock"));
 }
 
 /// HOME has an authorized prefix but delegates deletion-aware state pages to SEQ.
@@ -1144,7 +1258,7 @@ async fn send_at(
     device: &http::Device,
     signed: &serde_json::Value,
 ) -> (StatusCode, Option<String>, serde_json::Value) {
-    use tower_util::ServiceExt as _;
+    use tower::ServiceExt as _;
     let body = serde_json::to_vec(&json!({ "signedRequest": signed })).unwrap();
     catbird_server::sim_hooks::scope_sim_ds(Arc::clone(hooks), async {
         let request = http::unsigned_json_request(device, "blue.catbird.chat.sendMessage", body);
@@ -1558,7 +1672,7 @@ async fn stateless_3a_space_credential_and_read_relays_preserve_headers_reject_s
         }))
         .unwrap(),
     );
-    let read_resp = tower_util::ServiceExt::oneshot(home_router, read_req)
+    let read_resp = tower::ServiceExt::oneshot(home_router, read_req)
         .await
         .unwrap();
     assert_eq!(read_resp.status(), StatusCode::OK);

@@ -16,7 +16,7 @@ use catbird_server::{
 use p256::ecdsa::{signature::Signer as _, Signature, SigningKey};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tower_util::ServiceExt;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 pub const ISSUER: &str = "did:web:api.catbird.blue";
@@ -525,7 +525,7 @@ pub fn sign_read_request_with_query(
         issued_at: catbird_server::sim_hooks::current_utc().timestamp_millis(),
     };
     let bytes = serde_json::to_vec(&claim).unwrap();
-    let signature = key.sign(&[CHAT_READ_DOMAIN, &bytes].concat());
+    let signature = ed25519_dalek::Signer::sign(key, &[CHAT_READ_DOMAIN, &bytes].concat());
     request.headers_mut().insert(
         CHAT_READ_HEADER,
         URL_SAFE_NO_PAD.encode(bytes).parse().unwrap(),

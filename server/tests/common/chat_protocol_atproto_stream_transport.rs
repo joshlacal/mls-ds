@@ -7,7 +7,7 @@
 use super::*;
 use crate::chat_protocol::validation::{CanonicalTimestamp, CanonicalUuidV4};
 use catbird_server::blue_catbird::chat::SubscriptionMessage;
-use tower_util::ServiceExt as _;
+use tower::ServiceExt as _;
 
 const ENVELOPE_TYPE: &str = "blue.catbird.chat.defs#eventEnvelope";
 const TYPING_TYPE: &str = "blue.catbird.chat.defs#typingEvent";

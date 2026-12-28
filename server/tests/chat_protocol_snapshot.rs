@@ -286,8 +286,8 @@ fn create_schema2_genesis_fixture() -> Schema2Fixture {
 fn create_schema2_committed_fixture() -> Schema2Fixture {
     create_schema2_fixtures().1
 }
-static GENESIS_FIXTURE: once_cell::sync::Lazy<Schema2Fixture> =
-    once_cell::sync::Lazy::new(create_schema2_genesis_fixture);
+static GENESIS_FIXTURE: std::sync::LazyLock<Schema2Fixture> =
+    std::sync::LazyLock::new(create_schema2_genesis_fixture);
 
 fn raw_genesis() -> RawSnapshot {
     GENESIS_FIXTURE.raw.clone()

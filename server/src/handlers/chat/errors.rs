@@ -10,6 +10,8 @@
 //! storage/invariant failures never carry a protocol code or a free-form
 //! message across the boundary.
 
+use std::num::NonZeroU64;
+
 use axum::{
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -41,12 +43,27 @@ impl ChatFailure {
         Self::protocol_with_retry(endpoint, code, None)
     }
 
+    /// Expose `ChatProtocolErrorCode::RateLimited` with a required positive
+    /// `Retry-After` duration in seconds.
+    pub(crate) fn rate_limited(endpoint: ChatEndpoint, retry_after_secs: NonZeroU64) -> Self {
+        Self::protocol_with_retry(
+            endpoint,
+            ChatProtocolErrorCode::RateLimited,
+            Some(retry_after_secs.get()),
+        )
+    }
+
     /// Attempt to expose `code` with an optional retry-after interval in seconds.
+    /// `RateLimited` always enforces a positive retry duration (>= 1s).
     pub(crate) fn protocol_with_retry(
         endpoint: ChatEndpoint,
         code: ChatProtocolErrorCode,
         retry_after_secs: Option<u64>,
     ) -> Self {
+        let retry_after_secs = match code {
+            ChatProtocolErrorCode::RateLimited => Some(retry_after_secs.unwrap_or(1).max(1)),
+            _ => retry_after_secs.filter(|&secs| secs > 0),
+        };
         match EndpointProtocolError::new(endpoint, code) {
             Ok(error) => Self {
                 endpoint,
@@ -223,11 +240,8 @@ mod tests {
 
     #[test]
     fn rate_limited_failure_sets_retry_after_header() {
-        let failure = ChatFailure::protocol_with_retry(
-            ChatEndpoint::SendMessage,
-            ChatProtocolErrorCode::RateLimited,
-            Some(42),
-        );
+        let failure =
+            ChatFailure::rate_limited(ChatEndpoint::SendMessage, NonZeroU64::new(42).unwrap());
         let response = failure.into_response();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(
@@ -251,14 +265,43 @@ mod tests {
             .headers()
             .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS));
 
-        let without_hint = ChatFailure::protocol(
+        // Even if constructed via `protocol` or with `Some(0)`, `RateLimited`
+        // always carries a positive `Retry-After` and exposes it to CORS clients.
+        for fallback in [
+            ChatFailure::protocol(
+                ChatEndpoint::SendMessage,
+                ChatProtocolErrorCode::RateLimited,
+            ),
+            ChatFailure::protocol_with_retry(
+                ChatEndpoint::SendMessage,
+                ChatProtocolErrorCode::RateLimited,
+                Some(0),
+            ),
+        ] {
+            let resp = fallback.into_response();
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                resp.headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("1")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                    .unwrap(),
+                "Retry-After"
+            );
+        }
+
+        let non_rate_limited = ChatFailure::protocol(
             ChatEndpoint::SendMessage,
-            ChatProtocolErrorCode::RateLimited,
+            ChatProtocolErrorCode::InvalidRequest,
         )
         .into_response();
-        assert_eq!(without_hint.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert!(!without_hint.headers().contains_key(RETRY_AFTER));
-        assert!(!without_hint
+        assert_eq!(non_rate_limited.status(), StatusCode::BAD_REQUEST);
+        assert!(!non_rate_limited.headers().contains_key(RETRY_AFTER));
+        assert!(!non_rate_limited
             .headers()
             .contains_key(header::ACCESS_CONTROL_EXPOSE_HEADERS));
     }

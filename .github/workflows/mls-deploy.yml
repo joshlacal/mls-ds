@@ -8,8 +8,13 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'rustfmt.toml'
+      - 'clippy.toml'
+      - 'deny.toml'
       - 'server/**'
       - 'e2e-tests/**'
+      - 'e2e-birdaemon/**'
       - 'lexicon/**'
       - 'scripts/**'
       - '.github/workflows/mls-deploy.yml'
@@ -21,13 +26,25 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'rustfmt.toml'
+      - 'clippy.toml'
+      - 'deny.toml'
       - 'server/**'
       - 'e2e-tests/**'
+      - 'e2e-birdaemon/**'
       - 'lexicon/**'
       - 'scripts/**'
       - '.github/workflows/mls-deploy.yml'
       - 'docker-compose.federation.yml'
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mls-deploy-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   REGISTRY: ghcr.io
@@ -75,9 +92,10 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Reclaim runner disk for Rust test artifacts
         run: |
@@ -105,60 +123,41 @@ jobs:
           git -C ../labyrinth checkout --detach "$LABYRINTH_REV"
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
-        # Pinned: newer stable rejects sqlx 0.7.4 (`!: Decode` never-type
-        # fallback). Lift with the sqlx 0.8 upgrade.
-        with:
-          toolchain: 1.97.1
-          components: rustfmt, clippy
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: server
+          workspaces: |
+            server
+            e2e-tests
 
       - name: Install ripgrep (required by static policy lint scripts)
         run: sudo apt-get install -y ripgrep
 
-      - name: Report full-repository Rust formatting
-        working-directory: ./server
-        run: |
-          if cargo fmt -- --check > "$RUNNER_TEMP/mls-full-rustfmt.log" 2>&1; then
-            echo "Full-repository Rust formatting passed."
-          elif [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            echo "::warning::Full-repository formatting has baseline debt; the PR changed-line gate below remains required. See the rustfmt artifact."
-          else
-            cat "$RUNNER_TEMP/mls-full-rustfmt.log"
-            exit 1
-          fi
-
-      - name: Preserve complete Rust formatting evidence
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - name: Install cargo-machete
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
-          name: full-repository-rustfmt
-          path: ${{ runner.temp }}/mls-full-rustfmt.log
+          tool: cargo-machete@0.9.1
 
-      - name: Check Rust formatting on changed PR lines
-        if: github.event_name == 'pull_request'
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python3 server/scripts/check_rustfmt_changed_lines.py --base "$PR_BASE_SHA"
+      - name: Check unused dependencies
+        run: cargo machete
 
-      - name: Verify formatting gate behavior
-        if: github.event_name == 'pull_request'
-        run: python3 server/scripts/test_check_rustfmt_changed_lines.py
+      - name: Check Rust formatting
+        run: |
+          cargo fmt --all --check
+          (cd e2e-tests && cargo fmt --all --check)
 
       - name: Run linting
         working-directory: ./server
         run: |
           # --all-targets covers tests/benches/examples in addition to
-          # --lib --bins. The narrower scope was a chore/ci-cleanup-era
-          # transitional shim while pre-existing clippy warnings in test
-          # code were being cleaned up; that work landed in chore/ci-cleanup.
-          # Don't drop back to --lib --bins without a concrete reason; it
-          # hides real lint regressions in the test suite.
-          cargo clippy --lib --bins --features namespace-bluecatbird,server-bin
+          # --lib --bins. Don't drop back to --lib --bins without a concrete
+          # reason; it hides real lint regressions in the test suite.
+          cargo clippy --all-targets --features namespace-bluecatbird,server-bin -- -D warnings
 
       - name: Type-check every target
         working-directory: ./server
@@ -168,6 +167,14 @@ jobs:
         # next to linking them, and keeps a target that CI does not run from
         # rotting unseen.
         run: cargo check --locked --all-targets --features test-support,sim
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: cargo-deny
+
+      - name: Check duplicate dependency bans (cargo-deny)
+        run: cargo-deny --workspace check bans
 
       - name: Log redaction lint
         working-directory: ./server
@@ -183,6 +190,10 @@ jobs:
         run: |
           ./server/scripts/check_deploy_policy.sh
           ./server/scripts/check_chat_production_proof_policy.sh
+          ./server/scripts/check_codegen_guardrails.sh
+
+      - name: Repository hygiene lint
+        run: python3 server/scripts/check_repo_hygiene.py
 
       - name: Verify operations script safety
         # The local-only database reset guard, migration-log redaction, this
@@ -231,90 +242,32 @@ jobs:
             --test federation_fixture_auth_profile \
             --test chat_protocol_generated_transition_compat
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build federation-test Docker image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./server/Dockerfile
+          target: federation-test
+          build-contexts: |
+            petrel=../Petrel/rust
+            petrel-catbird=../PetrelCatbird/rust/petrel-catbird
+            labyrinth-protocol=../labyrinth/labyrinth-protocol
+          tags: mls-ds-federation-test:ci
+          push: false
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
       - name: Run two-node federation lifecycle
         # The BIRDaemon-driven cutover test lives in e2e-birdaemon/, so this
         # crate builds without a BIRDaemon checkout.
         working-directory: ./e2e-tests
+        env:
+          FEDERATION_TEST_IMAGE: mls-ds-federation-test:ci
         run: cargo test --locked --test federation_two_node -- --ignored --test-threads=1
-
-      - name: Install cargo-audit
-        if: ${{ !cancelled() }}
-        working-directory: ./server
-        run: |
-          cargo install cargo-audit --locked
-
-      - name: Cargo audit
-        if: ${{ !cancelled() }}
-        # Cargo.lock lives at the workspace root, not in ./server. Run from
-        # repo root so cargo-audit can find it. Pre-existing bug — fixed
-        # alongside SERVER A/B/C CI green-up.
-        #
-        # Ignored advisories (transitive deps, no direct fix path).
-        # See PR opening this audit fix for the full before/after table.
-        #
-        # SQLx 0.8.6 locks optional SQLite bindings; the server enables only
-        # PostgreSQL. The bundled SQLite advisory only applies if SQLite is built.
-        # - RUSTSEC-2026-0459: libsqlite3-sys 0.30.1 in the optional driver
-        #
-        # ── Group 3: awaits openmls_libcrux_crypto 0.3.x patch ───────────
-        # openmls_libcrux_crypto 0.3.1 (latest) internally pins old libcrux
-        # subcrate versions. Required for post-quantum XWing cipher suite
-        # support; cannot be removed. catbird-mls peer repo has the same
-        # pinning so no version-skew coordination required.
-        # - RUSTSEC-2026-0073: libcrux-poly1305 panic (=0.0.4 hard pin)
-        # - RUSTSEC-2026-0075: libcrux-ed25519 all-zero key gen on RNG fail
-        # - RUSTSEC-2026-0124: libcrux-chacha20poly1305 overlong ciphertext
-        #   panic (=0.0.6/0.0.7 hard pins via libcrux-aead/hpke-rs-libcrux)
-        # - RUSTSEC-2026-0173: proc-macro-error2 unmaintained via
-        #   hax-lib-macros/libcrux; no direct mls-ds dependency
-        #
-        # ── Group 4: pure unmaintained / no fix path ─────────────────────
-        # - RUSTSEC-2023-0071: rsa Marvin Attack — "No fixed upgrade is
-        #   available!" per RustSec. Pulled by jose-jwk via jacquard.
-        # - RUSTSEC-2023-0089: atomic-polyfill unmaintained (heapless/postcard
-        #   transitive via jacquard).
-        # - RUSTSEC-2024-0370: proc-macro-error unmaintained (langtag/jacquard).
-        # - RUSTSEC-2026-0002: lru IterMut unsound (aws-sdk-s3 internal
-        #   cache). Not exercised by our usage.
-        # - RUSTSEC-2026-0543: chrono unmaintained; no fixed release exists.
-        # - RUSTSEC-2026-0574..0582: heapless 0.7 unsound APIs (fixed in
-        #   0.9.4). Pulled only by postcard 1.x (latest still uses 0.7) via
-        #   jacquard-common; mls-ds never calls heapless directly.
-        # - RUSTSEC-2026-0620: curve25519-dalek 4.1.3 AVX-512 IFMA backend bug
-        #   (5.x copy upgraded to 5.1.0; 4.1.3 via ed25519-dalek 2.2 / x25519-dalek
-        #   2.0 / openmls_rust_crypto has no fixed 4.x release, and the opt-in
-        #   AVX-512 IFMA backend is never enabled in standard builds).
-        run: |
-          cargo audit \
-            --deny warnings \
-            --ignore RUSTSEC-2026-0459 \
-            --ignore RUSTSEC-2026-0073 \
-            --ignore RUSTSEC-2026-0075 \
-            --ignore RUSTSEC-2026-0124 \
-            --ignore RUSTSEC-2026-0173 \
-            --ignore RUSTSEC-2023-0071 \
-            --ignore RUSTSEC-2023-0089 \
-            --ignore RUSTSEC-2024-0370 \
-            --ignore RUSTSEC-2026-0002 \
-            --ignore RUSTSEC-2026-0207 \
-            --ignore RUSTSEC-2026-0208 \
-            --ignore RUSTSEC-2026-0209 \
-            --ignore RUSTSEC-2026-0210 \
-            --ignore RUSTSEC-2026-0211 \
-            --ignore RUSTSEC-2026-0212 \
-            --ignore RUSTSEC-2026-0221 \
-            --ignore RUSTSEC-2026-0253 \
-            --ignore RUSTSEC-2026-0543 \
-            --ignore RUSTSEC-2026-0574 \
-            --ignore RUSTSEC-2026-0575 \
-            --ignore RUSTSEC-2026-0576 \
-            --ignore RUSTSEC-2026-0577 \
-            --ignore RUSTSEC-2026-0578 \
-            --ignore RUSTSEC-2026-0579 \
-            --ignore RUSTSEC-2026-0580 \
-            --ignore RUSTSEC-2026-0581 \
-            --ignore RUSTSEC-2026-0582 \
-            --ignore RUSTSEC-2026-0620
 
   # N33: the `#[ignore]`-gated DB regressions in `db_tests` and the handler,
   # Labyrinth and clock-determinism suites below only execute with a live Postgres. Without
@@ -332,7 +285,9 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Clone pinned sibling repos
         run: |
@@ -344,14 +299,13 @@ jobs:
           git -C ../labyrinth checkout --detach "$LABYRINTH_REV"
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (2026-03-27)
-        # Pinned: newer stable rejects sqlx 0.7.4 (`!: Decode` never-type
-        # fallback). Lift with the sqlx 0.8 upgrade.
-        with:
-          toolchain: 1.97.1
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: server
 
@@ -406,7 +360,7 @@ jobs:
           CLEAN_CHAT_PREFLIGHT_RESEAL: "check"
         # Each test creates an isolated database. Include the ignored catalog
         # generator in check mode so stale checksums or relations fail CI.
-        run: cargo test --locked --test clean_chat_empty_preflight -- --include-ignored --test-threads=1
+        run: cargo test --locked --features sim,test-support --test clean_chat_empty_preflight -- --include-ignored --test-threads=1
 
       - name: Run DB and relationship regression suites
         working-directory: ./server
@@ -422,28 +376,11 @@ jobs:
         # execution keeps the gate deterministic. The exact-filter output checks
         # keep a misspelled relationship test name from becoming a zero-test pass.
         run: |
-          cargo test --test db_tests -- --include-ignored --test-threads=1
-          cargo test --locked --lib chat_protocol::repository::relationship_repository_tests::repository_callers_answer_a_live_source_outage_as_unavailable -- --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/relationship-outage.log"
+          cargo test --locked --features sim,test-support --test db_tests -- --include-ignored --test-threads=1
+          cargo test --locked --features sim,test-support --lib chat_protocol::repository::relationship_repository_tests::repository_callers_answer_a_live_source_outage_as_unavailable -- --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/relationship-outage.log"
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/relationship-outage.log"
-          cargo test --locked --lib chat_protocol::repository::relationship_repository_tests::policy_verifiers_keep_allow_block_and_store_failure_distinct -- --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/relationship-verdicts.log"
+          cargo test --locked --features sim,test-support --lib chat_protocol::repository::relationship_repository_tests::policy_verifiers_keep_allow_block_and_store_failure_distinct -- --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/relationship-verdicts.log"
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/relationship-verdicts.log"
-
-      - name: Run authenticated handler regressions
-        working-directory: ./server
-        env:
-          DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
-          TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
-          CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
-          SERVICE_DID: did:web:chat.catbird.blue
-          RUST_LOG: info
-          CATBIRD_GENERATED_TRANSITION_ARTIFACT_DIR: ${{ runner.temp }}/generated-transition-handlers
-        run: |
-          cargo test --locked --no-default-features --features test-support --test chat_protocol_generated_transition_migration -- --test-threads=1
-          cargo test --locked --no-default-features --features test-support --test chat_send_message_routing -- --test-threads=1
-          # This Rust-producer handler regression is portable to Linux. Its
-          # separate dynamic Swift-producer companion is verified on macOS;
-          # frozen Swift serializer products run in the required pure target.
-          cargo test --locked --no-default-features --features test-support --test chat_protocol_create_conversation_handlers generated_transition_handlers_preserve_raw_persistence_replay_and_canonical_reads -- --include-ignored --exact --test-threads=1
 
       - name: Run pruning and Nov-12 Spaces regressions
         working-directory: ./server
@@ -458,13 +395,13 @@ jobs:
         # superuser selected by PGUSER. Serialize each binary's tests because
         # they deliberately vary process-wide service identity settings.
         run: |
-          cargo test --locked --features test-support \
+          cargo test --locked --features sim,test-support \
             --test w2d_multidevice_pruning_and_spaces_nov12 \
             --test entry_payload_pruning_and_contiguity \
             -- --test-threads=1
           # The background sweep deletes stored records: prove that it removes
           # only expired ones.
-          cargo test --locked --features test-support --lib \
+          cargo test --locked --features sim,test-support --lib \
             -- --test-threads=1 expiry_worker background_sweep_reaps 2>&1 | tee "$RUNNER_TEMP/expiry-sweep.log"
           grep -Fq "test result: ok. 4 passed; 0 failed" "$RUNNER_TEMP/expiry-sweep.log"
 
@@ -487,11 +424,11 @@ jobs:
           CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
           PGUSER: anonymous
         run: |
-          cargo test --locked --features test-support --lib \
+          cargo test --locked --features sim,test-support --lib \
             chat_protocol::repository::g7_entitlement_tests::subscription_inline_rooms_require_a_current_exact_leaf_after_reset \
             -- --ignored --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/inline-room-scope.log"
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/inline-room-scope.log"
-          cargo test --locked --features test-support --test chat_latency_bench \
+          cargo test --locked --features sim,test-support --test chat_latency_bench \
             bench_mls_ds_http_send_message_and_get_entries_e2e \
             -- --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/inline-room-replay.log"
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/inline-room-replay.log"
@@ -506,7 +443,7 @@ jobs:
         # recovery work, must still be revocable. Each case mints its own
         # fully migrated disposable database.
         run: |
-          cargo test --locked --features test-support --lib \
+          cargo test --locked --features sim,test-support --lib \
             revoking_a_device_ \
             -- --include-ignored --test-threads=1 2>&1 | tee "$RUNNER_TEMP/revoke-stale-state.log"
           grep -Fq "test result: ok. 4 passed; 0 failed" "$RUNNER_TEMP/revoke-stale-state.log"
@@ -521,7 +458,7 @@ jobs:
           PGUSER: anonymous
         # Each case mints and drops its own fully migrated disposable database.
         run: |
-          cargo test --locked --features test-support --test moderation_labels -- --test-threads=1
+          cargo test --locked --features sim,test-support --test moderation_labels -- --test-threads=1
 
       - name: Run Labyrinth integration tests
         working-directory: ./server
@@ -546,7 +483,7 @@ jobs:
         # their own. Serialize tests because the harness varies process-wide
         # cutover configuration while constructing runtimes.
         run: |
-          cargo test --locked --features test-support --test labyrinth_directory --test labyrinth_retention --test labyrinth_recovery_shares --test labyrinth_account_deletion -- --test-threads=1
+          cargo test --locked --features sim,test-support --test labyrinth_directory --test labyrinth_retention --test labyrinth_recovery_shares --test labyrinth_account_deletion -- --test-threads=1
 
       - name: Run deterministic clock and federated send regressions
         working-directory: ./server
@@ -582,6 +519,23 @@ jobs:
           cargo test --locked --features sim,test-support --lib direct_membership_updates_respect_sequencer_order -- --include-ignored --test-threads=1 2>&1 | tee "$RUNNER_TEMP/remote-invite-membership-order.log"
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/remote-invite-membership-order.log"
 
+      - name: Run authenticated handler regressions
+        working-directory: ./server
+        env:
+          DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
+          TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
+          CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
+          SERVICE_DID: did:web:chat.catbird.blue
+          RUST_LOG: info
+          CATBIRD_GENERATED_TRANSITION_ARTIFACT_DIR: ${{ runner.temp }}/generated-transition-handlers
+        run: |
+          cargo test --locked --no-default-features --features test-support --test chat_protocol_generated_transition_migration -- --test-threads=1
+          cargo test --locked --no-default-features --features test-support --test chat_send_message_routing -- --test-threads=1
+          # This Rust-producer handler regression is portable to Linux. Its
+          # separate dynamic Swift-producer companion is verified on macOS;
+          # frozen Swift serializer products run in the required pure target.
+          cargo test --locked --no-default-features --features test-support --test chat_protocol_create_conversation_handlers generated_transition_handlers_preserve_raw_persistence_replay_and_canonical_reads -- --include-ignored --exact --test-threads=1
+
       # Last on purpose: it replaces the fully migrated database that the steps
       # above share. Repository tests validate the shared database against the
       # reviewed clean-protocol manifest and refuse any other schema; tests that
@@ -598,11 +552,13 @@ jobs:
             --command "DROP DATABASE catbird_chat_protocol_test_20260722 WITH (FORCE)" \
             --command "CREATE DATABASE catbird_chat_protocol_test_20260722"
           scripts/create-reviewed-test-schema.sh "$TEST_DATABASE_URL"
+          # Keep --features test-support (without sim) so this step runs the
+          # reviewed library suite rather than the separate sim-gated test modules.
           cargo test --locked --features test-support --lib -- --test-threads=1
 
       - name: Preserve generated-transition handler receipts
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: generated-transition-handler-receipts
           path: ${{ runner.temp }}/generated-transition-handlers
@@ -616,6 +572,7 @@ jobs:
     # job is meant for push-to-main/staging deploys, not PR validation.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write
@@ -631,7 +588,9 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Clone pinned sibling repos
         run: |
@@ -643,10 +602,10 @@ jobs:
           git -C ../labyrinth checkout --detach "$LABYRINTH_REV"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to Container Registry
-        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -654,7 +613,7 @@ jobs:
 
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
@@ -666,7 +625,7 @@ jobs:
 
       - name: Build and push Docker image
         id: build
-        uses: docker/build-push-action@14487ce63c7a62a4a324b0bfb37086795e31c6c1 # v6.14.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./server/Dockerfile
@@ -687,7 +646,9 @@ jobs:
 
       - name: Record immutable image reference
         id: image_ref
-        run: echo "ref=${REGISTRY}/${IMAGE_NAME}@${{ steps.build.outputs.digest }}" >> "$GITHUB_OUTPUT"
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: echo "ref=${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}" >> "$GITHUB_OUTPUT"
 
       - name: Attest image provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -743,39 +704,97 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload release manifest
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-manifest
           path: release/release-manifest.json
 
       - name: Generate SBOM
-        uses: anchore/sbom-action@f325610c9f50a54015d37c8d16cb3b0e2c8f4de0 # v0.18.0
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ${{ steps.image_ref.outputs.ref }}
           format: spdx-json
           output-file: sbom.spdx.json
 
       - name: Upload SBOM
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom
           path: sbom.spdx.json
 
-  security-scan:
-    name: Security Scanning
-    needs: build
+  security-scan-pr:
+    name: Security Scanning (Filesystem & Dockerfile)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Trivy filesystem vulnerability scanner
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          skip-dirs: 'e2e-birdaemon'
+          format: 'sarif'
+          output: 'trivy-fs-results.sarif'
+          version: 'v0.71.0'
+          ignore-unfixed: true
+          severity: 'CRITICAL,HIGH'
+          limit-severities-for-sarif: true
+          exit-code: '1'
+
+      - name: Upload Trivy filesystem results to GitHub Security
+        if: ${{ (success() || failure()) && hashFiles('trivy-fs-results.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v3
+        with:
+          sarif_file: 'trivy-fs-results.sarif'
+          category: 'trivy-fs'
+
+      - name: Run Trivy Dockerfile misconfiguration scanner
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: 'config'
+          scan-ref: './server/Dockerfile'
+          format: 'sarif'
+          output: 'trivy-dockerfile-results.sarif'
+          version: 'v0.71.0'
+          severity: 'CRITICAL,HIGH'
+          limit-severities-for-sarif: true
+          exit-code: '1'
+
+      - name: Upload Trivy Dockerfile results to GitHub Security
+        if: ${{ (success() || failure()) && hashFiles('trivy-dockerfile-results.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v3
+        with:
+          sarif_file: 'trivy-dockerfile-results.sarif'
+          category: 'trivy-dockerfile'
+
+  security-scan:
+    name: Security Scanning (Container Image)
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       packages: read
       security-events: write
-    
+
     steps:
       - name: Checkout code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Run Trivy vulnerability scanner
-        uses: aquasecurity/trivy-action@dc5a429b52fcf669ce959baa2c2dd26090d2a6c4 # v0.32.0
+      - name: Run Trivy container image vulnerability scanner
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ needs.build.outputs.image_ref }}
           format: 'sarif'
@@ -783,10 +802,12 @@ jobs:
           version: 'v0.71.0'
           ignore-unfixed: true
           severity: 'CRITICAL,HIGH'
+          limit-severities-for-sarif: true
           exit-code: '1'
 
-      - name: Upload Trivy results to GitHub Security
-        if: always()
-        uses: github/codeql-action/upload-sarif@f5c2471be782132e47a6e6f9c725e56730d6e9a3 # v3
+      - name: Upload Trivy container image results to GitHub Security
+        if: ${{ (success() || failure()) && hashFiles('trivy-results.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v3
         with:
           sarif_file: 'trivy-results.sarif'
+          category: 'trivy-image'

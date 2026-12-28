@@ -386,7 +386,7 @@ impl Closing {
         signed: Value,
         at_home: bool,
     ) -> (StatusCode, Option<String>, Vec<u8>) {
-        use tower_util::ServiceExt as _;
+        use tower::ServiceExt as _;
         let wall = DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap();
         self.clock.set_utc(wall.max(current_utc()));
         let signing = p256::ecdsa::SigningKey::from_slice(&Sha256::digest(party.seed)).unwrap();

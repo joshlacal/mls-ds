@@ -140,7 +140,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::sync::Barrier;
 use tokio::time::{sleep, Duration as TokioDuration};
-use tower_util::ServiceExt;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 use super::ticket::{
