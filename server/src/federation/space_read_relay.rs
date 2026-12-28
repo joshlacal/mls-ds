@@ -208,8 +208,15 @@ async fn validate_https_url_nonblocking(
     url: &str,
 ) -> Result<crate::push_gateway::ssrf::ValidatedGatewayTarget, SpaceRelayError> {
     let owned = url.to_string();
+    #[cfg(feature = "sim")]
+    let sim = crate::sim_hooks::active_sim_ds();
     tokio::task::spawn_blocking(move || {
-        validate_https_url_with_resolver(&owned, None, false, system_dns_resolve)
+        let check = || validate_https_url_with_resolver(&owned, None, false, system_dns_resolve);
+        #[cfg(feature = "sim")]
+        if let Some(sim) = sim {
+            return crate::sim_hooks::with_sim_ds(sim, check);
+        }
+        check()
     })
     .await
     .map_err(|e| SpaceRelayError::UpstreamUnavailable(e.to_string()))?
