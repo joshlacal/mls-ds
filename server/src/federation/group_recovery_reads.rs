@@ -196,7 +196,7 @@ pub(crate) async fn recovery_window_for_home(
     let home: Option<String> = sqlx::query_scalar(
         "SELECT c.sequencer_ds FROM chat.conversations c LEFT JOIN chat.remote_group_memberships m \
          ON (m.conversation_id,m.sequencer_did)=(c.conversation_id,c.sequencer_ds) AND m.user_did=$2 \
-         WHERE c.conversation_id=$1 AND c.kind='group' AND c.is_remote AND c.lifecycle='active' \
+         WHERE c.conversation_id=$1 AND c.kind IN ('group', 'channel') AND c.is_remote AND c.lifecycle='active' \
            AND (m.status='active' OR ($4 AND m.user_did IS NULL AND EXISTS(SELECT 1 FROM chat.participants p \
              WHERE p.conversation_id=c.conversation_id AND p.user_did=$2 AND p.current_membership AND p.status='active'))) AND EXISTS(SELECT 1 FROM chat.group_transport_entry_recipients r \
              WHERE r.conversation_id=c.conversation_id AND r.user_did=$2 AND r.device_id=$3) \

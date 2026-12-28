@@ -148,6 +148,7 @@ async fn handle_create_invite_link(
         Some(encrypted_preview),
         None,
         None,
+        None,
     )
     .await
 }
@@ -215,7 +216,7 @@ async fn handle_revoke_invite_link(
         }
     }
 
-    execute_admitted_invite_link(pool, runtime, ENDPOINT, admission, None, None, None).await
+    execute_admitted_invite_link(pool, runtime, ENDPOINT, admission, None, None, None, None).await
 }
 
 // ============================================================================
@@ -652,6 +653,8 @@ async fn handle_redeem_invite_link(
         return context::canonical_json_response(ENDPOINT, 200, bytes);
     }
 
+    let delegation_token =
+        crate::chat_protocol::channel_auth::extract_delegation_token(Some(&body_json));
     execute_admitted_invite_link(
         pool,
         runtime,
@@ -660,6 +663,7 @@ async fn handle_redeem_invite_link(
         None,
         inline_kp_parsed,
         None,
+        delegation_token,
     )
     .await
 }
@@ -727,7 +731,7 @@ async fn handle_resolve_join_request(
         }
     }
 
-    execute_admitted_invite_link(pool, runtime, ENDPOINT, admission, None, None, None).await
+    execute_admitted_invite_link(pool, runtime, ENDPOINT, admission, None, None, None, None).await
 }
 
 // ============================================================================
@@ -858,7 +862,7 @@ async fn handle_withdraw_join_request(
         }
     }
 
-    execute_admitted_invite_link(pool, runtime, ENDPOINT, admission, None, None, None).await
+    execute_admitted_invite_link(pool, runtime, ENDPOINT, admission, None, None, None, None).await
 }
 
 // ============================================================================
@@ -991,6 +995,7 @@ pub(crate) async fn execute_federated_invite_link(
         encrypted_preview,
         inline_kp,
         requester_home_ds_did,
+        None,
     )
     .await
     .unwrap_or_else(IntoResponse::into_response)
@@ -1054,6 +1059,7 @@ enum InviteLinkExecError {
 /// converging on the current roster.
 const MAX_INVITE_STALE_PROJECTION_ATTEMPTS: usize = 8;
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_admitted_invite_link(
     pool: &DbPool,
     runtime: &ChatRuntime,
@@ -1062,6 +1068,7 @@ async fn execute_admitted_invite_link(
     encrypted_preview: Option<Vec<u8>>,
     inline_key_package: Option<InlineKeyPackageInput>,
     requester_home_ds_did: Option<&str>,
+    delegation_token: Option<String>,
 ) -> Result<Response, ChatFailure> {
     let mut pending_admission = Some(admission);
     for attempt in 0..MAX_INVITE_STALE_PROJECTION_ATTEMPTS {
@@ -1084,6 +1091,7 @@ async fn execute_admitted_invite_link(
             encrypted_preview.clone(),
             inline_key_package.clone(),
             requester_home_ds_did,
+            delegation_token.clone(),
         )
         .await
         {
@@ -1123,6 +1131,7 @@ async fn execute_admitted_invite_link_with_retry_signal(
     encrypted_preview: Option<Vec<u8>>,
     inline_key_package: Option<InlineKeyPackageInput>,
     requester_home_ds_did: Option<&str>,
+    delegation_token: Option<String>,
 ) -> Result<Response, InviteLinkExecError> {
     let self_did = runtime_self_did(runtime);
     let completed_preflight = matches!(
@@ -1141,6 +1150,17 @@ async fn execute_admitted_invite_link_with_retry_signal(
         match endpoint {
             ChatEndpoint::RedeemInviteLink => {
                 if let Ok(conversation_id) = admission.conversation_id() {
+                    context::authorize_channel_join_if_channel(
+                        pool,
+                        runtime,
+                        endpoint,
+                        conversation_id,
+                        admission.subject(),
+                        admission.device_id(),
+                        delegation_token,
+                    )
+                    .await
+                    .map_err(InviteLinkExecError::Failure)?;
                     let already_active: bool = sqlx::query_scalar(
                         "SELECT EXISTS(SELECT 1 FROM chat.participants \
                           WHERE conversation_id = $1 AND user_did = $2 \

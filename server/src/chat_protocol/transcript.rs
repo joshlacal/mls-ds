@@ -2782,8 +2782,12 @@ impl<'a> InviteLinkRedemptionProjection<'a> {
     pub fn sequencer_did(&self) -> &'a BareDid {
         body_did(&self.0.canonical.body, "sequencerDid")
     }
-    pub fn invite_link_id(&self) -> &'a CanonicalUuidV4 {
-        body_uuid(&self.0.canonical.body, "inviteLinkId")
+    pub fn invite_link_id(&self) -> Option<&'a CanonicalUuidV4> {
+        match self.0.canonical.body.get("inviteLinkId") {
+            Some(DagValue::Uuid(value)) => Some(value),
+            None => None,
+            _ => unreachable!("verified inviteLinkId"),
+        }
     }
     pub fn transition_id(&self) -> &'a CanonicalUuidV4 {
         body_uuid(&self.0.canonical.body, "transitionId")
@@ -2797,9 +2801,10 @@ impl<'a> InviteLinkRedemptionProjection<'a> {
             _ => unreachable!("verified keyPackageRef"),
         }
     }
-    pub fn link_proof_signature(&self) -> &'a [u8] {
+    pub fn link_proof_signature(&self) -> Option<&'a [u8]> {
         match self.0.canonical.body.get("linkProofSignature") {
-            Some(DagValue::Bytes(value)) => value,
+            Some(DagValue::Bytes(value)) => Some(value),
+            None => None,
             _ => unreachable!("verified linkProofSignature"),
         }
     }

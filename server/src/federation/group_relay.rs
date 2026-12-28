@@ -1257,7 +1257,7 @@ async fn remote_sequence_target(
     .await
     .map_err(|error| GroupRelayError::Internal(error.to_string()))?;
     if let Some((kind, true, Some(sequencer))) = local_conversation {
-        if kind == "group" {
+        if matches!(kind.as_str(), "group" | "channel") {
             return Ok(Some((sequencer, false)));
         }
     }
@@ -1970,7 +1970,7 @@ async fn sequence_relayed_lifecycle(
             "actor is not a current participant",
         );
     };
-    let c33_home = if kind == "group" {
+    let c33_home = if matches!(kind.as_str(), "group" | "channel") {
         if !participant_home
             .as_deref()
             .is_some_and(|home| crate::identity::dids_equivalent(home, caller_ds))
@@ -2331,7 +2331,7 @@ async fn sequence_relayed_group_submit_transition(
             }
             (!peer.as_ref().is_some_and(|peer| peer.deleted)).then_some(caller_ds)
         }
-        Some((kind, false)) if kind == "group" => None,
+        Some((kind, false)) if matches!(kind.as_str(), "group" | "channel") => None,
         Some((kind, _)) if kind == "direct" => {
             return Err(s2s_err(
                 StatusCode::FORBIDDEN,
@@ -2665,6 +2665,7 @@ async fn should_prefetch_relayed_group_application_send(
     };
     if is_remote
         || lifecycle != "active"
+        // Channels (§6.1) skip traffic relationship policy prefetch on relayed sends.
         || kind != "group"
         || actor_home
             .as_deref()
@@ -2809,7 +2810,7 @@ async fn sequence_relayed_group_application_send(
         let is_remote: bool = head_row.try_get("is_remote").unwrap_or(true);
         let lifecycle: String = head_row.try_get("lifecycle").unwrap_or_default();
         let kind: String = head_row.try_get("kind").unwrap_or_default();
-        if is_remote || lifecycle != "active" || kind != "group" {
+        if is_remote || lifecycle != "active" || !matches!(kind.as_str(), "group" | "channel") {
             return Err(s2s_err(
                 StatusCode::UNAUTHORIZED,
                 "NotAuthorized",
@@ -3133,29 +3134,32 @@ async fn sequence_relayed_group_application_send(
         // The traffic relationship check a local send runs, for the actor this
         // verified signature and home binding admitted, under this transaction's
         // head and device locks; nothing is written before it passes.
-        use crate::chat_protocol::repository::message_delivery::{
-            require_relayed_traffic_policy, MessageDeliveryError,
-        };
-        match require_relayed_traffic_policy(
-            &mut tx,
-            conversation_id,
-            caller_ds,
-            &verified,
-            message_id,
-            entry_id,
-            &signed_bytes,
-            trusted_now,
-            relationship_authority.as_ref(),
-            traffic_prefetch,
-        )
-        .await
-        {
-            Ok(()) => {}
-            Err(MessageDeliveryError::StaleRelationshipProjection) if attempt == 0 => {
-                let _ = tx.rollback().await;
-                continue;
+        // Channels (§6.1) skip pairwise traffic relationship checks.
+        if kind != "channel" {
+            use crate::chat_protocol::repository::message_delivery::{
+                require_relayed_traffic_policy, MessageDeliveryError,
+            };
+            match require_relayed_traffic_policy(
+                &mut tx,
+                conversation_id,
+                caller_ds,
+                &verified,
+                message_id,
+                entry_id,
+                &signed_bytes,
+                trusted_now,
+                relationship_authority.as_ref(),
+                traffic_prefetch,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(MessageDeliveryError::StaleRelationshipProjection) if attempt == 0 => {
+                    let _ = tx.rollback().await;
+                    continue;
+                }
+                Err(error) => return Err(relayed_traffic_failure(error)),
             }
-            Err(error) => return Err(relayed_traffic_failure(error)),
         }
 
         let archive = crate::chat_protocol::transcript::verify_application_archive_attestation(
@@ -3617,7 +3621,7 @@ async fn handle_deliver_group_entry(
     let route: Result<(bool, bool), sqlx::Error> = sqlx::query_as(
         "SELECT EXISTS(SELECT 1 FROM chat.conversations WHERE conversation_id = $1), \
                 EXISTS(SELECT 1 FROM chat.conversations \
-                        WHERE conversation_id = $1 AND kind = 'group' AND is_remote \
+                        WHERE conversation_id = $1 AND kind IN ('group', 'channel') AND is_remote \
                           AND sequencer_ds = $2)",
     )
     .bind(req.conversation_id)
@@ -3697,7 +3701,7 @@ async fn handle_deliver_group_entry(
         .await?;
         let routed: Option<i32> = sqlx::query_scalar(
             "SELECT 1 FROM chat.conversations \
-              WHERE conversation_id = $1 AND kind = 'group' AND is_remote AND sequencer_ds = $2 \
+              WHERE conversation_id = $1 AND kind IN ('group', 'channel') AND is_remote AND sequencer_ds = $2 \
               FOR UPDATE",
         )
         .bind(req.conversation_id)
@@ -4181,7 +4185,8 @@ async fn verify_and_apply_remote_sequencer_migration(
     };
     match participant {
         Some((status, role))
-            if status == "active" && (local_kind != "group" || role == "admin") => {}
+            if status == "active"
+                && (!matches!(local_kind.as_str(), "group" | "channel") || role == "admin") => {}
         _ => {
             return s2s_err(
                 StatusCode::FORBIDDEN,
@@ -4762,7 +4767,7 @@ async fn verify_and_wipe_remote_closed_conversation(
         300,
     );
     let proof_check: Result<(), Response> = async {
-        if conversation_kind != "group" {
+        if !matches!(conversation_kind, "group" | "channel") {
             return Ok(());
         }
         let proof = req.close_authority.as_ref().ok_or_else(|| {

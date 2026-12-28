@@ -3411,6 +3411,7 @@ pub(crate) mod genuine_terminal_fixture {
                     "userDid": did,
                     "role": match role {
                         ParticipantRole::Member => "member",
+                        ParticipantRole::Moderator => "moderator",
                         ParticipantRole::Admin => "admin",
                     },
                 }),

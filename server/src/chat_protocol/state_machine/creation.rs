@@ -234,6 +234,7 @@ pub(in crate::chat_protocol::state_machine) fn is_uuid_v4(value: &[u8; 16]) -> b
 pub(crate) enum ConversationKind {
     Direct,
     Group,
+    Channel,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,6 +246,7 @@ pub(crate) enum ParticipantStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ParticipantRole {
     Member,
+    Moderator,
     Admin,
 }
 

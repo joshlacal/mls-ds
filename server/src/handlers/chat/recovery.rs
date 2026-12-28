@@ -82,7 +82,7 @@ async fn handle(
         return Ok(response);
     }
     context::refuse_remote_sequencing(pool, endpoint, &admission).await?;
-    execute_admitted(pool, runtime, endpoint, admission, None).await
+    execute_admitted(pool, runtime, endpoint, admission, body, None).await
 }
 
 pub(super) enum RecoveryExecError {
@@ -95,8 +95,13 @@ pub(super) async fn execute_admitted(
     runtime: &ChatRuntime,
     endpoint: ChatEndpoint,
     admission: crate::chat_protocol::repository::auth::SignedOperationAdmission,
+    body: &[u8],
     _relay_home: Option<&str>,
 ) -> Result<Response, ChatFailure> {
+    let delegation_token = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .as_ref()
+        .and_then(|v| crate::chat_protocol::channel_auth::extract_delegation_token(Some(v)));
     let mut pending_admission = Some(admission);
     for attempt in 0..2 {
         let current_admission = if attempt == 0 {
@@ -109,7 +114,15 @@ pub(super) async fn execute_admitted(
                 .take()
                 .expect("rolled-back retry preserves initial admission")
         };
-        match execute_admitted_with_retry_signal(pool, runtime, endpoint, current_admission).await {
+        match execute_admitted_with_retry_signal(
+            pool,
+            runtime,
+            endpoint,
+            current_admission,
+            delegation_token.clone(),
+        )
+        .await
+        {
             Ok(response) => return Ok(response),
             Err(RecoveryExecError::StaleProjection) if attempt == 0 => continue,
             Err(RecoveryExecError::StaleProjection) => {
@@ -126,12 +139,28 @@ async fn execute_admitted_with_retry_signal(
     runtime: &ChatRuntime,
     endpoint: ChatEndpoint,
     admission: crate::chat_protocol::repository::auth::SignedOperationAdmission,
+    delegation_token: Option<String>,
 ) -> Result<Response, RecoveryExecError> {
     let completed_preflight =
         crate::chat_protocol::repository::auth::preflight_completed_response(pool, &admission)
             .await
             .map_err(|e| RecoveryExecError::Failure(context::auth_repository_failure(endpoint, e)))?
             .is_some();
+    if !completed_preflight && endpoint == ChatEndpoint::RequestLeafRecovery {
+        if let Ok(conversation_id) = admission.conversation_id() {
+            context::authorize_channel_join_if_channel(
+                pool,
+                runtime,
+                endpoint,
+                conversation_id,
+                admission.subject(),
+                admission.device_id(),
+                delegation_token,
+            )
+            .await
+            .map_err(RecoveryExecError::Failure)?;
+        }
+    }
     let prefetched = match (completed_preflight, endpoint, admission.conversation_id()) {
         (false, ChatEndpoint::RequestLeafRecovery, Ok(conversation_id)) => {
             relationship::collect_conversation_recovery_projection(

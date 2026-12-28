@@ -501,6 +501,7 @@ fn planned_actor_role(
         .ok_or(ExecutionContextHydrationError::AuthorityMismatch)?;
     Ok(match participant.role {
         ParticipantRole::Member => TransitionActorRole::Member,
+        ParticipantRole::Moderator => TransitionActorRole::Moderator,
         ParticipantRole::Admin => TransitionActorRole::Admin,
     })
 }
@@ -525,6 +526,7 @@ async fn actor_role(
     .await?;
     match role.as_deref() {
         Some("member") => Ok(TransitionActorRole::Member),
+        Some("moderator") => Ok(TransitionActorRole::Moderator),
         Some("admin") => Ok(TransitionActorRole::Admin),
         None if plan.effects().kind() == PlanKind::Creation => {
             let participant = plan
@@ -537,6 +539,7 @@ async fn actor_role(
                 .ok_or(ExecutionContextHydrationError::AuthorityMismatch)?;
             Ok(match participant.role {
                 ParticipantRole::Member => TransitionActorRole::Member,
+                ParticipantRole::Moderator => TransitionActorRole::Moderator,
                 ParticipantRole::Admin => TransitionActorRole::Admin,
             })
         }
@@ -1145,6 +1148,7 @@ async fn metadata_author(
         (
             match actor_role(transaction, plan, &facts.actor).await? {
                 TransitionActorRole::Admin => "admin".to_owned(),
+                TransitionActorRole::Moderator => "moderator".to_owned(),
                 TransitionActorRole::Member => "member".to_owned(),
             },
             actor.status.clone(),
@@ -2973,6 +2977,7 @@ fn canonical_leave_event_payload(
             let kind = match plan.state().kind {
                 ConversationKind::Direct => "direct",
                 ConversationKind::Group => "group",
+                ConversationKind::Channel => "channel",
             };
             let seq = plan
                 .effects()

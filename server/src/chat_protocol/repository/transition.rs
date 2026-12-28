@@ -91,6 +91,7 @@ impl ParticipantStatus {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ParticipantRole {
     Member,
+    Moderator,
     Admin,
 }
 
@@ -98,6 +99,7 @@ impl ParticipantRole {
     fn as_str(self) -> &'static str {
         match self {
             Self::Member => "member",
+            Self::Moderator => "moderator",
             Self::Admin => "admin",
         }
     }
@@ -2797,6 +2799,7 @@ impl TransitionKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TransitionActorRole {
     Member,
+    Moderator,
     Admin,
 }
 
@@ -2804,6 +2807,7 @@ impl TransitionActorRole {
     fn as_str(self) -> &'static str {
         match self {
             Self::Member => "member",
+            Self::Moderator => "moderator",
             Self::Admin => "admin",
         }
     }
@@ -2939,6 +2943,7 @@ pub(crate) enum ConversationHeadKind {
         direct_did_high: String,
     },
     Group,
+    Channel,
 }
 
 impl ConversationHeadKind {
@@ -2946,6 +2951,7 @@ impl ConversationHeadKind {
         match self {
             Self::Direct { .. } => "direct",
             Self::Group => "group",
+            Self::Channel => "channel",
         }
     }
 
@@ -2955,7 +2961,7 @@ impl ConversationHeadKind {
                 direct_did_low,
                 direct_did_high,
             } => (Some(direct_did_low), Some(direct_did_high)),
-            Self::Group => (None, None),
+            Self::Group | Self::Channel => (None, None),
         }
     }
 }

@@ -783,10 +783,12 @@ fn terminal_close_mutation(
         || prior_conversation != Some(conversation_id)
         || entry.get("$type").and_then(Value::as_str)
             != Some("blue.catbird.chat.defs#conversationCloseEntry")
-        || entry
-            .pointer("/signedRequest/body/conversationKind")
-            .and_then(Value::as_str)
-            != Some("group")
+        || !matches!(
+            entry
+                .pointer("/signedRequest/body/conversationKind")
+                .and_then(Value::as_str),
+            Some("group" | "channel")
+        )
     {
         return Err("terminal close authority requires the exact group close entry".to_string());
     }

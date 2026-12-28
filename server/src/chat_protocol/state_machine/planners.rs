@@ -527,6 +527,11 @@ pub(in crate::chat_protocol::state_machine) fn validate_participants(
                     .participants
                     .iter()
                     .any(|participant| participant.role != ParticipantRole::Admin)))
+        || (state.kind != ConversationKind::Channel
+            && state
+                .participants
+                .iter()
+                .any(|participant| participant.role == ParticipantRole::Moderator))
     {
         return Err(StateMachineError::InvariantViolation);
     }
@@ -588,7 +593,10 @@ pub(in crate::chat_protocol::state_machine) fn initial_participant_role(
                 Some(ParticipantRole::Member)
             }
             Some(TransitionBodyBinding::InviteLinkCreated { .. })
-                if conversation_kind == ConversationKind::Group =>
+                if matches!(
+                    conversation_kind,
+                    ConversationKind::Group | ConversationKind::Channel
+                ) =>
             {
                 Some(ParticipantRole::Member)
             }
@@ -707,7 +715,10 @@ pub(in crate::chat_protocol::state_machine) fn invitation_matches_participant(
         }
         Some(TransitionBodyBinding::InviteLinkCreated { .. }) => {
             authority.kind == SignedMutationKind::InviteLinkCreate
-                && conversation_kind == ConversationKind::Group
+                && matches!(
+                    conversation_kind,
+                    ConversationKind::Group | ConversationKind::Channel
+                )
         }
         _ => false,
     }

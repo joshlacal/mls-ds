@@ -285,7 +285,7 @@ async fn require_recipient_ready(
         "SELECT EXISTS(SELECT 1 FROM chat.participants actor_p \
           WHERE actor_p.conversation_id=$1 AND actor_p.user_did=$3 \
             AND actor_p.current_membership AND actor_p.status='active' AND \
-                (actor_p.role IN ('member','admin')) AND \
+                (actor_p.role IN ('member','moderator','admin')) AND \
             EXISTS (SELECT 1 FROM chat.application_intervals i \
               JOIN chat.participants recipient_p ON recipient_p.conversation_id=i.conversation_id \
                 AND recipient_p.user_did=i.recipient_did \
@@ -341,6 +341,10 @@ async fn require_relationship_policy<T: PublicTransport>(
     relationship_authority: &RelationshipAuthority<T>,
     traffic_prefetch: TrafficPrefetch,
 ) -> Result<(), MessageDeliveryError> {
+    if head.kind == "channel" {
+        // Channels (§6.1) skip pairwise Bluesky block checks on message send & typing.
+        return Ok(());
+    }
     require_traffic_policy(
         tx,
         head.coordinate.conversation_id,
@@ -658,7 +662,7 @@ pub(crate) async fn send_with_receipt_signer<T: PublicTransport>(
         require_current_leaf(tx, head.coordinate, &scope).await?;
         // A replica cannot allocate an authoritative group sequence. Its ordinary
         // federation outbox is intentionally disabled, so fail before any append.
-        if head.kind == "group" && head.is_remote {
+        if matches!(head.kind.as_str(), "group" | "channel") && head.is_remote {
             return Err(MessageDeliveryError::NotAuthorized);
         }
         require_locked_application_audience(tx, head.coordinate, head.next_seq, scope).await?;
@@ -835,7 +839,7 @@ pub(crate) async fn send_with_receipt_signer<T: PublicTransport>(
     // A group's remote homes receive every entry, application ones included,
     // through the ordered `deliverGroupEntry` stream its handler queues; only
     // direct conversations replicate applications through `deliverMessage`.
-    if !head.is_remote && head.kind != "group" {
+    if !head.is_remote && head.kind == "direct" {
         let _ =
             crate::chat_protocol::repository::federation::enqueue_clean_federation_message_jobs(
                 tx,

@@ -51,6 +51,23 @@ async fn publish(
         .expect("initial admission")
         .subject()
         .to_owned();
+    let actor_device_id = admission.as_ref().expect("initial admission").device_id();
+    let delegation_token = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .as_ref()
+        .and_then(|v| crate::chat_protocol::channel_auth::extract_delegation_token(Some(v)));
+    if let Some(conversation_id) = conversation_id {
+        context::authorize_channel_send_if_channel(
+            pool,
+            runtime,
+            ENDPOINT,
+            conversation_id,
+            &actor_did,
+            actor_device_id,
+            delegation_token,
+        )
+        .await?;
+    }
 
     for attempt in 0..2 {
         let traffic_prefetch = if let Some(conversation_id) = conversation_id {

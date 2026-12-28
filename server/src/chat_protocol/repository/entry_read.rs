@@ -113,7 +113,7 @@ async fn remote_group_standing_indexed(
                    AND p.current_membership) \
            FROM chat.remote_group_memberships m \
            JOIN chat.conversations c \
-             ON c.conversation_id = m.conversation_id AND c.kind = 'group' AND c.is_remote \
+             ON c.conversation_id = m.conversation_id AND c.kind IN ('group', 'channel') AND c.is_remote \
             AND c.sequencer_ds = m.sequencer_did \
           WHERE m.conversation_id = $1 AND m.user_did = $2",
     )
@@ -771,7 +771,7 @@ async fn pending_recovery_fulfillment_page(
          JOIN chat.remote_group_memberships m ON (m.conversation_id,m.user_did)=(w.conversation_id,w.user_did) \
          JOIN chat.conversations c ON c.conversation_id=w.conversation_id AND c.sequencer_ds=m.sequencer_did \
          WHERE w.conversation_id=$1 AND w.user_did=$2 AND w.device_id=$3 AND w.evidence_seq=$4 \
-           AND m.status='active' AND c.is_remote AND c.kind='group' AND c.lifecycle='active' \
+           AND m.status='active' AND c.is_remote AND c.kind IN ('group', 'channel') AND c.lifecycle='active' \
            AND NOT EXISTS(SELECT 1 FROM federation_sync_state WHERE convo_id=$1::text AND status='quarantined')",
     ).bind(conversation_id).bind(did).bind(device).bind(seq)
         .fetch_optional(&mut **tx).await.map_err(|_| EntryReadFacadeError::Storage)?
@@ -1611,7 +1611,7 @@ pub(crate) async fn acknowledged_recovery_read_window(
          JOIN chat.welcome_deliveries d ON d.welcome_id=w.welcome_id AND d.recipient_did=i.recipient_did AND d.recipient_device_id=i.recipient_device_id \
          JOIN chat.leaf_recovery_requests q ON q.recovery_request_id=d.recovery_request_id AND q.fulfilling_transition_id=w.transition_id \
          JOIN chat.participants p ON p.conversation_id=c.conversation_id AND p.user_did=i.recipient_did AND p.current_membership \
-         WHERE c.conversation_id=$1 AND c.kind='group' AND c.lifecycle='active' AND NOT c.is_remote AND (c.sequencer_ds IS NULL OR c.sequencer_ds=$4) \
+         WHERE c.conversation_id=$1 AND c.kind IN ('group', 'channel') AND c.lifecycle='active' AND NOT c.is_remote AND (c.sequencer_ds IS NULL OR c.sequencer_ds=$4) \
            AND i.recipient_did=$2 AND i.recipient_device_id=$3 AND i.terminal_seq IS NULL AND p.status='active' \
            AND d.status='acknowledged' AND q.status='fulfilled' AND q.requester_did=$2 AND q.requester_device_id=$3 \
            AND q.source='requestLeafRecovery' AND q.requester_key_id=$5 AND q.requester_auth_generation=$6",
@@ -1764,7 +1764,7 @@ async fn validate_recovery_opening(
           JOIN chat.device_keys k ON (k.user_did,k.device_id)=(d.user_did,d.device_id) \
           JOIN chat.group_transport_entry_recipients r ON (r.conversation_id,r.user_did,r.device_id)=(c.conversation_id,d.user_did,d.device_id) \
           JOIN chat.direct_request_transport_entries e ON (e.conversation_id,e.seq)=(r.conversation_id,r.seq) \
-         WHERE c.conversation_id=$1 AND c.kind='group' AND c.is_remote AND c.sequencer_ds=$2 AND c.lifecycle='active' AND c.current_generation=$8 \
+         WHERE c.conversation_id=$1 AND c.kind IN ('group', 'channel') AND c.is_remote AND c.sequencer_ds=$2 AND c.lifecycle='active' AND c.current_generation=$8 \
            AND (m.status='active' OR ($9 AND m.user_did IS NULL AND EXISTS(SELECT 1 FROM chat.participants p \
              WHERE p.conversation_id=c.conversation_id AND p.user_did=$3 AND p.current_membership AND p.status='active'))) AND d.device_id=$4 AND d.auth_generation=$5 AND d.status='active' AND d.revoked_at IS NULL \
            AND k.key_id=$6 AND k.enrollment_auth_generation<=d.auth_generation AND k.revoked_at IS NULL AND r.seq=$7 \

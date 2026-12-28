@@ -185,6 +185,7 @@ pub(in crate::chat_protocol::state_machine::executor) fn exact_welcome_actor_rol
         ))?;
     Ok(match participant.role {
         ParticipantRole::Member => TransitionActorRole::Member,
+        ParticipantRole::Moderator => TransitionActorRole::Moderator,
         ParticipantRole::Admin => TransitionActorRole::Admin,
     })
 }

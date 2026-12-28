@@ -246,7 +246,7 @@ pub(crate) async fn lookup_remote_group_sequencer(
 ) -> Result<Option<String>, GroupRelayError> {
     let sequencer: Option<String> = sqlx::query_scalar(
         "SELECT sequencer_ds FROM chat.conversations \
-          WHERE conversation_id = $1 AND kind = 'group' AND is_remote \
+          WHERE conversation_id = $1 AND kind IN ('group', 'channel') AND is_remote \
             AND sequencer_ds IS NOT NULL \
          UNION ALL \
          SELECT sequencer_did FROM chat.remote_group_memberships \

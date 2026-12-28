@@ -182,11 +182,11 @@ async fn send(
         if let Some((kind, true, Some(seq_ds))) = &local_convo {
             // Only its sequencer sequences a remote group: a closed gate decided
             // nothing, and never falls through to the local path.
-            if kind == "group" {
+            if matches!(kind.as_str(), "group" | "channel") {
                 crate::federation::peer_policy::ensure_federation_open()
                     .map_err(|error| GroupRelayError::from_local(error).into_failure(ENDPOINT))?;
             }
-            if kind == "group" && runtime.resolver().is_some() {
+            if matches!(kind.as_str(), "group" | "channel") && runtime.resolver().is_some() {
                 let secret = crate::federation::group_relay::configured_group_relay_hmac_secret();
                 let can_authenticate_s2s = secret.is_some()
                     || crate::federation::canonical_relay::configured_s2s_signing_key_pem().is_ok();
@@ -489,6 +489,8 @@ async fn send(
         }
     }
 
+    let delegation_token =
+        crate::chat_protocol::channel_auth::extract_delegation_token(body_json.as_ref());
     let mut pending_admission = Some(admission);
 
     for attempt in 0..2 {
@@ -514,6 +516,18 @@ async fn send(
         let prefetch_conversation_id = (!completed_preflight)
             .then(|| current_admission.conversation_id().ok())
             .flatten();
+        if let Some(conversation_id) = prefetch_conversation_id {
+            context::authorize_channel_send_if_channel(
+                pool,
+                runtime,
+                ENDPOINT,
+                conversation_id,
+                current_admission.subject(),
+                current_admission.device_id(),
+                delegation_token.clone(),
+            )
+            .await?;
+        }
         let traffic_prefetch = if let Some(conversation_id) = prefetch_conversation_id {
             crate::chat_protocol::repository::relationship::prefetch_conversation_traffic_projection(
                 pool,
@@ -728,7 +742,7 @@ async fn deliver_message_entry_to_remote_peers(
     parsed_response: Option<&serde_json::Value>,
     known_routing: Option<(&str, bool)>,
 ) -> Result<(), ChatFailure> {
-    if matches!(known_routing, Some(("group", false))) {
+    if matches!(known_routing, Some(("group" | "channel", false))) {
         return Ok(());
     }
     let owned_response;
@@ -768,8 +782,8 @@ async fn deliver_message_entry_to_remote_peers(
     match routing {
         // Only the local sequencer enqueues ordinary group delivery. Apply the
         // same authority rule to completed replay before reporting success.
-        Some(("group", false)) => return Ok(()),
-        Some(("group", true)) => {
+        Some(("group" | "channel", false)) => return Ok(()),
+        Some(("group" | "channel", true)) => {
             return Err(ChatFailure::protocol(
                 ENDPOINT,
                 ChatProtocolErrorCode::NotAuthorized,

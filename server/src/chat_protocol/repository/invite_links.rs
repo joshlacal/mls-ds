@@ -487,7 +487,7 @@ async fn lock_active_group_head(
     if head.lifecycle != "active" {
         return Err(InviteLinkRepositoryError::ConversationNotFound);
     }
-    if head.kind != "group" {
+    if !matches!(head.kind.as_str(), "group" | "channel") {
         return Err(InviteLinkRepositoryError::DirectParticipantMutationForbidden);
     }
     Ok(head)
@@ -588,6 +588,40 @@ async fn require_active_group_admin(
         return Err(InviteLinkRepositoryError::AdminRequired);
     }
     Ok(())
+}
+
+/// Active `admin` on `group` or `channel`, OR active `moderator` on `channel` (§5.5, OQ-4B).
+async fn require_invite_link_manager(
+    transaction: &mut Transaction<'_, Postgres>,
+    conversation_id: Uuid,
+    conversation_kind: &str,
+    actor_did: &str,
+) -> Result<TransitionActorRole, InviteLinkRepositoryError> {
+    let participant: Option<(String, String)> = sqlx::query_as(
+        r#"
+        SELECT status, role
+          FROM chat.participants
+         WHERE conversation_id = $1
+           AND user_did = $2
+           AND current_membership
+         FOR SHARE
+        "#,
+    )
+    .bind(conversation_id)
+    .bind(actor_did)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    let Some((status, role)) = participant else {
+        return Err(InviteLinkRepositoryError::NotMember);
+    };
+    if status != "active" {
+        return Err(InviteLinkRepositoryError::NotMember);
+    }
+    match role.as_str() {
+        "admin" => Ok(TransitionActorRole::Admin),
+        "moderator" if conversation_kind == "channel" => Ok(TransitionActorRole::Moderator),
+        _ => Err(InviteLinkRepositoryError::AdminRequired),
+    }
 }
 
 /// Kicked-member guard (Spec §5.3): blocks ONLY admin removals (`t.kind = 'policy'`),
@@ -2048,7 +2082,19 @@ async fn execute_first_create_invite_link(
     )?;
 
     let head = lock_active_group_head(transaction, conversation_id).await?;
-    require_active_group_admin(transaction, conversation_id, authority.subject().as_str()).await?;
+    let actor_role = require_invite_link_manager(
+        transaction,
+        conversation_id,
+        &head.kind,
+        authority.subject().as_str(),
+    )
+    .await?;
+    let max_allowed_uses = if head.kind == "channel" { 2000 } else { 100 };
+    if let Some(m) = max_uses {
+        if !(1..=max_allowed_uses).contains(&m) {
+            return Err(InviteLinkRepositoryError::InvalidRequest);
+        }
+    }
     let (next_coordinate, next_sv_i64, allocated_seq) =
         validate_prior_and_next_coordinates(&head, &proj.prior(), &proj.next())?;
 
@@ -2135,7 +2181,7 @@ async fn execute_first_create_invite_link(
         transition_id,
         TransitionKind::InviteLinkCreated,
         GenerationStateKind::InviteLinkCreated,
-        TransitionActorRole::Admin,
+        actor_role,
         entry.mutation(),
         ControlEntryKind::InviteLinkCreated,
         &server_fields_bytes,
@@ -2383,7 +2429,13 @@ async fn execute_first_revoke_invite_link(
     )?;
 
     let head = lock_active_group_head(transaction, conversation_id).await?;
-    require_active_group_admin(transaction, conversation_id, authority.subject().as_str()).await?;
+    let actor_role = require_invite_link_manager(
+        transaction,
+        conversation_id,
+        &head.kind,
+        authority.subject().as_str(),
+    )
+    .await?;
     let (next_coordinate, next_sv_i64, allocated_seq) =
         validate_prior_and_next_coordinates(&head, &proj.prior(), &proj.next())?;
 
@@ -2451,7 +2503,7 @@ async fn execute_first_revoke_invite_link(
         transition_id,
         TransitionKind::InviteLinkRevoked,
         GenerationStateKind::InviteLinkRevoked,
-        TransitionActorRole::Admin,
+        actor_role,
         entry.mutation(),
         ControlEntryKind::InviteLinkRevoked,
         &server_fields_bytes,
@@ -2698,10 +2750,10 @@ pub(crate) async fn query_list_invite_links(
     if lifecycle != "active" {
         return Err(InviteLinkRepositoryError::ConversationNotFound);
     }
-    if kind != "group" {
+    if !matches!(kind.as_str(), "group" | "channel") {
         return Err(InviteLinkRepositoryError::DirectParticipantMutationForbidden);
     }
-    require_active_group_admin(&mut tx, conversation_id, actor_did).await?;
+    require_invite_link_manager(&mut tx, conversation_id, &kind, actor_did).await?;
 
     let rows: Vec<InviteLinkRow> = sqlx::query_as(
         r#"
@@ -2802,11 +2854,17 @@ async fn execute_first_redeem_invite_link<T: PublicTransport>(
     };
     let transition_id = Uuid::from_bytes(*proj.transition_id().as_bytes());
     let conversation_id = Uuid::from_bytes(*proj.conversation_id().as_bytes());
-    let invite_link_id = Uuid::from_bytes(*proj.invite_link_id().as_bytes());
+    let invite_link_id = Uuid::from_bytes(
+        *proj
+            .invite_link_id()
+            .ok_or(InviteLinkRepositoryError::InvalidRequest)?
+            .as_bytes(),
+    );
     let recovery_request_id = Uuid::from_bytes(*proj.recovery_request_id().as_bytes());
     let signed_kp_ref = bytes32(proj.key_package_ref())?;
     let link_proof_sig: [u8; 64] = proj
         .link_proof_signature()
+        .ok_or(InviteLinkRepositoryError::InvalidLinkProof)?
         .try_into()
         .map_err(|_| InviteLinkRepositoryError::InvalidLinkProof)?;
     if proj.sequencer_did().as_str() != sequencer_did {
@@ -2974,34 +3032,36 @@ async fn execute_first_redeem_invite_link<T: PublicTransport>(
     if existing_pending_period.is_none() && current_participant_count >= MAX_PARTICIPANTS {
         return Err(InviteLinkRepositoryError::GroupFull);
     }
-    roster.push(actor_did.clone());
-    let mut read_set_hasher = Sha256::new();
-    read_set_hasher.update(conversation_id.as_bytes());
-    read_set_hasher.update(invite_link_id.as_bytes());
-    read_set_hasher.update(head.current_state_version.to_be_bytes());
-    let read_set_digest: [u8; 32] = read_set_hasher.finalize().into();
-    let allowed_by_blocks = verify_invite_link_block_policy(
-        transaction,
-        roster,
-        *verified.request_digest(),
-        read_set_digest,
-        min_block_projection_revision,
-        relationship_authority,
-    )
-    .await
-    .map_err(|err| match err {
-        RelationshipRepositoryError::Database(db) => InviteLinkRepositoryError::Database(db),
-        RelationshipRepositoryError::Blocked => InviteLinkRepositoryError::BlockedRelationship,
-        RelationshipRepositoryError::StaleOrMissingProjection => {
-            InviteLinkRepositoryError::StaleRelationshipProjection
+    if head.kind != "channel" {
+        roster.push(actor_did.clone());
+        let mut read_set_hasher = Sha256::new();
+        read_set_hasher.update(conversation_id.as_bytes());
+        read_set_hasher.update(invite_link_id.as_bytes());
+        read_set_hasher.update(head.current_state_version.to_be_bytes());
+        let read_set_digest: [u8; 32] = read_set_hasher.finalize().into();
+        let allowed_by_blocks = verify_invite_link_block_policy(
+            transaction,
+            roster,
+            *verified.request_digest(),
+            read_set_digest,
+            min_block_projection_revision,
+            relationship_authority,
+        )
+        .await
+        .map_err(|err| match err {
+            RelationshipRepositoryError::Database(db) => InviteLinkRepositoryError::Database(db),
+            RelationshipRepositoryError::Blocked => InviteLinkRepositoryError::BlockedRelationship,
+            RelationshipRepositoryError::StaleOrMissingProjection => {
+                InviteLinkRepositoryError::StaleRelationshipProjection
+            }
+            RelationshipRepositoryError::Unavailable => {
+                InviteLinkRepositoryError::RelationshipPolicyUnavailable
+            }
+            _ => InviteLinkRepositoryError::RelationshipPolicyUnavailable,
+        })?;
+        if !allowed_by_blocks {
+            return Err(InviteLinkRepositoryError::BlockedRelationship);
         }
-        RelationshipRepositoryError::Unavailable => {
-            InviteLinkRepositoryError::RelationshipPolicyUnavailable
-        }
-        _ => InviteLinkRepositoryError::RelationshipPolicyUnavailable,
-    })?;
-    if !allowed_by_blocks {
-        return Err(InviteLinkRepositoryError::BlockedRelationship);
     }
 
     // Validate inline KeyPackage (if provided) and lock the referenced available KeyPackage.
@@ -3951,38 +4011,40 @@ async fn execute_first_resolve_join_request<T: PublicTransport>(
             if existing_pending_period.is_none() && (roster.len() as i64) >= MAX_PARTICIPANTS {
                 return Err(InviteLinkRepositoryError::GroupFull);
             }
-            roster.push(jr.requester_did.clone());
-            let mut read_set_hasher = Sha256::new();
-            read_set_hasher.update(conversation_id.as_bytes());
-            read_set_hasher.update(join_request_id.as_bytes());
-            read_set_hasher.update(head.current_state_version.to_be_bytes());
-            let read_set_digest: [u8; 32] = read_set_hasher.finalize().into();
-            let allowed_by_blocks = verify_invite_link_block_policy(
-                transaction,
-                roster,
-                *verified.request_digest(),
-                read_set_digest,
-                min_block_projection_revision,
-                relationship_authority,
-            )
-            .await
-            .map_err(|err| match err {
-                RelationshipRepositoryError::Database(db) => {
-                    InviteLinkRepositoryError::Database(db)
+            if head.kind != "channel" {
+                roster.push(jr.requester_did.clone());
+                let mut read_set_hasher = Sha256::new();
+                read_set_hasher.update(conversation_id.as_bytes());
+                read_set_hasher.update(join_request_id.as_bytes());
+                read_set_hasher.update(head.current_state_version.to_be_bytes());
+                let read_set_digest: [u8; 32] = read_set_hasher.finalize().into();
+                let allowed_by_blocks = verify_invite_link_block_policy(
+                    transaction,
+                    roster,
+                    *verified.request_digest(),
+                    read_set_digest,
+                    min_block_projection_revision,
+                    relationship_authority,
+                )
+                .await
+                .map_err(|err| match err {
+                    RelationshipRepositoryError::Database(db) => {
+                        InviteLinkRepositoryError::Database(db)
+                    }
+                    RelationshipRepositoryError::Blocked => {
+                        InviteLinkRepositoryError::BlockedRelationship
+                    }
+                    RelationshipRepositoryError::StaleOrMissingProjection => {
+                        InviteLinkRepositoryError::StaleRelationshipProjection
+                    }
+                    RelationshipRepositoryError::Unavailable => {
+                        InviteLinkRepositoryError::RelationshipPolicyUnavailable
+                    }
+                    _ => InviteLinkRepositoryError::RelationshipPolicyUnavailable,
+                })?;
+                if !allowed_by_blocks {
+                    return Err(InviteLinkRepositoryError::BlockedRelationship);
                 }
-                RelationshipRepositoryError::Blocked => {
-                    InviteLinkRepositoryError::BlockedRelationship
-                }
-                RelationshipRepositoryError::StaleOrMissingProjection => {
-                    InviteLinkRepositoryError::StaleRelationshipProjection
-                }
-                RelationshipRepositoryError::Unavailable => {
-                    InviteLinkRepositoryError::RelationshipPolicyUnavailable
-                }
-                _ => InviteLinkRepositoryError::RelationshipPolicyUnavailable,
-            })?;
-            if !allowed_by_blocks {
-                return Err(InviteLinkRepositoryError::BlockedRelationship);
             }
 
             // Check whether requester's device+key and reserved KeyPackage are still valid
@@ -4633,7 +4695,7 @@ pub(crate) async fn query_list_join_requests(
     if lifecycle != "active" {
         return Err(InviteLinkRepositoryError::ConversationNotFound);
     }
-    if kind != "group" {
+    if !matches!(kind.as_str(), "group" | "channel") {
         return Err(InviteLinkRepositoryError::DirectParticipantMutationForbidden);
     }
     require_active_group_admin(&mut tx, conversation_id, actor_did).await?;

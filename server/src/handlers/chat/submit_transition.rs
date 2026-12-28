@@ -64,9 +64,13 @@ pub(super) async fn execute_admitted(
     pool: &DbPool,
     runtime: &ChatRuntime,
     admission: crate::chat_protocol::repository::auth::SignedOperationAdmission,
-    _body: &[u8],
+    body: &[u8],
     relay_home: Option<&str>,
 ) -> Result<Response, ChatFailure> {
+    let delegation_token = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .as_ref()
+        .and_then(|v| crate::chat_protocol::channel_auth::extract_delegation_token(Some(v)));
     let mut pending_admission = Some(admission);
     for attempt in 0..2 {
         let current_admission = if attempt == 0 {
@@ -79,7 +83,15 @@ pub(super) async fn execute_admitted(
                 .take()
                 .expect("rolled-back retry preserves initial admission")
         };
-        match execute_admitted_inner(pool, runtime, current_admission, relay_home).await {
+        match execute_admitted_inner(
+            pool,
+            runtime,
+            current_admission,
+            delegation_token.clone(),
+            relay_home,
+        )
+        .await
+        {
             Ok(response) => return Ok(response),
             Err(SubmitExecError::StaleProjection) if attempt == 0 => continue,
             Err(SubmitExecError::StaleProjection) => {
@@ -95,6 +107,7 @@ async fn execute_admitted_inner(
     pool: &DbPool,
     runtime: &ChatRuntime,
     admission: crate::chat_protocol::repository::auth::SignedOperationAdmission,
+    delegation_token: Option<String>,
     relay_home: Option<&str>,
 ) -> Result<Response, SubmitExecError> {
     let actor = admission.subject().to_owned();
@@ -140,6 +153,20 @@ async fn execute_admitted_inner(
         None
     };
     let conversation_id = admission.conversation_id().ok();
+    if !completed_preflight {
+        if let Some(cid) = conversation_id {
+            context::authorize_channel_send_if_channel(
+                pool,
+                runtime,
+                ENDPOINT,
+                cid,
+                &actor,
+                admission.device_id(),
+                delegation_token,
+            )
+            .await?;
+        }
+    }
     let prefetched = match (completed_preflight, conversation_id, admission.mutation_kind()) {
         (false, Some(cid), SignedMutationKind::LeafRecoveryFulfillment) => {
             relationship::collect_conversation_recovery_projection(

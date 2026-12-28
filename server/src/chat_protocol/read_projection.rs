@@ -1116,7 +1116,9 @@ const LIFECYCLE_ACTIVE: &str = "active";
 const LIFECYCLE_SUPERSEDED: &str = "superseded";
 const CONVERSATION_KIND_DIRECT: &str = "direct";
 const CONVERSATION_KIND_GROUP: &str = "group";
+const CONVERSATION_KIND_CHANNEL: &str = "channel";
 const MEMBER_ROLE_ADMIN: &str = "admin";
+const MEMBER_ROLE_MODERATOR: &str = "moderator";
 const MEMBER_ROLE_MEMBER: &str = "member";
 const PARTICIPANT_STATUS_PENDING: &str = "pending";
 const PARTICIPANT_STATUS_ACTIVE: &str = "active";
@@ -1434,7 +1436,7 @@ impl CheckedParticipantView {
     ) -> Result<Self, ProjectionError> {
         let checked_role = checked_enum(
             role,
-            &[MEMBER_ROLE_ADMIN, MEMBER_ROLE_MEMBER],
+            &[MEMBER_ROLE_ADMIN, MEMBER_ROLE_MODERATOR, MEMBER_ROLE_MEMBER],
             "participant.role",
         )?;
         let checked_status = checked_enum(
@@ -1863,7 +1865,11 @@ impl ConversationProjectionSource {
         let checked_cipher_suite = checked_enum(cipher_suite, &[CIPHER_SUITE_V1], "cipherSuite")?;
         let checked_conversation_kind = checked_enum(
             conversation_kind,
-            &[CONVERSATION_KIND_DIRECT, CONVERSATION_KIND_GROUP],
+            &[
+                CONVERSATION_KIND_DIRECT,
+                CONVERSATION_KIND_GROUP,
+                CONVERSATION_KIND_CHANNEL,
+            ],
             "conversationKind",
         )?;
         checked_sequence(sequencer_term, 0, "sequencerTerm")?;
@@ -1940,7 +1946,11 @@ impl ConversationProjectionSource {
         checked_nonempty(conversation_id, "close.conversationId")?;
         let checked_conversation_kind = checked_enum(
             conversation_kind,
-            &[CONVERSATION_KIND_DIRECT, CONVERSATION_KIND_GROUP],
+            &[
+                CONVERSATION_KIND_DIRECT,
+                CONVERSATION_KIND_GROUP,
+                CONVERSATION_KIND_CHANNEL,
+            ],
             "close.conversationKind",
         )?;
         checked_sequence(terminal_seq, 1, "close.terminalSeq")?;
@@ -2511,6 +2521,7 @@ pub(crate) fn conversation_state_view(
         cipher_suite: state.cipher_suite.clone(),
         conversation_kind: state.conversation_kind.clone(),
         coordinates: conversation_coordinates_dto(&state.coordinates),
+        leaf_count: None,
         leaves: state
             .leaves
             .iter()
@@ -2524,6 +2535,7 @@ pub(crate) fn conversation_state_view(
                 extra_data: None,
             })
             .collect(),
+        member_count: None,
         metadata_snapshot: Box::new(chat_dto::MetadataSnapshot {
             coordinate: chat_dto::MetadataCryptoContext {
                 conversation_id: state.metadata_snapshot.coordinate.conversation_id.clone(),
@@ -2612,9 +2624,12 @@ pub(crate) fn conversation_state_view(
                 extra_data: None,
             })
             .collect(),
+        roster_truncated: None,
+        roster_version: None,
         sequencer_did: Some(state.sequencer_did.clone()),
         sequencer_term: Some(state.sequencer_term),
         snapshot_seq: state.snapshot_seq,
+        workspace_binding: None,
         extra_data: None,
     })
 }
@@ -2676,6 +2691,7 @@ pub(crate) fn welcome_view(
     Ok(chat_dto::WelcomeView {
         conversation_id: source.conversation_id.clone(),
         coordinates: conversation_coordinates_dto(&source.coordinates),
+        encrypted_group_secrets_sha256: None,
         expires_at: source.expires_at.clone(),
         opaque_welcome: source.opaque_welcome.clone(),
         provenance: chat_dto::RecoveryWelcomeProvenance {
@@ -2686,6 +2702,7 @@ pub(crate) fn welcome_view(
         recipient_device_id: source.recipient_device_id.clone(),
         recipient_did: source.recipient_did.clone(),
         sha256: source.sha256.clone(),
+        shared_encrypted_group_info_sha256: None,
         status: source.status.clone(),
         transition_seq: source.transition_seq,
         welcome_id: source.welcome_id.clone(),

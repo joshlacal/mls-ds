@@ -626,11 +626,14 @@ impl HydrationAuthority {
                     .key_package_ref()
                     .try_into()
                     .map_err(|_| StateMachineError::InvalidHydrationAuthority)?;
+                let invite_link_id = value
+                    .invite_link_id()
+                    .ok_or(StateMachineError::InvalidHydrationAuthority)?;
                 (
                     *value.transition_id().as_bytes(),
                     TransitionBodyBinding::InviteLinkRedemption {
                         next,
-                        invite_link_id: *value.invite_link_id().as_bytes(),
+                        invite_link_id: *invite_link_id.as_bytes(),
                         recovery_request_id: *value.recovery_request_id().as_bytes(),
                         key_package_ref,
                         recovery,
@@ -793,7 +796,7 @@ impl HydrationAuthority {
                     _ => return Err(StateMachineError::InvalidHydrationAuthority),
                 }
             }
-            (ConversationKind::Group, None, Some(head)) => head,
+            (ConversationKind::Group | ConversationKind::Channel, None, Some(head)) => head,
             _ => return Err(StateMachineError::InvalidHydrationAuthority),
         };
         self.require_same_locked_head(head)?;
@@ -924,7 +927,9 @@ impl HydrationAuthority {
             }) => (*kind, *next, manifest),
             _ => return Err(StateMachineError::InvalidHydrationAuthority),
         };
-        if kind != ConversationKind::Group || manifest.actor_leaf != *registration.actor() {
+        if !matches!(kind, ConversationKind::Group | ConversationKind::Channel)
+            || manifest.actor_leaf != *registration.actor()
+        {
             return Err(StateMachineError::InvalidCreation);
         }
         let invitees = manifest

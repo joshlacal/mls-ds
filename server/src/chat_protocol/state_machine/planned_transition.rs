@@ -170,7 +170,12 @@ pub(in crate::chat_protocol::state_machine) fn plan_close_inner(
             if prior.participants.len() == 1
                 && actor.status == ParticipantStatus::Active
                 && actor.role == ParticipantRole::Admin => {}
-        ConversationKind::Group => return Err(StateMachineError::ConversationCloseNotAllowed),
+        ConversationKind::Channel
+            if actor.status == ParticipantStatus::Active
+                && actor.role == ParticipantRole::Admin => {}
+        ConversationKind::Group | ConversationKind::Channel => {
+            return Err(StateMachineError::ConversationCloseNotAllowed)
+        }
     }
     let latest_historical_seq = prior
         .intervals

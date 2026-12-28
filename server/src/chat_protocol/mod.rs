@@ -104,6 +104,7 @@ pub(crate) mod dpop;
 pub mod dpop;
 pub mod retained_json;
 
+pub mod channel_auth;
 pub mod error;
 pub mod federation_routing;
 #[cfg(test)]

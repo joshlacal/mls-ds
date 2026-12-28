@@ -446,7 +446,7 @@ async fn execute_first_creation<T: PublicTransport>(
         .cloned()
         .collect::<Vec<_>>();
     let planned = if pending.is_empty() {
-        if kind != "group" {
+        if !matches!(kind.as_str(), "group" | "channel") {
             return Err(CreationFacadeError::InvalidCanonicalMaterial);
         }
         let no_admission = seal_group_creation_no_pending_admission(&head, &quota, &registration)?;

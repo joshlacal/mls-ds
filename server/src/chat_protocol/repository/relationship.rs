@@ -1046,7 +1046,7 @@ pub(crate) fn seal_acceptance_fallback_scope(
     }
     let operation = match locked.state().kind() {
         ConversationKind::Direct => AdmissionOperation::Direct,
-        ConversationKind::Group => AdmissionOperation::Group,
+        ConversationKind::Group | ConversationKind::Channel => AdmissionOperation::Group,
     };
     let scope = ProjectionScope::Admission(super::super::relationship_policy::AdmissionRequest {
         inviter,
@@ -3297,6 +3297,15 @@ pub(crate) async fn prefetch_fresh_conversation_block_projection<T: PublicTransp
     operation_scope: ProjectionOperationScope,
     authority: &RelationshipAuthority<T>,
 ) -> Result<Option<i64>, RelationshipRepositoryError> {
+    let kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM chat.conversations WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_optional(pool)
+            .await?;
+    if kind.as_deref() == Some("channel") {
+        // Channels (§6.1) skip pairwise Bluesky block checks on self-initiated join.
+        return Ok(None);
+    }
     let mut roster: Vec<String> = sqlx::query_scalar(
         "SELECT user_did FROM chat.participants \
           WHERE conversation_id = $1 AND current_membership",
@@ -3319,6 +3328,15 @@ pub(crate) async fn prefetch_conversation_traffic_projection<T: PublicTransport>
     actor_did: &str,
     authority: &RelationshipAuthority<T>,
 ) -> TrafficPrefetch {
+    let kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM chat.conversations WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_optional(pool)
+            .await?;
+    if kind.as_deref() == Some("channel") {
+        // Channels (§6.1) skip pairwise Bluesky block checks on message send & typing.
+        return Ok(None);
+    }
     // Avoid remote lookups or cache writes while already quarantined. A
     // fresh send or typing event still checks quarantine under the head lock.
     let roster: Vec<String> = sqlx::query_scalar(
@@ -3369,6 +3387,15 @@ pub(crate) async fn collect_conversation_recovery_projection<T: PublicTransport>
     operation: ProjectionOperationScope,
     authority: &RelationshipAuthority<T>,
 ) -> TransitionPrefetch {
+    let kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM chat.conversations WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_optional(pool)
+            .await?;
+    if kind.as_deref() == Some("channel") {
+        // Channels (§6.1) skip pairwise Bluesky block checks on self-initiated join/recovery.
+        return Ok(None);
+    }
     let roster = transition_roster(pool, conversation_id).await?;
     if roster.is_empty() {
         return Ok(None);
@@ -3513,7 +3540,7 @@ pub(crate) async fn prefetch_conversation_acceptance_projection<T: PublicTranspo
     };
     let operation = match kind.as_str() {
         "direct" => AdmissionOperation::Direct,
-        "group" => AdmissionOperation::Group,
+        "group" | "channel" => AdmissionOperation::Group,
         _ => return Ok(()),
     };
     let participants: Vec<(String, String, Option<String>)> = sqlx::query_as(

@@ -763,7 +763,7 @@ async fn require_live_export_authority(
         "SELECT kind,is_remote,sequencer_ds,lifecycle FROM chat.conversations WHERE conversation_id=$1 FOR SHARE")
         .bind(request.conversation_id).fetch_optional(&mut **tx).await.map_err(RelayFailure::storage)?;
     if let Some((kind, remote, sequencer, lifecycle)) = &graph {
-        if kind != "group"
+        if !matches!(kind.as_str(), "group" | "channel")
             || !remote
             || lifecycle != "active"
             || !sequencer
@@ -1083,7 +1083,7 @@ pub(crate) async fn try_relay_home_group_operation(
     // A quarantined mirror relays nothing: the local path answers with the
     // endpoint's declared conflict until reconciliation clears the quarantine.
     let sequencer: Option<String> = sqlx::query_scalar(
-        "SELECT sequencer_ds FROM chat.conversations WHERE conversation_id=$1 AND kind='group' AND is_remote \
+        "SELECT sequencer_ds FROM chat.conversations WHERE conversation_id=$1 AND kind IN ('group', 'channel') AND is_remote \
            AND NOT EXISTS(SELECT 1 FROM federation_sync_state WHERE convo_id=$1::text AND status='quarantined')",
     ).bind(conversation_id).fetch_optional(pool).await.map_err(|e| internal(e.to_string()))?.flatten();
     let Some(sequencer) = sequencer else {
@@ -1257,7 +1257,7 @@ pub(crate) async fn try_relay_group_state_page(
 ) -> Result<Option<Vec<u8>>, GroupRelayError> {
     let sequencer: Option<String> = sqlx::query_scalar(
         "SELECT sequencer_ds FROM chat.conversations \
-          WHERE conversation_id=$1 AND kind='group' AND is_remote \
+          WHERE conversation_id=$1 AND kind IN ('group', 'channel') AND is_remote \
          UNION ALL \
          SELECT sequencer_did FROM chat.remote_group_memberships \
           WHERE conversation_id=$1 AND user_did=$2 AND status IN ('pending', 'active') \
@@ -1387,7 +1387,7 @@ pub(crate) async fn try_relay_group_pending_welcomes(
     conversation_id: Uuid,
 ) -> Result<Option<Vec<Value>>, GroupRelayError> {
     let sequencer: Option<String> = sqlx::query_scalar(
-        "SELECT sequencer_ds FROM chat.conversations WHERE conversation_id=$1 AND kind='group' AND is_remote \
+        "SELECT sequencer_ds FROM chat.conversations WHERE conversation_id=$1 AND kind IN ('group', 'channel') AND is_remote \
          UNION ALL \
          SELECT sequencer_did FROM chat.remote_group_memberships \
           WHERE conversation_id=$1 AND user_did=$2 AND status IN ('pending', 'active') \
@@ -1471,7 +1471,7 @@ async fn get_group_pending_welcomes(
         let mut tx = state.pool.begin().await?;
         let participant: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM chat.conversations c JOIN chat.participants p USING (conversation_id) \
-              WHERE c.conversation_id = $1 AND c.kind = 'group' AND NOT c.is_remote \
+              WHERE c.conversation_id = $1 AND c.kind IN ('group', 'channel') AND NOT c.is_remote \
                 AND p.user_did = $2 AND p.ds_did = $3 AND p.current_membership \
                 AND p.status IN ('pending', 'active'))",
         )
@@ -1540,7 +1540,7 @@ async fn relay_membership_inner(
     }
     let allowed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM chat.conversations c JOIN chat.participants p USING(conversation_id) \
-          WHERE c.conversation_id=$1 AND c.kind='group' AND NOT c.is_remote \
+          WHERE c.conversation_id=$1 AND c.kind IN ('group', 'channel') AND NOT c.is_remote \
             AND p.current_membership AND p.user_did=$2 AND p.ds_did=$3 AND p.status IN ('pending','active'))",
     ).bind(request.conversation_id).bind(&request.actor_did).bind(caller).fetch_one(&state.pool).await.map_err(RelayFailure::storage)?;
     if !allowed {
@@ -1770,7 +1770,7 @@ async fn first_recovery_membership(
 ) -> Result<bool, RelayFailure> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM chat.conversations c JOIN chat.participants p USING(conversation_id)
-          WHERE c.conversation_id=$1 AND c.kind='group' AND c.lifecycle='active' AND NOT c.is_remote
+          WHERE c.conversation_id=$1 AND c.kind IN ('group', 'channel') AND c.lifecycle='active' AND NOT c.is_remote
             AND (c.sequencer_ds IS NULL OR split_part(c.sequencer_ds,'#',1)=$4)
             AND p.user_did=$2 AND p.current_membership AND p.status='active'
             AND split_part(p.ds_did,'#',1)=$3 FOR SHARE OF c,p)",

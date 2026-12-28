@@ -180,6 +180,12 @@ define_error_codes!(
     PeerHomeUnavailable,
     ServiceUnavailable,
     SignerUnavailable,
+    ChannelAuthorizationRequired,
+    DelegationTokenRejected,
+    ChannelAccessDenied,
+    ModeratorRequired,
+    PublicReadSpaceForbidden,
+    BatchMixedRecoveryKinds,
 );
 
 impl ChatProtocolErrorCode {
@@ -848,6 +854,9 @@ define_endpoint_contracts!(
         NotAuthorized,
         AccountTakedown,
         DeviceBindingMismatch,
+        ChannelAuthorizationRequired,
+        DelegationTokenRejected,
+        ChannelAccessDenied,
     ]),
     RequestLeave => ("blue.catbird.chat.requestLeave", [
         AccountSessionExpired,
@@ -966,6 +975,9 @@ define_endpoint_contracts!(
         NotAuthorized,
         AccountTakedown,
         DeviceBindingMismatch,
+        ChannelAuthorizationRequired,
+        DelegationTokenRejected,
+        ChannelAccessDenied,
     ]),
     SubmitTransition => ("blue.catbird.chat.submitTransition", [
         AccountSessionExpired,
@@ -1016,6 +1028,12 @@ define_endpoint_contracts!(
         UnsupportedMlsProfile,
         ProtocolUpgradeRequired,
         DeviceBindingMismatch,
+        ChannelAuthorizationRequired,
+        DelegationTokenRejected,
+        ChannelAccessDenied,
+        PublicReadSpaceForbidden,
+        BatchMixedRecoveryKinds,
+        ModeratorRequired,
     ]),
     SubscribeEvents => ("blue.catbird.chat.subscribeEvents", [
         AccountSessionExpired,
@@ -1137,6 +1155,9 @@ define_endpoint_contracts!(
         DeviceBindingMismatch,
         ProtocolUpgradeRequired,
         RateLimited,
+        ChannelAuthorizationRequired,
+        DelegationTokenRejected,
+        ChannelAccessDenied,
     ]),
     ResolveJoinRequest => ("blue.catbird.chat.resolveJoinRequest", [
         AdminRequired,

@@ -613,11 +613,14 @@ pub(in crate::chat_protocol::state_machine) fn historical_transition_evidence(
                 .key_package_ref()
                 .try_into()
                 .map_err(|_| StateMachineError::InvalidHydrationAuthority)?;
+            let invite_link_id = value
+                .invite_link_id()
+                .ok_or(StateMachineError::InvalidHydrationAuthority)?;
             (
                 *value.transition_id().as_bytes(),
                 TransitionBodyBinding::InviteLinkRedemption {
                     next,
-                    invite_link_id: *value.invite_link_id().as_bytes(),
+                    invite_link_id: *invite_link_id.as_bytes(),
                     recovery_request_id: *value.recovery_request_id().as_bytes(),
                     key_package_ref,
                     recovery,

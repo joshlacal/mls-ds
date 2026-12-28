@@ -8,13 +8,16 @@ pub(crate) fn plan_policy_transition(
     ensure_active(prior)?;
     require_transition_kind(&command.transition, SignedMutationKind::PolicyTransition)?;
     require_transition_actor(&command.transition, &command.actor)?;
-    if prior.kind != ConversationKind::Group {
+    if !matches!(
+        prior.kind,
+        ConversationKind::Group | ConversationKind::Channel
+    ) {
         return Err(StateMachineError::DirectParticipantMutationForbidden);
     }
     let actor = prior
         .participant(command.actor.principal())
         .ok_or(StateMachineError::NotParticipant)?;
-    if actor.status != ParticipantStatus::Active || actor.role != ParticipantRole::Admin {
+    if actor.status != ParticipantStatus::Active {
         return Err(StateMachineError::AdminRequired);
     }
     let next_coordinate = coordinate_only_successor(&prior.coordinate)?;
@@ -28,6 +31,28 @@ pub(crate) fn plan_policy_transition(
         }
         _ => return Err(StateMachineError::InvalidTransition),
     };
+    let is_channel_moderator =
+        prior.kind == ConversationKind::Channel && actor.role == ParticipantRole::Moderator;
+    if actor.role != ParticipantRole::Admin && !is_channel_moderator {
+        return Err(StateMachineError::AdminRequired);
+    }
+    if is_channel_moderator {
+        for change in &changes {
+            match change {
+                ManifestParticipantChange::Remove(principal) => {
+                    let target = prior
+                        .participant(principal)
+                        .ok_or(StateMachineError::NotParticipant)?;
+                    if target.role == ParticipantRole::Admin {
+                        return Err(StateMachineError::AdminRequired);
+                    }
+                }
+                ManifestParticipantChange::Add(_) | ManifestParticipantChange::ChangeRole(_, _) => {
+                    return Err(StateMachineError::AdminRequired);
+                }
+            }
+        }
+    }
 
     let mut state = prior.clone();
     for change in changes {
@@ -70,13 +95,16 @@ pub(crate) fn plan_policy_transition(
                 state.participants.remove(index);
             }
             ManifestParticipantChange::ChangeRole(principal, role) => {
+                if role == ParticipantRole::Moderator && prior.kind != ConversationKind::Channel {
+                    return Err(StateMachineError::InvalidTransition);
+                }
                 let index = state
                     .participants
                     .binary_search_by(|participant| participant.principal.cmp(&principal))
                     .map_err(|_| StateMachineError::NotParticipant)?;
                 if state.participants[index].status != ParticipantStatus::Active
                     || (state.participants[index].role == ParticipantRole::Admin
-                        && role == ParticipantRole::Member
+                        && role != ParticipantRole::Admin
                         && would_remove_last_active_admin(&state, &principal))
                 {
                     return Err(StateMachineError::LastAdminRequired);

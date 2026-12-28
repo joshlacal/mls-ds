@@ -557,7 +557,7 @@ async fn relayed_conversations(
              ON c.conversation_id = m.conversation_id \
           WHERE m.user_did = $1 AND m.status IN ('pending', 'active') \
             AND (c.conversation_id IS NULL \
-                 OR (c.kind = 'group' AND c.is_remote AND c.sequencer_ds = m.sequencer_did)) \
+                 OR (c.kind IN ('group', 'channel') AND c.is_remote AND c.sequencer_ds = m.sequencer_did)) \
             AND NOT EXISTS(SELECT 1 FROM chat.participants p \
                  WHERE p.conversation_id = m.conversation_id AND p.user_did = m.user_did \
                    AND p.current_membership) \
@@ -735,7 +735,7 @@ pub(crate) async fn conversation_accepts_sequencer(
     Ok(match recorded {
         None => true,
         Some((kind, is_remote, sequencer)) => {
-            kind == "group"
+            matches!(kind.as_str(), "group" | "channel")
                 && is_remote
                 && sequencer
                     .is_some_and(|did| crate::identity::dids_equivalent(&did, sequencer_did))

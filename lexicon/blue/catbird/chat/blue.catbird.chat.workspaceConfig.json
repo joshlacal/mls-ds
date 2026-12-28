@@ -1,0 +1,55 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.chat.workspaceConfig",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "literal:self",
+      "description": "Singleton workspace configuration record stored in the Atmosphere Group's blue.catbird.chat.workspace/self Space.",
+      "record": {
+        "type": "object",
+        "required": [
+          "defaultSequencerDid",
+          "defaultChannelSpace",
+          "createdAt"
+        ],
+        "properties": {
+          "defaultSequencerDid": {
+            "type": "string",
+            "format": "did",
+            "description": "Canonical DID of the default MLS delivery service sequencing new channels in this workspace (e.g. did:web:chat.catbird.blue)."
+          },
+          "archiveIndexerDid": {
+            "type": "string",
+            "format": "did",
+            "description": "Optional DID of the ciphertext-only Channel Archive Indexer sidecar serving 1-request scrollback (e.g. did:web:archive.catbird.blue)."
+          },
+          "defaultChannelSpace": {
+            "type": "string",
+            "format": "space-ref",
+            "description": "ATProto Space reference for the workspace's default member-readable channels Space (at:space/<groupDid>/blue.catbird.chat.channels/default)."
+          },
+          "defaultChannelId": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 36,
+            "description": "Optional canonical lowercase hyphenated UUIDv4 conversationId of the workspace's default landing channel (e.g. #general)."
+          },
+          "defaultHistoryVisibility": {
+            "type": "string",
+            "maxLength": 32,
+            "knownValues": [
+              "shared",
+              "fromJoin"
+            ],
+            "description": "Default history visibility mode for newly created channels in this workspace."
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "datetime"
+          }
+        }
+      }
+    }
+  }
+}

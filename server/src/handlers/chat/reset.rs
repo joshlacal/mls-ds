@@ -318,6 +318,9 @@ fn reset_failure(endpoint: ChatEndpoint, error: ResetFacadeError) -> ChatFailure
         {
             ChatFailure::protocol(endpoint, C::ResetRequestStale)
         }
+        E::StateMachine(S::InvalidTransition | S::ResetSuccessorMismatch) => {
+            ChatFailure::protocol(endpoint, C::InvalidRequest)
+        }
         error @ (E::MissingMutation
         | E::UnsupportedMutation
         | E::InvalidCanonicalMaterial

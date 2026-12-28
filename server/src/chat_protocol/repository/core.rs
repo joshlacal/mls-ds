@@ -5786,6 +5786,7 @@ async fn hydrate_participant_row_prefetched(
     };
     let role = match row.role.as_str() {
         "member" => ParticipantRole::Member,
+        "moderator" => ParticipantRole::Moderator,
         "admin" => ParticipantRole::Admin,
         _ => return Err(ParticipantHydrationError::OutOfDomain),
     };
@@ -11080,6 +11081,7 @@ fn graph_digest_participant(digest: &mut Sha256, value: &ParticipantHydrationRow
     digest.update([match value.role {
         ParticipantRole::Member => 1,
         ParticipantRole::Admin => 2,
+        ParticipantRole::Moderator => 3,
     }]);
     graph_digest_option(
         digest,
@@ -11302,6 +11304,7 @@ fn conversation_graph_digest(
     digest.update([match rows.kind {
         ConversationKind::Direct => 1,
         ConversationKind::Group => 2,
+        ConversationKind::Channel => 3,
     }]);
     graph_digest_coordinate(&mut digest, &rows.coordinate);
     graph_digest_transition(&mut digest, &rows.producer);
@@ -11386,6 +11389,7 @@ pub(crate) fn resolve_conversation_hydration_kind(
     let kind = match stored_kind {
         "direct" => ConversationKind::Direct,
         "group" => ConversationKind::Group,
+        "channel" => ConversationKind::Channel,
         _ => return Err(ConversationStateHydrationError::ConversationDomain),
     };
     Ok((kind, lifecycle))

@@ -72,6 +72,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_creation(
     //    past the genesis entry).
     let head_kind = match hydration.kind {
         ConversationKind::Group => ConversationHeadKind::Group,
+        ConversationKind::Channel => ConversationHeadKind::Channel,
         ConversationKind::Direct => {
             let (low, high) = direct_pair(&hydration.participants)?;
             ConversationHeadKind::Direct {
@@ -123,7 +124,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_creation(
                 _ => None,
             }
         }
-        ConversationHeadKind::Group => None,
+        ConversationHeadKind::Group | ConversationHeadKind::Channel => None,
     };
 
     transition::insert_conversation_head(

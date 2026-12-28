@@ -1817,8 +1817,8 @@ pub(crate) struct RecoveryRequestPlanInput {
     reservation: NewReservation,
     package: RecoveryPackageRow,
     execution_package: LockedRecoveryPackageGuard,
-    relationship: RelationshipProjection,
-    relationship_decision: LockedRelationshipDecisionGuard,
+    relationship: Option<RelationshipProjection>,
+    relationship_decision: Option<LockedRelationshipDecisionGuard>,
     trusted_request_instant: TrustedRequestInstant,
 }
 
@@ -1841,8 +1841,8 @@ pub(crate) struct RecoveryFulfillmentPlanInput {
     reservation: NewReservation,
     package: RecoveryPackageRow,
     execution_package: LockedRecoveryPackageGuard,
-    relationship: RelationshipProjection,
-    relationship_decision: LockedRelationshipDecisionGuard,
+    relationship: Option<RelationshipProjection>,
+    relationship_decision: Option<LockedRelationshipDecisionGuard>,
     transition_id: Uuid,
     trusted_request_instant: TrustedRequestInstant,
 }
@@ -1852,8 +1852,8 @@ pub(in crate::chat_protocol) struct RecoveryRequestPlannerParts {
     pub(in crate::chat_protocol) mutation: VerifiedSignedMutation,
     pub(in crate::chat_protocol) prelude: PreparedBusinessPrelude,
     pub(in crate::chat_protocol) execution_package: LockedRecoveryPackageGuard,
-    pub(in crate::chat_protocol) relationship: RelationshipProjection,
-    pub(in crate::chat_protocol) relationship_decision: LockedRelationshipDecisionGuard,
+    pub(in crate::chat_protocol) relationship: Option<RelationshipProjection>,
+    pub(in crate::chat_protocol) relationship_decision: Option<LockedRelationshipDecisionGuard>,
     pub(in crate::chat_protocol) trusted_request_instant: TrustedRequestInstant,
     pub(in crate::chat_protocol) persistence_witness: RecoveryPersistenceWitness,
 }
@@ -1873,8 +1873,8 @@ pub(in crate::chat_protocol) struct RecoveryFulfillmentPlannerParts {
     pub(in crate::chat_protocol) prelude: PreparedBusinessPrelude,
     pub(in crate::chat_protocol) execution_package: LockedRecoveryPackageGuard,
     pub(in crate::chat_protocol) terminal_packages: Vec<LockedRecoveryPackageGuard>,
-    pub(in crate::chat_protocol) relationship: RelationshipProjection,
-    pub(in crate::chat_protocol) relationship_decision: LockedRelationshipDecisionGuard,
+    pub(in crate::chat_protocol) relationship: Option<RelationshipProjection>,
+    pub(in crate::chat_protocol) relationship_decision: Option<LockedRelationshipDecisionGuard>,
     pub(in crate::chat_protocol) transition_id: Uuid,
     pub(in crate::chat_protocol) trusted_request_instant: TrustedRequestInstant,
     pub(in crate::chat_protocol) persistence_witness: RecoveryPersistenceWitness,
@@ -4425,18 +4425,25 @@ impl RecoveryRequestAuthority {
         let hydration = HydrationAuthority::from_locked_conversation(&self.context.aggregate)?;
         let registration = hydration
             .locked_registration_from_scope_authority(self.context.prelude.scope_authority())?;
-        let decision_scope = seal_recovery_fallback_scope(
-            &self.context.aggregate,
-            &registration,
-            ProjectionOperationScope::RecoveryReservation,
-        )?;
-        let (relationship, relationship_decision) = load_transition_projection(
-            transaction,
-            decision_scope,
-            relationship_authority,
-            prefetched,
-        )
-        .await?;
+        let (relationship, relationship_decision) = if self.context.aggregate.state().kind()
+            == crate::chat_protocol::state_machine::ConversationKind::Channel
+        {
+            (None, None)
+        } else {
+            let decision_scope = seal_recovery_fallback_scope(
+                &self.context.aggregate,
+                &registration,
+                ProjectionOperationScope::RecoveryReservation,
+            )?;
+            let (relationship, relationship_decision) = load_transition_projection(
+                transaction,
+                decision_scope,
+                relationship_authority,
+                prefetched,
+            )
+            .await?;
+            (Some(relationship), Some(relationship_decision))
+        };
         Ok(RecoveryRequestPlanInput {
             context: self.context,
             request: self.request,
@@ -4563,18 +4570,25 @@ impl RecoveryFulfillmentAuthority {
         let hydration = HydrationAuthority::from_locked_conversation(&self.context.aggregate)?;
         let registration = hydration
             .locked_registration_from_scope_authority(self.context.prelude.scope_authority())?;
-        let decision_scope = seal_recovery_fallback_scope(
-            &self.context.aggregate,
-            &registration,
-            ProjectionOperationScope::RecoveryFulfillment,
-        )?;
-        let (relationship, relationship_decision) = load_transition_projection(
-            transaction,
-            decision_scope,
-            relationship_authority,
-            prefetched,
-        )
-        .await?;
+        let (relationship, relationship_decision) = if self.context.aggregate.state().kind()
+            == crate::chat_protocol::state_machine::ConversationKind::Channel
+        {
+            (None, None)
+        } else {
+            let decision_scope = seal_recovery_fallback_scope(
+                &self.context.aggregate,
+                &registration,
+                ProjectionOperationScope::RecoveryFulfillment,
+            )?;
+            let (relationship, relationship_decision) = load_transition_projection(
+                transaction,
+                decision_scope,
+                relationship_authority,
+                prefetched,
+            )
+            .await?;
+            (Some(relationship), Some(relationship_decision))
+        };
         Ok(RecoveryFulfillmentPlanInput {
             context: self.context,
             request: self.request,

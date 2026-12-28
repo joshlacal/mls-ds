@@ -586,7 +586,7 @@ fn build_entry(
             }
             _ => return Err(LeaveFacadeError::UnsupportedMutation),
         };
-        let tombstone = json!({"closedAt":authority.trusted_instant().as_canonical().as_str(),"closedByDeviceId":authority.device_id().as_str(),"closedByDid":authority.subject().as_str(),"conversationId":parsed.conversation_id.hyphenated().to_string(),"conversationKind":match aggregate.state().kind(){ConversationKind::Direct=>"direct",ConversationKind::Group=>"group"},"retired":coordinate_json(&retired)?,"terminalSeq":aggregate.head().next_entry_seq()});
+        let tombstone = json!({"closedAt":authority.trusted_instant().as_canonical().as_str(),"closedByDeviceId":authority.device_id().as_str(),"closedByDid":authority.subject().as_str(),"conversationId":parsed.conversation_id.hyphenated().to_string(),"conversationKind":match aggregate.state().kind(){ConversationKind::Direct=>"direct",ConversationKind::Group=>"group",ConversationKind::Channel=>"channel"},"retired":coordinate_json(&retired)?,"terminalSeq":aggregate.head().next_entry_seq()});
         CanonicalControlServerFields::decode(
             ControlEntryKind::ConversationClose,
             serde_json::to_vec(&json!({"tombstone":tombstone}))

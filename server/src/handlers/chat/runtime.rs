@@ -10,6 +10,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::chat_protocol::channel_auth::{ChannelMembershipAuthorizer, ServerBlindAuthorizer};
 use crate::chat_protocol::repository::relationship::load_fixed_relationship_authority_startup_guard;
 use crate::chat_protocol::{relationship_policy::ProductionRelationshipAuthority, CursorSealer};
 use crate::labyrinth::recovery_crypto::RecoveryCrypto;
@@ -134,6 +135,7 @@ pub struct ChatRuntime {
     request_push_enabled: bool,
     requests_ready: std::sync::atomic::AtomicBool,
     relationship_authority: Arc<ProductionRelationshipAuthority>,
+    channel_authorizer: Arc<dyn ChannelMembershipAuthorizer>,
     sse_state: Arc<SseState>,
     cursor_sealer: Option<CursorSealer>,
     recovery_crypto: Option<Arc<RecoveryCrypto>>,
@@ -155,6 +157,7 @@ impl fmt::Debug for ChatRuntime {
             .debug_struct("ChatRuntime")
             .field("cutover_enabled", &self.cutover_enabled)
             .field("relationship_authority", &"fixed-production-authority")
+            .field("channel_authorizer", &self.channel_authorizer.mode_name())
             .field("request_push_enabled", &self.request_push_enabled)
             .field(
                 "i13_receipt_signer_configured",
@@ -301,6 +304,7 @@ impl ChatRuntime {
             request_push_enabled,
             requests_ready: std::sync::atomic::AtomicBool::new(false),
             relationship_authority,
+            channel_authorizer: Arc::new(ServerBlindAuthorizer),
             sse_state,
             cursor_sealer,
             recovery_crypto: None,
@@ -320,6 +324,18 @@ impl ChatRuntime {
     pub fn with_clock(mut self, clock: Arc<dyn crate::sim_hooks::DsClock>) -> Self {
         self.clock = clock;
         self
+    }
+
+    pub fn with_channel_authorizer(
+        mut self,
+        authorizer: Arc<dyn ChannelMembershipAuthorizer>,
+    ) -> Self {
+        self.channel_authorizer = authorizer;
+        self
+    }
+
+    pub fn channel_authorizer(&self) -> &Arc<dyn ChannelMembershipAuthorizer> {
+        &self.channel_authorizer
     }
 
     pub fn with_activate_reset_rate_limit(
@@ -402,6 +418,20 @@ impl ChatRuntime {
         self.relationship_authority = Arc::new(
             ProductionRelationshipAuthority::sim_fault(fault)
                 .map_err(|e| format!("sim relationship authority rejected: {e:?}"))?,
+        );
+        Ok(self)
+    }
+
+    /// Deterministic offline relationship authority backed by explicit test
+    /// block/declaration rules and call counters. Absent from production builds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_sim_relationship_rules(
+        mut self,
+        rules: Arc<crate::chat_protocol::relationship_policy::SimRelationshipRules>,
+    ) -> Result<Self, String> {
+        self.relationship_authority = Arc::new(
+            ProductionRelationshipAuthority::sim_rules(rules)
+                .map_err(|e| format!("sim relationship rules rejected: {e:?}"))?,
         );
         Ok(self)
     }

@@ -1590,7 +1590,10 @@ fn validate_replay_transition(
         || transition.actor_key_id != mutation.key_id().as_str()
         || u64::try_from(transition.actor_auth_generation).ok() != Some(mutation.auth_generation())
         || transition.actor_device_status != "active"
-        || !matches!(transition.actor_role.as_str(), "admin" | "member")
+        || !matches!(
+            transition.actor_role.as_str(),
+            "admin" | "moderator" | "member"
+        )
         || transition.signed_request_bytes
             != mutation
                 .accepted_wrapper_bytes()

@@ -634,6 +634,7 @@ pub(in crate::chat_protocol::state_machine) fn conversation_kind_code(
     match value {
         ConversationKind::Direct => 1,
         ConversationKind::Group => 2,
+        ConversationKind::Channel => 3,
     }
 }
 
@@ -770,6 +771,7 @@ pub(in crate::chat_protocol::state_machine) fn participant_role_code(value: Part
     match value {
         ParticipantRole::Member => 1,
         ParticipantRole::Admin => 2,
+        ParticipantRole::Moderator => 3,
     }
 }
 

@@ -68,6 +68,7 @@ pub(in crate::chat_protocol::state_machine::executor) fn repo_participant_role(
 ) -> RepoParticipantRole {
     match role {
         ParticipantRole::Member => RepoParticipantRole::Member,
+        ParticipantRole::Moderator => RepoParticipantRole::Moderator,
         ParticipantRole::Admin => RepoParticipantRole::Admin,
     }
 }

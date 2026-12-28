@@ -1,4 +1,5 @@
 #![allow(unused_imports)]
+use super::direct_requests::channel_recovery_policy_exempt_digest;
 use super::*;
 
 impl HydrationAuthority {
@@ -360,9 +361,9 @@ impl HydrationAuthority {
         target_registration: &LockedRegistrationProjection,
         reserved_package: LockedRecoveryPackageGuard,
         terminal_packages: Vec<LockedRecoveryPackageGuard>,
-        relationship: &RelationshipProjection,
+        relationship: Option<&RelationshipProjection>,
         relationship_authority: &RelationshipAuthority<T>,
-        relationship_decision: &LockedRelationshipDecisionGuard,
+        relationship_decision: Option<&LockedRelationshipDecisionGuard>,
         trusted_now: &TrustedRequestInstant,
     ) -> Result<PlannedTransition, StateMachineError> {
         self.require_same_locked_conversation(locked)?;
@@ -442,26 +443,40 @@ impl HydrationAuthority {
                 welcome,
             },
         )?;
-        let roster = plan
-            .state
-            .participants
-            .iter()
-            .map(|participant| {
-                String::from_utf8(participant.principal.as_bytes().to_vec())
-                    .map_err(|_| StateMachineError::InvalidPolicyAuthority)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        consume_locked_recovery_projection(
-            relationship,
-            relationship_decision,
-            locked,
-            actor_registration,
-            ProjectionOperationScope::RecoveryFulfillment,
-            &roster,
-            relationship_authority,
-        )
-        .map_err(relationship_consumption_error)?;
-        plan.effects.policy_evidence_digest = Some(relationship.evidence_digest());
+        let policy_digest = if prior.kind == ConversationKind::Channel {
+            // Channels (§6.1) skip pairwise Bluesky block checks on self-initiated join/recovery fulfillment.
+            channel_recovery_policy_exempt_digest(
+                prior.coordinate.conversation_id(),
+                ProjectionOperationScope::RecoveryFulfillment,
+            )
+        } else {
+            let (Some(relationship), Some(relationship_decision)) =
+                (relationship, relationship_decision)
+            else {
+                return Err(StateMachineError::InvalidPolicyAuthority);
+            };
+            let roster = plan
+                .state
+                .participants
+                .iter()
+                .map(|participant| {
+                    String::from_utf8(participant.principal.as_bytes().to_vec())
+                        .map_err(|_| StateMachineError::InvalidPolicyAuthority)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            consume_locked_recovery_projection(
+                relationship,
+                relationship_decision,
+                locked,
+                actor_registration,
+                ProjectionOperationScope::RecoveryFulfillment,
+                &roster,
+                relationship_authority,
+            )
+            .map_err(relationship_consumption_error)?;
+            relationship.evidence_digest()
+        };
+        plan.effects.policy_evidence_digest = Some(policy_digest);
         plan.bind_transition_authority(
             authority,
             head,

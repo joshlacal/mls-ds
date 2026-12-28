@@ -239,7 +239,8 @@ async fn prepare_fanout(
             .pointer("/signedRequest/body/newSequencerDid")
             .and_then(Value::as_str)
             .is_some();
-    if kind != "group" && !is_close && !is_reset_activation_migration {
+    if !matches!(kind.as_str(), "group" | "channel") && !is_close && !is_reset_activation_migration
+    {
         return Ok(None);
     }
     let (c33_peer, c33_home) = c33.filter(|_| kind == "direct" && is_close).unzip();
@@ -514,9 +515,9 @@ pub async fn attach_close_authority(
 
     // Local heads deliberately store sequencer_ds=NULL. Their identity is the
     // runtime service DID frozen by prepare_group_entry_fanout, not a caller DID.
-    let applied: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM chat.conversations \
-          WHERE conversation_id = $1 AND kind = 'group' AND NOT is_remote \
+    let applied_kind: Option<String> = sqlx::query_scalar(
+        "SELECT kind FROM chat.conversations \
+          WHERE conversation_id = $1 AND kind IN ('group', 'channel') AND NOT is_remote \
             AND sequencer_ds IS NULL AND lifecycle = 'superseded' \
             AND close_transition_id = $2 AND close_seq = $3 \
             AND close_generation = $4 AND close_state_version = $5 AND closed_at = $6 \
@@ -531,9 +532,9 @@ pub async fn attach_close_authority(
     .fetch_optional(&mut **tx)
     .await
     .map_err(|error| format!("terminal close applied-head lookup failed: {error}"))?;
-    if applied.is_none() {
+    let Some(closed_kind) = applied_kind else {
         return Err("terminal close has not been applied by this sequencer".to_string());
-    }
+    };
     let roster: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT user_did, status, role FROM chat.participants \
           WHERE conversation_id = $1 AND current_membership \
@@ -543,10 +544,17 @@ pub async fn attach_close_authority(
     .fetch_all(&mut **tx)
     .await
     .map_err(|error| format!("terminal close final-roster lookup failed: {error}"))?;
-    if !matches!(roster.as_slice(), [(did, status, role)]
-        if did == actor_did && status == "active" && role == "admin")
-    {
-        return Err("terminal group close requires its sole active administrator".to_string());
+    let close_authorized = if closed_kind == "channel" {
+        // Channel multi-member close (§6.4 #3): any active administrator may close.
+        roster
+            .iter()
+            .any(|(did, status, role)| did == actor_did && status == "active" && role == "admin")
+    } else {
+        matches!(roster.as_slice(), [(did, status, role)]
+            if did == actor_did && status == "active" && role == "admin")
+    };
+    if !close_authorized {
+        return Err("terminal close requires an authorized active administrator".to_string());
     }
     let signing_key: Option<Vec<u8>> = sqlx::query_scalar(
         "SELECT k.signing_public_key \

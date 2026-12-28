@@ -1,0 +1,158 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.chat.channel",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "tid",
+      "description": "Directory record for one workspace channel stored inside a role-scoped blue.catbird.chat.channels Space. Clients MUST verify two-way cryptographic binding against MLS admin-signed GroupMetadataV1.workspaceBinding before displaying or syncing a channel.",
+      "record": {
+        "type": "object",
+        "required": [
+          "channelMode",
+          "conversationId",
+          "sequencerDid",
+          "name",
+          "order",
+          "historyVisibility",
+          "postPolicy",
+          "createdAt"
+        ],
+        "properties": {
+          "channelMode": {
+            "type": "string",
+            "maxLength": 32,
+            "knownValues": [
+              "mls"
+            ],
+            "description": "Channel transport mode. Always 'mls' for v1 post-quantum MLS 0x0010 encrypted channels; reserved for additive future modes."
+          },
+          "conversationId": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 36,
+            "description": "Canonical lowercase hyphenated RFC 4122-variant UUIDv4 MLS conversationId."
+          },
+          "sequencerDid": {
+            "type": "string",
+            "format": "did",
+            "description": "Canonical DID of the MLS delivery service sequencing this channel."
+          },
+          "categoryRkey": {
+            "type": "string",
+            "format": "record-key",
+            "maxLength": 64,
+            "description": "Optional TID record key of the blue.catbird.chat.category record grouping this channel."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "maxGraphemes": 64,
+            "description": "Channel slug or display name (without leading '#')."
+          },
+          "topic": {
+            "type": "string",
+            "maxLength": 1024,
+            "maxGraphemes": 512,
+            "description": "Optional channel topic or description."
+          },
+          "order": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Ascending sort order within the channel's category."
+          },
+          "historyVisibility": {
+            "type": "union",
+            "refs": [
+              "#historyFromJoin",
+              "#historyShared"
+            ],
+            "closed": true,
+            "description": "Closed Partridge v2 channel history visibility policy governing whether newly admitted members receive prior archive era keys."
+          },
+          "postPolicy": {
+            "type": "string",
+            "enum": [
+              "allMembers",
+              "moderatorsAndAdmins",
+              "adminsOnly"
+            ],
+            "description": "Who may send application messages in this channel, verified historically against MLS control-log roles."
+          },
+          "joinAccess": {
+            "type": "union",
+            "refs": [
+              "#inviteLinkAccess",
+              "#delegationAccess"
+            ],
+            "closed": true,
+            "description": "Optional channel join admission descriptor. Carries invite-link material under server-blind Option 1A (with inviteSecret stripped globally once OD-1C delegation-token enforcement is enabled) or explicit OD-1C delegation access policy."
+          },
+          "archived": {
+            "type": "boolean",
+            "description": "When true, freezes the channel in read-only UI state without deleting encrypted archive history."
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "datetime"
+          }
+        }
+      }
+    },
+    "historyFromJoin": {
+      "type": "object",
+      "description": "Partridge v2 Mode A: new members receive no pre-join archive keys and decrypt only epochs they belonged to.",
+      "properties": {}
+    },
+    "historyShared": {
+      "type": "object",
+      "description": "Partridge v2 Mode B: newly admitted members receive prior archive era keys on joinAdd, either unlimited or bounded by rollingDays.",
+      "properties": {
+        "rollingDays": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3650,
+          "description": "Optional rolling history window in days. Omit for unlimited shared channel history via deterministic era links."
+        }
+      }
+    },
+    "inviteLinkAccess": {
+      "type": "object",
+      "description": "Raw invite-link fields for joining this channel under Option 1A or fallback. Never stores a full URL; inviteSecret is omitted under Option 1C delegation-token enforcement.",
+      "required": [
+        "inviteLinkId"
+      ],
+      "properties": {
+        "inviteLinkId": {
+          "type": "string",
+          "minLength": 36,
+          "maxLength": 36,
+          "description": "Canonical lowercase hyphenated UUIDv4 inviteLinkId registered on sequencerDid."
+        },
+        "inviteSecret": {
+          "type": "string",
+          "minLength": 43,
+          "maxLength": 64,
+          "description": "Base64url-without-padding 32-byte inviteSecret. Present only in Option 1A or fallback; stripped globally when OD-1C is active."
+        },
+        "mode": {
+          "type": "ref",
+          "ref": "blue.catbird.chat.defs#inviteLinkMode",
+          "description": "Optional hint indicating whether the link admits openly or requires admin approval."
+        }
+      }
+    },
+    "delegationAccess": {
+      "type": "object",
+      "description": "Option 1C delegation-token channel access descriptor carrying no static inviteSecret.",
+      "properties": {
+        "approvalRequired": {
+          "type": "boolean",
+          "description": "When true, eligible Space readers submit an approvalRequired knock without an inviteLinkId."
+        }
+      }
+    }
+  }
+}

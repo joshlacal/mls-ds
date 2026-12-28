@@ -540,9 +540,9 @@ impl HydrationAuthority {
             &target_registration,
             parts.execution_package,
             parts.terminal_packages,
-            &parts.relationship,
+            parts.relationship.as_ref(),
             relationship_authority,
-            &parts.relationship_decision,
+            parts.relationship_decision.as_ref(),
             &parts.trusted_request_instant,
         )?;
         let (scope_authority, completion, prewrite) = parts.prelude.into_recovery_execution_parts();

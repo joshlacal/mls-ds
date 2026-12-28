@@ -59,6 +59,7 @@ pub(in crate::chat_protocol::state_machine) fn parse_conversation_kind(
     match value {
         "direct" => Ok(ConversationKind::Direct),
         "group" => Ok(ConversationKind::Group),
+        "channel" => Ok(ConversationKind::Channel),
         _ => Err(StateMachineError::InvalidHydrationAuthority),
     }
 }
@@ -540,6 +541,7 @@ pub(in crate::chat_protocol::state_machine) fn parse_participant_role(
 ) -> Result<ParticipantRole, StateMachineError> {
     match value {
         "admin" => Ok(ParticipantRole::Admin),
+        "moderator" => Ok(ParticipantRole::Moderator),
         "member" => Ok(ParticipantRole::Member),
         _ => Err(StateMachineError::InvalidHydrationAuthority),
     }

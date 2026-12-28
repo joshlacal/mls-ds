@@ -1666,7 +1666,7 @@ async fn lock_reset_replay_post_state(
     .fetch_optional(&mut **transaction)
     .await?
     .ok_or(ResetRepositoryError::ConversationMissing)?;
-    if !matches!(head.kind.as_str(), "direct" | "group")
+    if !matches!(head.kind.as_str(), "direct" | "group" | "channel")
         || !matches!(head.lifecycle.as_str(), "active" | "superseded")
         || head.current_generation < 0
         || head.current_state_version < 0

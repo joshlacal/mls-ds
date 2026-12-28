@@ -205,7 +205,7 @@ pub(super) async fn execute_admitted(
                 .pointer("/signedRequest/body/conversationKind")
                 .and_then(serde_json::Value::as_str)
             {
-                Some("group") => {
+                Some("group" | "channel") => {
                     if let Some(fanout) = prepared_group_fanout.as_mut() {
                         let signer = runtime.i13_receipt_signer().ok_or_else(|| {
                             tracing::error!(

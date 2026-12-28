@@ -1,0 +1,161 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.chat.getConversationRoster",
+  "description": "Returns snapshot-committed paginated roster pages for scalable channel conversations whose canonical participant and leaf lists match the 32-byte rosterHash attested in Welcome extension 0xFF01. Returns SnapshotChanged (HTTP 409) when the pinned rosterVersion has drifted concurrently. Relayed S2S per D1 when cross-home.",
+  "defs": {
+    "main": {
+      "type": "query",
+      "parameters": {
+        "type": "params",
+        "required": [
+          "actorDeviceId",
+          "conversationId"
+        ],
+        "properties": {
+          "actorDeviceId": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 36,
+            "description": "Canonical lowercase hyphenated RFC 4122-variant UUIDv4 device ID."
+          },
+          "conversationId": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 36,
+            "description": "Canonical lowercase hyphenated RFC 4122-variant UUIDv4 conversation ID."
+          },
+          "rosterVersion": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Optional pinned roster snapshot version (from getConversationState or a prior page). Returns SnapshotChanged on concurrent drift."
+          },
+          "cursor": {
+            "type": "string",
+            "maxLength": 512,
+            "description": "Opaque pagination cursor returned by the prior page."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 100
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "conversationId",
+            "rosterVersion",
+            "rosterHash",
+            "memberCount",
+            "leafCount",
+            "participants",
+            "leaves"
+          ],
+          "properties": {
+            "conversationId": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#operationId"
+            },
+            "rosterVersion": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "rosterHash": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#artifactHash",
+              "description": "Canonical 32-byte SHA-256 digest over the complete snapshot-committed roster matching 0xFF01 rosterHash."
+            },
+            "memberCount": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "leafCount": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "participants": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "blue.catbird.chat.defs#participantView"
+              },
+              "minLength": 0,
+              "maxLength": 100
+            },
+            "leaves": {
+              "type": "array",
+              "items": {
+                "type": "ref",
+                "ref": "blue.catbird.chat.defs#deviceLeafView"
+              },
+              "minLength": 0,
+              "maxLength": 800
+            },
+            "cursor": {
+              "type": "string",
+              "maxLength": 512,
+              "description": "Present only when more roster pages remain at this rosterVersion."
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "SnapshotChanged",
+          "description": "The conversation roster advanced past the requested rosterVersion; restart pagination from the new rosterVersion."
+        },
+        {
+          "name": "AccessOutsideMembershipInterval"
+        },
+        {
+          "name": "ConversationNotFound"
+        },
+        {
+          "name": "CutoverRequired"
+        },
+        {
+          "name": "DeviceNotRegistered"
+        },
+        {
+          "name": "DeviceRevoked"
+        },
+        {
+          "name": "FederationRelayUnavailable"
+        },
+        {
+          "name": "InvalidRequest"
+        },
+        {
+          "name": "NotEntitled"
+        },
+        {
+          "name": "AccountSessionExpired"
+        },
+        {
+          "name": "NotAuthorized"
+        },
+        {
+          "name": "AccountTakedown",
+          "description": "The operator has taken this account down. Only deleting the account's own data is still allowed."
+        },
+        {
+          "name": "DeviceBindingMismatch"
+        },
+        {
+          "name": "ProtocolUpgradeRequired"
+        },
+        {
+          "name": "RateLimited"
+        }
+      ]
+    }
+  }
+}

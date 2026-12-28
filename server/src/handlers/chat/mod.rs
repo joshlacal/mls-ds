@@ -102,7 +102,7 @@ pub(crate) async fn execute_federated_lifecycle(
             reset::execute_admitted(pool, runtime, endpoint, admission, body, relay_home).await
         }
         ChatEndpoint::RequestLeafRecovery | ChatEndpoint::CancelLeafRecovery => {
-            recovery::execute_admitted(pool, runtime, endpoint, admission, relay_home).await
+            recovery::execute_admitted(pool, runtime, endpoint, admission, body, relay_home).await
         }
         ChatEndpoint::SubmitTransition => {
             submit_transition::execute_admitted(pool, runtime, admission, body, relay_home).await

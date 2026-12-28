@@ -43,6 +43,95 @@ use crate::storage::DbPool;
 use super::errors::ChatFailure;
 use super::runtime::ChatRuntime;
 
+/// Authorize a self-initiated join/recovery request on a `channel` through
+/// [`ChatRuntime::channel_authorizer`] (`OD-1A` / Wave 4 `OD-1C`) BEFORE any
+/// PostgreSQL write transaction opens (invariant `O3`). No-op for `direct` and
+/// `group` conversations.
+pub(crate) async fn authorize_channel_join_if_channel(
+    pool: &DbPool,
+    runtime: &ChatRuntime,
+    endpoint: ChatEndpoint,
+    conversation_id: uuid::Uuid,
+    actor_did: &str,
+    actor_device_id: uuid::Uuid,
+    delegation_token: Option<String>,
+) -> Result<(), ChatFailure> {
+    let kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM chat.conversations WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ChatFailure::storage(endpoint))?;
+    if kind.as_deref() != Some("channel") {
+        return Ok(());
+    }
+    let ctx = crate::chat_protocol::channel_auth::ChannelJoinContext {
+        conversation_id,
+        actor_did: actor_did.to_owned(),
+        actor_device_id,
+        delegation_token,
+    };
+    runtime
+        .channel_authorizer()
+        .authorize_join(&ctx)
+        .await
+        .map(|_| ())
+        .map_err(|err| ChatFailure::channel_auth(endpoint, err))
+}
+
+/// Authorize a message send, typing indicator, or transition on a `channel`
+/// through [`ChatRuntime::channel_authorizer`] (`OD-1A` / Wave 4 `OD-1C`)
+/// BEFORE any PostgreSQL write transaction opens (invariant `O3`). No-op for
+/// `direct` and `group` conversations.
+pub(crate) async fn authorize_channel_send_if_channel(
+    pool: &DbPool,
+    runtime: &ChatRuntime,
+    endpoint: ChatEndpoint,
+    conversation_id: uuid::Uuid,
+    actor_did: &str,
+    actor_device_id: uuid::Uuid,
+    delegation_token: Option<String>,
+) -> Result<(), ChatFailure> {
+    let row: Option<(String, bool)> = sqlx::query_as(
+        "SELECT c.kind, \
+                EXISTS( \
+                    SELECT 1 FROM chat.member_devices md \
+                     WHERE md.conversation_id = c.conversation_id \
+                       AND md.generation = c.current_generation \
+                       AND md.user_did = $2 \
+                       AND md.device_id = $3 \
+                       AND md.active \
+                ) \
+           FROM chat.conversations c \
+          WHERE c.conversation_id = $1",
+    )
+    .bind(conversation_id)
+    .bind(actor_did)
+    .bind(actor_device_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| ChatFailure::storage(endpoint))?;
+    let Some((kind, has_active_leaf)) = row else {
+        return Ok(());
+    };
+    if kind != "channel" {
+        return Ok(());
+    }
+    let ctx = crate::chat_protocol::channel_auth::ChannelSendContext {
+        conversation_id,
+        actor_did: actor_did.to_owned(),
+        actor_device_id,
+        has_active_leaf,
+        delegation_token,
+    };
+    runtime
+        .channel_authorizer()
+        .authorize_send(&ctx)
+        .await
+        .map(|_| ())
+        .map_err(|err| ChatFailure::channel_auth(endpoint, err))
+}
+
 /// Reject the request unless the global cutover flag is enabled for the
 /// clean-chat protocol.
 pub(crate) fn require_cutover(

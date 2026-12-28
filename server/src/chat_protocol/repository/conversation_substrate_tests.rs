@@ -11892,6 +11892,7 @@ mod historical_control_loader {
                 };
                 let role = match participant.role {
                     ParticipantRole::Member => "member",
+                    ParticipantRole::Moderator => "moderator",
                     ParticipantRole::Admin => "admin",
                 };
                 let invited = participant.invitation.is_some();
@@ -16007,9 +16008,9 @@ mod historical_control_loader {
                         &target_registration,
                         candidate_package,
                         Vec::new(),
-                        &fulfillment_relationship,
+                        Some(&fulfillment_relationship),
                         &fulfillment_relationship_authority,
-                        &fulfillment_decision,
+                        Some(&fulfillment_decision),
                         &acceptance_trusted,
                     )
                     .expect_err("semantic mutation must fail the production fulfillment planner");
@@ -16054,9 +16055,9 @@ mod historical_control_loader {
                     &fulfillment_actor_registration,
                     wrong_target_package,
                     Vec::new(),
-                    &fulfillment_relationship,
+                    Some(&fulfillment_relationship),
                     &fulfillment_relationship_authority,
-                    &fulfillment_decision,
+                    Some(&fulfillment_decision),
                     &acceptance_trusted,
                 )
                 .expect_err("actor registration cannot substitute for recovery target");
@@ -16088,9 +16089,9 @@ mod historical_control_loader {
                     &target_registration,
                     reserved_package,
                     Vec::new(),
-                    &fulfillment_relationship,
+                    Some(&fulfillment_relationship),
                     &fulfillment_relationship_authority,
-                    &fulfillment_decision,
+                    Some(&fulfillment_decision),
                     &acceptance_trusted,
                 )
                 .expect("plan genuine lifecycle Fulfillment");
@@ -18964,9 +18965,9 @@ mod historical_control_loader {
                         recovery_request_mutation,
                         recovery_request_registration,
                         recovery_request_reservation,
-                        &recovery_relationship,
+                        Some(&recovery_relationship),
                         &recovery_request_relationship_authority,
-                        &recovery_decision,
+                        Some(&recovery_decision),
                         &prior_bound_recovery_trusted,
                     )
                     .expect("plan genuine prior-bound recovery request")

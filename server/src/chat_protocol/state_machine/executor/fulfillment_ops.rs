@@ -577,7 +577,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_leaf_recove
     // own delivery row (relayed read) or from its verified historical prefix;
     // only direct conversations deliver Welcomes into the home's mailbox.
     let is_group: bool = sqlx::query_scalar(
-        "SELECT kind = 'group' FROM chat.conversations WHERE conversation_id = $1",
+        "SELECT kind IN ('group', 'channel') FROM chat.conversations WHERE conversation_id = $1",
     )
     .bind(conversation_id)
     .fetch_one(&mut **transaction)

@@ -145,6 +145,31 @@ impl ChatFailure {
         }
     }
 
+    /// Map a [`crate::chat_protocol::channel_auth::ChannelAuthError`] to the
+    /// endpoint's declared channel-auth failure (falling back to `NotAuthorized`
+    /// on endpoints that do not declare Wave 0 channel-auth error codes, such as
+    /// `publishTyping`).
+    pub(crate) fn channel_auth(
+        endpoint: ChatEndpoint,
+        error: crate::chat_protocol::channel_auth::ChannelAuthError,
+    ) -> Self {
+        use crate::chat_protocol::channel_auth::ChannelAuthError;
+        match error {
+            ChannelAuthError::Unavailable => Self::unavailable(endpoint),
+            ChannelAuthError::RateLimited { retry_after_secs } => Self::rate_limited(
+                endpoint,
+                NonZeroU64::new(retry_after_secs.max(1)).unwrap_or(NonZeroU64::MIN),
+            ),
+            other => {
+                let code = other
+                    .protocol_error_code()
+                    .filter(|code| endpoint.declares(*code))
+                    .unwrap_or(ChatProtocolErrorCode::NotAuthorized);
+                Self::protocol(endpoint, code)
+            }
+        }
+    }
+
     pub(crate) fn code(&self) -> Option<ChatProtocolErrorCode> {
         self.exposure.public_code()
     }

@@ -178,15 +178,25 @@ pub(super) async fn read_local_conversation_state_with_authority(
         (Vec::new(), None)
     };
 
-    let pending_join_request_count = if state.conversation_kind
-        == petrel_catbird::generated::blue::catbird::chat::defs::ConversationKind::Group
-        && state.participants.iter().any(|participant| {
-            participant.user_did.as_str() == requester_did
-                && participant.status
-                    == petrel_catbird::generated::blue::catbird::chat::defs::ParticipantStatus::Active
-                && participant.role
-                    == petrel_catbird::generated::blue::catbird::chat::defs::MemberRole::Admin
-        }) {
+    let pending_join_request_count = if matches!(
+        state.conversation_kind,
+        petrel_catbird::generated::blue::catbird::chat::defs::ConversationKind::Group
+            | petrel_catbird::generated::blue::catbird::chat::defs::ConversationKind::Channel
+    ) && state.participants.iter().any(|participant| {
+        participant.user_did.as_str() == requester_did
+            && participant.status
+                == petrel_catbird::generated::blue::catbird::chat::defs::ParticipantStatus::Active
+            && matches!(
+                (&state.conversation_kind, &participant.role),
+                (
+                    _,
+                    petrel_catbird::generated::blue::catbird::chat::defs::MemberRole::Admin
+                ) | (
+                    petrel_catbird::generated::blue::catbird::chat::defs::ConversationKind::Channel,
+                    petrel_catbird::generated::blue::catbird::chat::defs::MemberRole::Moderator
+                )
+            )
+    }) {
         let has_table: bool =
             sqlx::query_scalar("SELECT to_regclass('chat.chat_join_requests') IS NOT NULL")
                 .fetch_one(&mut **transaction)
@@ -214,10 +224,13 @@ pub(super) async fn read_local_conversation_state_with_authority(
         catbird_server::blue_catbird::chat::get_conversation_state::Output {
             account_deletions,
             deletions_cursor,
+            leaf_count: None,
+            member_count: None,
             pending_join_request_count,
             pending_leave_requests,
             pending_leaf_recovery_requests: Some(pending_leaf_recovery_requests),
             pending_reset_requests,
+            roster_version: None,
             state,
         },
     )
@@ -271,10 +284,13 @@ pub(super) async fn read_transport_home_conversation_state_in_tx(
         catbird_server::blue_catbird::chat::get_conversation_state::Output {
             account_deletions,
             deletions_cursor,
+            leaf_count: None,
+            member_count: None,
             pending_join_request_count: None,
             pending_leave_requests: Vec::new(),
             pending_leaf_recovery_requests: Some(Vec::new()),
             pending_reset_requests: Vec::new(),
+            roster_version: None,
             state,
         },
     )
