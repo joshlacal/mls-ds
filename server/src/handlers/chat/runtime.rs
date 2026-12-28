@@ -494,6 +494,7 @@ impl ChatRuntime {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    #[allow(private_interfaces)]
     pub fn relationship_authority_for_test(&self) -> &Arc<ProductionRelationshipAuthority> {
         &self.relationship_authority
     }

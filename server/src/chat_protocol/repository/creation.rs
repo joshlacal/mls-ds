@@ -755,7 +755,6 @@ mod tests {
     use chrono::{DateTime, SecondsFormat, Utc};
     use ed25519_dalek::{Signer, SigningKey};
     use serde_json::json;
-    use sqlx::postgres::PgPoolOptions;
     use sqlx::PgPool;
     async fn test_pool() -> (PgPool, fresh_db::DisposableDatabase) {
         fresh_db::fresh_full_catalog_pool("chat_creation_", 2).await
@@ -1168,7 +1167,7 @@ mod tests {
         assert_eq!(parsed["result"]["coordinates"]["epoch"], 1);
 
         // 5. Ensure exact conversation and participant row values are preserved
-        let (kind, lifecycle, did_low, did_high, cur_gen, cur_state_ver, next_seq): (
+        let (kind, lifecycle, _did_low, _did_high, cur_gen, cur_state_ver, next_seq): (
             String,
             String,
             String,

@@ -37,8 +37,10 @@ use openmls::prelude::{
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider;
 
+#[cfg(test)]
+use crate::chat_protocol::dpop::VerifiedChatDeviceRequest;
 use crate::chat_protocol::{
-    dpop::{self, TrustedNestVerifier, VerifiedChatDeviceRequest},
+    dpop::{self, TrustedNestVerifier},
     public_state::{
         encode_public_tree_summary, process_commit, rebind_active_snapshot,
         verify_genesis_group_info, verify_recovery_welcome, ActivePublicState,

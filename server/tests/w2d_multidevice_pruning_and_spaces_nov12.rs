@@ -39,7 +39,7 @@ use space_fixtures::{did_key, signed_headers};
 use axum::{
     body::Body,
     extract::{FromRef, Query, State},
-    http::{HeaderMap, HeaderValue, Request, StatusCode},
+    http::{HeaderMap, Request, StatusCode},
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
@@ -74,7 +74,6 @@ use catbird_server::{
         heads::{attestation_message, compute_epoch_head},
         read_auth::{canonical_query, signing_input, ReadClaim},
     },
-    realtime::SseState,
     space_host::{space_host_router, SpaceHostConfig, SpaceHostRuntime},
     storage::DbPool,
 };
@@ -331,6 +330,7 @@ struct DeviceIdentity {
     dpop_jkt: String,
     device_signing: Ed25519SigningKey,
     device_id: Uuid,
+    #[allow(dead_code)]
     device_name: String,
     key_id: String,
     signing_key_hash: [u8; 32],
@@ -2194,6 +2194,7 @@ async fn y7_pruning_requires_recipient_quorum_after_72h_or_the_30d_ceiling() {
 #[derive(Clone, Default)]
 struct RecordedWebhook {
     path: String,
+    #[allow(dead_code)]
     body: Value,
 }
 

@@ -63,6 +63,7 @@ use crate::chat_protocol::state_machine::{ExecutorError, HydrationAuthority, Sta
 /// retry/logging policy can distinguish "the database said no" from "this exact
 /// row is not sweepable", and none is translated into an XRPC code here.
 #[derive(Debug, thiserror::Error)]
+#[cfg_attr(any(test, feature = "test-support"), allow(private_interfaces))]
 pub enum ExpirySweepError {
     #[error("clean-chat expiry sweep database error: {0}")]
     Database(#[from] sqlx::Error),

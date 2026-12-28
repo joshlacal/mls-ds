@@ -4548,7 +4548,7 @@ pub enum PolicyDenial {
     InvitationLimitReached,
 }
 
-pub fn consume_admission_projection<T: PublicTransport>(
+pub(crate) fn consume_admission_projection<T: PublicTransport>(
     projection: &RelationshipProjection,
     expected_operation_scope: ProjectionOperationScope,
     expected_request: &AdmissionRequest,
@@ -4770,7 +4770,7 @@ fn fresh_window(
 /// Consumes an exact all-pairs graph projection for recovery reservation or
 /// final Add authorization.  Declaration preferences are intentionally absent
 /// from this checkpoint; all four block directions remain mandatory.
-pub fn consume_block_projection<T: PublicTransport>(
+pub(crate) fn consume_block_projection<T: PublicTransport>(
     projection: &RelationshipProjection,
     expected_operation_scope: ProjectionOperationScope,
     expected_roster: &[String],

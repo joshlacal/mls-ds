@@ -240,8 +240,10 @@ pub struct CleanSlateApplicationFixture {
     pub peer_self_update_signed_request: serde_json::Value,
     pub post_update_signed_request: serde_json::Value,
     sender_signed_requests: Vec<serde_json::Value>,
+    #[cfg_attr(not(test), allow(dead_code))]
     recipient_signed_requests: Vec<serde_json::Value>,
     sender_request_index: std::sync::atomic::AtomicUsize,
+    #[cfg_attr(not(test), allow(dead_code))]
     recipient_request_index: std::sync::atomic::AtomicUsize,
 }
 
@@ -284,6 +286,7 @@ impl CleanSlateApplicationFixture {
             .clone()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn next_recipient_signed_request(&self) -> serde_json::Value {
         let index = self
             .recipient_request_index
@@ -589,7 +592,6 @@ async fn seed_clean_slate_application_fixture_inner(
 ) -> Result<CleanSlateApplicationFixture, String> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use chrono::SecondsFormat;
-    use ed25519_dalek::Signer as _;
     use sha2::{Digest as _, Sha256};
 
     let at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
@@ -1732,6 +1734,7 @@ async fn seed_published_direct_request(
 /// recipient's real request KeyPackage and signed grant, the sender's real MLS
 /// bootstrap, the DS receipts and every row the publication executor writes.
 /// The recipient device still holds its pending request Welcome.
+#[cfg(test)]
 pub(crate) struct GenuinePendingDirectRequest {
     pub(crate) request_id: uuid::Uuid,
     pub(crate) conversation_id: uuid::Uuid,
@@ -1742,6 +1745,7 @@ pub(crate) struct GenuinePendingDirectRequest {
     next: serde_json::Value,
 }
 
+#[cfg(test)]
 impl GenuinePendingDirectRequest {
     /// `(did, deviceId, keyId, Ed25519 seed)` of the sender's device.
     pub(crate) fn sender_identity(&self) -> (String, uuid::Uuid, String, [u8; 32]) {
@@ -1837,6 +1841,7 @@ impl GenuinePendingDirectRequest {
     }
 }
 
+#[cfg(test)]
 fn identity(
     identity: &application_routing_fixture::FixtureIdentity,
 ) -> (String, uuid::Uuid, String, [u8; 32]) {
@@ -1848,6 +1853,7 @@ fn identity(
     )
 }
 
+#[cfg(test)]
 pub(crate) async fn seed_genuine_pending_direct_request(
     pool: &sqlx::PgPool,
 ) -> Result<GenuinePendingDirectRequest, String> {
@@ -1905,6 +1911,7 @@ pub(crate) async fn seed_published_request_keys(
 }
 
 /// One request KeyPackage a recipient device published with its grant.
+#[cfg(test)]
 struct PublishedRequestKey {
     package: openmls::prelude::KeyPackage,
     key_package_ref: [u8; 32],
@@ -1913,6 +1920,7 @@ struct PublishedRequestKey {
 
 /// `recipient`'s device publishes `count` request KeyPackages, each with its
 /// signed grant, through the production `publishDirectRequestKeys` path.
+#[cfg(test)]
 async fn publish_request_keys(
     pool: &sqlx::PgPool,
     recipient: &application_routing_fixture::FixtureIdentity,
@@ -2016,6 +2024,7 @@ async fn publish_request_keys(
     Ok(published)
 }
 
+#[cfg(test)]
 async fn seed_genuine_pending_direct_request_between(
     pool: &sqlx::PgPool,
     actor: application_routing_fixture::FixtureIdentity,
@@ -2030,6 +2039,7 @@ async fn seed_genuine_pending_direct_request_between(
 #[path = "direct_request_publication_tests.rs"]
 mod direct_request_publication_tests;
 
+#[cfg(test)]
 async fn seed_genuine_publication(
     pool: &sqlx::PgPool,
     actor: application_routing_fixture::FixtureIdentity,

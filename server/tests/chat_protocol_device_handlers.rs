@@ -2354,6 +2354,7 @@ async fn b4_device_sessions(
 /// takes no pool — leaves none. Row ABSENCE elsewhere (a durable session, an
 /// inventory row) cannot make that distinction, because a rolled-back write is
 /// also absent; this counter can, because it is never rolled back.
+#[allow(dead_code)]
 async fn b4_consumed_replay_rows(pool: &DbPool) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM chat.dpop_replays")
         .fetch_one(pool)

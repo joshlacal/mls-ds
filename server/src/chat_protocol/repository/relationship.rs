@@ -295,6 +295,7 @@ impl LockedNoPendingAdmissionGuard {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(any(test, feature = "test-support"), allow(private_interfaces))]
 pub enum TrustedRelationshipDecisionScope {
     Relationship {
         operation_scope: ProjectionOperationScope,

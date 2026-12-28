@@ -2979,17 +2979,17 @@ impl PinnedClientCache {
             })
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn build_count(&self) -> u64 {
         self.build_count.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) async fn run_pending_tasks(&self) {
         self.cache.run_pending_tasks().await;
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn invalidate_all(&self) {
         self.cache.invalidate_all();
     }
@@ -3012,7 +3012,7 @@ pub(crate) fn pinned_client_pool_build_count(host: &str) -> u64 {
         .map_or(0, |count| *count)
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub(crate) async fn clear_pinned_client_pool_for_test() {
     PINNED_CLIENT_POOL.invalidate_all();
     PINNED_CLIENT_POOL.run_pending_tasks().await;

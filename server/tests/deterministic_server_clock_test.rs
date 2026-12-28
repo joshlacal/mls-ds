@@ -512,6 +512,7 @@ struct PreparedStep {
 struct PreparedScenario {
     alice: SimActorDevice,
     bob_primary: SimActorDevice,
+    #[allow(dead_code)]
     bob_secondary: SimActorDevice,
     conversation_id: Uuid,
     archive_commitment: [u8; 32],
