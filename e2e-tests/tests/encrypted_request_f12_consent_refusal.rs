@@ -14,17 +14,18 @@ use base64::{
     Engine as _,
 };
 use catbird_mls::{
+    canonical_transport::canonical_application_aad_bytes,
     chat_v2::transcript::{
         decode_strict_json,
         direct_request::{self as protocol, DirectRequestKind},
         project_signed_body, SignedMutationKind, SigningTranscript,
     },
-    metadata::GroupMetadataV1,
-    orchestrator::direct_request_bootstrap::{
+    direct_request_bootstrap::{
         metadata_coordinate, DirectRequestBootstrapInput, DirectRequestIntroductionResult,
         DirectRequestWelcomeInput,
     },
-    orchestrator::{canonical_application_aad_bytes, MLSMessagePayload},
+    metadata::GroupMetadataV1,
+    MLSMessagePayload,
 };
 use encrypted_requests::{
     canonical_future, canonical_now, connect_guarded_request_database, request_database_snapshot,

@@ -63,7 +63,7 @@ fn sign_bytes(s: &StagedRequest, transcript: Vec<u8>) -> anyhow::Result<Vec<u8>>
     s.sender
         .as_ref()
         .context("staged sender store")?
-        .sign_with_identity_key(alice_identity(s), transcript)
+        .sign_with_identity_key(&alice_identity(s), &transcript)
         .map_err(|error| anyhow::anyhow!("sender sign: {error}"))
 }
 
