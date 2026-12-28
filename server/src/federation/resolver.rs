@@ -4,13 +4,11 @@ use std::future::Future;
 use std::net::SocketAddr;
 #[cfg(any(test, feature = "test-support"))]
 use std::pin::Pin;
-#[cfg(any(test, feature = "test-support"))]
 use std::sync::Arc;
 use std::sync::LazyLock;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::OnceLock;
 use std::time::Duration;
-use tokio::sync::Mutex;
 use tracing::{debug, info};
 
 use super::errors::{FederationError, ResolutionFailureKind};
@@ -455,6 +453,89 @@ pub type DestinationResolverFn = Arc<
 pub type UserDidResolverFn =
     Arc<dyn Fn(&str) -> Option<Result<DsEndpoint, FederationError>> + Send + Sync>;
 
+const DEFAULT_PINNED_CLIENT_CACHE_MAX_CAPACITY: u64 = 256;
+const DEFAULT_PINNED_CLIENT_CACHE_TTL_SECS: u64 = 60;
+const DEFAULT_DESTINATION_CACHE_MAX_CAPACITY: u64 = 512;
+const DEFAULT_DESTINATION_CACHE_TTL_SECS: u64 = 60;
+
+fn pinned_client_cache_max_capacity() -> u64 {
+    std::env::var("FEDERATION_PINNED_CLIENT_CACHE_MAX_CAPACITY")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_PINNED_CLIENT_CACHE_MAX_CAPACITY)
+}
+
+fn pinned_client_cache_ttl() -> Duration {
+    let secs = std::env::var("FEDERATION_PINNED_CLIENT_CACHE_TTL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_PINNED_CLIENT_CACHE_TTL_SECS);
+    Duration::from_secs(secs)
+}
+
+fn destination_cache_max_capacity() -> u64 {
+    std::env::var("FEDERATION_DESTINATION_CACHE_MAX_CAPACITY")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_DESTINATION_CACHE_MAX_CAPACITY)
+}
+
+fn destination_cache_ttl(cache_ttl_secs: u64) -> Duration {
+    let env_secs = std::env::var("FEDERATION_DESTINATION_CACHE_TTL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_DESTINATION_CACHE_TTL_SECS);
+    let effective = if cache_ttl_secs > 0 {
+        env_secs.min(cache_ttl_secs)
+    } else {
+        env_secs
+    };
+    Duration::from_secs(effective.max(1))
+}
+
+fn clone_federation_error(err: &FederationError) -> FederationError {
+    match err {
+        FederationError::EndpointNotFound { did } => {
+            FederationError::EndpointNotFound { did: did.clone() }
+        }
+        FederationError::DsUnreachable { endpoint, reason } => FederationError::DsUnreachable {
+            endpoint: endpoint.clone(),
+            reason: reason.clone(),
+        },
+        FederationError::AuthFailed { reason } => FederationError::AuthFailed {
+            reason: reason.clone(),
+        },
+        FederationError::FederationDisabled { reason } => FederationError::FederationDisabled {
+            reason: reason.clone(),
+        },
+        FederationError::RemoteError { status, body } => FederationError::RemoteError {
+            status: *status,
+            body: body.clone(),
+        },
+        FederationError::ResolutionFailed { did, kind } => FederationError::ResolutionFailed {
+            did: did.clone(),
+            kind: kind.clone(),
+        },
+        FederationError::ConfigError { reason } => FederationError::ConfigError {
+            reason: reason.clone(),
+        },
+        FederationError::Storage(msg) => FederationError::Storage(msg.clone()),
+        FederationError::NotFound(msg) => FederationError::NotFound(msg.clone()),
+        FederationError::InvalidRequest(msg) => FederationError::InvalidRequest(msg.clone()),
+        FederationError::Invariant(msg) => FederationError::Invariant(msg.clone()),
+        FederationError::Forbidden(msg) => FederationError::Forbidden(msg.clone()),
+        FederationError::Unsupported(msg) => FederationError::Unsupported(msg.clone()),
+        other => FederationError::ResolutionFailed {
+            did: String::new(),
+            kind: ResolutionFailureKind::ConnectionFailed(other.to_string()),
+        },
+    }
+}
+
 /// Resolves a user's DID to their DS endpoint.
 #[derive(Clone)]
 pub struct DsResolver {
@@ -465,6 +546,9 @@ pub struct DsResolver {
     default_ds_did: Option<String>,
     default_ds_endpoint: Option<String>,
     cache_ttl_secs: i64,
+    destination_cache: moka::future::Cache<String, ValidatedRemoteDestination>,
+    #[cfg(any(test, feature = "test-support"))]
+    destination_cache_misses: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(any(test, feature = "test-support"))]
     destination_resolver: Option<DestinationResolverFn>,
     #[cfg(any(test, feature = "test-support"))]
@@ -497,6 +581,12 @@ impl DsResolver {
             None => (None, None),
         };
 
+        let destination_cache = moka::future::Cache::builder()
+            .eviction_policy(moka::policy::EvictionPolicy::lru())
+            .max_capacity(destination_cache_max_capacity())
+            .time_to_live(destination_cache_ttl(cache_ttl_secs))
+            .build();
+
         Self {
             pool,
             http,
@@ -505,11 +595,30 @@ impl DsResolver {
             default_ds_did: resolved_default_did,
             default_ds_endpoint: resolved_default_endpoint,
             cache_ttl_secs: cache_ttl_secs as i64,
+            destination_cache,
+            #[cfg(any(test, feature = "test-support"))]
+            destination_cache_misses: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(any(test, feature = "test-support"))]
             destination_resolver: None,
             #[cfg(any(test, feature = "test-support"))]
             user_did_resolver: None,
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_destination_cache_config(mut self, max_capacity: u64, ttl: Duration) -> Self {
+        self.destination_cache = moka::future::Cache::builder()
+            .eviction_policy(moka::policy::EvictionPolicy::lru())
+            .max_capacity(max_capacity)
+            .time_to_live(ttl)
+            .build();
+        self
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn destination_cache_miss_count(&self) -> u64 {
+        self.destination_cache_misses
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -872,6 +981,11 @@ impl DsResolver {
     }
 
     /// Resolve a DS DID to a validated remote destination with pinned socket addrs.
+    ///
+    /// Uses a bounded in-memory TTL cache with single-flight coalescing so
+    /// concurrent lookups for the same DS DID share one DID + DNS lookup, while
+    /// bypassing production caching when a test-support `destination_resolver`
+    /// hook is installed.
     pub async fn resolve_ds_destination(
         &self,
         ds_did: &str,
@@ -881,15 +995,47 @@ impl DsResolver {
             if let Some(fut) = hook(ds_did) {
                 return fut.await;
             }
-        }
-        let endpoint = self.resolve_ds_did(ds_did).await?;
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(hook) = &self.destination_resolver {
+            let endpoint = self.resolve_ds_did(ds_did).await?;
             if let Some(fut) = hook(&endpoint.endpoint) {
                 return fut.await;
             }
+            return validate_and_resolve_destination(&endpoint.endpoint, None).await;
         }
-        validate_and_resolve_destination(&endpoint.endpoint, None).await
+        let canonical = canonical_did(ds_did);
+        if canonical.is_empty() {
+            return Err(FederationError::ResolutionFailed {
+                did: ds_did.to_string(),
+                kind: ResolutionFailureKind::InvalidDid("Empty DS DID".to_string()),
+            });
+        }
+        let cache_key = canonical.to_string();
+        self.destination_cache
+            .try_get_with(cache_key, async {
+                #[cfg(any(test, feature = "test-support"))]
+                self.destination_cache_misses
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let endpoint = self.resolve_ds_did(canonical).await?;
+                validate_and_resolve_destination(&endpoint.endpoint, None).await
+            })
+            .await
+            .map_err(|arc_err| {
+                Arc::try_unwrap(arc_err).unwrap_or_else(|shared| clone_federation_error(&shared))
+            })
+    }
+
+    /// Evict a DS DID from the in-memory destination cache (and best-effort from
+    /// the persisted `ds_endpoints` table) so rotated endpoints recover quickly
+    /// after a connection failure.
+    pub async fn invalidate_ds_destination(&self, ds_did: &str) {
+        let canonical = canonical_did(ds_did);
+        if canonical.is_empty() {
+            return;
+        }
+        self.destination_cache.invalidate(canonical).await;
+        let _ = sqlx::query("DELETE FROM ds_endpoints WHERE did = $1")
+            .bind(canonical)
+            .execute(&self.pool)
+            .await;
     }
     /// Resolve a DS DID to a validated remote destination without writing to ds_endpoints cache.
     ///
@@ -1557,6 +1703,7 @@ impl DsResolver {
     /// Invalidate cache entry for a DID (actor DID or DS DID).
     pub async fn invalidate(&self, did: &str) -> Result<(), FederationError> {
         let canonical = canonical_did(did);
+        self.destination_cache.invalidate(canonical).await;
         sqlx::query("DELETE FROM did_ds_mappings WHERE actor_did = $1 OR ds_did = $1")
             .bind(&canonical)
             .execute(&self.pool)
@@ -2730,31 +2877,30 @@ pub(crate) async fn send_hardened_resolution_request(
             })?
         } else {
             static RESOLUTION_PINNED_POOL: LazyLock<
-                Mutex<BTreeMap<(String, Vec<SocketAddr>), reqwest::Client>>,
-            > = LazyLock::new(|| Mutex::new(BTreeMap::new()));
-            let pool_key = (destination.host.clone(), destination.addrs.clone());
-            let cached = RESOLUTION_PINNED_POOL.lock().await.get(&pool_key).cloned();
-            if let Some(cached) = cached {
-                cached
-            } else {
-                let built = reqwest::Client::builder()
-                    .user_agent("catbird-mls-ds/1.0")
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .resolve_to_addrs(&destination.host, &destination.addrs)
+                moka::future::Cache<(String, Vec<SocketAddr>), reqwest::Client>,
+            > = LazyLock::new(|| {
+                moka::future::Cache::builder()
+                    .eviction_policy(moka::policy::EvictionPolicy::lru())
+                    .max_capacity(pinned_client_cache_max_capacity())
+                    .time_to_live(pinned_client_cache_ttl())
                     .build()
-                    .map_err(|e| FederationError::ResolutionFailed {
-                        did: did.to_string(),
-                        kind: ResolutionFailureKind::InvalidConfiguration(format!(
-                            "{context}: client build failed: {e}"
-                        )),
-                    })?;
-                let mut guard = RESOLUTION_PINNED_POOL.lock().await;
-                if guard.len() < 256 {
-                    guard.insert(pool_key, built.clone());
-                }
-                built
-            }
+            });
+            let pool_key = (destination.host.clone(), destination.addrs.clone());
+            RESOLUTION_PINNED_POOL
+                .try_get_with(pool_key, async {
+                    reqwest::Client::builder()
+                        .user_agent("catbird-mls-ds/1.0")
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .resolve_to_addrs(&destination.host, &destination.addrs)
+                        .build()
+                        .map_err(|e| format!("{context}: client build failed: {e}"))
+                })
+                .await
+                .map_err(|msg| FederationError::ResolutionFailed {
+                    did: did.to_string(),
+                    kind: ResolutionFailureKind::InvalidConfiguration(msg.to_string()),
+                })?
         };
 
     send_resolution_request(client.get(destination.url.clone()), deadline, did, context).await
@@ -2772,8 +2918,101 @@ pub(crate) async fn resolve_and_pin_destination(
 
 type PinnedClientKey = (String, Vec<SocketAddr>, Duration, Duration);
 
-static PINNED_CLIENT_POOL: LazyLock<Mutex<BTreeMap<PinnedClientKey, reqwest::Client>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+pub(crate) struct PinnedClientCache {
+    cache: moka::future::Cache<PinnedClientKey, reqwest::Client>,
+    #[cfg(test)]
+    builds_by_host: dashmap::DashMap<String, u64>,
+    #[cfg(any(test, feature = "test-support"))]
+    build_count: std::sync::atomic::AtomicU64,
+}
+
+impl PinnedClientCache {
+    pub(crate) fn new(max_capacity: u64, ttl: Duration) -> Self {
+        Self {
+            cache: moka::future::Cache::builder()
+                .eviction_policy(moka::policy::EvictionPolicy::lru())
+                .max_capacity(max_capacity)
+                .time_to_live(ttl)
+                .build(),
+            #[cfg(any(test, feature = "test-support"))]
+            build_count: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            builds_by_host: dashmap::DashMap::new(),
+        }
+    }
+
+    pub(crate) async fn get_or_build(
+        &self,
+        host: &str,
+        addrs: &[SocketAddr],
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Result<reqwest::Client, FederationError> {
+        let key = (
+            host.to_string(),
+            addrs.to_vec(),
+            connect_timeout,
+            request_timeout,
+        );
+        let host_owned = host.to_string();
+        let addrs_owned = addrs.to_vec();
+        self.cache
+            .try_get_with(key, async move {
+                #[cfg(any(test, feature = "test-support"))]
+                self.build_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                #[cfg(test)]
+                {
+                    *self.builds_by_host.entry(host_owned.clone()).or_default() += 1;
+                }
+                build_pinned_client(&host_owned, &addrs_owned, connect_timeout, request_timeout)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|msg| FederationError::ResolutionFailed {
+                did: String::new(),
+                kind: ResolutionFailureKind::InvalidConfiguration(msg.to_string()),
+            })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn build_count(&self) -> u64 {
+        self.build_count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) async fn run_pending_tasks(&self) {
+        self.cache.run_pending_tasks().await;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn invalidate_all(&self) {
+        self.cache.invalidate_all();
+    }
+}
+
+static PINNED_CLIENT_POOL: LazyLock<PinnedClientCache> = LazyLock::new(|| {
+    PinnedClientCache::new(
+        pinned_client_cache_max_capacity(),
+        pinned_client_cache_ttl(),
+    )
+});
+
+// Concurrent tests use the shared pool. Count builds only for the unique
+// host assigned to each request fixture.
+#[cfg(test)]
+pub(crate) fn pinned_client_pool_build_count(host: &str) -> u64 {
+    PINNED_CLIENT_POOL
+        .builds_by_host
+        .get(host)
+        .map_or(0, |count| *count)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) async fn clear_pinned_client_pool_for_test() {
+    PINNED_CLIENT_POOL.invalidate_all();
+    PINNED_CLIENT_POOL.run_pending_tasks().await;
+}
 
 pub(crate) async fn get_or_build_pinned_client(
     host: &str,
@@ -2781,21 +3020,24 @@ pub(crate) async fn get_or_build_pinned_client(
     connect_timeout: Duration,
     request_timeout: Duration,
 ) -> Result<reqwest::Client, FederationError> {
-    let key = (
-        host.to_string(),
-        addrs.to_vec(),
-        connect_timeout,
-        request_timeout,
-    );
-    let mut pool = PINNED_CLIENT_POOL.lock().await;
-    if let Some(client) = pool.get(&key) {
-        return Ok(client.clone());
+    #[cfg(feature = "test-support")]
+    if let Some(transport) =
+        crate::chat_protocol::relationship_policy::installed_test_https_relationship_transport()
+    {
+        return Ok(transport.client);
     }
-    let client = build_pinned_client(host, addrs, connect_timeout, request_timeout)?;
-    if pool.len() < 256 {
-        pool.insert(key, client.clone());
+    #[cfg(feature = "test-support")]
+    if let Some(client) = crate::auth::test_fixture_http_client() {
+        return Ok(client);
     }
-    Ok(client)
+    #[cfg(any(test, feature = "test-support"))]
+    if std::env::var_os("REQUEST_FIXTURE_DID_CA_PEM").is_some() {
+        return build_pinned_client(host, addrs, connect_timeout, request_timeout);
+    }
+
+    PINNED_CLIENT_POOL
+        .get_or_build(host, addrs, connect_timeout, request_timeout)
+        .await
 }
 
 pub(crate) fn build_pinned_client(
@@ -5507,5 +5749,220 @@ mod tests {
             assert_eq!(auth_ds_ep.endpoint, peer_ds_endpoint);
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn test_pinned_client_cache_reuses_and_evicts_past_capacity() {
+        let addr_a: SocketAddr = "198.51.100.1:443".parse().unwrap();
+        let addr_b: SocketAddr = "198.51.100.2:443".parse().unwrap();
+        let addr_c: SocketAddr = "198.51.100.3:443".parse().unwrap();
+        let cache = PinnedClientCache::new(2, Duration::from_secs(60));
+
+        // Repeated calls for the same host/addrs reuse the cached client without rebuilding.
+        let _c1 = cache
+            .get_or_build(
+                "peer-a.example",
+                &[addr_a],
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        let _c2 = cache
+            .get_or_build(
+                "peer-a.example",
+                &[addr_a],
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cache.build_count(), 1);
+
+        // Fill capacity (2) and exceed it with peer-c; new peer must still be cached after eviction.
+        let _b1 = cache
+            .get_or_build(
+                "peer-b.example",
+                &[addr_b],
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cache.build_count(), 2);
+
+        let _c_new = cache
+            .get_or_build(
+                "peer-c.example",
+                &[addr_c],
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        cache.run_pending_tasks().await;
+        assert_eq!(cache.build_count(), 3);
+
+        // Calling peer-c again must hit the cache (proving eviction occurred rather than stopping caching).
+        let _c_hit = cache
+            .get_or_build(
+                "peer-c.example",
+                &[addr_c],
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cache.build_count(), 3);
+
+        // Short TTL cache expires and rebuilds cleanly.
+        let short_cache = PinnedClientCache::new(4, Duration::from_millis(50));
+        let _s1 = short_cache
+            .get_or_build(
+                "ttl-peer.example",
+                &[addr_a],
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(short_cache.build_count(), 1);
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        let _s2 = short_cache
+            .get_or_build(
+                "ttl-peer.example",
+                &[addr_a],
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(short_cache.build_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_ds_destination_cache_coalesces_refreshes_and_preserves_hook() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        static ENV_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+            LazyLock::new(|| tokio::sync::Mutex::new(()));
+        let _guard = ENV_LOCK.lock().await;
+        let prev_app_env = std::env::var("APP_ENV").ok();
+        let prev_http = std::env::var("FEDERATION_ALLOW_INSECURE_HTTP").ok();
+        std::env::set_var("APP_ENV", "test");
+        std::env::set_var("FEDERATION_ALLOW_INSECURE_HTTP", "true");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ds_did = format!("did:web:localhost:{}", addr.port());
+        let endpoint = format!("http://localhost:{}", addr.port());
+
+        let lazy_pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(20))
+            .connect_lazy("postgres://postgres@127.0.0.1:1/unused")
+            .unwrap();
+        let resolver = DsResolver::new(
+            lazy_pool.clone(),
+            reqwest::Client::new(),
+            "did:web:self.example".to_string(),
+            "https://self.example".to_string(),
+            Some((ds_did.clone(), endpoint.clone())),
+            300,
+        )
+        .with_destination_cache_config(16, Duration::from_millis(120));
+
+        // 1. Concurrent lookups for the same ds_did coalesce into one live resolution.
+        let results = futures::future::join_all((0..5).map(|_| {
+            let r = resolver.clone();
+            let d = ds_did.clone();
+            async move { r.resolve_ds_destination(&d).await }
+        }))
+        .await;
+        for res in &results {
+            let dest = res.as_ref().expect("coalesced resolution should succeed");
+            assert_eq!(dest.host, "localhost");
+            assert!(!dest.addrs.is_empty());
+        }
+        assert_eq!(
+            resolver.destination_cache_miss_count(),
+            1,
+            "5 concurrent lookups must coalesce into a single cache miss"
+        );
+
+        // Second sequential call hits the warm cache without a miss.
+        let _ = resolver.resolve_ds_destination(&ds_did).await.unwrap();
+        assert_eq!(resolver.destination_cache_miss_count(), 1);
+
+        // 2. Explicit invalidation forces immediate refresh.
+        resolver.invalidate_ds_destination(&ds_did).await;
+        let _ = resolver.resolve_ds_destination(&ds_did).await.unwrap();
+        assert_eq!(
+            resolver.destination_cache_miss_count(),
+            2,
+            "invalidation must trigger a fresh destination lookup"
+        );
+
+        // 3. TTL expiration triggers automatic refresh.
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        let _ = resolver.resolve_ds_destination(&ds_did).await.unwrap();
+        assert_eq!(
+            resolver.destination_cache_miss_count(),
+            3,
+            "expired destination cache entry must refresh automatically"
+        );
+
+        // 4. Test-support destination_resolver hook continues to bypass production caching.
+        let hook_hits = Arc::new(AtomicUsize::new(0));
+        let hook_hits_cb = Arc::clone(&hook_hits);
+        let hooked_dest = ValidatedRemoteDestination {
+            url: url::Url::parse(&endpoint).unwrap(),
+            host: "localhost".to_string(),
+            addrs: vec![addr],
+        };
+        let hooked_resolver = DsResolver::new(
+            lazy_pool,
+            reqwest::Client::new(),
+            "did:web:self.example".to_string(),
+            "https://self.example".to_string(),
+            None,
+            300,
+        )
+        .with_destination_resolver_hook(Arc::new(move |_| {
+            let counter = Arc::clone(&hook_hits_cb);
+            let dest = hooked_dest.clone();
+            Some(Box::pin(async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(dest)
+            }))
+        }));
+        let _ = hooked_resolver
+            .resolve_ds_destination(&ds_did)
+            .await
+            .unwrap();
+        let _ = hooked_resolver
+            .resolve_ds_destination(&ds_did)
+            .await
+            .unwrap();
+        assert_eq!(
+            hook_hits.load(Ordering::SeqCst),
+            2,
+            "destination_resolver hook must bypass production cache on every call"
+        );
+        assert_eq!(
+            hooked_resolver.destination_cache_miss_count(),
+            0,
+            "production cache must not be consulted when destination_resolver hook is active"
+        );
+
+        drop(listener);
+        match prev_app_env {
+            Some(v) => std::env::set_var("APP_ENV", v),
+            None => std::env::remove_var("APP_ENV"),
+        }
+        match prev_http {
+            Some(v) => std::env::set_var("FEDERATION_ALLOW_INSECURE_HTTP", v),
+            None => std::env::remove_var("FEDERATION_ALLOW_INSECURE_HTTP"),
+        }
     }
 }

@@ -177,7 +177,11 @@ pub async fn run_chat_expiry_sweeper(pool: DbPool, runtime: Arc<ChatRuntime>) {
         {
             Ok(outcome) => {
                 for expired in &outcome.expired {
-                    runtime.disconnect_device_ws(&expired.user_did, expired.device_id);
+                    runtime.disconnect_device_ws(
+                        &expired.user_did,
+                        expired.device_id,
+                        super::runtime::WsCloseReason::DeviceExpired,
+                    );
                 }
                 if !outcome.expired.is_empty() {
                     runtime.notify_events();

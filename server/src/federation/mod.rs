@@ -127,6 +127,26 @@ pub fn open_federation_for_test() {
     FederationMode::set_runtime_override(Some(FederationMode::Allowlist));
 }
 
+pub const DEFAULT_FANOUT_CONCURRENCY: usize = 8;
+const MAX_FANOUT_CONCURRENCY: usize = 64;
+
+fn parse_concurrency_env(var_name: &str) -> Option<usize> {
+    std::env::var(var_name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .map(|value| value.clamp(1, MAX_FANOUT_CONCURRENCY))
+}
+
+/// Bounded concurrency limit for parallel remote-peer fanout and inventory relays.
+pub(crate) fn fanout_concurrency() -> usize {
+    parse_concurrency_env("FEDERATION_FANOUT_CONCURRENCY").unwrap_or(DEFAULT_FANOUT_CONCURRENCY)
+}
+
+/// Bounded concurrency limit for parallel outbound queue stream-head dispatch.
+pub(crate) fn queue_concurrency() -> usize {
+    parse_concurrency_env("FEDERATION_QUEUE_CONCURRENCY").unwrap_or_else(fanout_concurrency)
+}
+
 pub const CAPABILITY_BASELINE: &str = "baseline";
 pub const CAPABILITY_RECONCILIATION_V1: &str = "reconciliation-v1";
 pub const CAPABILITY_CANONICAL_PREFIX_BOOTSTRAP_V1: &str = "canonical-prefix-bootstrap-v1";

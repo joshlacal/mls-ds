@@ -566,6 +566,16 @@ async fn a_relayed_policy_add_across_a_block_is_the_local_refusal() {
             .unwrap(),
         BlockingGraph,
     );
+    let prefetched =
+        crate::chat_protocol::repository::relationship::collect_conversation_pending_add_projection(
+            &pool,
+            fixture.conversation_id,
+            &fixture.sender_did,
+            std::slice::from_ref(&invitee),
+            &authority,
+        )
+        .await
+        .expect("lock-free pending add projection collection");
     let mut tx = pool.begin().await.unwrap();
     // As the sequencer HOME: its identity scopes the relayed sequencing.
     let refused = scope_sim_ds(
@@ -574,9 +584,10 @@ async fn a_relayed_policy_add_across_a_block_is_the_local_refusal() {
             &mut tx,
             SOURCE,
             fixture.conversation_id,
-            signed,
+            &signed,
             None,
             &authority,
+            Ok(prefetched),
             None,
         ),
     )

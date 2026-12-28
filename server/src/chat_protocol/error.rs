@@ -898,6 +898,7 @@ define_endpoint_contracts!(
         CutoverRequired,
         DeviceAlreadyActive,
         DeviceBindingMismatch,
+        DeviceLimitReached,
         DeviceNotFound,
         DeviceNotRegistered,
         DeviceRevoked,
