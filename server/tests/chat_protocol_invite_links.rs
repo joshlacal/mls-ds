@@ -3111,3 +3111,191 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
     std::env::remove_var("FEDERATION_MODE");
     std::env::remove_var("FEDERATION_GROUP_RELAY_HMAC_SECRET");
 }
+
+#[tokio::test]
+async fn closed_group_returns_closed_preview_and_conversation_closed_across_invite_endpoints() {
+    let db = fresh_fully_migrated_db("chat_invite_links_closed_").await;
+    let pool = db.connect(8).await;
+    http::ensure_fence(&pool).await;
+    let fixture = seed_clean_slate_application_fixture(&pool, false, DEFAULT_DS_DID, None)
+        .await
+        .expect("seed group fixture");
+    let cid = fixture.conversation_id;
+
+    let admin = Identity::from_fixture_party(
+        &fixture.sender_did,
+        fixture.sender_device_id,
+        &fixture.sender_key_id,
+        &fixture.sender_ed25519_seed,
+    )
+    .await;
+    sqlx::query("UPDATE chat.devices SET dpop_jkt = NULL WHERE user_did = $1")
+        .bind(&admin.device.did)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let router = http::router_for_authenticated_acceptance_with(pool.clone(), |rt| {
+        rt.with_sim_allow_all_relationships().unwrap()
+    })
+    .await;
+
+    let link = create_invite_link_ok(
+        &pool,
+        &router,
+        &admin,
+        cid,
+        DEFAULT_DS_DID,
+        "open",
+        Some(5),
+        None,
+        None,
+    )
+    .await;
+    let (_, pre_close_prior) = load_head_coord(&pool, cid).await;
+
+    let outsider = Identity::enroll(&pool, "did:plc:closedgroupoutsideraaa").await;
+    let kp = outsider.mint_key_package(Utc::now(), 24);
+
+    // Simulate a closed conversation whose invite link row is still present (before operational wipe):
+    // preview must return inactiveReason = "closed" while unknown UUIDs still return "unavailable".
+    sqlx::query("UPDATE chat.conversations SET lifecycle = 'closed' WHERE conversation_id = $1")
+        .bind(cid)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (st, closed_preview) = http::send(
+        router.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!(
+                "/xrpc/blue.catbird.chat.getInviteLinkPreview?inviteLinkId={}",
+                link.invite_link_id
+            ))
+            .extension(ConnectInfo(SocketAddr::from(([198, 51, 100, 31], 12345))))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "closed preview={closed_preview}");
+    assert_eq!(closed_preview["active"], false);
+    assert_eq!(closed_preview["inactiveReason"], "closed");
+    assert!(closed_preview.get("encryptedPreview").is_none());
+    assert!(closed_preview.get("conversationId").is_none());
+
+    let unknown_id = Uuid::new_v4();
+    let (st, unknown_preview) = http::send(
+        router.clone(),
+        Request::builder()
+            .method("GET")
+            .uri(format!(
+                "/xrpc/blue.catbird.chat.getInviteLinkPreview?inviteLinkId={unknown_id}"
+            ))
+            .extension(ConnectInfo(SocketAddr::from(([198, 51, 100, 32], 12345))))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "unknown preview={unknown_preview}");
+    assert_eq!(unknown_preview["active"], false);
+    assert_eq!(unknown_preview["inactiveReason"], "unavailable");
+
+    // All invite endpoints operating on the closed group must return ConversationClosed.
+    let (st, create_resp, _, _) = create_invite_link_via_http(
+        &pool,
+        &router,
+        &admin,
+        cid,
+        DEFAULT_DS_DID,
+        "open",
+        Some(5),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "create={create_resp}");
+    assert_eq!(create_resp["error"], "ConversationClosed");
+
+    let revoke_body = json!({
+        "$type": "blue.catbird.chat.defs#inviteLinkRevokeBody",
+        "signatureDomain": "CATBIRD-CHAT-INVITE-LINK-REVOKE\u{0000}",
+        "conversationId": cid.hyphenated().to_string(),
+        "transitionId": Uuid::new_v4().hyphenated().to_string(),
+        "idempotencyKey": Uuid::new_v4().hyphenated().to_string(),
+        "actorDid": admin.device.did,
+        "actorDeviceId": admin.device.device_id.hyphenated().to_string(),
+        "keyId": admin.key_id,
+        "authGeneration": admin.auth_generation,
+        "prior": pre_close_prior,
+        "next": next_state_version_coord(&pre_close_prior),
+        "inviteLinkId": link.invite_link_id.hyphenated().to_string(),
+        "signedAt": ts_ms(Utc::now()),
+    });
+    let signed_revoke = sign_mutation_json_for_test(&revoke_body, &admin.ed25519).unwrap();
+    let (st, revoke_resp) = http::send(
+        router.clone(),
+        http::unsigned_json_request(
+            &admin.device,
+            "blue.catbird.chat.revokeInviteLink",
+            serde_json::to_vec(&json!({ "signedRequest": signed_revoke })).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "revoke={revoke_resp}");
+    assert_eq!(revoke_resp["error"], "ConversationClosed");
+
+    let (st, list_links_resp) = http::send(
+        router.clone(),
+        http::unsigned_get_request(
+            &admin.device,
+            "blue.catbird.chat.listInviteLinks",
+            &format!(
+                "actorDeviceId={}&conversationId={}",
+                admin.device.device_id, cid
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "listInviteLinks={list_links_resp}"
+    );
+    assert_eq!(list_links_resp["error"], "ConversationClosed");
+
+    let (st, redeem_resp) = redeem_invite_link_via_http(
+        &router,
+        &outsider,
+        cid,
+        link.invite_link_id,
+        &link.invite_secret,
+        DEFAULT_DS_DID,
+        &kp,
+        true,
+        false,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "redeem={redeem_resp}");
+    assert_eq!(redeem_resp["error"], "ConversationClosed");
+
+    let (st, list_requests_resp) = http::send(
+        router.clone(),
+        http::unsigned_get_request(
+            &admin.device,
+            "blue.catbird.chat.listJoinRequests",
+            &format!(
+                "actorDeviceId={}&conversationId={}",
+                admin.device.device_id, cid
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "listJoinRequests={list_requests_resp}"
+    );
+    assert_eq!(list_requests_resp["error"], "ConversationClosed");
+}

@@ -299,7 +299,13 @@ async fn proxy_remote_invite_preview(
     };
     enforce_direct_call_peer_policy(pool, sequencer_did)
         .await
-        .map_err(|_| {
+        .map_err(|error| {
+            tracing::warn!(
+                endpoint = ENDPOINT.nsid(),
+                sequencer_did = %crate::crypto::redact_for_log(sequencer_did),
+                ?error,
+                "invite preview proxy denied by federation peer policy"
+            );
             ChatFailure::protocol(ENDPOINT, ChatProtocolErrorCode::FederationRelayUnavailable)
         })?;
     let destination = resolver
@@ -323,13 +329,59 @@ async fn proxy_remote_invite_preview(
     .map_err(|_| {
         ChatFailure::protocol(ENDPOINT, ChatProtocolErrorCode::FederationRelayUnavailable)
     })?;
+    fetch_remote_invite_preview(&client, &url).await
+}
+
+fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> std::num::NonZeroU64 {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .and_then(std::num::NonZeroU64::new)
+        .unwrap_or(std::num::NonZeroU64::MIN)
+}
+
+async fn fetch_remote_invite_preview(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Vec<u8>, ChatFailure> {
+    const ENDPOINT: ChatEndpoint = ChatEndpoint::GetInviteLinkPreview;
     let deadline = tokio::time::Instant::now() + PREVIEW_PROXY_TIMEOUT;
-    let resp = crate::sim_hooks::send_reqwest(client.get(&url))
+    let resp = crate::sim_hooks::send_reqwest(client.get(url))
         .await
         .map_err(|_| {
             ChatFailure::protocol(ENDPOINT, ChatProtocolErrorCode::FederationRelayUnavailable)
         })?;
-    if !resp.status().is_success() {
+    let status = resp.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry_after = parse_retry_after_secs(resp.headers());
+        return Err(ChatFailure::rate_limited(ENDPOINT, retry_after));
+    }
+    if status == reqwest::StatusCode::BAD_REQUEST {
+        if let Ok(bytes) = collect_bounded(
+            resp,
+            ResponseBodyBudget::new(PREVIEW_PROXY_MAX_BYTES, deadline),
+        )
+        .await
+        {
+            if serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|val| val.get("error").and_then(Value::as_str).map(str::to_owned))
+                .as_deref()
+                == Some(ChatProtocolErrorCode::InvalidRequest.as_str())
+            {
+                return Err(ChatFailure::protocol(
+                    ENDPOINT,
+                    ChatProtocolErrorCode::InvalidRequest,
+                ));
+            }
+        }
+        return Err(ChatFailure::protocol(
+            ENDPOINT,
+            ChatProtocolErrorCode::FederationRelayUnavailable,
+        ));
+    }
+    if !status.is_success() {
         return Err(ChatFailure::protocol(
             ENDPOINT,
             ChatProtocolErrorCode::FederationRelayUnavailable,
@@ -1495,6 +1547,7 @@ fn invite_link_failure(endpoint: ChatEndpoint, error: InviteLinkRepositoryError)
     use InviteLinkRepositoryError as E;
 
     match error {
+        E::ConversationClosed => ChatFailure::protocol(endpoint, C::ConversationClosed),
         E::ConversationNotFound => ChatFailure::protocol(endpoint, C::ConversationNotFound),
         E::NotMember => ChatFailure::protocol(endpoint, C::NotMember),
         E::AdminRequired => ChatFailure::protocol(endpoint, C::AdminRequired),
@@ -1754,5 +1807,166 @@ mod tests {
         let reject = decode_canonical_signed_mutation(&reject_bytes).unwrap();
         assert_eq!(reject.kind(), SignedMutationKind::JoinRequestReject);
         assert_eq!(reject.join_request_id().unwrap().as_str(), target_jr_id);
+    }
+
+    #[test]
+    fn invite_link_failure_maps_conversation_closed_for_all_invite_endpoints() {
+        use super::*;
+
+        for endpoint in [
+            ChatEndpoint::CreateInviteLink,
+            ChatEndpoint::RevokeInviteLink,
+            ChatEndpoint::ListInviteLinks,
+            ChatEndpoint::RedeemInviteLink,
+            ChatEndpoint::ResolveJoinRequest,
+            ChatEndpoint::ListJoinRequests,
+        ] {
+            let failure =
+                invite_link_failure(endpoint, InviteLinkRepositoryError::ConversationClosed);
+            assert_eq!(
+                failure.code(),
+                Some(ChatProtocolErrorCode::ConversationClosed),
+                "{} should declare ConversationClosed",
+                endpoint.nsid()
+            );
+            let response = failure.into_response();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_remote_invite_preview_preserves_rate_limited_invalid_request_and_relay_unavailable(
+    ) {
+        use super::*;
+        use axum::{http::header::RETRY_AFTER, routing::get, Router};
+
+        let app = Router::new()
+            .route(
+                "/rate-limited",
+                get(|| async {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(RETRY_AFTER, "47")],
+                        axum::Json(json!({ "error": "RateLimited", "message": "RateLimited" })),
+                    )
+                }),
+            )
+            .route(
+                "/rate-limited-no-header",
+                get(|| async {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        axum::Json(json!({ "error": "RateLimited", "message": "RateLimited" })),
+                    )
+                }),
+            )
+            .route(
+                "/invalid-request",
+                get(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(
+                            json!({ "error": "InvalidRequest", "message": "InvalidRequest" }),
+                        ),
+                    )
+                }),
+            )
+            .route(
+                "/other-400",
+                get(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(json!({ "error": "SomethingElse" })),
+                    )
+                }),
+            )
+            .route(
+                "/upstream-503",
+                get(|| async {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(json!({ "error": "ServiceUnavailable" })),
+                    )
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+
+        // Upstream 429 with valid Retry-After -> RateLimited with preserved Retry-After.
+        let err = fetch_remote_invite_preview(&client, &format!("http://{addr}/rate-limited"))
+            .await
+            .expect_err("429 must fail with RateLimited");
+        assert_eq!(err.code(), Some(ChatProtocolErrorCode::RateLimited));
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("47")
+        );
+
+        // Upstream 429 without Retry-After -> RateLimited with 1s fallback.
+        let err =
+            fetch_remote_invite_preview(&client, &format!("http://{addr}/rate-limited-no-header"))
+                .await
+                .expect_err("429 without header must fail with RateLimited");
+        assert_eq!(err.code(), Some(ChatProtocolErrorCode::RateLimited));
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+
+        // Upstream 400 InvalidRequest -> InvalidRequest.
+        let err = fetch_remote_invite_preview(&client, &format!("http://{addr}/invalid-request"))
+            .await
+            .expect_err("400 InvalidRequest must preserve InvalidRequest");
+        assert_eq!(err.code(), Some(ChatProtocolErrorCode::InvalidRequest));
+        assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+
+        // Upstream 400 with unknown error code -> FederationRelayUnavailable.
+        let err = fetch_remote_invite_preview(&client, &format!("http://{addr}/other-400"))
+            .await
+            .expect_err("non-InvalidRequest 400 must map to FederationRelayUnavailable");
+        assert_eq!(
+            err.code(),
+            Some(ChatProtocolErrorCode::FederationRelayUnavailable)
+        );
+
+        // Upstream 5xx -> FederationRelayUnavailable.
+        let err = fetch_remote_invite_preview(&client, &format!("http://{addr}/upstream-503"))
+            .await
+            .expect_err("5xx must map to FederationRelayUnavailable");
+        assert_eq!(
+            err.code(),
+            Some(ChatProtocolErrorCode::FederationRelayUnavailable)
+        );
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        server.abort();
+
+        // Unreachable peer -> FederationRelayUnavailable.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let err = fetch_remote_invite_preview(&client, &format!("http://{closed_addr}/preview"))
+            .await
+            .expect_err("unreachable peer must map to FederationRelayUnavailable");
+        assert_eq!(
+            err.code(),
+            Some(ChatProtocolErrorCode::FederationRelayUnavailable)
+        );
     }
 }

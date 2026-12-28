@@ -58,6 +58,7 @@ define_error_codes!(
     CancellationConflict,
     CommitterSelfRemovalForbidden,
     ConversationAlreadyExists,
+    ConversationClosed,
     ConversationCloseNotAllowed,
     ConversationLeafLimitReached,
     ConversationNotAccepted,
@@ -1032,6 +1033,7 @@ define_endpoint_contracts!(
     ]),
     CreateInviteLink => ("blue.catbird.chat.createInviteLink", [
         AdminRequired,
+        ConversationClosed,
         ConversationNotFound,
         CoordinateOverflow,
         CutoverRequired,
@@ -1058,6 +1060,7 @@ define_endpoint_contracts!(
     ]),
     RevokeInviteLink => ("blue.catbird.chat.revokeInviteLink", [
         AdminRequired,
+        ConversationClosed,
         ConversationNotFound,
         CoordinateOverflow,
         CutoverRequired,
@@ -1088,6 +1091,7 @@ define_endpoint_contracts!(
     ]),
     ListInviteLinks => ("blue.catbird.chat.listInviteLinks", [
         AdminRequired,
+        ConversationClosed,
         ConversationNotFound,
         CutoverRequired,
         DeviceNotRegistered,
@@ -1107,6 +1111,7 @@ define_endpoint_contracts!(
     ]),
     RedeemInviteLink => ("blue.catbird.chat.redeemInviteLink", [
         BlockedRelationship,
+        ConversationClosed,
         ConversationNotFound,
         CoordinateOverflow,
         CutoverRequired,
@@ -1141,6 +1146,7 @@ define_endpoint_contracts!(
     ResolveJoinRequest => ("blue.catbird.chat.resolveJoinRequest", [
         AdminRequired,
         BlockedRelationship,
+        ConversationClosed,
         ConversationNotFound,
         CoordinateOverflow,
         CutoverRequired,
@@ -1192,6 +1198,7 @@ define_endpoint_contracts!(
     ]),
     ListJoinRequests => ("blue.catbird.chat.listJoinRequests", [
         AdminRequired,
+        ConversationClosed,
         ConversationNotFound,
         CutoverRequired,
         DeviceNotRegistered,
