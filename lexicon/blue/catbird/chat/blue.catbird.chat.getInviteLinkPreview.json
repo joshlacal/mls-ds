@@ -1,7 +1,7 @@
 {
   "lexicon": 1,
   "id": "blue.catbird.chat.getInviteLinkPreview",
-  "description": "Public unauthenticated preview query (strict IP rate-limited, CORS *) returning opaque AES-256-GCM encrypted group preview bytes for an active invite link. Exposes zero DIDs, zero conversationId, and zero plaintext metadata. Inactive, unknown, and terminally closed links return active=false with no preview bytes. Deliberate privacy tradeoff: callers holding an existing inviteLinkId can distinguish a closed group (inactiveReason=closed) from an unknown ID, while unknown inviteLinkIds still return inactiveReason=unavailable.",
+  "description": "Public unauthenticated preview query (strict IP rate-limited, CORS *) returning opaque AES-256-GCM encrypted group preview bytes for an active invite link. Exposes zero DIDs, zero conversationId, and zero plaintext metadata. Inactive, unknown, and terminally closed links return active=false with no preview bytes (unknown and closed both return unavailable to prevent existence oracles).",
   "defs": {
     "main": {
       "type": "query",

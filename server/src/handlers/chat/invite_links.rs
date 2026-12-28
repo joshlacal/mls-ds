@@ -1547,7 +1547,6 @@ fn invite_link_failure(endpoint: ChatEndpoint, error: InviteLinkRepositoryError)
     use InviteLinkRepositoryError as E;
 
     match error {
-        E::ConversationClosed => ChatFailure::protocol(endpoint, C::ConversationClosed),
         E::ConversationNotFound => ChatFailure::protocol(endpoint, C::ConversationNotFound),
         E::NotMember => ChatFailure::protocol(endpoint, C::NotMember),
         E::AdminRequired => ChatFailure::protocol(endpoint, C::AdminRequired),
@@ -1807,31 +1806,6 @@ mod tests {
         let reject = decode_canonical_signed_mutation(&reject_bytes).unwrap();
         assert_eq!(reject.kind(), SignedMutationKind::JoinRequestReject);
         assert_eq!(reject.join_request_id().unwrap().as_str(), target_jr_id);
-    }
-
-    #[test]
-    fn invite_link_failure_maps_conversation_closed_for_all_invite_endpoints() {
-        use super::*;
-
-        for endpoint in [
-            ChatEndpoint::CreateInviteLink,
-            ChatEndpoint::RevokeInviteLink,
-            ChatEndpoint::ListInviteLinks,
-            ChatEndpoint::RedeemInviteLink,
-            ChatEndpoint::ResolveJoinRequest,
-            ChatEndpoint::ListJoinRequests,
-        ] {
-            let failure =
-                invite_link_failure(endpoint, InviteLinkRepositoryError::ConversationClosed);
-            assert_eq!(
-                failure.code(),
-                Some(ChatProtocolErrorCode::ConversationClosed),
-                "{} should declare ConversationClosed",
-                endpoint.nsid()
-            );
-            let response = failure.into_response();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        }
     }
 
     #[tokio::test]

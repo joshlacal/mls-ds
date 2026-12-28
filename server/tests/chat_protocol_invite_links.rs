@@ -3113,7 +3113,8 @@ async fn d1_cross_home_s2s_relay_end_to_end() {
 }
 
 #[tokio::test]
-async fn closed_group_returns_closed_preview_and_conversation_closed_across_invite_endpoints() {
+async fn closed_group_returns_unavailable_preview_and_conversation_not_found_across_invite_endpoints(
+) {
     let (_db, pool, router, _runtime, fixture, admin, _member) =
         seed_group_env("chat_invite_links_").await;
     let cid = fixture.conversation_id;
@@ -3136,8 +3137,8 @@ async fn closed_group_returns_closed_preview_and_conversation_closed_across_invi
     let kp = outsider.mint_key_package(Utc::now(), 24);
 
     // Simulate a closed (`superseded`) conversation whose invite link row is still present
-    // (before operational wipe): preview must return inactiveReason = "closed" while unknown
-    // UUIDs still return "unavailable".
+    // (before operational wipe): closed and unknown previews must both return
+    // inactiveReason = "unavailable" with zero metadata disclosure.
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("SET LOCAL session_replication_role = replica")
         .execute(&mut *tx)
@@ -3175,7 +3176,7 @@ async fn closed_group_returns_closed_preview_and_conversation_closed_across_invi
     .await;
     assert_eq!(st, StatusCode::OK, "closed preview={closed_preview}");
     assert_eq!(closed_preview["active"], false);
-    assert_eq!(closed_preview["inactiveReason"], "closed");
+    assert_eq!(closed_preview["inactiveReason"], "unavailable");
     assert!(closed_preview.get("encryptedPreview").is_none());
     assert!(closed_preview.get("conversationId").is_none());
 
@@ -3195,8 +3196,16 @@ async fn closed_group_returns_closed_preview_and_conversation_closed_across_invi
     assert_eq!(st, StatusCode::OK, "unknown preview={unknown_preview}");
     assert_eq!(unknown_preview["active"], false);
     assert_eq!(unknown_preview["inactiveReason"], "unavailable");
+    assert!(unknown_preview.get("encryptedPreview").is_none());
+    assert!(unknown_preview.get("conversationId").is_none());
+    assert_eq!(closed_preview["active"], unknown_preview["active"]);
+    assert_eq!(
+        closed_preview["inactiveReason"],
+        unknown_preview["inactiveReason"]
+    );
 
-    // All invite endpoints operating on the closed group must return ConversationClosed.
+    // All six authenticated invite/join endpoints operating on the closed group must follow the
+    // existing ConversationNotFound contract.
     let (st, create_resp, _, _) = create_invite_link_via_http(
         &pool,
         &router,
@@ -3211,7 +3220,7 @@ async fn closed_group_returns_closed_preview_and_conversation_closed_across_invi
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "create={create_resp}");
-    assert_eq!(create_resp["error"], "ConversationClosed");
+    assert_eq!(create_resp["error"], "ConversationNotFound");
 
     let revoke_body = json!({
         "$type": "blue.catbird.chat.defs#inviteLinkRevokeBody",
@@ -3239,7 +3248,7 @@ async fn closed_group_returns_closed_preview_and_conversation_closed_across_invi
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "revoke={revoke_resp}");
-    assert_eq!(revoke_resp["error"], "ConversationClosed");
+    assert_eq!(revoke_resp["error"], "ConversationNotFound");
 
     let (st, list_links_resp) = http::send(
         router.clone(),
@@ -3258,7 +3267,7 @@ async fn closed_group_returns_closed_preview_and_conversation_closed_across_invi
         StatusCode::BAD_REQUEST,
         "listInviteLinks={list_links_resp}"
     );
-    assert_eq!(list_links_resp["error"], "ConversationClosed");
+    assert_eq!(list_links_resp["error"], "ConversationNotFound");
 
     let (st, redeem_resp) = redeem_invite_link_via_http(
         &router,
@@ -3273,7 +3282,39 @@ async fn closed_group_returns_closed_preview_and_conversation_closed_across_invi
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "redeem={redeem_resp}");
-    assert_eq!(redeem_resp["error"], "ConversationClosed");
+    assert_eq!(redeem_resp["error"], "ConversationNotFound");
+
+    let reject_body = json!({
+        "$type": "blue.catbird.chat.defs#joinRequestRejectBody",
+        "signatureDomain": "CATBIRD-CHAT-JOIN-REQUEST-REJECT\u{0000}",
+        "conversationId": cid.hyphenated().to_string(),
+        "joinRequestId": Uuid::new_v4().hyphenated().to_string(),
+        "decision": "reject",
+        "transitionId": Uuid::new_v4().hyphenated().to_string(),
+        "idempotencyKey": Uuid::new_v4().hyphenated().to_string(),
+        "actorDid": admin.device.did,
+        "actorDeviceId": admin.device.device_id.hyphenated().to_string(),
+        "keyId": admin.key_id,
+        "authGeneration": admin.auth_generation,
+        "signedAt": ts_ms(Utc::now()),
+    });
+    let mut signed_reject = sign_mutation_json_for_test(&reject_body, &admin.ed25519).unwrap();
+    signed_reject["$type"] = json!("blue.catbird.chat.defs#signedJoinRequestReject");
+    let (st, resolve_resp) = http::send(
+        router.clone(),
+        http::unsigned_json_request(
+            &admin.device,
+            "blue.catbird.chat.resolveJoinRequest",
+            serde_json::to_vec(&json!({ "signedRequest": signed_reject })).unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "resolveJoinRequest={resolve_resp}"
+    );
+    assert_eq!(resolve_resp["error"], "ConversationNotFound");
 
     let (st, list_requests_resp) = http::send(
         router.clone(),
@@ -3292,5 +3333,5 @@ async fn closed_group_returns_closed_preview_and_conversation_closed_across_invi
         StatusCode::BAD_REQUEST,
         "listJoinRequests={list_requests_resp}"
     );
-    assert_eq!(list_requests_resp["error"], "ConversationClosed");
+    assert_eq!(list_requests_resp["error"], "ConversationNotFound");
 }

@@ -70,9 +70,6 @@
           "name": "BlockedRelationship"
         },
         {
-          "name": "ConversationClosed"
-        },
-        {
           "name": "ConversationNotFound"
         },
         {

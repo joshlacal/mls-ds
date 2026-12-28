@@ -9071,10 +9071,9 @@
         "revoked",
         "expired",
         "exhausted",
-        "closed",
         "unavailable"
       ],
-      "description": "Public inactive reason returned by getInviteLinkPreview. Deliberate privacy tradeoff: callers holding an existing inviteLinkId can distinguish a closed conversation (closed) from an unknown inviteLinkId, while unknown inviteLinkIds still return unavailable without exposing conversation IDs, DIDs, or plaintext metadata."
+      "description": "Public inactive reason returned by getInviteLinkPreview. Unknown inviteLinkIds and terminally closed conversations both map to unavailable to prevent existence oracles."
     },
     "joinRequestDecision": {
       "type": "string",

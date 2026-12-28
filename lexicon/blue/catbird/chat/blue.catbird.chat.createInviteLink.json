@@ -57,9 +57,6 @@
           "name": "AdminRequired"
         },
         {
-          "name": "ConversationClosed"
-        },
-        {
           "name": "ConversationNotFound"
         },
         {

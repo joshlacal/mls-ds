@@ -71,7 +71,6 @@ const RESOLVED_OWN_JOIN_REQUEST_RETENTION_DAYS: i64 = 7;
 
 #[derive(Debug)]
 pub(crate) enum InviteLinkRepositoryError {
-    ConversationClosed,
     ConversationNotFound,
     NotMember,
     AdminRequired,
@@ -486,7 +485,7 @@ async fn lock_active_group_head(
     .await?;
     let head = head.ok_or(InviteLinkRepositoryError::ConversationNotFound)?;
     if head.lifecycle != "active" {
-        return Err(InviteLinkRepositoryError::ConversationClosed);
+        return Err(InviteLinkRepositoryError::ConversationNotFound);
     }
     if head.kind != "group" {
         return Err(InviteLinkRepositoryError::DirectParticipantMutationForbidden);
@@ -2600,7 +2599,7 @@ pub(crate) async fn query_invite_link_preview(
         Some(row) if row.conversation_lifecycle != "active" => json!({
             "inviteLinkId": id_str,
             "active": false,
-            "inactiveReason": "closed",
+            "inactiveReason": "unavailable",
         }),
         Some(row) if row.status == "active" => {
             if row.expires_at.is_some_and(|exp| exp <= now) {
@@ -2663,7 +2662,6 @@ pub(crate) async fn query_invite_link_preview(
                 "revoked" => "revoked",
                 "expired" => "expired",
                 "exhausted" => "exhausted",
-                "closed" => "closed",
                 _ => "unavailable",
             };
             json!({
@@ -2698,7 +2696,7 @@ pub(crate) async fn query_list_invite_links(
         return Err(InviteLinkRepositoryError::ConversationNotFound);
     };
     if lifecycle != "active" {
-        return Err(InviteLinkRepositoryError::ConversationClosed);
+        return Err(InviteLinkRepositoryError::ConversationNotFound);
     }
     if kind != "group" {
         return Err(InviteLinkRepositoryError::DirectParticipantMutationForbidden);
@@ -4633,7 +4631,7 @@ pub(crate) async fn query_list_join_requests(
         return Err(InviteLinkRepositoryError::ConversationNotFound);
     };
     if lifecycle != "active" {
-        return Err(InviteLinkRepositoryError::ConversationClosed);
+        return Err(InviteLinkRepositoryError::ConversationNotFound);
     }
     if kind != "group" {
         return Err(InviteLinkRepositoryError::DirectParticipantMutationForbidden);
