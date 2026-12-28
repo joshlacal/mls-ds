@@ -22,7 +22,7 @@ Production startup requires `SERVICE_DID` and `REDIS_ENCRYPTION_KEY` even though
 2. **Identity.** Publish the service’s `did:web` or `did:plc` document with the `#atproto_mls` service of type `AtprotoMLSDeliveryService`, the `#atproto` service-auth key and the receipt verification method.
 3. **Chat or federation.** Configure `SIGNING_KEY_PEM` for the P-256 service key and a separate P-256 receipt key. Set `RECEIPT_ISSUANCE_MODE=issue`, `RECEIPT_SIGNING_KEY_PEM`, `RECEIPT_VERIFICATION_METHOD` (initially `{SERVICE_DID}#mls-receipt-1`) and `RECEIPT_DID_DOCUMENT_JSON` to match the published document.
 4. **Chat cutover.** With `CHAT_CUTOVER_ENABLED=1`, supply `CHAT_CURSOR_KEY_ID` and `CHAT_CURSOR_SEALING_SECRET` (32 bytes each, encoded as canonical base64url), plus the WebSocket URL in `CHAT_SUBSCRIPTION_ENDPOINT`.
-5. **Reverse proxy.** Set `TRUSTED_PROXY_CIDRS` to the ingress proxy addresses so [per-IP limits](server/RATE_LIMITING.md) distinguish clients. For a loopback proxy, use `127.0.0.0/8,::1/128`.
+5. **Reverse proxy.** Set `TRUSTED_PROXY_CIDRS` to the ingress proxy addresses so [per-IP limits](server/RATE_LIMITING.md) distinguish clients. For a loopback Caddy proxy, use `127.0.0.0/8,::1/128`; `mls-ds` defaults to reading only the rightmost untrusted `X-Forwarded-For` hop (`TRUSTED_PROXY_CLIENT_IP_HEADER=x-forwarded-for`) and ignores `CF-Connecting-IP` and `X-Real-IP` unless explicitly opted in (`cf-connecting-ip` or `x-real-ip`). As defense-in-depth in Caddy's `reverse_proxy` block, strip client-supplied single-value proxy headers (`header_up -CF-Connecting-IP` and `header_up -X-Real-IP`).
 
 ## CI Image & Service Verification
 

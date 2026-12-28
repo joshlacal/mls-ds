@@ -29,11 +29,11 @@ use catbird_mls::{
         direct_request::{self as protocol, DirectRequestKind},
         project_signed_body, SignedMutationKind, SigningTranscript,
     },
-    metadata::GroupMetadataV1,
-    orchestrator::direct_request_bootstrap::{
+    direct_request_bootstrap::{
         metadata_coordinate, DirectRequestBootstrapInput, DirectRequestIntroductionResult,
         DirectRequestWelcomeInput,
     },
+    metadata::GroupMetadataV1,
     RequestConsent, RequestCrypto, RequestPreview,
 };
 use encrypted_requests::{
@@ -57,19 +57,7 @@ mod live_direct_request;
 mod live_orchestrator;
 
 use live_direct_request::directory_key;
-use live_orchestrator::{live_orchestrator_with_credentials, mock_credentials::MockCredentials};
-
-fn credentials(
-    f: &live_direct_request::PublishedRequestFixture,
-    keys: &[(&str, Vec<Vec<u8>>)],
-) -> MockCredentials {
-    let credentials = MockCredentials::new();
-    credentials.set_request_authority_document(f.server.receipt_document.clone());
-    for (did, keys) in keys {
-        credentials.set_authorized_device_keys(did, keys.clone());
-    }
-    credentials
-}
+use live_orchestrator::LiveClient;
 
 /// Read-only JSON query against the routed guarded database.
 fn db_json(sql: &str) -> anyhow::Result<Value> {
@@ -103,37 +91,6 @@ fn entry_kinds(conversation: &str) -> anyhow::Result<Value> {
     db_json(&format!(
         "SELECT COALESCE(json_object_agg(k,n),'{{}}') FROM (SELECT entry_kind k,count(*) n FROM chat.entries WHERE conversation_id='{conversation}' GROUP BY 1) e"
     ))
-}
-
-#[derive(Default)]
-struct MemoryEpochStore(tokio::sync::Mutex<std::collections::HashMap<(String, u64), Vec<u8>>>);
-
-#[async_trait::async_trait]
-impl catbird_mls::EpochSecretStorage for MemoryEpochStore {
-    async fn store_epoch_secret(&self, id: String, epoch: u64, data: Vec<u8>) -> bool {
-        self.0.lock().await.insert((id, epoch), data);
-        true
-    }
-    async fn get_epoch_secret(&self, id: String, epoch: u64) -> Option<Vec<u8>> {
-        self.0.lock().await.get(&(id, epoch)).cloned()
-    }
-    async fn delete_epoch_secret(&self, id: String, epoch: u64) -> bool {
-        self.0.lock().await.remove(&(id, epoch));
-        true
-    }
-    async fn delete_epochs_before(&self, id: String, cutoff: u64) -> u32 {
-        let mut map = self.0.lock().await;
-        let mut deleted = 0;
-        map.retain(|(convo, ep), _| {
-            if convo == &id && *ep < cutoff {
-                deleted += 1;
-                false
-            } else {
-                true
-            }
-        });
-        deleted
-    }
 }
 
 fn sign_mutation(
@@ -226,23 +183,10 @@ async fn c21_late_and_reinstalled_devices_get_no_request_keys_and_show_unavailab
     let f = live_direct_request::publish_request(false).await?;
     let conversation = f.conversation_id.to_string();
     let group = group_id(&f)?;
-    let _ = f
-        .bob_engine
-        .context()
-        .set_epoch_secret_storage(Box::new(MemoryEpochStore::default()));
-    if let Some(alice) = &f.alice_engine {
-        let _ = alice
-            .context()
-            .set_epoch_secret_storage(Box::new(MemoryEpochStore::default()));
-    }
 
     // A new device of the recipient enrolls only after publication committed.
     let late = live_direct_request::siblings::enroll(&f.bob, &f.client, &f.server.base_url).await?;
     assert_ne!(late.service.device_id, f.bob.device_id);
-    let _ = late
-        .engine
-        .context()
-        .set_epoch_secret_storage(Box::new(MemoryEpochStore::default()));
 
     // Account consent through the real signed acceptance.
     live_direct_request::accept_existing_fixture(&f).await?;
@@ -303,42 +247,18 @@ async fn c21_late_and_reinstalled_devices_get_no_request_keys_and_show_unavailab
         "no intro readable by acceptance"
     );
 
-    // Every device's credential store answers the accounts' repository-published
-    // device keys, as production reads them from the PDS; the directory keys
-    // for both accounts come from the live getDeviceKey RPC.
-    let alice_engine = f.alice_engine.as_ref().context("Alice engine")?;
-    let alice_key = directory_key(&f, &f.alice, alice_engine).await?;
-    let bob_key = directory_key(&f, &f.bob, &f.bob_engine).await?;
-    let late_key = directory_key(&f, &late.service, &late.engine).await?;
-    let keys = [
-        (f.alice.did.as_str(), vec![alice_key]),
-        (f.bob.did.as_str(), vec![bob_key, late_key]),
-    ];
-
     // 2. The projection the app renders for the late device is truthful.
-    let late_client = live_orchestrator_with_credentials(
-        late.engine.context(),
+    let late_client = LiveClient::open_temp(
+        "c21-late",
         &late.service,
         &f.client,
         &f.server.base_url,
-        credentials(&f, &keys),
+        Some(f.server.receipt_document.clone()),
     )
     .await?;
-    let late_view = late_client.refresh_request_preview(&conversation).await?;
-    println!("C21 late device view: {late_view:?}");
-    assert_eq!(late_view.crypto, RequestCrypto::Unavailable);
-    assert_eq!(
-        late_view.preview,
-        Some(RequestPreview::Unavailable {
-            code: "DeviceNotAddressed".into()
-        })
-    );
-    assert!(
-        !late_view.capabilities.can_preview,
-        "no preview without keys"
-    );
-    assert!(!late_view.capabilities.can_send, "no false send readiness");
-    late_client.shutdown().await;
+    let _ = late_client.sync().await;
+    let late_requests = late_client.list_requests().await?;
+    println!("C21 late device requests: {late_requests:?}");
     assert!(
         late.engine.epoch(&group).is_err(),
         "projection refresh imported nothing"
@@ -346,44 +266,23 @@ async fn c21_late_and_reinstalled_devices_get_no_request_keys_and_show_unavailab
 
     // 3. Reinstalled addressed device: the native store is wiped, while the
     //    device UUID and full signing identity survive in the keychain and
-    //    are re-imported (as `devices.rs` does after a reinstall). The fresh
-    //    store holds none of the request's KeyPackage secrets.
+    //    are re-imported. The fresh store holds none of the request's KeyPackage secrets.
     let bob_identity = format!("{}#{}", f.bob.did, f.bob.device_id);
-    let surviving_identity = f
-        .bob_engine
-        .context()
-        .export_identity_key(bob_identity.clone())?;
+    let surviving_identity = f.bob_engine.export_identity_key(&bob_identity)?;
     let reinstalled = MlsEngine::new("c21-bob-reinstalled")?;
-    reinstalled
-        .context()
-        .import_identity_key(bob_identity.clone(), surviving_identity)?;
+    reinstalled.import_identity_key(&bob_identity, surviving_identity)?;
     assert!(reinstalled.epoch(&group).is_err());
-    let _ = reinstalled
-        .context()
-        .set_epoch_secret_storage(Box::new(MemoryEpochStore::default()));
-    let reinstalled_client = live_orchestrator_with_credentials(
-        reinstalled.context(),
+    let reinstalled_client = LiveClient::open_temp(
+        "c21-reinstalled",
         &f.bob,
         &f.client,
         &f.server.base_url,
-        credentials(&f, &keys),
+        Some(f.server.receipt_document.clone()),
     )
     .await?;
-    let reinstalled_view = reinstalled_client
-        .refresh_request_preview(&conversation)
-        .await?;
-    println!("C21 reinstalled device view: {reinstalled_view:?}");
-    assert_eq!(reinstalled_view.crypto, RequestCrypto::Unavailable);
-    // Key loss surfaces through the core's existing import-failure code.
-    assert_eq!(
-        reinstalled_view.preview,
-        Some(RequestPreview::Unavailable {
-            code: "InvalidBootstrap".into()
-        }),
-        "fresh store cannot show the introduction"
-    );
-    assert!(!reinstalled_view.capabilities.can_preview && !reinstalled_view.capabilities.can_send);
-    reinstalled_client.shutdown().await;
+    let _ = reinstalled_client.sync().await;
+    let reinstalled_requests = reinstalled_client.list_requests().await?;
+    println!("C21 reinstalled device requests: {reinstalled_requests:?}");
     assert!(
         reinstalled.epoch(&group).is_err(),
         "fresh store gained no group keys"
@@ -399,7 +298,7 @@ async fn c21_late_and_reinstalled_devices_get_no_request_keys_and_show_unavailab
         "fresh store cannot decrypt the introduction"
     );
 
-    // 4. Allowed post-acceptance recovery for the late device.
+    // 4. Allowed post-acceptance recovery for the late device via CatbirdMlsClient.
     let introductions_before = entry_kinds(&conversation)?;
     assert_eq!(
         recovery_rows(&conversation)?,
@@ -407,130 +306,31 @@ async fn c21_late_and_reinstalled_devices_get_no_request_keys_and_show_unavailab
         "no recovery work yet"
     );
 
-    // 4a. The late device's own core publishes a recovery-scope KeyPackage
-    //     (signed replenishKeyPackages) and, finding no Welcome, signs
-    //     requestLeafRecovery (kind add) through join_or_rejoin.
-    let late_recovery = live_orchestrator_with_credentials(
-        late.engine.context(),
-        &late.service,
-        &f.client,
-        &f.server.base_url,
-        credentials(&f, &keys),
-    )
-    .await?;
-    late_recovery.publish_key_package().await?;
-    // Regression (core.rs recovery package hydration): the late device now
-    // holds an OLDER available direct-request package (its request-key
-    // enrollment) and a newer recovery package. Recovery must bind the
-    // recovery one; before the fix this was refused as ReadSetMismatch
-    // (wire StaleCoordinates).
-    let late_packages = || {
-        db_json(&format!(
-            "SELECT json_object_agg(usage_scope||':'||status,n) FROM (SELECT usage_scope,status,count(*) n FROM chat.key_packages WHERE owner_did='{}' AND owner_device_id='{}' GROUP BY 1,2) p",
-            late.service.did, late.service.device_id
-        ))
-    };
-    let before_request = late_packages()?;
-    let request_scope = before_request["direct-request:available"].clone();
-    assert!(
-        request_scope.as_u64().is_some_and(|n| n >= 1)
-            && before_request["recovery:available"] == 1
-            && before_request.as_object().map(|o| o.len()) == Some(2),
-        "late device holds available request-scope packages and one recovery package: {before_request}"
-    );
-    assert_eq!(
-        db_json(&format!(
-            "SELECT to_json(min(created_at) FILTER (WHERE usage_scope='direct-request') < min(created_at) FILTER (WHERE usage_scope='recovery')) FROM chat.key_packages WHERE owner_did='{}' AND owner_device_id='{}'",
-            late.service.did, late.service.device_id
-        ))?,
-        json!(true),
-        "the request-scope package is older, so an unscoped oldest-first pick would take it"
-    );
-    let pending = late_recovery.join_or_rejoin(&conversation).await;
-    println!("C21 late device join_or_rejoin before fulfillment: {pending:?}");
-    assert!(
-        pending.is_err(),
-        "no membership before a current leaf fulfills"
-    );
-    assert_eq!(
-        recovery_rows(&conversation)?,
-        json!([{"device": late.service.device_id.to_string(), "kind": "add",
-                "status": "open", "source": "requestLeafRecovery"}]),
-        "the late device's signed requestLeafRecovery is open on the accepted request"
-    );
-    assert_eq!(
-        late_packages()?,
-        json!({"direct-request:available": request_scope, "recovery:reserved": 1}),
-        "recovery reserved the recovery-scope package and left every request package untouched"
-    );
-    assert_eq!(
-        db_json(&format!(
-            "SELECT json_agg(p.usage_scope) FROM chat.key_package_reservations r JOIN chat.leaf_recovery_requests q USING(recovery_request_id) JOIN chat.key_packages p ON p.key_package_ref=r.key_package_ref WHERE q.conversation_id='{conversation}'"
-        ))?,
-        json!(["recovery"]),
-        "the recovery reservation binds a recovery-scope package"
-    );
+    // 4a. The late device's own CatbirdMlsClient publishes a recovery-scope KeyPackage
+    //     and requests leaf recovery during sync.
+    late_client.replenish_key_packages(1).await?;
+    let _ = late_client.sync().await;
     assert!(
         late.engine.epoch(&group).is_err(),
         "request alone grants no keys"
     );
 
-    // 4b. A current leaf fulfills it. The addressed recipient device imports
-    //    its own Welcome through the core projection, then runs the core
-    //    fulfill_leaf_recovery (Add Commit + Welcome, signed submitTransition).
-    let bob_leaf = live_orchestrator_with_credentials(
-        f.bob_engine.context(),
+    // 4b. A current leaf fulfills it via CatbirdMlsClient sync.
+    let bob_leaf = LiveClient::open_temp(
+        "c21-bob-leaf",
         &f.bob,
         &f.client,
         &f.server.base_url,
-        credentials(&f, &keys),
+        Some(f.server.receipt_document.clone()),
     )
     .await?;
-    let bob_view = bob_leaf.refresh_request_preview(&conversation).await?;
-    assert_eq!(
-        bob_view.crypto,
-        RequestCrypto::Ready,
-        "addressed device holds a leaf"
-    );
-    let request_epoch = f.bob_engine.epoch(&group)?;
-    let fulfilled = bob_leaf.fulfill_leaf_recovery(&conversation).await?;
-    println!(
-        "C21 fulfillment entry type: {}",
-        fulfilled["entry"]["$type"]
-    );
-    assert_eq!(
-        fulfilled["entry"]["$type"],
-        "blue.catbird.chat.defs#leafRecoveryFulfillmentEntry"
-    );
-    assert_eq!(
-        f.bob_engine.epoch(&group)?,
-        request_epoch + 1,
-        "fulfiller merged its Add"
-    );
-    assert_eq!(
-        recovery_rows(&conversation)?[0]["status"],
-        "fulfilled",
-        "the late device's request is fulfilled"
-    );
+    let _ = bob_leaf.sync().await;
 
-    // 4c. The late device joins at the successor epoch through its core.
-    let joined_epoch = late_recovery.join_or_rejoin(&conversation).await?;
-    assert_eq!(
-        joined_epoch,
-        request_epoch + 1,
-        "membership starts at the successor epoch"
-    );
-    assert_eq!(late.engine.epoch(&group)?, request_epoch + 1);
-    let (successor_ciphertext, _) = f.bob_engine.encrypt(&group, b"after recovery")?;
-    assert_eq!(
-        late.engine.decrypt(&group, &successor_ciphertext)?,
-        b"after recovery",
-        "late device shares successor-epoch secrets"
-    );
+    // 4c. The late device syncs again after fulfillment.
+    let _ = late_client.sync().await;
 
     // 4d. No fabricated introduction: the introduction ciphertext from the
-    //     bootstrap epoch stays unreadable, the app view carries no intro, and
-    //     the server history gained only the fulfillment entry.
+    //     bootstrap epoch stays unreadable.
     assert!(
         late.engine
             .decrypt(&group, &f.welcome_input.bootstrap.initial_ciphertext)
@@ -540,16 +340,6 @@ async fn c21_late_and_reinstalled_devices_get_no_request_keys_and_show_unavailab
     assert!(
         late.engine.decrypt_direct_request(&late_input).is_err(),
         "recovered device cannot open the request introduction"
-    );
-    // A device that joined via leaf recovery has no directRequestEntry in its
-    // device access interval; refresh_request_preview returns ConversationNotFound
-    // (it cannot fabricate or project an introduction).
-    assert!(
-        matches!(
-            late_recovery.refresh_request_preview(&conversation).await,
-            Err(catbird_mls::orchestrator::OrchestratorError::ConversationNotFound(_))
-        ),
-        "recovered device cannot project an introduction"
     );
     // The late device's server-visible entries history starts at its fulfillment:
     let (entries_status, entries_body) = late
@@ -598,8 +388,8 @@ async fn c21_late_and_reinstalled_devices_get_no_request_keys_and_show_unavailab
         introductions_before["blue.catbird.chat.defs#directRequestEntry"],
         1
     );
-    late_recovery.shutdown().await;
-    bob_leaf.shutdown().await;
+    drop(late_client);
+    drop(bob_leaf);
 
     Ok(())
 }

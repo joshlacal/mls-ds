@@ -88,6 +88,7 @@ Workstream C (`#109`) adds per-generation 1:1 Pair coordinator pinning (`2026121
 | `JTI_TTL_SECONDS` | `360` | JTI replay window |
 | `DEVICE_AUTH_MODE` | `observe` | `observe`, `enroll` or `require` |
 | `TRUSTED_PROXY_CIDRS` | empty | Ingress proxy CIDRs trusted for forwarded client IP headers |
+| `TRUSTED_PROXY_CLIENT_IP_HEADER` | `x-forwarded-for` | Single forwarded header trusted from `TRUSTED_PROXY_CIDRS` peers: `x-forwarded-for` (rightmost untrusted hop), `cf-connecting-ip`, or `x-real-ip` (case-insensitive; validated at startup; no cross-header fallback) |
 | `SSE_BUFFER_SIZE` | `5000` | |
 | `REQUEST_BODY_READ_IDLE_TIMEOUT_MS`, `REQUEST_BODY_READ_TOTAL_TIMEOUT_MS`, `LARGE_BODY_READ_TOTAL_TIMEOUT_MS` | `15000`, `120000`, `300000` | Capped at 60 000, 600 000 and 600 000 |
 | `RATE_LIMIT_*`, `FEDERATION_RATE_LIMIT_*` | see [RATE_LIMITING.md](RATE_LIMITING.md) | |

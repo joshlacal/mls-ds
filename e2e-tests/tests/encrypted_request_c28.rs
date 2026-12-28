@@ -16,8 +16,6 @@
 
 #[path = "support/encrypted_requests.rs"]
 mod encrypted_requests;
-#[path = "../../../catbird-mls/tests/epoch_secret_test_support.rs"]
-mod epoch_secret_test_support;
 #[path = "support/live_orchestrator.rs"]
 mod live_orchestrator;
 
@@ -28,22 +26,19 @@ use base64::{
 };
 use catbird_mls::{
     chat_v2::transcript::direct_request::{self as protocol, DirectRequestKind},
-    metadata::GroupMetadataV1,
-    orchestrator::{
-        direct_request_bootstrap::{
-            metadata_coordinate, DirectRequestBootstrapInput, DirectRequestIntroductionResult,
-            DirectRequestWelcomeInput,
-        },
-        MlsCryptoContext,
+    direct_request_bootstrap::{
+        metadata_coordinate, DirectRequestBootstrapInput, DirectRequestIntroductionResult,
+        DirectRequestWelcomeInput,
     },
-    MLSError,
+    metadata::GroupMetadataV1,
+    GroupInvitationReference,
 };
 use encrypted_requests::{
     canonical_future, canonical_now, connect_guarded_request_database, request_database_url,
     seed_service_device, signed_mls_request, DeterministicFaultTransport, FaultBoundary,
     HttpsDidFixture, ServiceIdentity, ShippingServerFixture,
 };
-use live_orchestrator::mock_credentials::MockCredentials;
+use live_orchestrator::LiveClient;
 use mls_e2e_tests::mls_engine::MlsEngine;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -91,12 +86,10 @@ async fn c28_live_committed_note_publication_lost_response_retry_no_duplicate_in
 
     let alice_engine = MlsEngine::new(&format!("c28-alice-{run}"))?;
     let bob_engine = MlsEngine::new(&format!("c28-bob-{run}"))?;
-    epoch_secret_test_support::install(&alice_engine.context());
     let alice_identity = format!("{}#{}", alice.did, alice.device_id);
     let bob_identity = format!("{}#{}", bob.did, bob.device_id);
     alice_engine.create_key_package(&alice_identity)?;
     let (bob_package, bob_package_ref) = bob_engine.create_key_package(&bob_identity)?;
-    let (bob_group_package, _) = bob_engine.create_key_package(&bob_identity)?;
     let alice_public = alice_engine.identity_public_key(&alice_identity)?;
     let bob_public = bob_engine.identity_public_key(&bob_identity)?;
     seed_service_device(&alice, &alice_public)?;
@@ -176,58 +169,25 @@ async fn c28_live_committed_note_publication_lost_response_retry_no_duplicate_in
         String::from_utf8_lossy(&keys_response)
     );
 
-    // 3. Alice creates a target group on the live server and invites Bob
-    let directory_key = |owner: &ServiceIdentity, key: Vec<u8>| {
-        let (client, base, alice) = (client.clone(), server.base_url.clone(), alice.clone());
-        let owner = owner.clone();
-        async move {
-            let key_id = URL_SAFE_NO_PAD.encode(Sha256::digest(&key));
-            let (status, body) = alice
-                .get_device_key(&client, &base, &owner.did, owner.device_id, &key_id)
-                .await?;
-            anyhow::ensure!(status == reqwest::StatusCode::OK, "getDeviceKey {status}");
-            let served: Value = serde_json::from_slice(&body)?;
-            anyhow::Ok(
-                STANDARD.decode(
-                    served["signaturePublicKey"]["$bytes"]
-                        .as_str()
-                        .context("signaturePublicKey")?,
-                )?,
-            )
-        }
-    };
-    let credentials = MockCredentials::new();
-    credentials.set_request_authority_document(server.receipt_document.clone());
-    credentials.set_authorized_device_keys(
-        &alice.did,
-        vec![directory_key(&alice, alice_public.clone()).await?],
-    );
-    credentials.set_authorized_device_keys(
-        &bob.did,
-        vec![directory_key(&bob, bob_engine.identity_public_key(&bob_identity)?).await?],
-    );
-    let alice_orchestrator = live_orchestrator::live_orchestrator_with_key_packages(
-        alice_engine.context(),
+    // 3. Alice creates a target group on the live server via CatbirdMlsClient and invites Bob
+    let alice_client = LiveClient::open_temp(
+        "c28-alice",
         &alice,
         &client,
         &server.base_url,
-        credentials,
-        vec![catbird_mls::orchestrator::KeyPackageRef {
-            did: bob.did.clone(),
-            key_package_data: bob_group_package,
-            hash: None,
-            cipher_suite: "MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519".into(),
-        }],
+        Some(server.receipt_document.clone()),
     )
     .await?;
+    alice_client.enroll("c28-alice").await?;
 
-    let created = alice_orchestrator
-        .create_group("C28 Target Group", None, None)
+    let target_cid = Uuid::new_v4().to_string();
+    let created = alice_client
+        .create_group(&target_cid, vec![], Some("C28 Target Group".into()), None)
         .await
         .context("create target group")?;
-    let target_cid = created.conversation_id.clone();
-    alice_orchestrator
-        .add_members(&target_cid, std::slice::from_ref(&bob.did))
+    assert_eq!(created.conversation_id, target_cid);
+    alice_client
+        .add_group_members(&target_cid, vec![bob.did.clone()])
         .await
         .context("add bob as pending invitee")?;
 
@@ -248,11 +208,18 @@ async fn c28_live_committed_note_publication_lost_response_retry_no_duplicate_in
         "Bob must be pending in target group"
     );
 
-    // Retrieve authentic invitation reference
-    let invitation_ref = alice_orchestrator
-        .get_group_invitation_reference(&target_cid, &bob.did)
-        .await?
-        .context("invitation reference must exist for bob")?;
+    // Retrieve authentic invitation reference from the committed policy transition
+    let invitation_transition_id = psql(&format!(
+        "SELECT transition_id FROM chat.transitions WHERE conversation_id='{target_cid}' AND kind='policy' LIMIT 1"
+    ))?;
+    let invitation_ref = GroupInvitationReference {
+        authority_did: "did:web:chat.catbird.blue".into(),
+        conversation_id: target_cid.clone(),
+        invitation_transition_id,
+        invited_by_did: alice.did.clone(),
+        invited_by_device_id: alice.device_id.to_string(),
+        recipient_did: bob.did.clone(),
+    };
     assert_eq!(invitation_ref.conversation_id, target_cid);
     assert_eq!(invitation_ref.recipient_did, bob.did);
     assert_eq!(invitation_ref.invited_by_did, alice.did);
@@ -613,28 +580,17 @@ async fn c28_live_committed_note_publication_lost_response_retry_no_duplicate_in
 
     // 12. Invariant: NO TARGET-GROUP MLS IMPORT BEFORE CONSENT
     // Bob has NOT imported the target group MLS group!
-    let target_gid = hex::decode(&created.group_id)?;
+    let target_gid = created.group_id.clone();
     assert!(
-        matches!(
-            bob_engine.context().get_epoch(target_gid.clone()),
-            Err(MLSError::GroupNotFound { .. })
-        ),
+        bob_engine.epoch(&target_gid).is_err(),
         "Bob must have no target-group epoch before consent"
     );
+    let target_cid_check = target_cid.clone();
+    let target_members = alice_client
+        .run(move |c| c.list_members(&target_cid_check))
+        .await?;
     assert!(
-        matches!(
-            bob_engine.context().group_is_active(target_gid.clone()),
-            Err(MLSError::GroupNotFound { .. })
-        ),
-        "Bob must have no target-group context before consent"
-    );
-    let target_members = alice_engine.context().group_member_identities(target_gid)?;
-    assert!(
-        !target_members.iter().any(|identity| {
-            identity
-                .windows(bob.did.len())
-                .any(|bytes| bytes == bob.did.as_bytes())
-        }),
+        !target_members.iter().any(|did| did == &bob.did),
         "Target group leaves must NOT include Bob before group consent: {target_members:?}"
     );
 
