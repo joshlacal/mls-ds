@@ -602,6 +602,215 @@ class SiblingBuildInputTests(unittest.TestCase):
         self.assertNotIn("push --force", repin_wf)
         self.assertNotIn("gh pr create", repin_wf)
 
+    def test_sibling_helpers_refuse_existing_targets_and_symlinks_without_modifying_them(self):
+        checkout_helper = REPO / ".github" / "scripts" / "checkout-siblings.sh"
+        clone_heads_helper = REPO / ".github" / "scripts" / "clone-sibling-heads.sh"
+        for helper in (checkout_helper, clone_heads_helper):
+            self.assertNotIn("rm -rf", helper.read_text(encoding="utf-8"), helper.name)
+
+        offline_env = {**os.environ, "SIBLING_GIT_BASE_URL": "file:///nonexistent-offline-remote"}
+
+        # Case 1: pre-existing sibling directory with sentinel file
+        with tempfile.TemporaryDirectory(prefix="mls-sibling-existing-dir-") as tmp:
+            dest = Path(tmp) / "workspace"
+            existing = dest / "Petrel"
+            existing.mkdir(parents=True)
+            sentinel = existing / "SENTINEL.txt"
+            sentinel_body = "uncommitted-local-work\n"
+            sentinel.write_text(sentinel_body, encoding="utf-8")
+
+            # Request labyrinth BEFORE Petrel to prove refusal happens before any checkout starts.
+            res = subprocess.run(
+                [str(checkout_helper), "--dest", str(dest), "labyrinth", "Petrel"],
+                env=offline_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0, res.stdout)
+            self.assertIn("already exists", res.stderr)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), sentinel_body)
+            self.assertFalse((dest / "labyrinth").exists())
+
+            summary = Path(tmp) / "summary.md"
+            res = subprocess.run(
+                [str(clone_heads_helper), "--dest", str(dest)],
+                env={**offline_env, "GITHUB_STEP_SUMMARY": str(summary)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0, res.stdout)
+            self.assertIn("already exists", res.stderr)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), sentinel_body)
+            self.assertEqual(sorted(p.name for p in dest.iterdir()), ["Petrel"])
+            self.assertFalse(summary.exists())
+
+        # Case 2: pre-existing valid symlink pointing to a directory with a sentinel file
+        with tempfile.TemporaryDirectory(prefix="mls-sibling-valid-symlink-") as tmp:
+            dest = Path(tmp) / "workspace"
+            dest.mkdir()
+            real_sibling = Path(tmp) / "real-petrel"
+            real_sibling.mkdir()
+            sentinel = real_sibling / "SENTINEL.txt"
+            sentinel_body = "symlink-target-work\n"
+            sentinel.write_text(sentinel_body, encoding="utf-8")
+            link = dest / "Petrel"
+            os.symlink(real_sibling, link)
+
+            for cmd in (
+                [str(checkout_helper), "--dest", str(dest), "labyrinth", "Petrel"],
+                [str(clone_heads_helper), "--dest", str(dest)],
+            ):
+                with self.subTest(case="valid-symlink", helper=Path(cmd[0]).name):
+                    res = subprocess.run(
+                        cmd,
+                        env={**offline_env, "GITHUB_STEP_SUMMARY": str(Path(tmp) / "summary.md")},
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(res.returncode, 0, res.stdout)
+                    self.assertIn("already exists", res.stderr)
+                    self.assertTrue(link.is_symlink())
+                    self.assertEqual(sentinel.read_text(encoding="utf-8"), sentinel_body)
+                    self.assertFalse((dest / "labyrinth").exists())
+
+        # Case 3: pre-existing dangling symlink
+        with tempfile.TemporaryDirectory(prefix="mls-sibling-dangling-symlink-") as tmp:
+            dest = Path(tmp) / "workspace"
+            dest.mkdir()
+            dangling = dest / "Petrel"
+            os.symlink(Path(tmp) / "missing-target", dangling)
+
+            for cmd in (
+                [str(checkout_helper), "--dest", str(dest), "labyrinth", "Petrel"],
+                [str(clone_heads_helper), "--dest", str(dest)],
+            ):
+                with self.subTest(case="dangling-symlink", helper=Path(cmd[0]).name):
+                    res = subprocess.run(
+                        cmd,
+                        env={**offline_env, "GITHUB_STEP_SUMMARY": str(Path(tmp) / "summary.md")},
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(res.returncode, 0, res.stdout)
+                    self.assertIn("already exists", res.stderr)
+                    self.assertTrue(os.path.islink(dangling))
+                    self.assertFalse((dest / "labyrinth").exists())
+
+    def test_sibling_helpers_refuse_default_parent_and_succeed_in_fresh_destination_offline(self):
+        def make_bare_repo(remotes_dir: Path, name: str) -> str:
+            work = remotes_dir / f"{name}-work"
+            bare = remotes_dir / f"{name}.git"
+            work.mkdir(parents=True)
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
+            (work / "README.md").write_text(f"{name}\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(work), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", "init"], env=git_env, check=True)
+            sha = subprocess.check_output(
+                ["git", "-C", str(work), "rev-parse", "HEAD"], text=True
+            ).strip()
+            subprocess.run(["git", "clone", "-q", "--bare", str(work), str(bare)], check=True)
+            return sha
+
+        with tempfile.TemporaryDirectory(prefix="mls-sibling-offline-e2e-") as tmp:
+            root = Path(tmp)
+            remotes = root / "remotes"
+            alpha_sha = make_bare_repo(remotes, "alpha")
+            beta_sha = make_bare_repo(remotes, "beta")
+
+            parent = root / "parent"
+            fake_repo = parent / "mls-ds"
+            scripts_dir = fake_repo / ".github" / "scripts"
+            scripts_dir.mkdir(parents=True)
+            checkout_copy = scripts_dir / "checkout-siblings.sh"
+            clone_copy = scripts_dir / "clone-sibling-heads.sh"
+            shutil.copy2(REPO / ".github" / "scripts" / "checkout-siblings.sh", checkout_copy)
+            shutil.copy2(REPO / ".github" / "scripts" / "clone-sibling-heads.sh", clone_copy)
+            (fake_repo / ".github" / "sibling-pins.json").write_text(
+                json.dumps({"alpha": alpha_sha, "beta": beta_sha}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+            # Pre-populate default parent destination with an existing sibling and sentinel file.
+            preexisting = parent / "alpha"
+            preexisting.mkdir()
+            sentinel = preexisting / "SENTINEL.txt"
+            sentinel.write_text("keep-me\n", encoding="utf-8")
+
+            env = {**os.environ, "SIBLING_GIT_BASE_URL": f"file://{remotes}"}
+            res = subprocess.run(
+                [str(checkout_copy), "beta", "alpha"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0, res.stdout)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep-me\n")
+            self.assertFalse((parent / "beta").exists())
+
+            res = subprocess.run(
+                [str(clone_copy)],
+                env={**env, "GITHUB_STEP_SUMMARY": str(root / "refused-summary.md")},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0, res.stdout)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep-me\n")
+            self.assertFalse((parent / "beta").exists())
+
+            # Fresh destinations succeed cleanly offline for both helpers.
+            fresh_pinned = root / "fresh-pinned"
+            res = subprocess.run(
+                [str(checkout_copy), "--dest", str(fresh_pinned), "alpha", "beta"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                subprocess.check_output(
+                    ["git", "-C", str(fresh_pinned / "alpha"), "rev-parse", "HEAD"], text=True
+                ).strip(),
+                alpha_sha,
+            )
+            self.assertEqual(
+                subprocess.check_output(
+                    ["git", "-C", str(fresh_pinned / "beta"), "rev-parse", "HEAD"], text=True
+                ).strip(),
+                beta_sha,
+            )
+
+            fresh_heads = root / "fresh-heads"
+            heads_json_path = root / "heads.json"
+            summary_path = root / "summary.md"
+            res = subprocess.run(
+                [str(clone_copy), "--dest", str(fresh_heads), "--write-heads", str(heads_json_path)],
+                env={**env, "GITHUB_STEP_SUMMARY": str(summary_path)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                json.loads(heads_json_path.read_text(encoding="utf-8")),
+                {"alpha": alpha_sha, "beta": beta_sha},
+            )
+            self.assertIn("| alpha |", summary_path.read_text(encoding="utf-8"))
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep-me\n")
+
 
 class DestructiveRouteTests(unittest.TestCase):
     def test_no_script_runs_destructive_sql_through_doppler(self):
