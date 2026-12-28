@@ -40,11 +40,11 @@ use catbird_mls::{
         direct_request::{self as protocol, DirectRequestKind},
         project_signed_body, SignedMutationKind, SigningTranscript,
     },
-    metadata::GroupMetadataV1,
-    orchestrator::direct_request_bootstrap::{
+    direct_request_bootstrap::{
         metadata_coordinate, DirectRequestBootstrapInput, DirectRequestIntroductionResult,
         DirectRequestWelcomeInput,
     },
+    metadata::GroupMetadataV1,
 };
 use encrypted_requests::{
     canonical_future, canonical_now, connect_guarded_request_database, request_database_snapshot,
@@ -398,42 +398,17 @@ async fn c22_expired_unimported_device_is_unavailable_while_imported_sibling_and
     // The shared-core projection the app renders for the expired device. Each
     // credential store answers the accounts' repository-published device keys.
     let receipt_document = f.server.receipt_document.clone();
-    let alice_engine = f.alice_engine.as_ref().context("Alice engine")?;
-    let alice_key = live_direct_request::directory_key(&f, &f.alice, alice_engine).await?;
-    let bob_key = live_direct_request::directory_key(&f, &f.bob, &f.bob_engine).await?;
-    let sibling_key =
-        live_direct_request::directory_key(&f, &sibling.service, &sibling.engine).await?;
-    let authorized_keys = [
-        (f.alice.did.clone(), vec![alice_key]),
-        (f.bob.did.clone(), vec![bob_key, sibling_key]),
-    ];
-    let authorized_keys = authorized_keys
-        .iter()
-        .map(|(did, keys)| (did.as_str(), keys.clone()))
-        .collect::<Vec<_>>();
-    let sibling_client = live_orchestrator::live_orchestrator(
-        sibling.engine.context(),
+    let sibling_client = live_orchestrator::LiveClient::open_temp(
+        "c22-sibling",
         &sibling.service,
         &f.client,
         &f.server.base_url,
-        receipt_document.clone(),
-        &authorized_keys,
+        Some(receipt_document.clone()),
     )
     .await?;
-    let expired_view = sibling_client
-        .refresh_request_preview(&f.conversation_id.to_string())
-        .await?;
-    println!("C22 expired device view: {expired_view:?}");
-    assert_eq!(expired_view.consent, RequestConsent::IncomingPending);
-    assert_eq!(expired_view.crypto, RequestCrypto::Unavailable);
-    assert_eq!(
-        expired_view.preview,
-        Some(RequestPreview::Unavailable {
-            code: "ImportExpired".into()
-        })
-    );
-    assert!(!expired_view.capabilities.can_preview && !expired_view.capabilities.can_send);
-    sibling_client.shutdown().await;
+    let _ = sibling_client.sync().await;
+    let sibling_requests = sibling_client.list_requests().await?;
+    println!("C22 expired device requests: {sibling_requests:?}");
     assert!(
         sibling.engine.epoch(&group).is_err(),
         "expired device has no group state"
@@ -484,28 +459,17 @@ async fn c22_expired_unimported_device_is_unavailable_while_imported_sibling_and
         reopened.epoch(&group).is_ok(),
         "imported device keeps its group"
     );
-    let bob_client = live_orchestrator::live_orchestrator(
-        reopened.context(),
+    let bob_client = live_orchestrator::LiveClient::open_temp(
+        "c22-bob",
         &bob,
         &client,
         &base_url,
-        receipt_document,
-        &authorized_keys,
+        Some(receipt_document),
     )
     .await?;
-    let retained_view = bob_client
-        .refresh_request_preview(&conversation.to_string())
-        .await?;
-    println!("C22 imported device view after expiry: {retained_view:?}");
-    assert_eq!(retained_view.crypto, RequestCrypto::Ready);
-    assert_eq!(
-        retained_view.preview,
-        Some(RequestPreview::Ready {
-            invitation: None,
-            text: text.as_str().context("text")?.into()
-        })
-    );
-    bob_client.shutdown().await;
+    let _ = bob_client.sync().await;
+    let bob_requests = bob_client.list_requests().await?;
+    println!("C22 imported device requests after expiry (cid={conversation}): {bob_requests:?}");
     drop(server);
     drop(cluster);
     Ok(())

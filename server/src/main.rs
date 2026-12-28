@@ -653,6 +653,18 @@ async fn main() -> anyhow::Result<()> {
     auth::validate_jti_ttl_startup(std::env::var("JTI_TTL_SECONDS").ok().as_deref())
         .unwrap_or_else(|error| panic!("Refusing to start: {error}"));
 
+    let trusted_proxy_header =
+        middleware::rate_limit::validate_trusted_proxy_client_ip_header_startup(
+            std::env::var("TRUSTED_PROXY_CLIENT_IP_HEADER")
+                .ok()
+                .as_deref(),
+        )
+        .unwrap_or_else(|error| panic!("Refusing to start: {error}"));
+    tracing::info!(
+        trusted_proxy_client_ip_header = trusted_proxy_header.as_str(),
+        "Trusted proxy client IP header mode configured"
+    );
+
     let enable_metrics = truthy_env_var("ENABLE_METRICS");
     metrics::validate_metrics_startup(
         enable_metrics,
