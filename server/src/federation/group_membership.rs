@@ -9,11 +9,7 @@ use crate::chat_protocol::{
     transcript::{decode_canonical_signed_mutation, VerifiedMutationProjection},
     validation::{BareDid, CanonicalHttpMethod, CanonicalUuidV4, TrustedRequestInstant},
 };
-#[cfg(feature = "compat-servers")]
-use base64::Engine as _;
 use chrono::{DateTime, Utc};
-#[cfg(feature = "compat-servers")]
-use sha2::Digest as _;
 use sqlx::{Postgres, Transaction};
 
 #[path = "group_recovery_reads.rs"]

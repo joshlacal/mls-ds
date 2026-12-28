@@ -36,15 +36,14 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use axum::Router;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
 use p256::ecdsa::{
     signature::Signer, Signature, SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey,
 };
 use p256::SecretKey as P256SecretKey;
-use petrel_crypto::{ATProtoJWTVerificationKey as SpaceVerifyingKey, ATProtoKeyCurve, PublicKey};
-use petrel_spaces::{SigningKeyPair, SpaceError, SpaceRef};
+use petrel_crypto::ATProtoJWTVerificationKey as SpaceVerifyingKey;
+use petrel_spaces::{SigningKeyPair, SpaceError};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use tokens::{ParsedToken, SpaceTokenClaims, SpaceTokenKind};
@@ -996,7 +995,7 @@ mod tests {
 
     #[tokio::test]
     async fn space_identity_json_rejects_large_documents_before_decode() {
-        use axum::{body::Body, routing::get};
+        use axum::{body::Body, routing::get, Router};
         use futures::stream;
         let oversized = vec![b' '; DID_DOCUMENT_MAX_BYTES + 1];
         let app = Router::new()

@@ -219,11 +219,6 @@ pub(crate) fn violated_constraint<'a>(error: &'a sqlx::Error, code: &str) -> Opt
     }
 }
 
-#[cfg(feature = "compat-servers")]
-pub(crate) fn is_unique_violation(error: &sqlx::Error) -> bool {
-    matches!(error, sqlx::Error::Database(db) if db.code().as_deref() == Some("23505"))
-}
-
 pub(crate) fn parse_device_id(value: &str) -> ErasureResult<Uuid> {
     let id =
         Uuid::parse_str(value).map_err(|_| ErasureError::invalid("actorDeviceId is not a UUID"))?;

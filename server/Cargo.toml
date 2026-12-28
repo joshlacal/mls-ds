@@ -290,7 +290,7 @@ path = "tests/workstream_c_resilience.rs"
 required-features = ["test-support"]
 
 [features]
-default = ["namespace-bluecatbird", "server-bin"]
+default = ["namespace-bluecatbird", "server-bin", "compat-servers"]
 namespace-bluecatbird = []
 server-bin = []
 compat-servers = []

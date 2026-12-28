@@ -166,7 +166,9 @@ jobs:
         # 2026 without any check noticing. Type-checking all of them is cheap
         # next to linking them, and keeps a target that CI does not run from
         # rotting unseen.
-        run: cargo check --locked --all-targets --features test-support,sim
+        run: |
+          cargo check --locked --all-targets --features test-support,sim
+          cargo check --locked --no-default-features --features namespace-bluecatbird,server-bin --lib --bins
 
       - name: Install cargo-deny
         uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
