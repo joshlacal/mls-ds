@@ -36,9 +36,7 @@ use crate::{
         errors::FederationError,
         resolver::{send_hardened_resolution_request, DsResolver},
     },
-    push_gateway::ssrf::{
-        system_dns_resolve, validate_https_url_with_resolver, PushGatewaySsrfError,
-    },
+    push_gateway::ssrf::PushGatewaySsrfError,
     util::outbound_body::{
         collect_bounded, OutboundBodyError, ResponseBodyBudget, DID_DOCUMENT_MAX_BYTES,
         ERROR_RESPONSE_MAX_BYTES, ORDINARY_DS_CONTROL_MAX_BYTES, PROFILE_OR_DEVICE_MAX_BYTES,
@@ -192,13 +190,9 @@ static PINNED_SPACE_RELAY_CLIENTS: std::sync::LazyLock<
 async fn validate_https_url_nonblocking(
     url: &str,
 ) -> Result<crate::push_gateway::ssrf::ValidatedGatewayTarget, SpaceRelayError> {
-    let owned = url.to_string();
-    tokio::task::spawn_blocking(move || {
-        validate_https_url_with_resolver(&owned, None, false, system_dns_resolve)
-    })
-    .await
-    .map_err(|e| SpaceRelayError::UpstreamUnavailable(e.to_string()))?
-    .map_err(target_endpoint_error)
+    crate::push_gateway::ssrf::validate_https_url_async(url, None, false)
+        .await
+        .map_err(target_endpoint_error)
 }
 
 fn invalidate_cached_space_endpoint(target_did: &str) {

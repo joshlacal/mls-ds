@@ -530,3 +530,162 @@ async fn register_push_gateway_and_client_enforce_i12_cutoff_home_privacy_and_41
 
     pool.close().await;
 }
+
+#[tokio::test]
+async fn register_push_gateway_rejects_unauthorized_devices_before_ssrf_or_dns() {
+    std::env::set_var("SERVICE_DID", "did:web:chat.catbird.blue");
+    std::env::set_var("SELF_ENDPOINT", "https://chat.catbird.blue");
+
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_push_gw_").await;
+    let pool = db.connect(4).await;
+    http::ensure_fence(&pool).await;
+
+    let fixture =
+        seed_clean_slate_application_fixture(&pool, false, "did:web:chat.catbird.blue", None)
+            .await
+            .expect("fixture");
+
+    let recip_p256 = http::random_p256();
+    let recip_jwk = http::public_jwk(&recip_p256);
+    let recip_dev = http::Device {
+        did: fixture.recipient_did.clone(),
+        device_id: fixture.recipient_device_id,
+        jkt: http::jwk_thumbprint(&recip_jwk),
+        signing: recip_p256,
+        jwk: recip_jwk,
+    };
+    http::cache_device_did(&recip_dev).await;
+
+    let router = http::router_for_authenticated_acceptance(pool.clone()).await;
+    let recip_ed = EdSigningKey::from_bytes(&fixture.recipient_ed25519_seed);
+    let signed_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let push_key = "push_key_opaque_valid_length_0123456789abcdef";
+    // Intentionally forbidden metadata IP URL: if SSRF/DNS ran before auth/sig checks,
+    // all cases below would return 400 InvalidGatewayUrl instead of auth/sig errors.
+    let forbidden_url = "https://169.254.169.254/xrpc/blue.catbird.push.deliver";
+
+    // 1. Unregistered device fails with DeviceNotRegistered before SSRF/DNS.
+    let unknown_device_id = uuid::Uuid::new_v4();
+    let (status, body) = http::send(
+        router.clone(),
+        http::unsigned_json_request(
+            &recip_dev,
+            "blue.catbird.chat.registerPushGateway",
+            serde_json::to_vec(&json!({
+                "deviceId": unknown_device_id,
+                "keyId": fixture.recipient_key_id,
+                "authGeneration": 1,
+                "gatewayUrl": forbidden_url,
+                "appId": "blue.catbird.ios",
+                "pushKey": push_key,
+                "enabled": true,
+                "signedAt": signed_at,
+                "signature": { "$bytes": STANDARD.encode([0u8; 64]) },
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "unregistered device: {body}"
+    );
+    assert_eq!(body["error"], "DeviceNotRegistered");
+
+    // 2. Mismatched authGeneration fails with NotAuthorized before SSRF/DNS.
+    let (status, body) = http::send(
+        router.clone(),
+        http::unsigned_json_request(
+            &recip_dev,
+            "blue.catbird.chat.registerPushGateway",
+            serde_json::to_vec(&json!({
+                "deviceId": fixture.recipient_device_id,
+                "keyId": fixture.recipient_key_id,
+                "authGeneration": 999,
+                "gatewayUrl": forbidden_url,
+                "appId": "blue.catbird.ios",
+                "pushKey": push_key,
+                "enabled": true,
+                "signedAt": signed_at,
+                "signature": { "$bytes": STANDARD.encode([0u8; 64]) },
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "wrong authGen: {body}");
+    assert_eq!(body["error"], "NotAuthorized");
+
+    // 3. Bad Ed25519 signature fails with InvalidSignature before SSRF/DNS.
+    let (status, body) = http::send(
+        router.clone(),
+        http::unsigned_json_request(
+            &recip_dev,
+            "blue.catbird.chat.registerPushGateway",
+            serde_json::to_vec(&json!({
+                "deviceId": fixture.recipient_device_id,
+                "keyId": fixture.recipient_key_id,
+                "authGeneration": 1,
+                "gatewayUrl": forbidden_url,
+                "appId": "blue.catbird.ios",
+                "pushKey": push_key,
+                "enabled": true,
+                "signedAt": signed_at,
+                "signature": { "$bytes": STANDARD.encode([0u8; 64]) },
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "bad signature: {body}");
+    assert_eq!(body["error"], "InvalidSignature");
+
+    // 4. Revoked device fails with DeviceRevoked before SSRF/DNS even with a valid signature.
+    let valid_transcript = build_push_gateway_transcript(
+        &fixture.recipient_device_id,
+        &fixture.recipient_key_id,
+        1,
+        forbidden_url,
+        "blue.catbird.ios",
+        push_key,
+        true,
+        &signed_at,
+    )
+    .unwrap();
+    let valid_sig = recip_ed.sign(&valid_transcript);
+
+    sqlx::query(
+        "UPDATE chat.devices SET status = 'revoked', revoked_at = now() WHERE user_did = $1 AND device_id = $2",
+    )
+        .bind(&fixture.recipient_did)
+        .bind(fixture.recipient_device_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (status, body) = http::send(
+        router,
+        http::unsigned_json_request(
+            &recip_dev,
+            "blue.catbird.chat.registerPushGateway",
+            serde_json::to_vec(&json!({
+                "deviceId": fixture.recipient_device_id,
+                "keyId": fixture.recipient_key_id,
+                "authGeneration": 1,
+                "gatewayUrl": forbidden_url,
+                "appId": "blue.catbird.ios",
+                "pushKey": push_key,
+                "enabled": true,
+                "signedAt": signed_at,
+                "signature": { "$bytes": STANDARD.encode(valid_sig.to_bytes()) },
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "revoked device: {body}");
+    assert_eq!(body["error"], "DeviceRevoked");
+
+    pool.close().await;
+}
