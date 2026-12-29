@@ -13,8 +13,8 @@ on:
     branches:
       - main
       - staging
-  schedule:
-    - cron: '23 7 * * *'
+  # Scheduled runs are disabled to avoid queueing heavy cloud/self-hosted jobs
+  # automatically; trigger manually via workflow_dispatch when needed.
   workflow_dispatch:
 
 permissions:
@@ -38,7 +38,7 @@ env:
 jobs:
   heads:
     name: Build and test against sibling main heads
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 120
 
     services:
@@ -63,6 +63,7 @@ jobs:
           persist-credentials: false
 
       - name: Reclaim runner disk for Rust test artifacts
+        if: runner.environment == 'github-hosted'
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           df -h /
@@ -77,6 +78,7 @@ jobs:
           rustup show active-toolchain
 
       - name: Cache Rust dependencies
+        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |

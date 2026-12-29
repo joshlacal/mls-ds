@@ -29,6 +29,9 @@ while read -r variable repo; do
     exit 1
   }
   target=$root/../$repo
+  if [ -n "${GITHUB_ACTIONS:-}" ]; then
+    rm -rf "$target"
+  fi
   git clone --quiet --filter=blob:none "https://github.com/joshlacal/${repo}.git" "$target"
   head=$(git -C "$target" rev-parse refs/remotes/origin/main)
   git -C "$target" checkout --quiet --detach "$head"
