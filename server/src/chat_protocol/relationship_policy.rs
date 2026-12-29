@@ -6,17 +6,17 @@
 //! the complete, exact projection is fenced again under that transaction.
 
 use crate::util::outbound_body;
+use catbird_server::net::ssrf::{is_publicly_routable_ip, PinnedClientPool};
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::future::join_all;
-use reqwest::redirect::Policy as RedirectPolicy;
 use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
@@ -823,10 +823,8 @@ pub(crate) fn install_test_https_relationship_transport(
     let certificate = reqwest::Certificate::from_pem(ca_certificate_pem)
         .map_err(|_| "test HTTPS relationship fixture CA is not a PEM certificate".to_owned())?;
     let loopback = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(RedirectPolicy::none())
-        .tls_certs_only([certificate]);
+    let mut client =
+        catbird_server::net::ssrf::outbound_http_client_builder().tls_certs_only([certificate]);
     for host in &hosts {
         client = client.resolve(host, loopback);
     }
@@ -953,9 +951,6 @@ pub struct ReqwestPinnedTransport<R: DnsResolver> {
     clients: PinnedClientPool,
 }
 
-type PinnedClientKey = (String, Vec<SocketAddr>);
-type PinnedClientPool = Arc<AsyncMutex<BTreeMap<PinnedClientKey, reqwest::Client>>>;
-
 impl<R: DnsResolver> ReqwestPinnedTransport<R> {
     pub fn new(resolver: R, max_dns_answers: usize) -> Result<Self, TransportError> {
         if max_dns_answers == 0 || max_dns_answers > HARD_MAX_DNS_ANSWERS {
@@ -964,7 +959,7 @@ impl<R: DnsResolver> ReqwestPinnedTransport<R> {
         Ok(Self {
             resolver,
             max_dns_answers,
-            clients: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            clients: PinnedClientPool::new(MAX_PINNED_CLIENT_POOL_ENTRIES as u64),
         })
     }
 
@@ -1037,25 +1032,12 @@ impl<R: DnsResolver> PublicTransport for ReqwestPinnedTransport<R> {
             return Err(TransportError::InvalidRequest);
         }
         let destination = self.pin_destination(&request).await?;
-        let client_key = (destination.host.clone(), destination.addresses.clone());
-        let client = {
-            let mut clients = self.clients.lock().await;
-            if let Some(client) = clients.get(&client_key) {
-                client.clone()
-            } else {
-                let client = reqwest::Client::builder()
-                    .user_agent("catbird-chat-authority/1")
-                    .no_proxy()
-                    .redirect(RedirectPolicy::none())
-                    .resolve_to_addrs(&destination.host, &destination.addresses)
-                    .build()
-                    .map_err(|_| TransportError::Network)?;
-                if clients.len() < MAX_PINNED_CLIENT_POOL_ENTRIES {
-                    clients.insert(client_key, client.clone());
-                }
-                client
-            }
-        };
+        let client = self
+            .clients
+            .get_or_try_build(&destination.host, &destination.addresses, (), |builder| {
+                builder.user_agent("catbird-chat-authority/1").build()
+            })
+            .map_err(|_| TransportError::Network)?;
         let response =
             tokio::time::timeout_at(request.deadline, client.get(destination.url).send())
                 .await
@@ -1092,75 +1074,7 @@ impl<R: DnsResolver> PublicTransport for ReqwestPinnedTransport<R> {
 }
 
 pub fn ip_is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => ipv4_is_public(ip),
-        IpAddr::V6(ip) => ipv6_is_public(ip),
-    }
-}
-
-fn ipv4_is_public(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    !(octets[0] == 0
-        || octets[0] == 10
-        || octets[0] == 127
-        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-        || (octets[0] == 169 && octets[1] == 254)
-        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
-        || (octets[0] == 192
-            && octets[1] == 0
-            && octets[2] == 0
-            && octets[3] != 9
-            && octets[3] != 10)
-        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
-        || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
-        || (octets[0] == 192 && octets[1] == 168)
-        || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
-        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
-        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
-        || octets[0] >= 224)
-}
-
-fn ipv6_is_public(ip: Ipv6Addr) -> bool {
-    let segments = ip.segments();
-    let numeric = u128::from_be_bytes(ip.octets());
-    if matches!(segments, [0x64, 0xff9b, 0, 0, 0, 0, _, _]) {
-        let embedded = Ipv4Addr::new(
-            (segments[6] >> 8) as u8,
-            segments[6] as u8,
-            (segments[7] >> 8) as u8,
-            segments[7] as u8,
-        );
-        return ipv4_is_public(embedded);
-    }
-    // The only generally routable IPv6 destination space is global unicast
-    // 2000::/3, plus the explicitly handled well-known NAT64 prefix above.
-    // Deny every other allocation before considering exceptions within that
-    // range; this closes reserved/unallocated destinations such as 4000::/3.
-    if (segments[0] & 0xe000) != 0x2000 {
-        return false;
-    }
-    !(ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_multicast()
-        || ip.is_unicast_link_local()
-        || matches!(segments, [0, 0, 0, 0, 0, 0, _, _])
-        || matches!(segments, [0, 0, 0, 0, 0, 0xffff, _, _])
-        || matches!(segments, [0x64, 0xff9b, 1, _, _, _, _, _])
-        || (segments[0] & 0xfe00) == 0xfc00
-        || (segments[0] & 0xffc0) == 0xfec0
-        || matches!(segments, [0x0100, 0, 0, 0, _, _, _, _])
-        || matches!(segments, [0x0100, 0, 0, 1, _, _, _, _])
-        || (matches!(segments, [0x2001, second, _, _, _, _, _, _] if second < 0x0200)
-            && !(numeric == 0x2001_0001_0000_0000_0000_0000_0000_0001
-                || numeric == 0x2001_0001_0000_0000_0000_0000_0000_0002
-                || numeric == 0x2001_0001_0000_0000_0000_0000_0000_0003
-                || matches!(segments, [0x2001, 3, _, _, _, _, _, _])
-                || matches!(segments, [0x2001, 4, 0x0112, _, _, _, _, _])
-                || matches!(segments, [0x2001, second, _, _, _, _, _, _] if (0x20..=0x3f).contains(&second))))
-        || matches!(segments, [0x2002, _, _, _, _, _, _, _])
-        || matches!(segments, [0x2001, 0x0db8, ..])
-        || matches!(segments, [0x3fff, second, ..] if second <= 0x0fff)
-        || matches!(segments, [0x5f00, ..]))
+    is_publicly_routable_ip(ip)
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]

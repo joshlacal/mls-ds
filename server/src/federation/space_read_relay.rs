@@ -194,14 +194,13 @@ static SPACE_CREDENTIAL_KEY_CACHE: std::sync::LazyLock<
         .build()
 });
 
-static PINNED_SPACE_RELAY_CLIENTS: std::sync::LazyLock<
-    moka::sync::Cache<(String, Vec<SocketAddr>), reqwest::Client>,
-> = std::sync::LazyLock::new(|| {
-    moka::sync::Cache::builder()
-        .max_capacity(PINNED_SPACE_CLIENTS_MAX as u64)
-        .time_to_idle(PINNED_SPACE_CLIENTS_IDLE_TTL)
-        .build()
-});
+static PINNED_SPACE_RELAY_CLIENTS: std::sync::LazyLock<crate::net::ssrf::PinnedClientPool> =
+    std::sync::LazyLock::new(|| {
+        crate::net::ssrf::PinnedClientPool::new_with_idle_ttl(
+            PINNED_SPACE_CLIENTS_MAX as u64,
+            PINNED_SPACE_CLIENTS_IDLE_TTL,
+        )
+    });
 
 async fn validate_https_url_nonblocking(
     url: &str,
@@ -344,8 +343,7 @@ fn build_pinned_client(target: &ResolvedRelayEndpoint) -> Result<reqwest::Client
             std::sync::OnceLock::new();
         return Ok(UNPINNED_SPACE_RELAY_CLIENT
             .get_or_init(|| {
-                reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
+                crate::net::ssrf::outbound_http_client_builder()
                     .tcp_nodelay(true)
                     .pool_max_idle_per_host(32)
                     .timeout(Duration::from_secs(15))
@@ -354,21 +352,15 @@ fn build_pinned_client(target: &ResolvedRelayEndpoint) -> Result<reqwest::Client
             })
             .clone());
     }
-    let mut canonical_addrs = target.pinned_addrs.clone();
-    canonical_addrs.sort_unstable();
-    canonical_addrs.dedup();
-    let cache_key = (target.host.clone(), canonical_addrs.clone());
     PINNED_SPACE_RELAY_CLIENTS
-        .try_get_with(cache_key, || {
-            crate::push_gateway::ssrf::pinned_http_client_builder(
-                &target.host,
-                &canonical_addrs,
-                Duration::from_secs(15),
-            )
-            .tcp_nodelay(true)
-            .pool_max_idle_per_host(32)
-            .build()
+        .get_or_try_build(&target.host, &target.pinned_addrs, (), |builder| {
+            builder
+                .timeout(Duration::from_secs(15))
+                .tcp_nodelay(true)
+                .pool_max_idle_per_host(32)
+                .build()
         })
+        .map(|client| client.as_ref().clone())
         .map_err(|e| SpaceRelayError::UpstreamUnavailable(e.to_string()))
 }
 
@@ -3747,12 +3739,14 @@ mod tests {
             pinned_addrs: hot_addrs.clone(),
             is_test_override: false,
         };
-        let hot_client = build_pinned_client(&hot_target).expect("build hot pinned client");
-        let hot_key = (hot_host, hot_addrs);
+        let hot_client =
+            std::sync::Arc::new(build_pinned_client(&hot_target).expect("build hot pinned client"));
 
         // Warm the TinyLFU frequency sketch for the hot host before flooding.
         for _ in 0..32 {
-            assert!(PINNED_SPACE_RELAY_CLIENTS.get(&hot_key).is_some());
+            assert!(PINNED_SPACE_RELAY_CLIENTS
+                .get_cached(&hot_host, &hot_addrs, ())
+                .is_some());
         }
         PINNED_SPACE_RELAY_CLIENTS.run_pending_tasks();
 
@@ -3760,8 +3754,10 @@ mod tests {
             let octet_hi = ((idx >> 8) & 0xff) as u8;
             let octet_lo = (idx & 0xff) as u8;
             let addr: SocketAddr = SocketAddr::from(([198, 51, octet_hi, octet_lo], 443));
-            PINNED_SPACE_RELAY_CLIENTS.insert(
-                (format!("flood-{idx}.cache-bound.invalid"), vec![addr]),
+            PINNED_SPACE_RELAY_CLIENTS.insert_for_test(
+                &format!("flood-{idx}.cache-bound.invalid"),
+                &[addr],
+                (),
                 hot_client.clone(),
             );
         }
@@ -3774,7 +3770,9 @@ mod tests {
             PINNED_SPACE_CLIENTS_MAX
         );
         assert!(
-            PINNED_SPACE_RELAY_CLIENTS.get(&hot_key).is_some(),
+            PINNED_SPACE_RELAY_CLIENTS
+                .get_cached(&hot_host, &hot_addrs, ())
+                .is_some(),
             "frequently accessed hot host should remain cached under TinyLFU admission"
         );
     }

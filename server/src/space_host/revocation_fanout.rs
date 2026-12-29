@@ -11,9 +11,8 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::SpaceHostRuntime;
-use crate::push_gateway::ssrf::{
-    build_pinned_http_client, validate_https_url_async, ValidatedGatewayTarget,
-};
+use crate::net::ssrf::{build_pinned_http_client, outbound_http_client_builder};
+use crate::push_gateway::ssrf::{validate_https_url_async, ValidatedGatewayTarget};
 
 pub(crate) fn allow_loopback_space_endpoint(url: &str) -> bool {
     cfg!(any(test, feature = "test-support"))
@@ -23,7 +22,12 @@ pub(crate) fn allow_loopback_space_endpoint(url: &str) -> bool {
 fn build_pinned_space_webhook_client(
     validated: &ValidatedGatewayTarget,
 ) -> Result<reqwest::Client, String> {
-    build_pinned_http_client(validated, Duration::from_secs(10)).map_err(|e| e.to_string())
+    build_pinned_http_client(
+        &validated.host,
+        &validated.pinned_addrs,
+        Duration::from_secs(10),
+    )
+    .map_err(|e| e.to_string())
 }
 
 pub(crate) async fn build_space_webhook_client(
@@ -35,8 +39,7 @@ pub(crate) async fn build_space_webhook_client(
             std::sync::OnceLock::new();
         let client = TEST_OVERRIDE_CLIENT
             .get_or_init(|| {
-                reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
+                outbound_http_client_builder()
                     .timeout(Duration::from_secs(10))
                     .build()
                     .expect("build test space notice HTTP client")

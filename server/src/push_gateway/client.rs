@@ -19,7 +19,6 @@ use std::time::Duration;
 
 use crate::blue_catbird::push::deliver::{Input as Deliver, WakePayload, WakePayloadWakeKind};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use moka::sync::Cache;
 use p256::ecdsa::{signature::Signer, Signature, SigningKey as P256SigningKey};
 use petrel_core::Bytes;
 use serde_json::json;
@@ -27,10 +26,8 @@ use sha2::{Digest as _, Sha256};
 use sqlx::FromRow;
 use uuid::Uuid;
 
-use super::ssrf::{
-    pinned_http_client_builder, validate_push_gateway_url_async, PushGatewaySsrfError,
-    ValidatedGatewayTarget,
-};
+use super::ssrf::{validate_push_gateway_url_async, PushGatewaySsrfError, ValidatedGatewayTarget};
+use crate::net::ssrf::{outbound_http_client_builder, PinnedClientPool};
 use crate::storage::DbPool;
 
 /// Why a wake dispatch stopped, by what a retry could change.
@@ -137,29 +134,11 @@ const PINNED_CLIENT_CACHE_MAX_ENTRIES: u64 = 128;
 /// Evict idle DNS-pinned HTTP clients so stale IP pins do not linger indefinitely.
 const PINNED_CLIENT_CACHE_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 
-type PinnedClientKey = (String, Vec<SocketAddr>);
-
-fn canonical_pinned_addrs(pinned_addrs: &[SocketAddr]) -> Vec<SocketAddr> {
-    let mut addrs = pinned_addrs.to_vec();
-    addrs.sort_unstable();
-    addrs.dedup();
-    addrs
-}
-
-fn build_cached_pinned_http_client(
-    host: &str,
-    pinned_addrs: &[SocketAddr],
-) -> Result<Arc<reqwest::Client>, reqwest::Error> {
-    pinned_http_client_builder(host, pinned_addrs, Duration::from_secs(10))
-        .build()
-        .map(Arc::new)
-}
-
 #[derive(Debug, Clone)]
 pub struct PushGatewayClient {
     service_did: String,
     signing_key: P256SigningKey,
-    pinned_clients: Cache<PinnedClientKey, Arc<reqwest::Client>>,
+    pinned_clients: PinnedClientPool,
 }
 
 #[derive(Debug, FromRow)]
@@ -176,10 +155,10 @@ impl PushGatewayClient {
         Self {
             service_did: crate::identity::canonical_did(&service_did).to_string(),
             signing_key,
-            pinned_clients: Cache::builder()
-                .max_capacity(PINNED_CLIENT_CACHE_MAX_ENTRIES)
-                .time_to_idle(PINNED_CLIENT_CACHE_IDLE_TTL)
-                .build(),
+            pinned_clients: PinnedClientPool::new_with_idle_ttl(
+                PINNED_CLIENT_CACHE_MAX_ENTRIES,
+                PINNED_CLIENT_CACHE_IDLE_TTL,
+            ),
         }
     }
 
@@ -188,11 +167,9 @@ impl PushGatewayClient {
         host: &str,
         pinned_addrs: &[SocketAddr],
     ) -> Result<Arc<reqwest::Client>, PushDispatchError> {
-        let canonical_addrs = canonical_pinned_addrs(pinned_addrs);
-        let key = (host.to_owned(), canonical_addrs.clone());
         self.pinned_clients
-            .try_get_with(key, || {
-                build_cached_pinned_http_client(host, &canonical_addrs)
+            .get_or_try_build(host, pinned_addrs, (), |builder| {
+                builder.timeout(Duration::from_secs(10)).build()
             })
             .map_err(|e| PushDispatchError::Unavailable(e.to_string()))
     }
@@ -369,8 +346,7 @@ impl PushGatewayClient {
                 std::sync::OnceLock::new();
             UNPINNED_PUSH_GATEWAY_CLIENT
                 .get_or_init(|| {
-                    reqwest::Client::builder()
-                        .redirect(reqwest::redirect::Policy::none())
+                    outbound_http_client_builder()
                         .timeout(Duration::from_secs(10))
                         .build()
                         .expect("build unpinned push gateway HTTP client")

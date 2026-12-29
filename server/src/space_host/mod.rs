@@ -47,9 +47,8 @@ use sha2::{Digest as _, Sha256};
 use tokens::{ParsedToken, SpaceTokenClaims, SpaceTokenKind};
 
 use crate::{
-    push_gateway::ssrf::{
-        build_pinned_http_client, validate_https_url_async, ValidatedGatewayTarget,
-    },
+    net::ssrf::build_pinned_http_client,
+    push_gateway::ssrf::{validate_https_url_async, ValidatedGatewayTarget},
     storage::DbPool,
 };
 
@@ -170,22 +169,34 @@ impl SpaceHostLimits {
 fn build_pinned_did_document_client(
     validated: &ValidatedGatewayTarget,
 ) -> Result<reqwest::Client, SpaceError> {
-    build_pinned_http_client(validated, SPACE_IDENTITY_TIMEOUT)
-        .map_err(|e| SpaceError::DidResolutionFailed(e.to_string()))
+    build_pinned_http_client(
+        &validated.host,
+        &validated.pinned_addrs,
+        SPACE_IDENTITY_TIMEOUT,
+    )
+    .map_err(|e| SpaceError::DidResolutionFailed(e.to_string()))
 }
 
 fn build_pinned_client_metadata_client(
     validated: &ValidatedGatewayTarget,
 ) -> Result<reqwest::Client, SpaceError> {
-    build_pinned_http_client(validated, SPACE_IDENTITY_TIMEOUT)
-        .map_err(|e| SpaceError::Unauthorized(e.to_string()))
+    build_pinned_http_client(
+        &validated.host,
+        &validated.pinned_addrs,
+        SPACE_IDENTITY_TIMEOUT,
+    )
+    .map_err(|e| SpaceError::Unauthorized(e.to_string()))
 }
 
 fn build_pinned_jwks_client(
     validated: &ValidatedGatewayTarget,
 ) -> Result<reqwest::Client, SpaceError> {
-    build_pinned_http_client(validated, SPACE_IDENTITY_TIMEOUT)
-        .map_err(|e| SpaceError::Unauthorized(e.to_string()))
+    build_pinned_http_client(
+        &validated.host,
+        &validated.pinned_addrs,
+        SPACE_IDENTITY_TIMEOUT,
+    )
+    .map_err(|e| SpaceError::Unauthorized(e.to_string()))
 }
 
 async fn fetch_space_identity_json(
