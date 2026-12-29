@@ -269,6 +269,9 @@ pub(crate) enum ReadAuthorityError {
     /// The requesting device registration or bound authentication generation
     /// is revoked.
     DeviceRevoked,
+    /// A PostgreSQL serialization failure (SQLSTATE `40001`) on a locked row
+    /// under `REPEATABLE READ`; retryable within a bounded attempt budget.
+    SerializationConflict,
     /// A storage failure with no declared wire code.
     Storage,
     /// An internal invariant failure (drift, splicing, foreign transaction,
@@ -276,6 +279,15 @@ pub(crate) enum ReadAuthorityError {
     /// it to an internal error through `ChatFailure`; no protocol code is
     /// invented.
     Invariant,
+}
+
+fn map_sqlx_error(error: sqlx::Error) -> ReadAuthorityError {
+    match error {
+        sqlx::Error::Database(ref database) if database.code().as_deref() == Some("40001") => {
+            ReadAuthorityError::SerializationConflict
+        }
+        _ => ReadAuthorityError::Storage,
+    }
 }
 
 /// Closed one-attempt budget for an ordinary G7 read. Nonconstructible
@@ -506,7 +518,7 @@ pub(in crate::chat_protocol) async fn lock_read_device_authority_once(
         .bind(lock_device_id)
         .fetch_optional(&mut **tx)
         .await
-        .map_err(|_| ReadAuthorityError::Storage)?;
+        .map_err(map_sqlx_error)?;
     let Some(device) = device else {
         tracing::error!(
             "lock_read_device_authority_once: missing device row for did={} device_id={}",
@@ -523,7 +535,7 @@ pub(in crate::chat_protocol) async fn lock_read_device_authority_once(
         .bind(device.auth_generation)
         .fetch_optional(&mut **tx)
         .await
-        .map_err(|_| ReadAuthorityError::Storage)?;
+        .map_err(map_sqlx_error)?;
     let Some(key) = key else {
         tracing::error!(
             "lock_read_device_authority_once: missing key row for did={} device_id={}",
@@ -843,7 +855,8 @@ fn map_hydration_error(error: ConversationStateHydrationError) -> ReadAuthorityE
         ConversationStateHydrationError::Head(
             ConversationHeadHydrationError::ConversationMissing,
         ) => ReadAuthorityError::ConversationNotFound,
-        ConversationStateHydrationError::Database(_) => ReadAuthorityError::Storage,
+        ConversationStateHydrationError::Head(ConversationHeadHydrationError::Database(error))
+        | ConversationStateHydrationError::Database(error) => map_sqlx_error(error),
         _ => ReadAuthorityError::Invariant,
     }
 }
@@ -2101,7 +2114,7 @@ async fn revalidate_fence_after_heads(
     .bind(fence.protocol_instance_id)
     .fetch_optional(&mut **tx)
     .await
-    .map_err(|_| ReadAuthorityError::Storage)?;
+    .map_err(map_sqlx_error)?;
     let Some((_, live_cursor_key)) = live else {
         return Err(ReadAuthorityError::Invariant);
     };
@@ -2118,7 +2131,7 @@ async fn revalidate_fence_after_heads(
     .bind(fence.protocol_instance_id)
     .fetch_optional(&mut **tx)
     .await
-    .map_err(|_| ReadAuthorityError::Storage)?;
+    .map_err(map_sqlx_error)?;
     if let Some(floor) = live_floor {
         if u64::try_from(floor).map_err(|_| ReadAuthorityError::Invariant)? > fence.event_position {
             return Err(ReadAuthorityError::Invariant);

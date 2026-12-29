@@ -407,6 +407,69 @@ pub static IP_LIMITER: LazyLock<RateLimiter> = LazyLock::new(RateLimiter::defaul
 static RECOVERY_SHARE_INGRESS_FAILURE_LIMITER: LazyLock<RateLimiter> =
     LazyLock::new(|| RateLimiter::new(300, 300.0 / 60.0));
 
+/// Configured forwarded header source for extracting client IP from trusted proxies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrustedProxyClientIpHeader {
+    /// Rightmost untrusted hop in `X-Forwarded-For` (default).
+    #[default]
+    XForwardedFor,
+    /// Single-value `CF-Connecting-IP` header (opt-in for Cloudflare ingress).
+    CfConnectingIp,
+    /// Single-value `X-Real-IP` header (opt-in for nginx or similar ingress).
+    XRealIp,
+}
+
+impl TrustedProxyClientIpHeader {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::XForwardedFor => "x-forwarded-for",
+            Self::CfConnectingIp => "cf-connecting-ip",
+            Self::XRealIp => "x-real-ip",
+        }
+    }
+
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        let Some(raw) = raw else {
+            return Ok(Self::XForwardedFor);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::XForwardedFor);
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "x-forwarded-for" => Ok(Self::XForwardedFor),
+            "cf-connecting-ip" => Ok(Self::CfConnectingIp),
+            "x-real-ip" => Ok(Self::XRealIp),
+            _ => Err(format!(
+                "Invalid TRUSTED_PROXY_CLIENT_IP_HEADER value {:?}: expected one of \
+                 \"x-forwarded-for\", \"cf-connecting-ip\", or \"x-real-ip\"",
+                trimmed
+            )),
+        }
+    }
+}
+
+/// Validate `TRUSTED_PROXY_CLIENT_IP_HEADER` at server startup.
+pub fn validate_trusted_proxy_client_ip_header_startup(
+    raw: Option<&str>,
+) -> Result<TrustedProxyClientIpHeader, String> {
+    TrustedProxyClientIpHeader::parse(raw)
+}
+
+static TRUSTED_PROXY_CLIENT_IP_HEADER: LazyLock<TrustedProxyClientIpHeader> = LazyLock::new(|| {
+    let raw = std::env::var("TRUSTED_PROXY_CLIENT_IP_HEADER").ok();
+    match TrustedProxyClientIpHeader::parse(raw.as_deref()) {
+        Ok(mode) => mode,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "Falling back to x-forwarded-for for TRUSTED_PROXY_CLIENT_IP_HEADER"
+            );
+            TrustedProxyClientIpHeader::XForwardedFor
+        }
+    }
+});
+
 static TRUSTED_PROXY_CIDRS: LazyLock<Vec<IpNet>> = LazyLock::new(|| {
     std::env::var("TRUSTED_PROXY_CIDRS")
         .ok()
@@ -548,13 +611,20 @@ fn client_ip_with_trusted(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
     trusted_cidrs: &[IpNet],
+    header_mode: TrustedProxyClientIpHeader,
 ) -> String {
     if let Some(source_ip) = peer_ip {
         if is_trusted_proxy(source_ip, trusted_cidrs) {
-            if let Some(ip) = parse_ip_from_header(headers, "cf-connecting-ip")
-                .or_else(|| parse_xff_rightmost_untrusted(headers, trusted_cidrs))
-                .or_else(|| parse_ip_from_header(headers, "x-real-ip"))
-            {
+            let forwarded_ip = match header_mode {
+                TrustedProxyClientIpHeader::XForwardedFor => {
+                    parse_xff_rightmost_untrusted(headers, trusted_cidrs)
+                }
+                TrustedProxyClientIpHeader::CfConnectingIp => {
+                    parse_ip_from_header(headers, "cf-connecting-ip")
+                }
+                TrustedProxyClientIpHeader::XRealIp => parse_ip_from_header(headers, "x-real-ip"),
+            };
+            if let Some(ip) = forwarded_ip {
                 return ip.to_string();
             }
         }
@@ -567,19 +637,32 @@ fn client_ip_with_trusted(
 /// The same trusted-proxy origin selection used by the global IP middleware,
 /// available to recovery-share miss throttling after authentication.
 pub fn recovery_client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
-    client_ip_with_trusted(headers, peer.map(|addr| addr.ip()), &TRUSTED_PROXY_CIDRS)
+    client_ip_with_trusted(
+        headers,
+        peer.map(|addr| addr.ip()),
+        &TRUSTED_PROXY_CIDRS,
+        *TRUSTED_PROXY_CLIENT_IP_HEADER,
+    )
 }
 
-fn extract_client_ip_with_trusted(request: &Request, trusted_cidrs: &[IpNet]) -> String {
+fn extract_client_ip_with_trusted(
+    request: &Request,
+    trusted_cidrs: &[IpNet],
+    header_mode: TrustedProxyClientIpHeader,
+) -> String {
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip());
-    client_ip_with_trusted(request.headers(), peer, trusted_cidrs)
+    client_ip_with_trusted(request.headers(), peer, trusted_cidrs, header_mode)
 }
 
 fn extract_client_ip(request: &Request) -> String {
-    extract_client_ip_with_trusted(request, &TRUSTED_PROXY_CIDRS)
+    extract_client_ip_with_trusted(
+        request,
+        &TRUSTED_PROXY_CIDRS,
+        *TRUSTED_PROXY_CLIENT_IP_HEADER,
+    )
 }
 
 #[cfg(test)]
@@ -712,12 +795,11 @@ mod tests {
 
     #[test]
     fn test_trusted_proxy_uses_forwarded_ip() {
-        let request = HttpRequest::builder()
+        let mut request = HttpRequest::builder()
             .uri("/xrpc/blue.catbird.chat.getEntries")
-            .header("cf-connecting-ip", "203.0.113.10")
+            .header("x-forwarded-for", "203.0.113.10")
             .body(Body::empty())
             .expect("request");
-        let mut request = request;
         request.extensions_mut().insert(ConnectInfo(SocketAddr::new(
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
             443,
@@ -725,29 +807,215 @@ mod tests {
 
         let trusted = vec!["10.0.0.0/8".parse::<IpNet>().expect("cidr parse")];
         assert_eq!(
-            extract_client_ip_with_trusted(&request, &trusted),
+            extract_client_ip_with_trusted(
+                &request,
+                &trusted,
+                TrustedProxyClientIpHeader::default(),
+            ),
             "203.0.113.10"
         );
     }
 
     #[test]
-    fn test_untrusted_proxy_ignores_forwarded_ip() {
-        let request = HttpRequest::builder()
-            .uri("/xrpc/blue.catbird.chat.getEntries")
-            .header("cf-connecting-ip", "203.0.113.10")
+    fn test_default_xff_mode_ignores_spoofed_single_value_headers() {
+        let loopback = vec![
+            "127.0.0.0/8".parse::<IpNet>().unwrap(),
+            "::1/128".parse::<IpNet>().unwrap(),
+        ];
+
+        // Behind a trusted loopback proxy (e.g. Caddy), spoofed CF-Connecting-IP
+        // and X-Real-IP headers must not override X-Forwarded-For.
+        let mut req_with_xff = HttpRequest::builder()
+            .uri("/rendezvous")
+            .header("cf-connecting-ip", "198.51.100.99")
+            .header("x-real-ip", "198.51.100.88")
+            .header("x-forwarded-for", "1.2.3.4, 203.0.113.42")
             .body(Body::empty())
             .expect("request");
-        let mut request = request;
+        req_with_xff
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                443,
+            )));
+
+        assert_eq!(
+            extract_client_ip_with_trusted(
+                &req_with_xff,
+                &loopback,
+                TrustedProxyClientIpHeader::XForwardedFor,
+            ),
+            "203.0.113.42"
+        );
+
+        // When X-Forwarded-For is absent or invalid, default mode falls back
+        // directly to source_ip without reading CF-Connecting-IP or X-Real-IP.
+        let mut req_without_xff = HttpRequest::builder()
+            .uri("/rendezvous")
+            .header("cf-connecting-ip", "198.51.100.99")
+            .header("x-real-ip", "198.51.100.88")
+            .body(Body::empty())
+            .expect("request");
+        req_without_xff
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                443,
+            )));
+
+        assert_eq!(
+            extract_client_ip_with_trusted(
+                &req_without_xff,
+                &loopback,
+                TrustedProxyClientIpHeader::XForwardedFor,
+            ),
+            "127.0.0.1"
+        );
+    }
+
+    #[test]
+    fn test_cf_connecting_ip_mode_reads_only_cf_header() {
+        let trusted = vec!["10.0.0.0/8".parse::<IpNet>().unwrap()];
+        let peer = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+
+        let mut headers = HeaderMap::new();
+        headers.insert("cf-connecting-ip", "203.0.113.10".parse().unwrap());
+        headers.insert("x-forwarded-for", "198.51.100.1".parse().unwrap());
+        headers.insert("x-real-ip", "198.51.100.2".parse().unwrap());
+        assert_eq!(
+            client_ip_with_trusted(
+                &headers,
+                peer,
+                &trusted,
+                TrustedProxyClientIpHeader::CfConnectingIp,
+            ),
+            "203.0.113.10"
+        );
+
+        // Absent CF-Connecting-IP falls back directly to source_ip, never XFF or X-Real-IP.
+        let mut missing_cf = HeaderMap::new();
+        missing_cf.insert("x-forwarded-for", "198.51.100.1".parse().unwrap());
+        missing_cf.insert("x-real-ip", "198.51.100.2".parse().unwrap());
+        assert_eq!(
+            client_ip_with_trusted(
+                &missing_cf,
+                peer,
+                &trusted,
+                TrustedProxyClientIpHeader::CfConnectingIp,
+            ),
+            "10.0.0.1"
+        );
+
+        // Invalid CF-Connecting-IP also falls back directly to source_ip.
+        let mut invalid_cf = HeaderMap::new();
+        invalid_cf.insert("cf-connecting-ip", "not-an-ip".parse().unwrap());
+        invalid_cf.insert("x-forwarded-for", "198.51.100.1".parse().unwrap());
+        assert_eq!(
+            client_ip_with_trusted(
+                &invalid_cf,
+                peer,
+                &trusted,
+                TrustedProxyClientIpHeader::CfConnectingIp,
+            ),
+            "10.0.0.1"
+        );
+    }
+
+    #[test]
+    fn test_x_real_ip_mode_reads_only_x_real_ip_header() {
+        let trusted = vec!["10.0.0.0/8".parse::<IpNet>().unwrap()];
+        let peer = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-real-ip", "203.0.113.77".parse().unwrap());
+        headers.insert("cf-connecting-ip", "198.51.100.1".parse().unwrap());
+        headers.insert("x-forwarded-for", "198.51.100.2".parse().unwrap());
+        assert_eq!(
+            client_ip_with_trusted(
+                &headers,
+                peer,
+                &trusted,
+                TrustedProxyClientIpHeader::XRealIp,
+            ),
+            "203.0.113.77"
+        );
+
+        // Absent X-Real-IP falls back directly to source_ip, never CF-Connecting-IP or XFF.
+        let mut missing_real = HeaderMap::new();
+        missing_real.insert("cf-connecting-ip", "198.51.100.1".parse().unwrap());
+        missing_real.insert("x-forwarded-for", "198.51.100.2".parse().unwrap());
+        assert_eq!(
+            client_ip_with_trusted(
+                &missing_real,
+                peer,
+                &trusted,
+                TrustedProxyClientIpHeader::XRealIp,
+            ),
+            "10.0.0.1"
+        );
+    }
+
+    #[test]
+    fn test_untrusted_proxy_ignores_forwarded_ip_across_all_modes() {
+        let mut request = HttpRequest::builder()
+            .uri("/xrpc/blue.catbird.chat.getEntries")
+            .header("cf-connecting-ip", "203.0.113.10")
+            .header("x-forwarded-for", "203.0.113.11")
+            .header("x-real-ip", "203.0.113.12")
+            .body(Body::empty())
+            .expect("request");
         request.extensions_mut().insert(ConnectInfo(SocketAddr::new(
             IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
             443,
         )));
 
         let trusted = vec!["10.0.0.0/8".parse::<IpNet>().expect("cidr parse")];
+        for mode in [
+            TrustedProxyClientIpHeader::XForwardedFor,
+            TrustedProxyClientIpHeader::CfConnectingIp,
+            TrustedProxyClientIpHeader::XRealIp,
+        ] {
+            assert_eq!(
+                extract_client_ip_with_trusted(&request, &trusted, mode),
+                "198.51.100.20"
+            );
+            assert_eq!(
+                extract_client_ip_with_trusted(&request, &[], mode),
+                "198.51.100.20"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_trusted_proxy_client_ip_header() {
         assert_eq!(
-            extract_client_ip_with_trusted(&request, &trusted),
-            "198.51.100.20"
+            validate_trusted_proxy_client_ip_header_startup(None),
+            Ok(TrustedProxyClientIpHeader::XForwardedFor)
         );
+        assert_eq!(
+            validate_trusted_proxy_client_ip_header_startup(Some("")),
+            Ok(TrustedProxyClientIpHeader::XForwardedFor)
+        );
+        assert_eq!(
+            validate_trusted_proxy_client_ip_header_startup(Some("   ")),
+            Ok(TrustedProxyClientIpHeader::XForwardedFor)
+        );
+        assert_eq!(
+            validate_trusted_proxy_client_ip_header_startup(Some("X-Forwarded-For")),
+            Ok(TrustedProxyClientIpHeader::XForwardedFor)
+        );
+        assert_eq!(
+            validate_trusted_proxy_client_ip_header_startup(Some("CF-Connecting-IP")),
+            Ok(TrustedProxyClientIpHeader::CfConnectingIp)
+        );
+        assert_eq!(
+            validate_trusted_proxy_client_ip_header_startup(Some(" x-real-ip ")),
+            Ok(TrustedProxyClientIpHeader::XRealIp)
+        );
+        let err = validate_trusted_proxy_client_ip_header_startup(Some("forwarded"))
+            .expect_err("invalid header mode must be rejected");
+        assert!(err.contains("TRUSTED_PROXY_CLIENT_IP_HEADER"));
+        assert!(err.contains("forwarded"));
     }
 
     #[test]
@@ -767,18 +1035,30 @@ mod tests {
             "10.0.0.0/8".parse::<IpNet>().unwrap(),
         ];
         assert_eq!(
-            extract_client_ip_with_trusted(&request, &trusted),
+            extract_client_ip_with_trusted(
+                &request,
+                &trusted,
+                TrustedProxyClientIpHeader::XForwardedFor,
+            ),
             "198.51.100.7",
             "must select rightmost non-trusted XFF hop, ignoring spoofed leftmost entry"
         );
 
         // Even loopback and private-network callers are ordinary clients by default.
-        assert_eq!(extract_client_ip_with_trusted(&request, &[]), "127.0.0.1");
+        assert_eq!(
+            extract_client_ip_with_trusted(
+                &request,
+                &[],
+                TrustedProxyClientIpHeader::XForwardedFor,
+            ),
+            "127.0.0.1"
+        );
         assert_eq!(
             client_ip_with_trusted(
                 request.headers(),
                 Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))),
                 &[],
+                TrustedProxyClientIpHeader::XForwardedFor,
             ),
             "10.0.0.5",
         );

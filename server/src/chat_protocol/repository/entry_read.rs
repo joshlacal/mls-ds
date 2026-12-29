@@ -1232,7 +1232,9 @@ fn map_authority_error(error: ReadAuthorityError) -> EntryReadFacadeError {
         ReadAuthorityError::ConversationNotFound => EntryReadFacadeError::ConversationNotFound,
         ReadAuthorityError::DeviceRevoked => EntryReadFacadeError::DeviceRevoked,
         ReadAuthorityError::NotEntitled => EntryReadFacadeError::NotEntitled,
-        ReadAuthorityError::Storage => EntryReadFacadeError::Storage,
+        ReadAuthorityError::Storage | ReadAuthorityError::SerializationConflict => {
+            EntryReadFacadeError::Storage
+        }
         ReadAuthorityError::Invariant => EntryReadFacadeError::Invariant,
     }
 }
