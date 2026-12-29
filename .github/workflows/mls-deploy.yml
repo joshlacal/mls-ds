@@ -68,6 +68,9 @@ jobs:
     name: Run Tests
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: read
     env:
       # This shipping-feature workspace links many large Rust test binaries. Keep
       # CI artifacts compact; debug information is not part of the test gate
@@ -134,6 +137,7 @@ jobs:
           workspaces: |
             server
             e2e-tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install ripgrep (required by static policy lint scripts)
         run: sudo apt-get install -y ripgrep
@@ -245,6 +249,13 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      - name: Log in to Container Registry (read-only cache)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Build federation-test Docker image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -258,8 +269,7 @@ jobs:
           tags: mls-ds-federation-test:ci
           push: false
           load: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
 
       - name: Run two-node federation lifecycle
         # The BIRDaemon-driven cutover test lives in e2e-birdaemon/, so this
@@ -318,6 +328,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: server
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Not a service container: through Docker port mapping PostgreSQL sees
       # itself at the container IP, and the simulation reset guard
@@ -646,8 +657,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache,mode=max
           # The current staging/production deploy target is the x86_64 Linux
           # host described in the ops runbook. Keep this release-image gate
           # native and bounded; re-enable arm64 through a native arm64 runner

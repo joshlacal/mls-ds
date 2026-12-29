@@ -7,6 +7,7 @@ This directory contains local AT Protocol lexicon JSON grouped by namespace. Can
 | `chat` (`blue/catbird/chat`) | The 45 authenticated client HTTP queries and procedures in `blue.catbird.chat.authFull`, public `getInviteLinkPreview`, WebSocket `subscribeEvents`, and PDS transparency/declaration records (`declaration`, `device`, `deviceRevocation`). |
 | `mlsDS` (`blue/catbird/mlsDS`) | Server-to-server federation lexicons covering group/direct-request delivery, sequencer migration, invite-link relays, and peer administration. |
 | `bskychat` (`blue/catbird/bskychat`) | Bluesky DM polling methods used by `nest`. |
-| `labyrinth` / `partridge` | Legacy local schema copies from before the Partridge (`blue.catbird.partridge.*`, `#108`) cutover and `CB-44`–`CB-48` decoupling (history backup witness chains, recovery-share custody, and fallback Space hosting live in `labyrinth-witness`, `labyrinth-recovery`, and `atproto-spacesd`). |
+
+`blue.catbird.partridge.*` schemas live exclusively in `PetrelCatbird` (`PetrelCatbird/lexicons/blue/catbird/partridge/`); there is no local Partridge mirror in `mls-ds/lexicon/`. History backup witness chains, recovery-share custody, and fallback Space hosting live in `labyrinth-witness`, `labyrinth-recovery`, and `atproto-spacesd`.
 
 For the exact HTTP and WebSocket surfaces `catbird-server` mounts, use the [server route reference](../server/README.md#routes).

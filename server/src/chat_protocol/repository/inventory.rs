@@ -693,9 +693,9 @@ pub(crate) async fn lock_inventory_session(
     .await?
     .ok_or(InventoryRepositoryError::SessionNotFound)?;
 
-    let transaction_id: String = sqlx::query_scalar("SELECT txid_current()::text")
-        .fetch_one(&mut **transaction)
-        .await?;
+    let transaction_id = super::super::read_authority::current_read_transaction_id(transaction)
+        .await?
+        .to_string();
     let locked_at = crate::sim_hooks::current_utc();
 
     let protocol: ProtocolInstanceRow = sqlx::query_as(
@@ -761,7 +761,7 @@ pub(crate) async fn lock_inventory_session(
                   AND newer.enrollment_auth_generation<=device.auth_generation)
          WHERE device.user_did = $1
            AND device.device_id = $2
-         FOR UPDATE OF device, device_key
+         FOR SHARE OF device, device_key
         "#,
     )
     .bind(&session.user_did)
@@ -1053,9 +1053,11 @@ pub(crate) async fn read_inventory_page(
 async fn current_transaction_id(
     transaction: &mut Transaction<'_, Postgres>,
 ) -> Result<String, InventoryRepositoryError> {
-    Ok(sqlx::query_scalar("SELECT txid_current()::text")
-        .fetch_one(&mut **transaction)
-        .await?)
+    Ok(
+        super::super::read_authority::current_read_transaction_id(transaction)
+            .await?
+            .to_string(),
+    )
 }
 
 async fn fetch_boundary_item(
@@ -1399,12 +1401,17 @@ fn fixed_hash(value: Vec<u8>) -> Result<[u8; 32], ()> {
 }
 
 fn unix_seconds(value: DateTime<Utc>) -> Option<u64> {
-    if value.timestamp_subsec_nanos() != 0 {
-        return None;
-    }
     u64::try_from(value.timestamp())
         .ok()
         .filter(|value| *value <= MAX_PROTOCOL_INTEGER)
+}
+
+/// Trusted application UTC timestamp aligned to PostgreSQL's microsecond
+/// `TIMESTAMPTZ` precision so round-tripped timestamps never shift across
+/// whole-second boundaries at the cursor sealer.
+fn current_trusted_utc() -> DateTime<Utc> {
+    let now = crate::sim_hooks::current_utc();
+    now - chrono::Duration::nanoseconds(i64::from(now.timestamp_subsec_nanos() % 1_000))
 }
 
 fn canonical_transaction_id(value: &str) -> bool {
@@ -1802,29 +1809,11 @@ pub(crate) async fn create_inventory_session(
         let supported: std::collections::HashSet<Uuid> = supported.into_iter().collect();
         authorities.retain(|a| supported.contains(&a.conversation_id()));
     }
-    // 5. Optimistic fence re-validation (ratified 2026-07-24 locking ruling),
-    //    extended to run ONCE after the authorities derivation and immediately
-    //    before the materialization inserts. If the head moved, a
-    //    selection-affecting mutation may have interleaved, so fail with the
-    //    retryable `SnapshotConflict` (the transaction has written only the
-    //    still-incomplete session row, which rolls back with zero residue — the
-    //    caller re-runs the whole create).
-    let revalidated_head: Option<i64> = sqlx::query_scalar(
-        r#"
-        SELECT max(event_position)
-          FROM chat.events
-         WHERE protocol_instance_id = $1
-        "#,
-    )
-    .bind(protocol.protocol_instance_id)
-    .fetch_one(&mut **transaction)
-    .await?;
-    let revalidated_head = match revalidated_head {
-        Some(position) => database_protocol_integer(position)
-            .map_err(|_| InventoryRepositoryError::ProtocolFenceMismatch)?,
-        None => 0,
-    };
-    if revalidated_head != snapshot_event_position || generation_mismatch {
+    // 5. Verify the captured generation fence matches the caller's expected
+    //    generation (under REPEATABLE READ both reads share one point-in-time
+    //    MVCC snapshot, so unrelated concurrent `chat.events` writes never
+    //    invalidate this snapshot).
+    if generation_mismatch {
         return Err(InventoryRepositoryError::SnapshotConflict);
     }
 
@@ -1875,12 +1864,18 @@ pub(crate) async fn create_inventory_session(
     // 6a. Conversation domain: one item per authority, in ascending
     //     conversation_id order, with the exact arm-provenance columns the
     //     source-precedence trigger and the materialization digest transcript
-    //     require.
+    //     require. All per-conversation lookups are batched with `= ANY($1)`.
+    let batched_sources =
+        load_batched_conversation_sources(transaction, &authorities, &user_did, device_id).await?;
     let mut conversation_ordinal: i64 = 0;
     let mut conversation_items = Vec::with_capacity(authorities.len());
     for authority in authorities.iter() {
-        let source =
-            conversation_projection_source(transaction, authority, &user_did, device_id).await?;
+        let source = conversation_projection_source_from_batch(
+            &batched_sources,
+            authority,
+            &user_did,
+            device_id,
+        )?;
         let dto = super::super::read_projection::conversation_inventory_item(&source)
             .map_err(InventoryRepositoryError::Projection)?;
         let canonical = super::super::read_projection::encode_canonical_petrel_chat_json_v1(
@@ -1889,8 +1884,7 @@ pub(crate) async fn create_inventory_session(
         )
         .map_err(InventoryRepositoryError::Projection)?;
         let payload_sha256 = canonical.sha256();
-        let arm_columns =
-            conversation_arm_columns(transaction, authority, &user_did, device_id).await?;
+        let arm_columns = conversation_arm_columns_from_batch(&batched_sources, authority)?;
         conversation_items.push((
             conversation_ordinal,
             authority.conversation_id(),
@@ -1907,29 +1901,18 @@ pub(crate) async fn create_inventory_session(
         .as_ref()
         .is_some_and(|v| v.iter().any(|v| v == "2"))
     {
-        let inbox_convos: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT conversation_id FROM chat.direct_request_transport_inbox \
-             WHERE recipient_did = $1 AND recipient_device_id = $2 \
-               AND (status = 'accepted' OR (status = 'pending' AND import_until > $3)) \
-             ORDER BY conversation_id",
+        let existing_convo_ids: std::collections::HashSet<Uuid> =
+            conversation_items.iter().map(|item| item.1).collect();
+        let remote_sources = load_batched_remote_transport_conversation_sources(
+            transaction,
+            &user_did,
+            device_id,
+            observed_at,
+            &existing_convo_ids,
         )
-        .bind(&user_did)
-        .bind(device_id)
-        .bind(observed_at)
-        .fetch_all(&mut **transaction)
         .await?;
 
-        for convo_id in inbox_convos {
-            if conversation_items.iter().any(|item| item.1 == convo_id) {
-                continue;
-            }
-            let (delivery_id, source) = load_remote_transport_conversation_source(
-                transaction,
-                convo_id,
-                &user_did,
-                device_id,
-            )
-            .await?;
+        for (convo_id, delivery_id, source) in remote_sources {
             let dto = super::super::read_projection::conversation_inventory_item(&source)
                 .map_err(InventoryRepositoryError::Projection)?;
             let canonical = super::super::read_projection::encode_canonical_petrel_chat_json_v1(
@@ -2453,7 +2436,7 @@ pub(crate) async fn create_device_inventory_session(
                   AND newer.enrollment_auth_generation<=device.auth_generation)
          WHERE device.user_did = $1
            AND device.device_id = $2
-         FOR UPDATE OF device, device_key
+         FOR SHARE OF device, device_key
         "#,
     )
     .bind(request.user_did)
@@ -2728,7 +2711,7 @@ impl CommittedOwnDeviceSnapshot {
 
 /// Lock the EXACT requester `chat.devices` row. Deliberately a single-table
 /// statement: the device barrier must complete before the key statement is even
-/// issued, and a joined `FOR UPDATE OF device, device_key` is not proof of that
+/// issued, and a joined `FOR SHARE OF device, device_key` is not proof of that
 /// order.
 const LOCK_READ_REQUESTER_DEVICE_SQL: &str = r#"
     SELECT device.user_did,
@@ -2739,7 +2722,7 @@ const LOCK_READ_REQUESTER_DEVICE_SQL: &str = r#"
       FROM chat.devices AS device
      WHERE device.user_did = $1
        AND device.device_id = $2
-     FOR UPDATE
+     FOR SHARE
 "#;
 
 /// Lock the EXACT requester `chat.device_keys` row, in a SEPARATE statement
@@ -2753,7 +2736,7 @@ const LOCK_READ_REQUESTER_DEVICE_KEY_SQL: &str = r#"
        AND device_key.device_id = $2
        AND device_key.enrollment_auth_generation <= $3
      ORDER BY device_key.enrollment_auth_generation DESC LIMIT 1
-     FOR UPDATE
+     FOR SHARE
 "#;
 
 #[derive(FromRow)]
@@ -2814,13 +2797,13 @@ async fn lock_and_verify_read_requester(
         (coordinates.did.to_owned(), coordinates.device_id)
     };
 
-    let transaction_id: String = sqlx::query_scalar("SELECT txid_current()::text")
-        .fetch_one(&mut **transaction)
+    let transaction_id = super::super::read_authority::current_read_transaction_id(transaction)
         .await
         .map_err(|e| {
-            tracing::error!("txid_current error: {:?}", e);
+            tracing::error!("current_read_transaction_id error: {:?}", e);
             ExistingDeviceReadFacadeError::Storage
-        })?;
+        })?
+        .to_string();
 
     // BARRIER 1 — the exact requester device row.
     let device: Option<LockedReadRequesterDeviceRow> =
@@ -3145,7 +3128,7 @@ async fn lock_own_device_snapshot_subjects(
 ) -> Result<(), ExistingDeviceReadFacadeError> {
     let coordinates = attempt.lock_coordinates();
     let principal: Option<String> =
-        sqlx::query_scalar("SELECT user_did FROM chat.principals WHERE user_did=$1 FOR UPDATE")
+        sqlx::query_scalar("SELECT user_did FROM chat.principals WHERE user_did=$1 FOR SHARE")
             .bind(coordinates.did)
             .fetch_optional(&mut **transaction)
             .await
@@ -3155,7 +3138,7 @@ async fn lock_own_device_snapshot_subjects(
     }
     sqlx::query(
         "SELECT device_id FROM chat.devices WHERE user_did=$1 \
-         ORDER BY convert_to(user_did,'UTF8'),uuid_send(device_id) FOR UPDATE",
+         ORDER BY convert_to(user_did,'UTF8'),uuid_send(device_id) FOR SHARE",
     )
     .bind(coordinates.did)
     .execute(&mut **transaction)
@@ -3706,19 +3689,6 @@ mod materialization_version_tests {
             derive_inventory_session_uuid(user_did, device_id, None, 1)
         );
     }
-}
-
-/// The repository-owned whole-second base instant for a session/receipt:
-/// the trusted application clock rounded forward to the next whole second.
-async fn current_whole_second(
-    transaction: &mut Transaction<'_, Postgres>,
-) -> Result<DateTime<Utc>, InventoryRepositoryError> {
-    Ok(
-        sqlx::query_scalar("SELECT date_trunc('second', $1::timestamptz + interval '1 second')")
-            .bind(crate::sim_hooks::current_utc())
-            .fetch_one(&mut **transaction)
-            .await?,
-    )
 }
 
 /// The checked canonical UTC text (`YYYY-MM-DDTHH:MM:SS.sssZ`) the C1 checked
@@ -4775,10 +4745,9 @@ async fn serve_page_receipt(
     .await?;
 
     let page = read_retained_page(transaction, row, request, after_ordinal.unwrap_or(-1)).await?;
-    // The receipt's OWN created/expires instants: the whole-second serve
-    // instant (>= the predecessor's served_at for the continuation arm) and
-    // the session's expiry ceiling.
-    let served_at = current_whole_second(transaction).await?;
+    // The receipt's OWN created/expires instants: the trusted serve instant
+    // (>= the session's created_at) and the session's expiry ceiling.
+    let served_at = current_trusted_utc().max(row.created_at);
     let receipt_created_at = served_at;
     let receipt_expires_at = row.expires_at;
     // The one-winner barrier is a UNIQUE VIOLATION on the receipt identity —
@@ -4864,11 +4833,14 @@ async fn serve_page_receipt(
                 .await?;
             let receipt = match request_cursor_hash {
                 Some(request_cursor_hash) => {
-                    select_page_receipt_by_request_hash(transaction, request_cursor_hash).await?
+                    select_page_receipt_by_request_hash(transaction, request_cursor_hash)
+                        .await?
+                        .ok_or(InventoryRepositoryError::RaceOrReuse)?
                 }
-                None => select_initial_page_receipt(transaction, row, request).await?,
-            }
-            .ok_or(InventoryRepositoryError::RaceOrReuse)?;
+                None => select_initial_page_receipt(transaction, row, request)
+                    .await?
+                    .ok_or(InventoryRepositoryError::SnapshotConflict)?,
+            };
             replay_served_receipt(transaction, row, request, &receipt, sealer).await
         }
         Err(error) => Err(error),
@@ -5048,73 +5020,6 @@ pub(crate) async fn serve_initial_inventory_page(
     Ok(outcome.into_response())
 }
 
-/// Private publication metadata. It does not change canonical response bytes
-/// or their equality/hash contract.
-struct PreparedInventoryResponse {
-    canonical: CanonicalInventoryResponse,
-    not_before: DateTime<Utc>,
-}
-
-async fn prepare_initial_inventory_page(
-    transaction: &mut Transaction<'_, Postgres>,
-    device: Option<PagingDeviceAuthority>,
-    inventory_session_id: Uuid,
-    request: &InventoryPublicRequestBinding,
-    sealer: &CursorSealer,
-    random: &mut (dyn SecureRandom + Send),
-) -> Result<PreparedInventoryResponse, InventoryRepositoryError> {
-    let canonical = serve_initial_inventory_page(
-        transaction,
-        device,
-        inventory_session_id,
-        request,
-        sealer,
-        random,
-    )
-    .await?;
-    // The common serve path already owns this row's UPDATE lock, including
-    // explicit old capabilities and replay. Its creation instant is immutable.
-    let not_before = sqlx::query_scalar(
-        "SELECT created_at FROM chat.inventory_sessions WHERE inventory_session_id=$1",
-    )
-    .bind(inventory_session_id)
-    .fetch_optional(&mut **transaction)
-    .await?
-    .ok_or(InventoryRepositoryError::SessionNotFound)?;
-    Ok(PreparedInventoryResponse {
-        canonical,
-        not_before,
-    })
-}
-
-async fn await_inventory_publication(
-    not_before: DateTime<Utc>,
-) -> Result<(), InventoryRepositoryError> {
-    // Materialization timestamps remain rounded up to include fractional-time
-    // source rows. Publish only after that timestamp is valid in the trusted
-    // application clock. The caller has committed and released all transaction
-    // locks.
-    if let Some(clock) = crate::sim_hooks::active_scoped_clock() {
-        if clock.is_deterministic() {
-            clock.advance_to(not_before);
-        }
-    }
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            let observed_at = crate::sim_hooks::current_utc();
-            if observed_at >= not_before {
-                return Ok(());
-            }
-            let delay = (not_before - observed_at)
-                .to_std()
-                .map_err(|_| InventoryRepositoryError::SnapshotConflict)?;
-            tokio::time::sleep(delay).await;
-        }
-    })
-    .await
-    .map_err(|_| InventoryRepositoryError::SnapshotConflict)?
-}
-
 /// One per-attempt create-or-lock + first-page flow.
 async fn create_inventory_snapshot_attempt(
     transaction: &mut Transaction<'_, Postgres>,
@@ -5123,7 +5028,8 @@ async fn create_inventory_snapshot_attempt(
     expected_inventory_session_capability: Option<&str>,
     sealer: &CursorSealer,
     random: &mut (dyn SecureRandom + Send),
-) -> Result<PreparedInventoryResponse, InventoryRepositoryError> {
+    has_remote_group_memberships: bool,
+) -> Result<CanonicalInventoryResponse, InventoryRepositoryError> {
     // Fresh B-read guard per attempt: two ordered FOR UPDATE statements, the
     // single locked-row constructor callsite, and the consuming verification.
     let device =
@@ -5144,7 +5050,7 @@ async fn create_inventory_snapshot_attempt(
     if let Some(capability) = expected_inventory_session_capability {
         let inventory_session_id =
             inventory_session_id_for_capability(transaction, &device, capability).await?;
-        return prepare_initial_inventory_page(
+        return serve_initial_inventory_page(
             transaction,
             Some(device.into()),
             inventory_session_id,
@@ -5204,6 +5110,7 @@ async fn create_inventory_snapshot_attempt(
             device.user_did(),
             device.device_id(),
             &mut digest,
+            has_remote_group_memberships,
         )
         .await?;
         let bytes: [u8; 32] = digest.finalize().into();
@@ -5248,13 +5155,14 @@ async fn create_inventory_snapshot_attempt(
         return Err(InventoryRepositoryError::DurableRowInvalid);
     }
     let device = if existing.is_none() {
-        let created_at = current_whole_second(transaction).await?;
+        let created_at = current_trusted_utc();
         let expires_at = created_at + chrono::Duration::minutes(15);
         // The concurrent-create loser is detected by a UNIQUE VIOLATION on
         // the session identity — which aborts the PostgreSQL transaction
         // (25P02 for every later statement). The create arm therefore runs
-        // under a savepoint so the replay serve below can proceed on the
-        // SAME attempt transaction, as the read-semantics contract requires.
+        // under a savepoint so the replay serve below can proceed when the
+        // winner's row is visible, or retry on a fresh REPEATABLE READ snapshot
+        // when the winner committed after this snapshot began.
         sqlx::query("SAVEPOINT create_inventory_session_arm")
             .execute(&mut **transaction)
             .await?;
@@ -5281,13 +5189,15 @@ async fn create_inventory_snapshot_attempt(
             }
             Err(InventoryRepositoryError::Database(ref error)) if is_unique_violation(error) => {
                 // The concurrent winner committed (the create consumed this
-                // attempt's device). Un-abort the transaction, then the
-                // deterministic session identity means the replay serve locks
-                // the winner's row by construction; the final fence re-read
-                // covers any concurrent drift.
+                // attempt's device). Un-abort the transaction; if the winner's
+                // row is invisible in this REPEATABLE READ snapshot, retry on
+                // the next attempt so the replay sees it cleanly.
                 sqlx::query("ROLLBACK TO SAVEPOINT create_inventory_session_arm")
                     .execute(&mut **transaction)
                     .await?;
+                lock_inventory_session_row(transaction, inventory_session_id)
+                    .await?
+                    .ok_or(InventoryRepositoryError::SnapshotConflict)?;
                 None
             }
             Err(error) => return Err(error),
@@ -5296,7 +5206,7 @@ async fn create_inventory_snapshot_attempt(
         Some(device)
     };
 
-    prepare_initial_inventory_page(
+    serve_initial_inventory_page(
         transaction,
         device.map(Into::into),
         inventory_session_id,
@@ -5317,12 +5227,9 @@ async fn remote_group_session_digest(
     user_did: &str,
     device_id: Uuid,
     digest: &mut Sha256,
+    has_remote_group_memberships: bool,
 ) -> Result<(), InventoryRepositoryError> {
-    let indexed: bool =
-        sqlx::query_scalar("SELECT to_regclass('chat.remote_group_memberships') IS NOT NULL")
-            .fetch_one(&mut **transaction)
-            .await?;
-    if !indexed {
+    if !has_remote_group_memberships {
         return Ok(());
     }
     let memberships: Vec<(Uuid, String, i64)> = sqlx::query_as(
@@ -5385,6 +5292,9 @@ pub(crate) async fn create_inventory_snapshot_and_first_page(
     sealer: &CursorSealer,
     random: &mut (dyn SecureRandom + Send),
 ) -> Result<CanonicalInventoryResponse, InventoryRepositoryError> {
+    let schema_tables = catbird_server::db::chat_schema_table_presence(pool)
+        .await
+        .map_err(InventoryRepositoryError::Database)?;
     let attempts = admission
         .into_inventory_read_attempts(request.endpoint_nsid(), "GET")
         .map_err(InventoryRepositoryError::ReadAdmission)?;
@@ -5393,7 +5303,7 @@ pub(crate) async fn create_inventory_snapshot_and_first_page(
             .begin()
             .await
             .map_err(InventoryRepositoryError::Database)?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             .execute(&mut *transaction)
             .await
             .map_err(InventoryRepositoryError::Database)?;
@@ -5404,21 +5314,29 @@ pub(crate) async fn create_inventory_snapshot_and_first_page(
             expected_inventory_session_capability,
             sealer,
             random,
+            schema_tables.remote_group_memberships,
         )
         .await
         {
-            Ok(response) => {
-                transaction
-                    .commit()
-                    .await
-                    .map_err(InventoryRepositoryError::Database)?;
-                await_inventory_publication(response.not_before).await?;
-                return Ok(response.canonical);
-            }
-            // Only a moved head is retryable. Read admission and authority
-            // failures are deterministic: retrying them would only hide the
-            // semantic error behind `RetryCeiling`.
+            Ok(response) => match transaction.commit().await {
+                Ok(()) => return Ok(response),
+                Err(ref error) if is_serialization_failure(error) => {}
+                Err(error) => return Err(InventoryRepositoryError::Database(error)),
+            },
+            // Only snapshot/serialization conflicts are retryable. Read
+            // admission and authority failures are deterministic: retrying them
+            // would only hide the semantic error behind `RetryCeiling`.
             Err(InventoryRepositoryError::SnapshotConflict) => {
+                let _ = transaction.rollback().await;
+            }
+            Err(InventoryRepositoryError::ReadAuthority(
+                super::super::read_authority::ReadAuthorityError::SerializationConflict,
+            )) => {
+                let _ = transaction.rollback().await;
+            }
+            Err(InventoryRepositoryError::Database(ref error))
+                if is_serialization_failure(error) =>
+            {
                 let _ = transaction.rollback().await;
             }
             Err(error) => {
@@ -5714,6 +5632,13 @@ fn is_unique_violation(error: &sqlx::Error) -> bool {
     )
 }
 
+fn is_serialization_failure(error: &sqlx::Error) -> bool {
+    matches!(
+        error,
+        sqlx::Error::Database(database) if database.code().as_deref() == Some("40001")
+    )
+}
+
 // ===========================================================================
 // D-2 typed loaders: durable rows -> C1 checked projection sources.
 //
@@ -5742,9 +5667,324 @@ struct ConversationArmColumns {
     schedule_terminal_outer_entry_fingerprint: Option<Vec<u8>>,
 }
 
-/// One typed loader per `ConversationInventoryAuthority` arm.
-async fn conversation_projection_source(
+/// Set-based batched source rows for every authority arm in an inventory
+/// snapshot, loaded with a constant number of `= ANY($1)` queries.
+struct BatchedConversationSources {
+    states: std::collections::HashMap<Uuid, ConversationStateSourceRow>,
+    requests: std::collections::HashMap<
+        Uuid,
+        (
+            serde_json::Value,
+            catbird_server::blue_catbird::chat::DirectRequestState,
+        ),
+    >,
+    participants: std::collections::HashMap<Uuid, Vec<ConversationParticipantRow>>,
+    leaves: std::collections::HashMap<Uuid, Vec<ConversationLeafRow>>,
+    metadata: std::collections::HashMap<Uuid, ConversationMetadataRow>,
+    closes: std::collections::HashMap<Uuid, ConversationCloseSourceRow>,
+    terminal_proofs: std::collections::HashMap<Uuid, ScheduleTerminalProofRow>,
+}
+
+async fn load_batched_conversation_sources(
     transaction: &mut Transaction<'_, Postgres>,
+    authorities: &[super::super::read_authority::ConversationInventoryAuthority],
+    user_did: &str,
+    device_id: Uuid,
+) -> Result<BatchedConversationSources, InventoryRepositoryError> {
+    use std::collections::HashMap;
+
+    let mut state_ids = Vec::new();
+    let mut close_ids = Vec::new();
+    for authority in authorities {
+        match authority.arm() {
+            super::super::read_authority::ConversationInventoryArm::State { .. } => {
+                state_ids.push(authority.conversation_id());
+            }
+            super::super::read_authority::ConversationInventoryArm::Close { .. } => {
+                close_ids.push(authority.conversation_id());
+            }
+            super::super::read_authority::ConversationInventoryArm::Removal { .. } => {}
+        }
+    }
+
+    let mut states: HashMap<Uuid, ConversationStateSourceRow> =
+        HashMap::with_capacity(state_ids.len());
+    let mut requests = HashMap::new();
+    let mut participants: HashMap<Uuid, Vec<ConversationParticipantRow>> =
+        HashMap::with_capacity(state_ids.len());
+    let mut leaves: HashMap<Uuid, Vec<ConversationLeafRow>> =
+        HashMap::with_capacity(state_ids.len());
+    let mut metadata: HashMap<Uuid, ConversationMetadataRow> =
+        HashMap::with_capacity(state_ids.len());
+
+    if !state_ids.is_empty() {
+        let state_rows: Vec<BatchedConversationStateSourceRow> = sqlx::query_as(
+            r#"
+            SELECT conversation.conversation_id, conversation.protocol_version,
+                   conversation.kind, conversation.lifecycle,
+                   conversation.current_generation, conversation.current_state_version,
+                   conversation.is_remote, conversation.sequencer_ds,
+                   conversation.sequencer_term,
+                   state.group_id AS state_group_id, state.epoch AS state_epoch,
+                   state.group_context_hash AS state_group_context_hash,
+                   state.confirmation_tag AS state_confirmation_tag,
+                   state.producing_transition_id, transition.entry_seq AS snapshot_seq
+              FROM chat.conversations AS conversation
+              JOIN chat.generation_states AS state
+                ON state.conversation_id = conversation.conversation_id
+               AND state.generation = conversation.current_generation
+               AND state.state_version = conversation.current_state_version
+              JOIN chat.transitions AS transition
+                ON transition.transition_id = state.producing_transition_id
+             WHERE conversation.conversation_id = ANY($1)
+            "#,
+        )
+        .bind(&state_ids)
+        .fetch_all(&mut **transaction)
+        .await?;
+
+        let mut v2_state_ids = Vec::new();
+        for row in state_rows {
+            if row.protocol_version == "2" {
+                v2_state_ids.push(row.conversation_id);
+            }
+            states.insert(
+                row.conversation_id,
+                ConversationStateSourceRow {
+                    kind: row.kind,
+                    lifecycle: row.lifecycle,
+                    current_generation: row.current_generation,
+                    current_state_version: row.current_state_version,
+                    is_remote: row.is_remote,
+                    sequencer_ds: row.sequencer_ds,
+                    sequencer_term: row.sequencer_term,
+                    state_group_id: row.state_group_id,
+                    state_epoch: row.state_epoch,
+                    state_group_context_hash: row.state_group_context_hash,
+                    state_confirmation_tag: row.state_confirmation_tag,
+                    producing_transition_id: row.producing_transition_id,
+                    snapshot_seq: row.snapshot_seq,
+                },
+            );
+        }
+
+        if !v2_state_ids.is_empty() {
+            requests = super::direct_request_lifecycle::load_request_projections_batch(
+                transaction,
+                &v2_state_ids,
+                user_did,
+            )
+            .await?;
+        }
+
+        let participant_rows: Vec<BatchedConversationParticipantRow> = sqlx::query_as(
+            r#"
+            SELECT participant.conversation_id,
+                   participant.user_did, participant.status, participant.role,
+                   (SELECT count(*) FROM chat.member_devices leaf
+                     WHERE leaf.participant_period_id = participant.participant_period_id
+                       AND leaf.active) AS leaf_count,
+                   participant.invitation_transition_id,
+                   participant.created_by_did, participant.created_by_device_id
+              FROM chat.participants AS participant
+             WHERE participant.conversation_id = ANY($1)
+               AND participant.current_membership
+             ORDER BY participant.conversation_id, participant.user_did
+            "#,
+        )
+        .bind(&state_ids)
+        .fetch_all(&mut **transaction)
+        .await?;
+        for row in participant_rows {
+            participants
+                .entry(row.conversation_id)
+                .or_default()
+                .push(ConversationParticipantRow {
+                    user_did: row.user_did,
+                    status: row.status,
+                    role: row.role,
+                    leaf_count: row.leaf_count,
+                    invitation_transition_id: row.invitation_transition_id,
+                    created_by_did: row.created_by_did,
+                    created_by_device_id: row.created_by_device_id,
+                });
+        }
+
+        let leaf_rows: Vec<BatchedConversationLeafRow> = sqlx::query_as(
+            r#"
+            SELECT leaf.conversation_id,
+                   leaf.user_did, leaf.device_id, leaf.origin, leaf.leaf_key_id,
+                   device.status AS device_status, leaf.join_key_package_ref
+              FROM chat.member_devices AS leaf
+              JOIN chat.devices AS device
+                ON device.user_did = leaf.user_did
+               AND device.device_id = leaf.device_id
+             WHERE leaf.conversation_id = ANY($1)
+               AND leaf.active
+             ORDER BY leaf.conversation_id, leaf.user_did, leaf.device_id
+            "#,
+        )
+        .bind(&state_ids)
+        .fetch_all(&mut **transaction)
+        .await?;
+        for row in leaf_rows {
+            leaves
+                .entry(row.conversation_id)
+                .or_default()
+                .push(ConversationLeafRow {
+                    user_did: row.user_did,
+                    device_id: row.device_id,
+                    origin: row.origin,
+                    leaf_key_id: row.leaf_key_id,
+                    device_status: row.device_status,
+                    join_key_package_ref: row.join_key_package_ref,
+                });
+        }
+
+        let metadata_rows: Vec<BatchedConversationMetadataRow> = sqlx::query_as(
+            r#"
+            SELECT DISTINCT ON (ms.conversation_id)
+                   ms.conversation_id,
+                   ms.origin_transition_id, ms.metadata_version, ms.nonce, ms.ciphertext,
+                   ms.ciphertext_sha256, ms.ciphertext_size, ms.avatar_blob_id,
+                   ms.avatar_ciphertext_sha256, ms.avatar_ciphertext_size,
+                   ms.author_did, ms.author_device_id, ms.author_key_id, ms.author_public_key,
+                   ms.author_auth_generation, ms.author_origin_seq, ms.author_role,
+                   ms.author_device_status
+              FROM chat.metadata_snapshots AS ms
+              JOIN chat.conversations AS c
+                ON c.conversation_id = ms.conversation_id
+               AND ms.generation = c.current_generation
+               AND ms.state_version <= c.current_state_version
+             WHERE ms.conversation_id = ANY($1)
+             ORDER BY ms.conversation_id, ms.state_version DESC
+            "#,
+        )
+        .bind(&state_ids)
+        .fetch_all(&mut **transaction)
+        .await?;
+        for row in metadata_rows {
+            metadata.insert(
+                row.conversation_id,
+                ConversationMetadataRow {
+                    origin_transition_id: row.origin_transition_id,
+                    metadata_version: row.metadata_version,
+                    nonce: row.nonce,
+                    ciphertext: row.ciphertext,
+                    ciphertext_sha256: row.ciphertext_sha256,
+                    ciphertext_size: row.ciphertext_size,
+                    avatar_blob_id: row.avatar_blob_id,
+                    avatar_ciphertext_sha256: row.avatar_ciphertext_sha256,
+                    avatar_ciphertext_size: row.avatar_ciphertext_size,
+                    author_did: row.author_did,
+                    author_device_id: row.author_device_id,
+                    author_key_id: row.author_key_id,
+                    author_public_key: row.author_public_key,
+                    author_auth_generation: row.author_auth_generation,
+                    author_origin_seq: row.author_origin_seq,
+                    author_role: row.author_role,
+                    author_device_status: row.author_device_status,
+                },
+            );
+        }
+    }
+
+    let mut closes: HashMap<Uuid, ConversationCloseSourceRow> =
+        HashMap::with_capacity(close_ids.len());
+    let mut terminal_proofs: HashMap<Uuid, ScheduleTerminalProofRow> =
+        HashMap::with_capacity(close_ids.len());
+    if !close_ids.is_empty() {
+        let close_rows: Vec<BatchedConversationCloseSourceRow> = sqlx::query_as(
+            r#"
+            SELECT conversation.conversation_id,
+                   conversation.kind, conversation.lifecycle, conversation.closed_at,
+                   conversation.close_transition_id, conversation.close_generation,
+                   conversation.close_state_version, conversation.close_seq,
+                   transition.actor_did AS closed_by_did,
+                   transition.actor_device_id AS closed_by_device_id,
+                   entry.outer_entry_fingerprint AS close_outer_entry_fingerprint,
+                   state.group_id AS close_group_id, state.epoch AS close_epoch,
+                   state.group_context_hash AS close_group_context_hash,
+                   state.confirmation_tag AS close_confirmation_tag
+              FROM chat.conversations AS conversation
+              JOIN chat.transitions AS transition
+                ON transition.transition_id = conversation.close_transition_id
+              JOIN chat.entries AS entry
+                ON entry.conversation_id = conversation.conversation_id
+               AND entry.seq = conversation.close_seq
+              JOIN chat.generation_states AS state
+                ON state.conversation_id = conversation.conversation_id
+               AND state.generation = conversation.close_generation
+               AND state.state_version = conversation.close_state_version
+             WHERE conversation.conversation_id = ANY($1)
+            "#,
+        )
+        .bind(&close_ids)
+        .fetch_all(&mut **transaction)
+        .await?;
+        for row in close_rows {
+            closes.insert(
+                row.conversation_id,
+                ConversationCloseSourceRow {
+                    kind: row.kind,
+                    lifecycle: row.lifecycle,
+                    closed_at: row.closed_at,
+                    close_transition_id: row.close_transition_id,
+                    close_generation: row.close_generation,
+                    close_state_version: row.close_state_version,
+                    close_seq: row.close_seq,
+                    closed_by_did: row.closed_by_did,
+                    closed_by_device_id: row.closed_by_device_id,
+                    close_outer_entry_fingerprint: row.close_outer_entry_fingerprint,
+                    close_group_id: row.close_group_id,
+                    close_epoch: row.close_epoch,
+                    close_group_context_hash: row.close_group_context_hash,
+                    close_confirmation_tag: row.close_confirmation_tag,
+                },
+            );
+        }
+
+        let proof_rows: Vec<BatchedScheduleTerminalProofRow> = sqlx::query_as(
+            r#"
+            SELECT conversation_id, terminal_seq, transition_id, outer_entry_fingerprint
+              FROM chat.application_schedule_terminal_proofs
+             WHERE conversation_id = ANY($1)
+               AND recipient_did = $2
+               AND recipient_device_id = $3
+            "#,
+        )
+        .bind(&close_ids)
+        .bind(user_did)
+        .bind(device_id)
+        .fetch_all(&mut **transaction)
+        .await?;
+        for row in proof_rows {
+            terminal_proofs.insert(
+                row.conversation_id,
+                ScheduleTerminalProofRow {
+                    terminal_seq: row.terminal_seq,
+                    transition_id: row.transition_id,
+                    outer_entry_fingerprint: row.outer_entry_fingerprint,
+                },
+            );
+        }
+    }
+
+    Ok(BatchedConversationSources {
+        states,
+        requests,
+        participants,
+        leaves,
+        metadata,
+        closes,
+        terminal_proofs,
+    })
+}
+
+/// Pure typed builder for one `ConversationInventoryAuthority` arm from
+/// pre-loaded batched rows.
+fn conversation_projection_source_from_batch(
+    batched: &BatchedConversationSources,
     authority: &super::super::read_authority::ConversationInventoryAuthority,
     user_did: &str,
     device_id: Uuid,
@@ -5753,7 +5993,33 @@ async fn conversation_projection_source(
     let conversation_id = authority.conversation_id();
     match authority.arm() {
         super::super::read_authority::ConversationInventoryArm::State { .. } => {
-            load_conversation_state_source(transaction, conversation_id, user_did).await
+            let state = batched
+                .states
+                .get(&conversation_id)
+                .ok_or(InventoryRepositoryError::DurableRowInvalid)?;
+            let metadata = batched
+                .metadata
+                .get(&conversation_id)
+                .ok_or(InventoryRepositoryError::DurableRowInvalid)?;
+            let participant_rows = batched
+                .participants
+                .get(&conversation_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let leaf_rows = batched
+                .leaves
+                .get(&conversation_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let request = batched.requests.get(&conversation_id).cloned();
+            build_conversation_state_source(
+                conversation_id,
+                state,
+                participant_rows,
+                leaf_rows,
+                metadata,
+                request,
+            )
         }
         super::super::read_authority::ConversationInventoryArm::Removal {
             membership_interval_id,
@@ -5775,7 +6041,10 @@ async fn conversation_projection_source(
             closing_transition_id,
             closing_outer_entry_fingerprint,
         } => {
-            let row = load_conversation_close_source(transaction, conversation_id).await?;
+            let row = batched
+                .closes
+                .get(&conversation_id)
+                .ok_or(InventoryRepositoryError::DurableRowInvalid)?;
             ConversationProjectionSource::close(
                 &canonical_datetime(row.closed_at),
                 &row.closed_by_did,
@@ -5797,8 +6066,6 @@ async fn conversation_projection_source(
             )
             .map_err(InventoryRepositoryError::Projection)
             .and_then(|source| {
-                // The schedule-terminal proof must match the arm's terminal
-                // coordinates exactly; a mismatch is a spliced close.
                 if row.close_seq
                     != i64::try_from(*terminal_seq)
                         .map_err(|_| InventoryRepositoryError::DurableRowInvalid)?
@@ -5813,12 +6080,10 @@ async fn conversation_projection_source(
     }
 }
 
-/// The item-row provenance columns for one authority.
-async fn conversation_arm_columns(
-    transaction: &mut Transaction<'_, Postgres>,
+/// The item-row provenance columns for one authority from pre-loaded batched rows.
+fn conversation_arm_columns_from_batch(
+    batched: &BatchedConversationSources,
     authority: &super::super::read_authority::ConversationInventoryAuthority,
-    user_did: &str,
-    device_id: Uuid,
 ) -> Result<ConversationArmColumns, InventoryRepositoryError> {
     let arm = authority.arm();
     Ok(match arm {
@@ -5862,14 +6127,10 @@ async fn conversation_arm_columns(
             closing_transition_id,
             closing_outer_entry_fingerprint,
         } => {
-            let proof = load_schedule_terminal_proof(
-                transaction,
-                authority.conversation_id(),
-                user_did,
-                device_id,
-            )
-            .await?
-            .ok_or(InventoryRepositoryError::DurableRowInvalid)?;
+            let proof = batched
+                .terminal_proofs
+                .get(&authority.conversation_id())
+                .ok_or(InventoryRepositoryError::DurableRowInvalid)?;
             if proof.terminal_seq
                 != i64::try_from(*terminal_seq)
                     .map_err(|_| InventoryRepositoryError::DurableRowInvalid)?
@@ -5888,21 +6149,26 @@ async fn conversation_arm_columns(
                 interval_removed_at: None,
                 schedule_terminal_seq: Some(proof.terminal_seq),
                 schedule_terminal_transition_id: Some(proof.transition_id),
-                schedule_terminal_outer_entry_fingerprint: Some(proof.outer_entry_fingerprint),
+                schedule_terminal_outer_entry_fingerprint: Some(
+                    proof.outer_entry_fingerprint.clone(),
+                ),
             }
         }
     })
 }
 
-/// The full checked conversation-state source: conversations row, current
-/// generation state + producing transition seq, current participants, active
-/// leaves, and the current metadata snapshot. Any missing/extra field or a
-/// state without its metadata snapshot fails before materialization.
-
-pub(crate) async fn load_conversation_state_source(
-    transaction: &mut Transaction<'_, Postgres>,
+/// Pure builder for one conversation-state projection source, shared by both
+/// the batched inventory snapshot loader and the single-conversation loader.
+fn build_conversation_state_source(
     conversation_id: Uuid,
-    requester_did: &str,
+    state: &ConversationStateSourceRow,
+    participant_rows: &[ConversationParticipantRow],
+    leaf_rows: &[ConversationLeafRow],
+    metadata: &ConversationMetadataRow,
+    request: Option<(
+        serde_json::Value,
+        catbird_server::blue_catbird::chat::DirectRequestState,
+    )>,
 ) -> Result<
     crate::chat_protocol::read_projection::ConversationProjectionSource,
     InventoryRepositoryError,
@@ -5912,36 +6178,6 @@ pub(crate) async fn load_conversation_state_source(
         CheckedMetadataAuthorProof, CheckedMetadataAvatarBinding, CheckedMetadataCryptoContext,
         CheckedMetadataSnapshot, CheckedParticipantView, ConversationProjectionSource,
     };
-    let request = super::direct_request_lifecycle::load_request_projection(
-        transaction,
-        conversation_id,
-        requester_did,
-    )
-    .await?;
-    let state: ConversationStateSourceRow = sqlx::query_as(
-        r#"
-        SELECT conversation.kind, conversation.lifecycle,
-               conversation.current_generation, conversation.current_state_version,
-               conversation.is_remote, conversation.sequencer_ds,
-               conversation.sequencer_term,
-               state.group_id AS state_group_id, state.epoch AS state_epoch,
-               state.group_context_hash AS state_group_context_hash,
-               state.confirmation_tag AS state_confirmation_tag,
-               state.producing_transition_id, transition.entry_seq AS snapshot_seq
-          FROM chat.conversations AS conversation
-          JOIN chat.generation_states AS state
-            ON state.conversation_id = conversation.conversation_id
-           AND state.generation = conversation.current_generation
-           AND state.state_version = conversation.current_state_version
-          JOIN chat.transitions AS transition
-            ON transition.transition_id = state.producing_transition_id
-         WHERE conversation.conversation_id = $1
-        "#,
-    )
-    .bind(conversation_id)
-    .fetch_optional(&mut **transaction)
-    .await?
-    .ok_or(InventoryRepositoryError::DurableRowInvalid)?;
 
     let coordinates = CheckedConversationCoordinates::new(
         &conversation_id.to_string(),
@@ -5955,23 +6191,6 @@ pub(crate) async fn load_conversation_state_source(
     )
     .map_err(InventoryRepositoryError::Projection)?;
 
-    let participant_rows: Vec<ConversationParticipantRow> = sqlx::query_as(
-        r#"
-        SELECT participant.user_did, participant.status, participant.role,
-               (SELECT count(*) FROM chat.member_devices leaf
-                 WHERE leaf.participant_period_id = participant.participant_period_id
-                   AND leaf.active) AS leaf_count,
-               participant.invitation_transition_id,
-               participant.created_by_did, participant.created_by_device_id
-          FROM chat.participants AS participant
-         WHERE participant.conversation_id = $1
-           AND participant.current_membership
-         ORDER BY participant.user_did
-        "#,
-    )
-    .bind(conversation_id)
-    .fetch_all(&mut **transaction)
-    .await?;
     let mut participants = Vec::with_capacity(participant_rows.len());
     for row in participant_rows {
         let invitation_provenance = match row.invitation_transition_id {
@@ -6007,22 +6226,6 @@ pub(crate) async fn load_conversation_state_source(
         );
     }
 
-    let leaf_rows: Vec<ConversationLeafRow> = sqlx::query_as(
-        r#"
-        SELECT leaf.user_did, leaf.device_id, leaf.origin, leaf.leaf_key_id,
-               device.status AS device_status, leaf.join_key_package_ref
-          FROM chat.member_devices AS leaf
-          JOIN chat.devices AS device
-            ON device.user_did = leaf.user_did
-           AND device.device_id = leaf.device_id
-         WHERE leaf.conversation_id = $1
-           AND leaf.active
-         ORDER BY leaf.user_did, leaf.device_id
-        "#,
-    )
-    .bind(conversation_id)
-    .fetch_all(&mut **transaction)
-    .await?;
     let mut leaves = Vec::with_capacity(leaf_rows.len());
     for row in leaf_rows {
         leaves.push(
@@ -6037,27 +6240,6 @@ pub(crate) async fn load_conversation_state_source(
             .map_err(InventoryRepositoryError::Projection)?,
         );
     }
-
-    let metadata: ConversationMetadataRow = sqlx::query_as(
-        r#"
-        SELECT origin_transition_id, metadata_version, nonce, ciphertext,
-               ciphertext_sha256, ciphertext_size, avatar_blob_id,
-               avatar_ciphertext_sha256, avatar_ciphertext_size,
-               author_did, author_device_id, author_key_id, author_public_key,
-               author_auth_generation, author_origin_seq, author_role,
-               author_device_status
-          FROM chat.metadata_snapshots
-         WHERE conversation_id = $1 AND generation = $2 AND state_version <= $3
-         ORDER BY state_version DESC
-         LIMIT 1
-        "#,
-    )
-    .bind(conversation_id)
-    .bind(state.current_generation)
-    .bind(state.current_state_version)
-    .fetch_optional(&mut **transaction)
-    .await?
-    .ok_or(InventoryRepositoryError::DurableRowInvalid)?;
 
     let metadata_coordinate = CheckedMetadataCryptoContext::new(
         conversation_id.as_bytes(),
@@ -6133,11 +6315,142 @@ pub(crate) async fn load_conversation_state_source(
     }
 }
 
-pub(crate) async fn load_remote_transport_conversation_source(
+/// The full checked conversation-state source: conversations row, current
+/// generation state + producing transition seq, current participants, active
+/// leaves, and the current metadata snapshot. Any missing/extra field or a
+/// state without its metadata snapshot fails before materialization.
+
+pub(crate) async fn load_conversation_state_source(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
     requester_did: &str,
-    requester_device_id: Uuid,
+) -> Result<
+    crate::chat_protocol::read_projection::ConversationProjectionSource,
+    InventoryRepositoryError,
+> {
+    let request = super::direct_request_lifecycle::load_request_projection(
+        transaction,
+        conversation_id,
+        requester_did,
+    )
+    .await?;
+    let state: ConversationStateSourceRow = sqlx::query_as(
+        r#"
+        SELECT conversation.kind, conversation.lifecycle,
+               conversation.current_generation, conversation.current_state_version,
+               conversation.is_remote, conversation.sequencer_ds,
+               conversation.sequencer_term,
+               state.group_id AS state_group_id, state.epoch AS state_epoch,
+               state.group_context_hash AS state_group_context_hash,
+               state.confirmation_tag AS state_confirmation_tag,
+               state.producing_transition_id, transition.entry_seq AS snapshot_seq
+          FROM chat.conversations AS conversation
+          JOIN chat.generation_states AS state
+            ON state.conversation_id = conversation.conversation_id
+           AND state.generation = conversation.current_generation
+           AND state.state_version = conversation.current_state_version
+          JOIN chat.transitions AS transition
+            ON transition.transition_id = state.producing_transition_id
+         WHERE conversation.conversation_id = $1
+        "#,
+    )
+    .bind(conversation_id)
+    .fetch_optional(&mut **transaction)
+    .await?
+    .ok_or(InventoryRepositoryError::DurableRowInvalid)?;
+
+    let participant_rows: Vec<ConversationParticipantRow> = sqlx::query_as(
+        r#"
+        SELECT participant.user_did, participant.status, participant.role,
+               (SELECT count(*) FROM chat.member_devices leaf
+                 WHERE leaf.participant_period_id = participant.participant_period_id
+                   AND leaf.active) AS leaf_count,
+               participant.invitation_transition_id,
+               participant.created_by_did, participant.created_by_device_id
+          FROM chat.participants AS participant
+         WHERE participant.conversation_id = $1
+           AND participant.current_membership
+         ORDER BY participant.user_did
+        "#,
+    )
+    .bind(conversation_id)
+    .fetch_all(&mut **transaction)
+    .await?;
+
+    let leaf_rows: Vec<ConversationLeafRow> = sqlx::query_as(
+        r#"
+        SELECT leaf.user_did, leaf.device_id, leaf.origin, leaf.leaf_key_id,
+               device.status AS device_status, leaf.join_key_package_ref
+          FROM chat.member_devices AS leaf
+          JOIN chat.devices AS device
+            ON device.user_did = leaf.user_did
+           AND device.device_id = leaf.device_id
+         WHERE leaf.conversation_id = $1
+           AND leaf.active
+         ORDER BY leaf.user_did, leaf.device_id
+        "#,
+    )
+    .bind(conversation_id)
+    .fetch_all(&mut **transaction)
+    .await?;
+
+    let metadata: ConversationMetadataRow = sqlx::query_as(
+        r#"
+        SELECT origin_transition_id, metadata_version, nonce, ciphertext,
+               ciphertext_sha256, ciphertext_size, avatar_blob_id,
+               avatar_ciphertext_sha256, avatar_ciphertext_size,
+               author_did, author_device_id, author_key_id, author_public_key,
+               author_auth_generation, author_origin_seq, author_role,
+               author_device_status
+          FROM chat.metadata_snapshots
+         WHERE conversation_id = $1 AND generation = $2 AND state_version <= $3
+         ORDER BY state_version DESC
+         LIMIT 1
+        "#,
+    )
+    .bind(conversation_id)
+    .bind(state.current_generation)
+    .bind(state.current_state_version)
+    .fetch_optional(&mut **transaction)
+    .await?
+    .ok_or(InventoryRepositoryError::DurableRowInvalid)?;
+
+    build_conversation_state_source(
+        conversation_id,
+        &state,
+        &participant_rows,
+        &leaf_rows,
+        &metadata,
+        request,
+    )
+}
+
+#[derive(Debug, FromRow)]
+struct RemoteTransportInboxRow {
+    delivery_id: Uuid,
+    request_id: Uuid,
+    conversation_id: Uuid,
+    first_message_id: Uuid,
+    coordinator_did: String,
+    sender_did: String,
+    sender_device_id: Uuid,
+    recipient_did: String,
+    recipient_device_id: Uuid,
+    signed_publication: Option<Vec<u8>>,
+    redacted_request_entry: Option<Vec<u8>>,
+    provenance: Vec<u8>,
+    status: String,
+    acceptance_proof: Option<Vec<u8>>,
+}
+
+/// Pure builder for one remote v2 transport-inbox conversation source, shared
+/// by both the batched snapshot loader and the single-conversation loader.
+fn build_remote_transport_conversation_source(
+    row: &RemoteTransportInboxRow,
+    requester_did: &str,
+    sender_signing_key: Option<&[u8]>,
+    recipient_key_id: &str,
+    pkg_ref: &[u8],
 ) -> Result<
     (
         Uuid,
@@ -6152,43 +6465,8 @@ pub(crate) async fn load_remote_transport_conversation_source(
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde_json::Value;
-    use sqlx::Row;
 
-    let row = sqlx::query(
-        "SELECT delivery_id, request_id, conversation_id, first_message_id, \
-                coordinator_did, sender_did, sender_device_id, \
-                recipient_did, recipient_device_id, \
-                signed_publication, redacted_request_entry, full_welcome, full_welcome_sha256, \
-                provenance, publication_receipt, import_until, status, \
-                acceptance_proof, acceptance_outcome \
-           FROM chat.direct_request_transport_inbox \
-          WHERE conversation_id = $1 \
-            AND recipient_did = $2 \
-            AND recipient_device_id = $3",
-    )
-    .bind(conversation_id)
-    .bind(requester_did)
-    .bind(requester_device_id)
-    .fetch_optional(&mut **transaction)
-    .await?
-    .ok_or(InventoryRepositoryError::DurableRowInvalid)?;
-
-    let delivery_id: Uuid = row.try_get("delivery_id")?;
-    let request_id: Uuid = row.try_get("request_id")?;
-    let first_message_id: Uuid = row.try_get("first_message_id")?;
-    let sender_did: String = row.try_get("sender_did")?;
-    let sender_device_id: Uuid = row.try_get("sender_device_id")?;
-    let recipient_did: String = row.try_get("recipient_did")?;
-    let recipient_device_id: Uuid = row.try_get("recipient_device_id")?;
-    let signed_pub_bytes: Option<Vec<u8>> = row.try_get("signed_publication")?;
-    let redacted_entry: Option<Vec<u8>> = row.try_get("redacted_request_entry")?;
-    let provenance_bytes: Vec<u8> = row.try_get("provenance")?;
-    let status: String = row.try_get("status")?;
-    let acceptance_proof: Option<Vec<u8>> = row.try_get("acceptance_proof")?;
-
-    // Once the opening ciphertext was pruned (O7) the redacted entry's publication
-    // keeps every other signed field; it was verified before it was stored.
-    let signed_val: Value = match (&signed_pub_bytes, &redacted_entry) {
+    let signed_val: Value = match (&row.signed_publication, &row.redacted_request_entry) {
         (Some(bytes), _) => serde_json::from_slice(bytes)
             .map_err(|_| InventoryRepositoryError::DurableRowInvalid)?,
         (None, Some(redacted)) => serde_json::from_slice::<Value>(redacted)
@@ -6198,34 +6476,23 @@ pub(crate) async fn load_remote_transport_conversation_source(
     };
     let body = &signed_val["body"];
 
-    if let Some(signed_pub_bytes) = &signed_pub_bytes {
-        let sender_key: Vec<u8> = sqlx::query_scalar(
-            "SELECT sender_signing_key FROM chat.direct_request_remote_leases \
-              WHERE request_id = $1 AND recipient_did = $2 AND owner_device_id = $3 \
-                AND sender_signing_key IS NOT NULL LIMIT 1",
-        )
-        .bind(request_id)
-        .bind(&recipient_did)
-        .bind(recipient_device_id)
-        .fetch_optional(&mut **transaction)
-        .await?
-        .ok_or(InventoryRepositoryError::DurableRowInvalid)?;
-
+    if let Some(signed_pub_bytes) = &row.signed_publication {
+        let sender_key = sender_signing_key.ok_or(InventoryRepositoryError::DurableRowInvalid)?;
         crate::chat_protocol::direct_request_transcript::verify_signed_request(
             crate::chat_protocol::direct_request_transcript::DirectRequestKind::Publish,
             signed_pub_bytes,
-            &sender_key,
+            sender_key,
         )
         .map_err(|_| InventoryRepositoryError::DurableRowInvalid)?;
     }
 
     let next = &body["next"];
-    let state_version = if status == "accepted" {
+    let state_version = if row.status == "accepted" {
         2
     } else {
         next["stateVersion"].as_i64().unwrap_or(1).max(1)
     };
-    let lifecycle = if status == "rejected" || status == "expired" {
+    let lifecycle = if row.status == "rejected" || row.status == "expired" {
         "superseded"
     } else {
         "active"
@@ -6254,7 +6521,7 @@ pub(crate) async fn load_remote_transport_conversation_source(
         .map_err(|_| InventoryRepositoryError::DurableRowInvalid)?;
 
     let coordinates = CheckedConversationCoordinates::new(
-        &conversation_id.to_string(),
+        &row.conversation_id.to_string(),
         next["generation"].as_i64().unwrap_or(0),
         state_version,
         &group_id,
@@ -6265,45 +6532,12 @@ pub(crate) async fn load_remote_transport_conversation_source(
     )
     .map_err(InventoryRepositoryError::Projection)?;
 
-    let prov: Value = serde_json::from_slice(&provenance_bytes)
-        .map_err(|_| InventoryRepositoryError::DurableRowInvalid)?;
-    let pkg_ref_b64 = prov["keyPackageRef"]
-        .as_str()
-        .ok_or(InventoryRepositoryError::DurableRowInvalid)?;
-    let pkg_ref = STANDARD
-        .decode(pkg_ref_b64)
-        .map_err(|_| InventoryRepositoryError::DurableRowInvalid)?;
-
-    let recipient_key_id: String = match sqlx::query_scalar(
-        "SELECT owner_key_id FROM chat.direct_request_grants WHERE key_package_ref = $1",
-    )
-    .bind(&pkg_ref)
-    .fetch_optional(&mut **transaction)
-    .await?
-    {
-        Some(k) => k,
-        None => sqlx::query_scalar(
-            "SELECT k.key_id FROM chat.device_keys k JOIN chat.devices d USING(user_did,device_id) \
-              WHERE k.user_did=$1 AND k.device_id=$2 AND k.revoked_at IS NULL \
-                AND k.enrollment_auth_generation<=d.auth_generation \
-                AND NOT EXISTS(SELECT 1 FROM chat.device_keys newer \
-                    WHERE newer.user_did=k.user_did AND newer.device_id=k.device_id \
-                      AND newer.enrollment_auth_generation>k.enrollment_auth_generation \
-                      AND newer.enrollment_auth_generation<=d.auth_generation)",
-        )
-        .bind(&recipient_did)
-        .bind(recipient_device_id)
-        .fetch_optional(&mut **transaction)
-        .await?
-        .ok_or(InventoryRepositoryError::DurableRowInvalid)?,
-    };
-
     let sender_key_id = body["keyId"]
         .as_str()
         .ok_or(InventoryRepositoryError::DurableRowInvalid)?;
     let sender_leaf = CheckedDeviceLeafView::new(
-        &sender_did,
-        &sender_device_id.to_string(),
+        &row.sender_did,
+        &row.sender_device_id.to_string(),
         "genesis",
         sender_key_id,
         "active",
@@ -6311,16 +6545,18 @@ pub(crate) async fn load_remote_transport_conversation_source(
     )
     .map_err(InventoryRepositoryError::Projection)?;
     let recipient_leaf = CheckedDeviceLeafView::new(
-        &recipient_did,
-        &recipient_device_id.to_string(),
+        &row.recipient_did,
+        &row.recipient_device_id.to_string(),
         "keyPackage",
-        &recipient_key_id,
+        recipient_key_id,
         "active",
-        Some(&pkg_ref),
+        Some(pkg_ref),
     )
     .map_err(InventoryRepositoryError::Projection)?;
 
-    let leaves = if (&sender_did, sender_device_id) <= (&recipient_did, recipient_device_id) {
+    let leaves = if (&row.sender_did, row.sender_device_id)
+        <= (&row.recipient_did, row.recipient_device_id)
+    {
         vec![sender_leaf, recipient_leaf]
     } else {
         vec![recipient_leaf, sender_leaf]
@@ -6438,21 +6674,22 @@ pub(crate) async fn load_remote_transport_conversation_source(
     )
     .map_err(InventoryRepositoryError::Projection)?;
 
-    let sender_participant = CheckedParticipantView::new(&sender_did, "admin", "active", 1, None)
-        .map_err(InventoryRepositoryError::Projection)?;
+    let sender_participant =
+        CheckedParticipantView::new(&row.sender_did, "admin", "active", 1, None)
+            .map_err(InventoryRepositoryError::Projection)?;
 
     let invitation = Some(
         CheckedInvitationProvenance::new(
-            &request_id.to_string(),
-            &sender_did,
-            &sender_device_id.to_string(),
+            &row.request_id.to_string(),
+            &row.sender_did,
+            &row.sender_device_id.to_string(),
         )
         .map_err(InventoryRepositoryError::Projection)?,
     );
     let recipient_participant = CheckedParticipantView::for_direct_request(
-        &recipient_did,
+        &row.recipient_did,
         "admin",
-        if status == "accepted" {
+        if row.status == "accepted" {
             "active"
         } else {
             "pending"
@@ -6463,15 +6700,12 @@ pub(crate) async fn load_remote_transport_conversation_source(
     )
     .map_err(InventoryRepositoryError::Projection)?;
 
-    let participants = if sender_did <= recipient_did {
+    let participants = if row.sender_did <= row.recipient_did {
         vec![sender_participant, recipient_participant]
     } else {
         vec![recipient_participant, sender_participant]
     };
 
-    // A remote request-born conversation is sequenced by its coordinator home
-    // (main's projection now carries the sequencer identity and term).
-    let coordinator_did: String = row.try_get("coordinator_did")?;
     let source = ConversationProjectionSource::state(
         INVENTORY_CIPHER_SUITE_V1,
         "direct",
@@ -6479,30 +6713,30 @@ pub(crate) async fn load_remote_transport_conversation_source(
         leaves,
         metadata_snapshot,
         participants,
-        &coordinator_did,
+        &row.coordinator_did,
         0,
         1,
     )
     .map_err(InventoryRepositoryError::Projection)?;
 
-    let consent = match status.as_str() {
+    let consent = match row.status.as_str() {
         "accepted" => "accepted",
         "rejected" | "expired" => "closed",
-        _ if requester_did == recipient_did => "incomingPending",
+        _ if requester_did == row.recipient_did => "incomingPending",
         _ => "outgoingPending",
     };
 
     let mut dr_val = serde_json::json!({
-        "requestId": request_id.to_string(),
-        "senderDid": sender_did,
-        "recipientDid": recipient_did,
-        "firstMessageId": first_message_id.to_string(),
+        "requestId": row.request_id.to_string(),
+        "senderDid": row.sender_did,
+        "recipientDid": row.recipient_did,
+        "firstMessageId": row.first_message_id.to_string(),
         "contextHash": body["contextHash"],
         "preparationDigest": body["preparationDigest"],
         "importUntil": body["importUntil"],
         "consent": consent,
     });
-    if let Some(proof_bytes) = &acceptance_proof {
+    if let Some(proof_bytes) = &row.acceptance_proof {
         if let Ok(proof_json) = serde_json::from_slice::<Value>(proof_bytes) {
             dr_val["acceptanceProof"] = proof_json;
         }
@@ -6518,7 +6752,320 @@ pub(crate) async fn load_remote_transport_conversation_source(
         .with_direct_request(direct_request)
         .map_err(InventoryRepositoryError::Projection)?;
 
-    Ok((delivery_id, source))
+    Ok((row.delivery_id, source))
+}
+
+async fn load_batched_remote_transport_conversation_sources(
+    transaction: &mut Transaction<'_, Postgres>,
+    requester_did: &str,
+    requester_device_id: Uuid,
+    observed_at: DateTime<Utc>,
+    exclude_conversation_ids: &std::collections::HashSet<Uuid>,
+) -> Result<
+    Vec<(
+        Uuid,
+        Uuid,
+        crate::chat_protocol::read_projection::ConversationProjectionSource,
+    )>,
+    InventoryRepositoryError,
+> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use serde_json::Value;
+    use std::collections::HashMap;
+
+    let all_rows: Vec<RemoteTransportInboxRow> = sqlx::query_as(
+        "SELECT delivery_id, request_id, conversation_id, first_message_id, \
+                coordinator_did, sender_did, sender_device_id, \
+                recipient_did, recipient_device_id, \
+                signed_publication, redacted_request_entry, \
+                provenance, status, acceptance_proof \
+           FROM chat.direct_request_transport_inbox \
+          WHERE recipient_did = $1 \
+            AND recipient_device_id = $2 \
+            AND (status = 'accepted' OR (status = 'pending' AND import_until > $3)) \
+          ORDER BY conversation_id",
+    )
+    .bind(requester_did)
+    .bind(requester_device_id)
+    .bind(observed_at)
+    .fetch_all(&mut **transaction)
+    .await?;
+
+    let rows: Vec<RemoteTransportInboxRow> = all_rows
+        .into_iter()
+        .filter(|row| !exclude_conversation_ids.contains(&row.conversation_id))
+        .collect();
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let signed_request_ids: Vec<Uuid> = rows
+        .iter()
+        .filter(|row| row.signed_publication.is_some())
+        .map(|row| row.request_id)
+        .collect();
+    let mut sender_keys: HashMap<Uuid, Vec<u8>> = HashMap::new();
+    if !signed_request_ids.is_empty() {
+        let lease_rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
+            "SELECT DISTINCT ON (request_id) request_id, sender_signing_key \
+               FROM chat.direct_request_remote_leases \
+              WHERE request_id = ANY($1) \
+                AND recipient_did = $2 \
+                AND owner_device_id = $3 \
+                AND sender_signing_key IS NOT NULL \
+              ORDER BY request_id",
+        )
+        .bind(&signed_request_ids)
+        .bind(requester_did)
+        .bind(requester_device_id)
+        .fetch_all(&mut **transaction)
+        .await?;
+        for (request_id, key) in lease_rows {
+            sender_keys.insert(request_id, key);
+        }
+    }
+
+    let mut pkg_refs: Vec<Vec<u8>> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let prov: Value = serde_json::from_slice(&row.provenance)
+            .map_err(|_| InventoryRepositoryError::DurableRowInvalid)?;
+        let pkg_ref_b64 = prov["keyPackageRef"]
+            .as_str()
+            .ok_or(InventoryRepositoryError::DurableRowInvalid)?;
+        let pkg_ref = STANDARD
+            .decode(pkg_ref_b64)
+            .map_err(|_| InventoryRepositoryError::DurableRowInvalid)?;
+        pkg_refs.push(pkg_ref);
+    }
+
+    let grant_rows: Vec<(Vec<u8>, String)> = sqlx::query_as(
+        "SELECT key_package_ref, owner_key_id \
+           FROM chat.direct_request_grants \
+          WHERE key_package_ref = ANY($1)",
+    )
+    .bind(&pkg_refs)
+    .fetch_all(&mut **transaction)
+    .await?;
+    let grant_keys: HashMap<Vec<u8>, String> = grant_rows.into_iter().collect();
+
+    let fallback_key_id: Option<String> = if pkg_refs.iter().any(|r| !grant_keys.contains_key(r)) {
+        sqlx::query_scalar(
+            "SELECT k.key_id FROM chat.device_keys k JOIN chat.devices d USING(user_did,device_id) \
+              WHERE k.user_did=$1 AND k.device_id=$2 AND k.revoked_at IS NULL \
+                AND k.enrollment_auth_generation<=d.auth_generation \
+                AND NOT EXISTS(SELECT 1 FROM chat.device_keys newer \
+                    WHERE newer.user_did=k.user_did AND newer.device_id=k.device_id \
+                      AND newer.enrollment_auth_generation>k.enrollment_auth_generation \
+                      AND newer.enrollment_auth_generation<=d.auth_generation)",
+        )
+        .bind(requester_did)
+        .bind(requester_device_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+    } else {
+        None
+    };
+
+    let mut out = Vec::with_capacity(rows.len());
+    for (row, pkg_ref) in rows.iter().zip(pkg_refs.iter()) {
+        let recipient_key_id = grant_keys
+            .get(pkg_ref)
+            .or(fallback_key_id.as_ref())
+            .ok_or(InventoryRepositoryError::DurableRowInvalid)?;
+        let (delivery_id, source) = build_remote_transport_conversation_source(
+            row,
+            requester_did,
+            sender_keys.get(&row.request_id).map(Vec::as_slice),
+            recipient_key_id,
+            pkg_ref,
+        )?;
+        out.push((row.conversation_id, delivery_id, source));
+    }
+    Ok(out)
+}
+
+pub(crate) async fn load_remote_transport_conversation_source(
+    transaction: &mut Transaction<'_, Postgres>,
+    conversation_id: Uuid,
+    requester_did: &str,
+    requester_device_id: Uuid,
+) -> Result<
+    (
+        Uuid,
+        crate::chat_protocol::read_projection::ConversationProjectionSource,
+    ),
+    InventoryRepositoryError,
+> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use serde_json::Value;
+
+    let row: RemoteTransportInboxRow = sqlx::query_as(
+        "SELECT delivery_id, request_id, conversation_id, first_message_id, \
+                coordinator_did, sender_did, sender_device_id, \
+                recipient_did, recipient_device_id, \
+                signed_publication, redacted_request_entry, \
+                provenance, status, acceptance_proof \
+           FROM chat.direct_request_transport_inbox \
+          WHERE conversation_id = $1 \
+            AND recipient_did = $2 \
+            AND recipient_device_id = $3",
+    )
+    .bind(conversation_id)
+    .bind(requester_did)
+    .bind(requester_device_id)
+    .fetch_optional(&mut **transaction)
+    .await?
+    .ok_or(InventoryRepositoryError::DurableRowInvalid)?;
+
+    let sender_key: Option<Vec<u8>> = if row.signed_publication.is_some() {
+        Some(
+            sqlx::query_scalar(
+                "SELECT sender_signing_key FROM chat.direct_request_remote_leases \
+                  WHERE request_id = $1 AND recipient_did = $2 AND owner_device_id = $3 \
+                    AND sender_signing_key IS NOT NULL LIMIT 1",
+            )
+            .bind(row.request_id)
+            .bind(&row.recipient_did)
+            .bind(row.recipient_device_id)
+            .fetch_optional(&mut **transaction)
+            .await?
+            .ok_or(InventoryRepositoryError::DurableRowInvalid)?,
+        )
+    } else {
+        None
+    };
+
+    let prov: Value = serde_json::from_slice(&row.provenance)
+        .map_err(|_| InventoryRepositoryError::DurableRowInvalid)?;
+    let pkg_ref_b64 = prov["keyPackageRef"]
+        .as_str()
+        .ok_or(InventoryRepositoryError::DurableRowInvalid)?;
+    let pkg_ref = STANDARD
+        .decode(pkg_ref_b64)
+        .map_err(|_| InventoryRepositoryError::DurableRowInvalid)?;
+
+    let recipient_key_id: String = match sqlx::query_scalar(
+        "SELECT owner_key_id FROM chat.direct_request_grants WHERE key_package_ref = $1",
+    )
+    .bind(&pkg_ref)
+    .fetch_optional(&mut **transaction)
+    .await?
+    {
+        Some(k) => k,
+        None => sqlx::query_scalar(
+            "SELECT k.key_id FROM chat.device_keys k JOIN chat.devices d USING(user_did,device_id) \
+              WHERE k.user_did=$1 AND k.device_id=$2 AND k.revoked_at IS NULL \
+                AND k.enrollment_auth_generation<=d.auth_generation \
+                AND NOT EXISTS(SELECT 1 FROM chat.device_keys newer \
+                    WHERE newer.user_did=k.user_did AND newer.device_id=k.device_id \
+                      AND newer.enrollment_auth_generation>k.enrollment_auth_generation \
+                      AND newer.enrollment_auth_generation<=d.auth_generation)",
+        )
+        .bind(&row.recipient_did)
+        .bind(row.recipient_device_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+        .ok_or(InventoryRepositoryError::DurableRowInvalid)?,
+    };
+
+    build_remote_transport_conversation_source(
+        &row,
+        requester_did,
+        sender_key.as_deref(),
+        &recipient_key_id,
+        &pkg_ref,
+    )
+}
+
+#[derive(Debug, FromRow)]
+struct BatchedConversationStateSourceRow {
+    conversation_id: Uuid,
+    protocol_version: String,
+    kind: String,
+    lifecycle: String,
+    current_generation: i64,
+    current_state_version: i64,
+    is_remote: bool,
+    sequencer_ds: Option<String>,
+    sequencer_term: i64,
+    state_group_id: Vec<u8>,
+    state_epoch: i64,
+    state_group_context_hash: Vec<u8>,
+    state_confirmation_tag: Vec<u8>,
+    producing_transition_id: Uuid,
+    snapshot_seq: i64,
+}
+
+#[derive(Debug, FromRow)]
+struct BatchedConversationParticipantRow {
+    conversation_id: Uuid,
+    user_did: String,
+    status: String,
+    role: String,
+    leaf_count: i64,
+    invitation_transition_id: Option<Uuid>,
+    created_by_did: String,
+    created_by_device_id: Uuid,
+}
+
+#[derive(Debug, FromRow)]
+struct BatchedConversationLeafRow {
+    conversation_id: Uuid,
+    user_did: String,
+    device_id: Uuid,
+    origin: String,
+    leaf_key_id: String,
+    device_status: String,
+    join_key_package_ref: Option<Vec<u8>>,
+}
+
+#[derive(Debug, FromRow)]
+struct BatchedConversationMetadataRow {
+    conversation_id: Uuid,
+    origin_transition_id: Uuid,
+    metadata_version: i64,
+    nonce: Vec<u8>,
+    ciphertext: Vec<u8>,
+    ciphertext_sha256: Vec<u8>,
+    ciphertext_size: i64,
+    avatar_blob_id: Option<Uuid>,
+    avatar_ciphertext_sha256: Option<Vec<u8>>,
+    avatar_ciphertext_size: Option<i64>,
+    author_did: String,
+    author_device_id: Uuid,
+    author_key_id: String,
+    author_public_key: Vec<u8>,
+    author_auth_generation: i64,
+    author_origin_seq: i64,
+    author_role: String,
+    author_device_status: String,
+}
+
+#[derive(Debug, FromRow)]
+struct BatchedConversationCloseSourceRow {
+    conversation_id: Uuid,
+    kind: String,
+    lifecycle: String,
+    closed_at: DateTime<Utc>,
+    close_transition_id: Uuid,
+    close_generation: i64,
+    close_state_version: i64,
+    close_seq: i64,
+    closed_by_did: String,
+    closed_by_device_id: Uuid,
+    close_outer_entry_fingerprint: Vec<u8>,
+    close_group_id: Vec<u8>,
+    close_epoch: i64,
+    close_group_context_hash: Vec<u8>,
+    close_confirmation_tag: Vec<u8>,
+}
+
+#[derive(Debug, FromRow)]
+struct BatchedScheduleTerminalProofRow {
+    conversation_id: Uuid,
+    terminal_seq: i64,
+    transition_id: Uuid,
+    outer_entry_fingerprint: Vec<u8>,
 }
 
 #[derive(Debug, FromRow)]
@@ -6580,42 +7127,6 @@ struct ConversationMetadataRow {
     author_device_status: String,
 }
 
-/// The close-arm source: the conversation's close coordinate, the closing
-/// transition actor, and the retired state's crypto coordinate.
-async fn load_conversation_close_source(
-    transaction: &mut Transaction<'_, Postgres>,
-    conversation_id: Uuid,
-) -> Result<ConversationCloseSourceRow, InventoryRepositoryError> {
-    sqlx::query_as(
-        r#"
-        SELECT conversation.kind, conversation.lifecycle, conversation.closed_at,
-               conversation.close_transition_id, conversation.close_generation,
-               conversation.close_state_version, conversation.close_seq,
-               transition.actor_did AS closed_by_did,
-               transition.actor_device_id AS closed_by_device_id,
-               entry.outer_entry_fingerprint AS close_outer_entry_fingerprint,
-               state.group_id AS close_group_id, state.epoch AS close_epoch,
-               state.group_context_hash AS close_group_context_hash,
-               state.confirmation_tag AS close_confirmation_tag
-          FROM chat.conversations AS conversation
-          JOIN chat.transitions AS transition
-            ON transition.transition_id = conversation.close_transition_id
-          JOIN chat.entries AS entry
-            ON entry.conversation_id = conversation.conversation_id
-           AND entry.seq = conversation.close_seq
-          JOIN chat.generation_states AS state
-            ON state.conversation_id = conversation.conversation_id
-           AND state.generation = conversation.close_generation
-           AND state.state_version = conversation.close_state_version
-         WHERE conversation.conversation_id = $1
-        "#,
-    )
-    .bind(conversation_id)
-    .fetch_optional(&mut **transaction)
-    .await?
-    .ok_or(InventoryRepositoryError::DurableRowInvalid)
-}
-
 #[derive(Debug, FromRow)]
 struct ConversationCloseSourceRow {
     kind: String,
@@ -6632,27 +7143,6 @@ struct ConversationCloseSourceRow {
     close_epoch: i64,
     close_group_context_hash: Vec<u8>,
     close_confirmation_tag: Vec<u8>,
-}
-
-/// The exact schedule-terminal proof row for one recipient/conversation.
-async fn load_schedule_terminal_proof(
-    transaction: &mut Transaction<'_, Postgres>,
-    conversation_id: Uuid,
-    user_did: &str,
-    device_id: Uuid,
-) -> Result<Option<ScheduleTerminalProofRow>, InventoryRepositoryError> {
-    Ok(sqlx::query_as(
-        r#"
-        SELECT terminal_seq, transition_id, outer_entry_fingerprint
-          FROM chat.application_schedule_terminal_proofs
-         WHERE conversation_id = $1 AND recipient_did = $2 AND recipient_device_id = $3
-        "#,
-    )
-    .bind(conversation_id)
-    .bind(user_did)
-    .bind(device_id)
-    .fetch_optional(&mut **transaction)
-    .await?)
 }
 
 #[derive(Debug, FromRow)]
