@@ -174,18 +174,33 @@ pub fn register_test_space_relay_target(target_did: &str, loopback_base_url: &st
 const SPACE_ENDPOINT_CACHE_TTL: Duration = Duration::from_secs(60);
 const SPACE_ENDPOINT_CACHE_MAX: usize = 16_384;
 const PINNED_SPACE_CLIENTS_MAX: usize = 1_024;
+const PINNED_SPACE_CLIENTS_IDLE_TTL: Duration = Duration::from_secs(10 * 60);
 
-static SPACE_ENDPOINT_CACHE: std::sync::LazyLock<
-    dashmap::DashMap<String, (ResolvedRelayEndpoint, std::time::Instant)>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
+static SPACE_ENDPOINT_CACHE: std::sync::LazyLock<moka::sync::Cache<String, ResolvedRelayEndpoint>> =
+    std::sync::LazyLock::new(|| {
+        moka::sync::Cache::builder()
+            .max_capacity(SPACE_ENDPOINT_CACHE_MAX as u64)
+            .time_to_live(SPACE_ENDPOINT_CACHE_TTL)
+            .build()
+    });
 
 static SPACE_CREDENTIAL_KEY_CACHE: std::sync::LazyLock<
-    dashmap::DashMap<String, (SpaceVerifyingKey, std::time::Instant)>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
+    moka::sync::Cache<String, SpaceVerifyingKey>,
+> = std::sync::LazyLock::new(|| {
+    moka::sync::Cache::builder()
+        .max_capacity(SPACE_ENDPOINT_CACHE_MAX as u64)
+        .time_to_live(SPACE_ENDPOINT_CACHE_TTL)
+        .build()
+});
 
 static PINNED_SPACE_RELAY_CLIENTS: std::sync::LazyLock<
-    dashmap::DashMap<(String, Vec<SocketAddr>), reqwest::Client>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
+    moka::sync::Cache<(String, Vec<SocketAddr>), reqwest::Client>,
+> = std::sync::LazyLock::new(|| {
+    moka::sync::Cache::builder()
+        .max_capacity(PINNED_SPACE_CLIENTS_MAX as u64)
+        .time_to_idle(PINNED_SPACE_CLIENTS_IDLE_TTL)
+        .build()
+});
 
 async fn validate_https_url_nonblocking(
     url: &str,
@@ -197,7 +212,7 @@ async fn validate_https_url_nonblocking(
 
 fn invalidate_cached_space_endpoint(target_did: &str) {
     let bare = crate::identity::canonical_did(target_did);
-    SPACE_ENDPOINT_CACHE.remove(bare);
+    SPACE_ENDPOINT_CACHE.invalidate(bare);
 }
 
 async fn resolve_ssrf_safe_space_endpoint(
@@ -221,12 +236,8 @@ async fn resolve_ssrf_safe_space_endpoint(
 
     let can_cache = !crate::sim_hooks::is_deterministic_clock_active();
     if can_cache {
-        let now = std::time::Instant::now();
-        if let Some(entry) = SPACE_ENDPOINT_CACHE.get(&bare_did) {
-            let (ref resolved, expires_at) = *entry;
-            if now < expires_at {
-                return Ok(resolved.clone());
-            }
+        if let Some(resolved) = SPACE_ENDPOINT_CACHE.get(&bare_did) {
+            return Ok(resolved);
         }
     }
 
@@ -243,12 +254,7 @@ async fn resolve_ssrf_safe_space_endpoint(
             is_test_override: false,
         };
         if can_cache {
-            let now = std::time::Instant::now();
-            if SPACE_ENDPOINT_CACHE.len() >= SPACE_ENDPOINT_CACHE_MAX {
-                SPACE_ENDPOINT_CACHE.retain(|_, (_, exp)| *exp > now);
-            }
-            SPACE_ENDPOINT_CACHE
-                .insert(bare_did, (resolved.clone(), now + SPACE_ENDPOINT_CACHE_TTL));
+            SPACE_ENDPOINT_CACHE.insert(bare_did, resolved.clone());
         }
         return Ok(resolved);
     }
@@ -321,12 +327,7 @@ async fn resolve_ssrf_safe_space_endpoint(
             is_test_override: false,
         };
         if can_cache {
-            let now = std::time::Instant::now();
-            if SPACE_ENDPOINT_CACHE.len() >= SPACE_ENDPOINT_CACHE_MAX {
-                SPACE_ENDPOINT_CACHE.retain(|_, (_, exp)| *exp > now);
-            }
-            SPACE_ENDPOINT_CACHE
-                .insert(bare_did, (resolved.clone(), now + SPACE_ENDPOINT_CACHE_TTL));
+            SPACE_ENDPOINT_CACHE.insert(bare_did, resolved.clone());
         }
         return Ok(resolved);
     }
@@ -355,24 +356,19 @@ fn build_pinned_client(target: &ResolvedRelayEndpoint) -> Result<reqwest::Client
     let mut canonical_addrs = target.pinned_addrs.clone();
     canonical_addrs.sort_unstable();
     canonical_addrs.dedup();
-    let cache_key = (target.host.clone(), canonical_addrs);
-    if let Some(existing) = PINNED_SPACE_RELAY_CLIENTS.get(&cache_key) {
-        return Ok(existing.clone());
-    }
-    let client = crate::push_gateway::ssrf::pinned_http_client_builder(
-        &cache_key.0,
-        &cache_key.1,
-        Duration::from_secs(15),
-    )
-    .tcp_nodelay(true)
-    .pool_max_idle_per_host(32)
-    .build()
-    .map_err(|e| SpaceRelayError::UpstreamUnavailable(e.to_string()))?;
-    if PINNED_SPACE_RELAY_CLIENTS.len() >= PINNED_SPACE_CLIENTS_MAX {
-        PINNED_SPACE_RELAY_CLIENTS.clear();
-    }
-    PINNED_SPACE_RELAY_CLIENTS.insert(cache_key, client.clone());
-    Ok(client)
+    let cache_key = (target.host.clone(), canonical_addrs.clone());
+    PINNED_SPACE_RELAY_CLIENTS
+        .try_get_with(cache_key, || {
+            crate::push_gateway::ssrf::pinned_http_client_builder(
+                &target.host,
+                &canonical_addrs,
+                Duration::from_secs(15),
+            )
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(32)
+            .build()
+        })
+        .map_err(|e| SpaceRelayError::UpstreamUnavailable(e.to_string()))
 }
 
 async fn resolve_space_credential_key(
@@ -382,12 +378,8 @@ async fn resolve_space_credential_key(
 ) -> Result<SpaceVerifyingKey, SpaceRelayError> {
     let can_cache = !target.is_test_override && !crate::sim_hooks::is_deterministic_clock_active();
     if can_cache && !force_refresh {
-        let now = std::time::Instant::now();
-        if let Some(entry) = SPACE_CREDENTIAL_KEY_CACHE.get(authority_did) {
-            let (ref key, expires_at) = *entry;
-            if now < expires_at {
-                return Ok(key.clone());
-            }
+        if let Some(key) = SPACE_CREDENTIAL_KEY_CACHE.get(authority_did) {
+            return Ok(key);
         }
     }
 
@@ -456,14 +448,7 @@ async fn resolve_space_credential_key(
     let key = petrel_spaces::extract_signing_key(&doc, "#atproto")
         .map_err(|e| SpaceRelayError::UpstreamError(e.to_string()))?;
     if can_cache {
-        let now = std::time::Instant::now();
-        if SPACE_CREDENTIAL_KEY_CACHE.len() >= SPACE_ENDPOINT_CACHE_MAX {
-            SPACE_CREDENTIAL_KEY_CACHE.retain(|_, (_, exp)| *exp > now);
-        }
-        SPACE_CREDENTIAL_KEY_CACHE.insert(
-            authority_did.to_string(),
-            (key.clone(), now + SPACE_ENDPOINT_CACHE_TTL),
-        );
+        SPACE_CREDENTIAL_KEY_CACHE.insert(authority_did.to_string(), key.clone());
     }
     Ok(key)
 }
@@ -3687,6 +3672,110 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[test]
+    fn space_endpoint_cache_stays_bounded_and_invalidates() {
+        let sample_addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let target_did = "did:web:invalidate-target.cache-bound.invalid";
+        SPACE_ENDPOINT_CACHE.insert(
+            target_did.to_string(),
+            ResolvedRelayEndpoint {
+                base_url: "https://invalidate-target.cache-bound.invalid".to_string(),
+                host: "invalidate-target.cache-bound.invalid".to_string(),
+                pinned_addrs: vec![sample_addr],
+                is_test_override: false,
+            },
+        );
+        assert!(SPACE_ENDPOINT_CACHE.get(target_did).is_some());
+        invalidate_cached_space_endpoint(target_did);
+        assert!(SPACE_ENDPOINT_CACHE.get(target_did).is_none());
+
+        for idx in 0..(SPACE_ENDPOINT_CACHE_MAX + 512) {
+            let host = format!("ep-{idx}.cache-bound.invalid");
+            SPACE_ENDPOINT_CACHE.insert(
+                format!("did:web:{host}"),
+                ResolvedRelayEndpoint {
+                    base_url: format!("https://{host}"),
+                    host,
+                    pinned_addrs: vec![sample_addr],
+                    is_test_override: false,
+                },
+            );
+        }
+        SPACE_ENDPOINT_CACHE.run_pending_tasks();
+        assert!(
+            SPACE_ENDPOINT_CACHE.entry_count() <= SPACE_ENDPOINT_CACHE_MAX as u64,
+            "SPACE_ENDPOINT_CACHE entry_count {} exceeded cap {}",
+            SPACE_ENDPOINT_CACHE.entry_count(),
+            SPACE_ENDPOINT_CACHE_MAX
+        );
+    }
+
+    #[test]
+    fn space_credential_key_cache_stays_bounded() {
+        let (_, _, document) = credential_fixture("did:web:key-fixture.cache-bound.invalid");
+        let parsed_doc = petrel_spaces::SpaceDidDocument::from_json_bytes(
+            &serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        let key = petrel_spaces::extract_signing_key(&parsed_doc, "#atproto").unwrap();
+
+        for idx in 0..(SPACE_ENDPOINT_CACHE_MAX + 512) {
+            SPACE_CREDENTIAL_KEY_CACHE.insert(
+                format!("did:web:key-{idx}.cache-bound.invalid"),
+                key.clone(),
+            );
+        }
+        SPACE_CREDENTIAL_KEY_CACHE.run_pending_tasks();
+        assert!(
+            SPACE_CREDENTIAL_KEY_CACHE.entry_count() <= SPACE_ENDPOINT_CACHE_MAX as u64,
+            "SPACE_CREDENTIAL_KEY_CACHE entry_count {} exceeded cap {}",
+            SPACE_CREDENTIAL_KEY_CACHE.entry_count(),
+            SPACE_ENDPOINT_CACHE_MAX
+        );
+    }
+
+    #[test]
+    fn pinned_space_relay_clients_stays_bounded_and_retains_hot_host() {
+        let hot_host = "hot-tenant.cache-bound.invalid".to_string();
+        let hot_addrs: Vec<SocketAddr> = vec!["93.184.216.34:443".parse().unwrap()];
+        let hot_target = ResolvedRelayEndpoint {
+            base_url: format!("https://{hot_host}"),
+            host: hot_host.clone(),
+            pinned_addrs: hot_addrs.clone(),
+            is_test_override: false,
+        };
+        let hot_client = build_pinned_client(&hot_target).expect("build hot pinned client");
+        let hot_key = (hot_host, hot_addrs);
+
+        // Warm the TinyLFU frequency sketch for the hot host before flooding.
+        for _ in 0..32 {
+            assert!(PINNED_SPACE_RELAY_CLIENTS.get(&hot_key).is_some());
+        }
+        PINNED_SPACE_RELAY_CLIENTS.run_pending_tasks();
+
+        for idx in 0..(PINNED_SPACE_CLIENTS_MAX + 512) {
+            let octet_hi = ((idx >> 8) & 0xff) as u8;
+            let octet_lo = (idx & 0xff) as u8;
+            let addr: SocketAddr = SocketAddr::from(([198, 51, octet_hi, octet_lo], 443));
+            PINNED_SPACE_RELAY_CLIENTS.insert(
+                (format!("flood-{idx}.cache-bound.invalid"), vec![addr]),
+                hot_client.clone(),
+            );
+        }
+        PINNED_SPACE_RELAY_CLIENTS.run_pending_tasks();
+
+        assert!(
+            PINNED_SPACE_RELAY_CLIENTS.entry_count() <= PINNED_SPACE_CLIENTS_MAX as u64,
+            "PINNED_SPACE_RELAY_CLIENTS entry_count {} exceeded cap {}",
+            PINNED_SPACE_RELAY_CLIENTS.entry_count(),
+            PINNED_SPACE_CLIENTS_MAX
+        );
+        assert!(
+            PINNED_SPACE_RELAY_CLIENTS.get(&hot_key).is_some(),
+            "frequently accessed hot host should remain cached under TinyLFU admission"
+        );
     }
 }
 

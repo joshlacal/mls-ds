@@ -38,8 +38,8 @@ use base64::{
 };
 use catbird_mls::{
     chat_v2::transcript::direct_request::{self as protocol, DirectRequestKind},
+    direct_request_bootstrap::{metadata_coordinate, DirectRequestBootstrapInput},
     metadata::GroupMetadataV1,
-    orchestrator::direct_request_bootstrap::{metadata_coordinate, DirectRequestBootstrapInput},
 };
 use encrypted_requests::{
     canonical_future, canonical_now, connect_guarded_request_database, request_database_url,
