@@ -826,7 +826,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_reset_reque
             prior_epoch: epoch,
             prior_group_context_hash: coordinate.group_context_hash().to_vec(),
             prior_confirmation_tag: coordinate.confirmation_tag().to_vec(),
-            reason: row.reason.clone(),
+            reason: row.reason,
             new_sequencer_did: added_reset_request
                 .new_sequencer_did()
                 .map(|did| did.as_str().to_owned()),

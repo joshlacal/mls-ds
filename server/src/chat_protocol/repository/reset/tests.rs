@@ -10,11 +10,9 @@ use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
 use crate::chat_protocol::{
-    dpop, model, public_state, relationship_policy,
     repository::{
-        self,
         auth::{
-            self, recheck_existing_business_authority_for_test, AuthRepositoryError,
+            recheck_existing_business_authority_for_test, AuthRepositoryError,
             RepositoryAuthorityClass,
         },
         core::hydrate_locked_conversation_state,
@@ -40,7 +38,6 @@ use crate::chat_protocol::{
         ValidatedChatNsid,
     },
 };
-use crate::common;
 
 const ALICE_DID: &str = "did:plc:alicefixtureaaaaaaaaaaaa";
 const ALICE_DEVICE: &str = "2f93a82d-b061-4c75-8f61-57f23146b910";

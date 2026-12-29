@@ -19,7 +19,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
 };
-use ed25519_dalek::{Signer, SigningKey as Ed25519SigningKey};
+use ed25519_dalek::SigningKey as Ed25519SigningKey;
 use p256::ecdsa::SigningKey;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

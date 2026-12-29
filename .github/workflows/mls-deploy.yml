@@ -182,6 +182,7 @@ jobs:
         run: |
           ./server/scripts/check_deploy_policy.sh
           ./server/scripts/check_chat_production_proof_policy.sh
+          ./server/scripts/check_lint_policy.sh
           ./server/scripts/check_codegen_guardrails.sh
 
       - name: Repository hygiene lint

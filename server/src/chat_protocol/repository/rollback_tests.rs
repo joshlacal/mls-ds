@@ -52,7 +52,7 @@ use super::delivery::{
     resolve_application_send, AppendEntry, ApplicationSend, ApplicationSendDisposition,
     ApplicationSendOutcome,
 };
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{Acquire, PgPool, Postgres, Transaction};
 use uuid::Uuid;

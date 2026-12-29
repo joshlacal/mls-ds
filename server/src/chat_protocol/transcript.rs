@@ -1171,9 +1171,13 @@ impl Serialize for DagMapRef<'_> {
 
 /// Canonical `#metadataAvatarBlobAad` derived only from signed metadata origin
 /// fields and repository-locked immutable blob columns.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 const METADATA_AVATAR_BLOB_AAD_DOMAIN: &[u8] = b"CATBIRD-CHAT-METADATA-AVATAR-BLOB\0";
 
 #[allow(clippy::too_many_arguments)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) fn canonical_metadata_avatar_blob_aad(
     conversation_id: [u8; 16],
     origin_transition_id: [u8; 16],
@@ -1463,6 +1467,8 @@ impl CanonicalSignedMutation {
         }
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn reset_new_sequencer_term(&self) -> Option<u64> {
         if self.kind != SignedMutationKind::ResetActivation {
             return None;
@@ -2897,9 +2903,13 @@ impl VerifiedEnrollmentBody {
     pub fn signing_key_sha256(&self) -> &[u8; 32] {
         &self.signing_key_sha256
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn enrollment_transcript_sha256(&self) -> &[u8; 32] {
         self.verified.request_digest()
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn request_digest(&self) -> &[u8; 32] {
         self.verified.request_digest()
     }
@@ -2912,6 +2922,8 @@ impl VerifiedEnrollmentBody {
     pub fn idempotency_key(&self) -> &CanonicalUuidV4 {
         body_uuid(&self.verified.canonical.body, "idempotencyKey")
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn accepted_wrapper_bytes(&self) -> &[u8] {
         self.verified
             .accepted_wrapper_bytes()
@@ -3225,6 +3237,8 @@ impl VerifiedApplicationEntry {
         &self.accepted_payload_sha256
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn outer_application_projection(&self) -> &[u8] {
         &self.outer_application_projection
     }
@@ -3410,6 +3424,8 @@ pub(crate) enum CleanEntryKind {
 }
 
 impl CleanEntryKind {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) const ALL: [Self; 21] = [
         Self::Application,
         Self::Commit,
@@ -3529,6 +3545,8 @@ impl CanonicalControlServerFields {
         Ok(Self { kind, fields })
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn canonical_dag_cbor(&self) -> Vec<u8> {
         serde_ipld_dagcbor::to_vec(&DagMapRef(&self.fields))
             .expect("closed serverFields always encode")
@@ -3585,6 +3603,8 @@ impl CanonicalControlFingerprint {
         }
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn kind(&self) -> ControlEntryKind {
         self.kind
     }
@@ -3596,6 +3616,8 @@ impl CanonicalControlFingerprint {
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 fn decode_control_projection_object(
     mut object: BTreeMap<String, RawJson>,
 ) -> Result<(ControlEntryKind, BTreeMap<String, DagValue>), AuthPrimitiveError> {
@@ -3650,6 +3672,8 @@ fn decode_control_projection_object(
     Ok((kind, projection))
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 fn fixed_standard_bytes(
     raw: Option<RawJson>,
     length: usize,
@@ -3753,6 +3777,8 @@ fn control_fingerprint_from_projection(
     })
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub fn decode_control_fingerprint(
     raw_json: &[u8],
 ) -> Result<CanonicalControlFingerprint, AuthPrimitiveError> {
@@ -3798,6 +3824,8 @@ impl VerifiedControlEntry {
 /// receive products minted from a `VerifiedControlEntry`.
 pub(crate) struct CanonicalControlEntryProducts {
     durable_json: Vec<u8>,
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     response_entry: chat_dto::ConversationEntry,
     canonical_response_json: Vec<u8>,
 }
@@ -4190,6 +4218,8 @@ impl CanonicalControlEntryProducts {
         &self.durable_json
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn response_entry(&self) -> &chat_dto::ConversationEntry {
         &self.response_entry
     }
@@ -4431,9 +4461,10 @@ pub fn decode_and_verify_control_entry(
     raw_json: &[u8],
     historical_public_key: &[u8],
 ) -> Result<VerifiedControlEntry, AuthPrimitiveError> {
-    static VERIFIED_CONTROL_ENTRY_CACHE: std::sync::LazyLock<
-        std::sync::RwLock<std::collections::HashMap<([u8; 32], [u8; 32]), VerifiedControlEntry>>,
-    > = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+    type VerifiedControlEntryCache =
+        std::sync::RwLock<std::collections::HashMap<([u8; 32], [u8; 32]), VerifiedControlEntry>>;
+    static VERIFIED_CONTROL_ENTRY_CACHE: std::sync::LazyLock<VerifiedControlEntryCache> =
+        std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
 
     let cache_key = <[u8; 32]>::try_from(historical_public_key)
         .ok()

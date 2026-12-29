@@ -2646,6 +2646,7 @@ struct PutSpaceRecordInput {
     collection: String,
     rkey: String,
     record: Value,
+    // Accepted by deny_unknown_fields for ATProto putRecord wire compatibility.
     #[allow(dead_code)]
     validate: Option<bool>,
 }

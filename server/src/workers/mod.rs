@@ -236,6 +236,8 @@ pub async fn record_failure(
 
 /// Mark a row as `done`. Idempotent — already-done rows match zero rows
 /// and that's fine.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 async fn mark_done(pool: &PgPool, table: &str, row_id: &str) -> Result<(), sqlx::Error> {
     let sql = format!("UPDATE {table} SET status = 'done', updated_at = $2 WHERE id = $1");
     sqlx::query(&sql)

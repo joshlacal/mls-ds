@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::blue_catbird::mls_ds::deliver_message::Input as DeliverMessage;
 use axum::extract::State;
 use axum::Json;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::auth::AuthUser;
 use crate::chat_protocol::repository::federation::deliver_message_replication;

@@ -104,7 +104,8 @@ fn bootstrap_completion_and_effect_adapters_keep_verified_authority_internal() {
     let auth = include_str!("../src/chat_protocol/repository/auth.rs");
     let prelude = include_str!("../src/chat_protocol/repository/prelude.rs");
 
-    for admission in ["impl EnrollmentOperationAdmission"] {
+    {
+        let admission = "impl EnrollmentOperationAdmission";
         let block = auth
             .split_once(admission)
             .expect("admission implementation exists")

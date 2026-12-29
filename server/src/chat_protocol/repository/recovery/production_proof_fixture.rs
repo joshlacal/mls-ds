@@ -7,10 +7,7 @@
 // Every such request below crosses the normal Nest JWT + DPoP verifier and the
 // replay-consuming repository authorizer.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-};
+use std::{collections::BTreeMap, fmt};
 
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -49,10 +46,7 @@ use crate::chat_protocol::{
         decode_and_verify_control_entry, decode_and_verify_signed_mutation,
         decode_canonical_signed_mutation, SignedMutationKind,
     },
-    validation::{
-        ed25519_key_id, CanonicalUuidV4, TrustedExternalBase, TrustedRequestInstant,
-        ValidatedChatNsid,
-    },
+    validation::{ed25519_key_id, TrustedRequestInstant, ValidatedChatNsid},
     wire::{
         validate_group_info, validate_key_package, GroupInfoValidationPolicy,
         KeyPackageValidationPolicy, MAX_GROUP_INFO_WIRE_BYTES, MAX_KEY_PACKAGE_WIRE_BYTES,
@@ -1359,6 +1353,7 @@ fn build_self_update_artifacts(
     Ok((transition_id, commit, next))
 }
 
+#[allow(clippy::type_complexity)]
 fn build_key_package_material(
     identity: &FixtureIdentity,
     at: DateTime<Utc>,
@@ -1536,7 +1531,7 @@ fn build_two_member_fulfillment_products(
         2,
     )
     .map_err(|error| format!("process genuine Recovery Add Commit: {error:?}"))?;
-    if add_verified.removes().len() != 0
+    if !add_verified.removes().is_empty()
         || add_verified.adds().len() != 1
         || add_verified.adds()[0].key_package_ref() != &fulfiller_key_package_ref
     {
@@ -1960,6 +1955,7 @@ fn build_genesis_state(
 /// A genuine single-member GroupInfo for `did#device_id` signed by
 /// `signing_key`, with its validated group id, epoch, group-context hash, and
 /// confirmation tag.
+#[allow(clippy::type_complexity)]
 pub(super) fn single_member_group_info(
     did: &str,
     device_id: Uuid,
@@ -2034,6 +2030,7 @@ pub(super) fn single_member_group_info(
     ))
 }
 
+#[allow(clippy::type_complexity)]
 fn build_available_key_package(
     identity: &FixtureIdentity,
     at: DateTime<Utc>,
@@ -2128,7 +2125,7 @@ pub(super) async fn seed_durable_recovery_fixture_with_pending(
     let conversation_id = Uuid::new_v4();
     let at = trusted_instant.datetime();
     let (group_info, state) = build_genesis_state(&identity, conversation_id, at)?;
-    let prior = state.coordinate().clone();
+    let prior = *state.coordinate();
     let mut creation = match pending {
         Some(pending) => build_real_creation_entry_with_pending(
             &identity,
@@ -2194,7 +2191,7 @@ pub(super) async fn seed_durable_recovery_fixture_with_pending(
         .bind(conversation_id).bind(prior.group_id()).bind(&group_info).bind(Sha256::digest(&group_info).to_vec()).bind(at)
         .execute(&mut *transaction).await.map_err(|error| format!("insert durable fixture generation: {error}"))?;
     crate::chat_protocol::repository::transition::register_conversation_space_if_migrated(
-        &mut *transaction,
+        &mut transaction,
         conversation_id,
         0,
         at,
@@ -2207,7 +2204,7 @@ pub(super) async fn seed_durable_recovery_fixture_with_pending(
         .bind(&creation.raw_wrapper).bind(verified.canonical_projection()).bind(verified.transcript_bytes()).bind(verified.request_digest().to_vec()).bind(verified.signature().to_vec()).bind(metadata_snapshot_id).bind(at)
         .execute(&mut *transaction).await.map_err(|error| format!("insert durable fixture transition: {error}"))?;
     sqlx::query(r#"INSERT INTO chat.generation_states(conversation_id,generation,state_version,group_id,epoch,group_context_hash,confirmation_tag,lifecycle,state_kind,producing_transition_id,public_snapshot_bytes,snapshot_sha256,tree_summary_bytes,tree_summary_sha256,leaf_count,created_at) VALUES($1,0,0,$2,$3,$4,$5,'active','creation',$6,$7,$8,$9,$10,1,$11)"#)
-        .bind(conversation_id).bind(prior.group_id()).bind(i64::try_from(prior.epoch()).map_err(|_| "epoch overflow".to_owned())?).bind(prior.group_context_hash()).bind(prior.confirmation_tag()).bind(creation.transition_id).bind(state.snapshot()).bind(state.snapshot_sha256()).bind(&tree_summary).bind(&tree_summary_sha256).bind(at)
+        .bind(conversation_id).bind(prior.group_id()).bind(i64::try_from(prior.epoch()).map_err(|_| "epoch overflow".to_owned())?).bind(prior.group_context_hash()).bind(prior.confirmation_tag()).bind(creation.transition_id).bind(state.snapshot()).bind(state.snapshot_sha256()).bind(&tree_summary).bind(tree_summary_sha256).bind(at)
         .execute(&mut *transaction).await.map_err(|error| format!("insert durable fixture state: {error}"))?;
     sqlx::query(r#"INSERT INTO chat.participants(participant_period_id,conversation_id,user_did,status,role,role_transition_id,role_changed_at,created_by_did,created_by_device_id,current_membership,created_at) VALUES($1,$2,$3,'active','admin',$4,$5,$3,$6,true,$5)"#)
         .bind(participant_period_id).bind(conversation_id).bind(&identity.did).bind(creation.transition_id).bind(at).bind(identity.device_id)
@@ -2302,6 +2299,7 @@ pub(super) async fn seed_remote_home_recovery_fulfillment_fixture_for_identities
     .await
 }
 
+// Retained for test-support / integration test harnesses.
 #[allow(dead_code)]
 pub(super) struct DurableLeaflessGroupFixture {
     pub(super) admin: FixtureIdentity,
@@ -2311,6 +2309,7 @@ pub(super) struct DurableLeaflessGroupFixture {
     pub(super) entry_count: i64,
 }
 
+// Retained for test-support / integration test harnesses.
 #[allow(dead_code)]
 pub(super) async fn seed_remote_home_leafless_group_fixture(
     pool: &PgPool,
@@ -2332,7 +2331,7 @@ pub(super) async fn seed_remote_home_leafless_group_fixture(
     match departing {
         None => {
             let (group_info, state) = build_genesis_state(&admin, conversation_id, at)?;
-            let prior = state.coordinate().clone();
+            let prior = *state.coordinate();
             let creation = build_real_creation_entry(
                 &admin,
                 conversation_id,
@@ -2415,7 +2414,7 @@ pub(super) async fn seed_remote_home_leafless_group_fixture(
                 .await
                 .map_err(|error| format!("insert sole-admin generation: {error}"))?;
             crate::chat_protocol::repository::transition::register_conversation_space_if_migrated(
-                &mut *transaction,
+                &mut transaction,
                 conversation_id,
                 0,
                 at,
@@ -2449,7 +2448,7 @@ pub(super) async fn seed_remote_home_leafless_group_fixture(
                 .bind(state.snapshot())
                 .bind(state.snapshot_sha256())
                 .bind(&tree_summary)
-                .bind(&tree_summary_sha256)
+                .bind(tree_summary_sha256)
                 .bind(at)
                 .execute(&mut *transaction)
                 .await
@@ -2675,9 +2674,9 @@ pub(super) async fn seed_remote_home_leafless_group_fixture(
             let current_state_version = if accept_departing { 1_i64 } else { 0_i64 };
             let next_entry_seq = if accept_departing { 3_i64 } else { 2_i64 };
             let prior = if accept_departing {
-                products.acceptance.coordinate().clone()
+                *products.acceptance.coordinate()
             } else {
-                products.genesis.coordinate().clone()
+                *products.genesis.coordinate()
             };
             let mut transaction = pool
                 .begin()
@@ -2702,7 +2701,7 @@ pub(super) async fn seed_remote_home_leafless_group_fixture(
                 .await
                 .map_err(|error| format!("insert leafless generation: {error}"))?;
             crate::chat_protocol::repository::transition::register_conversation_space_if_migrated(
-                &mut *transaction,
+                &mut transaction,
                 conversation_id,
                 0,
                 at,
@@ -2769,7 +2768,7 @@ pub(super) async fn seed_remote_home_leafless_group_fixture(
                     .bind(state.snapshot())
                     .bind(state.snapshot_sha256())
                     .bind(&tree_summary)
-                    .bind(&tree_summary_sha256)
+                    .bind(tree_summary_sha256)
                     .bind(at)
                     .execute(&mut *transaction)
                     .await
@@ -3030,6 +3029,7 @@ pub(super) async fn seed_recovery_package_reuse_fixture(
 
 /// Seed genuine signed Creation, acceptance, and Add history with one native
 /// application bound to the supplied message ID and current MLS coordinate.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn seed_application_routing_fixture(
     pool: &PgPool,
     trusted_instant: &TrustedRequestInstant,
@@ -3055,6 +3055,7 @@ pub(super) async fn seed_application_routing_fixture(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn seed_application_routing_fixture_with_commitment(
     pool: &PgPool,
     trusted_instant: &TrustedRequestInstant,
@@ -3111,7 +3112,7 @@ async fn seed_two_member_fixture(
         at,
         &options,
     )?;
-    let prior = products.prior.coordinate().clone();
+    let prior = *products.prior.coordinate();
     let mut creation = build_real_creation_entry_with_pending(
         &requester,
         &fulfiller,
@@ -3282,7 +3283,7 @@ async fn seed_two_member_fixture(
         .bind(conversation_id).bind(products.genesis.coordinate().group_id()).bind(&products.genesis_group_info).bind(Sha256::digest(&products.genesis_group_info).to_vec()).bind(at)
         .execute(&mut *transaction).await.map_err(|error| format!("insert singleton Recovery generation: {error}"))?;
     crate::chat_protocol::repository::transition::register_conversation_space_if_migrated(
-        &mut *transaction,
+        &mut transaction,
         conversation_id,
         0,
         at,
@@ -3328,7 +3329,7 @@ async fn seed_two_member_fixture(
             .bind(state.snapshot())
             .bind(state.snapshot_sha256())
             .bind(&tree_summary)
-            .bind(&tree_summary_sha256)
+            .bind(tree_summary_sha256)
             .bind(i64::try_from(state.binding().tree_summary().leaves().len()).map_err(|_| "Recovery leaf count overflow".to_owned())?)
             .bind(at)
             .execute(&mut *transaction).await
