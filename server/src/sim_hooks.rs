@@ -335,6 +335,7 @@ pub struct DsClockCounters {
     tid_micros: AtomicU64,
     entropy: AtomicU64,
     pub(crate) auth_did_cache: RwLock<HashMap<String, crate::auth::CachedDidDoc>>,
+    #[cfg(feature = "compat-servers")]
     pub(crate) space_did_cache:
         RwLock<HashMap<String, HashMap<String, crate::space_host::SimCachedDidEntry>>>,
     pub(crate) space_did_negative_cache:
@@ -351,6 +352,7 @@ impl DsClockCounters {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        #[cfg(feature = "compat-servers")]
         self.space_did_cache
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -582,6 +584,7 @@ pub fn deterministic_entropy(domain: &[u8], output: &mut [u8]) -> bool {
     true
 }
 
+#[allow(dead_code)]
 pub(crate) fn next_deterministic_tid_micros() -> Option<u64> {
     let clock = active_scoped_clock().filter(|clock| clock.is_deterministic())?;
     let counters = clock

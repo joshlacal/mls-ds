@@ -1071,6 +1071,7 @@ pub(crate) enum LeafRecoveryKind {
     },
 }
 
+#[allow(dead_code)]
 impl LeafRecoveryKind {
     fn as_str(&self) -> &'static str {
         match self {
@@ -3474,7 +3475,7 @@ pub(crate) async fn register_conversation_space_if_migrated(
             .filter(|did| !did.is_empty())
             .unwrap_or_else(|| "did:web:localhost".to_owned())
     };
-    let space_uri = catbird_server::space_host::conversation_space_ref(
+    let space_uri = catbird_server::space_primitives::conversation_space_ref(
         &authority_did,
         &format!("{conversation_id}-{generation}"),
     )
