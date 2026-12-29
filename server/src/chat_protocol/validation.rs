@@ -696,6 +696,7 @@ impl<'a> DpopAuthorization<'a> {
         Ok(Self(token))
     }
 
+    #[allow(dead_code)]
     pub fn token(&self) -> &'a str {
         self.0
     }

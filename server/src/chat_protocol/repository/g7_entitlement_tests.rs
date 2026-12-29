@@ -2616,7 +2616,6 @@ const B_AUTH_SEAL_ORDERED_REJECTIONS: &[&str] = &[
     "if request.mutation().is_some()",
     "ReadAdmissionBindingError::OperationShape",
     "pre_replay.enrollment_body().is_some()",
-    "pre_replay.auth_transaction_replay().is_some()",
     "ReadAdmissionBindingError::OperationShape",
     "receipt.class() != RepositoryAuthorityClass::ExistingDevice",
     "ReadAdmissionBindingError::AuthorityClass",
@@ -3706,8 +3705,8 @@ fn b_auth_read_authority_privacy_and_call_graph_guards() {
         .expect("the B-auth read section banner");
     let read_section = &B_AUTH_DPOP_SOURCE[read_section_start..];
     let read_section_end = read_section
-        .find("#[derive(Debug, Deserialize)]")
-        .expect("the read section ends before the pre-existing JWT types");
+        .find("// ---------------------------------------------------------------------------\n// B-read seam (seam authority amendment")
+        .expect("the read section ends before the B-read seam");
     let read_section = &read_section[..read_section_end];
     //
     // THE FILTER IS DELIBERATELY LIBERAL. An earlier version matched only
@@ -4306,8 +4305,8 @@ fn b_auth_read_authority_privacy_and_call_graph_guards() {
         .expect("the B-auth read section banner");
     let window_end = read_section_start
         + B_AUTH_DPOP_SOURCE[read_section_start..]
-            .find("#[derive(Debug, Deserialize)]")
-            .expect("the read section ends before the pre-existing JWT types");
+            .find("// ---------------------------------------------------------------------------\n// B-read seam (seam authority amendment")
+            .expect("the read section ends before the B-read seam");
     let seam_start = B_AUTH_DPOP_SOURCE
         .find("// B-read seam (seam authority amendment")
         .expect("the B-read seam banner");
@@ -4781,8 +4780,7 @@ async fn b_auth_endpoint_method_and_budget_foreign_use_fail_before_sql() {
     // cryptographically verified request whose proof method DISAGREES with its
     // endpoint cannot be built in this crate, because every
     // `repository_test_evidence` builder derives `method` from
-    // `endpoint.dpop_method()` and the field is private to `dpop`. Building one
-    // would need a full `TrustedNestVerifier` and real ES256 JWTs. The seal's
+    // `endpoint.dpop_method()` and the field is private to `dpop`. The seal's
     // comparison is anchored in source by
     // `b_auth_read_admission_rejects_invalid_receipt_shapes_redacted`, and both
     // of its inputs are executed above.
@@ -5668,8 +5666,8 @@ fn read_section_of_dpop() -> &'static str {
         .expect("the B-auth read section banner");
     let section = &B_AUTH_DPOP_SOURCE[start..];
     let end = section
-        .find("#[derive(Debug, Deserialize)]")
-        .expect("the read section ends before the pre-existing JWT types");
+        .find("// ---------------------------------------------------------------------------\n// B-read seam (seam authority amendment")
+        .expect("the read section ends before the B-read seam");
     &section[..end]
 }
 
