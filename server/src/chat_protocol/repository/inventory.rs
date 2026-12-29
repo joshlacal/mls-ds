@@ -733,9 +733,9 @@ pub(crate) async fn lock_inventory_session(
     .await?
     .ok_or(InventoryRepositoryError::SessionNotFound)?;
 
-    let transaction_id: String = sqlx::query_scalar("SELECT txid_current()::text")
-        .fetch_one(&mut **transaction)
-        .await?;
+    let transaction_id = super::super::read_authority::current_read_transaction_id(transaction)
+        .await?
+        .to_string();
     let locked_at = crate::sim_hooks::current_utc();
 
     let protocol: ProtocolInstanceRow = sqlx::query_as(
@@ -801,7 +801,7 @@ pub(crate) async fn lock_inventory_session(
                   AND newer.enrollment_auth_generation<=device.auth_generation)
          WHERE device.user_did = $1
            AND device.device_id = $2
-         FOR UPDATE OF device, device_key
+         FOR SHARE OF device, device_key
         "#,
     )
     .bind(&session.user_did)
@@ -1117,9 +1117,11 @@ pub(crate) async fn read_inventory_page(
 async fn current_transaction_id(
     transaction: &mut Transaction<'_, Postgres>,
 ) -> Result<String, InventoryRepositoryError> {
-    Ok(sqlx::query_scalar("SELECT txid_current()::text")
-        .fetch_one(&mut **transaction)
-        .await?)
+    Ok(
+        super::super::read_authority::current_read_transaction_id(transaction)
+            .await?
+            .to_string(),
+    )
 }
 
 // Retained for test/feature-gated surfaces (tests, test-support, or sim).
@@ -2520,7 +2522,7 @@ pub(crate) async fn create_device_inventory_session(
                   AND newer.enrollment_auth_generation<=device.auth_generation)
          WHERE device.user_did = $1
            AND device.device_id = $2
-         FOR UPDATE OF device, device_key
+         FOR SHARE OF device, device_key
         "#,
     )
     .bind(request.user_did)
@@ -2803,7 +2805,7 @@ impl CommittedOwnDeviceSnapshot {
 
 /// Lock the EXACT requester `chat.devices` row. Deliberately a single-table
 /// statement: the device barrier must complete before the key statement is even
-/// issued, and a joined `FOR UPDATE OF device, device_key` is not proof of that
+/// issued, and a joined `FOR SHARE OF device, device_key` is not proof of that
 /// order.
 const LOCK_READ_REQUESTER_DEVICE_SQL: &str = r#"
     SELECT device.user_did,
@@ -2814,7 +2816,7 @@ const LOCK_READ_REQUESTER_DEVICE_SQL: &str = r#"
       FROM chat.devices AS device
      WHERE device.user_did = $1
        AND device.device_id = $2
-     FOR UPDATE
+     FOR SHARE
 "#;
 
 /// Lock the EXACT requester `chat.device_keys` row, in a SEPARATE statement
@@ -2828,7 +2830,7 @@ const LOCK_READ_REQUESTER_DEVICE_KEY_SQL: &str = r#"
        AND device_key.device_id = $2
        AND device_key.enrollment_auth_generation <= $3
      ORDER BY device_key.enrollment_auth_generation DESC LIMIT 1
-     FOR UPDATE
+     FOR SHARE
 "#;
 
 #[derive(FromRow)]
@@ -2889,13 +2891,13 @@ async fn lock_and_verify_read_requester(
         (coordinates.did.to_owned(), coordinates.device_id)
     };
 
-    let transaction_id: String = sqlx::query_scalar("SELECT txid_current()::text")
-        .fetch_one(&mut **transaction)
+    let transaction_id = super::super::read_authority::current_read_transaction_id(transaction)
         .await
         .map_err(|e| {
-            tracing::error!("txid_current error: {:?}", e);
+            tracing::error!("current_read_transaction_id error: {:?}", e);
             ExistingDeviceReadFacadeError::Storage
-        })?;
+        })?
+        .to_string();
 
     // BARRIER 1 — the exact requester device row.
     let device: Option<LockedReadRequesterDeviceRow> =
@@ -3220,7 +3222,7 @@ async fn lock_own_device_snapshot_subjects(
 ) -> Result<(), ExistingDeviceReadFacadeError> {
     let coordinates = attempt.lock_coordinates();
     let principal: Option<String> =
-        sqlx::query_scalar("SELECT user_did FROM chat.principals WHERE user_did=$1 FOR UPDATE")
+        sqlx::query_scalar("SELECT user_did FROM chat.principals WHERE user_did=$1 FOR SHARE")
             .bind(coordinates.did)
             .fetch_optional(&mut **transaction)
             .await
@@ -3230,7 +3232,7 @@ async fn lock_own_device_snapshot_subjects(
     }
     sqlx::query(
         "SELECT device_id FROM chat.devices WHERE user_did=$1 \
-         ORDER BY convert_to(user_did,'UTF8'),uuid_send(device_id) FOR UPDATE",
+         ORDER BY convert_to(user_did,'UTF8'),uuid_send(device_id) FOR SHARE",
     )
     .bind(coordinates.did)
     .execute(&mut **transaction)
@@ -5132,6 +5134,7 @@ async fn create_inventory_snapshot_attempt(
     expected_inventory_session_capability: Option<&str>,
     sealer: &CursorSealer,
     random: &mut (dyn SecureRandom + Send),
+    has_remote_group_memberships: bool,
 ) -> Result<CanonicalInventoryResponse, InventoryRepositoryError> {
     // Fresh B-read guard per attempt: two ordered FOR UPDATE statements, the
     // single locked-row constructor callsite, and the consuming verification.
@@ -5213,6 +5216,7 @@ async fn create_inventory_snapshot_attempt(
             device.user_did(),
             device.device_id(),
             &mut digest,
+            has_remote_group_memberships,
         )
         .await?;
         let bytes: [u8; 32] = digest.finalize().into();
@@ -5329,12 +5333,9 @@ async fn remote_group_session_digest(
     user_did: &str,
     device_id: Uuid,
     digest: &mut Sha256,
+    has_remote_group_memberships: bool,
 ) -> Result<(), InventoryRepositoryError> {
-    let indexed: bool =
-        sqlx::query_scalar("SELECT to_regclass('chat.remote_group_memberships') IS NOT NULL")
-            .fetch_one(&mut **transaction)
-            .await?;
-    if !indexed {
+    if !has_remote_group_memberships {
         return Ok(());
     }
     let memberships: Vec<(Uuid, String, i64)> = sqlx::query_as(
@@ -5397,6 +5398,9 @@ pub(crate) async fn create_inventory_snapshot_and_first_page(
     sealer: &CursorSealer,
     random: &mut (dyn SecureRandom + Send),
 ) -> Result<CanonicalInventoryResponse, InventoryRepositoryError> {
+    let schema_tables = catbird_server::db::chat_schema_table_presence(pool)
+        .await
+        .map_err(InventoryRepositoryError::Database)?;
     let attempts = admission
         .into_inventory_read_attempts(request.endpoint_nsid(), "GET")
         .map_err(InventoryRepositoryError::ReadAdmission)?;
@@ -5416,6 +5420,7 @@ pub(crate) async fn create_inventory_snapshot_and_first_page(
             expected_inventory_session_capability,
             sealer,
             random,
+            schema_tables.remote_group_memberships,
         )
         .await
         {

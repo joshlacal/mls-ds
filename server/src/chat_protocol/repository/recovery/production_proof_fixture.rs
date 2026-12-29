@@ -7,10 +7,7 @@
 // Every such request below crosses the normal Nest JWT + DPoP verifier and the
 // replay-consuming repository authorizer.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-};
+use std::{collections::BTreeMap, fmt};
 
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -38,7 +35,7 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider;
 
 use crate::chat_protocol::{
-    dpop::{self, TrustedNestVerifier, VerifiedChatDeviceRequest},
+    dpop::{self, VerifiedChatDeviceRequest},
     public_state::{
         encode_public_tree_summary, process_commit, rebind_active_snapshot,
         verify_genesis_group_info, verify_recovery_welcome, ActivePublicState,
@@ -49,10 +46,7 @@ use crate::chat_protocol::{
         decode_and_verify_control_entry, decode_and_verify_signed_mutation,
         decode_canonical_signed_mutation, SignedMutationKind,
     },
-    validation::{
-        ed25519_key_id, CanonicalUuidV4, TrustedExternalBase, TrustedRequestInstant,
-        ValidatedChatNsid,
-    },
+    validation::{ed25519_key_id, TrustedRequestInstant, ValidatedChatNsid},
     wire::{
         validate_group_info, validate_key_package, GroupInfoValidationPolicy,
         KeyPackageValidationPolicy, MAX_GROUP_INFO_WIRE_BYTES, MAX_KEY_PACKAGE_WIRE_BYTES,
@@ -3619,54 +3613,16 @@ pub(super) async fn authorize(
     let method = endpoint
         .dpop_method()
         .map_err(|error| format!("derive Recovery proof endpoint method: {error:?}"))?;
-    let nest_key = fresh_p256(b"nest", identity.device_id)?;
-    let external_base = TrustedExternalBase::parse(EXTERNAL_BASE, &BTreeSet::new())
-        .map_err(|error| format!("parse Recovery proof external base: {error:?}"))?;
-    let chat_instance = CanonicalUuidV4::parse(CHAT_INSTANCE)
-        .map_err(|error| format!("parse Recovery proof chat instance: {error:?}"))?;
-    let trust = TrustedNestVerifier::new(
-        NEST_ISSUER,
-        NEST_AUDIENCE,
-        chat_instance,
-        NEST_KEY_ID,
-        nest_key.verifying_key().to_owned(),
-        external_base,
+    let principal =
+        crate::auth::VerifiedServicePrincipal::for_federated_s2s(&identity.did, endpoint.as_str());
+    let pre_replay = dpop::standard_service_auth_evidence(
+        principal,
+        &identity.device_id.hyphenated().to_string(),
+        method,
+        trusted_instant.clone(),
+        None,
     )
-    .map_err(|error| format!("construct Recovery proof Nest trust: {error:?}"))?;
-    let now = trusted_instant.datetime().timestamp();
-    let token = sign_jwt(
-        json!({"alg":"ES256","typ":"JWT","kid":NEST_KEY_ID}),
-        json!({
-            "iss": NEST_ISSUER,
-            "sub": &identity.did,
-            "aud": NEST_AUDIENCE,
-            "lxm": endpoint.as_str(),
-            "iat": now - 1,
-            "exp": now + 60,
-            "jti": Uuid::new_v4().hyphenated().to_string(),
-            "cnf": {"jkt": &identity.proof_jkt},
-            "device_id": identity.device_id.hyphenated().to_string(),
-            "chat_instance": CHAT_INSTANCE,
-        }),
-        &nest_key,
-    )?;
-    let dpop = sign_dpop(
-        &identity.proof_signing_key,
-        &identity.proof_jwk,
-        method.as_str(),
-        trust.external_base().htu(&endpoint),
-        &token,
-        now,
-    )?;
-    let pre_replay = dpop::verify_ordinary_request_auth(
-        &trust,
-        &format!("DPoP {token}"),
-        &dpop,
-        &endpoint,
-        &method,
-        trusted_instant,
-    )
-    .map_err(|error| format!("verify Recovery proof Nest/DPoP request: {error:?}"))?;
+    .map_err(|error| format!("build Recovery proof service-auth evidence: {error:?}"))?;
     let canonical = decode_canonical_signed_mutation(&envelope.raw_wrapper)
         .map_err(|error| format!("decode Recovery proof signed request: {error:?}"))?;
     match authorize_signed_request(pool, pre_replay, canonical)
@@ -3705,54 +3661,16 @@ pub(super) async fn admit_read(
     let method = endpoint
         .dpop_method()
         .map_err(|error| format!("derive Recovery proof endpoint method: {error:?}"))?;
-    let nest_key = fresh_p256(b"nest", identity.device_id)?;
-    let external_base = TrustedExternalBase::parse(EXTERNAL_BASE, &BTreeSet::new())
-        .map_err(|error| format!("parse Recovery proof external base: {error:?}"))?;
-    let chat_instance = CanonicalUuidV4::parse(CHAT_INSTANCE)
-        .map_err(|error| format!("parse Recovery proof chat instance: {error:?}"))?;
-    let trust = TrustedNestVerifier::new(
-        NEST_ISSUER,
-        NEST_AUDIENCE,
-        chat_instance,
-        NEST_KEY_ID,
-        nest_key.verifying_key().to_owned(),
-        external_base,
+    let principal =
+        crate::auth::VerifiedServicePrincipal::for_federated_s2s(&identity.did, endpoint.as_str());
+    let pre_replay = dpop::standard_service_auth_evidence(
+        principal,
+        &identity.device_id.hyphenated().to_string(),
+        method,
+        trusted_instant.clone(),
+        None,
     )
-    .map_err(|error| format!("construct Recovery proof Nest trust: {error:?}"))?;
-    let now = trusted_instant.datetime().timestamp();
-    let token = sign_jwt(
-        json!({"alg":"ES256","typ":"JWT","kid":NEST_KEY_ID}),
-        json!({
-            "iss": NEST_ISSUER,
-            "sub": &identity.did,
-            "aud": NEST_AUDIENCE,
-            "lxm": endpoint.as_str(),
-            "iat": now - 1,
-            "exp": now + 60,
-            "jti": Uuid::new_v4().hyphenated().to_string(),
-            "cnf": {"jkt": &identity.proof_jkt},
-            "device_id": identity.device_id.hyphenated().to_string(),
-            "chat_instance": CHAT_INSTANCE,
-        }),
-        &nest_key,
-    )?;
-    let dpop = sign_dpop(
-        &identity.proof_signing_key,
-        &identity.proof_jwk,
-        method.as_str(),
-        trust.external_base().htu(&endpoint),
-        &token,
-        now,
-    )?;
-    let pre_replay = dpop::verify_ordinary_request_auth(
-        &trust,
-        &format!("DPoP {token}"),
-        &dpop,
-        &endpoint,
-        &method,
-        trusted_instant,
-    )
-    .map_err(|error| format!("verify Recovery proof Nest/DPoP request: {error:?}"))?;
+    .map_err(|error| format!("build Recovery proof service-auth evidence: {error:?}"))?;
     let authority =
         crate::chat_protocol::repository::auth::authorize_unsigned_request(pool, pre_replay)
             .await
@@ -3773,54 +3691,16 @@ pub(super) async fn admit_lifecycle(
     let method = endpoint
         .dpop_method()
         .map_err(|error| format!("derive Recovery proof endpoint method: {error:?}"))?;
-    let nest_key = fresh_p256(b"nest", identity.device_id)?;
-    let external_base = TrustedExternalBase::parse(EXTERNAL_BASE, &BTreeSet::new())
-        .map_err(|error| format!("parse Recovery proof external base: {error:?}"))?;
-    let chat_instance = CanonicalUuidV4::parse(CHAT_INSTANCE)
-        .map_err(|error| format!("parse Recovery proof chat instance: {error:?}"))?;
-    let trust = TrustedNestVerifier::new(
-        NEST_ISSUER,
-        NEST_AUDIENCE,
-        chat_instance,
-        NEST_KEY_ID,
-        nest_key.verifying_key().to_owned(),
-        external_base,
+    let principal =
+        crate::auth::VerifiedServicePrincipal::for_federated_s2s(&identity.did, endpoint.as_str());
+    let pre_replay = dpop::standard_service_auth_evidence(
+        principal,
+        &identity.device_id.hyphenated().to_string(),
+        method,
+        trusted_instant.clone(),
+        None,
     )
-    .map_err(|error| format!("construct Recovery proof Nest trust: {error:?}"))?;
-    let now = trusted_instant.datetime().timestamp();
-    let token = sign_jwt(
-        json!({"alg":"ES256","typ":"JWT","kid":NEST_KEY_ID}),
-        json!({
-            "iss": NEST_ISSUER,
-            "sub": &identity.did,
-            "aud": NEST_AUDIENCE,
-            "lxm": endpoint.as_str(),
-            "iat": now - 1,
-            "exp": now + 60,
-            "jti": Uuid::new_v4().hyphenated().to_string(),
-            "cnf": {"jkt": &identity.proof_jkt},
-            "device_id": identity.device_id.hyphenated().to_string(),
-            "chat_instance": CHAT_INSTANCE,
-        }),
-        &nest_key,
-    )?;
-    let dpop = sign_dpop(
-        &identity.proof_signing_key,
-        &identity.proof_jwk,
-        method.as_str(),
-        trust.external_base().htu(&endpoint),
-        &token,
-        now,
-    )?;
-    let pre_replay = dpop::verify_ordinary_request_auth(
-        &trust,
-        &format!("DPoP {token}"),
-        &dpop,
-        &endpoint,
-        &method,
-        trusted_instant,
-    )
-    .map_err(|error| format!("verify Recovery proof Nest/DPoP request: {error:?}"))?;
+    .map_err(|error| format!("build Recovery proof service-auth evidence: {error:?}"))?;
     let canonical = decode_canonical_signed_mutation(&envelope.raw_wrapper)
         .map_err(|error| format!("decode Recovery proof signed request: {error:?}"))?;
     crate::chat_protocol::repository::auth::authorize_signed_operation_only(

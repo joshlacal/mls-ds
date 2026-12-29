@@ -641,6 +641,9 @@ pub async fn mark_inactive_devices(
         }
     }
     tx.commit().await?;
+    if !marked.is_empty() {
+        crate::chat_protocol::device_activity::invalidate_dormant_devices(&marked, now).await;
+    }
     Ok(marked_count)
 }
 

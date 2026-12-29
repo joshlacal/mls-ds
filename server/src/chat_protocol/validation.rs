@@ -427,6 +427,8 @@ impl ProofJti {
         &self.text
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn decoded(&self) -> &[u8] {
         &self.decoded
     }
@@ -561,6 +563,8 @@ impl TrustedExternalBase {
         &self.0
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn htu(&self, endpoint: &ValidatedChatNsid) -> String {
         format!("{}/xrpc/{}", self.0, endpoint.as_str())
     }
@@ -707,6 +711,8 @@ impl<'a> DpopAuthorization<'a> {
         Ok(Self(token))
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn token(&self) -> &'a str {
         self.0
     }

@@ -68,7 +68,9 @@ pub mod invite_link;
 #[allow(dead_code)]
 #[path = "../../../server/src/chat_protocol/request_push.rs"]
 pub mod request_push;
-pub mod error {}
+pub mod error {
+    pub use catbird_server::chat_protocol::error::*;
+}
 
 #[allow(dead_code)]
 pub fn is_bare_did(value: &str) -> bool {
