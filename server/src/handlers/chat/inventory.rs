@@ -432,6 +432,9 @@ fn map_repository_error(endpoint: ChatEndpoint, error: InventoryRepositoryError)
             crate::chat_protocol::read_authority::ReadAuthorityError::DeviceRevoked => {
                 ChatFailure::protocol(endpoint, ChatProtocolErrorCode::DeviceRevoked)
             }
+            crate::chat_protocol::read_authority::ReadAuthorityError::SerializationConflict => {
+                ChatFailure::unavailable(endpoint)
+            }
             crate::chat_protocol::read_authority::ReadAuthorityError::Storage => {
                 ChatFailure::storage(endpoint)
             }
@@ -454,6 +457,7 @@ fn map_repository_error(endpoint: ChatEndpoint, error: InventoryRepositoryError)
             endpoint,
             std::num::NonZeroU64::new(retry_after_secs.max(1)).unwrap_or(std::num::NonZeroU64::MIN),
         ),
+        E::SnapshotConflict | E::RetryCeiling => ChatFailure::unavailable(endpoint),
         E::Database(_) => ChatFailure::storage(endpoint),
         E::SecureRandom(_)
         | E::Sealer(_)
@@ -467,8 +471,6 @@ fn map_repository_error(endpoint: ChatEndpoint, error: InventoryRepositoryError)
         | E::InconsistentConversationSelection
         | E::InconsistentWelcomeSelection
         | E::InconsistentRecoverySelection
-        | E::SnapshotConflict
-        | E::RetryCeiling
         | E::RequestTooBroad => ChatFailure::invariant(endpoint),
         #[allow(unreachable_patterns)]
         _ => ChatFailure::invariant(endpoint),
@@ -575,5 +577,40 @@ mod tests {
             failure.into_response().status(),
             axum::http::StatusCode::BAD_REQUEST
         );
+    }
+
+    #[test]
+    fn retry_ceiling_and_snapshot_conflict_map_to_retryable_unavailable() {
+        for endpoint in [
+            ChatEndpoint::GetConversations,
+            ChatEndpoint::GetPendingWelcomes,
+            ChatEndpoint::GetLeafRecoveryInbox,
+        ] {
+            for error in [
+                InventoryRepositoryError::RetryCeiling,
+                InventoryRepositoryError::SnapshotConflict,
+                InventoryRepositoryError::ReadAuthority(
+                    crate::chat_protocol::read_authority::ReadAuthorityError::SerializationConflict,
+                ),
+            ] {
+                let failure = map_repository_error(endpoint, error);
+                assert!(
+                    failure.is_transient(),
+                    "exhausted retry/conflict must be transient for {:?}",
+                    endpoint
+                );
+                let response = failure.into_response();
+                assert_eq!(
+                    response.status(),
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE
+                );
+                assert!(
+                    response
+                        .headers()
+                        .contains_key(axum::http::header::RETRY_AFTER),
+                    "retryable 503 must advertise Retry-After"
+                );
+            }
+        }
     }
 }
