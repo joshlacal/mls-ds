@@ -154,10 +154,12 @@ jobs:
           context: .
           file: ./server/Dockerfile
           target: federation-test
+          build-args: |
+            CARGO_LOCKED=${{ env.SERVER_LOCKED }}
           build-contexts: |
             petrel=../Petrel/rust
             petrel-catbird=../PetrelCatbird/rust/petrel-catbird
-            labyrinth-protocol=../labyrinth/labyrinth-protocol
+            labyrinth=../labyrinth
           tags: mls-ds-federation-test:ci
           push: false
           load: true
