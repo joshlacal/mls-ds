@@ -6,6 +6,14 @@ on:
       - main
       - staging
   pull_request:
+    paths:
+      - 'Cargo.toml'
+      - '**/Cargo.toml'
+      - 'Cargo.lock'
+      - '**/Cargo.lock'
+      - 'deny.toml'
+      - 'osv-scanner.toml'
+      - '.github/workflows/security-audit.yml'
   schedule:
     - cron: '0 9 * * 1'
   workflow_dispatch:

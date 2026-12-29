@@ -3,7 +3,8 @@ name: Sibling heads
 # mls-deploy.yml builds this repository against the sibling commits pinned in its
 # `env` block, so it cannot see a sibling's `main` moving away from this code.
 # This workflow builds and tests the same tree against each sibling's current
-# `main`, on every pull request and once a day.
+# `main`, once a day, on manual dispatch, or when a pull request receives the
+# `run-sibling-heads` label.
 #
 # It is not a merge gate. A failure here means the tree no longer fits what the
 # siblings look like today, and the next repin in mls-deploy.yml will hit it.
@@ -13,6 +14,8 @@ on:
     branches:
       - main
       - staging
+    types:
+      - labeled
   schedule:
     - cron: '23 7 * * *'
   workflow_dispatch:
@@ -38,6 +41,7 @@ env:
 jobs:
   heads:
     name: Build and test against sibling main heads
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-sibling-heads'
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
@@ -109,7 +113,9 @@ jobs:
         run: cargo check $E2E_TESTS_LOCKED --all-targets
 
       - name: Install sqlx-cli
-        run: cargo install sqlx-cli --no-default-features --features postgres --locked
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: sqlx-cli
 
       - name: Run migrations
         working-directory: ./server

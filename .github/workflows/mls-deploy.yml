@@ -205,8 +205,9 @@ jobs:
         run: python3 server/scripts/test_ops_safety.py
 
       - name: Install sqlx-cli
-        run: |
-          cargo install sqlx-cli --no-default-features --features postgres --locked
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: sqlx-cli
 
       - name: Run migrations
         working-directory: ./server
@@ -352,8 +353,9 @@ jobs:
           psql "$MAINTENANCE_DATABASE_URL" --set ON_ERROR_STOP=on --command "ALTER DATABASE catbird_chat_protocol_test_20260722 OWNER TO runner"
 
       - name: Install sqlx-cli
-        run: |
-          cargo install sqlx-cli --no-default-features --features postgres --locked
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: sqlx-cli
 
       - name: Run migrations
         working-directory: ./server
