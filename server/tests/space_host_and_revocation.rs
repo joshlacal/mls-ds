@@ -2805,3 +2805,1128 @@ async fn space_host_storage_errors_are_sanitized() {
         );
     }
 }
+
+async fn wait_for_pg_lock_waiter(pool: &sqlx::PgPool, query_sql: &str, timeout_secs: u64) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(query_sql)
+            .fetch_one(pool)
+            .await
+            .expect("query pg_locks");
+        if waiting > 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for PostgreSQL lock waiter ({query_sql})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+}
+
+async fn wait_for_advisory_grant_lock_waiter(pool: &sqlx::PgPool, conversation_id: Uuid) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) \
+               FROM pg_locks \
+              WHERE locktype = 'advisory' \
+                AND NOT granted \
+                AND ((classid::bigint << 32) | (objid::bigint & x'ffffffff'::bigint)) = chat.space_grant_lock_key($1)",
+        )
+        .bind(conversation_id)
+        .fetch_one(pool)
+        .await
+        .expect("query advisory pg_locks");
+        if waiting > 0 {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for advisory grant lock waiter for conversation {conversation_id}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+}
+
+async fn send_notify_repo_update(
+    app: &Router,
+    writer_did: &str,
+    writer_key: &P256SigningKey,
+    aud: &str,
+    space_uri: &str,
+    repo_rev: &str,
+    fill: u8,
+) -> (StatusCode, Value) {
+    let jwt = mint_service_jwt_es256(
+        writer_did,
+        writer_key,
+        aud,
+        "com.atproto.space.notifyRepoUpdate",
+    );
+    let payload = serde_json::to_vec(&json!({
+        "space": space_uri,
+        "repo": writer_did,
+        "repoRev": repo_rev,
+        "data": { "$bytes": base64::engine::general_purpose::STANDARD.encode([fill; 32]) },
+    }))
+    .unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.notifyRepoUpdate")
+                .header("authorization", format!("Bearer {jwt}"))
+                .header("content-type", "application/json")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body: Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 65536).await.unwrap())
+            .unwrap();
+    (status, body)
+}
+
+async fn send_put_record(
+    app: &Router,
+    writer_did: &str,
+    writer_key: &P256SigningKey,
+    aud: &str,
+    space_uri: &str,
+    rkey: &str,
+) -> (StatusCode, Value) {
+    let jwt = mint_service_jwt_es256(writer_did, writer_key, aud, "com.atproto.space.putRecord");
+    let payload = serde_json::to_vec(&json!({
+        "space": space_uri,
+        "repo": writer_did,
+        "collection": "blue.catbird.mls.archiveBatch",
+        "rkey": rkey,
+        "record": {
+            "$type": "blue.catbird.mls.archiveBatch",
+            "seq": 1,
+        },
+    }))
+    .unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.putRecord")
+                .header("authorization", format!("Bearer {jwt}"))
+                .header("content-type", "application/json")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body: Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 65536).await.unwrap())
+            .unwrap();
+    (status, body)
+}
+
+async fn send_remove_writer(
+    app: &Router,
+    caller_did: &str,
+    caller_key: &P256SigningKey,
+    aud: &str,
+    space_uri: &str,
+    writer_did: &str,
+) -> (StatusCode, Value) {
+    let jwt = mint_service_jwt_es256(
+        caller_did,
+        caller_key,
+        aud,
+        "com.atproto.space.removeWriter",
+    );
+    let payload = serde_json::to_vec(&json!({
+        "space": space_uri,
+        "repo": writer_did,
+    }))
+    .unwrap();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.removeWriter")
+                .header("authorization", format!("Bearer {jwt}"))
+                .header("content-type", "application/json")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+    let body: Value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, body)
+}
+
+#[tokio::test]
+async fn concurrent_remove_writer_and_writes_preserve_monotonic_rev_and_list_writers() {
+    let _env = SPACE_HOST_ENV.lock().await;
+    let authority_did = "did:web:ds-space-remove-race.example.com";
+    std::env::set_var("SERVICE_DID", authority_did);
+    std::env::set_var("SELF_ENDPOINT", "https://ds-space-remove-race.example.com");
+
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
+    let pool = db.connect(16).await;
+    common::http_acceptance::ensure_fence(&pool).await;
+
+    let fixture = seed_clean_slate_application_fixture(&pool, false, authority_did, None)
+        .await
+        .expect("seed group conversation");
+    let charlie_did = "did:web:charlie-remove-race.routing.example.com".to_string();
+    seed_clean_slate_active_zero_leaf_member_for_test(
+        &pool,
+        fixture.conversation_id,
+        &fixture.sender_did,
+        &charlie_did,
+    )
+    .await
+    .expect("seed charlie member");
+
+    let space_uri: String = sqlx::query_scalar(
+        "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
+    )
+    .bind(fixture.conversation_id)
+    .fetch_one(&pool)
+    .await
+    .expect("conversation_spaces row");
+
+    let (mock_url, _notices) = start_mock_pds_and_syncer().await;
+    let authority_key = P256SigningKey::from_bytes((&[0x61u8; 32]).into()).unwrap();
+    let sender_key = P256SigningKey::from_bytes((&[0x62u8; 32]).into()).unwrap();
+    let recipient_key = P256SigningKey::from_bytes((&[0x63u8; 32]).into()).unwrap();
+    let charlie_key = P256SigningKey::from_bytes((&[0x64u8; 32]).into()).unwrap();
+    let pop_key = P256SigningKey::from_bytes((&[0x65u8; 32]).into()).unwrap();
+
+    let host_runtime = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority_did.to_string(), authority_key.clone()),
+    ));
+    host_runtime.register_test_did_endpoint(
+        &fixture.sender_did,
+        sender_key.verifying_key(),
+        &mock_url,
+    );
+    host_runtime.register_test_did_endpoint(
+        &fixture.recipient_did,
+        recipient_key.verifying_key(),
+        &mock_url,
+    );
+    host_runtime.register_test_did_endpoint(&charlie_did, charlie_key.verifying_key(), &mock_url);
+
+    let app = space_host_router(host_runtime.clone());
+    let aud = format!("{authority_did}#atproto_mls");
+
+    // Issue a read credential for `sender_did` so we can verify `listWriters`.
+    let now_sec = Utc::now().timestamp() as u64;
+    let pop_did_key = did_key(&P256PublicKey::from(pop_key.verifying_key()));
+    let del = mint_delegation(
+        &fixture.sender_did,
+        &sender_key,
+        &space_uri,
+        &pop_did_key,
+        "remove-race-cred-1",
+        now_sec,
+    );
+    let auth_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.authorizeSpaceSync")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space_uri,
+                        "credentialKey": pop_did_key,
+                        "delegationToken": del,
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auth_resp.status(), StatusCode::OK);
+    let auth_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(auth_resp.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let credential = auth_body["credential"].as_str().unwrap().to_string();
+
+    // Seed initial writes for all three writers.
+    let (st, _) = send_notify_repo_update(
+        &app,
+        &charlie_did,
+        &charlie_key,
+        &aud,
+        &space_uri,
+        "3k2aaaaaaaaaa",
+        0x10,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_put_record(
+        &app,
+        &fixture.sender_did,
+        &sender_key,
+        &aud,
+        &space_uri,
+        "rec-init",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Phase A: Concurrent barrier-synchronized `remove_writer`, `put_record`, and `notify_repo_update`.
+    let barrier = Arc::new(tokio::sync::Barrier::new(5));
+    let h_remove = {
+        let app = app.clone();
+        let barrier = barrier.clone();
+        let authority_key = authority_key.clone();
+        let aud = aud.clone();
+        let space_uri = space_uri.clone();
+        let charlie_did = charlie_did.clone();
+        tokio::spawn(async move {
+            barrier.wait().await;
+            send_remove_writer(
+                &app,
+                authority_did,
+                &authority_key,
+                &aud,
+                &space_uri,
+                &charlie_did,
+            )
+            .await
+        })
+    };
+    let h_put_1 = {
+        let app = app.clone();
+        let barrier = barrier.clone();
+        let sender_did = fixture.sender_did.clone();
+        let sender_key = sender_key.clone();
+        let aud = aud.clone();
+        let space_uri = space_uri.clone();
+        tokio::spawn(async move {
+            barrier.wait().await;
+            send_put_record(&app, &sender_did, &sender_key, &aud, &space_uri, "rec-c1").await
+        })
+    };
+    let h_put_2 = {
+        let app = app.clone();
+        let barrier = barrier.clone();
+        let sender_did = fixture.sender_did.clone();
+        let sender_key = sender_key.clone();
+        let aud = aud.clone();
+        let space_uri = space_uri.clone();
+        tokio::spawn(async move {
+            barrier.wait().await;
+            send_put_record(&app, &sender_did, &sender_key, &aud, &space_uri, "rec-c2").await
+        })
+    };
+    let h_notify_1 = {
+        let app = app.clone();
+        let barrier = barrier.clone();
+        let recipient_did = fixture.recipient_did.clone();
+        let recipient_key = recipient_key.clone();
+        let aud = aud.clone();
+        let space_uri = space_uri.clone();
+        tokio::spawn(async move {
+            barrier.wait().await;
+            send_notify_repo_update(
+                &app,
+                &recipient_did,
+                &recipient_key,
+                &aud,
+                &space_uri,
+                "3k2aaaaaaaaab",
+                0x21,
+            )
+            .await
+        })
+    };
+    let h_notify_2 = {
+        let app = app.clone();
+        let barrier = barrier.clone();
+        let recipient_did = fixture.recipient_did.clone();
+        let recipient_key = recipient_key.clone();
+        let aud = aud.clone();
+        let space_uri = space_uri.clone();
+        tokio::spawn(async move {
+            barrier.wait().await;
+            send_notify_repo_update(
+                &app,
+                &recipient_did,
+                &recipient_key,
+                &aud,
+                &space_uri,
+                "3k2aaaaaaaaac",
+                0x22,
+            )
+            .await
+        })
+    };
+
+    let (st_rem, body_rem) = h_remove.await.unwrap();
+    assert_eq!(st_rem, StatusCode::OK, "removeWriter failed: {body_rem}");
+    let (st_p1, body_p1) = h_put_1.await.unwrap();
+    assert_eq!(st_p1, StatusCode::OK, "putRecord 1 failed: {body_p1}");
+    let (st_p2, body_p2) = h_put_2.await.unwrap();
+    assert_eq!(st_p2, StatusCode::OK, "putRecord 2 failed: {body_p2}");
+    let (st_n1, body_n1) = h_notify_1.await.unwrap();
+    assert!(
+        st_n1 == StatusCode::OK
+            || (st_n1 == StatusCode::BAD_REQUEST && body_n1["error"] == "FutureRev"),
+        "unexpected notifyRepoUpdate 1 result: {st_n1} {body_n1}"
+    );
+    let (st_n2, body_n2) = h_notify_2.await.unwrap();
+    assert!(
+        st_n2 == StatusCode::OK
+            || (st_n2 == StatusCode::BAD_REQUEST && body_n2["error"] == "FutureRev"),
+        "unexpected notifyRepoUpdate 2 result: {st_n2} {body_n2}"
+    );
+
+    // Verify `latest_space_rev >= max(writer.space_rev)` and `listWriters` returns 200 OK.
+    let (latest_space_rev, max_writer_rev): (String, String) = sqlx::query_as(
+        "SELECT s.latest_space_rev, \
+                (SELECT MAX(w.space_rev) FROM chat.conversation_space_writers w WHERE w.space_uri = s.space_uri) \
+           FROM chat.conversation_spaces s \
+          WHERE s.space_uri = $1",
+    )
+    .bind(&space_uri)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        latest_space_rev >= max_writer_rev,
+        "latest_space_rev ({latest_space_rev}) regressed behind max writer space_rev ({max_writer_rev})"
+    );
+    let (list_resp, _, _) = inventory_page(
+        &app,
+        &pop_key,
+        &credential,
+        authority_did,
+        &authority_key,
+        Utc::now().timestamp() as u64,
+        &space_uri,
+        None,
+        50,
+    )
+    .await;
+    assert_eq!(list_resp.status(), StatusCode::OK);
+
+    // Phase B: Deterministic race where `remove_writer` reads `status.latest_space_rev`
+    // before an in-flight writer commits a newer `latest_space_rev`.
+    let (st, _) = send_notify_repo_update(
+        &app,
+        &charlie_did,
+        &charlie_key,
+        &aud,
+        &space_uri,
+        "3k2aaaaaaaaad",
+        0x33,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let mut holder_tx = pool.begin().await.unwrap();
+    let held_rev: String = sqlx::query_scalar(
+        "SELECT latest_space_rev FROM chat.conversation_spaces WHERE space_uri = $1 FOR UPDATE",
+    )
+    .bind(&space_uri)
+    .fetch_one(&mut *holder_tx)
+    .await
+    .unwrap();
+
+    let pending_remove = {
+        let app = app.clone();
+        let authority_key = authority_key.clone();
+        let aud = aud.clone();
+        let space_uri = space_uri.clone();
+        let charlie_did = charlie_did.clone();
+        tokio::spawn(async move {
+            send_remove_writer(
+                &app,
+                authority_did,
+                &authority_key,
+                &aud,
+                &space_uri,
+                &charlie_did,
+            )
+            .await
+        })
+    };
+
+    // Wait until `remove_writer` has passed pre-tx `load_active_space_status` and is
+    // blocked waiting on the `FOR UPDATE` row lock on `chat.conversation_spaces`.
+    wait_for_pg_lock_waiter(
+        &pool,
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted",
+        10,
+    )
+    .await;
+
+    // Advance `latest_space_rev` inside the holding tx to simulate a concurrent write committing first.
+    let newer_rev = host_runtime.next_monotonic_tid(
+        (Utc::now().timestamp() as u64).saturating_add(5),
+        Some(&held_rev),
+    );
+    sqlx::query(
+        "UPDATE chat.conversation_space_writers \
+            SET space_rev = $2, prev_space_rev = $3 \
+          WHERE space_uri = $1 AND writer_did = $4",
+    )
+    .bind(&space_uri)
+    .bind(&newer_rev)
+    .bind(&held_rev)
+    .bind(&fixture.sender_did)
+    .execute(&mut *holder_tx)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE chat.conversation_spaces SET latest_space_rev = $2 WHERE space_uri = $1")
+        .bind(&space_uri)
+        .bind(&newer_rev)
+        .execute(&mut *holder_tx)
+        .await
+        .unwrap();
+    holder_tx.commit().await.unwrap();
+
+    let (st_rem2, body_rem2) = pending_remove.await.unwrap();
+    assert_eq!(
+        st_rem2,
+        StatusCode::OK,
+        "removeWriter phase B failed: {body_rem2}"
+    );
+
+    let final_latest_rev: String = sqlx::query_scalar(
+        "SELECT latest_space_rev FROM chat.conversation_spaces WHERE space_uri = $1",
+    )
+    .bind(&space_uri)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        final_latest_rev > newer_rev,
+        "removeWriter must advance latest_space_rev ({final_latest_rev}) strictly past newer_rev ({newer_rev})"
+    );
+
+    let (list_resp2, _, _) = inventory_page(
+        &app,
+        &pop_key,
+        &credential,
+        authority_did,
+        &authority_key,
+        Utc::now().timestamp() as u64,
+        &space_uri,
+        None,
+        50,
+    )
+    .await;
+    assert_eq!(list_resp2.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn participant_and_managed_member_write_revocation_blocks_concurrent_writes() {
+    let _env = SPACE_HOST_ENV.lock().await;
+    let authority_did = "did:web:ds-space-write-revoke.example.com";
+    std::env::set_var("SERVICE_DID", authority_did);
+    std::env::set_var("SELF_ENDPOINT", "https://ds-space-write-revoke.example.com");
+
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
+    let pool = db.connect(16).await;
+    common::http_acceptance::ensure_fence(&pool).await;
+
+    let fixture = seed_clean_slate_application_fixture(&pool, false, authority_did, None)
+        .await
+        .expect("seed group conversation");
+    let charlie_did = "did:web:charlie-revoke-race.routing.example.com".to_string();
+    seed_clean_slate_active_zero_leaf_member_for_test(
+        &pool,
+        fixture.conversation_id,
+        &fixture.sender_did,
+        &charlie_did,
+    )
+    .await
+    .expect("seed charlie member");
+    let space_uri: String = sqlx::query_scalar(
+        "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
+    )
+    .bind(fixture.conversation_id)
+    .fetch_one(&pool)
+    .await
+    .expect("conversation_spaces row");
+
+    let rw_member = "did:web:managed-rw.example.com";
+    let write_only_member = "did:web:managed-write-only.example.com";
+    sqlx::query(
+        "INSERT INTO chat.managed_space_members (space_uri, member_did, can_read, can_write, updated_at) \
+         VALUES ($1, $2, TRUE, TRUE, now()), ($1, $3, FALSE, TRUE, now())",
+    )
+    .bind(&space_uri)
+    .bind(rw_member)
+    .bind(write_only_member)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (mock_url, _notices) = start_mock_pds_and_syncer().await;
+    let authority_key = P256SigningKey::from_bytes((&[0x71u8; 32]).into()).unwrap();
+    let charlie_key = P256SigningKey::from_bytes((&[0x72u8; 32]).into()).unwrap();
+    let rw_key = P256SigningKey::from_bytes((&[0x73u8; 32]).into()).unwrap();
+    let write_only_key = P256SigningKey::from_bytes((&[0x74u8; 32]).into()).unwrap();
+    let rw_pop_key = P256SigningKey::from_bytes((&[0x75u8; 32]).into()).unwrap();
+
+    let host_runtime = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority_did.to_string(), authority_key.clone()),
+    ));
+    host_runtime.register_test_did_endpoint(&charlie_did, charlie_key.verifying_key(), &mock_url);
+    host_runtime.register_test_did_endpoint(rw_member, rw_key.verifying_key(), &mock_url);
+    host_runtime.register_test_did_endpoint(
+        write_only_member,
+        write_only_key.verifying_key(),
+        &mock_url,
+    );
+
+    let app = space_host_router(host_runtime.clone());
+    let aud = format!("{authority_did}#atproto_mls");
+
+    // Issue a read credential for `rw_member` so we can confirm `can_write`-only revocation
+    // does not withdraw read credentials while still serializing writes.
+    let now_sec = Utc::now().timestamp() as u64;
+    let rw_pop_did_key = did_key(&P256PublicKey::from(rw_pop_key.verifying_key()));
+    let del = mint_delegation(
+        rw_member,
+        &rw_key,
+        &space_uri,
+        &rw_pop_did_key,
+        "rw-member-read-cred",
+        now_sec,
+    );
+    let auth_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.authorizeSpaceSync")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space_uri,
+                        "credentialKey": rw_pop_did_key,
+                        "delegationToken": del,
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auth_resp.status(), StatusCode::OK);
+
+    // Seed each writer row and remove it so `removed_at IS NOT NULL` before the race.
+    for (did, key) in [
+        (charlie_did.as_str(), &charlie_key),
+        (rw_member, &rw_key),
+        (write_only_member, &write_only_key),
+    ] {
+        let (st, _) =
+            send_notify_repo_update(&app, did, key, &aud, &space_uri, "3k2aaaaaaaaaa", 0x01).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) =
+            send_remove_writer(&app, authority_did, &authority_key, &aud, &space_uri, did).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // 1. Participant revocation racing with concurrent `notifyRepoUpdate` and `putRecord`.
+    //    Uses the real `seed_clean_slate_remove_zero_leaf_member_for_test` transaction
+    //    (which fires `space_reader_participant_withdrawn` and acquires the exclusive
+    //    advisory grant lock at commit) behind a barrier so there are zero deadlocks and
+    //    any write serialized after revocation fails with 403 `NotAuthorized`.
+    {
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let h_revoke = {
+            let pool = pool.clone();
+            let barrier = barrier.clone();
+            let conversation_id = fixture.conversation_id;
+            let sender_did = fixture.sender_did.clone();
+            let charlie_did = charlie_did.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                seed_clean_slate_remove_zero_leaf_member_for_test(
+                    &pool,
+                    conversation_id,
+                    &sender_did,
+                    &charlie_did,
+                )
+                .await
+                .expect("remove charlie participant");
+            })
+        };
+        let h_notify = {
+            let app = app.clone();
+            let barrier = barrier.clone();
+            let did = charlie_did.clone();
+            let key = charlie_key.clone();
+            let aud = aud.clone();
+            let space_uri = space_uri.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                send_notify_repo_update(&app, &did, &key, &aud, &space_uri, "3k2aaaaaaaaab", 0x11)
+                    .await
+            })
+        };
+        let h_put = {
+            let app = app.clone();
+            let barrier = barrier.clone();
+            let did = charlie_did.clone();
+            let key = charlie_key.clone();
+            let aud = aud.clone();
+            let space_uri = space_uri.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                send_put_record(
+                    &app,
+                    &did,
+                    &key,
+                    &aud,
+                    &space_uri,
+                    "revoked-participant-rec",
+                )
+                .await
+            })
+        };
+
+        h_revoke.await.unwrap();
+        let (st_n, body_n) = h_notify.await.unwrap();
+        assert!(
+            st_n == StatusCode::OK
+                || (st_n == StatusCode::FORBIDDEN && body_n["error"] == "NotAuthorized")
+                || (st_n == StatusCode::BAD_REQUEST && body_n["error"] == "FutureRev"),
+            "unexpected concurrent notifyRepoUpdate result: {st_n} {body_n}"
+        );
+        let (st_p, body_p) = h_put.await.unwrap();
+        assert!(
+            st_p == StatusCode::OK
+                || (st_p == StatusCode::FORBIDDEN && body_p["error"] == "NotAuthorized"),
+            "unexpected concurrent putRecord result: {st_p} {body_p}"
+        );
+
+        // Ensure writer is removed and confirm subsequent writes fail with 403 `NotAuthorized`
+        // without clearing `removed_at` or writing records.
+        let (st_rem, _) = send_remove_writer(
+            &app,
+            authority_did,
+            &authority_key,
+            &aud,
+            &space_uri,
+            &charlie_did,
+        )
+        .await;
+        assert_eq!(st_rem, StatusCode::OK);
+
+        let (st_n2, body_n2) = send_notify_repo_update(
+            &app,
+            &charlie_did,
+            &charlie_key,
+            &aud,
+            &space_uri,
+            "3k2aaaaaaaaac",
+            0x12,
+        )
+        .await;
+        assert_eq!(
+            st_n2,
+            StatusCode::FORBIDDEN,
+            "post-revoke notify should fail: {body_n2}"
+        );
+        assert_eq!(body_n2["error"], "NotAuthorized");
+
+        let (st_p2, body_p2) = send_put_record(
+            &app,
+            &charlie_did,
+            &charlie_key,
+            &aud,
+            &space_uri,
+            "post-revoke-participant-rec",
+        )
+        .await;
+        assert_eq!(
+            st_p2,
+            StatusCode::FORBIDDEN,
+            "post-revoke put should fail: {body_p2}"
+        );
+        assert_eq!(body_p2["error"], "NotAuthorized");
+
+        let removed_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT removed_at FROM chat.conversation_space_writers WHERE space_uri = $1 AND writer_did = $2",
+        )
+        .bind(&space_uri)
+        .bind(&charlie_did)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            removed_at.is_some(),
+            "revoked participant write must not clear removed_at"
+        );
+        let record_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM chat.conversation_space_records WHERE space_uri = $1 AND writer_did = $2",
+        )
+        .bind(&space_uri)
+        .bind(&charlie_did)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(record_count, 0);
+    }
+
+    // 2. Managed-member `can_write`-only revocation (keeping `can_read = TRUE`) racing with
+    //    in-flight `putRecord` and `notifyRepoUpdate`.
+    {
+        let mut revoke_tx = pool.begin().await.unwrap();
+        sqlx::query("SET CONSTRAINTS chat.space_reader_managed_grant_withdrawn IMMEDIATE")
+            .execute(&mut *revoke_tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE chat.managed_space_members \
+                SET can_write = FALSE, updated_at = now() \
+              WHERE space_uri = $1 AND member_did = $2",
+        )
+        .bind(&space_uri)
+        .bind(rw_member)
+        .execute(&mut *revoke_tx)
+        .await
+        .unwrap();
+
+        let h_put = {
+            let app = app.clone();
+            let key = rw_key.clone();
+            let aud = aud.clone();
+            let space_uri = space_uri.clone();
+            tokio::spawn(async move {
+                send_put_record(&app, rw_member, &key, &aud, &space_uri, "revoked-rw-rec").await
+            })
+        };
+        let h_notify = {
+            let app = app.clone();
+            let key = rw_key.clone();
+            let aud = aud.clone();
+            let space_uri = space_uri.clone();
+            tokio::spawn(async move {
+                send_notify_repo_update(
+                    &app,
+                    rw_member,
+                    &key,
+                    &aud,
+                    &space_uri,
+                    "3k2aaaaaaaaab",
+                    0x22,
+                )
+                .await
+            })
+        };
+
+        wait_for_advisory_grant_lock_waiter(&pool, fixture.conversation_id).await;
+        revoke_tx.commit().await.unwrap();
+
+        let (st_p, body_p) = h_put.await.unwrap();
+        assert_eq!(
+            st_p,
+            StatusCode::FORBIDDEN,
+            "putRecord should fail: {body_p}"
+        );
+        assert_eq!(body_p["error"], "NotAuthorized");
+        let (st_n, body_n) = h_notify.await.unwrap();
+        assert_eq!(
+            st_n,
+            StatusCode::FORBIDDEN,
+            "notifyRepoUpdate should fail: {body_n}"
+        );
+        assert_eq!(body_n["error"], "NotAuthorized");
+
+        let removed_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT removed_at FROM chat.conversation_space_writers WHERE space_uri = $1 AND writer_did = $2",
+        )
+        .bind(&space_uri)
+        .bind(rw_member)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            removed_at.is_some(),
+            "can_write-revoked managed member must not clear removed_at"
+        );
+        let record_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM chat.conversation_space_records WHERE space_uri = $1 AND writer_did = $2",
+        )
+        .bind(&space_uri)
+        .bind(rw_member)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(record_count, 0);
+        let read_withdrawn: bool = sqlx::query_scalar(
+            "SELECT grant_withdrawn FROM chat.space_credential_jtis WHERE space_uri = $1 AND writer_did = $2",
+        )
+        .bind(&space_uri)
+        .bind(rw_member)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            !read_withdrawn,
+            "can_write-only revocation must preserve existing read grant credentials"
+        );
+    }
+
+    // 3. Write-only managed-member deletion (`can_read = FALSE, can_write = TRUE`) racing with
+    //    in-flight `notifyRepoUpdate` and `putRecord` (exercises `lock_deleted_managed_grants`).
+    {
+        let mut delete_tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "DELETE FROM chat.managed_space_members WHERE space_uri = $1 AND member_did = $2",
+        )
+        .bind(&space_uri)
+        .bind(write_only_member)
+        .execute(&mut *delete_tx)
+        .await
+        .unwrap();
+
+        let h_notify = {
+            let app = app.clone();
+            let key = write_only_key.clone();
+            let aud = aud.clone();
+            let space_uri = space_uri.clone();
+            tokio::spawn(async move {
+                send_notify_repo_update(
+                    &app,
+                    write_only_member,
+                    &key,
+                    &aud,
+                    &space_uri,
+                    "3k2aaaaaaaaab",
+                    0x33,
+                )
+                .await
+            })
+        };
+        let h_put = {
+            let app = app.clone();
+            let key = write_only_key.clone();
+            let aud = aud.clone();
+            let space_uri = space_uri.clone();
+            tokio::spawn(async move {
+                send_put_record(
+                    &app,
+                    write_only_member,
+                    &key,
+                    &aud,
+                    &space_uri,
+                    "deleted-wo-rec",
+                )
+                .await
+            })
+        };
+
+        wait_for_advisory_grant_lock_waiter(&pool, fixture.conversation_id).await;
+        delete_tx.commit().await.unwrap();
+
+        let (st_n, body_n) = h_notify.await.unwrap();
+        assert_eq!(
+            st_n,
+            StatusCode::FORBIDDEN,
+            "notifyRepoUpdate should fail: {body_n}"
+        );
+        assert_eq!(body_n["error"], "NotAuthorized");
+        let (st_p, body_p) = h_put.await.unwrap();
+        assert_eq!(
+            st_p,
+            StatusCode::FORBIDDEN,
+            "putRecord should fail: {body_p}"
+        );
+        assert_eq!(body_p["error"], "NotAuthorized");
+
+        let removed_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT removed_at FROM chat.conversation_space_writers WHERE space_uri = $1 AND writer_did = $2",
+        )
+        .bind(&space_uri)
+        .bind(write_only_member)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            removed_at.is_some(),
+            "deleted write-only managed member must not clear removed_at"
+        );
+        let record_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM chat.conversation_space_records WHERE space_uri = $1 AND writer_did = $2",
+        )
+        .bind(&space_uri)
+        .bind(write_only_member)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(record_count, 0);
+    }
+}
+
+#[tokio::test]
+async fn closing_generation_returns_space_deleted_for_inflight_space_mutations() {
+    let _env = SPACE_HOST_ENV.lock().await;
+    let authority_did = "did:web:ds-space-close-race.example.com";
+    std::env::set_var("SERVICE_DID", authority_did);
+    std::env::set_var("SELF_ENDPOINT", "https://ds-space-close-race.example.com");
+
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
+    let pool = db.connect(16).await;
+    common::http_acceptance::ensure_fence(&pool).await;
+
+    let fixture = seed_clean_slate_application_fixture(&pool, false, authority_did, None)
+        .await
+        .expect("seed group conversation");
+    let space_uri: String = sqlx::query_scalar(
+        "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
+    )
+    .bind(fixture.conversation_id)
+    .fetch_one(&pool)
+    .await
+    .expect("conversation_spaces row");
+
+    let (mock_url, _notices) = start_mock_pds_and_syncer().await;
+    let authority_key = P256SigningKey::from_bytes((&[0x81u8; 32]).into()).unwrap();
+    let sender_key = P256SigningKey::from_bytes((&[0x82u8; 32]).into()).unwrap();
+    let host_runtime = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority_did.to_string(), authority_key.clone()),
+    ));
+    host_runtime.register_test_did_endpoint(
+        &fixture.sender_did,
+        sender_key.verifying_key(),
+        &mock_url,
+    );
+    let app = space_host_router(host_runtime.clone());
+    let aud = format!("{authority_did}#atproto_mls");
+
+    let (st, _) = send_notify_repo_update(
+        &app,
+        &fixture.sender_did,
+        &sender_key,
+        &aud,
+        &space_uri,
+        "3k2aaaaaaaaaa",
+        0x01,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Lock and close the conversation and generation without setting
+    // `conversation_spaces.deleted_at` yet to verify `lock_active_space_for_write`
+    // enforces conversation and generation lifecycles inside the tx.
+    let mut close_tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = 'replica'")
+        .execute(&mut *close_tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE chat.conversations \
+            SET lifecycle = 'superseded', \
+                close_transition_id = $2, \
+                close_generation = 0, \
+                close_state_version = current_state_version, \
+                close_seq = next_entry_seq, \
+                closed_at = now() \
+          WHERE conversation_id = $1",
+    )
+    .bind(fixture.conversation_id)
+    .bind(Uuid::new_v4())
+    .execute(&mut *close_tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE chat.generations \
+            SET lifecycle = 'superseded', superseded_seq = 1, superseded_at = now() \
+          WHERE conversation_id = $1 AND generation = 0",
+    )
+    .bind(fixture.conversation_id)
+    .execute(&mut *close_tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE chat.generation_states \
+            SET lifecycle = 'superseded' \
+          WHERE conversation_id = $1 AND generation = 0 AND lifecycle = 'active'",
+    )
+    .bind(fixture.conversation_id)
+    .execute(&mut *close_tx)
+    .await
+    .unwrap();
+
+    let h_notify = {
+        let app = app.clone();
+        let did = fixture.sender_did.clone();
+        let key = sender_key.clone();
+        let aud = aud.clone();
+        let space_uri = space_uri.clone();
+        tokio::spawn(async move {
+            send_notify_repo_update(&app, &did, &key, &aud, &space_uri, "3k2aaaaaaaaab", 0x11).await
+        })
+    };
+    let h_put = {
+        let app = app.clone();
+        let did = fixture.sender_did.clone();
+        let key = sender_key.clone();
+        let aud = aud.clone();
+        let space_uri = space_uri.clone();
+        tokio::spawn(async move {
+            send_put_record(&app, &did, &key, &aud, &space_uri, "closed-gen-rec").await
+        })
+    };
+    let h_remove = {
+        let app = app.clone();
+        let key = authority_key.clone();
+        let aud = aud.clone();
+        let space_uri = space_uri.clone();
+        let sender_did = fixture.sender_did.clone();
+        tokio::spawn(async move {
+            send_remove_writer(&app, authority_did, &key, &aud, &space_uri, &sender_did).await
+        })
+    };
+
+    wait_for_pg_lock_waiter(
+        &pool,
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted",
+        10,
+    )
+    .await;
+    close_tx.commit().await.unwrap();
+
+    for (label, (status, body)) in [
+        ("notifyRepoUpdate", h_notify.await.unwrap()),
+        ("putRecord", h_put.await.unwrap()),
+        ("removeWriter", h_remove.await.unwrap()),
+    ] {
+        assert_eq!(
+            status,
+            StatusCode::GONE,
+            "{label} should return 410: {body}"
+        );
+        assert_eq!(body["error"], "SpaceDeleted", "{label} body: {body}");
+    }
+}
