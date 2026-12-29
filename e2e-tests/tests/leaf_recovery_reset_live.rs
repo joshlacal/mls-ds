@@ -187,7 +187,10 @@ impl Net {
             home_ds_endpoint: self.ds.base_url.clone(),
             pds_endpoint: self.pds.base_url.clone(),
         };
-        let (keystore, platform) = (keys.clone(), transport.clone());
+        let (keystore, platform) = (
+            keys.clone(),
+            catbird_mls::client::traits::in_memory_public_reads(transport.clone()),
+        );
         let client = tokio::task::spawn_blocking(move || {
             CatbirdMlsClient::open(config, keystore, platform, None)
         })
@@ -333,6 +336,23 @@ impl DeviceUnderTest {
             .await
     }
 
+    /// Approve a newly enrolled sibling device of the same account and deliver the
+    /// minted `#siblingLeafApproval` certificate so the sibling attaches it as
+    /// `admissionProof` when requesting leaf recovery.
+    async fn approve_sibling(&self, sibling: &DeviceUnderTest) -> Result<()> {
+        let target_id = sibling.device_id.clone();
+        self.run(move |c| c.approve_device(&target_id)).await?;
+        let target_id = sibling.device_id.clone();
+        let proof = self
+            .run(move |c| c.issued_sibling_leaf_approval(&target_id))
+            .await?
+            .context("approve_device must mint a siblingLeafApproval certificate")?;
+        sibling
+            .run(move |c| c.store_own_admission_proof(&proof))
+            .await?;
+        Ok(())
+    }
+
     async fn send(&self, cid: &str, text: &str) -> Result<String> {
         let (cid, text, id) = (cid.to_owned(), text.to_owned(), Uuid::new_v4().to_string());
         let sent = self.run(move |c| c.send_message(&cid, &id, &text)).await?;
@@ -403,6 +423,61 @@ impl DeviceUnderTest {
             String::from_utf8_lossy(&response.body)
         );
         Ok(serde_json::from_slice(&response.body)?)
+    }
+
+    /// Sign and submit a `blue.catbird.chat.requestReset` bound to `prior_coordinates`
+    /// directly to the DS without syncing first, exercising the server's stale-generation
+    /// reset guard deterministically (without invoking the client's P1-3 zero-leaf reset
+    /// recovery path against the successor generation).
+    async fn submit_stale_reset_request(
+        &self,
+        prior_coordinates: &Value,
+    ) -> Result<PlatformHttpResponse> {
+        let raw = PlatformKeyStore::load_signature_keypair(
+            &*self.keys,
+            format!("mls-signer:{}", self.client.account_did_hash()),
+        )?
+        .context("enrolled signer")?;
+        let signer: SignatureKeyPair = serde_json::from_slice(&raw)?;
+        let auth_gen: i64 = self
+            .run(|c| c.db().read_tx(|tx| tx.get_account_meta("auth_generation")))
+            .await?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        let id = Uuid::new_v4().to_string();
+        let prior = chat_wire::canonicalize_wire_coordinate(prior_coordinates, None)?;
+        let body = serde_json::json!({
+            "$type": "blue.catbird.chat.defs#resetRequestBody",
+            "signatureDomain": "CATBIRD-CHAT-RESET-REQUEST\0",
+            "resetRequestId": id,
+            "idempotencyKey": id,
+            "actorDid": self.client.account_did(),
+            "actorDeviceId": self.device_id,
+            "keyId": catbird_mls::canonical_transport::derive_key_id(signer.public()),
+            "authGeneration": auth_gen,
+            "prior": prior,
+            "reason": "manualRecovery",
+            "signedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        });
+        let prepared = chat_wire::sign_clean_chat_mutation(
+            self.client.account_did(),
+            &self.device_id,
+            Some(auth_gen),
+            catbird_mls::canonical_transport::CanonicalOperation::RequestReset,
+            &body,
+            &signer,
+        )?;
+        let request = PlatformHttpRequest {
+            method: prepared.method,
+            url: format!("{}{}", self.ds_url, prepared.path),
+            headers: vec![catbird_mls::client::PlatformHttpHeader {
+                name: "content-type".into(),
+                value: "application/json".into(),
+            }],
+            body: prepared.body,
+        };
+        let transport = self.transport.clone();
+        Ok(tokio::task::spawn_blocking(move || transport.execute_http(request)).await??)
     }
 }
 
@@ -537,8 +612,9 @@ async fn ordinary_recovery_adds_an_existing_members_new_device_from_its_signed_r
     let joined = net.ledger(&cid).await?;
 
     // Bob's second device: an active member's account, no local row, so it owes
-    // a recovery and signs the add request itself.
+    // a recovery and signs the add request itself once approved by Bob's first device.
     let bob2 = net.device("bob-2", BOB).await?;
+    bob1.approve_sibling(&bob2).await?;
     bob2.sync_until("signs its own leaf recovery request", async || {
         Ok(!bob2.transport.recovery_requests().is_empty())
     })
@@ -821,5 +897,191 @@ async fn admin_reset_retires_members_who_rejoin_from_signed_requests() -> Result
                     && [first, second].iter().all(|r| r["status"] == "fulfilled")),
         "Bob signed one rejoin request; his acceptance and rejoin are both fulfilled: {recoveries:?}"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_admin_reset_activations_serialize_and_reject_stale_generation() -> Result<()> {
+    let net = Net::start().await?;
+    let alice1 = net.device("alice-1", ALICE).await?;
+    let alice2 = net.device("alice-2", ALICE).await?;
+    alice1.approve_sibling(&alice2).await?;
+    let bob = net.device("bob", BOB).await?;
+    let cid = titled_group(&net, &alice1, &bob).await?;
+
+    // Enroll Alice's second device into the conversation via signed leaf recovery so both
+    // admin devices hold live leaves on the same generation before racing reset activation.
+    alice2
+        .sync_until("signs its own leaf recovery request", async || {
+            Ok(!alice2.transport.recovery_requests().is_empty())
+        })
+        .await?;
+    let alice2_sent = alice2.transport.recovery_requests();
+    let [alice2_sent] = &alice2_sent[..] else {
+        anyhow::bail!(
+            "Alice 2 sent {} recovery requests: {alice2_sent:?}",
+            alice2_sent.len()
+        );
+    };
+    let alice2_rid = alice2_sent["signedRequest"]["body"]["recoveryRequestId"]
+        .as_str()
+        .context("Alice 2 recoveryRequestId")?
+        .to_owned();
+    alice1
+        .sync_until("fulfills Alice 2's recovery request", async || {
+            Ok(net.recovery_status(&cid, &alice2_rid).await? == "fulfilled")
+        })
+        .await?;
+    alice2
+        .sync_until("joins from the recovery Welcome", async || {
+            Ok(alice2
+                .members(&cid)
+                .await
+                .is_ok_and(|members| members == pair()))
+        })
+        .await?;
+
+    let prior = alice1.row(&cid).await?;
+    let prior_alice2 = alice2.row(&cid).await?;
+    let prior_coordinates = alice1.conversation_state(&cid).await?["state"]["coordinates"].clone();
+    anyhow::ensure!(
+        prior_alice2.generation == prior.generation && prior_alice2.group_id == prior.group_id,
+        "both admin devices must start on the same generation: {prior:?} vs {prior_alice2:?}"
+    );
+
+    // Concurrent reset activation race: both admin devices race `requestReset` + `activateReset`
+    // against the same generation. Exactly one must win and advance generation by 1.
+    let (res1, res2) = tokio::join!(alice1.reset(&cid), alice2.reset(&cid));
+    let (winner, loser, loser_err) = match (res1, res2) {
+        (Ok(()), Err(err)) => (&alice1, &alice2, err),
+        (Err(err), Ok(())) => (&alice2, &alice1, err),
+        (Ok(()), Ok(())) => {
+            anyhow::bail!("both concurrent admin reset activations unexpectedly succeeded");
+        }
+        (Err(err1), Err(err2)) => {
+            anyhow::bail!(
+                "both concurrent admin reset activations failed: alice-1={err1:#}, alice-2={err2:#}"
+            );
+        }
+    };
+    println!(
+        "concurrent reset race settled: winner={}, loser={} ({loser_err:#})",
+        winner.label, loser.label
+    );
+
+    let after_race = net.ledger(&cid).await?;
+    let successor = winner.row(&cid).await?;
+    anyhow::ensure!(
+        successor.generation == prior.generation + 1
+            && successor.epoch == 0
+            && successor.group_id != prior.group_id,
+        "winning admin row must advance exactly one generation: {successor:?} (prior {prior:?})"
+    );
+    anyhow::ensure!(
+        after_race["generation"] == successor.generation
+            && count(&after_race, "resetActivation") == 1,
+        "DS must record exactly one resetActivation after race: {after_race}"
+    );
+    anyhow::ensure!(
+        leaves(&winner.conversation_state(&cid).await?)? == BTreeSet::from([winner.leaf()]),
+        "successor generation must hold only the winning admin leaf"
+    );
+
+    // Post-reset guard: a stale-generation `requestReset` signed by the losing admin device
+    // against the retired `prior` generation must be refused by the DS without advancing
+    // generation, mutating stateVersion, or recording a second reset request/activation.
+    let stale_reset_response = loser.submit_stale_reset_request(&prior_coordinates).await?;
+    anyhow::ensure!(
+        (400..500).contains(&stale_reset_response.status),
+        "DS must refuse stale-generation requestReset from losing admin ({}), got HTTP {}: {}",
+        loser.label,
+        stale_reset_response.status,
+        String::from_utf8_lossy(&stale_reset_response.body)
+    );
+    println!(
+        "stale-generation reset refused ({}): HTTP {} {}",
+        loser.label,
+        stale_reset_response.status,
+        String::from_utf8_lossy(&stale_reset_response.body)
+    );
+    let after_duplicate = net.ledger(&cid).await?;
+    anyhow::ensure!(
+        after_duplicate["generation"] == after_race["generation"]
+            && after_duplicate["stateVersion"] == after_race["stateVersion"]
+            && after_duplicate["nextEntrySeq"] == after_race["nextEntrySeq"]
+            && after_duplicate["resetRequests"] == after_race["resetRequests"]
+            && count(&after_duplicate, "resetActivation") == 1,
+        "refused stale-generation reset must not advance generation or mutate DS ledger:\nbefore={after_race}\nafter={after_duplicate}"
+    );
+
+    // Post-reset messaging guard: a send from Bob into the retired generation is refused and
+    // never sequenced.
+    let stale_id = Uuid::new_v4().to_string();
+    let stale_text = "stale message into retired generation after race";
+    let stale_send = {
+        let (cid, id) = (cid.clone(), stale_id.clone());
+        bob.run(move |c| c.send_message(&cid, &id, stale_text))
+            .await
+    };
+    anyhow::ensure!(
+        stale_send.is_err(),
+        "Bob's send into the retired generation was unexpectedly accepted"
+    );
+    anyhow::ensure!(
+        net.sequenced_generation(&cid, &stale_id).await?.is_none(),
+        "retired-generation message must not be sequenced"
+    );
+
+    // Bob syncs, retires his prior row, signs `requestLeafRecovery` bound to the successor,
+    // and rejoins via the winning admin so messages flow in the successor generation.
+    bob.sync_until("retires and signs his rejoin request", async || {
+        Ok(!bob.transport.recovery_requests().is_empty())
+    })
+    .await?;
+    let bob_sent = bob.transport.recovery_requests();
+    let [bob_sent] = &bob_sent[..] else {
+        anyhow::bail!(
+            "Bob sent {} recovery requests: {bob_sent:?}",
+            bob_sent.len()
+        );
+    };
+    let bob_body = &bob_sent["signedRequest"]["body"];
+    anyhow::ensure!(
+        bob_body["actorDid"] == BOB
+            && bob_body["actorDeviceId"] == bob.device_id.as_str()
+            && bob_body["recoveryKind"] == "add"
+            && bob_body["prior"]["generation"] == successor.generation
+            && chat_wire::json_bytes(&bob_body["prior"]["groupId"])? == successor.group_id,
+        "Bob's rejoin request must bind to the winning successor generation: {bob_body}"
+    );
+    let bob_rid = bob_body["recoveryRequestId"]
+        .as_str()
+        .context("Bob recoveryRequestId")?
+        .to_owned();
+    winner
+        .sync_until("fulfills Bob's rejoin request", async || {
+            Ok(net.recovery_status(&cid, &bob_rid).await? == "fulfilled")
+        })
+        .await?;
+    bob.sync_until("rejoins from the successor Welcome", async || {
+        Ok(bob
+            .members(&cid)
+            .await
+            .is_ok_and(|members| members == pair()))
+    })
+    .await?;
+
+    for id in round_trip(
+        &cid,
+        (winner, "after concurrent reset race"),
+        (&bob, "rejoined after concurrent reset race"),
+    )
+    .await?
+    {
+        anyhow::ensure!(
+            net.sequenced_generation(&cid, &id).await? == Some(successor.generation),
+            "post-race message {id} was not sequenced in the successor generation"
+        );
+    }
     Ok(())
 }
