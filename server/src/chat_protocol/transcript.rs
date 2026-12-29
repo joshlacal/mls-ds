@@ -26,129 +26,25 @@ use super::{
     },
 };
 
+const CONTRACT_JSON: &str =
+    include_str!("../../../lexicon/blue/catbird/chat/blue.catbird.chat.defs.json");
 const TYPE_PREFIX: &str = "blue.catbird.chat.defs#";
 const APPLICATION_FINGERPRINT_DOMAIN: &[u8] = b"CATBIRD-CHAT-APPLICATION-ENTRY-FINGERPRINT\0";
 const CONTROL_FINGERPRINT_DOMAIN: &[u8] = b"CATBIRD-CHAT-CONTROL-ENTRY-FINGERPRINT\0";
-// The frozen contract permits 100 maximum-size 64-KiB KeyPackages. Their
-// compact canonical-base64 JSON representation is under 9 MiB; 16 MiB admits
-// that maximum batch while retaining a hard pre-deserialization transport cap.
-const MAX_SIGNED_JSON_BYTES: usize = 16 * 1024 * 1024;
-const CONTRACT_JSON: &str =
-    include_str!("../../../lexicon/blue/catbird/chat/blue.catbird.chat.defs.json");
-
-#[derive(Debug)]
-enum RawJson {
-    String(String),
-    Integer(u64),
-    Bool(bool),
-    Array(Vec<RawJson>),
-    Object(BTreeMap<String, RawJson>),
-}
-
-impl<'de> Deserialize<'de> for RawJson {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_any(RawJsonVisitor)
-    }
-}
-
-struct RawJsonVisitor;
-
-impl<'de> Visitor<'de> for RawJsonVisitor {
-    type Value = RawJson;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("closed non-null clean-chat JSON")
-    }
-
-    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
-        Ok(RawJson::Bool(value))
-    }
-
-    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-        Ok(RawJson::Integer(value))
-    }
-
-    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        u64::try_from(value)
-            .map(RawJson::Integer)
-            .map_err(|_| E::custom("negative integers are not in the clean-chat profile"))
-    }
-
-    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        Err(E::custom("floats are not in the clean-chat profile"))
-    }
-
-    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        Ok(RawJson::String(value.to_owned()))
-    }
-
-    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
-        Ok(RawJson::String(value))
-    }
-
-    fn visit_none<E>(self) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        Err(E::custom("null is forbidden"))
-    }
-
-    fn visit_unit<E>(self) -> Result<Self::Value, E>
-    where
-        E: de::Error,
-    {
-        Err(E::custom("null is forbidden"))
-    }
-
-    fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
-        let mut values = Vec::new();
-        while let Some(value) = sequence.next_element()? {
-            values.push(value);
-        }
-        Ok(RawJson::Array(values))
-    }
-
-    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-    where
-        A: MapAccess<'de>,
-    {
-        let mut values = BTreeMap::new();
-        while let Some(key) = map.next_key::<String>()? {
-            let value = map.next_value()?;
-            if values.insert(key, value).is_some() {
-                return Err(de::Error::custom("duplicate JSON object key"));
-            }
-        }
-        Ok(RawJson::Object(values))
-    }
-}
+use catbird_chat_protocol::strict_json::{
+    decode_strict_json, StrictJson as RawJson, StrictJsonError, MAX_SIGNED_JSON_BYTES,
+};
 
 fn decode_raw_json(raw: &[u8]) -> Result<RawJson, AuthPrimitiveError> {
-    if raw.is_empty() || raw.len() > MAX_SIGNED_JSON_BYTES {
-        return Err(AuthPrimitiveError::invalid("signed JSON size"));
-    }
-    let mut deserializer = serde_json::Deserializer::from_slice(raw);
-    let value = RawJson::deserialize(&mut deserializer)
-        .map_err(|_| AuthPrimitiveError::invalid("invalid strict signed JSON"))?;
-    deserializer
-        .end()
-        .map_err(|_| AuthPrimitiveError::invalid("trailing signed JSON data"))?;
-    Ok(value)
+    decode_strict_json(raw).map_err(|err| match err {
+        StrictJsonError::Size => AuthPrimitiveError::invalid("signed JSON size"),
+        StrictJsonError::Invalid => AuthPrimitiveError::invalid("invalid strict signed JSON"),
+        StrictJsonError::TrailingData => AuthPrimitiveError::invalid("trailing signed JSON data"),
+        StrictJsonError::Base64 => AuthPrimitiveError::invalid("invalid standard base64 bytes"),
+        StrictJsonError::NoncanonicalBase64 => {
+            AuthPrimitiveError::invalid("noncanonical standard base64 bytes")
+        }
+    })
 }
 
 /// Lossless subset accepted at the bytes-based public-entry boundary. It is
@@ -5017,18 +4913,6 @@ impl VerifiedControlEntry {
     }
 }
 
-/// Strict projection bridge for the closed direct-request transcript module.
-pub(crate) fn project_direct_request_contract(
-    raw: &[u8],
-    name: &str,
-    tagged: bool,
-) -> Result<Vec<u8>, AuthPrimitiveError> {
-    let input = decode_raw_json(raw)?;
-    let value = project_ref(name, &input, tagged)?;
-    serde_ipld_dagcbor::to_vec(&value)
-        .map_err(|_| AuthPrimitiveError::invalid("direct request DAG-CBOR projection"))
-}
-
 /// Presentation-only bridge after signature verification. The generated DTO's
 /// byte helpers and byte aliases have different JSON forms; the schema owns
 /// that distinction. Re-projecting the generated round trip must preserve the
@@ -5092,11 +4976,6 @@ pub(crate) fn direct_request_generated_view_wire<T: Serialize>(
         tagged,
     )?;
     Ok(normalized)
-}
-
-pub(crate) fn validate_direct_request_strict_json(raw: &[u8]) -> Result<(), AuthPrimitiveError> {
-    decode_raw_json(raw)?;
-    Ok(())
 }
 
 impl<'a> DirectRequestPublicationProjection<'a> {

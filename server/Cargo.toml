@@ -69,6 +69,7 @@ petrel-crypto = { path = "../../Petrel/rust/petrel-crypto" }
 petrel-lexicon = { path = "../../Petrel/rust/petrel-lexicon" }
 petrel-spaces = { path = "../../Petrel/rust/petrel-spaces" }
 petrel-catbird = { path = "../../PetrelCatbird/rust/petrel-catbird" }
+catbird-chat-protocol = { path = "../../PetrelCatbird/rust/catbird-chat-protocol" }
 labyrinth-protocol = { path = "../../labyrinth/labyrinth-protocol" }
 bytes = { workspace = true }
 

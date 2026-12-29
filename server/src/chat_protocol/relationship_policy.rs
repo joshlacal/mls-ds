@@ -1173,15 +1173,18 @@ pub enum AuthorityError {
 fn strict_json(bytes: &[u8]) -> Result<Value, AuthorityError> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let value = deserializer
-        .deserialize_any(StrictJsonVisitor)
+        .deserialize_any(PolicyJsonVisitor)
         .map_err(|_| AuthorityError::Malformed)?;
     deserializer.end().map_err(|_| AuthorityError::Malformed)?;
     Ok(value)
 }
 
-struct StrictJsonVisitor;
+/// Policy-document JSON visitor that rejects duplicate keys and trailing data
+/// while intentionally permitting `null`, negative integers, and finite floats
+/// (distinct from `catbird_chat_protocol::strict_json::StrictJsonVisitor`).
+struct PolicyJsonVisitor;
 
-impl<'de> Visitor<'de> for StrictJsonVisitor {
+impl<'de> Visitor<'de> for PolicyJsonVisitor {
     type Value = Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1263,7 +1266,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for StrictSeed {
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(StrictJsonVisitor)
+        deserializer.deserialize_any(PolicyJsonVisitor)
     }
 }
 
