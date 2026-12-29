@@ -16,7 +16,11 @@
 
 pub mod handlers;
 pub mod revocation_fanout;
-pub(crate) mod tokens;
+pub use crate::space_primitives::conversation_space_ref;
+pub(crate) use crate::space_primitives::tokens;
+pub(crate) use crate::space_primitives::{
+    decode_tid_micros, encode_tid_micros, p256_verification_key, parse_strict_space_ref,
+};
 mod wire;
 #[cfg(feature = "test-support")]
 pub use wire::add_inventory_entry;
@@ -32,16 +36,14 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-#[cfg(test)]
-use axum::Router;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
 use p256::ecdsa::{
     signature::Signer, Signature, SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey,
 };
 use p256::SecretKey as P256SecretKey;
-use petrel_crypto::{ATProtoJWTVerificationKey as SpaceVerifyingKey, ATProtoKeyCurve, PublicKey};
-use petrel_spaces::{SigningKeyPair, SpaceError, SpaceRef};
+use petrel_crypto::ATProtoJWTVerificationKey as SpaceVerifyingKey;
+use petrel_spaces::{SigningKeyPair, SpaceError};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use tokens::{ParsedToken, SpaceTokenClaims, SpaceTokenKind};
@@ -882,13 +884,6 @@ fn extract_client_jwk_verifying_key(
     )))
 }
 
-pub(crate) fn p256_verification_key(key: &P256VerifyingKey) -> SpaceVerifyingKey {
-    let encoded = key.to_encoded_point(true);
-    let public_key = PublicKey::from_sec1(ATProtoKeyCurve::P256, encoded.as_bytes())
-        .expect("validated P-256 point");
-    SpaceVerifyingKey::from_public_key(&public_key)
-}
-
 fn p256_did_document(did: &str, key: &P256VerifyingKey) -> crate::auth::DidDocument {
     crate::auth::DidDocument {
         id: did.to_string(),
@@ -902,7 +897,6 @@ fn p256_did_document(did: &str, key: &P256VerifyingKey) -> crate::auth::DidDocum
         service: None,
     }
 }
-
 fn extract_atproto_verifying_key(
     doc: &Value,
     bare_did: &str,
@@ -942,54 +936,6 @@ fn extract_service_endpoint(doc: &Value, fragment: &str) -> Option<String> {
     None
 }
 
-pub(crate) fn parse_strict_space_ref(raw: &str) -> Option<SpaceRef> {
-    SpaceRef::parse(raw).ok()
-}
-
-pub fn conversation_space_ref(
-    authority: &str,
-    key: &str,
-) -> Result<SpaceRef, petrel_core::SyntaxError> {
-    SpaceRef::from_parts(
-        &petrel_core::Did::parse(authority)?,
-        &petrel_core::Nsid::parse("blue.catbird.partridge.conversation")?,
-        &petrel_core::RecordKey::parse(key)?,
-    )
-}
-
-const TID_CHARS: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
-
-pub(crate) fn encode_tid_micros(micros: u64, clock_id: u16) -> String {
-    let val = ((micros & 0x1fff_ffff_ffff_ffff) << 10) | u64::from(clock_id & 0x03ff);
-    let mut out = [b'2'; 13];
-    for i in (0..13).rev() {
-        let shift = (12 - i) * 5;
-        let idx = ((val >> shift) & 0x1f) as usize;
-        out[i] = TID_CHARS[idx];
-    }
-    String::from_utf8(out.to_vec()).expect("ASCII TID")
-}
-
-pub(crate) fn decode_tid_micros(tid: &str) -> Option<u64> {
-    if tid.len() != 13 {
-        return None;
-    }
-    let bytes = tid.as_bytes();
-    if bytes[0] > b'j' {
-        return None;
-    }
-    let mut val = 0_u64;
-    for &b in bytes {
-        let digit = match b {
-            b'2'..=b'7' => u64::from(b - b'2'),
-            b'a'..=b'z' => u64::from(b - b'a' + 6),
-            _ => return None,
-        };
-        val = (val << 5) | digit;
-    }
-    Some(val >> 10)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1020,7 +966,7 @@ mod tests {
 
     #[tokio::test]
     async fn space_identity_json_rejects_large_documents_before_decode() {
-        use axum::{body::Body, routing::get};
+        use axum::{body::Body, routing::get, Router};
         use futures::stream;
         let oversized = vec![b' '; DID_DOCUMENT_MAX_BYTES + 1];
         let app = Router::new()

@@ -158,7 +158,9 @@ jobs:
         # 2026 without any check noticing. Type-checking all of them is cheap
         # next to linking them, and keeps a target that CI does not run from
         # rotting unseen.
-        run: cargo check --locked --all-targets --features test-support,sim
+        run: |
+          cargo check --locked --all-targets --features test-support,sim
+          cargo check --locked --no-default-features --features namespace-bluecatbird,server-bin --lib --bins
 
       - name: Install cargo-deny
         uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
@@ -254,7 +256,7 @@ jobs:
           build-contexts: |
             petrel=../Petrel/rust
             petrel-catbird=../PetrelCatbird/rust/petrel-catbird
-            labyrinth-protocol=../labyrinth/labyrinth-protocol
+            labyrinth=../labyrinth
           tags: mls-ds-federation-test:ci
           push: false
           load: true
@@ -406,7 +408,7 @@ jobs:
         # superuser selected by PGUSER. Serialize each binary's tests because
         # they deliberately vary process-wide service identity settings.
         run: |
-          cargo test --locked --features sim,test-support \
+          cargo test --locked --features sim,test-support,compat-servers \
             --test w2d_multidevice_pruning_and_spaces_nov12 \
             --test entry_payload_pruning_and_contiguity \
             -- --test-threads=1
@@ -494,7 +496,7 @@ jobs:
         # their own. Serialize tests because the harness varies process-wide
         # cutover configuration while constructing runtimes.
         run: |
-          cargo test --locked --features sim,test-support --test labyrinth_directory --test labyrinth_retention --test labyrinth_recovery_shares --test labyrinth_account_deletion -- --test-threads=1
+          cargo test --locked --features sim,test-support,compat-servers --test labyrinth_directory --test labyrinth_retention --test labyrinth_recovery_shares --test labyrinth_account_deletion -- --test-threads=1
 
       - name: Run deterministic clock and federated send regressions
         working-directory: ./server
@@ -510,8 +512,8 @@ jobs:
         # not a speed budget. Its disposable database takes the superuser reset
         # path, as in the local gate.
         run: |
-          cargo test --locked --features sim,test-support --test deterministic_server_clock_test
-          cargo test --locked --features sim,test-support --test federation_group_and_space_relay \
+          cargo test --locked --features sim,test-support,compat-servers --test deterministic_server_clock_test
+          cargo test --locked --features sim,test-support,compat-servers --test federation_group_and_space_relay \
             a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_homes \
             -- --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/federated-send-ack.log"
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/federated-send-ack.log"
@@ -637,7 +639,7 @@ jobs:
           build-contexts: |
             petrel=../Petrel/rust
             petrel-catbird=../PetrelCatbird/rust/petrel-catbird
-            labyrinth-protocol=../labyrinth/labyrinth-protocol
+            labyrinth=../labyrinth
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

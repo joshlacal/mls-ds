@@ -3507,7 +3507,7 @@ async fn test_deliver_welcome_router_authenticated_positive_and_replay() {
     let welcome_bytes = corpus_file("welcome.mls");
     let welcome_sha256: [u8; 32] = Sha256::digest(&welcome_bytes).into();
     let manifest_bytes = corpus_file("manifest.json");
-    let manifest: Value = serde_json::from_slice(&manifest_bytes).expect("parse manifest.json");
+    let _manifest: Value = serde_json::from_slice(&manifest_bytes).expect("parse manifest.json");
     let key_package_ref = corpus_key_package_ref();
     let public_snapshot_bytes = vec![0x88u8; 16];
     let public_snapshot_sha256: [u8; 32] = Sha256::digest(&public_snapshot_bytes).into();
@@ -5220,7 +5220,7 @@ async fn test_deliver_welcome_router_concurrency_revocation_fails_closed() {
     let welcome_bytes = corpus_file("welcome.mls");
     let welcome_sha256: [u8; 32] = Sha256::digest(&welcome_bytes).into();
     let manifest_bytes = corpus_file("manifest.json");
-    let manifest: Value = serde_json::from_slice(&manifest_bytes).expect("parse manifest.json");
+    let _manifest: Value = serde_json::from_slice(&manifest_bytes).expect("parse manifest.json");
     let key_package_ref = corpus_key_package_ref();
     let public_snapshot_bytes = vec![0x88u8; 16];
     let public_snapshot_sha256: [u8; 32] = Sha256::digest(&public_snapshot_bytes).into();
@@ -5778,7 +5778,7 @@ async fn test_deliver_welcome_router_cancelled_or_stale_welcome_rejects() {
     let welcome_bytes = corpus_file("welcome.mls");
     let welcome_sha256: [u8; 32] = Sha256::digest(&welcome_bytes).into();
     let manifest_bytes = corpus_file("manifest.json");
-    let manifest: Value = serde_json::from_slice(&manifest_bytes).expect("parse manifest.json");
+    let _manifest: Value = serde_json::from_slice(&manifest_bytes).expect("parse manifest.json");
     let key_package_ref = corpus_key_package_ref();
     let public_snapshot_bytes = vec![0x88u8; 16];
     let public_snapshot_sha256: [u8; 32] = Sha256::digest(&public_snapshot_bytes).into();
@@ -11370,7 +11370,7 @@ async fn test_quarantined_conversation_rejects_all_shared_writers_with_generic_c
     let welcome_bytes = corpus_file("welcome.mls");
     let welcome_sha256: [u8; 32] = Sha256::digest(&welcome_bytes).into();
     let manifest_bytes = corpus_file("manifest.json");
-    let manifest: Value = serde_json::from_slice(&manifest_bytes).expect("parse manifest.json");
+    let _manifest: Value = serde_json::from_slice(&manifest_bytes).expect("parse manifest.json");
     let key_package_ref = corpus_key_package_ref();
     let public_snapshot_bytes = vec![0x88u8; 16];
     let creator_credential = format!("{}#{}", creator.did, creator.device_id).into_bytes();
@@ -12293,7 +12293,7 @@ async fn test_ds_delivery_replay_cannot_bypass_quarantine() {
     let welcome_bytes = corpus_file("welcome.mls");
     let welcome_sha256: [u8; 32] = Sha256::digest(&welcome_bytes).into();
     let manifest_bytes = corpus_file("manifest.json");
-    let manifest: Value = serde_json::from_slice(&manifest_bytes).expect("parse manifest.json");
+    let _manifest: Value = serde_json::from_slice(&manifest_bytes).expect("parse manifest.json");
     let key_package_ref = corpus_key_package_ref();
     let public_snapshot_bytes = vec![0x88u8; 16];
     let creator_credential = format!("{}#{}", creator.did, creator.device_id).into_bytes();

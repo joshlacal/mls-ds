@@ -2968,7 +2968,7 @@ impl PinnedClientCache {
             })
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn build_count(&self) -> u64 {
         self.build_count.load(std::sync::atomic::Ordering::SeqCst)
     }

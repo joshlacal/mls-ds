@@ -22,6 +22,8 @@ REPO = SERVER.parent
 SCRIPTS = SERVER / "scripts"
 FIXTURES = REPO / "e2e-tests" / "fixtures"
 WORKFLOW = REPO / ".github" / "workflows" / "mls-deploy.yml"
+SIBLING_HEADS_WORKFLOW = REPO / ".github" / "workflows" / "sibling-heads.yml"
+SIBLING_REPIN_WORKFLOW = REPO / ".github" / "workflows" / "sibling-repin.yml"
 E2E_COMPOSE = REPO / "e2e-tests" / "docker-compose.federation.yml"
 HOSTILE_GATE = REPO / "scripts" / "federation-hostile-test-gate.sh"
 APPROVAL = "handlers-and-legacy-apis-sealed"
@@ -551,18 +553,52 @@ class SiblingBuildInputTests(unittest.TestCase):
     def test_every_image_build_supplies_each_named_context_the_dockerfile_copies(self):
         stages = set(re.findall(r"^FROM \S+ AS (\S+)", self.dockerfile, re.M))
         contexts = set(re.findall(r"^COPY --from=(\S+) ", self.dockerfile, re.M)) - stages
-        self.assertIn("labyrinth-protocol", contexts)
+        self.assertIn("labyrinth", contexts)
         builds = []
         for compose in (REPO / "docker-compose.federation.yml", REPO / "e2e-tests" / "docker-compose.federation.yml"):
             for block in re.finditer(r"^( *)additional_contexts:\n((?:\1 +\S.*\n)+)", compose.read_text(), re.M):
                 builds.append((compose.relative_to(REPO), set(re.findall(r"^ +([\w-]+): \S+$", block[2], re.M))))
-        for block in re.finditer(r"^( *)build-contexts: \|\n((?:\1 +\S.*\n)+)", self.workflow, re.M):
-            builds.append((WORKFLOW.name, set(re.findall(r"^ +([\w-]+)=\S+$", block[2], re.M))))
+        for workflow in (WORKFLOW, SIBLING_HEADS_WORKFLOW, SIBLING_REPIN_WORKFLOW):
+            for block in re.finditer(r"^( *)build-contexts: \|\n((?:\1 +\S.*\n)+)", workflow.read_text(), re.M):
+                builds.append((workflow.name, set(re.findall(r"^ +([\w-]+)=\S+$", block[2], re.M))))
         # The root compose's shared build anchor, the two e2e homes, the
-        # federation-test CI pre-build, and the release CI image.
-        self.assertEqual(len(builds), 5, builds)
+        # federation-test CI pre-build, the release image, and both
+        # sibling-heads and scheduled sibling-repin federation images.
+        self.assertEqual(len(builds), 7, builds)
         for name, supplied in builds:
             self.assertEqual(supplied, contexts, name)
+
+    def test_dockerfile_labyrinth_copy_excludes_artifacts_and_parameterizes_cargo_locked(self):
+        labyrinth_copies = re.findall(r"^COPY --from=labyrinth .*$", self.dockerfile, re.M)
+        self.assertEqual(len(labyrinth_copies), 2, labyrinth_copies)
+        for line in labyrinth_copies:
+            self.assertIn("--exclude=target", line)
+            self.assertIn("--exclude=.git", line)
+            self.assertTrue(line.endswith(" / /labyrinth"), line)
+
+        stages = {}
+        current = None
+        for line in self.dockerfile.splitlines():
+            match = re.match(r"^FROM \S+ AS (\S+)", line)
+            if match:
+                current = match.group(1)
+                stages[current] = []
+            elif current is not None:
+                stages[current].append(line)
+
+        for stage in ("cacher", "builder", "minimal-builder", "federation-builder"):
+            body = "\n".join(stages[stage])
+            with self.subTest(stage=stage):
+                self.assertIn("ARG CARGO_LOCKED=--locked", body)
+                self.assertIn("${CARGO_LOCKED}", body)
+                self.assertNotIn(" --locked ", body)
+
+        for workflow in (SIBLING_HEADS_WORKFLOW, SIBLING_REPIN_WORKFLOW):
+            with self.subTest(workflow=workflow.name):
+                text = workflow.read_text()
+                self.assertIn("CARGO_LOCKED=${{ env.SERVER_LOCKED }}", text)
+                self.assertIn("labyrinth=../labyrinth\n", text)
+        self.assertNotIn("CARGO_LOCKED", self.workflow)
 
     def test_every_ci_job_that_builds_the_server_clones_its_path_dependencies(self):
         repos = set(
@@ -595,7 +631,7 @@ class SiblingBuildInputTests(unittest.TestCase):
         self.assertEqual(requested, set(self.pins.keys()))
 
     def test_sibling_repin_workflow_is_read_only(self):
-        repin_wf = (REPO / ".github" / "workflows" / "sibling-repin.yml").read_text(encoding="utf-8")
+        repin_wf = SIBLING_REPIN_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("contents: read", repin_wf)
         self.assertIn("packages: read", repin_wf)
         self.assertNotIn("contents: write", repin_wf)
@@ -609,7 +645,7 @@ class SiblingBuildInputTests(unittest.TestCase):
             "save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}",
             repin_wf,
         )
-        heads_wf = (REPO / ".github" / "workflows" / "sibling-heads.yml").read_text(encoding="utf-8")
+        heads_wf = SIBLING_HEADS_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("save-if: false", heads_wf)
         self.assertNotIn("type=gha", heads_wf)
 
