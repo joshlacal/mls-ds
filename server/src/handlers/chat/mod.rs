@@ -107,25 +107,36 @@ pub(crate) async fn execute_federated_lifecycle(
         ChatEndpoint::RequestLeave
         | ChatEndpoint::CancelLeave
         | ChatEndpoint::CloseConversation => {
-            leave::execute_admitted(pool, runtime, endpoint, admission, body, relay_home).await
+            crate::chat_protocol::box_fut(|| {
+                leave::execute_admitted(pool, runtime, endpoint, admission, body, relay_home)
+            })
+            .await
         }
         ChatEndpoint::RequestReset | ChatEndpoint::ActivateReset => {
-            reset::execute_admitted(pool, runtime, endpoint, admission, body, relay_home).await
+            crate::chat_protocol::box_fut(|| {
+                reset::execute_admitted(pool, runtime, endpoint, admission, body, relay_home)
+            })
+            .await
         }
         ChatEndpoint::RequestLeafRecovery | ChatEndpoint::CancelLeafRecovery => {
-            recovery::execute_admitted(
-                pool,
-                runtime,
-                endpoint,
-                admission,
-                body,
-                relay_home,
-                channel_join_preauthorized,
-            )
+            crate::chat_protocol::box_fut(|| {
+                recovery::execute_admitted(
+                    pool,
+                    runtime,
+                    endpoint,
+                    admission,
+                    body,
+                    relay_home,
+                    channel_join_preauthorized,
+                )
+            })
             .await
         }
         ChatEndpoint::SubmitTransition => {
-            submit_transition::execute_admitted(pool, runtime, admission, body, relay_home).await
+            crate::chat_protocol::box_fut(|| {
+                submit_transition::execute_admitted(pool, runtime, admission, body, relay_home)
+            })
+            .await
         }
         _ => Err(ChatFailure::invariant(endpoint)),
     };

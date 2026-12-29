@@ -462,28 +462,37 @@ pub(crate) async fn execute_prepared_submit_transition<T: PublicTransport>(
             authority,
             reservation,
         } => {
-            execute_first_submit_transition(
-                transaction,
-                authority,
-                reservation,
-                relationship_authority,
-                i13_signer,
-                routing,
-                remote_commit,
-                prefetched,
-            )
+            crate::chat_protocol::box_fut(|| {
+                execute_first_submit_transition(
+                    transaction,
+                    authority,
+                    reservation,
+                    relationship_authority,
+                    i13_signer,
+                    routing,
+                    remote_commit,
+                    prefetched,
+                )
+            })
             .await
         }
         PreparedSignedOperationState::Replay { authority, replay } => {
-            let locked =
-                lock_signed_operation_replay_authority(transaction, authority, replay).await?;
-            let (proof, expected_response) =
-                lock_submit_transition_replay_post_state(transaction, &locked).await?;
+            let locked = crate::chat_protocol::box_fut(|| {
+                lock_signed_operation_replay_authority(transaction, authority, replay)
+            })
+            .await?;
+            let (proof, expected_response) = crate::chat_protocol::box_fut(|| {
+                lock_submit_transition_replay_post_state(transaction, &locked)
+            })
+            .await?;
             let expected_sha256 = *proof.expected_response_sha256();
             let expected_status = proof.expected_status();
             let wrapped =
                 super::prelude::SignedOperationReplayPostStateProof::SubmitTransition(proof);
-            let completed = release_signed_operation_replay(transaction, locked, wrapped).await?;
+            let completed = crate::chat_protocol::box_fut(|| {
+                release_signed_operation_replay(transaction, locked, wrapped)
+            })
+            .await?;
             if completed.status() != expected_status
                 || completed.response_sha256() != &expected_sha256
                 || <[u8; 32]>::from(Sha256::digest(completed.response_bytes())) != expected_sha256
@@ -516,11 +525,14 @@ async fn execute_first_submit_transition<T: PublicTransport>(
                 .map_err(|_| SubmitTransitionFacadeError::InvalidCanonicalMaterial)?;
         }
     }
-    let scope =
+    let scope = crate::chat_protocol::box_fut(|| {
         discover_submit_transition_identity_scope(transaction, &authority, admitted, &parsed)
-            .await?;
-    let prelude =
-        prepare_identity_scope_prelude(transaction, &authority, reservation, scope).await?;
+    })
+    .await?;
+    let prelude = crate::chat_protocol::box_fut(|| {
+        prepare_identity_scope_prelude(transaction, &authority, reservation, scope)
+    })
+    .await?;
     let mutation = {
         let scope_authority = prelude.scope_authority();
         validate_locked_scope(transaction, scope_authority, admitted, &parsed).await?;
@@ -550,11 +562,13 @@ async fn execute_first_submit_transition<T: PublicTransport>(
         authority.trusted_instant().clone()
     };
 
-    let aggregate = hydrate_locked_conversation_state(
-        transaction,
-        Uuid::from_bytes(*parsed.prior.conversation_id()),
-        effective_instant.datetime(),
-    )
+    let aggregate = crate::chat_protocol::box_fut(|| {
+        hydrate_locked_conversation_state(
+            transaction,
+            Uuid::from_bytes(*parsed.prior.conversation_id()),
+            effective_instant.datetime(),
+        )
+    })
     .await?;
     if aggregate.head().transaction_id() != scope_authority.transaction_id()
         || aggregate.head().prior_coordinate() != Some(&parsed.prior)

@@ -1562,7 +1562,10 @@ async fn handle_relay_group_mutation(
             | "blue.catbird.chat.acknowledgeWelcome"
             | "blue.catbird.chat.rejectWelcome"
     ) {
-        return membership::relay_membership(&state, &caller_ds, &req).await;
+        return crate::chat_protocol::box_fut(|| {
+            membership::relay_membership(&state, &caller_ds, &req)
+        })
+        .await;
     }
     let lifecycle = matches!(
         req.endpoint.as_str(),
@@ -1585,14 +1588,23 @@ async fn handle_relay_group_mutation(
             )
         ));
     if lifecycle {
-        return sequence_relayed_lifecycle(&state, &caller_ds, &req).await;
+        return crate::chat_protocol::box_fut(|| {
+            sequence_relayed_lifecycle(&state, &caller_ds, &req)
+        })
+        .await;
     }
     let result = match req.endpoint.as_str() {
         "blue.catbird.chat.sendMessage" => {
-            sequence_relayed_group_application_send(&state, &caller_ds, &req).await
+            crate::chat_protocol::box_fut(|| {
+                sequence_relayed_group_application_send(&state, &caller_ds, &req)
+            })
+            .await
         }
         "blue.catbird.chat.submitTransition" => {
-            sequence_relayed_group_submit_transition(&state, &caller_ds, &req).await
+            crate::chat_protocol::box_fut(|| {
+                sequence_relayed_group_submit_transition(&state, &caller_ds, &req)
+            })
+            .await
         }
         _ => Err(s2s_err(
             StatusCode::BAD_REQUEST,

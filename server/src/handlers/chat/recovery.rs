@@ -39,13 +39,15 @@ pub(super) async fn handle_request(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle(
-        &pool,
-        &runtime,
-        ChatEndpoint::RequestLeafRecovery,
-        &headers,
-        &body,
-    )
+    crate::chat_protocol::box_fut(|| {
+        handle(
+            &pool,
+            &runtime,
+            ChatEndpoint::RequestLeafRecovery,
+            &headers,
+            &body,
+        )
+    })
     .await
     .unwrap_or_else(IntoResponse::into_response)
 }
@@ -56,13 +58,15 @@ pub(super) async fn handle_cancellation(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle(
-        &pool,
-        &runtime,
-        ChatEndpoint::CancelLeafRecovery,
-        &headers,
-        &body,
-    )
+    crate::chat_protocol::box_fut(|| {
+        handle(
+            &pool,
+            &runtime,
+            ChatEndpoint::CancelLeafRecovery,
+            &headers,
+            &body,
+        )
+    })
     .await
     .unwrap_or_else(IntoResponse::into_response)
 }
@@ -74,15 +78,23 @@ async fn handle(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response, ChatFailure> {
-    let admission =
-        context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?;
-    if let Some(response) =
-        context::try_relay_remote_lifecycle(pool, runtime, endpoint, &admission, body).await?
+    let admission = crate::chat_protocol::box_fut(|| {
+        context::admit_signed_operation_only(pool, runtime, endpoint, headers, body)
+    })
+    .await?;
+    if let Some(response) = crate::chat_protocol::box_fut(|| {
+        context::try_relay_remote_lifecycle(pool, runtime, endpoint, &admission, body)
+    })
+    .await?
     {
         return Ok(response);
     }
-    context::refuse_remote_sequencing(pool, endpoint, &admission).await?;
-    execute_admitted(pool, runtime, endpoint, admission, body, None, false).await
+    crate::chat_protocol::box_fut(|| context::refuse_remote_sequencing(pool, endpoint, &admission))
+        .await?;
+    crate::chat_protocol::box_fut(|| {
+        execute_admitted(pool, runtime, endpoint, admission, body, None, false)
+    })
+    .await
 }
 
 pub(super) enum RecoveryExecError {
@@ -116,14 +128,16 @@ pub(super) async fn execute_admitted(
                 .take()
                 .expect("rolled-back retry preserves initial admission")
         };
-        match execute_admitted_with_retry_signal(
-            pool,
-            runtime,
-            endpoint,
-            current_admission,
-            delegation_token.clone(),
-            channel_join_preauthorized,
-        )
+        match crate::chat_protocol::box_fut(|| {
+            execute_admitted_with_retry_signal(
+                pool,
+                runtime,
+                endpoint,
+                current_admission,
+                delegation_token.clone(),
+                channel_join_preauthorized,
+            )
+        })
         .await
         {
             Ok(response) => return Ok(response),
@@ -155,27 +169,31 @@ async fn execute_admitted_with_retry_signal(
         && endpoint == ChatEndpoint::RequestLeafRecovery
     {
         if let Ok(conversation_id) = admission.conversation_id() {
-            let _ = context::authorize_channel_join_if_channel(
-                pool,
-                runtime,
-                endpoint,
-                conversation_id,
-                admission.subject(),
-                admission.device_id(),
-                delegation_token,
-            )
+            let _ = crate::chat_protocol::box_fut(|| {
+                context::authorize_channel_join_if_channel(
+                    pool,
+                    runtime,
+                    endpoint,
+                    conversation_id,
+                    admission.subject(),
+                    admission.device_id(),
+                    delegation_token,
+                )
+            })
             .await
             .map_err(RecoveryExecError::Failure)?;
         }
     }
     let prefetched = match (completed_preflight, endpoint, admission.conversation_id()) {
         (false, ChatEndpoint::RequestLeafRecovery, Ok(conversation_id)) => {
-            relationship::collect_conversation_recovery_projection(
-                pool,
-                conversation_id,
-                crate::chat_protocol::relationship_policy::ProjectionOperationScope::RecoveryReservation,
-                runtime.relationship_authority().as_ref(),
-            )
+            crate::chat_protocol::box_fut(|| {
+                relationship::collect_conversation_recovery_projection(
+                    pool,
+                    conversation_id,
+                    crate::chat_protocol::relationship_policy::ProjectionOperationScope::RecoveryReservation,
+                    runtime.relationship_authority().as_ref(),
+                )
+            })
             .await
         }
         _ => Ok(None),
@@ -184,13 +202,17 @@ async fn execute_admitted_with_retry_signal(
         .begin()
         .await
         .map_err(|_| RecoveryExecError::Failure(ChatFailure::storage(endpoint)))?;
-    let prepared = prelude::prepare_signed_operation(&mut transaction, admission)
-        .await
-        .map_err(|error| {
-            RecoveryExecError::Failure(context::operation_prelude_failure(endpoint, error))
-        })?;
-    let (response, _) =
-        execute_prepared(&mut transaction, runtime, endpoint, prepared, prefetched).await?;
+    let prepared = crate::chat_protocol::box_fut(|| {
+        prelude::prepare_signed_operation(&mut transaction, admission)
+    })
+    .await
+    .map_err(|error| {
+        RecoveryExecError::Failure(context::operation_prelude_failure(endpoint, error))
+    })?;
+    let (response, _) = crate::chat_protocol::box_fut(|| {
+        execute_prepared(&mut transaction, runtime, endpoint, prepared, prefetched)
+    })
+    .await?;
     transaction
         .commit()
         .await
@@ -209,13 +231,15 @@ pub(super) async fn execute_prepared(
     prepared: PreparedSignedOperation,
     prefetched: relationship::TransitionPrefetch,
 ) -> Result<(Response, Vec<u8>), RecoveryExecError> {
-    let outcome = recovery::execute_prepared_recovery(
-        transaction,
-        prepared,
-        runtime.relationship_authority().as_ref(),
-        runtime.i13_receipt_signer(),
-        prefetched,
-    )
+    let outcome = crate::chat_protocol::box_fut(|| {
+        recovery::execute_prepared_recovery(
+            transaction,
+            prepared,
+            runtime.relationship_authority().as_ref(),
+            runtime.i13_receipt_signer(),
+            prefetched,
+        )
+    })
     .await
     .map_err(|error| match error {
         RecoveryRepositoryError::Relationship(

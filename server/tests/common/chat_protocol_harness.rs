@@ -79,6 +79,18 @@ pub mod error {
 pub fn is_bare_did(value: &str) -> bool {
     catbird_server::chat_protocol::is_bare_did(value)
 }
+
+#[allow(dead_code)]
+#[inline(never)]
+pub(crate) fn box_fut<'a, O, F, Fut>(
+    make: F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = O> + Send + 'a>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = O> + Send + 'a,
+{
+    Box::pin(make())
+}
 pub mod snapshot {
     pub use catbird_server::chat_protocol::snapshot::*;
 }

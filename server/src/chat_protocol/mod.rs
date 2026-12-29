@@ -2,6 +2,21 @@
 
 use std::panic::AssertUnwindSafe;
 
+/// Construct and box a future inside an out-of-line `#[inline(never)]` frame so
+/// unoptimized debug builds never reserve `sizeof(Fut)` on the caller's stack
+/// across every sequential `.await` or match arm (keeping live HTTP handlers
+/// well inside Tokio's default 2 MiB worker stack).
+#[inline(never)]
+pub(crate) fn box_fut<'a, O, F, Fut>(
+    make: F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = O> + Send + 'a>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = O> + Send + 'a,
+{
+    Box::pin(make())
+}
+
 use libcrux_kem::{Algorithm as KemAlgorithm, PublicKey as KemPublicKey};
 
 // MLKEM768-X25519 (HPKE KEM 0x647a, draft-ietf-hpke-pq / suite 0x0010) shares

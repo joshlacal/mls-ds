@@ -197,6 +197,107 @@ pub(crate) async fn insert_initial_channel_workspace_binding(
     Ok(())
 }
 
+/// Fast read-only pre-transaction eligibility result for `setWorkspaceBinding`
+/// outbound probes (invariant O3).
+pub(crate) struct WorkspaceBindingProbeEligibility {
+    pub(crate) eligible_for_probe: bool,
+    pub(crate) has_existing_binding: bool,
+}
+
+/// Check whether `actor_did` is an active admin of an active `channel`
+/// conversation whose existing `group_did` (if any) matches `target_group_did`.
+///
+/// Ineligible callers skip all outbound DID/PLC and `authorizeSpaceSync` probes
+/// and fall through to the locked transaction for canonical error mapping.
+pub(crate) async fn check_set_workspace_binding_probe_eligibility<'e, E>(
+    executor: E,
+    conversation_id: Uuid,
+    actor_did: &str,
+    target_group_did: &str,
+) -> Result<WorkspaceBindingProbeEligibility, sqlx::Error>
+where
+    E: PgExecutor<'e>,
+{
+    let eligibility: Option<(
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT c.kind, c.lifecycle, p.status, p.role, b.group_did \
+           FROM chat.conversations c \
+           LEFT JOIN chat.participants p \
+             ON p.conversation_id = c.conversation_id \
+            AND p.user_did = $2 \
+            AND p.current_membership \
+           LEFT JOIN chat.channel_workspace_bindings b \
+             ON b.conversation_id = c.conversation_id \
+          WHERE c.conversation_id = $1",
+    )
+    .bind(conversation_id)
+    .bind(actor_did)
+    .fetch_optional(executor)
+    .await?;
+    let Some((kind, lifecycle, part_status, part_role, existing_group_did)) = eligibility else {
+        return Ok(WorkspaceBindingProbeEligibility {
+            eligible_for_probe: false,
+            has_existing_binding: false,
+        });
+    };
+    let eligible_for_probe = kind == "channel"
+        && lifecycle == "active"
+        && part_status.as_deref() == Some("active")
+        && part_role.as_deref() == Some("admin")
+        && existing_group_did
+            .as_deref()
+            .is_none_or(|current| current == target_group_did);
+    Ok(WorkspaceBindingProbeEligibility {
+        eligible_for_probe,
+        has_existing_binding: existing_group_did.is_some(),
+    })
+}
+
+/// Read-only pre-transaction check for whether a `submitTransition` mutation
+/// requires a large-channel commit concurrency permit.
+pub(crate) async fn requires_large_channel_commit_permit<'e, E>(
+    executor: E,
+    conversation_id: Uuid,
+    mutation_kind: SignedMutationKind,
+    leaf_threshold: usize,
+) -> Result<bool, sqlx::Error>
+where
+    E: PgExecutor<'e>,
+{
+    if !matches!(
+        mutation_kind,
+        SignedMutationKind::CommitTransition
+            | SignedMutationKind::LeafRecoveryFulfillment
+            | SignedMutationKind::BatchMembershipFulfillment
+            | SignedMutationKind::LeaveCommitFulfillment
+    ) {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        r#"
+        SELECT COALESCE(
+            (SELECT c.kind = 'channel' AND gs.leaf_count > $2
+               FROM chat.conversations c
+               JOIN chat.generation_states gs
+                 ON gs.conversation_id = c.conversation_id
+                AND gs.generation = c.current_generation
+                AND gs.state_version = c.current_state_version
+              WHERE c.conversation_id = $1),
+            FALSE
+        )
+        "#,
+    )
+    .bind(conversation_id)
+    .bind(leaf_threshold as i64)
+    .fetch_one(executor)
+    .await
+}
+
 #[derive(FromRow)]
 struct LockedChannelHead {
     kind: String,
@@ -227,18 +328,27 @@ pub(crate) async fn execute_prepared_set_workspace_binding(
             authority,
             reservation,
         } => {
-            execute_first_set_workspace_binding(transaction, authority, reservation, i13_signer)
-                .await
+            crate::chat_protocol::box_fut(|| {
+                execute_first_set_workspace_binding(transaction, authority, reservation, i13_signer)
+            })
+            .await
         }
         PreparedSignedOperationState::Replay { authority, replay } => {
-            let locked =
-                lock_signed_operation_replay_authority(transaction, authority, replay).await?;
-            let (proof, expected_response) =
-                lock_submit_transition_replay_post_state(transaction, &locked).await?;
+            let locked = crate::chat_protocol::box_fut(|| {
+                lock_signed_operation_replay_authority(transaction, authority, replay)
+            })
+            .await?;
+            let (proof, expected_response) = crate::chat_protocol::box_fut(|| {
+                lock_submit_transition_replay_post_state(transaction, &locked)
+            })
+            .await?;
             let expected_sha256 = *proof.expected_response_sha256();
             let expected_status = proof.expected_status();
             let wrapped = SignedOperationReplayPostStateProof::SubmitTransition(proof);
-            let completed = release_signed_operation_replay(transaction, locked, wrapped).await?;
+            let completed = crate::chat_protocol::box_fut(|| {
+                release_signed_operation_replay(transaction, locked, wrapped)
+            })
+            .await?;
             if completed.status() != expected_status
                 || completed.response_sha256() != &expected_sha256
                 || <[u8; 32]>::from(Sha256::digest(completed.response_bytes())) != expected_sha256

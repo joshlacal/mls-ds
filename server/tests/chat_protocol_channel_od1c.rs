@@ -3973,3 +3973,631 @@ async fn test_od1c_federated_d1_enforces_send_stale_allow_recovery_and_set_works
     seq_s2s_task.abort();
     home_s2s_task.abort();
 }
+
+// ============================================================================
+// Test 10: Live TCP 2 MiB Tokio worker-stack regression (`#217` P0 fix)
+// ============================================================================
+
+async fn send_post_json_tcp(
+    client: &reqwest::Client,
+    base_url: &str,
+    device: &http::Device,
+    nsid: &str,
+    body: Vec<u8>,
+) -> (StatusCode, HeaderMap, Value) {
+    http::cache_device_did(device).await;
+    let req = http::unsigned_json_request(device, nsid, body.clone());
+    let auth = req
+        .headers()
+        .get("authorization")
+        .expect("authorization header")
+        .to_str()
+        .expect("utf8 auth")
+        .to_owned();
+    let resp = client
+        .post(format!("{base_url}/xrpc/{nsid}"))
+        .header("content-type", "application/json")
+        .header("authorization", auth)
+        .body(body)
+        .send()
+        .await
+        .expect("live TCP POST response");
+    let status = StatusCode::from_u16(resp.status().as_u16()).expect("status code");
+    let mut headers = HeaderMap::new();
+    for (k, v) in resp.headers() {
+        if let (Ok(name), Ok(val)) = (
+            axum::http::header::HeaderName::from_bytes(k.as_str().as_bytes()),
+            HeaderValue::from_bytes(v.as_bytes()),
+        ) {
+            headers.append(name, val);
+        }
+    }
+    let bytes = resp.bytes().await.expect("live TCP response bytes");
+    let json_val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, headers, json_val)
+}
+
+async fn send_signed_get_tcp(
+    client: &reqwest::Client,
+    base_url: &str,
+    ident: &Identity,
+    nsid: &str,
+    query: &str,
+) -> (StatusCode, Value) {
+    http::cache_device_did(&ident.device).await;
+    let req = http::signed_get_request(&ident.device, &ident.ed25519, nsid, query);
+    let uri = req.uri().to_string();
+    let mut builder = client.get(format!("{base_url}{uri}"));
+    for (k, v) in req.headers() {
+        if let Ok(val) = v.to_str() {
+            builder = builder.header(k.as_str(), val);
+        }
+    }
+    let resp = builder.send().await.expect("live TCP GET response");
+    let status = StatusCode::from_u16(resp.status().as_u16()).expect("status code");
+    let bytes = resp.bytes().await.expect("live TCP GET body");
+    let json_val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, json_val)
+}
+
+#[test]
+fn test_od1c_live_tcp_2mib_tokio_worker_stack_submit_transition_does_not_overflow() {
+    ensure_test_env();
+    // Mirror `catbird-server`'s `#[tokio::main]` default 2 MiB worker-thread stack so
+    // any future unboxed async state-machine bloat crashes this test instead of production.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(2 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .expect("build 2 MiB multi-thread Tokio runtime");
+
+    rt.block_on(async {
+        let db = fresh_fully_migrated_db("chat_channel_w4_").await;
+        let pool = db.connect(8).await;
+        http::ensure_fence(&pool).await;
+
+        let mock_host = MockGroupHostHandle::start().await;
+        let clock = Arc::new(ManualOd1cClock::new(Utc::now()));
+        let authorizer = build_od1c_authorizer(&mock_host, Arc::clone(&clock));
+
+        // Wrap `chat_router` with `catbird-server`'s full HTTP middleware stack and
+        // serve over real loopback TCP on the 2 MiB Tokio worker pool.
+        let router = http::router_for_authenticated_acceptance_with(pool.clone(), move |r| {
+            r.with_channel_authorizer(authorizer)
+        })
+        .await
+        .layer(axum::middleware::from_fn_with_state(
+            catbird_server::middleware::idempotency::IdempotencyLayer::new(pool.clone()),
+            catbird_server::middleware::idempotency::idempotency_middleware,
+        ))
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
+        .layer(axum::middleware::from_fn(
+            catbird_server::middleware::rate_limit::rate_limit_middleware,
+        ))
+        .layer(axum::middleware::from_fn(
+            catbird_server::middleware::response_content_type::response_content_type_middleware,
+        ))
+        .layer(axum::middleware::from_fn(
+            catbird_server::middleware::logging::log_headers_middleware,
+        ))
+        .layer(tower_http::trace::TraceLayer::new_for_http());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback TCP listener");
+        let addr = listener.local_addr().expect("local addr");
+        let base_url = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let alice = Identity::enroll(&pool).await;
+        let bob = Identity::enroll(&pool).await;
+
+        // 1. Live TCP `createConversation` (channel with initial `workspaceBinding`)
+        let conversation_id = Uuid::new_v4();
+        let now = Utc::now();
+        let alice_prov = openmls_libcrux_crypto::Provider::new().expect("alice provider");
+        let alice_signer = alice.mls_signer(&alice_prov);
+        let lifetime = Lifetime::init(
+            (now - Duration::minutes(1)).timestamp() as u64,
+            (now + Duration::hours(24)).timestamp() as u64,
+        );
+        let config = MlsGroupCreateConfig::builder()
+            .ciphersuite(XWING_CIPHERSUITE)
+            .wire_format_policy(MIXED_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .use_ratchet_tree_extension(true)
+            .capabilities(mls_capabilities())
+            .lifetime(lifetime)
+            .build();
+        let group_id: [u8; 32] = Sha256::digest(conversation_id.as_bytes()).into();
+        let mut alice_group = MlsGroup::new_with_group_id(
+            &alice_prov,
+            &alice_signer,
+            &config,
+            GroupId::from_slice(&group_id),
+            CredentialWithKey {
+                credential: BasicCredential::new(alice.credential_bytes()).into(),
+                signature_key: alice.ed25519.verifying_key().to_bytes().to_vec().into(),
+            },
+        )
+        .expect("create openmls group");
+        let group_info_bytes = alice_group
+            .export_group_info(alice_prov.crypto(), &alice_signer, true)
+            .expect("export group info")
+            .tls_serialize_detached()
+            .expect("serialize group info");
+        let validated_gi = validate_group_info(
+            &group_info_bytes,
+            GroupInfoValidationPolicy {
+                expected_basic_credential: &alice.credential_bytes(),
+                expected_signature_key: alice.ed25519.verifying_key().as_bytes(),
+                now_unix_seconds: now.timestamp() as u64,
+                max_bytes: MAX_GROUP_INFO_WIRE_BYTES,
+                max_ratchet_tree_bytes: MAX_GROUP_INFO_WIRE_BYTES,
+                max_members: 100,
+            },
+        )
+        .expect("genesis group info");
+        let gch: [u8; 32] = *validated_gi.group_context_hash();
+        let ctag: [u8; 32] = *validated_gi.confirmation_tag();
+        let create_tid = Uuid::new_v4();
+        let ciphertext = [0x99_u8; 16];
+        let create_body = json!({
+            "$type": "blue.catbird.chat.defs#creationBody",
+            "signatureDomain": "CATBIRD-CHAT-CREATE\u{0000}",
+            "conversationId": conversation_id,
+            "transitionId": create_tid,
+            "conversationKind": "channel",
+            "absence": true,
+            "actorDid": alice.device.did,
+            "actorDeviceId": alice.device.device_id,
+            "keyId": alice.key_id,
+            "authGeneration": 1,
+            "idempotencyKey": create_tid,
+            "signedAt": ts_ms(now),
+            "next": {
+                "conversationId": conversation_id,
+                "generation": 0,
+                "stateVersion": 0,
+                "groupId": STANDARD.encode(group_id),
+                "epoch": 0,
+                "groupContextHash": STANDARD.encode(gch),
+                "confirmationTag": STANDARD.encode(ctag),
+                "lifecycle": "active",
+            },
+            "manifest": {
+                "participants": [{
+                    "userDid": alice.device.did,
+                    "status": "active",
+                    "role": "admin",
+                }],
+                "actorLeaf": {
+                    "userDid": alice.device.did,
+                    "deviceId": alice.device.device_id,
+                    "leafOrigin": "genesis",
+                },
+            },
+            "genesisGroupInfo": {
+                "framing": "mlsMessage",
+                "contentType": "groupInfo",
+                "bytes": STANDARD.encode(&group_info_bytes),
+                "sha256": STANDARD.encode(Sha256::digest(&group_info_bytes)),
+            },
+            "metadataSnapshot": {
+                "coordinate": {
+                    "conversationId": STANDARD.encode(conversation_id.as_bytes()),
+                    "generation": 0,
+                    "groupId": STANDARD.encode(group_id),
+                    "epoch": 0,
+                    "groupContextHash": STANDARD.encode(gch),
+                    "confirmationTag": STANDARD.encode(ctag),
+                },
+                "originTransitionId": create_tid,
+                "metadataVersion": 1,
+                "nonce": STANDARD.encode([0x73_u8; 12]),
+                "ciphertext": STANDARD.encode(ciphertext),
+                "ciphertextSha256": STANDARD.encode(Sha256::digest(ciphertext)),
+                "ciphertextSize": ciphertext.len(),
+                "authorProof": {
+                    "authorDid": alice.device.did,
+                    "authorDeviceId": alice.device.device_id,
+                    "authorKeyId": alice.key_id,
+                    "signaturePublicKey": STANDARD.encode(alice.ed25519.verifying_key().to_bytes()),
+                    "authGenerationAtOrigin": 1,
+                    "originTransitionId": create_tid,
+                    "originSeq": 1,
+                    "roleAtOrigin": "admin",
+                    "deviceStatusAtOrigin": "active",
+                },
+            },
+            "workspaceBinding": {
+                "groupDid": TEST_GROUP_DID,
+                "channelSpaceUri": DEFAULT_SPACE_URI,
+                "channelRkey": "3l7x2mibtcp",
+                "channelMode": "mls",
+                "historyPolicy": "shared",
+                "postPolicy": "allMembers",
+            },
+        });
+        let signed_create = sign_mutation_json_for_test(&create_body, &alice.ed25519).unwrap();
+        let (st, _, create_resp) = send_post_json_tcp(
+            &client,
+            &base_url,
+            &alice.device,
+            "blue.catbird.chat.createConversation",
+            serde_json::to_vec(&json!({ "signedRequest": signed_create })).unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "live TCP createConversation={create_resp}"
+        );
+
+        // 2. Live TCP `redeemInviteLink` (Bob linkless OD-1C join)
+        let bob_prov = openmls_libcrux_crypto::Provider::new().expect("bob provider");
+        let bob_signer = bob.mls_signer(&bob_prov);
+        let bob_kp = bob.mint_key_package(&bob_prov, &bob_signer, Utc::now(), 24);
+        let bob_tok = mint_delegation_jwt(&bob, TEST_GROUP_DID, DEFAULT_SPACE_URI, clock.now(), 60);
+        let bob_rr_id = Uuid::new_v4();
+        let redeem_tid = Uuid::new_v4();
+        let redeem_body = json!({
+            "$type": "blue.catbird.chat.defs#inviteLinkRedemptionBody",
+            "signatureDomain": "CATBIRD-CHAT-INVITE-LINK-REDEEM\u{0000}",
+            "conversationId": conversation_id.hyphenated().to_string(),
+            "sequencerDid": DEFAULT_DS_DID,
+            "transitionId": redeem_tid.hyphenated().to_string(),
+            "idempotencyKey": redeem_tid.hyphenated().to_string(),
+            "actorDid": bob.device.did,
+            "actorDeviceId": bob.device.device_id.hyphenated().to_string(),
+            "keyId": bob.key_id,
+            "authGeneration": bob.auth_generation,
+            "recoveryRequestId": bob_rr_id.hyphenated().to_string(),
+            "keyPackageRef": STANDARD.encode(bob_kp.kp_ref),
+            "signedAt": ts_ms(Utc::now()),
+        });
+        let signed_redeem = sign_mutation_json_for_test(&redeem_body, &bob.ed25519).unwrap();
+        let (st, _, redeem_resp) = send_post_json_tcp(
+            &client,
+            &base_url,
+            &bob.device,
+            "blue.catbird.chat.redeemInviteLink",
+            serde_json::to_vec(&json!({
+                "signedRequest": signed_redeem,
+                "keyPackage": bob_kp.artifact_json(),
+                "delegationToken": { "jwt": bob_tok },
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "live TCP redeemInviteLink={redeem_resp}"
+        );
+
+        // 3. Live TCP `submitTransition` (`LeafRecoveryFulfillment` — exact `#217` crash path!)
+        let (prior_coord, prior_json) = load_head_coord(&pool, conversation_id).await;
+        let fulfill_tid = Uuid::new_v4();
+        let welcome_id = Uuid::new_v4();
+        alice_group.set_aad(commit_aad_bytes(conversation_id, fulfill_tid, &prior_coord));
+        let (commit_out, welcome_out, add_group_info) = alice_group
+            .add_members(&alice_prov, &alice_signer, &[bob_kp.key_package.clone()])
+            .expect("openmls add_members");
+        let commit_bytes = commit_out.tls_serialize_detached().expect("commit bytes");
+        let welcome_bytes = welcome_out.tls_serialize_detached().expect("welcome bytes");
+        alice_group
+            .merge_pending_commit(&alice_prov)
+            .expect("merge add commit");
+        let add_gc = add_group_info
+            .expect("add group info")
+            .group_context()
+            .tls_serialize_detached()
+            .expect("group context");
+        let next_gch: [u8; 32] = Sha256::digest(&add_gc).into();
+        let encoded_ctag = alice_group
+            .confirmation_tag()
+            .tls_serialize_detached()
+            .expect("ctag");
+        let next_ctag: [u8; 32] = encoded_ctag[1..33].try_into().expect("next ctag");
+        let next_sv = prior_coord.state_version() + 1;
+        let next_epoch = alice_group.epoch().as_u64();
+
+        let (st, state_resp) = send_signed_get_tcp(
+            &client,
+            &base_url,
+            &alice,
+            "blue.catbird.chat.getConversationState",
+            &format!(
+                "actorDeviceId={}&conversationId={}",
+                alice.device.device_id, conversation_id
+            ),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "live TCP getConversationState={state_resp}"
+        );
+        let mut meta = state_resp["state"]["metadataSnapshot"].clone();
+        let mut fresh_nonce = [0u8; 12];
+        fresh_nonce.copy_from_slice(&Uuid::new_v4().as_bytes()[..12]);
+        meta["nonce"] = json!(STANDARD.encode(fresh_nonce));
+        meta["coordinate"]["epoch"] = json!(next_epoch);
+        meta["coordinate"]["groupContextHash"] = json!(STANDARD.encode(next_gch));
+        meta["coordinate"]["confirmationTag"] = json!(STANDARD.encode(next_ctag));
+        flatten_bytes_in_value(&mut meta);
+        let mut aad_prior_json = prior_json.clone();
+        aad_prior_json["conversationId"] = json!(STANDARD.encode(conversation_id.as_bytes()));
+
+        let fulfill_body = json!({
+            "$type": "blue.catbird.chat.defs#leafRecoveryFulfillmentBody",
+            "signatureDomain": "CATBIRD-CHAT-LEAF-RECOVERY-FULFILL\u{0000}",
+            "transitionId": fulfill_tid.hyphenated().to_string(),
+            "idempotencyKey": fulfill_tid.hyphenated().to_string(),
+            "actorDid": alice.device.did,
+            "actorDeviceId": alice.device.device_id.hyphenated().to_string(),
+            "keyId": alice.key_id,
+            "authGeneration": alice.auth_generation,
+            "prior": prior_json,
+            "next": {
+                "conversationId": conversation_id.hyphenated().to_string(),
+                "generation": prior_coord.generation(),
+                "stateVersion": next_sv,
+                "groupId": STANDARD.encode(prior_coord.group_id()),
+                "epoch": next_epoch,
+                "groupContextHash": STANDARD.encode(next_gch),
+                "confirmationTag": STANDARD.encode(next_ctag),
+                "lifecycle": "active",
+            },
+            "recoveryRequestId": bob_rr_id.hyphenated().to_string(),
+            "commit": {
+                "framing": "mlsMessage",
+                "contentType": "publicMessageCommit",
+                "bytes": STANDARD.encode(&commit_bytes),
+                "sha256": STANDARD.encode(Sha256::digest(&commit_bytes)),
+            },
+            "aad": {
+                "protocolVersion": "1",
+                "conversationId": STANDARD.encode(conversation_id.as_bytes()),
+                "generation": prior_coord.generation(),
+                "transitionId": STANDARD.encode(fulfill_tid.as_bytes()),
+                "prior": aad_prior_json,
+            },
+            "manifest": {
+                "participantChanges": [],
+                "leafChanges": [{
+                    "$type": "blue.catbird.chat.defs#addLeafByRecovery",
+                    "userDid": bob.device.did,
+                    "deviceId": bob.device.device_id.hyphenated().to_string(),
+                    "recoveryRequestId": bob_rr_id.hyphenated().to_string(),
+                    "keyPackageRef": STANDARD.encode(bob_kp.kp_ref),
+                }],
+                "leafRecoveryRequestId": bob_rr_id.hyphenated().to_string(),
+                "welcomeBundle": {
+                    "welcomeId": welcome_id.hyphenated().to_string(),
+                    "framing": "mlsMessage",
+                    "contentType": "welcome",
+                    "opaqueWelcome": STANDARD.encode(&welcome_bytes),
+                    "sha256": STANDARD.encode(Sha256::digest(&welcome_bytes)),
+                    "deliveries": [{
+                        "recipientDid": bob.device.did,
+                        "recipientDeviceId": bob.device.device_id.hyphenated().to_string(),
+                        "provenance": {
+                            "recoveryRequestId": bob_rr_id.hyphenated().to_string(),
+                            "keyPackageRef": STANDARD.encode(bob_kp.kp_ref),
+                        },
+                    }],
+                },
+            },
+            "metadataSnapshot": meta,
+            "signedAt": ts_ms(Utc::now()),
+        });
+        let mut signed_fulfill =
+            sign_mutation_json_for_test(&fulfill_body, &alice.ed25519).unwrap();
+        signed_fulfill["$type"] = json!("blue.catbird.chat.defs#signedLeafRecoveryFulfillment");
+        let alice_tok =
+            mint_delegation_jwt(&alice, TEST_GROUP_DID, DEFAULT_SPACE_URI, clock.now(), 60);
+        let (st, _, fulfill_resp) = send_post_json_tcp(
+            &client,
+            &base_url,
+            &alice.device,
+            "blue.catbird.chat.submitTransition",
+            serde_json::to_vec(&json!({
+                "signedRequest": signed_fulfill,
+                "delegationToken": { "jwt": alice_tok },
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "live TCP 2 MiB submitTransition(LeafRecoveryFulfillment)={fulfill_resp}"
+        );
+
+        let welcome_in = match MlsMessageIn::tls_deserialize_exact(&welcome_bytes)
+            .expect("decode welcome")
+            .extract()
+        {
+            MlsMessageBodyIn::Welcome(w) => w,
+            _ => panic!("expected Welcome"),
+        };
+        let join_config = MlsGroupJoinConfig::builder()
+            .wire_format_policy(MIXED_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .build();
+        let mut bob_group =
+            StagedWelcome::new_from_welcome(&bob_prov, &join_config, welcome_in, None)
+                .expect("stage welcome")
+                .into_group(&bob_prov)
+                .expect("bob group");
+
+        // 4. Live TCP `sendMessage` on 2 MiB worker stack
+        let (send_prior_coord, send_prior_json) = load_head_coord(&pool, conversation_id).await;
+        let message_id = Uuid::new_v4();
+        let plaintext = b"hello over live TCP 2 MiB worker stack";
+        let archive_commitment: [u8; 32] = Sha256::digest(plaintext).into();
+        let bob_pubkey = bob.ed25519.verifying_key().to_bytes();
+        let orig_sig = bob
+            .ed25519
+            .sign(
+                &labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+                    &bob.device.did,
+                    &bob.device.device_id.to_string(),
+                    &bob_pubkey,
+                    &conversation_id.to_string(),
+                    &message_id.to_string(),
+                    &archive_commitment,
+                ),
+            )
+            .to_bytes();
+        bob_group.set_aad(message_aad_bytes(
+            &send_prior_coord,
+            message_id,
+            &archive_commitment,
+            &bob.device.did,
+            bob.device.device_id.as_bytes(),
+            &bob_pubkey,
+            &orig_sig,
+        ));
+        let msg_bytes = bob_group
+            .create_message(&bob_prov, &bob_signer, plaintext)
+            .expect("create_message")
+            .tls_serialize_detached()
+            .expect("msg bytes");
+        let mut msg_aad_prior = send_prior_json.clone();
+        msg_aad_prior["conversationId"] = json!(STANDARD.encode(conversation_id.as_bytes()));
+        let send_body = json!({
+            "$type": "blue.catbird.chat.defs#applicationSendBody",
+            "signatureDomain": "CATBIRD-CHAT-MESSAGE\u{0000}",
+            "messageId": message_id.hyphenated().to_string(),
+            "actorDid": bob.device.did,
+            "actorDeviceId": bob.device.device_id.hyphenated().to_string(),
+            "keyId": bob.key_id,
+            "authGeneration": bob.auth_generation,
+            "sendCounter": 1,
+            "prior": send_prior_json,
+            "aad": {
+                "protocolVersion": "1",
+                "conversationId": STANDARD.encode(conversation_id.as_bytes()),
+                "generation": send_prior_coord.generation(),
+                "messageId": STANDARD.encode(message_id.as_bytes()),
+                "archiveCommitment": STANDARD.encode(archive_commitment),
+                "originalSenderAttestation": {
+                    "senderDid": bob.device.did,
+                    "senderDeviceId": bob.device.device_id.hyphenated().to_string(),
+                    "senderTransportPubkey": STANDARD.encode(bob_pubkey),
+                    "signature": STANDARD.encode(orig_sig),
+                },
+                "prior": msg_aad_prior,
+            },
+            "applicationMessage": {
+                "framing": "mlsMessage",
+                "contentType": "privateMessageApplication",
+                "bytes": STANDARD.encode(&msg_bytes),
+                "sha256": STANDARD.encode(Sha256::digest(&msg_bytes)),
+            },
+            "blobBindings": [],
+            "signedAt": ts_ms(Utc::now()),
+        });
+        let signed_send = sign_mutation_json_for_test(&send_body, &bob.ed25519).unwrap();
+        let (st, _, send_resp) = send_post_json_tcp(
+            &client,
+            &base_url,
+            &bob.device,
+            "blue.catbird.chat.sendMessage",
+            serde_json::to_vec(&json!({ "signedRequest": signed_send })).unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "live TCP 2 MiB sendMessage={send_resp}");
+
+        // 5. Live TCP `submitTransition` (`SetWorkspaceBinding`) on 2 MiB worker stack
+        let (_, bind_prior) = load_head_coord(&pool, conversation_id).await;
+        let bind_tid = Uuid::new_v4();
+        let bind_body = json!({
+            "$type": "blue.catbird.chat.defs#setWorkspaceBindingBody",
+            "signatureDomain": "CATBIRD-CHAT-SET-WORKSPACE-BINDING\u{0000}",
+            "transitionId": bind_tid.hyphenated().to_string(),
+            "idempotencyKey": bind_tid.hyphenated().to_string(),
+            "actorDid": alice.device.did,
+            "actorDeviceId": alice.device.device_id.hyphenated().to_string(),
+            "keyId": alice.key_id,
+            "authGeneration": alice.auth_generation,
+            "prior": bind_prior,
+            "next": next_state_version_coord(&bind_prior),
+            "workspaceBinding": {
+                "groupDid": TEST_GROUP_DID,
+                "channelSpaceUri": OFFICERS_SPACE_URI,
+                "channelRkey": "3l7x2mibofficers",
+            },
+            "signedAt": ts_ms(Utc::now()),
+        });
+        let mut signed_bind = sign_mutation_json_for_test(&bind_body, &alice.ed25519).unwrap();
+        signed_bind["$type"] = json!("blue.catbird.chat.defs#signedSetWorkspaceBinding");
+        let alice_officers_tok =
+            mint_delegation_jwt(&alice, TEST_GROUP_DID, OFFICERS_SPACE_URI, clock.now(), 60);
+        let (st, _, bind_resp) = send_post_json_tcp(
+            &client,
+            &base_url,
+            &alice.device,
+            "blue.catbird.chat.submitTransition",
+            serde_json::to_vec(&json!({
+                "signedRequest": signed_bind,
+                "delegationToken": { "jwt": alice_officers_tok },
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "live TCP 2 MiB submitTransition(SetWorkspaceBinding)={bind_resp}"
+        );
+
+        // 6. Live TCP `submitTransition` (`PolicyTransition`) on 2 MiB worker stack
+        let (_, pol_prior) = load_head_coord(&pool, conversation_id).await;
+        let pol_tid = Uuid::new_v4();
+        let pol_body = json!({
+            "$type": "blue.catbird.chat.defs#policyTransitionBody",
+            "signatureDomain": "CATBIRD-CHAT-POLICY\u{0000}",
+            "transitionId": pol_tid.hyphenated().to_string(),
+            "idempotencyKey": pol_tid.hyphenated().to_string(),
+            "actorDid": alice.device.did,
+            "actorDeviceId": alice.device.device_id.hyphenated().to_string(),
+            "keyId": alice.key_id,
+            "authGeneration": alice.auth_generation,
+            "prior": pol_prior,
+            "next": next_state_version_coord(&pol_prior),
+            "participantChanges": [{
+                "$type": "blue.catbird.chat.defs#changeParticipantRole",
+                "userDid": bob.device.did,
+                "role": "admin",
+            }],
+            "signedAt": ts_ms(Utc::now()),
+        });
+        let mut signed_pol = sign_mutation_json_for_test(&pol_body, &alice.ed25519).unwrap();
+        signed_pol["$type"] = json!("blue.catbird.chat.defs#signedPolicyTransition");
+        let (st, _, pol_resp) = send_post_json_tcp(
+            &client,
+            &base_url,
+            &alice.device,
+            "blue.catbird.chat.submitTransition",
+            serde_json::to_vec(&json!({ "signedRequest": signed_pol })).unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "live TCP 2 MiB submitTransition(PolicyTransition)={pol_resp}"
+        );
+
+        server_task.abort();
+    });
+}

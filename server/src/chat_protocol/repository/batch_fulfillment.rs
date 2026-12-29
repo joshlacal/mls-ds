@@ -219,16 +219,28 @@ pub(crate) async fn execute_prepared_batch_fulfillment(
         PreparedSignedOperationState::First {
             authority,
             reservation,
-        } => execute_first_batch_fulfillment(transaction, authority, reservation, i13_signer).await,
+        } => {
+            crate::chat_protocol::box_fut(|| {
+                execute_first_batch_fulfillment(transaction, authority, reservation, i13_signer)
+            })
+            .await
+        }
         PreparedSignedOperationState::Replay { authority, replay } => {
-            let locked =
-                lock_signed_operation_replay_authority(transaction, authority, replay).await?;
-            let (proof, expected_response) =
-                lock_submit_transition_replay_post_state(transaction, &locked).await?;
+            let locked = crate::chat_protocol::box_fut(|| {
+                lock_signed_operation_replay_authority(transaction, authority, replay)
+            })
+            .await?;
+            let (proof, expected_response) = crate::chat_protocol::box_fut(|| {
+                lock_submit_transition_replay_post_state(transaction, &locked)
+            })
+            .await?;
             let expected_sha256 = *proof.expected_response_sha256();
             let expected_status = proof.expected_status();
             let wrapped = SignedOperationReplayPostStateProof::SubmitTransition(proof);
-            let completed = release_signed_operation_replay(transaction, locked, wrapped).await?;
+            let completed = crate::chat_protocol::box_fut(|| {
+                release_signed_operation_replay(transaction, locked, wrapped)
+            })
+            .await?;
             if completed.status() != expected_status
                 || completed.response_sha256() != &expected_sha256
                 || <[u8; 32]>::from(Sha256::digest(completed.response_bytes())) != expected_sha256
