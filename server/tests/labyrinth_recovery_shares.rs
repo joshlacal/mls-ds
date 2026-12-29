@@ -472,3 +472,56 @@ async fn delete_account_data_purges_recovery_share() {
         .await
         .fails(404, "RecoveryShareUnavailable");
 }
+
+#[tokio::test]
+async fn delete_account_data_purges_multiple_recovery_shares_in_one_synced_batch() {
+    let env = Env::recovery().await;
+    let alice = env.account().await;
+    let shares = [
+        ([0x51; 16], [0xA1; 32], [0xB1; 32]),
+        ([0x52; 16], [0xA2; 32], [0xB2; 32]),
+        ([0x53; 16], [0xA3; 32], [0xB3; 32]),
+    ];
+    for (vid, share, token) in &shares {
+        alice
+            .call(
+                "putRecoveryShare",
+                &put_input(&alice.did, vid, share, token),
+            )
+            .await
+            .ok();
+    }
+
+    let journal = env.recovery_journal.as_ref().unwrap();
+    let syncs_before = journal.sync_count();
+
+    alice.call("deleteAccountData", &json!({})).await.ok();
+
+    assert_eq!(
+        journal.sync_count() - syncs_before,
+        1,
+        "purging 3 live recovery shares must execute a single journal sync_all"
+    );
+
+    let (_, pk) = transit_pair();
+    for (vid, _, token) in &shares {
+        assert!(
+            journal.contains(&alice.did, vid),
+            "every purged share must be durably tombstoned in the journal"
+        );
+        let held: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT encrypted_share FROM partridge.recovery_shares \
+             WHERE owner_did=$1 AND vdevice_id=$2",
+        )
+        .bind(&alice.did)
+        .bind(vid.as_slice())
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        assert!(held.is_none());
+        alice
+            .call("getRecoveryShare", &fetch_input(vid, token, &pk, "restore"))
+            .await
+            .fails(404, "RecoveryShareUnavailable");
+    }
+}

@@ -3,10 +3,11 @@
 //! Validates:
 //! 1. Cutover gate (`context::require_cutover` first so empty pre-cutover requests return `400 CutoverRequired`).
 //! 2. Account/device service authentication (`context::verify_service_principal`).
-//! 3. Canonical `RegisterPushGateway` body + DNS-pinned SSRF check on `gatewayUrl` (`400 InvalidGatewayUrl`).
+//! 3. Canonical `RegisterPushGateway` body syntax.
 //! 4. Enrolled active device & Ed25519 key in `chat.devices` + `chat.device_keys`.
 //! 5. `CATBIRD-CHAT-PUSH-GATEWAY\0` canonical DAG-CBOR Ed25519 signature (`401 InvalidSignature`).
-//! 6. Upserts (or deletes when `enabled == false`) `chat.push_gateway_bindings`.
+//! 6. DNS-pinned async SSRF check on `gatewayUrl` (`400 InvalidGatewayUrl`).
+//! 7. Upserts (or deletes when `enabled == false`) `chat.push_gateway_bindings`.
 
 use std::sync::Arc;
 
@@ -25,7 +26,7 @@ use uuid::Uuid;
 use super::{context, errors::ChatFailure, runtime::ChatRuntime};
 use crate::{
     chat_protocol::error::{ChatEndpoint, ChatProtocolErrorCode},
-    push_gateway::{build_push_gateway_transcript, ssrf::validate_push_gateway_url},
+    push_gateway::{build_push_gateway_transcript, ssrf::validate_push_gateway_url_async},
     storage::DbPool,
 };
 
@@ -80,10 +81,6 @@ async fn register(
     let signed_at: DateTime<Utc> = DateTime::parse_from_rfc3339(signed_at_str)
         .map(|dt| dt.with_timezone(&Utc))
         .map_err(|_| ChatFailure::protocol(ENDPOINT, ChatProtocolErrorCode::InvalidRequest))?;
-
-    // DNS-pinned SSRF guard BEFORE touching DB bindings (`M-F06`)
-    validate_push_gateway_url(gateway_url)
-        .map_err(|_| ChatFailure::protocol(ENDPOINT, ChatProtocolErrorCode::InvalidGatewayUrl))?;
 
     let device_row: Option<(String, i64)> = sqlx::query_as(
         "SELECT status, auth_generation FROM chat.devices WHERE user_did = $1 AND device_id = $2",
@@ -169,6 +166,12 @@ async fn register(
     verifying_key
         .verify(&transcript, &signature)
         .map_err(|_| ChatFailure::protocol(ENDPOINT, ChatProtocolErrorCode::InvalidSignature))?;
+
+    // DNS-pinned SSRF guard AFTER device authorization & signature verification,
+    // and BEFORE touching DB bindings (`M-F06`).
+    validate_push_gateway_url_async(gateway_url)
+        .await
+        .map_err(|_| ChatFailure::protocol(ENDPOINT, ChatProtocolErrorCode::InvalidGatewayUrl))?;
 
     let now: DateTime<Utc> =
         sqlx::query_scalar("SELECT date_trunc('milliseconds', $1::timestamptz)")

@@ -1317,8 +1317,7 @@ async fn execute_scenario_run(
         ),
     )
     .await;
-    let not_before = t0 + TimeDelta::seconds(2);
-    assert_eq!(clock.now_utc(), not_before);
+    assert_eq!(clock.now_utc(), inventory_time);
     let conversations_json: Value =
         serde_json::from_slice(&conversations_bytes).expect("parse getConversations");
     let conversations_items = conversations_json["items"]
@@ -1343,7 +1342,7 @@ async fn execute_scenario_run(
         inventory_session_id
     );
     let expected_expiry =
-        (not_before + TimeDelta::minutes(15)).to_rfc3339_opts(SecondsFormat::Millis, true);
+        (inventory_time + TimeDelta::minutes(15)).to_rfc3339_opts(SecondsFormat::Millis, true);
     assert_eq!(conversations_json["snapshotExpiresAt"], expected_expiry);
 
     // Follow the capability immediately, without another manual clock step.
@@ -2213,5 +2212,377 @@ async fn sql_migrations_and_live_catalog_enforce_explicit_app_timestamps_for_cha
         live_violations.is_empty(),
         "found live protocol-visible wall-clock column defaults: {live_violations:?}"
     );
+    sim_db.cleanup().await.expect("cleanup disposable sim pool");
+}
+
+#[tokio::test]
+async fn inventory_repeatable_read_subsecond_batched_and_serialization_retry() {
+    async fn send_xrpc(router: &Router, label: &str, request: Request<Body>) -> Vec<u8> {
+        let response = router
+            .clone()
+            .oneshot(request)
+            .await
+            .unwrap_or_else(|error| panic!("{label} router error: {error}"));
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap_or_else(|error| panic!("{label} body read failed: {error}"));
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{label} failed with {status}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        bytes.to_vec()
+    }
+
+    ensure_chat_runtime_env();
+
+    let sim_db = open_disposable_sim_pool(None)
+        .await
+        .expect("open disposable sim pool");
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect_with(sim_db.pool().connect_options().as_ref().clone())
+        .await
+        .expect("open multi-connection pool against disposable sim DB");
+
+    let host_day_secs = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("host epoch")
+        .as_secs()
+        / 86_400)
+        * 86_400;
+    let t0 = DateTime::from_timestamp((host_day_secs + 7 * 86_400) as i64, 0)
+        .expect("construct deterministic t0");
+    let clock = Arc::new(ManualDsClock::new(t0));
+    let spawner = Arc::new(QueuedTaskSpawner::new());
+
+    let receipt_key = deterministic_p256(b"inv-rr-receipt-es256");
+    let receipt_signer = I13ReceiptSigner::new(receipt_key, SERVICE_DID.to_owned());
+    let space_key = deterministic_p256(b"inv-rr-space-es256");
+    let sse_state = Arc::new(SseState::new(16));
+    let runtime = Arc::new(
+        ChatRuntime::from_env(Arc::clone(&sse_state))
+            .expect("build ChatRuntime")
+            .with_clock(Arc::clone(&clock) as Arc<dyn DsClock>)
+            .with_spawner(Arc::clone(&spawner) as _)
+            .with_i13_receipt_signer(receipt_signer)
+            .with_space_host_config(SpaceHostConfig::new(SERVICE_DID.to_owned(), space_key))
+            .with_sim_allow_all_relationships()
+            .expect("configure deterministic sim relationship authority"),
+    );
+
+    let router = chat_router::<SimAppState>().with_state(SimAppState {
+        pool: pool.clone(),
+        runtime,
+    });
+
+    let scenario = build_deterministic_scenario(t0);
+    scope_ds_clock(Arc::clone(&clock) as Arc<dyn DsClock>, async {
+        for doc in [
+            scenario.alice.did_document(),
+            scenario.bob_primary.did_document(),
+        ] {
+            seed_sim_did_document(doc).await;
+        }
+        for step in &scenario.steps {
+            let step_time = t0 + TimeDelta::milliseconds(step.clock_offset_ms);
+            clock.set_utc(step_time);
+            let request = Request::builder()
+                .method("POST")
+                .uri(format!("/xrpc/{}", step.nsid))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", step.bearer_jwt))
+                .body(Body::from(step.body_bytes.clone()))
+                .expect("build XRPC request");
+            let _ = send_xrpc(&router, step.label, request).await;
+        }
+        spawner.drain_all().await;
+    })
+    .await;
+
+    // 1. Sub-second frozen clock + concurrent unrelated chat.events commit:
+    //    must succeed on attempt 1 with zero SnapshotConflict retries and zero
+    //    simulated clock advancement.
+    let inventory_time = t0 + TimeDelta::milliseconds(1_456);
+    clock.set_utc(inventory_time);
+    let event_head_before: i64 =
+        sqlx::query_scalar("SELECT COALESCE(max(event_position), 0) FROM chat.events")
+            .fetch_one(&pool)
+            .await
+            .expect("read initial event head");
+
+    // Hold EXCLUSIVE lock on chat.inventory_sessions so Bob's getConversations
+    // acquires its REPEATABLE READ snapshot, locks device authority, captures
+    // event_head_before, and pauses right at INSERT INTO chat.inventory_sessions.
+    let mut blocker_tx = pool.begin().await.expect("begin blocker tx");
+    sqlx::query("LOCK TABLE chat.inventory_sessions IN EXCLUSIVE MODE")
+        .execute(&mut *blocker_tx)
+        .await
+        .expect("lock chat.inventory_sessions EXCLUSIVE");
+
+    let router_for_bob = router.clone();
+    let clock_for_bob = Arc::clone(&clock);
+    let bob_req = scenario.bob_primary.signed_get_request(
+        "blue.catbird.chat.getConversations",
+        &format!("actorDeviceId={}&limit=100", scenario.bob_primary.device_id),
+        inventory_time,
+        b"rr-get-conversations-1",
+    );
+    let bob_task = tokio::spawn(scope_ds_clock(
+        clock_for_bob as Arc<dyn DsClock>,
+        async move { send_xrpc(&router_for_bob, "get_conversations_rr", bob_req).await },
+    ));
+
+    // Wait until Bob's transaction is blocked at INSERT INTO chat.inventory_sessions.
+    let mut saw_waiting_insert = false;
+    for _ in 0..200 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database()
+                   AND wait_event_type = 'Lock'
+                   AND query ILIKE '%chat.inventory_sessions%'
+            )",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("poll pg_stat_activity for inventory insert lock");
+        if waiting {
+            saw_waiting_insert = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_waiting_insert,
+        "expected getConversations to block at INSERT INTO chat.inventory_sessions"
+    );
+
+    // Commit an unrelated chat.events row while Bob's snapshot is mid-flight.
+    let unrelated_payload = br#"{"kind":"unrelated-watermark"}"#.to_vec();
+    let unrelated_sha = Sha256::digest(&unrelated_payload).to_vec();
+    sqlx::query(
+        "INSERT INTO chat.events (
+            event_id, event_kind, payload_bytes, payload_sha256, created_at, protocol_instance_id
+         )
+         SELECT $1, 'watermark', $2, $3, $4, protocol_instance_id
+           FROM chat.protocol_instances
+          LIMIT 1",
+    )
+    .bind(deterministic_uuid_v4(b"rr-unrelated-event-1"))
+    .bind(&unrelated_payload)
+    .bind(&unrelated_sha)
+    .bind(inventory_time)
+    .execute(&pool)
+    .await
+    .expect("commit unrelated chat.events row during snapshot materialization");
+
+    let event_head_after: i64 =
+        sqlx::query_scalar("SELECT COALESCE(max(event_position), 0) FROM chat.events")
+            .fetch_one(&pool)
+            .await
+            .expect("read updated event head");
+    assert_eq!(event_head_after, event_head_before + 1);
+
+    // Release the blocker so Bob's attempt 1 can finish and commit.
+    blocker_tx.rollback().await.expect("rollback blocker tx");
+
+    let conversations_bytes = bob_task.await.expect("join Bob getConversations task");
+    assert_eq!(
+        clock.now_utc(),
+        inventory_time,
+        "fresh inventory snapshot must not sleep or advance a sub-second frozen clock"
+    );
+
+    let conversations_json: Value =
+        serde_json::from_slice(&conversations_bytes).expect("parse getConversations");
+    let items = conversations_json["items"]
+        .as_array()
+        .expect("conversation items");
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0]["state"]["coordinates"]["conversationId"],
+        scenario.conversation_id.to_string()
+    );
+
+    // Verify stored session row: sub-second created_at preserved and
+    // snapshot_event_position == event_head_before (proving attempt 1 committed
+    // with zero SnapshotConflict retries despite the concurrent chat.events commit).
+    let (stored_created_at, stored_event_pos, stored_session_id): (DateTime<Utc>, i64, Uuid) =
+        sqlx::query_as(
+            "SELECT created_at, snapshot_event_position, inventory_session_id
+               FROM chat.inventory_sessions
+              WHERE user_did = $1 AND device_id = $2
+              ORDER BY created_at DESC
+              LIMIT 1",
+        )
+        .bind(&scenario.bob_primary.did)
+        .bind(scenario.bob_primary.device_id)
+        .fetch_one(&pool)
+        .await
+        .expect("fetch created inventory session");
+    assert_eq!(
+        stored_created_at, inventory_time,
+        "inventory session must record the actual sub-second trusted UTC timestamp"
+    );
+    assert_eq!(
+        stored_event_pos, event_head_before,
+        "attempt 1 must commit under REPEATABLE READ without retrying after unrelated chat.events writes"
+    );
+
+    // Follow-up domain reads using the capability succeed immediately at the
+    // exact same sub-second instant.
+    let inventory_session_id = conversations_json["inventorySessionId"]
+        .as_str()
+        .expect("inventorySessionId");
+    scope_ds_clock(Arc::clone(&clock) as Arc<dyn DsClock>, async {
+        let welcomes_bytes = send_xrpc(
+            &router,
+            "get_pending_welcomes_rr",
+            scenario.bob_primary.signed_get_request(
+                "blue.catbird.chat.getPendingWelcomes",
+                &format!(
+                    "actorDeviceId={}&inventorySessionId={inventory_session_id}&limit=100",
+                    scenario.bob_primary.device_id
+                ),
+                inventory_time,
+                b"rr-get-welcomes-1",
+            ),
+        )
+        .await;
+        let welcomes_json: Value =
+            serde_json::from_slice(&welcomes_bytes).expect("parse getPendingWelcomes");
+        assert_eq!(
+            welcomes_json["items"].as_array().expect("welcomes").len(),
+            1
+        );
+
+        // 2. Batched loader vs single-conversation getConversationState
+        //    equivalence: canonical payload and SHA-256 digest must match.
+        let single_bytes = send_xrpc(
+            &router,
+            "get_conversation_state_single",
+            scenario.bob_primary.signed_get_request(
+                "blue.catbird.chat.getConversationState",
+                &format!(
+                    "actorDeviceId={}&conversationId={}",
+                    scenario.bob_primary.device_id, scenario.conversation_id
+                ),
+                inventory_time,
+                b"rr-get-conv-state-1",
+            ),
+        )
+        .await;
+        let single_json: Value =
+            serde_json::from_slice(&single_bytes).expect("parse getConversationState");
+        // `getConversations` attaches `lastSeq` at the handler layer;
+        // compare the core `state` object directly against single-conversation read.
+        assert_eq!(
+            items[0]["state"], single_json["state"],
+            "batched inventory conversation state must match single-conversation loader"
+        );
+    })
+    .await;
+
+    let (item_json_bytes, item_sha256): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+        "SELECT payload_bytes, payload_sha256
+           FROM chat.inventory_conversation_items
+          WHERE inventory_session_id = $1 AND ordinal = 0",
+    )
+    .bind(stored_session_id)
+    .fetch_one(&pool)
+    .await
+    .expect("fetch materialized inventory conversation item");
+    assert_eq!(
+        Sha256::digest(&item_json_bytes).as_slice(),
+        item_sha256.as_slice(),
+        "stored SHA-256 digest must match canonical item bytes"
+    );
+
+    // 3. Concurrent update to the caller's own device row triggers PostgreSQL
+    //    40001 serialization conflict under REPEATABLE READ and retries cleanly
+    //    within the 3-attempt budget.
+    let retry_time = t0 + TimeDelta::milliseconds(2_789);
+    clock.set_utc(retry_time);
+
+    let mut device_tx = pool.begin().await.expect("begin device updater tx");
+    sqlx::query(
+        "UPDATE chat.devices
+            SET device_name = 'bob-primary-concurrent-update'
+          WHERE user_did = $1 AND device_id = $2",
+    )
+    .bind(&scenario.bob_primary.did)
+    .bind(scenario.bob_primary.device_id)
+    .execute(&mut *device_tx)
+    .await
+    .expect("lock and update bob device row");
+
+    let router_for_retry = router.clone();
+    let clock_for_retry = Arc::clone(&clock);
+    let retry_req = scenario.bob_primary.signed_get_request(
+        "blue.catbird.chat.getConversations",
+        &format!("actorDeviceId={}&limit=100", scenario.bob_primary.device_id),
+        retry_time,
+        b"rr-get-conversations-retry-40001",
+    );
+    let retry_task = tokio::spawn(scope_ds_clock(
+        clock_for_retry as Arc<dyn DsClock>,
+        async move {
+            send_xrpc(
+                &router_for_retry,
+                "get_conversations_40001_retry",
+                retry_req,
+            )
+            .await
+        },
+    ));
+
+    let mut saw_device_lock_wait = false;
+    for _ in 0..200 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database()
+                   AND wait_event_type = 'Lock'
+                   AND wait_event = 'transactionid'
+            )",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("poll pg_stat_activity for device row lock wait");
+        if waiting {
+            saw_device_lock_wait = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_device_lock_wait,
+        "expected getConversations to block on Bob's locked chat.devices row"
+    );
+
+    // Committing the concurrent device update causes PostgreSQL REPEATABLE READ
+    // to raise SQLSTATE 40001 on attempt 1; attempt 2 must succeed cleanly.
+    device_tx
+        .commit()
+        .await
+        .expect("commit concurrent device update");
+
+    let retry_bytes = retry_task.await.expect("join 40001 retry task");
+    let retry_json: Value =
+        serde_json::from_slice(&retry_bytes).expect("parse getConversations after 40001 retry");
+    assert_eq!(
+        retry_json["items"].as_array().expect("retry items").len(),
+        1
+    );
+    assert_eq!(
+        clock.now_utc(),
+        retry_time,
+        "40001 retry must also complete without advancing the simulated clock"
+    );
+
+    pool.close().await;
     sim_db.cleanup().await.expect("cleanup disposable sim pool");
 }

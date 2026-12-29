@@ -50,7 +50,7 @@ use tokens::{ParsedToken, SpaceTokenClaims, SpaceTokenKind};
 
 use crate::{
     push_gateway::ssrf::{
-        build_pinned_http_client, validate_https_url_with_resolver, ValidatedGatewayTarget,
+        build_pinned_http_client, validate_https_url_async, ValidatedGatewayTarget,
     },
     storage::DbPool,
 };
@@ -642,13 +642,9 @@ impl SpaceHostRuntime {
             return Err(SpaceError::InvalidDid(bare_did));
         };
 
-        let validated = validate_https_url_with_resolver(
-            &doc_url,
-            None,
-            false,
-            crate::push_gateway::ssrf::system_dns_resolve,
-        )
-        .map_err(|e| SpaceError::DidResolutionFailed(e.to_string()))?;
+        let validated = validate_https_url_async(&doc_url, None, false)
+            .await
+            .map_err(|e| SpaceError::DidResolutionFailed(e.to_string()))?;
 
         let client = build_pinned_did_document_client(&validated)?;
 
@@ -751,13 +747,9 @@ impl SpaceHostRuntime {
         }
 
         let allow_loopback = revocation_fanout::allow_loopback_space_endpoint(client_id_url);
-        let validated = validate_https_url_with_resolver(
-            client_id_url,
-            None,
-            allow_loopback,
-            crate::push_gateway::ssrf::system_dns_resolve,
-        )
-        .map_err(|e| SpaceError::Unauthorized(e.to_string()))?;
+        let validated = validate_https_url_async(client_id_url, None, allow_loopback)
+            .await
+            .map_err(|e| SpaceError::Unauthorized(e.to_string()))?;
 
         let client = build_pinned_client_metadata_client(&validated)?;
 
@@ -779,13 +771,9 @@ impl SpaceHostRuntime {
             keys.clone()
         } else if let Some(jwks_uri) = meta.get("jwks_uri").and_then(Value::as_str) {
             let allow_jwks_loopback = revocation_fanout::allow_loopback_space_endpoint(jwks_uri);
-            let jwks_validated = validate_https_url_with_resolver(
-                jwks_uri,
-                None,
-                allow_jwks_loopback,
-                crate::push_gateway::ssrf::system_dns_resolve,
-            )
-            .map_err(|e| SpaceError::Unauthorized(e.to_string()))?;
+            let jwks_validated = validate_https_url_async(jwks_uri, None, allow_jwks_loopback)
+                .await
+                .map_err(|e| SpaceError::Unauthorized(e.to_string()))?;
             let jwks_client = build_pinned_jwks_client(&jwks_validated)?;
             let jwks_doc = fetch_space_identity_json(
                 jwks_client.get(&jwks_validated.effective_url),

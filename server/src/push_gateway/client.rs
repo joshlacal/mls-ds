@@ -28,7 +28,7 @@ use sqlx::FromRow;
 use uuid::Uuid;
 
 use super::ssrf::{
-    pinned_http_client_builder, validate_push_gateway_url, PushGatewaySsrfError,
+    pinned_http_client_builder, validate_push_gateway_url_async, PushGatewaySsrfError,
     ValidatedGatewayTarget,
 };
 use crate::storage::DbPool;
@@ -63,23 +63,14 @@ fn hex_lower(bytes: &[u8]) -> String {
 pub(crate) const PUSH_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 
 async fn resolve_gateway_target(url: String) -> Result<ValidatedGatewayTarget, PushDispatchError> {
-    #[cfg(feature = "sim")]
-    let sim = crate::sim_hooks::active_sim_ds();
-    let answer = tokio::task::spawn_blocking(move || {
-        #[cfg(feature = "sim")]
-        if let Some(sim) = sim {
-            return crate::sim_hooks::with_sim_ds(sim, || validate_push_gateway_url(&url));
-        }
-        validate_push_gateway_url(&url)
-    })
-    .await
-    .map_err(|_| PushDispatchError::Unavailable("gateway DNS worker stopped".into()))?;
-    answer.map_err(|error| match error {
-        PushGatewaySsrfError::DnsResolutionFailed(_) => {
-            PushDispatchError::Unavailable(format!("push gateway DNS: {error}"))
-        }
-        error => PushDispatchError::Rejected(format!("push gateway SSRF check: {error}")),
-    })
+    validate_push_gateway_url_async(&url)
+        .await
+        .map_err(|error| match error {
+            PushGatewaySsrfError::DnsResolutionFailed(_) => {
+                PushDispatchError::Unavailable(format!("push gateway DNS: {error}"))
+            }
+            error => PushDispatchError::Rejected(format!("push gateway SSRF check: {error}")),
+        })
 }
 
 /// Maximum MLS `PrivateMessage` ciphertext size (`2,200` bytes) eligible for inline embedding (`I12`).

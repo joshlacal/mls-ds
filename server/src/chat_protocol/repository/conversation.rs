@@ -567,7 +567,9 @@ fn map_authority_error(error: ReadAuthorityError) -> ConversationStateReadError 
             ConversationStateReadError::AccessOutsideMembershipInterval
         }
         ReadAuthorityError::DeviceRevoked => ConversationStateReadError::DeviceRevoked,
-        ReadAuthorityError::Storage => ConversationStateReadError::Storage,
+        ReadAuthorityError::Storage | ReadAuthorityError::SerializationConflict => {
+            ConversationStateReadError::Storage
+        }
         ReadAuthorityError::Invariant => ConversationStateReadError::Invariant,
     }
 }
