@@ -78,16 +78,11 @@ jobs:
       - name: Run OSV-Scanner on Cargo.lock
         run: osv-scanner scan source --lockfile=Cargo.lock --config=osv-scanner.toml
 
-      - name: Advisory scan of e2e-tests/Cargo.lock
-        # e2e-tests transitively pins sqlcipher-src 419.0.6 via pinned CATBIRD_MLS_REV;
-        # scan for visibility without adding a new advisory waiver in deny.toml until
-        # CATBIRD_MLS_REV is repinned past sqlcipher-src 420.0.0.
-        continue-on-error: true
-        run: osv-scanner scan source --lockfile=e2e-tests/Cargo.lock --config=osv-scanner.toml
+      - name: Run OSV-Scanner on e2e-tests/Cargo.lock
+        run: osv-scanner scan source --lockfile=e2e-tests/Cargo.lock --config=e2e-tests/osv-scanner.toml
 
-      - name: Advisory scan of e2e-birdaemon/Cargo.lock
+      - name: Run OSV-Scanner on e2e-birdaemon/Cargo.lock
         # e2e-birdaemon depends on ../BIRDaemon with feature `test-support`
         # which CI does not build, so cargo-deny cannot run cargo metadata on it.
-        # Scan its lockfile directly with OSV-Scanner for visibility.
-        continue-on-error: true
-        run: osv-scanner scan source --lockfile=e2e-birdaemon/Cargo.lock
+        # Enforce blocking OSV-Scanner checks with a dedicated, time-boxed config.
+        run: osv-scanner scan source --lockfile=e2e-birdaemon/Cargo.lock --config=e2e-birdaemon/osv-scanner.toml
