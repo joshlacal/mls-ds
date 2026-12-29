@@ -68,6 +68,7 @@ pub mod invite_link;
 #[allow(dead_code)]
 #[path = "../../../server/src/chat_protocol/request_push.rs"]
 pub mod request_push;
+#[allow(unused_imports)]
 pub mod error {
     pub use catbird_server::chat_protocol::error::*;
 }
@@ -89,7 +90,7 @@ pub mod wire {
     pub use catbird_server::chat_protocol::wire::*;
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 #[path = "."]
 pub mod repository {
     #[path = "../../../server/src/chat_protocol/repository/acceptance.rs"]

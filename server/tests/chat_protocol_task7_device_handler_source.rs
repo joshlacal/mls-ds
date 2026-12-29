@@ -1,4 +1,5 @@
 //! Source-level composition checks for the active device handlers.
+#![allow(clippy::single_element_loop)]
 //! This independent target builds the real production library without the
 //! legacy `#[path]` fixture topology used by the ignored live-DB handler suite.
 
