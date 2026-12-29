@@ -23,6 +23,7 @@ SCRIPTS = SERVER / "scripts"
 FIXTURES = REPO / "e2e-tests" / "fixtures"
 WORKFLOW = REPO / ".github" / "workflows" / "mls-deploy.yml"
 SIBLING_HEADS_WORKFLOW = REPO / ".github" / "workflows" / "sibling-heads.yml"
+SIBLING_REPIN_WORKFLOW = REPO / ".github" / "workflows" / "sibling-repin.yml"
 E2E_COMPOSE = REPO / "e2e-tests" / "docker-compose.federation.yml"
 HOSTILE_GATE = REPO / "scripts" / "federation-hostile-test-gate.sh"
 APPROVAL = "handlers-and-legacy-apis-sealed"
@@ -557,13 +558,13 @@ class SiblingBuildInputTests(unittest.TestCase):
         for compose in (REPO / "docker-compose.federation.yml", REPO / "e2e-tests" / "docker-compose.federation.yml"):
             for block in re.finditer(r"^( *)additional_contexts:\n((?:\1 +\S.*\n)+)", compose.read_text(), re.M):
                 builds.append((compose.relative_to(REPO), set(re.findall(r"^ +([\w-]+): \S+$", block[2], re.M))))
-        for workflow in (WORKFLOW, SIBLING_HEADS_WORKFLOW):
+        for workflow in (WORKFLOW, SIBLING_HEADS_WORKFLOW, SIBLING_REPIN_WORKFLOW):
             for block in re.finditer(r"^( *)build-contexts: \|\n((?:\1 +\S.*\n)+)", workflow.read_text(), re.M):
                 builds.append((workflow.name, set(re.findall(r"^ +([\w-]+)=\S+$", block[2], re.M))))
         # The root compose's shared build anchor, the two e2e homes, the
-        # federation-test CI pre-build, the release CI image, and the
-        # sibling-heads federation-test CI image.
-        self.assertEqual(len(builds), 6, builds)
+        # federation-test CI pre-build, the release image, and both
+        # sibling-heads and scheduled sibling-repin federation images.
+        self.assertEqual(len(builds), 7, builds)
         for name, supplied in builds:
             self.assertEqual(supplied, contexts, name)
 
@@ -592,8 +593,11 @@ class SiblingBuildInputTests(unittest.TestCase):
                 self.assertIn("${CARGO_LOCKED}", body)
                 self.assertNotIn(" --locked ", body)
 
-        sibling_heads = SIBLING_HEADS_WORKFLOW.read_text()
-        self.assertIn("CARGO_LOCKED=${{ env.SERVER_LOCKED }}", sibling_heads)
+        for workflow in (SIBLING_HEADS_WORKFLOW, SIBLING_REPIN_WORKFLOW):
+            with self.subTest(workflow=workflow.name):
+                text = workflow.read_text()
+                self.assertIn("CARGO_LOCKED=${{ env.SERVER_LOCKED }}", text)
+                self.assertIn("labyrinth=../labyrinth\n", text)
         self.assertNotIn("CARGO_LOCKED", self.workflow)
 
     def test_every_ci_job_that_builds_the_server_clones_its_path_dependencies(self):
@@ -627,7 +631,7 @@ class SiblingBuildInputTests(unittest.TestCase):
         self.assertEqual(requested, set(self.pins.keys()))
 
     def test_sibling_repin_workflow_is_read_only(self):
-        repin_wf = (REPO / ".github" / "workflows" / "sibling-repin.yml").read_text(encoding="utf-8")
+        repin_wf = SIBLING_REPIN_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("contents: read", repin_wf)
         self.assertIn("packages: read", repin_wf)
         self.assertNotIn("contents: write", repin_wf)
@@ -641,7 +645,7 @@ class SiblingBuildInputTests(unittest.TestCase):
             "save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}",
             repin_wf,
         )
-        heads_wf = (REPO / ".github" / "workflows" / "sibling-heads.yml").read_text(encoding="utf-8")
+        heads_wf = SIBLING_HEADS_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("save-if: false", heads_wf)
         self.assertNotIn("type=gha", heads_wf)
 
