@@ -82,7 +82,7 @@ async fn handle(
         return Ok(response);
     }
     context::refuse_remote_sequencing(pool, endpoint, &admission).await?;
-    execute_admitted(pool, runtime, endpoint, admission, body, None).await
+    execute_admitted(pool, runtime, endpoint, admission, body, None, false).await
 }
 
 pub(super) enum RecoveryExecError {
@@ -90,6 +90,7 @@ pub(super) enum RecoveryExecError {
     Failure(ChatFailure),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_admitted(
     pool: &DbPool,
     runtime: &ChatRuntime,
@@ -97,6 +98,7 @@ pub(super) async fn execute_admitted(
     admission: crate::chat_protocol::repository::auth::SignedOperationAdmission,
     body: &[u8],
     _relay_home: Option<&str>,
+    channel_join_preauthorized: bool,
 ) -> Result<Response, ChatFailure> {
     let delegation_token = serde_json::from_slice::<serde_json::Value>(body)
         .ok()
@@ -120,6 +122,7 @@ pub(super) async fn execute_admitted(
             endpoint,
             current_admission,
             delegation_token.clone(),
+            channel_join_preauthorized,
         )
         .await
         {
@@ -140,13 +143,17 @@ async fn execute_admitted_with_retry_signal(
     endpoint: ChatEndpoint,
     admission: crate::chat_protocol::repository::auth::SignedOperationAdmission,
     delegation_token: Option<String>,
+    channel_join_preauthorized: bool,
 ) -> Result<Response, RecoveryExecError> {
     let completed_preflight =
         crate::chat_protocol::repository::auth::preflight_completed_response(pool, &admission)
             .await
             .map_err(|e| RecoveryExecError::Failure(context::auth_repository_failure(endpoint, e)))?
             .is_some();
-    if !completed_preflight && endpoint == ChatEndpoint::RequestLeafRecovery {
+    if !completed_preflight
+        && !channel_join_preauthorized
+        && endpoint == ChatEndpoint::RequestLeafRecovery
+    {
         if let Ok(conversation_id) = admission.conversation_id() {
             let _ = context::authorize_channel_join_if_channel(
                 pool,

@@ -456,6 +456,7 @@ impl Closing {
             actor_device_id: party.device,
             signed_request: signed,
             signed_request_bytes: Some(STANDARD.encode(exact)),
+            delegation_token: None,
         };
         let body = serde_json::to_vec(&request).unwrap();
         let mut headers = HeaderMap::new();

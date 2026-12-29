@@ -348,6 +348,7 @@ async fn post_s2s_json<T: Serialize>(
         .await
         .map_err(|e| GroupRelayError::Unavailable(format!("{lxm} POST failed: {e}")))?;
     let status = resp.status();
+    let retry_after_secs = GroupRelayError::parse_retry_after_header(resp.headers());
     let limit = if status.is_success() {
         INVITE_RELAY_RESPONSE_MAX_BYTES
     } else {
@@ -364,7 +365,11 @@ async fn post_s2s_json<T: Serialize>(
             body = %String::from_utf8_lossy(&resp_bytes),
             "invite-link S2S call returned non-success"
         );
-        return Err(GroupRelayError::from_response(status.as_u16(), &resp_bytes));
+        return Err(GroupRelayError::from_response_with_retry_after(
+            status.as_u16(),
+            retry_after_secs,
+            &resp_bytes,
+        ));
     }
     Ok(resp_bytes.to_vec())
 }

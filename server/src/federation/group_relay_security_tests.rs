@@ -258,6 +258,7 @@ fn application_request(
             .unwrap(),
         signed_request,
         signed_request_bytes: None,
+        delegation_token: None,
     }
 }
 

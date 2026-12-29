@@ -99,6 +99,57 @@ pub(crate) async fn authorize_channel_send_if_channel(
     actor_device_id: uuid::Uuid,
     delegation_token: Option<String>,
 ) -> Result<crate::chat_protocol::channel_auth::ChannelAuthDecision, ChatFailure> {
+    authorize_channel_send_inner(
+        pool,
+        runtime,
+        endpoint,
+        conversation_id,
+        actor_did,
+        actor_device_id,
+        None,
+        delegation_token,
+    )
+    .await
+}
+
+/// Authorize a channel transition against an explicit target [`ChannelWorkspaceBinding`]
+/// (e.g. `setWorkspaceBinding` re-binding an already-bound channel to a new private Space
+/// within the same `groupDid` without being deadlocked by a poisoned old Space).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn authorize_channel_send_with_binding(
+    pool: &DbPool,
+    runtime: &ChatRuntime,
+    endpoint: ChatEndpoint,
+    conversation_id: uuid::Uuid,
+    actor_did: &str,
+    actor_device_id: uuid::Uuid,
+    explicit_binding: crate::chat_protocol::channel_auth::ChannelWorkspaceBinding,
+    delegation_token: Option<String>,
+) -> Result<crate::chat_protocol::channel_auth::ChannelAuthDecision, ChatFailure> {
+    authorize_channel_send_inner(
+        pool,
+        runtime,
+        endpoint,
+        conversation_id,
+        actor_did,
+        actor_device_id,
+        Some(explicit_binding),
+        delegation_token,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn authorize_channel_send_inner(
+    pool: &DbPool,
+    runtime: &ChatRuntime,
+    endpoint: ChatEndpoint,
+    conversation_id: uuid::Uuid,
+    actor_did: &str,
+    actor_device_id: uuid::Uuid,
+    explicit_binding: Option<crate::chat_protocol::channel_auth::ChannelWorkspaceBinding>,
+    delegation_token: Option<String>,
+) -> Result<crate::chat_protocol::channel_auth::ChannelAuthDecision, ChatFailure> {
     let row: Option<(String, bool)> = sqlx::query_as(
         "SELECT c.kind, \
                 EXISTS( \
@@ -124,13 +175,17 @@ pub(crate) async fn authorize_channel_send_if_channel(
     if kind != "channel" {
         return Ok(crate::chat_protocol::channel_auth::ChannelAuthDecision { stale_allow: false });
     }
-    let workspace_binding =
-        crate::chat_protocol::repository::workspace_binding::load_channel_workspace_binding(
-            pool,
-            conversation_id,
-        )
-        .await
-        .map_err(|_| ChatFailure::storage(endpoint))?;
+    let workspace_binding = match explicit_binding {
+        Some(binding) => Some(binding),
+        None => {
+            crate::chat_protocol::repository::workspace_binding::load_channel_workspace_binding(
+                pool,
+                conversation_id,
+            )
+            .await
+            .map_err(|_| ChatFailure::storage(endpoint))?
+        }
+    };
     let ctx = crate::chat_protocol::channel_auth::ChannelSendContext {
         conversation_id,
         actor_did: actor_did.to_owned(),
@@ -502,7 +557,7 @@ pub(crate) async fn try_relay_remote_lifecycle(
             )
             | (
                 ChatEndpoint::SubmitTransition,
-                K::LeafRecoveryFulfillment | K::BatchMembershipFulfillment
+                K::LeafRecoveryFulfillment | K::BatchMembershipFulfillment | K::SetWorkspaceBinding
             )
     );
     if !relayable {
@@ -512,6 +567,10 @@ pub(crate) async fn try_relay_remote_lifecycle(
         .operation_id()
         .map_err(|_| ChatFailure::invariant(endpoint))?;
     let signed_request = signed_request_bytes(body, endpoint)?;
+    let delegation_token = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .as_ref()
+        .and_then(|v| crate::chat_protocol::channel_auth::extract_delegation_token(Some(v)));
     if let Some(response) = crate::federation::group_relay::replay_remote_lifecycle_operation(
         pool,
         endpoint.nsid(),
@@ -601,6 +660,7 @@ pub(crate) async fn try_relay_remote_lifecycle(
             conversation_id,
             target_ds,
             signed_request,
+            delegation_token,
         )
         .await
         .map_err(|error| error.into_failure(endpoint))?;
@@ -618,6 +678,7 @@ pub(crate) async fn try_relay_remote_lifecycle(
         operation_id,
         conversation_id,
         signed_request,
+        delegation_token,
     )
     .await
     .map_err(|error| error.into_failure(endpoint))?;

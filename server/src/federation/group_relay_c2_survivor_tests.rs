@@ -589,6 +589,7 @@ async fn c2_relayed_lifecycle_binds_exact_bytes_and_actor_device_before_admissio
                 actor_device_id: device,
                 signed_request,
                 signed_request_bytes: bytes,
+                delegation_token: None,
             }
         };
     let encoded = Some(STANDARD.encode(&bytes));

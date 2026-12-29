@@ -154,18 +154,6 @@ async fn execute_admitted_inner(
     };
     let conversation_id = admission.conversation_id().ok();
     if !completed_preflight {
-        if let Some(cid) = conversation_id {
-            let _ = context::authorize_channel_send_if_channel(
-                pool,
-                runtime,
-                ENDPOINT,
-                cid,
-                &actor,
-                admission.device_id(),
-                delegation_token,
-            )
-            .await?;
-        }
         if admission.mutation_kind() == SignedMutationKind::SetWorkspaceBinding {
             let binding = admission
                 .workspace_binding()
@@ -181,13 +169,87 @@ async fn execute_admitted_inner(
                         ChatProtocolErrorCode::InvalidRequest,
                     ))
                 })?;
-            runtime
-                .channel_authorizer()
-                .verify_workspace_binding(&binding)
+            if let Some(cid) = conversation_id {
+                // Fast read-only pre-tx eligibility check (invariant O3):
+                // Do not trigger outbound DID/PLC or `authorizeSpaceSync` probes unless
+                // `conversation_id` is an active `channel`, `actor` is an active `admin`,
+                // and any existing `group_did` matches `binding.group_did`. Ineligible
+                // requests skip all outbound probes and fall through to the locked
+                // transaction so it returns the exact canonical error (`AdminRequired`,
+                // `NotMember`, `DirectParticipantMutationForbidden`, `InvalidRequest`, etc.).
+                let eligibility: Option<(
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                )> = sqlx::query_as(
+                    "SELECT c.kind, c.lifecycle, p.status, p.role, b.group_did \
+                       FROM chat.conversations c \
+                       LEFT JOIN chat.participants p \
+                         ON p.conversation_id = c.conversation_id \
+                        AND p.user_did = $2 \
+                        AND p.current_membership \
+                       LEFT JOIN chat.channel_workspace_bindings b \
+                         ON b.conversation_id = c.conversation_id \
+                      WHERE c.conversation_id = $1",
+                )
+                .bind(cid)
+                .bind(&actor)
+                .fetch_optional(pool)
                 .await
-                .map_err(|err| {
-                    SubmitExecError::Failure(ChatFailure::channel_auth(ENDPOINT, err))
-                })?;
+                .map_err(|_| SubmitExecError::Failure(ChatFailure::storage(ENDPOINT)))?;
+                if let Some((kind, lifecycle, part_status, part_role, existing_group_did)) =
+                    eligibility
+                {
+                    let eligible_for_probe = kind == "channel"
+                        && lifecycle == "active"
+                        && part_status.as_deref() == Some("active")
+                        && part_role.as_deref() == Some("admin")
+                        && existing_group_did
+                            .as_deref()
+                            .is_none_or(|current| current == binding.group_did);
+                    if eligible_for_probe {
+                        // Probe ONLY the target Space (`publicRead: false`), skipping the
+                        // old Space so an active admin can rescue a channel whose old Space
+                        // was flipped to `publicRead: true` or deleted.
+                        runtime
+                            .channel_authorizer()
+                            .verify_workspace_binding(&binding)
+                            .await
+                            .map_err(|err| {
+                                SubmitExecError::Failure(ChatFailure::channel_auth(ENDPOINT, err))
+                            })?;
+                        // When moving an already-bound channel to a new Space under OD-1C,
+                        // authorize the admin against the TARGET binding (keeping initial
+                        // bind of a previously unbound channel compatible with #201).
+                        if existing_group_did.is_some() {
+                            let _ = context::authorize_channel_send_with_binding(
+                                pool,
+                                runtime,
+                                ENDPOINT,
+                                cid,
+                                &actor,
+                                admission.device_id(),
+                                binding,
+                                delegation_token,
+                            )
+                            .await?;
+                        }
+                    }
+                }
+            }
+        } else if let Some(cid) = conversation_id {
+            let _ = context::authorize_channel_send_if_channel(
+                pool,
+                runtime,
+                ENDPOINT,
+                cid,
+                &actor,
+                admission.device_id(),
+                delegation_token,
+            )
+            .await?;
         }
     }
     let prefetched = match (completed_preflight, conversation_id, admission.mutation_kind()) {
@@ -558,7 +620,6 @@ async fn try_relay_remote_group_submit_transition(
         SignedMutationKind::CommitTransition
             | SignedMutationKind::PolicyTransition
             | SignedMutationKind::MetadataTransition
-            | SignedMutationKind::SetWorkspaceBinding
             | SignedMutationKind::LeaveCommitFulfillment
     ) {
         return Ok(None);

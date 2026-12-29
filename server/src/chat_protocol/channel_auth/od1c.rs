@@ -570,6 +570,72 @@ fn classify_4xx_error_body(body: &[u8]) -> AuthorizeSpaceSyncResponse {
     }
 }
 
+fn validate_authorize_space_sync_ok_body(bytes: &[u8]) -> bool {
+    struct NonEmptyStringField;
+
+    impl<'de> serde::de::Deserialize<'de> for NonEmptyStringField {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::de::Deserializer<'de>,
+        {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = NonEmptyStringField;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a non-empty credential string")
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    if v.trim().is_empty() {
+                        Err(E::custom("empty credential"))
+                    } else {
+                        Ok(NonEmptyStringField)
+                    }
+                }
+            }
+            deserializer.deserialize_str(Visitor)
+        }
+    }
+
+    struct OkResponseCheck;
+
+    impl<'de> serde::de::Deserialize<'de> for OkResponseCheck {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::de::Deserializer<'de>,
+        {
+            struct MapVisitor;
+            impl<'de> serde::de::Visitor<'de> for MapVisitor {
+                type Value = OkResponseCheck;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object with a non-empty credential string")
+                }
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut saw_credential = false;
+                    while let Some(key) = map.next_key::<&str>()? {
+                        if key == "credential" {
+                            let _ = map.next_value::<NonEmptyStringField>()?;
+                            saw_credential = true;
+                        } else {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                    if saw_credential {
+                        Ok(OkResponseCheck)
+                    } else {
+                        Err(serde::de::Error::missing_field("credential"))
+                    }
+                }
+            }
+            deserializer.deserialize_map(MapVisitor)
+        }
+    }
+
+    serde_json::from_slice::<OkResponseCheck>(bytes).is_ok()
+}
+
 fn parse_retry_after_header(headers: &reqwest::header::HeaderMap) -> u64 {
     headers
         .get(reqwest::header::RETRY_AFTER)
@@ -700,15 +766,25 @@ impl Od1cSpaceSyncTransport for SsrfGuardedOd1cTransport {
         let status = resp.status();
         let deadline = tokio::time::Instant::now() + self.total_timeout;
         if status == StatusCode::OK {
-            // Immediately read into a Zeroizing buffer (bounded) and drop without
-            // parsing, storing, or logging the returned Space sync credential.
-            let _discarded = collect_bounded(
+            // Require a complete bounded response body, validate that it is a JSON object
+            // carrying a non-empty `"credential"` string without copying or logging the
+            // secret, and immediately zeroize/drop the raw response buffer.
+            let body = match collect_bounded(
                 resp,
                 ResponseBodyBudget::new(ORDINARY_DS_CONTROL_MAX_BYTES, deadline),
             )
             .await
-            .map(|b| Zeroizing::new(b.to_vec()));
-            return AuthorizeSpaceSyncResponse::Authorized;
+            {
+                Ok(b) => Zeroizing::new(b.to_vec()),
+                Err(_) => return AuthorizeSpaceSyncResponse::Unavailable,
+            };
+            let valid = validate_authorize_space_sync_ok_body(&body);
+            drop(body);
+            return if valid {
+                AuthorizeSpaceSyncResponse::Authorized
+            } else {
+                AuthorizeSpaceSyncResponse::Unavailable
+            };
         }
         if status == StatusCode::TOO_MANY_REQUESTS {
             let retry_after_secs = parse_retry_after_header(resp.headers());
@@ -749,6 +825,12 @@ struct OriginRateWindow {
 struct OriginCircuitBreaker {
     consecutive_failures: u32,
     open_until: Option<DateTime<Utc>>,
+    /// Short per-origin backoff set ONLY on genuine `Unavailable` (5xx / network
+    /// timeout / malformed 200 OK) — NEVER set on `429 RateLimited` or `4xx`.
+    /// Prevents active leaves inside Policy B 15-min grace from being falsely
+    /// throttled with local `429` by the 1/min per-caller cap before the circuit
+    /// breaker reaches its failure threshold.
+    unavailable_grace_until: Option<DateTime<Utc>>,
 }
 
 #[derive(Default)]
@@ -858,11 +940,28 @@ impl Od1cDelegationAuthorizer {
             .is_some_and(|until| now < until)
     }
 
+    fn is_origin_in_unavailable_grace(&self, origin: &str, now: DateTime<Utc>) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .circuit_breakers
+            .get(origin)
+            .and_then(|cb| cb.unavailable_grace_until)
+            .is_some_and(|until| now < until)
+    }
+
     fn record_origin_success(&self, origin: &str) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cb) = state.circuit_breakers.get_mut(origin) {
             cb.consecutive_failures = 0;
             cb.open_until = None;
+            cb.unavailable_grace_until = None;
+        }
+    }
+
+    fn clear_origin_unavailable_grace(&self, origin: &str) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cb) = state.circuit_breakers.get_mut(origin) {
+            cb.unavailable_grace_until = None;
         }
     }
 
@@ -870,6 +969,12 @@ impl Od1cDelegationAuthorizer {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let cb = state.circuit_breakers.entry(origin.to_owned()).or_default();
         cb.consecutive_failures = cb.consecutive_failures.saturating_add(1);
+        let grace_secs = self
+            .config
+            .per_caller_window_secs
+            .max(self.config.circuit_breaker_open_secs)
+            .max(1) as i64;
+        cb.unavailable_grace_until = Some(now + ChronoDuration::seconds(grace_secs));
         if cb.consecutive_failures >= self.config.circuit_breaker_failure_threshold.max(1) {
             cb.open_until =
                 Some(now + ChronoDuration::seconds(self.config.circuit_breaker_open_secs as i64));
@@ -1125,6 +1230,7 @@ impl Od1cDelegationAuthorizer {
                 Ok(())
             }
             AuthorizeSpaceSyncResponse::RateLimited { retry_after_secs } => {
+                self.clear_origin_unavailable_grace(origin);
                 Err(ChannelAuthError::RateLimited { retry_after_secs })
             }
             AuthorizeSpaceSyncResponse::Unavailable => {
@@ -1244,6 +1350,7 @@ impl ChannelMembershipAuthorizer for Od1cDelegationAuthorizer {
                 Err(ChannelAuthError::AccessDenied)
             }
             AuthorizeSpaceSyncResponse::RateLimited { retry_after_secs } => {
+                self.clear_origin_unavailable_grace(&origin);
                 Err(ChannelAuthError::RateLimited { retry_after_secs })
             }
             AuthorizeSpaceSyncResponse::Unavailable => {
@@ -1355,6 +1462,14 @@ impl ChannelMembershipAuthorizer for Od1cDelegationAuthorizer {
             return Err(ChannelAuthError::Unavailable);
         }
 
+        // If this origin just returned genuine `Unavailable` (5xx / timeout — NEVER 429)
+        // within the per-caller cooldown window, honor Policy B 15-min stale-allow for
+        // eligible active leaves BEFORE checking the local 1/min per-caller cap so
+        // consecutive sends are not falsely throttled with 429 before the breaker trips.
+        if eligible_for_stale_grace && self.is_origin_in_unavailable_grace(&origin, now) {
+            return Ok(ChannelAuthDecision { stale_allow: true });
+        }
+
         let token = ctx
             .delegation_token
             .as_deref()
@@ -1407,6 +1522,7 @@ impl ChannelMembershipAuthorizer for Od1cDelegationAuthorizer {
             }
             AuthorizeSpaceSyncResponse::RateLimited { retry_after_secs } => {
                 // 429 NEVER trips the circuit breaker and NEVER grants Policy B stale-allow!
+                self.clear_origin_unavailable_grace(&origin);
                 Err(ChannelAuthError::RateLimited { retry_after_secs })
             }
             AuthorizeSpaceSyncResponse::Unavailable => {
@@ -2105,5 +2221,132 @@ mod tests {
             parse_local_origin_overrides("https://groups.catbird.blue=http://10.0.0.5:2612")
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn warm_public_read_cache_consecutive_503_sends_both_get_stale_allow_while_429_fails_closed(
+    ) {
+        // Part A: genuine 503/Unavailable with warm publicRead cache -> two consecutive
+        // active-leaf sends 5s apart BOTH receive Policy B `stale_allow: true` (never false 429!).
+        let base = Utc::now();
+        let clock = Arc::new(ManualOd1cClock::new(base));
+        let transport = Arc::new(MockTransport::new());
+        let auth = Od1cDelegationAuthorizer::with_dependencies(
+            Od1cConfig::default(),
+            Arc::clone(&clock) as Arc<dyn Od1cClock>,
+            Arc::clone(&transport) as Arc<dyn Od1cSpaceSyncTransport>,
+        );
+
+        // t=0: Alice warms positive cache (4-6m fresh, 15m stale grace).
+        let tok_a1 = valid_jwt(ALICE_DID, clock.now(), "jti-warm-a1");
+        assert_eq!(
+            auth.authorize_send(&send_ctx(ALICE_DID, true, Some(tok_a1)))
+                .await,
+            Ok(ChannelAuthDecision { stale_allow: false })
+        );
+        // t=305: Bob refreshes the 5-min publicRead probe cache (now valid until t=605!).
+        clock.advance_secs(305);
+        let tok_b1 = valid_jwt(BOB_DID, clock.now(), "jti-warm-b1");
+        assert_eq!(
+            auth.authorize_send(&send_ctx(BOB_DID, true, Some(tok_b1)))
+                .await,
+            Ok(ChannelAuthDecision { stale_allow: false })
+        );
+
+        // t=365: Alice's positive cache expired, publicRead cache is STILL WARM, host returns 503.
+        clock.advance_secs(60);
+        *transport.redeem_response.lock().unwrap() = AuthorizeSpaceSyncResponse::Unavailable;
+
+        let tok_a2 = valid_jwt(ALICE_DID, clock.now(), "jti-warm-a2");
+        assert_eq!(
+            auth.authorize_send(&send_ctx(ALICE_DID, true, Some(tok_a2)))
+                .await,
+            Ok(ChannelAuthDecision { stale_allow: true }),
+            "1st send during 503 outage must grant Policy B stale-allow"
+        );
+        // 5s later (still inside Alice's 1/min per-caller window, breaker still at 1/3):
+        // MUST STILL grant Policy B stale-allow, NOT false 429!
+        clock.advance_secs(5);
+        let tok_a3 = valid_jwt(ALICE_DID, clock.now(), "jti-warm-a3");
+        assert_eq!(
+            auth.authorize_send(&send_ctx(ALICE_DID, true, Some(tok_a3)))
+                .await,
+            Ok(ChannelAuthDecision { stale_allow: true }),
+            "2nd send 5s later during 503 outage with warm publicRead cache must NOT return false 429"
+        );
+
+        // Part B: 429 RateLimited with warm publicRead cache -> BOTH sends fail closed with 429!
+        let clock_429 = Arc::new(ManualOd1cClock::new(base));
+        let transport_429 = Arc::new(MockTransport::new());
+        let auth_429 = Od1cDelegationAuthorizer::with_dependencies(
+            Od1cConfig::default(),
+            Arc::clone(&clock_429) as Arc<dyn Od1cClock>,
+            Arc::clone(&transport_429) as Arc<dyn Od1cSpaceSyncTransport>,
+        );
+        let t1 = valid_jwt(ALICE_DID, clock_429.now(), "jti-429-a1");
+        assert_eq!(
+            auth_429
+                .authorize_send(&send_ctx(ALICE_DID, true, Some(t1)))
+                .await,
+            Ok(ChannelAuthDecision { stale_allow: false })
+        );
+        clock_429.advance_secs(305);
+        let tb = valid_jwt(BOB_DID, clock_429.now(), "jti-429-b1");
+        assert_eq!(
+            auth_429
+                .authorize_send(&send_ctx(BOB_DID, true, Some(tb)))
+                .await,
+            Ok(ChannelAuthDecision { stale_allow: false })
+        );
+        clock_429.advance_secs(60);
+        *transport_429.redeem_response.lock().unwrap() = AuthorizeSpaceSyncResponse::RateLimited {
+            retry_after_secs: 19,
+        };
+
+        let t2 = valid_jwt(ALICE_DID, clock_429.now(), "jti-429-a2");
+        assert_eq!(
+            auth_429
+                .authorize_send(&send_ctx(ALICE_DID, true, Some(t2)))
+                .await,
+            Err(ChannelAuthError::RateLimited {
+                retry_after_secs: 19
+            }),
+            "1st send on 429 must fail closed honoring Retry-After"
+        );
+        clock_429.advance_secs(5);
+        let t3 = valid_jwt(ALICE_DID, clock_429.now(), "jti-429-a3");
+        assert!(
+            matches!(
+                auth_429
+                    .authorize_send(&send_ctx(ALICE_DID, true, Some(t3)))
+                    .await,
+                Err(ChannelAuthError::RateLimited { .. })
+            ),
+            "2nd send 5s later on 429 must STILL fail closed with 429, never stale-allow"
+        );
+    }
+
+    #[test]
+    fn ok_200_body_validator_rejects_html_empty_and_missing_credential() {
+        assert!(validate_authorize_space_sync_ok_body(
+            br#"{"credential":"eyJhbGciOiJFUzI1NiJ9.payload.sig"}"#
+        ));
+        assert!(validate_authorize_space_sync_ok_body(
+            br#"{"expiresAt":"2026-12-29T00:00:00Z","credential":"abc"}"#
+        ));
+        assert!(!validate_authorize_space_sync_ok_body(b""));
+        assert!(!validate_authorize_space_sync_ok_body(
+            b"<html>502 Bad Gateway</html>"
+        ));
+        assert!(!validate_authorize_space_sync_ok_body(b"{}"));
+        assert!(!validate_authorize_space_sync_ok_body(
+            br#"{"credential":""}"#
+        ));
+        assert!(!validate_authorize_space_sync_ok_body(
+            br#"{"credential":"   "}"#
+        ));
+        assert!(!validate_authorize_space_sync_ok_body(
+            br#"{"credential":123}"#
+        ));
     }
 }

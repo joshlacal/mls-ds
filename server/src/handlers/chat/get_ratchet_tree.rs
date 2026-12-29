@@ -78,6 +78,13 @@ async fn get_ratchet_tree(
             Err(GroupRelayError::Rejected(code)) => {
                 return Err(ChatFailure::protocol(ENDPOINT, code));
             }
+            Err(GroupRelayError::RateLimited { retry_after_secs }) => {
+                return Err(ChatFailure::rate_limited(
+                    ENDPOINT,
+                    std::num::NonZeroU64::new(retry_after_secs.max(1))
+                        .unwrap_or(std::num::NonZeroU64::MIN),
+                ));
+            }
             Err(GroupRelayError::Internal(_)) => return Err(ChatFailure::storage(ENDPOINT)),
             Err(GroupRelayError::Unavailable(_)) => {
                 return Err(ChatFailure::protocol(

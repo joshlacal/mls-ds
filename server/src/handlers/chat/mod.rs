@@ -62,6 +62,8 @@ pub use subscribe_events::{parse_query as parse_subscribe_events_query, Subscrib
 pub(crate) use accept_conversation::execute_admitted as execute_federated_group_acceptance;
 #[cfg(test)]
 pub(crate) use acknowledge_entries::execute_for_principal as acknowledge_entries_for_principal;
+pub(crate) use context::authorize_channel_join_if_channel as authorize_relayed_channel_join;
+pub(crate) use context::authorize_channel_send_if_channel as authorize_relayed_channel_send;
 pub(crate) use conversation_state::execute_federated_read as execute_federated_conversation_state_read;
 pub(crate) use get_channel_archive_token::execute_federated_read as execute_federated_channel_archive_token_read;
 pub(crate) use get_conversation_roster::execute_federated_read as execute_federated_conversation_roster_read;
@@ -91,6 +93,7 @@ pub(crate) fn federated_completed_response(
         .unwrap_or_else(IntoResponse::into_response)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_federated_lifecycle(
     pool: &DbPool,
     runtime: &ChatRuntime,
@@ -98,6 +101,7 @@ pub(crate) async fn execute_federated_lifecycle(
     admission: crate::chat_protocol::repository::auth::SignedOperationAdmission,
     body: &[u8],
     relay_home: Option<&str>,
+    channel_join_preauthorized: bool,
 ) -> Response {
     let result = match endpoint {
         ChatEndpoint::RequestLeave
@@ -109,7 +113,16 @@ pub(crate) async fn execute_federated_lifecycle(
             reset::execute_admitted(pool, runtime, endpoint, admission, body, relay_home).await
         }
         ChatEndpoint::RequestLeafRecovery | ChatEndpoint::CancelLeafRecovery => {
-            recovery::execute_admitted(pool, runtime, endpoint, admission, body, relay_home).await
+            recovery::execute_admitted(
+                pool,
+                runtime,
+                endpoint,
+                admission,
+                body,
+                relay_home,
+                channel_join_preauthorized,
+            )
+            .await
         }
         ChatEndpoint::SubmitTransition => {
             submit_transition::execute_admitted(pool, runtime, admission, body, relay_home).await

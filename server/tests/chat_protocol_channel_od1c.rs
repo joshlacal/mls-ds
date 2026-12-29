@@ -68,6 +68,8 @@ use catbird_server::{
 use common::{fresh_db::fresh_fully_migrated_db, http_acceptance as http};
 
 const DEFAULT_DS_DID: &str = "did:web:chat.catbird.blue";
+const FED_SEQ_DS_DID: &str = "did:web:seq-od1c.catbird.blue";
+const FED_S2S_HMAC_SECRET: &str = "w4-od1c-federated-s2s-test-key!!";
 const TEST_GROUP_DID: &str = "did:web:team.groups.catbird.blue";
 const TEST_OTHER_GROUP_DID: &str = "did:web:other.groups.catbird.blue";
 const DEFAULT_SPACE_URI: &str =
@@ -80,6 +82,7 @@ static SERVICE_DID_INIT: std::sync::Once = std::sync::Once::new();
 fn ensure_test_env() {
     SERVICE_DID_INIT.call_once(|| {
         std::env::set_var("SERVICE_DID", DEFAULT_DS_DID);
+        std::env::set_var("FEDERATION_GROUP_RELAY_HMAC_SECRET", FED_S2S_HMAC_SECRET);
         let _ = tracing_subscriber::fmt()
             .with_env_filter("error")
             .with_test_writer()
@@ -104,6 +107,8 @@ enum MockHostOverride {
     Unreachable503,
     RateLimited429(u64),
     TokenRejected400,
+    Ok200MalformedHtml,
+    Ok200EmptyJson,
 }
 
 #[derive(Default)]
@@ -235,6 +240,17 @@ async fn mock_authorize_space_sync(
             Json(json!({ "error": "ServiceUnavailable" })),
         )
             .into_response();
+    }
+    if matches!(host_override, Some(MockHostOverride::Ok200MalformedHtml)) {
+        return (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "text/html")],
+            "<html><body>upstream gateway ok-page</body></html>",
+        )
+            .into_response();
+    }
+    if matches!(host_override, Some(MockHostOverride::Ok200EmptyJson)) {
+        return (StatusCode::OK, Json(json!({}))).into_response();
     }
 
     // Unauthenticated `publicRead` probe path (no `delegationToken`).
@@ -1683,9 +1699,49 @@ async fn test_od1c_set_workspace_binding_and_create_conversation_initial_binding
     );
     assert_eq!(wrong_grp_resp["error"], "InvalidRequest");
 
-    // 7. Admin moving `channelSpaceUri` & `channelRkey` within the SAME `groupDid` succeeds!
-    let (st, move_resp, _) =
-        submit_set_workspace_binding(&pool, &router, &admin, cid, moved_binding, None).await;
+    // 7. Admin moving `channelSpaceUri` & `channelRkey` within the SAME `groupDid`:
+    //    - Omitting a delegation token for the cold target Space -> `ChannelAuthorizationRequired`.
+    //    - Passing a token scoped to the OLD Space -> `DelegationTokenRejected`.
+    //    - Passing a valid delegation token scoped to the TARGET `OFFICERS_SPACE_URI` -> `200 OK`!
+    let (st, no_tok_move_resp, _) =
+        submit_set_workspace_binding(&pool, &router, &admin, cid, moved_binding.clone(), None)
+            .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "move without target token={no_tok_move_resp}"
+    );
+    assert_eq!(no_tok_move_resp["error"], "ChannelAuthorizationRequired");
+
+    let old_space_tok =
+        mint_delegation_jwt(&admin, TEST_GROUP_DID, DEFAULT_SPACE_URI, clock.now(), 60);
+    let (st, wrong_space_move_resp, _) = submit_set_workspace_binding(
+        &pool,
+        &router,
+        &admin,
+        cid,
+        moved_binding.clone(),
+        Some(&old_space_tok),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "move with old-space token={wrong_space_move_resp}"
+    );
+    assert_eq!(wrong_space_move_resp["error"], "DelegationTokenRejected");
+
+    let admin_officers_tok =
+        mint_delegation_jwt(&admin, TEST_GROUP_DID, OFFICERS_SPACE_URI, clock.now(), 60);
+    let (st, move_resp, _) = submit_set_workspace_binding(
+        &pool,
+        &router,
+        &admin,
+        cid,
+        moved_binding,
+        Some(&admin_officers_tok),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "move within same groupDid={move_resp}");
     let (st, moved_state) = send_signed_get(
         &router,
@@ -2695,4 +2751,1225 @@ async fn test_od1c_approval_required_knock_without_invite_link_id() {
         "OD-1A must reject linkless redemption: {od1a_resp}"
     );
     assert_eq!(od1a_resp["error"], "InvalidRequest");
+}
+
+// ============================================================================
+// Test 7 (Finding #2): Non-admin `setWorkspaceBinding` probe amplification &
+// rescue of a channel whose old Space flipped `publicRead: true`
+// ============================================================================
+
+#[tokio::test]
+async fn test_od1c_set_workspace_binding_blocks_non_admin_probe_amplification_and_rescues_public_read_space(
+) {
+    ensure_test_env();
+    let db = fresh_fully_migrated_db("chat_channel_w4_").await;
+    let pool = db.connect(8).await;
+    http::ensure_fence(&pool).await;
+
+    let mock_host = MockGroupHostHandle::start().await;
+    let clock = Arc::new(ManualOd1cClock::new(Utc::now()));
+    let authorizer = build_od1c_authorizer(&mock_host, Arc::clone(&clock));
+    let router = http::router_for_authenticated_acceptance_with(pool.clone(), |rt| {
+        rt.with_sim_allow_all_relationships()
+            .unwrap()
+            .with_channel_authorizer(authorizer.clone())
+    })
+    .await;
+
+    let admin = Identity::enroll(&pool).await;
+    let moderator = Identity::enroll(&pool).await;
+    let member = Identity::enroll(&pool).await;
+    let outsider = Identity::enroll(&pool).await;
+
+    // 1. Create channel bound to `DEFAULT_SPACE_URI`, add `moderator` & `member`,
+    //    and create an ordinary `group` conversation.
+    let (cid, admin_prov, admin_signer, mut admin_group) =
+        create_bound_channel(&router, &admin, DEFAULT_SPACE_URI, "3l7xrescue01").await;
+    let (st, grp_resp, group_cid, _, _, _) =
+        try_create_live_conversation(&router, "group", &admin, None).await;
+    assert_eq!(st, StatusCode::OK, "create group={grp_resp}");
+
+    let mod_prov = openmls_libcrux_crypto::Provider::new().unwrap();
+    let mod_signer = moderator.mls_signer(&mod_prov);
+    let mod_kp = moderator.mint_key_package(&mod_prov, &mod_signer, Utc::now(), 24);
+    let mod_tok = mint_delegation_jwt(
+        &moderator,
+        TEST_GROUP_DID,
+        DEFAULT_SPACE_URI,
+        clock.now(),
+        60,
+    );
+    let (st, mod_join_resp, mod_rr) =
+        redeem_linkless_od1c(&router, &moderator, cid, &mod_kp, Some(&mod_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "mod join={mod_join_resp}");
+    let admin_tok = mint_delegation_jwt(&admin, TEST_GROUP_DID, DEFAULT_SPACE_URI, clock.now(), 60);
+    let _mod_group = fulfill_join_add(
+        &pool,
+        &router,
+        &admin,
+        &admin_prov,
+        &admin_signer,
+        &mut admin_group,
+        &moderator,
+        &mod_prov,
+        &mod_kp,
+        cid,
+        mod_rr,
+        Some(&admin_tok),
+    )
+    .await;
+    let (st, prom_resp) = submit_policy_transition(
+        &pool,
+        &router,
+        &admin,
+        cid,
+        json!([{
+            "$type": "blue.catbird.chat.defs#changeParticipantRole",
+            "userDid": moderator.device.did,
+            "role": "moderator",
+        }]),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "promote mod={prom_resp}");
+
+    let mem_prov = openmls_libcrux_crypto::Provider::new().unwrap();
+    let mem_signer = member.mls_signer(&mem_prov);
+    let mem_kp = member.mint_key_package(&mem_prov, &mem_signer, Utc::now(), 24);
+    let mem_tok = mint_delegation_jwt(&member, TEST_GROUP_DID, DEFAULT_SPACE_URI, clock.now(), 60);
+    let (st, mem_join_resp, mem_rr) =
+        redeem_linkless_od1c(&router, &member, cid, &mem_kp, Some(&mem_tok), None).await;
+    assert_eq!(st, StatusCode::OK, "member join={mem_join_resp}");
+    let _mem_group = fulfill_join_add(
+        &pool,
+        &router,
+        &admin,
+        &admin_prov,
+        &admin_signer,
+        &mut admin_group,
+        &member,
+        &mem_prov,
+        &mem_kp,
+        cid,
+        mem_rr,
+        None,
+    )
+    .await;
+
+    // 2. Mark `OFFICERS_SPACE_URI` as `publicRead: true` and clear recorded outbound calls.
+    //    Member, moderator, outsider, non-channel `group`, and cross-groupDid mutations
+    //    MUST make ZERO outbound probes and return their exact canonical errors!
+    mock_host.set_public_read(OFFICERS_SPACE_URI, true);
+    mock_host.clear_calls();
+
+    let public_target_binding = json!({
+        "groupDid": TEST_GROUP_DID,
+        "channelSpaceUri": OFFICERS_SPACE_URI,
+        "channelRkey": "3l7xpubprobe01",
+    });
+
+    let (st, mem_resp, _) = submit_set_workspace_binding(
+        &pool,
+        &router,
+        &member,
+        cid,
+        public_target_binding.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "member={mem_resp}");
+    assert_eq!(mem_resp["error"], "AdminRequired");
+    assert_eq!(
+        mock_host.calls().len(),
+        0,
+        "member SetWorkspaceBinding MUST trigger 0 outbound probes"
+    );
+
+    let (st, mod_resp, _) = submit_set_workspace_binding(
+        &pool,
+        &router,
+        &moderator,
+        cid,
+        public_target_binding.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "moderator={mod_resp}");
+    assert_eq!(mod_resp["error"], "AdminRequired");
+    assert_eq!(
+        mock_host.calls().len(),
+        0,
+        "moderator SetWorkspaceBinding MUST trigger 0 outbound probes"
+    );
+
+    let (st, out_resp, _) = submit_set_workspace_binding(
+        &pool,
+        &router,
+        &outsider,
+        cid,
+        public_target_binding.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "outsider={out_resp}");
+    assert_eq!(
+        mock_host.calls().len(),
+        0,
+        "outsider SetWorkspaceBinding MUST trigger 0 outbound probes"
+    );
+
+    let (st, grp_bind_resp, _) = submit_set_workspace_binding(
+        &pool,
+        &router,
+        &admin,
+        group_cid,
+        public_target_binding.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "group={grp_bind_resp}");
+    assert_eq!(grp_bind_resp["error"], "InvalidRequest");
+    assert_eq!(
+        mock_host.calls().len(),
+        0,
+        "non-channel group SetWorkspaceBinding MUST trigger 0 outbound probes"
+    );
+
+    let other_group_binding = json!({
+        "groupDid": TEST_OTHER_GROUP_DID,
+        "channelSpaceUri": format!("at:space/{TEST_OTHER_GROUP_DID}/blue.catbird.chat.channels/default"),
+        "channelRkey": "3l7xother01",
+    });
+    let (st, cross_grp_resp, _) =
+        submit_set_workspace_binding(&pool, &router, &admin, cid, other_group_binding, None).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "cross group={cross_grp_resp}");
+    assert_eq!(cross_grp_resp["error"], "InvalidRequest");
+    assert_eq!(
+        mock_host.calls().len(),
+        0,
+        "immutable groupDid violation MUST trigger 0 outbound probes"
+    );
+
+    // 3. Rescue scenario: flip the channel's CURRENT Space (`DEFAULT_SPACE_URI`) to
+    //    `publicRead: true` (poisoned!), make `OFFICERS_SPACE_URI` private again, and
+    //    advance past the 5-min `publicRead` probe TTL.
+    mock_host.set_public_read(OFFICERS_SPACE_URI, false);
+    mock_host.set_public_read(DEFAULT_SPACE_URI, true);
+    clock.advance_secs(305);
+
+    // Confirm normal `sendMessage` on the poisoned Space fails closed with `ChannelAccessDenied`.
+    let poisoned_tok =
+        mint_delegation_jwt(&admin, TEST_GROUP_DID, DEFAULT_SPACE_URI, clock.now(), 60);
+    let (st, _, poisoned_send_resp) = send_channel_message(
+        &pool,
+        &router,
+        &admin,
+        &admin_prov,
+        &admin_signer,
+        &mut admin_group,
+        cid,
+        1,
+        b"blocked while old space is publicRead",
+        Some(&poisoned_tok),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "poisoned send={poisoned_send_resp}"
+    );
+    assert_eq!(poisoned_send_resp["error"], "ChannelAccessDenied");
+
+    // Admin rescues the channel by moving it to private `OFFICERS_SPACE_URI` within the
+    // SAME `groupDid` using a delegation token for `OFFICERS_SPACE_URI`!
+    let rescue_binding = json!({
+        "groupDid": TEST_GROUP_DID,
+        "channelSpaceUri": OFFICERS_SPACE_URI,
+        "channelRkey": "3l7xrescued01",
+    });
+    let rescue_tok =
+        mint_delegation_jwt(&admin, TEST_GROUP_DID, OFFICERS_SPACE_URI, clock.now(), 60);
+    let (st, rescue_resp, _) = submit_set_workspace_binding(
+        &pool,
+        &router,
+        &admin,
+        cid,
+        rescue_binding,
+        Some(&rescue_tok),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "admin must be able to rescue channel from poisoned publicRead Space: {rescue_resp}"
+    );
+
+    let (st, rescued_state) = send_signed_get(
+        &router,
+        &admin,
+        "blue.catbird.chat.getConversationState",
+        &format!(
+            "actorDeviceId={}&conversationId={}",
+            admin.device.device_id, cid
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        rescued_state["state"]["workspaceBinding"]["channelSpaceUri"],
+        OFFICERS_SPACE_URI
+    );
+
+    // Channel immediately resumes sending under the rescued private Space!
+    let (st, _, ok_send_resp) = send_channel_message(
+        &pool,
+        &router,
+        &admin,
+        &admin_prov,
+        &admin_signer,
+        &mut admin_group,
+        cid,
+        2,
+        b"channel rescued to private space",
+        None, // admin positive cache for OFFICERS_SPACE_URI was warmed by rescue
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "rescued channel send={ok_send_resp}");
+}
+
+// ============================================================================
+// Test 8 (Finding #4): Malformed / empty `200 OK` from `group-host` fails closed
+// ============================================================================
+
+#[tokio::test]
+async fn test_od1c_200_ok_malformed_body_fails_closed_as_unavailable() {
+    ensure_test_env();
+    let db = fresh_fully_migrated_db("chat_channel_w4_").await;
+    let pool = db.connect(8).await;
+    http::ensure_fence(&pool).await;
+
+    let mock_host = MockGroupHostHandle::start().await;
+    let clock = Arc::new(ManualOd1cClock::new(Utc::now()));
+    let authorizer = build_od1c_authorizer(&mock_host, Arc::clone(&clock));
+    let router = http::router_for_authenticated_acceptance_with(pool.clone(), |rt| {
+        rt.with_sim_allow_all_relationships()
+            .unwrap()
+            .with_channel_authorizer(authorizer.clone())
+    })
+    .await;
+
+    let admin = Identity::enroll(&pool).await;
+    let joiner_a = Identity::enroll(&pool).await;
+    let joiner_b = Identity::enroll(&pool).await;
+
+    // 1. Unauthenticated `publicRead` probe receiving `200 OK` HTML page fails closed as `503`
+    //    (NOT misclassified as `Authorized`/`PublicReadSpaceForbidden` or silently accepted).
+    let (st, resp, cid, _, _, _) =
+        try_create_live_conversation(&router, "channel", &admin, None).await;
+    assert_eq!(st, StatusCode::OK, "create unbound={resp}");
+    let binding = json!({
+        "groupDid": TEST_GROUP_DID,
+        "channelSpaceUri": DEFAULT_SPACE_URI,
+        "channelRkey": "3l7xmalformed01",
+    });
+    mock_host.set_override(Some(MockHostOverride::Ok200MalformedHtml));
+    let (st, html_bind_resp, _) =
+        submit_set_workspace_binding(&pool, &router, &admin, cid, binding.clone(), None).await;
+    assert_eq!(
+        st,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "200 OK HTML on binding probe must fail closed as 503: {html_bind_resp}"
+    );
+
+    // Bind cleanly when host is healthy so `public_read_cache` is warm (`false`).
+    mock_host.set_override(None);
+    let (st, bind_resp, _) =
+        submit_set_workspace_binding(&pool, &router, &admin, cid, binding, None).await;
+    assert_eq!(st, StatusCode::OK, "healthy bind={bind_resp}");
+
+    // 2. Authenticated `joinAdd` receiving `200 OK` HTML fails closed as `503` (NEVER 200 OK!).
+    mock_host.set_override(Some(MockHostOverride::Ok200MalformedHtml));
+    let a_prov = openmls_libcrux_crypto::Provider::new().unwrap();
+    let a_signer = joiner_a.mls_signer(&a_prov);
+    let a_kp = joiner_a.mint_key_package(&a_prov, &a_signer, Utc::now(), 24);
+    let a_tok = mint_delegation_jwt(
+        &joiner_a,
+        TEST_GROUP_DID,
+        DEFAULT_SPACE_URI,
+        clock.now(),
+        60,
+    );
+    let (st, a_resp, _) =
+        redeem_linkless_od1c(&router, &joiner_a, cid, &a_kp, Some(&a_tok), None).await;
+    assert_eq!(
+        st,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "200 OK HTML on authenticated redeem must fail closed as 503: {a_resp}"
+    );
+
+    // 3. Authenticated `joinAdd` receiving `200 OK` `{}` (missing `credential`) fails closed as `503`!
+    mock_host.set_override(Some(MockHostOverride::Ok200EmptyJson));
+    let b_prov = openmls_libcrux_crypto::Provider::new().unwrap();
+    let b_signer = joiner_b.mls_signer(&b_prov);
+    let b_kp = joiner_b.mint_key_package(&b_prov, &b_signer, Utc::now(), 24);
+    let b_tok = mint_delegation_jwt(
+        &joiner_b,
+        TEST_GROUP_DID,
+        DEFAULT_SPACE_URI,
+        clock.now(),
+        60,
+    );
+    let (st, b_resp, _) =
+        redeem_linkless_od1c(&router, &joiner_b, cid, &b_kp, Some(&b_tok), None).await;
+    assert_eq!(
+        st,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "200 OK empty JSON on authenticated redeem must fail closed as 503: {b_resp}"
+    );
+}
+
+// ============================================================================
+// Test 9 (Finding #1): 2-DS Federated D1 S2S OD-1C Enforcement
+// (`sendMessage` reject/pass/stale-allow/429/ejection + `requestLeafRecovery`
+//  + `SetWorkspaceBinding`)
+// ============================================================================
+
+#[tokio::test]
+async fn test_od1c_federated_d1_enforces_send_stale_allow_recovery_and_set_workspace_binding() {
+    use catbird_server::federation::{
+        group_relay::{compute_s2s_mac_for_test, group_relay_router, GroupRelayState},
+        receipt::I13ReceiptSigner,
+        resolver::{
+            build_resolver_http_client, DsEndpoint, DsResolver, ValidatedRemoteDestination,
+        },
+    };
+
+    ensure_test_env();
+    catbird_server::federation::open_federation_for_test();
+
+    let db_seq = fresh_fully_migrated_db("chat_channel_w4_").await;
+    let pool_seq = db_seq.connect(8).await;
+    http::ensure_fence(&pool_seq).await;
+
+    let db_home = fresh_fully_migrated_db("chat_channel_w4_").await;
+    let pool_home = db_home.connect(8).await;
+    http::ensure_fence(&pool_home).await;
+
+    let mock_host = MockGroupHostHandle::start().await;
+    let clock = Arc::new(ManualOd1cClock::new(Utc::now()));
+    let authorizer = build_od1c_authorizer(&mock_host, Arc::clone(&clock));
+
+    let i13_key = p256::ecdsa::SigningKey::from_bytes((&[0x5Au8; 32]).into()).unwrap();
+    let i13_signer = Arc::new(I13ReceiptSigner::from_signing_key_for_test(
+        FED_SEQ_DS_DID.to_owned(),
+        i13_key,
+    ));
+
+    // Setup router on `ds_seq` to bootstrap the channel and fulfill joins
+    // (uses default `SERVICE_DID` for local admin calls; S2S listener below
+    // binds the `FED_SEQ_DS_DID` I13 receipt signer).
+    let seq_setup_router = http::router_for_authenticated_acceptance_with(pool_seq.clone(), {
+        let authorizer = authorizer.clone();
+        move |rt| {
+            rt.with_sim_allow_all_relationships()
+                .unwrap()
+                .with_channel_authorizer(authorizer)
+        }
+    })
+    .await;
+
+    let local_admin = Identity::enroll(&pool_seq).await;
+    // Enroll remote members ONLY on `ds_home` — they will join the channel on `ds_seq`
+    // organically through D1 S2S `relayInviteLinkMutation` so `ds_seq` stages their devices
+    // and records `chat.participants.ds_did = DEFAULT_DS_DID` without any DB mutation!
+    let remote_admin = Identity::enroll(&pool_home).await;
+    let remote_member = Identity::enroll(&pool_home).await;
+
+    for (pool, peer) in [(&pool_seq, DEFAULT_DS_DID), (&pool_home, FED_SEQ_DS_DID)] {
+        sqlx::query(
+            "INSERT INTO federation_peers(ds_did, status, trust_score, max_requests_per_minute) \
+             VALUES($1, 'allow', 100, 1000) ON CONFLICT(ds_did) DO UPDATE SET status = 'allow'",
+        )
+        .bind(peer)
+        .execute(pool)
+        .await
+        .expect("allow peer");
+    }
+
+    // Bootstrap channel bound to `DEFAULT_SPACE_URI` on `ds_seq`.
+    let (cid, local_prov, local_signer, mut local_group) = create_bound_channel(
+        &seq_setup_router,
+        &local_admin,
+        DEFAULT_SPACE_URI,
+        "3l7xfed01",
+    )
+    .await;
+
+    // Bind loopback TCP listeners for BOTH `ds_home` S2S (`fetchKeyPackage`) and `ds_seq` S2S
+    // (`relayGroupMutation` + `relayInviteLinkMutation`).
+    let home_s2s_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let home_s2s_addr = home_s2s_listener.local_addr().unwrap();
+    let seq_s2s_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let seq_s2s_addr = seq_s2s_listener.local_addr().unwrap();
+
+    let rm_did_owned = remote_member.device.did.clone();
+    let ra_did_owned = remote_admin.device.did.clone();
+    let rm_pubkey = remote_member.ed25519.verifying_key().to_bytes().to_vec();
+    let ra_pubkey = remote_admin.ed25519.verifying_key().to_bytes().to_vec();
+
+    let make_user_hook = {
+        let rm_did = rm_did_owned.clone();
+        let ra_did = ra_did_owned.clone();
+        move || {
+            let rm_did = rm_did.clone();
+            let ra_did = ra_did.clone();
+            Arc::new(move |did: &str| {
+                if did == rm_did || did == ra_did {
+                    Some(Ok(DsEndpoint {
+                        did: DEFAULT_DS_DID.to_owned(),
+                        endpoint: format!("http://{home_s2s_addr}"),
+                        supported_cipher_suites: None,
+                        federation_capabilities: None,
+                    }))
+                } else {
+                    None
+                }
+            })
+        }
+    };
+    let make_keys_hook = {
+        let rm_did = rm_did_owned.clone();
+        let ra_did = ra_did_owned.clone();
+        let rm_pk = rm_pubkey.clone();
+        let ra_pk = ra_pubkey.clone();
+        move || {
+            let rm_did = rm_did.clone();
+            let ra_did = ra_did.clone();
+            let rm_pk = rm_pk.clone();
+            let ra_pk = ra_pk.clone();
+            Arc::new(move |did: &str| {
+                if did == rm_did {
+                    Some(Ok(vec![rm_pk.clone()]))
+                } else if did == ra_did {
+                    Some(Ok(vec![ra_pk.clone()]))
+                } else {
+                    None
+                }
+            })
+        }
+    };
+
+    let home_dest = ValidatedRemoteDestination {
+        url: format!("http://{home_s2s_addr}").parse().unwrap(),
+        host: "127.0.0.1".to_owned(),
+        addrs: vec![home_s2s_addr],
+    };
+    let seq_dest = ValidatedRemoteDestination {
+        url: format!("http://{seq_s2s_addr}").parse().unwrap(),
+        host: "127.0.0.1".to_owned(),
+        addrs: vec![seq_s2s_addr],
+    };
+
+    let seq_resolver = Arc::new(
+        DsResolver::new(
+            pool_seq.clone(),
+            build_resolver_http_client(),
+            FED_SEQ_DS_DID.to_owned(),
+            format!("http://{seq_s2s_addr}"),
+            None,
+            300,
+        )
+        .with_destination_resolver_hook(Arc::new(move |target| {
+            if target != DEFAULT_DS_DID {
+                return None;
+            }
+            let d = home_dest.clone();
+            Some(Box::pin(async move { Ok(d) }))
+        }))
+        .with_user_did_resolver_hook(make_user_hook())
+        .with_authorized_device_keys_hook(make_keys_hook()),
+    );
+    let home_resolver = Arc::new(
+        DsResolver::new(
+            pool_home.clone(),
+            build_resolver_http_client(),
+            DEFAULT_DS_DID.to_owned(),
+            format!("http://{home_s2s_addr}"),
+            None,
+            300,
+        )
+        .with_destination_resolver_hook(Arc::new(move |target| {
+            if target != FED_SEQ_DS_DID {
+                return None;
+            }
+            let d = seq_dest.clone();
+            Some(Box::pin(async move { Ok(d) }))
+        }))
+        .with_user_did_resolver_hook(make_user_hook())
+        .with_authorized_device_keys_hook(make_keys_hook()),
+    );
+
+    let (_, seq_runtime) =
+        http::router_and_runtime_for_authenticated_acceptance_with(pool_seq.clone(), {
+            let authorizer = authorizer.clone();
+            let i13_signer = Arc::clone(&i13_signer);
+            let seq_resolver = Arc::clone(&seq_resolver);
+            move |rt| {
+                rt.with_sim_allow_all_relationships()
+                    .unwrap()
+                    .with_channel_authorizer(authorizer)
+                    .with_i13_receipt_signer((*i13_signer).clone())
+                    .with_resolver(seq_resolver)
+            }
+        })
+        .await;
+    let (home_chat_router, home_runtime) =
+        http::router_and_runtime_for_authenticated_acceptance_with(pool_home.clone(), {
+            let home_resolver = Arc::clone(&home_resolver);
+            move |rt| {
+                rt.with_sim_allow_all_relationships()
+                    .unwrap()
+                    .with_resolver(home_resolver)
+            }
+        })
+        .await;
+
+    let seq_s2s_state = GroupRelayState::for_test(
+        pool_seq.clone(),
+        FED_SEQ_DS_DID.to_owned(),
+        FED_S2S_HMAC_SECRET.as_bytes(),
+        Some(Arc::clone(&i13_signer)),
+    )
+    .with_chat_runtime(seq_runtime);
+    let seq_s2s_task = tokio::spawn(async move {
+        let _ = axum::serve(seq_s2s_listener, group_relay_router(seq_s2s_state)).await;
+    });
+
+    let home_s2s_state = GroupRelayState::for_test(
+        pool_home.clone(),
+        DEFAULT_DS_DID.to_owned(),
+        FED_S2S_HMAC_SECRET.as_bytes(),
+        None,
+    )
+    .with_chat_runtime(home_runtime);
+    let home_s2s_task = tokio::spawn(async move {
+        let _ = axum::serve(home_s2s_listener, group_relay_router(home_s2s_state)).await;
+    });
+
+    // Helper: relay a remote member's linkless OD-1C `redeemInviteLink` over real S2S
+    // (`blue.catbird.mlsDS.relayInviteLinkMutation`) from `ds_home` -> `ds_seq`.
+    let s2s_http = reqwest::Client::new();
+    let s2s_relay_join = |ident: &Identity, kp: &MintedKeyPackage, tok: &str| {
+        let s2s_http = s2s_http.clone();
+        let rr_id = Uuid::new_v4();
+        let transition_id = Uuid::new_v4();
+        let body = json!({
+            "$type": "blue.catbird.chat.defs#inviteLinkRedemptionBody",
+            "signatureDomain": "CATBIRD-CHAT-INVITE-LINK-REDEEM\u{0000}",
+            "conversationId": cid.hyphenated().to_string(),
+            "sequencerDid": FED_SEQ_DS_DID,
+            "transitionId": transition_id.hyphenated().to_string(),
+            "idempotencyKey": transition_id.hyphenated().to_string(),
+            "actorDid": ident.device.did,
+            "actorDeviceId": ident.device.device_id.hyphenated().to_string(),
+            "keyId": ident.key_id,
+            "authGeneration": ident.auth_generation,
+            "recoveryRequestId": rr_id.hyphenated().to_string(),
+            "keyPackageRef": STANDARD.encode(kp.kp_ref),
+            "signedAt": ts_ms(Utc::now()),
+        });
+        let signed = sign_mutation_json_for_test(&body, &ident.ed25519).unwrap();
+        let signed_bytes = serde_json::to_vec(&signed).unwrap();
+        let relay_payload = json!({
+            "endpoint": "blue.catbird.chat.redeemInviteLink",
+            "actorDid": ident.device.did,
+            "actorDeviceId": ident.device.device_id.hyphenated().to_string(),
+            "signedRequest": signed,
+            "signedRequestBytes": STANDARD.encode(&signed_bytes),
+            "keyPackage": kp.artifact_json(),
+            "actorSigningPublicKey": STANDARD.encode(ident.ed25519.verifying_key().to_bytes()),
+            "delegationToken": tok,
+        });
+        let raw = serde_json::to_vec(&relay_payload).unwrap();
+        let mac = compute_s2s_mac_for_test(
+            FED_S2S_HMAC_SECRET.as_bytes(),
+            DEFAULT_DS_DID,
+            FED_SEQ_DS_DID,
+            "blue.catbird.mlsDS.relayInviteLinkMutation",
+            &raw,
+        );
+        async move {
+            let resp = s2s_http
+                .post(format!(
+                    "http://{seq_s2s_addr}/xrpc/blue.catbird.mlsDS.relayInviteLinkMutation"
+                ))
+                .header("content-type", "application/json")
+                .header("x-catbird-s2s-caller-did", DEFAULT_DS_DID)
+                .header("x-catbird-s2s-target-did", FED_SEQ_DS_DID)
+                .header("x-catbird-s2s-mac", mac)
+                .body(raw)
+                .send()
+                .await
+                .expect("s2s relayInviteLinkMutation");
+            let status = resp.status();
+            let val: Value = resp.json().await.expect("json");
+            (status, val, rr_id)
+        }
+    };
+
+    // Join `remote_admin` (promoted to `"admin"`) and `remote_member` via real D1 S2S join!
+    let ra_prov = openmls_libcrux_crypto::Provider::new().unwrap();
+    let ra_signer = remote_admin.mls_signer(&ra_prov);
+    let ra_kp = remote_admin.mint_key_package(&ra_prov, &ra_signer, Utc::now(), 24);
+    let ra_tok = mint_delegation_jwt(
+        &remote_admin,
+        TEST_GROUP_DID,
+        DEFAULT_SPACE_URI,
+        clock.now(),
+        60,
+    );
+    let (st, ra_join_resp, ra_rr) = s2s_relay_join(&remote_admin, &ra_kp, &ra_tok).await;
+    assert_eq!(st, StatusCode::OK, "remote_admin s2s join={ra_join_resp}");
+    let la_tok = mint_delegation_jwt(
+        &local_admin,
+        TEST_GROUP_DID,
+        DEFAULT_SPACE_URI,
+        clock.now(),
+        60,
+    );
+    let _ra_group = fulfill_join_add(
+        &pool_seq,
+        &seq_setup_router,
+        &local_admin,
+        &local_prov,
+        &local_signer,
+        &mut local_group,
+        &remote_admin,
+        &ra_prov,
+        &ra_kp,
+        cid,
+        ra_rr,
+        Some(&la_tok),
+    )
+    .await;
+    let (st, prom_resp) = submit_policy_transition(
+        &pool_seq,
+        &seq_setup_router,
+        &local_admin,
+        cid,
+        json!([{
+            "$type": "blue.catbird.chat.defs#changeParticipantRole",
+            "userDid": remote_admin.device.did,
+            "role": "admin",
+        }]),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "promote remote_admin={prom_resp}");
+
+    let rm_prov = openmls_libcrux_crypto::Provider::new().unwrap();
+    let rm_signer = remote_member.mls_signer(&rm_prov);
+    let rm_kp = remote_member.mint_key_package(&rm_prov, &rm_signer, Utc::now(), 24);
+    let rm_tok = mint_delegation_jwt(
+        &remote_member,
+        TEST_GROUP_DID,
+        DEFAULT_SPACE_URI,
+        clock.now(),
+        60,
+    );
+    let (st, rm_join_resp, rm_rr) = s2s_relay_join(&remote_member, &rm_kp, &rm_tok).await;
+    assert_eq!(st, StatusCode::OK, "remote_member s2s join={rm_join_resp}");
+    let mut rm_group = fulfill_join_add(
+        &pool_seq,
+        &seq_setup_router,
+        &local_admin,
+        &local_prov,
+        &local_signer,
+        &mut local_group,
+        &remote_member,
+        &rm_prov,
+        &rm_kp,
+        cid,
+        rm_rr,
+        None,
+    )
+    .await;
+
+    // Mirror remote channel graph (`conversations` + `generations` + `generation_states` +
+    // `transitions` + `entries` + `participants` + `member_devices` + `metadata_snapshots` +
+    // `key_package_reservations` + `leaf_recovery_requests`) and active `remote_group_memberships`
+    // on `ds_home`, plus a fresh `usage_scope = 'recovery'` KeyPackage on `ds_home` for
+    // `remote_member` so `ds_seq` can pull it via real `POST /xrpc/blue.catbird.mlsDS.fetchKeyPackage`
+    // during `requestLeafRecovery`.
+    let convo_json: Value = sqlx::query_scalar(
+        "SELECT to_jsonb(c) || jsonb_build_object('is_remote', TRUE, 'sequencer_ds', $2::text) \
+           FROM chat.conversations c WHERE c.conversation_id = $1",
+    )
+    .bind(cid)
+    .bind(FED_SEQ_DS_DID)
+    .fetch_one(&pool_seq)
+    .await
+    .expect("export seq conversation");
+    let mut mirror_tx = pool_home.begin().await.expect("mirror tx");
+    sqlx::query("SET CONSTRAINTS ALL DEFERRED")
+        .execute(&mut *mirror_tx)
+        .await
+        .expect("defer constraints");
+    for table in ["principals", "devices", "device_keys", "key_packages"] {
+        let rows: Value = sqlx::query_scalar(&format!(
+            "SELECT COALESCE(jsonb_agg(to_jsonb(r)), '[]'::jsonb) FROM chat.{table} r"
+        ))
+        .fetch_one(&pool_seq)
+        .await
+        .expect("export seq identity table");
+        sqlx::query(&format!(
+            "INSERT INTO chat.{table} \
+             SELECT * FROM jsonb_populate_recordset(NULL::chat.{table}, $1) \
+             ON CONFLICT DO NOTHING"
+        ))
+        .bind(&rows)
+        .execute(&mut *mirror_tx)
+        .await
+        .expect("mirror identity table on home");
+    }
+    sqlx::query(
+        "INSERT INTO chat.conversations \
+         SELECT * FROM jsonb_populate_record(NULL::chat.conversations, $1)",
+    )
+    .bind(&convo_json)
+    .execute(&mut *mirror_tx)
+    .await
+    .expect("mirror conversations on home");
+    for table in [
+        "generations",
+        "generation_states",
+        "metadata_snapshots",
+        "transitions",
+        "entries",
+        "channel_workspace_bindings",
+        "participants",
+        "member_devices",
+        "application_intervals",
+        "key_package_reservations",
+        "leaf_recovery_requests",
+    ] {
+        let rows: Value = sqlx::query_scalar(&format!(
+            "SELECT COALESCE(jsonb_agg(to_jsonb(r)), '[]'::jsonb) \
+               FROM chat.{table} r WHERE r.conversation_id = $1"
+        ))
+        .bind(cid)
+        .fetch_one(&pool_seq)
+        .await
+        .expect("export seq conversation table");
+        sqlx::query(&format!(
+            "INSERT INTO chat.{table} \
+             SELECT * FROM jsonb_populate_recordset(NULL::chat.{table}, $1)"
+        ))
+        .bind(&rows)
+        .execute(&mut *mirror_tx)
+        .await
+        .expect("mirror conversation table on home");
+    }
+    for table in ["welcome_bundles", "welcome_deliveries"] {
+        let rows: Value = sqlx::query_scalar(&format!(
+            "SELECT COALESCE(jsonb_agg(to_jsonb(r)), '[]'::jsonb) FROM chat.{table} r"
+        ))
+        .fetch_one(&pool_seq)
+        .await
+        .expect("export seq welcome table");
+        sqlx::query(&format!(
+            "INSERT INTO chat.{table} \
+             SELECT * FROM jsonb_populate_recordset(NULL::chat.{table}, $1)"
+        ))
+        .bind(&rows)
+        .execute(&mut *mirror_tx)
+        .await
+        .expect("mirror welcome table on home");
+    }
+    mirror_tx.commit().await.expect("commit mirror tx");
+
+    let home_now_raw: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool_home)
+        .await
+        .expect("home now");
+    let home_now = DateTime::from_timestamp_millis(home_now_raw.timestamp_millis()).unwrap();
+    for user_did in [&remote_admin.device.did, &remote_member.device.did] {
+        sqlx::query(
+            "INSERT INTO chat.remote_group_memberships \
+                (conversation_id, user_did, sequencer_did, status, evidence_seq, evidence_entry_id, updated_at) \
+             VALUES ($1, $2, $3, 'active', 1, $4, $5)",
+        )
+        .bind(cid)
+        .bind(user_did)
+        .bind(FED_SEQ_DS_DID)
+        .bind(Uuid::new_v4())
+        .bind(home_now)
+        .execute(&pool_home)
+        .await
+        .expect("mirror remote membership");
+    }
+
+    let rm_recovery_kp = remote_member.mint_key_package(&rm_prov, &rm_signer, Utc::now(), 48);
+    let rm_validated_kp = validate_key_package(
+        &rm_recovery_kp.wrapper,
+        KeyPackageValidationPolicy {
+            expected_basic_credential: &remote_member.credential_bytes(),
+            expected_signature_key: remote_member.ed25519.verifying_key().as_bytes(),
+            now_unix_seconds: Utc::now().timestamp() as u64,
+            max_bytes: MAX_KEY_PACKAGE_WIRE_BYTES,
+        },
+    )
+    .expect("validate recovery kp");
+    sqlx::query(
+        "INSERT INTO chat.key_packages \
+            (key_package_ref, wrapper_bytes, wrapper_sha256, init_key, \
+             owner_did, owner_device_id, owner_key_id, owner_auth_generation, \
+             not_before, not_after, status, created_at, usage_scope) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'available', $11, 'recovery')",
+    )
+    .bind(rm_recovery_kp.kp_ref.as_slice())
+    .bind(&rm_recovery_kp.wrapper)
+    .bind(rm_recovery_kp.sha256.as_slice())
+    .bind(rm_validated_kp.init_key())
+    .bind(&remote_member.device.did)
+    .bind(remote_member.device.device_id)
+    .bind(&remote_member.key_id)
+    .bind(remote_member.auth_generation)
+    .bind(home_now - Duration::minutes(5))
+    .bind(home_now + Duration::hours(48))
+    .bind(home_now - Duration::seconds(5))
+    .execute(&pool_home)
+    .await
+    .expect("seed recovery key package on home");
+
+    // Advance past initial join cache AND 15-min grace so remote_member is 100% cold.
+    clock.advance_secs(950);
+
+    // 1. Remote-homed `sendMessage` WITHOUT `delegationToken` MUST fail closed (NOT bypass OD-1C)!
+    let (st, _, no_tok_resp) = send_channel_message(
+        &pool_seq,
+        &home_chat_router,
+        &remote_member,
+        &rm_prov,
+        &rm_signer,
+        &mut rm_group,
+        cid,
+        1,
+        b"federated send without delegation token must fail",
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "federated send without token={no_tok_resp}"
+    );
+    assert_eq!(no_tok_resp["error"], "ChannelAuthorizationRequired");
+
+    // 2. Remote-homed `sendMessage` WITH valid `delegationToken` succeeds & carries sequencer I13 receipt!
+    let rm_tok_1 = mint_delegation_jwt(
+        &remote_member,
+        TEST_GROUP_DID,
+        DEFAULT_SPACE_URI,
+        clock.now(),
+        60,
+    );
+    let (st, headers1, ok_resp) = send_channel_message(
+        &pool_seq,
+        &home_chat_router,
+        &remote_member,
+        &rm_prov,
+        &rm_signer,
+        &mut rm_group,
+        cid,
+        2,
+        b"federated send with valid delegation token",
+        Some(&rm_tok_1),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "federated authorized send={ok_resp}");
+    assert_eq!(
+        ok_resp["entry"]["sequencerReceipt"]["sequencerDid"],
+        FED_SEQ_DS_DID
+    );
+    assert!(ok_resp.get("workspaceHostStaleAllow").is_none());
+    assert!(headers1.get(WORKSPACE_HOST_STALE_ALLOW_HEADER).is_none());
+
+    // 3. Policy B 15-min outage grace over 2-DS S2S: `workspaceHostStaleAllow: true` AND
+    //    `X-Catbird-Workspace-Host-Stale-Allow: true` header MUST propagate back through `ds_home`!
+    clock.advance_secs(365);
+    mock_host.set_override(Some(MockHostOverride::Unreachable503));
+    let rm_tok_2 = mint_delegation_jwt(
+        &remote_member,
+        TEST_GROUP_DID,
+        DEFAULT_SPACE_URI,
+        clock.now(),
+        60,
+    );
+    let (st, headers2, stale_resp) = send_channel_message(
+        &pool_seq,
+        &home_chat_router,
+        &remote_member,
+        &rm_prov,
+        &rm_signer,
+        &mut rm_group,
+        cid,
+        3,
+        b"federated send during 503 outage grace",
+        Some(&rm_tok_2),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "federated stale-allow={stale_resp}");
+    assert_eq!(
+        stale_resp["workspaceHostStaleAllow"],
+        json!(true),
+        "relayed Policy B response must set workspaceHostStaleAllow=true: {stale_resp}"
+    );
+    assert_eq!(
+        headers2
+            .get(WORKSPACE_HOST_STALE_ALLOW_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("true"),
+        "relayed Policy B response must include X-Catbird-Workspace-Host-Stale-Allow: true"
+    );
+
+    // 4. `429 RateLimitExceeded` over 2-DS S2S MUST fail closed with `429 RateLimited` + `Retry-After`
+    //    and NEVER grant stale-allow!
+    clock.advance_secs(65);
+    mock_host.set_override(Some(MockHostOverride::RateLimited429(17)));
+    let rm_tok_3 = mint_delegation_jwt(
+        &remote_member,
+        TEST_GROUP_DID,
+        DEFAULT_SPACE_URI,
+        clock.now(),
+        60,
+    );
+    let (st, headers3, rl_resp) = send_channel_message(
+        &pool_seq,
+        &home_chat_router,
+        &remote_member,
+        &rm_prov,
+        &rm_signer,
+        &mut rm_group,
+        cid,
+        4,
+        b"federated send during 429 must fail closed",
+        Some(&rm_tok_3),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::TOO_MANY_REQUESTS,
+        "federated 429 must fail closed: {rl_resp}"
+    );
+    assert_eq!(rl_resp["error"], "RateLimited");
+    assert_eq!(
+        headers3
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("17"),
+        "federated 429 must preserve Retry-After: 17"
+    );
+    assert!(headers3.get(WORKSPACE_HOST_STALE_ALLOW_HEADER).is_none());
+
+    // 5. Ejected remote member over 2-DS S2S MUST be blocked with `ChannelAccessDenied`!
+    mock_host.set_override(None);
+    mock_host.set_ejected(&remote_member.device.did, true);
+    clock.advance_secs(65);
+    let rm_tok_4 = mint_delegation_jwt(
+        &remote_member,
+        TEST_GROUP_DID,
+        DEFAULT_SPACE_URI,
+        clock.now(),
+        60,
+    );
+    let (st, _, ej_resp) = send_channel_message(
+        &pool_seq,
+        &home_chat_router,
+        &remote_member,
+        &rm_prov,
+        &rm_signer,
+        &mut rm_group,
+        cid,
+        5,
+        b"ejected remote member send must fail",
+        Some(&rm_tok_4),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "ejected federated send={ej_resp}"
+    );
+    assert_eq!(ej_resp["error"], "ChannelAccessDenied");
+
+    // 6. Relayed `requestLeafRecovery` over 2-DS S2S:
+    //    - Rejected without `delegationToken` (`ChannelAuthorizationRequired`) BEFORE `fetchKeyPackage`.
+    //    - Succeeds (`200 OK`) WITH valid `delegationToken`, exporting the recovery KP from `ds_home`
+    //      to `ds_seq` and persisting the recovery request ONLY on `ds_seq`!
+    mock_host.set_ejected(&remote_member.device.did, false);
+    clock.advance_secs(305); // clear negative cache
+    let (_, prior_rec) = load_head_coord(&pool_seq, cid).await;
+    let rec_no_tok_id = Uuid::new_v4();
+    let rec_no_tok_body = json!({
+        "$type": "blue.catbird.chat.defs#leafRecoveryRequestBody",
+        "signatureDomain": "CATBIRD-CHAT-LEAF-RECOVERY-REQUEST\u{0000}",
+        "recoveryRequestId": rec_no_tok_id.hyphenated().to_string(),
+        "idempotencyKey": rec_no_tok_id.hyphenated().to_string(),
+        "actorDid": remote_member.device.did,
+        "actorDeviceId": remote_member.device.device_id.hyphenated().to_string(),
+        "keyId": remote_member.key_id,
+        "authGeneration": remote_member.auth_generation,
+        "prior": prior_rec,
+        "recoveryKind": "replace",
+        "signedAt": ts_ms(Utc::now()),
+    });
+    let signed_rec_no_tok =
+        sign_mutation_json_for_test(&rec_no_tok_body, &remote_member.ed25519).unwrap();
+    let (st, rec_no_tok_resp) = send_post_json(
+        &home_chat_router,
+        &remote_member.device,
+        "blue.catbird.chat.requestLeafRecovery",
+        serde_json::to_vec(&json!({ "signedRequest": signed_rec_no_tok })).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "federated recovery without token={rec_no_tok_resp}"
+    );
+    assert_eq!(rec_no_tok_resp["error"], "ChannelAuthorizationRequired");
+    let exports_after_denied: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM chat.group_key_package_exports")
+            .fetch_one(&pool_home)
+            .await
+            .unwrap();
+    assert_eq!(
+        exports_after_denied, 0,
+        "denied federated recovery must not leak a home key-package export lease"
+    );
+
+    let rec_ok_id = Uuid::new_v4();
+    let rec_ok_body = json!({
+        "$type": "blue.catbird.chat.defs#leafRecoveryRequestBody",
+        "signatureDomain": "CATBIRD-CHAT-LEAF-RECOVERY-REQUEST\u{0000}",
+        "recoveryRequestId": rec_ok_id.hyphenated().to_string(),
+        "idempotencyKey": rec_ok_id.hyphenated().to_string(),
+        "actorDid": remote_member.device.did,
+        "actorDeviceId": remote_member.device.device_id.hyphenated().to_string(),
+        "keyId": remote_member.key_id,
+        "authGeneration": remote_member.auth_generation,
+        "prior": prior_rec,
+        "recoveryKind": "replace",
+        "signedAt": ts_ms(Utc::now()),
+    });
+    let signed_rec_ok = sign_mutation_json_for_test(&rec_ok_body, &remote_member.ed25519).unwrap();
+    let rec_tok = mint_delegation_jwt(
+        &remote_member,
+        TEST_GROUP_DID,
+        DEFAULT_SPACE_URI,
+        clock.now(),
+        60,
+    );
+    let (st, rec_ok_resp) = send_post_json(
+        &home_chat_router,
+        &remote_member.device,
+        "blue.catbird.chat.requestLeafRecovery",
+        serde_json::to_vec(&json!({
+            "signedRequest": signed_rec_ok,
+            "delegationToken": { "jwt": rec_tok },
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "federated recovery with valid token={rec_ok_resp}"
+    );
+    let seq_rec_status: String = sqlx::query_scalar(
+        "SELECT status FROM chat.leaf_recovery_requests WHERE recovery_request_id = $1",
+    )
+    .bind(rec_ok_id)
+    .fetch_one(&pool_seq)
+    .await
+    .expect("seq recovery row");
+    assert_eq!(seq_rec_status, "open");
+    let home_rec_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat.leaf_recovery_requests WHERE recovery_request_id = $1",
+    )
+    .bind(rec_ok_id)
+    .fetch_one(&pool_home)
+    .await
+    .unwrap();
+    assert_eq!(home_rec_count, 0);
+
+    // 7. Relayed `SetWorkspaceBinding` over 2-DS S2S:
+    //    - Rejected when target Space is `publicRead: true` (`PublicReadSpaceForbidden`).
+    //    - Succeeds (`200 OK`) when target Space is private + valid target delegation token,
+    //      and persists updated binding on `ds_seq`!
+    mock_host.set_public_read(OFFICERS_SPACE_URI, true);
+    let fed_new_binding = json!({
+        "groupDid": TEST_GROUP_DID,
+        "channelSpaceUri": OFFICERS_SPACE_URI,
+        "channelRkey": "3l7xfedofficers",
+    });
+    let ra_officers_tok_1 = mint_delegation_jwt(
+        &remote_admin,
+        TEST_GROUP_DID,
+        OFFICERS_SPACE_URI,
+        clock.now(),
+        60,
+    );
+    let (st, pub_bind_resp, _) = submit_set_workspace_binding(
+        &pool_seq,
+        &home_chat_router,
+        &remote_admin,
+        cid,
+        fed_new_binding.clone(),
+        Some(&ra_officers_tok_1),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "federated SetWorkspaceBinding to publicRead Space={pub_bind_resp}"
+    );
+    assert_eq!(pub_bind_resp["error"], "PublicReadSpaceForbidden");
+
+    mock_host.set_public_read(OFFICERS_SPACE_URI, false);
+    let ra_officers_tok_2 = mint_delegation_jwt(
+        &remote_admin,
+        TEST_GROUP_DID,
+        OFFICERS_SPACE_URI,
+        clock.now(),
+        60,
+    );
+    let (st, ok_bind_resp, _) = submit_set_workspace_binding(
+        &pool_seq,
+        &home_chat_router,
+        &remote_admin,
+        cid,
+        fed_new_binding,
+        Some(&ra_officers_tok_2),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "federated SetWorkspaceBinding to private Space={ok_bind_resp}"
+    );
+    let (seq_space_uri, seq_rkey): (String, String) = sqlx::query_as(
+        "SELECT channel_space_uri, channel_rkey \
+           FROM chat.channel_workspace_bindings WHERE conversation_id = $1",
+    )
+    .bind(cid)
+    .fetch_one(&pool_seq)
+    .await
+    .expect("updated binding on seq");
+    assert_eq!(seq_space_uri, OFFICERS_SPACE_URI);
+    assert_eq!(seq_rkey, "3l7xfedofficers");
+
+    seq_s2s_task.abort();
+    home_s2s_task.abort();
 }

@@ -361,6 +361,7 @@ async fn d1_cross_server_group_relay_sequences_on_authority_and_fans_out_with_i1
             actor_device_id: fixture.sender_device_id,
             signed_request: fixture.signed_request.clone(),
             signed_request_bytes: None,
+            delegation_token: None,
         },
     )
     .await
@@ -819,6 +820,7 @@ async fn a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_hom
                 actor_device_id: fixture.sender_device_id,
                 signed_request: signed.clone(),
                 signed_request_bytes: None,
+                delegation_token: None,
             },
         ),
     )

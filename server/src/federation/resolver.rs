@@ -453,6 +453,10 @@ pub type DestinationResolverFn = Arc<
 pub type UserDidResolverFn =
     Arc<dyn Fn(&str) -> Option<Result<DsEndpoint, FederationError>> + Send + Sync>;
 
+#[cfg(any(test, feature = "test-support"))]
+pub type AuthorizedDeviceKeysResolverFn =
+    Arc<dyn Fn(&str) -> Option<Result<Vec<Vec<u8>>, FederationError>> + Send + Sync>;
+
 const DEFAULT_PINNED_CLIENT_CACHE_MAX_CAPACITY: u64 = 256;
 const DEFAULT_PINNED_CLIENT_CACHE_TTL_SECS: u64 = 60;
 const DEFAULT_DESTINATION_CACHE_MAX_CAPACITY: u64 = 512;
@@ -553,6 +557,8 @@ pub struct DsResolver {
     destination_resolver: Option<DestinationResolverFn>,
     #[cfg(any(test, feature = "test-support"))]
     user_did_resolver: Option<UserDidResolverFn>,
+    #[cfg(any(test, feature = "test-support"))]
+    authorized_device_keys_resolver: Option<AuthorizedDeviceKeysResolverFn>,
 }
 
 impl std::fmt::Debug for DsResolver {
@@ -602,6 +608,8 @@ impl DsResolver {
             destination_resolver: None,
             #[cfg(any(test, feature = "test-support"))]
             user_did_resolver: None,
+            #[cfg(any(test, feature = "test-support"))]
+            authorized_device_keys_resolver: None,
         }
     }
 
@@ -629,6 +637,15 @@ impl DsResolver {
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_user_did_resolver_hook(mut self, hook: UserDidResolverFn) -> Self {
         self.user_did_resolver = Some(hook);
+        self
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_authorized_device_keys_hook(
+        mut self,
+        hook: AuthorizedDeviceKeysResolverFn,
+    ) -> Self {
+        self.authorized_device_keys_resolver = Some(hook);
         self
     }
 
@@ -1608,6 +1625,12 @@ impl DsResolver {
         &self,
         did: &str,
     ) -> Result<Vec<Vec<u8>>, FederationError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(hook) = &self.authorized_device_keys_resolver {
+            if let Some(result) = hook(did) {
+                return result;
+            }
+        }
         let deadline = checked_outbound_deadline(did, outbound_timeout())?;
         let resolver = self.clone();
         let resolution = complete_authority_resolution_with_deadline(

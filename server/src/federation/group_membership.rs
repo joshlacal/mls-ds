@@ -163,6 +163,56 @@ async fn call_home_response_via(
         Some(resolver) => resolver.resolve_ds_destination(home).await?,
         None => resolver(pool).resolve_ds_destination(home).await?,
     };
+    #[cfg(any(test, feature = "test-support"))]
+    if super::configured_group_relay_hmac_secret().is_some()
+        && super::super::canonical_relay::configured_s2s_signing_key_pem().is_err()
+    {
+        let secret = super::configured_group_relay_hmac_secret().unwrap_or_default();
+        let body_bytes =
+            serde_json::to_vec(payload).map_err(|e| FederationError::InvalidEnvelope {
+                reason: e.to_string(),
+            })?;
+        let caller_did = route_resolver
+            .map(|r| r.self_did().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(crate::identity::service_did_base);
+        let url = format!(
+            "{}/xrpc/{nsid}",
+            destination.url.as_str().trim_end_matches('/')
+        );
+        let client = super::group_s2s_client(&destination).await?;
+        let req = client
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        let req = super::attach_group_s2s_auth(
+            req,
+            crate::identity::canonical_did(&caller_did),
+            crate::identity::canonical_did(home),
+            nsid,
+            secret.as_bytes(),
+            &body_bytes,
+        )?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        let resp = crate::sim_hooks::send_reqwest(req.body(body_bytes))
+            .await
+            .map_err(|error| FederationError::DsUnreachable {
+                endpoint: destination.host.clone(),
+                reason: error.to_string(),
+            })?;
+        let status = resp.status();
+        let limit = if status.is_success() {
+            SINGLE_MLS_ARTIFACT_BODY_LIMIT_BYTES
+        } else {
+            ERROR_RESPONSE_MAX_BYTES
+        };
+        let bytes = collect_bounded(resp, ResponseBodyBudget::new(limit, deadline))
+            .await
+            .map_err(|error| FederationError::DsUnreachable {
+                endpoint: destination.host.clone(),
+                reason: error.to_string(),
+            })?;
+        return Ok((status.as_u16(), bytes.to_vec()));
+    }
     let token = service_auth()
         .map_err(|reason| FederationError::ConfigError { reason })?
         .mint_token(home, nsid)?;
@@ -196,16 +246,33 @@ async fn devices_for_user(
     pool: &DbPool,
     user_did: &str,
 ) -> Result<Vec<GroupDevice>, FederationError> {
+    devices_for_user_via(pool, None, user_did).await
+}
+
+async fn devices_for_user_via(
+    pool: &DbPool,
+    route_resolver: Option<&super::super::resolver::DsResolver>,
+    user_did: &str,
+) -> Result<Vec<GroupDevice>, FederationError> {
     let refused = |reason: &str| FederationError::Forbidden(reason.to_owned());
     BareDid::parse(user_did).map_err(|e| refused(&e.to_string()))?;
-    let resolver = resolver(pool);
-    let home = resolver.resolve_authoritative_ds(user_did).await?;
-    if !crate::identity::dids_equivalent(&home.did, resolver.self_did()) {
+    let fallback_resolver;
+    let active_resolver = match route_resolver {
+        Some(r) => r,
+        None => {
+            fallback_resolver = resolver(pool);
+            &fallback_resolver
+        }
+    };
+    let home = active_resolver.resolve_authoritative_ds(user_did).await?;
+    if !crate::identity::dids_equivalent(&home.did, active_resolver.self_did()) {
         return Err(refused(
             "device directory request is not at the user's home",
         ));
     }
-    let keys = resolver.resolve_authorized_device_keys(user_did).await?;
+    let keys = active_resolver
+        .resolve_authorized_device_keys(user_did)
+        .await?;
     let rows: Vec<(Uuid, String, i64, Vec<u8>)> = sqlx::query_as(
         "SELECT d.device_id, k.key_id, d.auth_generation, k.signing_public_key \
            FROM chat.devices d JOIN chat.device_keys k USING (user_did, device_id) \
@@ -563,7 +630,12 @@ async fn fetch_package(
         Ok(request) => request,
         Err(e) => return s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", e.to_string()),
     };
-    match export_package(&state.pool, &caller, &request, received_at).await {
+    let route_resolver = state
+        .chat_runtime
+        .as_deref()
+        .and_then(|rt| rt.resolver())
+        .map(Arc::as_ref);
+    match export_package(&state.pool, route_resolver, &caller, &request, received_at).await {
         Ok(package) => Json(json!({ "package": package })).into_response(),
         Err(failure) => failure.into_response(),
     }
@@ -571,11 +643,12 @@ async fn fetch_package(
 
 async fn export_package(
     pool: &DbPool,
+    route_resolver: Option<&super::super::resolver::DsResolver>,
     caller: &str,
     request: &PackageRequest,
     received_at: DateTime<Utc>,
 ) -> Result<GroupPackage, RelayFailure> {
-    let device = devices_for_user(pool, &request.user_did)
+    let device = devices_for_user_via(pool, route_resolver, &request.user_did)
         .await
         .map_err(RelayFailure::federation)?
         .into_iter()
@@ -1111,6 +1184,7 @@ pub(crate) async fn try_relay_home_group_operation(
         actor_device_id: device,
         signed_request: signed.clone(),
         signed_request_bytes: None,
+        delegation_token: None,
     };
     let payload = serde_json::to_value(request).map_err(|e| internal(e.to_string()))?;
     let (status, bytes) = call_home_response(
@@ -2201,12 +2275,21 @@ pub(super) async fn stage_home_package(
     let payload = json!({ "conversationId": request.conversation_id, "userDid": request.actor_did,
             "deviceId": request.actor_device_id, "keyId": actor_key_id, "recoveryRequestId": recovery,
             "signedRequest": request.signed_request });
-    let (status, response) = call_home_response(&state.pool, caller, PACKAGE_NSID, &payload)
-        .await
-        .map_err(RelayFailure::federation)?;
+    let route_resolver = state
+        .chat_runtime
+        .as_deref()
+        .and_then(|rt| rt.resolver())
+        .map(Arc::as_ref);
+    let (status, response) =
+        call_home_response_via(&state.pool, route_resolver, caller, PACKAGE_NSID, &payload)
+            .await
+            .map_err(RelayFailure::federation)?;
     if !(200..300).contains(&status) {
         return Err(match GroupRelayError::from_response(status, &response) {
             GroupRelayError::Rejected(code) => RelayFailure::Protocol(code),
+            GroupRelayError::RateLimited { .. } => {
+                RelayFailure::Unavailable(format!("{PACKAGE_NSID}: HTTP 429 rate limited"))
+            }
             GroupRelayError::Unavailable(reason) => {
                 RelayFailure::Unavailable(format!("{PACKAGE_NSID}: {reason}"))
             }
@@ -2218,10 +2301,15 @@ pub(super) async fn stage_home_package(
     let exported: Value = serde_json::from_slice(&response).map_err(RelayFailure::denied)?;
     let package: GroupPackage =
         serde_json::from_value(exported["package"].clone()).map_err(RelayFailure::denied)?;
-    let authorized = resolver(&state.pool)
-        .resolve_authorized_device_keys(&request.actor_did)
-        .await
-        .map_err(RelayFailure::federation)?;
+    let authorized = match route_resolver {
+        Some(r) => r.resolve_authorized_device_keys(&request.actor_did).await,
+        None => {
+            resolver(&state.pool)
+                .resolve_authorized_device_keys(&request.actor_did)
+                .await
+        }
+    }
+    .map_err(RelayFailure::federation)?;
     if package.device.user_did != request.actor_did
         || package.device.device_id != request.actor_device_id
         || package.device.key_id != actor_key_id

@@ -167,6 +167,9 @@ async fn send(
         _ => None,
     };
 
+    let delegation_token =
+        crate::chat_protocol::channel_auth::extract_delegation_token(body_json.as_ref());
+
     let mut known_convo_routing: Option<(String, bool)> = None;
     if let Some(convo_id) = convo_id_from_body {
         let local_convo: Option<(String, bool, Option<String>)> = sqlx::query_as(
@@ -231,6 +234,7 @@ async fn send(
                                 actor_device_id: actor_device_uuid,
                                 signed_request: signed_req.clone(),
                                 signed_request_bytes: None,
+                                delegation_token: delegation_token.clone(),
                             },
                         )
                         .await
@@ -263,9 +267,17 @@ async fn send(
                         outcome["acknowledgedSeq"] = serde_json::json!(acked_seq);
                         outcome["prunedCount"] = serde_json::json!(pruned_count);
                     }
+                    let stale_allow = out.workspace_host_stale_allow == Some(true);
+                    if stale_allow {
+                        outcome["workspaceHostStaleAllow"] = serde_json::json!(true);
+                    }
                     let response_bytes = serde_json::to_vec(&outcome)
                         .map_err(|_| ChatFailure::invariant(ENDPOINT))?;
-                    return context::canonical_json_response(ENDPOINT, 200, response_bytes);
+                    let mut resp = context::canonical_json_response(ENDPOINT, 200, response_bytes)?;
+                    if stale_allow {
+                        attach_workspace_host_stale_allow_headers(&mut resp);
+                    }
+                    return Ok(resp);
                 }
             }
         }
@@ -489,8 +501,6 @@ async fn send(
         }
     }
 
-    let delegation_token =
-        crate::chat_protocol::channel_auth::extract_delegation_token(body_json.as_ref());
     let mut pending_admission = Some(admission);
 
     for attempt in 0..2 {
@@ -731,19 +741,7 @@ async fn send(
                         .map_err(|_| ChatFailure::invariant(ENDPOINT))?;
                     let mut resp = context::canonical_json_response(ENDPOINT, 200, out_bytes)?;
                     if channel_auth_decision.stale_allow {
-                        let headers = resp.headers_mut();
-                        headers.insert(
-                            axum::http::header::HeaderName::from_static(
-                                "x-catbird-workspace-host-stale-allow",
-                            ),
-                            axum::http::HeaderValue::from_static("true"),
-                        );
-                        headers.append(
-                            axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                            axum::http::HeaderValue::from_static(
-                                crate::chat_protocol::channel_auth::WORKSPACE_HOST_STALE_ALLOW_HEADER,
-                            ),
-                        );
+                        attach_workspace_host_stale_allow_headers(&mut resp);
                     }
                     return Ok(resp);
                 }
@@ -756,6 +754,20 @@ async fn send(
         ENDPOINT,
         ChatProtocolErrorCode::RelationshipPolicyUnavailable,
     ))
+}
+
+fn attach_workspace_host_stale_allow_headers(resp: &mut Response) {
+    let headers = resp.headers_mut();
+    headers.insert(
+        axum::http::header::HeaderName::from_static("x-catbird-workspace-host-stale-allow"),
+        axum::http::HeaderValue::from_static("true"),
+    );
+    headers.append(
+        axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        axum::http::HeaderValue::from_static(
+            crate::chat_protocol::channel_auth::WORKSPACE_HOST_STALE_ALLOW_HEADER,
+        ),
+    );
 }
 
 async fn deliver_message_entry_to_remote_peers(

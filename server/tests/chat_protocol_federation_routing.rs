@@ -2374,6 +2374,7 @@ async fn a_relayed_add_is_retryable_while_the_new_members_home_cannot_answer() {
                 actor_device_id: home.fixture.actor_device_id,
                 signed_request: home.fixture.signed_request_json.clone(),
                 signed_request_bytes: None,
+                delegation_token: None,
             },
         ),
     )
