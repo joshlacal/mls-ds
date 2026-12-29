@@ -239,9 +239,9 @@ impl SpaceWebhookDispatcher {
             self.max_concurrency
         };
 
-        let should_spawn = {
+        let (accepted, should_spawn) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.queue.len() >= self.queue_capacity {
+            let accepted = if guard.queue.len() >= self.queue_capacity {
                 self.dropped_jobs.fetch_add(1, Ordering::SeqCst);
                 metrics::counter!(
                     "space_host_webhook_jobs_dropped_total",
@@ -253,25 +253,32 @@ impl SpaceWebhookDispatcher {
                     queue_capacity = self.queue_capacity,
                     "SpaceHost webhook dispatcher queue full; shedding best-effort job"
                 );
-                return false;
-            }
-            guard.queue.push_back(QueuedWebhookJob {
-                job,
-                clock,
-                #[cfg(feature = "sim")]
-                sim_hooks,
-            });
-            metrics::counter!(
-                "space_host_webhook_jobs_enqueued_total",
-                "job_kind" => job_kind
-            )
-            .increment(1);
-            if guard.active_workers < max_workers {
-                guard.active_workers += 1;
-                true
-            } else {
                 false
+            } else {
+                guard.queue.push_back(QueuedWebhookJob {
+                    job,
+                    clock,
+                    #[cfg(feature = "sim")]
+                    sim_hooks,
+                });
+                metrics::counter!(
+                    "space_host_webhook_jobs_enqueued_total",
+                    "job_kind" => job_kind
+                )
+                .increment(1);
+                true
+            };
+
+            // Even when the triggering enqueue is shed at capacity, schedule an
+            // available worker if accepted work is still queued with insufficient
+            // active workers (e.g. after a worker was cancelled before first poll).
+            let desired_workers =
+                max_workers.min(guard.in_flight_jobs.saturating_add(guard.queue.len()));
+            let should_spawn = !guard.queue.is_empty() && guard.active_workers < desired_workers;
+            if should_spawn {
+                guard.active_workers += 1;
             }
+            (accepted, should_spawn)
         };
 
         if should_spawn {
@@ -326,7 +333,7 @@ impl SpaceWebhookDispatcher {
             );
         }
 
-        true
+        accepted
     }
 
     /// Deterministically wait until all queued and in-flight webhook jobs have
@@ -679,5 +686,78 @@ mod tests {
         assert_eq!(dispatcher.executed_jobs(), 2);
         assert_eq!(dispatcher.queued_len(), 0);
         assert_eq!(dispatcher.active_workers(), 0);
+    }
+
+    #[tokio::test]
+    async fn worker_cancellation_before_first_poll_resumes_full_queue_on_shed_enqueue() {
+        for capacity in [1usize, 2, 4, 128] {
+            let limits = SpaceHostLimits {
+                webhook_queue_capacity: capacity,
+                webhook_max_concurrency: 1,
+                ..SpaceHostLimits::default()
+            };
+            let spawner = Arc::new(crate::sim_hooks::QueuedTaskSpawner::new());
+            let runtime = make_test_runtime(limits, Some(spawner.clone()));
+            let dispatcher = Arc::clone(&runtime.webhook_dispatcher);
+
+            for i in 0..capacity {
+                assert!(
+                    runtime.enqueue_webhook_job(make_noop_job()),
+                    "job {i} must be accepted for capacity={capacity}"
+                );
+            }
+            assert_eq!(dispatcher.active_workers(), 1);
+            assert_eq!(dispatcher.queued_len(), capacity);
+            assert_eq!(spawner.pending_len(), 1);
+
+            // Drop the spawned worker before its first poll while the queue is full.
+            spawner.clear();
+            assert_eq!(spawner.pending_len(), 0);
+            assert_eq!(
+                dispatcher.active_workers(),
+                0,
+                "dropping an unpolled worker must release active_workers for capacity={capacity}"
+            );
+            assert_eq!(dispatcher.queued_len(), capacity);
+
+            // Triggering enqueue is shed because the queue is full, must not exceed
+            // capacity, and must schedule a replacement worker for the accepted work.
+            assert!(
+                !runtime.enqueue_webhook_job(make_noop_job()),
+                "triggering enqueue must be shed at full capacity={capacity}"
+            );
+            assert_eq!(dispatcher.queued_len(), capacity);
+            assert_eq!(runtime.webhook_dropped_jobs(), 1);
+            assert_eq!(
+                dispatcher.active_workers(),
+                1,
+                "shed enqueue must schedule a replacement worker for capacity={capacity}"
+            );
+            assert_eq!(spawner.pending_len(), 1);
+
+            // A second shed enqueue while the replacement is already pending must
+            // remain bounded without spawning an extra worker.
+            assert!(!runtime.enqueue_webhook_job(make_noop_job()));
+            assert_eq!(dispatcher.queued_len(), capacity);
+            assert_eq!(runtime.webhook_dropped_jobs(), 2);
+            assert_eq!(dispatcher.active_workers(), 1);
+            assert_eq!(spawner.pending_len(), 1);
+
+            // Run the replacement worker and confirm drain completes and all
+            // accepted jobs ran exactly once.
+            assert_eq!(spawner.drain_all().await, 1);
+            tokio::time::timeout(Duration::from_secs(2), runtime.drain_webhooks())
+                .await
+                .expect("drain_webhooks must finish after replacement worker drains full queue");
+
+            assert_eq!(
+                dispatcher.executed_jobs(),
+                capacity as u64,
+                "every accepted job must execute exactly once for capacity={capacity}"
+            );
+            assert_eq!(dispatcher.queued_len(), 0);
+            assert_eq!(dispatcher.active_workers(), 0);
+            assert_eq!(spawner.pending_len(), 0);
+        }
     }
 }
