@@ -102,7 +102,7 @@ services:
       additional_contexts:
         petrel: ../../Petrel/rust
         petrel-catbird: ../../PetrelCatbird/rust/petrel-catbird
-        labyrinth-protocol: ../../labyrinth
+        labyrinth: ../../labyrinth
     command: *ds-command
     depends_on:
       ds1-postgres:
@@ -204,7 +204,7 @@ services:
       additional_contexts:
         petrel: ../../Petrel/rust
         petrel-catbird: ../../PetrelCatbird/rust/petrel-catbird
-        labyrinth-protocol: ../../labyrinth
+        labyrinth: ../../labyrinth
     command: *ds-command
     depends_on:
       ds2-postgres:
