@@ -198,21 +198,40 @@ pub(crate) async fn admit_unsigned_read_for_subject(
     // Non-GET read admissions (e.g. `POST getSubscriptionTicket`) verify device-signed
     // headers whenever supplied; unsigned calls NEVER stamp `last_active_at` or clear
     // `dormant_at`, so an account-only token cannot wake a dormant sibling device.
-    if method.as_str() == "GET"
+    let read_proof = if method.as_str() == "GET"
         || crate::chat_protocol::read_auth::has_any_read_auth_header(headers)
     {
-        crate::chat_protocol::read_auth::verify_chat_read_headers(
-            pool,
-            endpoint,
-            principal.did(),
-            actor_device_id,
-            headers,
+        Some(
+            crate::chat_protocol::read_auth::parse_and_validate_chat_read_headers(
+                endpoint,
+                principal.did(),
+                actor_device_id,
+                headers,
+            )?,
         )
-        .await?;
-    }
+    } else {
+        None
+    };
     let subject = principal.did().to_owned();
-    let admission =
-        admit_principal_read(pool, endpoint, method, principal, actor_device_id).await?;
+    let (admission, device_activity) = admit_principal_read(
+        pool,
+        endpoint,
+        method,
+        principal,
+        actor_device_id,
+        read_proof.as_ref(),
+    )
+    .await?;
+    if let (Some(proof), true) = (read_proof, device_activity.is_active) {
+        let _ = crate::chat_protocol::device_activity::record_active_device_day_for_state(
+            pool,
+            &subject,
+            proof.device_uuid,
+            crate::sim_hooks::current_utc(),
+            device_activity.is_dormant,
+        )
+        .await;
+    }
     Ok((admission, subject))
 }
 
@@ -225,7 +244,9 @@ pub(crate) async fn admit_federated_read(
     actor_device_id: &str,
 ) -> Result<VerifiedReadAdmission, ChatFailure> {
     let method = CanonicalHttpMethod::parse("GET").map_err(|_| ChatFailure::invariant(endpoint))?;
-    admit_principal_read(pool, endpoint, method, principal, actor_device_id).await
+    let (admission, _) =
+        admit_principal_read(pool, endpoint, method, principal, actor_device_id, None).await?;
+    Ok(admission)
 }
 
 async fn admit_principal_read(
@@ -234,15 +255,19 @@ async fn admit_principal_read(
     method: CanonicalHttpMethod,
     principal: crate::auth::VerifiedServicePrincipal,
     actor_device_id: &str,
-) -> Result<VerifiedReadAdmission, ChatFailure> {
+    read_proof: Option<&crate::chat_protocol::read_auth::ParsedChatReadProof>,
+) -> Result<(VerifiedReadAdmission, auth::AuthorizedDeviceActivity), ChatFailure> {
     let instant = capture_instant(endpoint)?;
     let pre_replay =
         dpop::standard_service_auth_evidence(principal, actor_device_id, method, instant, None)
             .map_err(|_| ChatFailure::protocol(endpoint, ChatProtocolErrorCode::InvalidRequest))?;
-    let authority = auth::authorize_unsigned_request(pool, pre_replay)
-        .await
-        .map_err(|error| auth_repository_failure(endpoint, error))?;
-    dpop::seal_read_admission(authority).map_err(|_| ChatFailure::invariant(endpoint))
+    let (authority, device_activity) =
+        auth::authorize_unsigned_request_with_read_proof(pool, pre_replay, read_proof)
+            .await
+            .map_err(|error| auth_repository_failure(endpoint, error))?;
+    let sealed =
+        dpop::seal_read_admission(authority).map_err(|_| ChatFailure::invariant(endpoint))?;
+    Ok((sealed, device_activity))
 }
 /// Byte-opaque operation-only admission for an ordinary signed procedure.
 /// Global operation arbitration in the caller-owned transaction decides
@@ -268,23 +293,21 @@ pub(crate) async fn admit_signed_operation_only(
     let pre_replay =
         dpop::standard_service_auth_evidence(principal, &actor_device_id, method, instant, None)
             .map_err(|_| ChatFailure::protocol(endpoint, ChatProtocolErrorCode::InvalidRequest))?;
-    let admission = auth::authorize_signed_operation_only(pool, pre_replay, canonical)
-        .await
-        .map_err(|error| auth_repository_failure(endpoint, error))?;
-    if let Ok(device_uuid) = uuid::Uuid::parse_str(&actor_device_id) {
-        let _ = sqlx::query(
-            "UPDATE chat.devices \
-             SET last_active_at = $3, dormant_at = NULL \
-             WHERE user_did = $1 AND device_id = $2 AND status = 'active' \
-               AND (last_active_at IS DISTINCT FROM $3 OR dormant_at IS NOT NULL)",
-        )
-        .bind(&principal_did)
-        .bind(device_uuid)
-        .bind(crate::chat_protocol::device_activity::coarse_activity_day(
-            crate::sim_hooks::current_utc(),
-        ))
-        .execute(pool)
-        .await;
+    let (admission, device_activity) =
+        auth::authorize_signed_operation_only_with_activity(pool, pre_replay, canonical)
+            .await
+            .map_err(|error| auth_repository_failure(endpoint, error))?;
+    if device_activity.is_active {
+        if let Ok(device_uuid) = uuid::Uuid::parse_str(&actor_device_id) {
+            let _ = crate::chat_protocol::device_activity::record_active_device_day_for_state(
+                pool,
+                &principal_did,
+                device_uuid,
+                crate::sim_hooks::current_utc(),
+                device_activity.is_dormant,
+            )
+            .await;
+        }
     }
     Ok(admission)
 }
@@ -710,7 +733,7 @@ pub(crate) fn auth_repository_failure(
                 ChatFailure::invariant(endpoint)
             };
         }
-        E::ReplayDetected => C::NotAuthorized,
+        E::ReplayDetected | E::ReadProofInvalid => C::NotAuthorized,
         E::DpopBindingMismatch => C::DeviceBindingMismatch,
         E::DeviceNotRegistered | E::DeviceKeyMissing => C::DeviceNotRegistered,
         E::DeviceAlreadyRegistered => C::DeviceAlreadyExists,

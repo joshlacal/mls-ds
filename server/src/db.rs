@@ -1,12 +1,91 @@
 use anyhow::{anyhow, ensure, Context, Result};
+use dashmap::DashMap;
 use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
     ConnectOptions, PgPool,
 };
 use std::net::IpAddr;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 pub type DbPool = PgPool;
+
+/// Cached presence of optional chat schema tables, probed once at pool
+/// initialization (or lazily once per database target for raw test pools) so
+/// hot-path entry and inventory reads execute zero `to_regclass()` lookups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatSchemaTablePresence {
+    pub group_transport_entry_recipients: bool,
+    pub direct_request_transport_inbox: bool,
+    pub remote_group_memberships: bool,
+    pub devices_dormant_at: bool,
+}
+
+static CHAT_SCHEMA_TABLE_PRESENCE_CACHE: LazyLock<DashMap<String, ChatSchemaTablePresence>> =
+    LazyLock::new(DashMap::new);
+
+fn pool_schema_cache_key(pool: &PgPool) -> String {
+    let opts = pool.connect_options();
+    format!(
+        "{}:{}/{}",
+        opts.get_host(),
+        opts.get_port(),
+        opts.get_database().unwrap_or("")
+    )
+}
+
+/// Probe optional chat schema table presence once and cache the result for
+/// this pool's database target.
+pub async fn probe_and_cache_chat_schema_tables(
+    pool: &PgPool,
+) -> std::result::Result<ChatSchemaTablePresence, sqlx::Error> {
+    let (
+        group_transport_entry_recipients,
+        direct_request_transport_inbox,
+        remote_group_memberships,
+        devices_dormant_at,
+    ): (bool, bool, bool, bool) = sqlx::query_as(
+        "SELECT to_regclass('chat.group_transport_entry_recipients') IS NOT NULL, \
+                to_regclass('chat.direct_request_transport_inbox') IS NOT NULL, \
+                to_regclass('chat.remote_group_memberships') IS NOT NULL, \
+                EXISTS ( \
+                    SELECT 1 \
+                      FROM information_schema.columns \
+                     WHERE table_schema = 'chat' \
+                       AND table_name = 'devices' \
+                       AND column_name = 'dormant_at' \
+                )",
+    )
+    .fetch_one(pool)
+    .await?;
+    let presence = ChatSchemaTablePresence {
+        group_transport_entry_recipients,
+        direct_request_transport_inbox,
+        remote_group_memberships,
+        devices_dormant_at,
+    };
+    CHAT_SCHEMA_TABLE_PRESENCE_CACHE.insert(pool_schema_cache_key(pool), presence);
+    Ok(presence)
+}
+
+/// Return cached optional chat schema table presence for this pool's database
+/// target without executing any SQL if already initialized.
+pub async fn chat_schema_table_presence(
+    pool: &PgPool,
+) -> std::result::Result<ChatSchemaTablePresence, sqlx::Error> {
+    let key = pool_schema_cache_key(pool);
+    if let Some(cached) = CHAT_SCHEMA_TABLE_PRESENCE_CACHE.get(&key) {
+        return Ok(*cached);
+    }
+    probe_and_cache_chat_schema_tables(pool).await
+}
+
+/// Return whether this pool's database target already has cached schema table
+/// presence flags (used by tests to verify zero per-request `to_regclass()`).
+#[cfg(any(test, feature = "test-support"))]
+pub fn is_chat_schema_table_presence_cached(pool: &PgPool) -> bool {
+    CHAT_SCHEMA_TABLE_PRESENCE_CACHE.contains_key(&pool_schema_cache_key(pool))
+}
 
 /// Database configuration
 #[derive(Debug, Clone)]
@@ -136,6 +215,10 @@ pub async fn init_db(config: DbConfig) -> Result<DbPool> {
             .context("close the migration connection")?;
         migration_result.context("Failed to run migrations")?;
     }
+
+    probe_and_cache_chat_schema_tables(&pool)
+        .await
+        .context("Failed to probe chat schema table presence")?;
 
     Ok(pool)
 }

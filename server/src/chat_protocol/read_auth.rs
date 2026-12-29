@@ -12,10 +12,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    chat_protocol::{
-        error::{ChatEndpoint, ChatProtocolErrorCode},
-        transcript::verify_ed25519_strict,
-    },
+    chat_protocol::error::{ChatEndpoint, ChatProtocolErrorCode},
     handlers::chat::ChatFailure,
     storage::DbPool,
 };
@@ -62,13 +59,14 @@ pub(crate) fn has_any_read_auth_header(headers: &HeaderMap) -> bool {
     headers.contains_key(CHAT_READ_HEADER) || headers.contains_key(CHAT_READ_SIG_HEADER)
 }
 
-pub(crate) async fn verify_chat_read_headers(
-    pool: &DbPool,
+pub(crate) use super::read_authority::ParsedChatReadProof;
+
+pub(crate) fn parse_and_validate_chat_read_headers(
     endpoint: ChatEndpoint,
     principal_did: &str,
     actor_device_id: &str,
     headers: &HeaderMap,
-) -> Result<(), ChatFailure> {
+) -> Result<ParsedChatReadProof, ChatFailure> {
     let raw_claim = headers
         .get(CHAT_READ_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -90,12 +88,9 @@ pub(crate) async fn verify_chat_read_headers(
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(raw_sig.trim())
         .map_err(|_| ChatFailure::protocol(endpoint, ChatProtocolErrorCode::NotAuthorized))?;
-    if sig_bytes.len() != 64 {
-        return Err(ChatFailure::protocol(
-            endpoint,
-            ChatProtocolErrorCode::NotAuthorized,
-        ));
-    }
+    let signature: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| ChatFailure::protocol(endpoint, ChatProtocolErrorCode::NotAuthorized))?;
 
     let claim: ReadClaim = serde_json::from_slice(&claim_bytes)
         .map_err(|_| ChatFailure::protocol(endpoint, ChatProtocolErrorCode::InvalidRequest))?;
@@ -133,27 +128,75 @@ pub(crate) async fn verify_chat_read_headers(
         .map_err(|_| ChatFailure::protocol(endpoint, ChatProtocolErrorCode::InvalidRequest))?;
     let device_uuid = Uuid::from_bytes(*canonical_device_id.as_bytes());
 
-    let key_row: Option<(String, Option<Vec<u8>>)> = sqlx::query_as(
-        "SELECT d.status, dk.signing_public_key \
-         FROM chat.devices d \
-         LEFT JOIN chat.device_keys dk \
-           ON dk.user_did = d.user_did \
-          AND dk.device_id = d.device_id \
-          AND dk.enrollment_auth_generation <= d.auth_generation \
-          AND NOT EXISTS (SELECT 1 FROM chat.device_keys newer \
-              WHERE newer.user_did=dk.user_did AND newer.device_id=dk.device_id \
-                AND newer.enrollment_auth_generation>dk.enrollment_auth_generation \
-                AND newer.enrollment_auth_generation<=d.auth_generation) \
-          AND dk.revoked_at IS NULL \
-         WHERE d.user_did = $1 AND d.device_id = $2",
-    )
-    .bind(principal_did)
-    .bind(device_uuid)
-    .fetch_optional(pool)
-    .await
-    .map_err(|_| ChatFailure::storage(endpoint))?;
+    let mut transcript = Vec::with_capacity(CHAT_READ_DOMAIN.len() + claim_bytes.len());
+    transcript.extend_from_slice(CHAT_READ_DOMAIN);
+    transcript.extend_from_slice(&claim_bytes);
 
-    let Some((status, pubkey_opt)) = key_row else {
+    Ok(ParsedChatReadProof::new(device_uuid, transcript, signature))
+}
+
+pub(crate) async fn verify_chat_read_headers(
+    pool: &DbPool,
+    endpoint: ChatEndpoint,
+    principal_did: &str,
+    actor_device_id: &str,
+    headers: &HeaderMap,
+) -> Result<(), ChatFailure> {
+    let proof =
+        parse_and_validate_chat_read_headers(endpoint, principal_did, actor_device_id, headers)?;
+
+    let has_dormant_at = crate::db::chat_schema_table_presence(pool)
+        .await
+        .map_err(|_| ChatFailure::storage(endpoint))?
+        .devices_dormant_at;
+    type ReadKeyRow = (
+        String,
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<Vec<u8>>,
+    );
+    let key_row: Option<ReadKeyRow> = if has_dormant_at {
+        sqlx::query_as(
+            "SELECT d.status, d.dormant_at, dk.signing_public_key \
+                 FROM chat.devices d \
+                 LEFT JOIN chat.device_keys dk \
+                   ON dk.user_did = d.user_did \
+                  AND dk.device_id = d.device_id \
+                  AND dk.enrollment_auth_generation <= d.auth_generation \
+                  AND NOT EXISTS (SELECT 1 FROM chat.device_keys newer \
+                      WHERE newer.user_did=dk.user_did AND newer.device_id=dk.device_id \
+                        AND newer.enrollment_auth_generation>dk.enrollment_auth_generation \
+                        AND newer.enrollment_auth_generation<=d.auth_generation) \
+                  AND dk.revoked_at IS NULL \
+                 WHERE d.user_did = $1 AND d.device_id = $2",
+        )
+        .bind(principal_did)
+        .bind(proof.device_uuid)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| ChatFailure::storage(endpoint))?
+    } else {
+        sqlx::query_as(
+            "SELECT d.status, NULL::timestamptz, dk.signing_public_key \
+                 FROM chat.devices d \
+                 LEFT JOIN chat.device_keys dk \
+                   ON dk.user_did = d.user_did \
+                  AND dk.device_id = d.device_id \
+                  AND dk.enrollment_auth_generation <= d.auth_generation \
+                  AND NOT EXISTS (SELECT 1 FROM chat.device_keys newer \
+                      WHERE newer.user_did=dk.user_did AND newer.device_id=dk.device_id \
+                        AND newer.enrollment_auth_generation>dk.enrollment_auth_generation \
+                        AND newer.enrollment_auth_generation<=d.auth_generation) \
+                  AND dk.revoked_at IS NULL \
+                 WHERE d.user_did = $1 AND d.device_id = $2",
+        )
+        .bind(principal_did)
+        .bind(proof.device_uuid)
+        .fetch_optional(pool)
+        .await
+        .map_err(|_| ChatFailure::storage(endpoint))?
+    };
+
+    let Some((status, dormant_at, pubkey_opt)) = key_row else {
         return Err(ChatFailure::protocol(
             endpoint,
             ChatProtocolErrorCode::DeviceNotRegistered,
@@ -173,32 +216,27 @@ pub(crate) async fn verify_chat_read_headers(
         };
         return Err(ChatFailure::protocol(endpoint, code));
     }
-    let Some(pubkey) = pubkey_opt.filter(|k| k.len() == 32) else {
+    let Some(pubkey) = pubkey_opt else {
         return Err(ChatFailure::protocol(
             endpoint,
             ChatProtocolErrorCode::NotAuthorized,
         ));
     };
 
-    let mut transcript = Vec::with_capacity(CHAT_READ_DOMAIN.len() + claim_bytes.len());
-    transcript.extend_from_slice(CHAT_READ_DOMAIN);
-    transcript.extend_from_slice(&claim_bytes);
-    verify_ed25519_strict(&pubkey, &transcript, &sig_bytes)
-        .map_err(|_| ChatFailure::protocol(endpoint, ChatProtocolErrorCode::NotAuthorized))?;
+    proof
+        .verify_with_signing_key(&pubkey)
+        .map_err(|code| ChatFailure::protocol(endpoint, code))?;
 
-    let _ = sqlx::query(
-        "UPDATE chat.devices \
-         SET last_active_at = $3, dormant_at = NULL \
-         WHERE user_did = $1 AND device_id = $2 AND status = 'active' \
-           AND (last_active_at IS DISTINCT FROM $3 OR dormant_at IS NOT NULL)",
-    )
-    .bind(principal_did)
-    .bind(device_uuid)
-    .bind(crate::chat_protocol::device_activity::coarse_activity_day(
-        crate::sim_hooks::current_utc(),
-    ))
-    .execute(pool)
-    .await;
+    if status == "active" {
+        let _ = crate::chat_protocol::device_activity::record_active_device_day_for_state(
+            pool,
+            principal_did,
+            proof.device_uuid,
+            crate::sim_hooks::current_utc(),
+            dormant_at.is_some(),
+        )
+        .await;
+    }
 
     Ok(())
 }

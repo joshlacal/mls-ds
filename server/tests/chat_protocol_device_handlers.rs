@@ -1809,12 +1809,12 @@ async fn existing_device_read_handlers_expose_no_raw_admission_or_receipt_detail
         let end = facade[at..].find("\"#;").expect("lock statement end") + at;
         let statement = &facade[at..end];
         assert!(
-            statement.contains("FOR UPDATE"),
+            statement.contains("FOR SHARE"),
             "{label} lock must actually lock"
         );
         assert!(
-            !statement.contains("FOR UPDATE OF"),
-            "{label} lock must not be a joined `FOR UPDATE OF` — that is not proof of order"
+            !statement.contains("FOR SHARE OF") && !statement.contains("FOR UPDATE OF"),
+            "{label} lock must not be a joined `FOR SHARE OF` / `FOR UPDATE OF` — that is not proof of order"
         );
         assert!(
             !statement.contains("JOIN"),
