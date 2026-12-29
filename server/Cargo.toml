@@ -270,6 +270,11 @@ path = "tests/chat_protocol_channel_phase2_tree.rs"
 required-features = ["test-support"]
 
 [[test]]
+name = "chat_protocol_channel_archive_token"
+path = "tests/chat_protocol_channel_archive_token.rs"
+required-features = ["test-support"]
+
+[[test]]
 name = "federation_dispatch_pause"
 path = "tests/federation_dispatch_pause.rs"
 required-features = ["test-support"]

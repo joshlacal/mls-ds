@@ -6,6 +6,11 @@ pub(crate) mod acceptance;
 pub mod acceptance;
 
 #[cfg(not(any(test, feature = "test-support")))]
+pub(crate) mod archive_token;
+#[cfg(any(test, feature = "test-support"))]
+pub mod archive_token;
+
+#[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod auth;
 #[cfg(any(test, feature = "test-support"))]
 pub mod auth;

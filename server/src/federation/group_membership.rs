@@ -24,6 +24,7 @@ const LABYRINTH_DIRECTORY_NSID: &str = "blue.catbird.mlsDS.getPartridgeDirectory
 const GROUP_STATE_NSID: &str = "blue.catbird.mlsDS.getGroupConversationState";
 const GROUP_ROSTER_NSID: &str = "blue.catbird.mlsDS.getGroupConversationRoster";
 const GROUP_RATCHET_TREE_NSID: &str = "blue.catbird.mlsDS.getGroupRatchetTree";
+const GROUP_CHANNEL_ARCHIVE_TOKEN_NSID: &str = "blue.catbird.mlsDS.getGroupChannelArchiveToken";
 const LABYRINTH_MEMBER_DEVICES_ENDPOINT: &str = "blue.catbird.partridge.getMemberDevices";
 const GROUP_WELCOMES_NSID: &str = "blue.catbird.mlsDS.getGroupPendingWelcomes";
 
@@ -88,6 +89,10 @@ pub(super) fn routes() -> Router<GroupRelayState> {
         .route(
             "/xrpc/blue.catbird.mlsDS.getGroupRatchetTree",
             post(ClockScoped(get_group_ratchet_tree)).layer(DefaultBodyLimit::max(65_536)),
+        )
+        .route(
+            "/xrpc/blue.catbird.mlsDS.getGroupChannelArchiveToken",
+            post(ClockScoped(get_group_channel_archive_token)).layer(DefaultBodyLimit::max(65_536)),
         )
         .route(
             "/xrpc/blue.catbird.mlsDS.getGroupPendingWelcomes",
@@ -1639,6 +1644,139 @@ async fn get_group_roster(
         request.roster_version,
         request.cursor.as_deref(),
         request.limit,
+    )
+    .await
+    .unwrap_or_else(IntoResponse::into_response)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupChannelArchiveTokenRequest {
+    conversation_id: Uuid,
+    generation: i64,
+    actor_did: String,
+    actor_device_id: Uuid,
+    #[serde(default)]
+    archive_indexer_did: Option<String>,
+}
+
+/// Relay `blue.catbird.chat.getChannelArchiveToken` over S2S `D1` to the
+/// channel's canonical remote sequencer so the Archive Indexer trusts only
+/// `sequencerDid` (`#mls-receipt-N`).
+pub(crate) async fn try_relay_group_channel_archive_token(
+    pool: &DbPool,
+    actor_did: &str,
+    actor_device_id: Uuid,
+    conversation_id: Uuid,
+    generation: i64,
+    archive_indexer_did: Option<&str>,
+) -> Result<Option<Vec<u8>>, GroupRelayError> {
+    let sequencer: Option<String> = sqlx::query_scalar(
+        "SELECT sequencer_ds FROM chat.conversations \
+          WHERE conversation_id=$1 AND kind IN ('group', 'channel') AND is_remote \
+         UNION ALL \
+         SELECT sequencer_did FROM chat.remote_group_memberships \
+          WHERE conversation_id=$1 AND user_did=$2 AND status IN ('pending', 'active') \
+            AND NOT EXISTS(SELECT 1 FROM chat.conversations WHERE conversation_id=$1) \
+         LIMIT 1",
+    )
+    .bind(conversation_id)
+    .bind(actor_did)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| GroupRelayError::Internal(e.to_string()))?
+    .flatten();
+    let Some(sequencer) = sequencer else {
+        return Ok(None);
+    };
+    let mut payload = json!({
+        "conversationId": conversation_id,
+        "generation": generation,
+        "actorDid": actor_did,
+        "actorDeviceId": actor_device_id,
+    });
+    if let Some(did) = archive_indexer_did {
+        payload["archiveIndexerDid"] = json!(did);
+    }
+    let (status, bytes) =
+        call_home_response(pool, &sequencer, GROUP_CHANNEL_ARCHIVE_TOKEN_NSID, &payload)
+            .await
+            .map_err(GroupRelayError::from_local)?;
+    if (200..300).contains(&status) {
+        return Ok(Some(bytes));
+    }
+    Err(GroupRelayError::from_response(status, &bytes))
+}
+
+async fn get_group_channel_archive_token(
+    State(state): State<GroupRelayState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let caller =
+        match verify_s2s_caller(&state, &headers, GROUP_CHANNEL_ARCHIVE_TOKEN_NSID, &body).await {
+            Ok(caller) => caller,
+            Err(response) => return response,
+        };
+    let request: GroupChannelArchiveTokenRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(e) => return s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", e.to_string()),
+    };
+    let actor_home_did = match resolver(&state.pool)
+        .resolve_authoritative_ds(&request.actor_did)
+        .await
+    {
+        Ok(home) => home.did,
+        Err(e) => return RelayFailure::federation(e).into_response(),
+    };
+    if !crate::identity::dids_equivalent(&actor_home_did, &caller) {
+        return s2s_err(
+            StatusCode::FORBIDDEN,
+            "NotAuthorized",
+            "caller is not actor's home",
+        );
+    }
+    let staged: bool = match sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM chat.devices WHERE user_did=$1 AND device_id=$2)",
+    )
+    .bind(&request.actor_did)
+    .bind(request.actor_device_id)
+    .fetch_one(&state.pool)
+    .await
+    {
+        Ok(staged) => staged,
+        Err(e) => return RelayFailure::storage(e).into_response(),
+    };
+    if !staged {
+        let routes = BTreeMap::from([(request.actor_did.clone(), Some(caller))]);
+        if let Err(e) = stage_remote_group_participants(&state.pool, &routes).await {
+            return RelayFailure::federation(e).into_response();
+        }
+    }
+    let principal = crate::auth::VerifiedServicePrincipal::for_federated_s2s(
+        &request.actor_did,
+        "blue.catbird.chat.getChannelArchiveToken",
+    );
+    let signer = state.i13_receipt_signer().or_else(|| {
+        state
+            .chat_runtime
+            .as_deref()
+            .and_then(|rt| rt.i13_receipt_signer())
+    });
+    let default_indexer = state
+        .chat_runtime
+        .as_deref()
+        .map(|rt| rt.archive_indexer_did())
+        .unwrap_or("did:web:archive.catbird.blue");
+    crate::handlers::chat::execute_federated_channel_archive_token_read(
+        &state.pool,
+        signer,
+        default_indexer,
+        principal,
+        request.actor_device_id,
+        request.conversation_id,
+        request.generation,
+        request.archive_indexer_did.as_deref(),
     )
     .await
     .unwrap_or_else(IntoResponse::into_response)

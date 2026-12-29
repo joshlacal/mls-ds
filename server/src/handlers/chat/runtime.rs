@@ -125,6 +125,10 @@ pub const DEFAULT_MAX_CONCURRENT_LARGE_COMMITS: usize = 4;
 /// permit from `ChatRuntime::large_commit_semaphore`.
 pub const LARGE_COMMIT_LEAF_THRESHOLD: usize = 100;
 
+/// Default Archive Indexer DID placed into `aud` of channel archive tokens
+/// when `archiveIndexerDid` is omitted (`blue.catbird.chat.getChannelArchiveToken`).
+pub const DEFAULT_ARCHIVE_INDEXER_DID: &str = "did:web:archive.catbird.blue";
+
 /// Shared, immutable clean-chat runtime, stored in `AppState` and extracted by
 /// every chat handler as `State<Arc<ChatRuntime>>`.
 pub struct ChatRuntime {
@@ -134,6 +138,7 @@ pub struct ChatRuntime {
         Arc<crate::chat_protocol::repository::direct_request_receipts::DirectRequestReceiptSigner>,
     >,
     i13_receipt_signer: Option<Arc<crate::federation::receipt::I13ReceiptSigner>>,
+    archive_indexer_did: String,
     ws_registry: Arc<std::sync::Mutex<WsRegistryState>>,
     preview_rate_limiter: Arc<std::sync::Mutex<PreviewRateLimiterState>>,
     preview_rate_limit_per_min: u32,
@@ -301,12 +306,18 @@ impl ChatRuntime {
             .unwrap_or(DEFAULT_MAX_CONCURRENT_LARGE_COMMITS);
         let activate_reset_rate_limit =
             crate::chat_protocol::repository::reset::ActivateResetRateLimit::from_env();
+        let archive_indexer_did = std::env::var("CHAT_ARCHIVE_INDEXER_DID")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_ARCHIVE_INDEXER_DID.to_owned());
         Ok(Self {
             cutover_enabled,
             request_producers_enabled,
             request_receipt_signer,
             // Only startup's validated signer issues receipts (`from_env_with_federation`).
             i13_receipt_signer: None,
+            archive_indexer_did,
             ws_registry: Arc::new(std::sync::Mutex::new(WsRegistryState::default())),
             preview_rate_limiter: Arc::new(std::sync::Mutex::new(
                 PreviewRateLimiterState::default(),
@@ -738,6 +749,15 @@ impl ChatRuntime {
 
     pub fn i13_receipt_signer(&self) -> Option<&crate::federation::receipt::I13ReceiptSigner> {
         self.i13_receipt_signer.as_deref()
+    }
+
+    pub fn with_archive_indexer_did(mut self, archive_indexer_did: String) -> Self {
+        self.archive_indexer_did = archive_indexer_did;
+        self
+    }
+
+    pub fn archive_indexer_did(&self) -> &str {
+        &self.archive_indexer_did
     }
 
     /// Canonical bare DID of this delivery service (`resolver.self_did()` →
