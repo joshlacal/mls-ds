@@ -284,9 +284,9 @@ jobs:
           file: ${{ steps.job_workspace.outputs.repo_rel }}/server/Dockerfile
           target: federation-test
           build-contexts: |
-            petrel=${{steps.job_workspace.outputs.parent_rel}}/Petrel/rust
-            petrel-catbird=${{steps.job_workspace.outputs.parent_rel}}/PetrelCatbird/rust/petrel-catbird
-            labyrinth=${{steps.job_workspace.outputs.parent_rel}}/labyrinth
+            petrel=${{ steps.job_workspace.outputs.parent_rel }}/Petrel/rust
+            petrel-catbird=${{ steps.job_workspace.outputs.parent_rel }}/PetrelCatbird/rust/petrel-catbird
+            labyrinth=${{ steps.job_workspace.outputs.parent_rel }}/labyrinth
           tags: mls-ds-federation-test:ci
           push: false
           load: true

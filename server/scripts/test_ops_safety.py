@@ -554,19 +554,49 @@ class SiblingBuildInputTests(unittest.TestCase):
         stages = set(re.findall(r"^FROM \S+ AS (\S+)", self.dockerfile, re.M))
         contexts = set(re.findall(r"^COPY --from=(\S+) ", self.dockerfile, re.M)) - stages
         self.assertIn("labyrinth", contexts)
-        builds = []
+
+        def expected_layout(prefix: str) -> dict[str, str]:
+            return {
+                "petrel": f"{prefix}/Petrel/rust",
+                "petrel-catbird": f"{prefix}/PetrelCatbird/rust/petrel-catbird",
+                "labyrinth": f"{prefix}/labyrinth",
+            }
+
+        builds: list[tuple[str, dict[str, str]]] = []
         for compose in (REPO / "docker-compose.federation.yml", REPO / "e2e-tests" / "docker-compose.federation.yml"):
             for block in re.finditer(r"^( *)additional_contexts:\n((?:\1 +\S.*\n)+)", compose.read_text(), re.M):
-                builds.append((compose.relative_to(REPO), set(re.findall(r"^ +([\w-]+): \S+$", block[2], re.M))))
+                entries = {
+                    k: v.strip()
+                    for k, v in re.findall(r"^ +([\w-]+):\s+(.+)$", block[2], re.M)
+                }
+                builds.append((str(compose.relative_to(REPO)), entries))
         for workflow in (WORKFLOW, SIBLING_HEADS_WORKFLOW, SIBLING_REPIN_WORKFLOW):
             for block in re.finditer(r"^( *)build-contexts: \|\n((?:\1 +\S.*\n)+)", workflow.read_text(), re.M):
-                builds.append((workflow.name, set(re.findall(r"^ +([\w-]+)=\S+$", block[2], re.M))))
+                entries = {
+                    k: v.strip()
+                    for k, v in re.findall(r"^ +([\w-]+)=(.+)$", block[2], re.M)
+                }
+                builds.append((workflow.name, entries))
         # The root compose's shared build anchor, the two e2e homes, the
-        # federation-test CI pre-build, the release image, and both
-        # sibling-heads and scheduled sibling-repin federation images.
+        # federation-test CI pre-build (job-local), the release image (standard
+        # parent-relative), the sibling-heads federation image (job-local), and
+        # the scheduled sibling-repin federation image (standard parent-relative).
+        job_local = "${{ steps.job_workspace.outputs.parent_rel }}"
+        expected_builds = [
+            ("docker-compose.federation.yml", expected_layout("..")),
+            ("e2e-tests/docker-compose.federation.yml", expected_layout("../..")),
+            ("e2e-tests/docker-compose.federation.yml", expected_layout("../..")),
+            ("mls-deploy.yml", expected_layout(job_local)),
+            ("mls-deploy.yml", expected_layout("..")),
+            ("sibling-heads.yml", expected_layout(job_local)),
+            ("sibling-repin.yml", expected_layout("..")),
+        ]
         self.assertEqual(len(builds), 7, builds)
-        for name, supplied in builds:
-            self.assertEqual(supplied, contexts, name)
+        for (name, supplied), (expected_name, expected_paths) in zip(builds, expected_builds, strict=True):
+            with self.subTest(build=name, expected_labyrinth=expected_paths["labyrinth"]):
+                self.assertEqual(name, expected_name)
+                self.assertEqual(set(supplied.keys()), contexts, name)
+                self.assertEqual(supplied, expected_paths, name)
 
     def test_dockerfile_labyrinth_copy_excludes_artifacts_and_parameterizes_cargo_locked(self):
         labyrinth_copies = re.findall(r"^COPY --from=labyrinth .*$", self.dockerfile, re.M)
@@ -594,7 +624,7 @@ class SiblingBuildInputTests(unittest.TestCase):
                 self.assertNotIn(" --locked ", body)
 
         expected_labyrinth_contexts = {
-            SIBLING_HEADS_WORKFLOW: "labyrinth=${{steps.job_workspace.outputs.parent_rel}}/labyrinth\n",
+            SIBLING_HEADS_WORKFLOW: "labyrinth=${{ steps.job_workspace.outputs.parent_rel }}/labyrinth\n",
             SIBLING_REPIN_WORKFLOW: "labyrinth=../labyrinth\n",
         }
         for workflow, expected_context in expected_labyrinth_contexts.items():
@@ -1113,7 +1143,7 @@ sys.exit(2)
                 self.assertIn('--dest "$JOB_PARENT_DIR"', text)
                 self.assertIn('"${GITHUB_WORKSPACE%/}/.ci-jobs/"?*)', text)
                 # Preserve locked Labyrinth workspace build contexts and live reset/recovery E2E steps.
-                self.assertIn("labyrinth=${{steps.job_workspace.outputs.parent_rel}}/labyrinth", text)
+                self.assertIn("labyrinth=${{ steps.job_workspace.outputs.parent_rel }}/labyrinth", text)
                 self.assertIn("--features labyrinth --test leaf_recovery_reset_live", text)
 
         self.assertIn('./.github/scripts/job-postgres.sh start --state-file "$PG_STATE_FILE"', self.mls_deploy)
