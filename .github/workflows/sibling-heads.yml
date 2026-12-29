@@ -18,6 +18,7 @@ on:
 
 permissions:
   contents: read
+  packages: read
 
 concurrency:
   group: sibling-heads-${{ github.event.pull_request.number || github.ref }}
@@ -81,6 +82,7 @@ jobs:
             server
             e2e-tests
           shared-key: sibling-heads
+          save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
 
       - name: Decide whether the lock files are enforced
         # Both lock files are resolved against the pinned siblings. When a
@@ -139,6 +141,13 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      - name: Log in to Container Registry (read-only cache)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Build federation-test Docker image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -152,8 +161,7 @@ jobs:
           tags: mls-ds-federation-test:ci
           push: false
           load: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}/mls-server:buildcache
 
       - name: Run two-node federation lifecycle
         working-directory: ./e2e-tests
