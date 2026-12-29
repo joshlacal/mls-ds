@@ -127,6 +127,7 @@ impl DeviceRevocationMaterial {
 
 /// Complete transaction outcome. A replay carries bytes only after exact G6
 /// post-state validation; a first execution carries the linear apply authority.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum DeviceRevocationTransactionOutcome {
     First(PreparedDeviceRevocationMutation),
     Replay(CompletedDeviceRevocationReplay),
@@ -359,7 +360,7 @@ impl CanonicalDeviceRevocationResponse {
                 auth_generation: device.auth_generation,
                 available_package_count: device.available_package_count,
                 created_at: crate::atproto_conv::chrono_to_datetime(device.created_at),
-                device_id: String::from(device.device_id.to_string()),
+                device_id: device.device_id.to_string(),
                 device_name: Some(String::from(device.device_name.as_str())),
                 dormant_at: device
                     .dormant_at
@@ -369,7 +370,7 @@ impl CanonicalDeviceRevocationResponse {
                     device.last_active_at,
                 )),
                 reserved_package_count: device.reserved_package_count,
-                signature_public_key: Bytes(Vec::from(device.signing_public_key.clone())),
+                signature_public_key: Bytes(device.signing_public_key.clone()),
                 status: catbird_server::atproto_conv::open_enum(device.status.as_str()),
                 updated_at: crate::atproto_conv::chrono_to_datetime(device.updated_at),
                 verification_tier: catbird_server::atproto_conv::open_enum(

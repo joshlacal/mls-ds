@@ -229,7 +229,7 @@ pub fn add_inventory_entry(
         .as_chunks_mut::<2>()
         .0
         .iter_mut()
-        .zip(mask.as_chunks::<2>().0.iter())
+        .zip(mask.as_chunks::<2>().0)
     {
         let v = u16::from_le_bytes([lane[0], lane[1]])
             .wrapping_add(u16::from_le_bytes([delta[0], delta[1]]));

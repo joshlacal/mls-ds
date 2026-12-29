@@ -111,12 +111,18 @@ impl RevocationPackageCasBinding {
     pub(crate) fn transaction_id(&self) -> &str {
         &self.transaction_id
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn target(&self) -> &DeviceIdentity {
         &self.target
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn target_key_id(&self) -> &[u8; 32] {
         &self.target_key_id
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn target_auth_generation(&self) -> u64 {
         self.target_auth_generation
     }
@@ -126,27 +132,41 @@ impl RevocationPackageCasBinding {
     pub(crate) fn expected_status(&self) -> PackageStatus {
         self.expected_status
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn successor_status(&self) -> PackageStatus {
         self.successor_status
     }
     pub(crate) fn conversation_id(&self) -> Option<&[u8; 16]> {
         self.conversation_id.as_ref()
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn request_id(&self) -> Option<&[u8; 16]> {
         self.request_id.as_ref()
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn revocation_id(&self) -> &[u8; 16] {
         &self.revocation_id
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn revoked_at(&self) -> ServerTimestamp {
         self.revoked_at
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn revocation_request_digest(&self) -> &[u8; 32] {
         &self.revocation_request_digest
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn revocation_row_digest(&self) -> &[u8; 32] {
         &self.revocation_row_digest
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn locked_row_digest(&self) -> &[u8; 32] {
         &self.locked_row_digest
     }
@@ -217,24 +237,38 @@ pub(crate) struct InvitationQuotaRecipientCasFact {
 }
 
 impl InvitationQuotaRecipientCasFact {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn recipient(&self) -> &PrincipalId {
         &self.recipient
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn expected_pair_live(&self) -> u64 {
         self.expected_pair_live
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn successor_pair_live(&self) -> u64 {
         self.successor_pair_live
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn pair_limit(&self) -> u64 {
         self.pair_limit
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn expected_recipient_live(&self) -> u64 {
         self.expected_recipient_live
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn successor_recipient_live(&self) -> u64 {
         self.successor_recipient_live
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn recipient_limit(&self) -> u64 {
         self.recipient_limit
     }
@@ -258,27 +292,43 @@ impl InvitationQuotaCasBinding {
     pub(crate) fn transaction_id(&self) -> &str {
         &self.transaction_id
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn inviter(&self) -> &PrincipalId {
         &self.inviter
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn new_recipients(&self) -> &[PrincipalId] {
         &self.new_recipients
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn expected_inviter_recent_24h(&self) -> u64 {
         self.expected_inviter_recent_24h
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn successor_inviter_recent_24h(&self) -> u64 {
         self.successor_inviter_recent_24h
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn inviter_limit(&self) -> u64 {
         self.inviter_limit
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn recipient_facts(&self) -> &[InvitationQuotaRecipientCasFact] {
         &self.recipient_facts
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn locked_at(&self) -> ServerTimestamp {
         self.locked_at
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn locked_row_digest(&self) -> &[u8; 32] {
         &self.locked_row_digest
     }
@@ -519,15 +569,23 @@ impl RevocationTargetCasBinding {
     pub(crate) fn expected_auth_generation(&self) -> u64 {
         self.expected_auth_generation
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn expected_status(&self) -> PersistedRegistrationStatus {
         self.expected_status
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn successor_status(&self) -> PersistedRegistrationStatus {
         self.successor_status
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn locked_at(&self) -> ServerTimestamp {
         self.locked_at
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn locked_row_digest(&self) -> &[u8; 32] {
         &self.locked_row_digest
     }
@@ -572,12 +630,18 @@ impl RecoveryPackageCasBinding {
     pub(crate) fn transaction_id(&self) -> &str {
         &self.transaction_id
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn conversation_id(&self) -> &[u8; 16] {
         &self.conversation_id
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn request_id(&self) -> &[u8; 16] {
         &self.request_id
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn target(&self) -> &DeviceIdentity {
         &self.target
     }
@@ -587,30 +651,44 @@ impl RecoveryPackageCasBinding {
     pub(crate) fn target_auth_generation(&self) -> u64 {
         self.target_auth_generation
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn bound_coordinate(&self) -> &PublicGroupSnapshotCoordinate {
         &self.bound_coordinate
     }
     pub(crate) fn key_package_ref(&self) -> &[u8; 32] {
         &self.key_package_ref
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn key_package_wrapper_sha256(&self) -> &[u8; 32] {
         &self.key_package_wrapper_sha256
     }
     pub(crate) fn package_not_after(&self) -> ServerTimestamp {
         self.package_not_after
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn claimed_at(&self) -> ServerTimestamp {
         self.claimed_at
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn expected_status(&self) -> PackageStatus {
         self.expected_status
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn successor_status(&self) -> PackageStatus {
         self.successor_status
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn locked_row_digest(&self) -> &[u8; 32] {
         &self.locked_row_digest
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn authority_digest(&self) -> &[u8; 32] {
         &self.authority_digest
     }
@@ -641,6 +719,7 @@ pub(crate) struct StateChange<T> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PlanAuthority {
     Transition(TransitionEvidence),
     Request(RequestEvidence),
@@ -710,6 +789,8 @@ impl<T> StateChange<T> {
         self.after.as_ref()
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn into_parts(self) -> (Option<T>, Option<T>) {
         (self.before, self.after)
     }
@@ -733,6 +814,8 @@ pub(crate) struct StateCounts {
 }
 
 impl StateCounts {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn participants(&self) -> usize {
         self.participants
     }

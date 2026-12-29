@@ -104,6 +104,8 @@ impl ScheduleTerminalProof {
         &self.recipient
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn seq(&self) -> u64 {
         self.evidence.seq
     }
@@ -239,6 +241,8 @@ impl RecoveryRequest {
         &self.key_package_ref
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn received_at(&self) -> &ServerTimestamp {
         &self.received_at
     }
@@ -270,6 +274,8 @@ impl RecoveryReservation {
         self.status
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn expires_at(&self) -> &ServerTimestamp {
         &self.expires_at
     }
@@ -546,6 +552,7 @@ pub(crate) struct TerminalProofHydrationRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum WorkTerminalHydrationRow {
     Transition(TransitionEvidence),
     Request(RequestEvidence),

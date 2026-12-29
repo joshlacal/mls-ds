@@ -1,20 +1,19 @@
 name: Sibling heads
 
-# mls-deploy.yml builds this repository against the sibling commits pinned in its
-# `env` block, so it cannot see a sibling's `main` moving away from this code.
-# This workflow builds and tests the same tree against each sibling's current
-# `main`, on every pull request and once a day.
+# mls-deploy.yml builds this repository against the sibling commits pinned in
+# .github/sibling-pins.json, so it cannot see a sibling's `main` moving away
+# from this code. This workflow builds and tests the same tree against each
+# sibling's current `main` on pull requests (scheduled daily drift validation
+# lives in sibling-repin.yml).
 #
 # It is not a merge gate. A failure here means the tree no longer fits what the
-# siblings look like today, and the next repin in mls-deploy.yml will hit it.
+# siblings look like today, and the next repin will hit it.
 
 on:
   pull_request:
     branches:
       - main
       - staging
-  schedule:
-    - cron: '23 7 * * *'
   workflow_dispatch:
 
 permissions:
@@ -83,7 +82,7 @@ jobs:
             server
             e2e-tests
           shared-key: sibling-heads
-          save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
+          save-if: false
 
       - name: Decide whether the lock files are enforced
         # Both lock files are resolved against the pinned siblings. When a
@@ -171,3 +170,13 @@ jobs:
         env:
           FEDERATION_TEST_IMAGE: mls-ds-federation-test:ci
         run: cargo test $E2E_TESTS_LOCKED --test federation_two_node -- --ignored --test-threads=1
+
+      - name: Build clean-slate federation fixture for live reset/recovery E2E
+        working-directory: ./server
+        run: cargo build $SERVER_LOCKED --features test-support --bin clean_slate_federation_fixture
+
+      - name: Run live leaf recovery and reset E2E suite
+        working-directory: ./e2e-tests
+        env:
+          CLEAN_SLATE_PG_ADMIN_URL: postgresql://catbird:test_password@127.0.0.1:5432/postgres
+        run: cargo test $E2E_TESTS_LOCKED --features labyrinth --test leaf_recovery_reset_live -- --test-threads=1

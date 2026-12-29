@@ -300,6 +300,7 @@ pub(in crate::chat_protocol::state_machine::executor) mod metadata_executor_test
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn snapshot(
         coordinate: PublicGroupSnapshotCoordinate,
         transition_id: [u8; 16],

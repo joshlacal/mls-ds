@@ -18,7 +18,7 @@ use crate::chat_protocol::repository::auth::{
 use crate::chat_protocol::repository::key_packages::NewKeyPackage;
 use crate::chat_protocol::repository::prelude::{self, PreludeError};
 use crate::chat_protocol::transcript::{
-    self, decode_and_verify_enrollment_body, decode_canonical_signed_mutation,
+    decode_and_verify_enrollment_body, decode_canonical_signed_mutation,
 };
 use crate::chat_protocol::validation;
 use crate::common;

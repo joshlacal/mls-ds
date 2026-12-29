@@ -1,50 +1,8 @@
-// Crate-level clippy allows still load-bearing under
-// `cargo clippy -- -D warnings`.
-//
-// `chore/ci-cleanup` (Apr 2026) removed the following blanket allows after
-// the underlying violations were either fixed at the call site or scoped to
-// per-struct / per-field allows: `dead_code`, `unused_imports`,
-// `clippy::large_enum_variant`, `clippy::doc_overindented_list_items`,
-// `clippy::doc_lazy_continuation`. Re-adding any of those at the crate level
-// requires justification — fix the violation or add the narrowest local
-// allow.
-//
-// Surviving allows. Each has a concrete follow-up; do not remove without
-// fixing the underlying issues:
-//
-//   - `clippy::too_many_arguments` — 7 functions in `handlers::mls_chat`
-//     and the federation outbound path exceed the 7-arg default. Refactor
-//     groups stable bundles (auth context, db pool + conversation id,
-//     idempotency keys) into request structs. Tracked as
-//     TODO(phase-2.5-cleanup-too-many-args).
-//   - `clippy::type_complexity` — 10 sites use deeply nested generic types
-//     (`Arc<Mutex<HashMap<String, Box<dyn Fn(...) -> Result<...>>>>>`-shaped).
-//     Fix per-site: introduce a `type` alias or a thin newtype. Tracked as
-//     TODO(phase-2.5-cleanup-type-aliases).
-//   - `clippy::should_implement_trait` — 3 inherent `from_str` methods on
-//     state-machine enums (`TrustLevel`, `CryptoSessionState`, etc.).
-//     Migrating to `impl FromStr` is mechanical but breaks every inherent
-//     call site, so it ships in its own PR. Tracked as
-//     TODO(phase-2.5-cleanup-fromstr).
-//   - `deprecated` — 4 callers of
-//     `sha2::digest::generic_array::GenericArray::from_slice`, deprecated in
-//     generic-array 0.14 (still in tree via `sha2 0.10`). The replacement is
-//     `<&[u8]>::try_into` or `GenericArray::from_slice` from generic-array
-//     1.x, which lands when we bump to `sha2 = "0.11"`. Tracked as
-//     TODO(phase-2.5-cleanup-genericarray).
+// Strict lint enforcement: do not add crate-level `#![allow(...)]`
+// suppressions here or blanket `[lints.rust]` / `[lints.clippy]` allows in
+// `server/Cargo.toml`. Fix violations directly or add the narrowest
+// item-level allow with an inline justification comment.
 #![forbid(unsafe_code)]
-#![allow(clippy::too_many_arguments)]
-#![allow(clippy::type_complexity)]
-#![allow(clippy::should_implement_trait)]
-#![allow(clippy::duplicate_mod)]
-#![allow(clippy::manual_map)]
-#![allow(clippy::unnecessary_to_owned)]
-#![allow(clippy::redundant_closure)]
-#![allow(dead_code)]
-#![allow(unused_imports)]
-#![allow(unused_variables)]
-#![allow(private_interfaces)]
-#![allow(deprecated)]
 
 #[cfg(all(feature = "server-bin", feature = "chat-protocol-production-proof"))]
 compile_error!(
@@ -60,29 +18,30 @@ extern crate self as catbird_server;
 #[path = "common_tests.rs"]
 pub mod common;
 
-pub mod atproto_bytes;
+pub mod account_erasure;
+pub use labyrinth_protocol::atproto_bytes;
 pub mod auth;
 pub mod chat_protocol;
 pub mod config;
 pub mod crypto;
 pub mod db;
-pub mod device_utils;
 pub mod error;
 pub mod federation;
 pub mod handlers;
 pub mod health;
 pub mod identity;
-pub mod json_extract;
+#[cfg(feature = "compat-servers")]
 pub mod labyrinth;
 pub mod metrics;
 pub mod middleware;
-pub mod mls_group_info_verifier;
 pub mod moderation;
 pub mod push_gateway;
 pub mod realtime;
 pub mod rendezvous;
 pub mod sim_hooks;
+#[cfg(feature = "compat-servers")]
 pub mod space_host;
+pub mod space_primitives;
 pub mod storage;
 pub mod util;
 pub mod workers;

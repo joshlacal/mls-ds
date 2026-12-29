@@ -23,7 +23,7 @@ pub fn mint_jwt_with_lifetime(
     let header = json!({
         "alg": "ES256",
         "typ": "JWT",
-        "kid": format!("{issuer}#atproto")
+        "kid": "#atproto"
     });
     let claims = json!({
         "iss": issuer,

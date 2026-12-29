@@ -1,5 +1,17 @@
 //! Live-PostgreSQL tests for the clean-chat read-only device-directory
 //! projections (`chat_protocol::repository::device_directory`, Task 4 seal 2b).
+#![allow(
+    unused_imports,
+    unused_variables,
+    clippy::cloned_ref_to_slice_refs,
+    clippy::items_after_test_module,
+    clippy::large_enum_variant,
+    clippy::manual_is_multiple_of,
+    clippy::needless_borrows_for_generic_args,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::unnecessary_unwrap
+)]
 //!
 //! Proves `read_device_view` returns the full deviceView field set for a device
 //! by primary key with the pinned capability JSON, that the live package counts
@@ -26,7 +38,8 @@
 mod common;
 
 pub use catbird_server::{
-    atproto_bytes, atproto_conv, auth, config, crypto, handlers, identity, sim_hooks, util,
+    account_erasure, atproto_bytes, atproto_conv, auth, config, crypto, handlers, identity,
+    sim_hooks, util,
 };
 
 #[path = "common/chat_protocol_federation.rs"]

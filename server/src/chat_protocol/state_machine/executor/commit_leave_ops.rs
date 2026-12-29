@@ -310,9 +310,9 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_generic_com
         generation,
         state_version,
         epoch,
-        &coordinate.group_id().to_vec(),
-        &coordinate.group_context_hash().to_vec(),
-        &coordinate.confirmation_tag().to_vec(),
+        coordinate.group_id().as_ref(),
+        coordinate.group_context_hash().as_ref(),
+        coordinate.confirmation_tag().as_ref(),
         transition_id,
         applied_at,
     )
@@ -554,6 +554,7 @@ pub(in crate::chat_protocol::state_machine::executor) fn partition_leave_fulfill
     Ok(fulfilled_request_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::chat_protocol::state_machine::executor) async fn apply_leave_fulfillment(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     plan: &ConversationPersistencePlan,
@@ -740,9 +741,9 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_leave_fulfi
         generation,
         state_version,
         epoch,
-        &coordinate.group_id().to_vec(),
-        &coordinate.group_context_hash().to_vec(),
-        &coordinate.confirmation_tag().to_vec(),
+        coordinate.group_id().as_ref(),
+        coordinate.group_context_hash().as_ref(),
+        coordinate.confirmation_tag().as_ref(),
         transition_id,
         applied_at,
     )
