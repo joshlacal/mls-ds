@@ -1026,6 +1026,18 @@ async fn main() -> anyhow::Result<()> {
 
     let shutdown_token = tokio_util::sync::CancellationToken::new();
 
+    let shared_space_runtime =
+        catbird_server::space_host::SpaceHostConfig::from_env().map(|space_cfg| {
+            tracing::info!(
+                authority_did = %space_cfg.authority_did,
+                "Option A Conversation SpaceHost enabled (com.atproto.space.*)"
+            );
+            Arc::new(catbird_server::space_host::SpaceHostRuntime::new(
+                db_pool.clone(),
+                space_cfg,
+            ))
+        });
+
     let mut chat_runtime = catbird_server::handlers::chat::ChatRuntime::from_env_with_federation(
         sse_state.clone(),
         resolver.clone(),
@@ -1036,6 +1048,9 @@ async fn main() -> anyhow::Result<()> {
         tracing::error!("clean-chat runtime configuration rejected: {error}");
         std::process::exit(1);
     });
+    if let Some(space_rt) = shared_space_runtime.as_ref() {
+        chat_runtime = chat_runtime.with_space_host_runtime(Arc::clone(space_rt));
+    }
     if let Some((crypto, tombstones)) = recovery_shares {
         chat_runtime = chat_runtime.with_recovery_shares(crypto, tombstones);
     }
@@ -1287,20 +1302,11 @@ async fn main() -> anyhow::Result<()> {
         catbird_server::handlers::chat::chat_router::<AppState>().with_state(app_state.clone());
     let base_router = base_router.merge(chat_router);
 
-    let base_router =
-        if let Some(space_cfg) = catbird_server::space_host::SpaceHostConfig::from_env() {
-            tracing::info!(
-                authority_did = %space_cfg.authority_did,
-                "Option A Conversation SpaceHost enabled (com.atproto.space.*)"
-            );
-            let space_rt = Arc::new(catbird_server::space_host::SpaceHostRuntime::new(
-                db_pool.clone(),
-                space_cfg,
-            ));
-            base_router.merge(catbird_server::space_host::space_host_router(space_rt))
-        } else {
-            base_router
-        };
+    let base_router = if let Some(space_rt) = shared_space_runtime {
+        base_router.merge(catbird_server::space_host::space_host_router(space_rt))
+    } else {
+        base_router
+    };
 
     let base_router = if truthy_env_var("PARTRIDGE_ENABLED") || truthy_env_var("LABYRINTH_ENABLED")
     {

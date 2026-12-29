@@ -72,6 +72,7 @@ pub struct ChatRuntime {
     resolver: Option<Arc<crate::federation::DsResolver>>,
     commit_submitter: Option<Arc<crate::federation::commit_submitter::RemoteCommitSubmitter>>,
     space_host_config: Option<crate::space_host::SpaceHostConfig>,
+    space_host_runtime: std::sync::OnceLock<Arc<crate::space_host::SpaceHostRuntime>>,
     push_gateway_client: Option<Arc<crate::push_gateway::client::PushGatewayClient>>,
     clock: Arc<dyn crate::sim_hooks::DsClock>,
     spawner: Arc<dyn crate::sim_hooks::TaskSpawner>,
@@ -109,7 +110,10 @@ impl fmt::Debug for ChatRuntime {
                 "commit_submitter_configured",
                 &self.commit_submitter.is_some(),
             )
-            .field("space_host_configured", &self.space_host_config.is_some())
+            .field(
+                "space_host_configured",
+                &(self.space_host_config.is_some() || self.space_host_runtime.get().is_some()),
+            )
             .field(
                 "push_gateway_client_configured",
                 &self.push_gateway_client.is_some(),
@@ -238,6 +242,7 @@ impl ChatRuntime {
             resolver: None,
             commit_submitter: None,
             space_host_config,
+            space_host_runtime: std::sync::OnceLock::new(),
             push_gateway_client,
             clock: Arc::new(crate::sim_hooks::SystemDsClock),
             spawner: Arc::new(crate::sim_hooks::TokioTaskSpawner),
@@ -306,7 +311,52 @@ impl ChatRuntime {
             ),
         ));
         self.space_host_config = Some(config);
+        self.space_host_runtime = std::sync::OnceLock::new();
         self
+    }
+
+    /// Share an existing [`SpaceHostRuntime`] (including its warm `did_cache` and
+    /// bounded webhook dispatcher) across the SpaceHost router and post-commit chat hooks.
+    pub fn with_space_host_runtime(
+        mut self,
+        runtime: Arc<crate::space_host::SpaceHostRuntime>,
+    ) -> Self {
+        let cfg = runtime.config().clone();
+        if self.push_gateway_client.is_none() {
+            self.push_gateway_client = Some(Arc::new(
+                crate::push_gateway::client::PushGatewayClient::new_es256(
+                    cfg.authority_did.clone(),
+                    cfg.signing_key.clone(),
+                ),
+            ));
+        }
+        self.space_host_config = Some(cfg);
+        let cell = std::sync::OnceLock::new();
+        let _ = cell.set(runtime);
+        self.space_host_runtime = cell;
+        self
+    }
+
+    pub fn space_host_runtime(&self) -> Option<&Arc<crate::space_host::SpaceHostRuntime>> {
+        self.space_host_runtime.get()
+    }
+
+    fn resolve_space_host_runtime(
+        &self,
+        pool: &DbPool,
+    ) -> Option<Arc<crate::space_host::SpaceHostRuntime>> {
+        if let Some(rt) = self.space_host_runtime.get() {
+            return Some(Arc::clone(rt));
+        }
+        let cfg = self.space_host_config.clone()?;
+        let rt = self.space_host_runtime.get_or_init(|| {
+            Arc::new(
+                crate::space_host::SpaceHostRuntime::new(pool.clone(), cfg)
+                    .with_clock(Arc::clone(&self.clock))
+                    .with_spawner(Arc::clone(&self.spawner)),
+            )
+        });
+        Some(Arc::clone(rt))
     }
 
     /// Configure an offline deterministic allow-all relationship authority for the
@@ -692,10 +742,9 @@ impl ChatRuntime {
     /// Post-commit (`M-F04`) Space credential revocation + webhook fan-out across all active Spaces
     /// for `did` when one of `did`'s devices is revoked (`revokeDevice`).
     pub fn spawn_post_commit_device_revoked(&self, pool: &DbPool, did: &str) {
-        let Some(cfg) = self.space_host_config.clone() else {
+        let Some(host) = self.resolve_space_host_runtime(pool) else {
             return;
         };
-        let pool = pool.clone();
         let did = did.to_owned();
         let clock = Arc::clone(&self.clock);
         #[cfg(feature = "sim")]
@@ -704,7 +753,6 @@ impl ChatRuntime {
             "chat.post_commit.device_revoked",
             Box::pin(async move {
                 let fut = crate::sim_hooks::scope_ds_clock(clock, async move {
-                    let host = crate::space_host::SpaceHostRuntime::new(pool, cfg);
                     let _ = crate::space_host::revocation_fanout::revoke_user_space_credentials_across_conversations(
                         &host,
                         &did,
@@ -734,11 +782,10 @@ impl ChatRuntime {
         if endpoint != crate::chat_protocol::error::ChatEndpoint::CloseConversation {
             return;
         }
-        let Some(cfg) = self.space_host_config.clone() else {
+        let Some(host) = self.resolve_space_host_runtime(pool) else {
             return;
         };
         if let Some(prepared) = prepared_space {
-            let pool = pool.clone();
             let clock = Arc::clone(&self.clock);
             #[cfg(feature = "sim")]
             let sim_hooks = self.sim_hooks.clone();
@@ -746,7 +793,6 @@ impl ChatRuntime {
                 "chat.post_commit.close_conversation",
                 Box::pin(async move {
                     let fut = crate::sim_hooks::scope_ds_clock(clock, async move {
-                        let host = crate::space_host::SpaceHostRuntime::new(pool, cfg);
                         let _ =
                             crate::space_host::revocation_fanout::deliver_prepared_space_deleted(
                                 &host, prepared,
@@ -781,7 +827,6 @@ impl ChatRuntime {
             .or_else(|| val.pointer("/entry/generation"))
             .and_then(Value::as_i64)
             .unwrap_or(0);
-        let pool = pool.clone();
         let clock = Arc::clone(&self.clock);
         #[cfg(feature = "sim")]
         let sim_hooks = self.sim_hooks.clone();
@@ -789,7 +834,6 @@ impl ChatRuntime {
             "chat.post_commit.close_conversation",
             Box::pin(async move {
                 let fut = crate::sim_hooks::scope_ds_clock(clock, async move {
-                    let host = crate::space_host::SpaceHostRuntime::new(pool, cfg);
                     let _ =
                         crate::space_host::revocation_fanout::fan_out_space_deleted_for_conversation(
                             &host, cid, gen,
@@ -811,7 +855,7 @@ impl ChatRuntime {
     /// Post-commit (`M-F04`) Space credential revocation + webhook fan-out when a membership transition
     /// (`commit`, `policy`, `leaveCommit`, zero-leaf `leavePolicy`) removes or closes a participant period.
     pub fn spawn_post_commit_membership_transition(&self, pool: &DbPool, response_bytes: &[u8]) {
-        let Some(cfg) = self.space_host_config.clone() else {
+        let Some(host) = self.resolve_space_host_runtime(pool) else {
             return;
         };
         let Ok(val) = serde_json::from_slice::<Value>(response_bytes) else {
@@ -830,7 +874,6 @@ impl ChatRuntime {
             .or_else(|| val.pointer("/generation"))
             .and_then(Value::as_i64)
             .unwrap_or(0);
-        let pool = pool.clone();
         let clock = Arc::clone(&self.clock);
         #[cfg(feature = "sim")]
         let sim_hooks = self.sim_hooks.clone();
@@ -838,7 +881,6 @@ impl ChatRuntime {
             "chat.post_commit.membership_transition",
             Box::pin(async move {
                 let fut = crate::sim_hooks::scope_ds_clock(clock, async move {
-                    let host = crate::space_host::SpaceHostRuntime::new(pool, cfg);
                     let _ = crate::space_host::revocation_fanout::revoke_inactive_space_credentials_for_conversation(
                         &host,
                         cid,
