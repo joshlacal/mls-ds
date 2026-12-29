@@ -131,6 +131,7 @@ pub(crate) async fn record_active_device_day_for_state(
 /// Record that a non-dormant active device was authenticated on the UTC day of
 /// `at`. See [`record_active_device_day_for_state`] for dormancy wake-up
 /// semantics.
+#[cfg(test)]
 pub(crate) async fn record_active_device_day(
     pool: &sqlx::PgPool,
     user_did: &str,

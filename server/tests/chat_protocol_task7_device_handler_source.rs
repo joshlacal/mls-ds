@@ -1,4 +1,5 @@
 //! Source-level composition checks for the active device handlers.
+#![allow(clippy::single_element_loop)]
 //! This independent target builds the real production library without the
 //! legacy `#[path]` fixture topology used by the ignored live-DB handler suite.
 
@@ -104,7 +105,8 @@ fn bootstrap_completion_and_effect_adapters_keep_verified_authority_internal() {
     let auth = include_str!("../src/chat_protocol/repository/auth.rs");
     let prelude = include_str!("../src/chat_protocol/repository/prelude.rs");
 
-    for admission in ["impl EnrollmentOperationAdmission"] {
+    {
+        let admission = "impl EnrollmentOperationAdmission";
         let block = auth
             .split_once(admission)
             .expect("admission implementation exists")

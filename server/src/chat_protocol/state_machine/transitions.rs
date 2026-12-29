@@ -297,14 +297,20 @@ impl RequestEvidence {
         &self.durable_row_digest
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn request_digest(&self) -> &[u8; 32] {
         &self.request_digest
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn signature(&self) -> &[u8; 64] {
         &self.signature
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn signed_request_bytes(&self) -> &[u8] {
         &self.signed_request_bytes
     }
@@ -378,7 +384,7 @@ pub(in crate::chat_protocol) enum RecoveryPlannedKind {
 /// Sealed output of a planner that consumed exactly one opaque Recovery input.
 /// The executor facade receives only the persistence plan and the canonical
 /// control row minted here; the route never supplies event payload bytes.
-pub(in crate::chat_protocol) struct PlannedRecoveryMutation {
+pub(crate) struct PlannedRecoveryMutation {
     pub(in crate::chat_protocol::state_machine) transition: PlannedTransition,
     pub(in crate::chat_protocol::state_machine) scope_authority: ScopeBoundBusinessAuthority,
     pub(in crate::chat_protocol::state_machine) completion: OperationCompletionGuard,
@@ -389,19 +395,19 @@ pub(in crate::chat_protocol) struct PlannedRecoveryMutation {
     pub(in crate::chat_protocol::state_machine) kind: RecoveryPlannedKind,
 }
 
+pub(in crate::chat_protocol) type PlannedRecoveryMutationParts = (
+    PlannedTransition,
+    ScopeBoundBusinessAuthority,
+    OperationCompletionGuard,
+    RecoveryPreludePrewriteWitness,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    RecoveryPersistenceWitness,
+    RecoveryPlannedKind,
+);
+
 impl PlannedRecoveryMutation {
-    pub(in crate::chat_protocol) fn into_parts(
-        self,
-    ) -> (
-        PlannedTransition,
-        ScopeBoundBusinessAuthority,
-        OperationCompletionGuard,
-        RecoveryPreludePrewriteWitness,
-        Option<Vec<u8>>,
-        Option<Vec<u8>>,
-        RecoveryPersistenceWitness,
-        RecoveryPlannedKind,
-    ) {
+    pub(in crate::chat_protocol) fn into_parts(self) -> PlannedRecoveryMutationParts {
         (
             self.transition,
             self.scope_authority,
@@ -415,7 +421,7 @@ impl PlannedRecoveryMutation {
     }
 }
 
-pub(in crate::chat_protocol) struct PlannedClientRecoveryExpiry {
+pub(crate) struct PlannedClientRecoveryExpiry {
     pub(in crate::chat_protocol::state_machine) transition: PlannedTransition,
     pub(in crate::chat_protocol::state_machine) scope_authority: ScopeBoundBusinessAuthority,
     pub(in crate::chat_protocol::state_machine) completion: OperationCompletionGuard,
@@ -452,7 +458,7 @@ impl PlannedClientRecoveryExpiry {
     }
 }
 
-pub(in crate::chat_protocol) struct PlannedSchedulerRecoveryExpiry {
+pub(crate) struct PlannedSchedulerRecoveryExpiry {
     pub(in crate::chat_protocol::state_machine) transition: PlannedTransition,
     pub(in crate::chat_protocol::state_machine) recovery_request_id: Uuid,
     pub(in crate::chat_protocol::state_machine) terminal_at: ServerTimestamp,
