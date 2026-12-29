@@ -64,6 +64,7 @@ pub(crate) async fn enforce_ordinary_mutation(
         LeafRecoveryRequest(p) => p.body(),
         LeafRecoveryCancellation(p) => p.body(),
         LeafRecoveryFulfillment(p) => p.body(),
+        BatchMembershipFulfillment(p) => p.body(),
         ConversationClose(p) => p.body(),
         LeaveRequest(p) => p.body(),
         ZeroLeafLeave(p) => p.body(),

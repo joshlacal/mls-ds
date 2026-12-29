@@ -32,10 +32,10 @@ use tls_codec::{
 };
 
 use super::snapshot::{
-    decode_public_group_snapshot, encode_public_group_snapshot,
-    expected_update_path_ciphertext_counts, public_group_snapshot_binding,
-    PublicGroupSnapshotBinding, PublicGroupSnapshotCoordinate, PublicGroupSnapshotLifecycle,
-    PublicGroupState, MAX_PROTOCOL_INTEGER,
+    decode_public_group_snapshot, encode_and_bind_public_group_snapshot,
+    encode_public_group_snapshot, expected_update_path_ciphertext_counts_from_tree,
+    BinaryPublicStorage, PublicGroupSnapshotBinding, PublicGroupSnapshotCoordinate,
+    PublicGroupSnapshotLifecycle, PublicGroupState, MAX_PROTOCOL_INTEGER,
 };
 use super::{xwing_kem_output_is_valid, xwing_public_key_is_valid};
 
@@ -71,10 +71,15 @@ pub const PARTRIDGE_EPOCH_FLOOR_EXTENSION_LEN: usize = 58;
 /// KeyPackages are bounded before any TLS decoder can allocate.
 pub const MAX_KEY_PACKAGE_WIRE_BYTES: usize = 64 * 1024;
 pub const MAX_PUBLIC_MESSAGE_WIRE_BYTES: usize = 1_048_576;
+pub const MAX_PUBLIC_MESSAGE_WIRE_BYTES_CHANNEL: usize = 4 * 1_048_576;
 pub const MAX_PRIVATE_MESSAGE_WIRE_BYTES: usize = 1_048_576;
 pub const MAX_GROUP_INFO_WIRE_BYTES: usize = 1_048_576;
 pub const MAX_WELCOME_WIRE_BYTES: usize = 1_048_576;
+pub const MAX_WELCOME_WIRE_BYTES_CHANNEL: usize = 4 * 1_048_576;
 pub const MAX_WELCOME_RECIPIENTS: usize = 100;
+pub const MAX_CHANNEL_LEAVES: usize = 2_000;
+pub const MAX_COMMIT_PROPOSALS_CHANNEL: usize = 128;
+pub const MAX_BATCH_WELCOME_RECIPIENTS: usize = 64;
 /// Clean-protocol packages must remain usable for at least ten minutes.
 pub const MIN_KEY_PACKAGE_REMAINING_SECONDS: u64 = 10 * 60;
 /// Clean-protocol package validity spans at most 30 days plus one hour of
@@ -491,6 +496,7 @@ pub struct ProcessedPublicCommit {
     next_state: PublicGroupState,
     next_snapshot: Vec<u8>,
     next_binding: PublicGroupSnapshotBinding,
+    exported_ratchet_tree: Vec<u8>,
     adds: Vec<ValidatedCommitAdd>,
     removes: Vec<ValidatedCommitRemove>,
     sender_update: ValidatedCommitSenderUpdate,
@@ -520,6 +526,10 @@ impl ProcessedPublicCommit {
         &self.next_binding
     }
 
+    pub fn exported_ratchet_tree(&self) -> &[u8] {
+        &self.exported_ratchet_tree
+    }
+
     pub fn adds(&self) -> &[ValidatedCommitAdd] {
         &self.adds
     }
@@ -534,6 +544,28 @@ impl ProcessedPublicCommit {
 
     pub fn into_next_state(self) -> PublicGroupState {
         self.next_state
+    }
+
+    pub fn into_parts(
+        self,
+    ) -> (
+        PublicGroupState,
+        Vec<u8>,
+        PublicGroupSnapshotBinding,
+        Vec<u8>,
+        Vec<ValidatedCommitAdd>,
+        Vec<ValidatedCommitRemove>,
+        ValidatedCommitSenderUpdate,
+    ) {
+        (
+            self.next_state,
+            self.next_snapshot,
+            self.next_binding,
+            self.exported_ratchet_tree,
+            self.adds,
+            self.removes,
+            self.sender_update,
+        )
     }
 }
 
@@ -1132,6 +1164,7 @@ fn validate_wire_commit_update_path(inner: &mut &[u8]) -> Result<Vec<usize>, Wir
 
 fn raw_commit_profile(
     bytes: &[u8],
+    max_proposals: usize,
 ) -> Result<(Vec<RawCommitProposalKind>, Vec<usize>), WireValidationError> {
     std::panic::catch_unwind(AssertUnwindSafe(|| {
         let mut inner = bytes.get(4..).ok_or(WireValidationError::Truncated)?;
@@ -1191,7 +1224,7 @@ fn raw_commit_profile(
                 return Err(WireValidationError::DuplicateCommitProposal);
             }
             kinds.push(kind);
-            if kinds.len() > MAX_WELCOME_RECIPIENTS {
+            if kinds.len() > max_proposals {
                 return Err(WireValidationError::TooManyCommitProposals);
             }
         }
@@ -1209,12 +1242,24 @@ pub fn validate_public_commit(
     bytes: &[u8],
     max_bytes: usize,
 ) -> Result<ValidatedPublicCommit, WireValidationError> {
-    let message = preflight_exact_message(
+    validate_public_commit_with_limits(
         bytes,
-        WireFormat::PublicMessage,
         max_bytes,
         MAX_PUBLIC_MESSAGE_WIRE_BYTES,
-    )?;
+        MAX_WELCOME_RECIPIENTS,
+    )
+}
+
+/// Channel-capable variant of [`validate_public_commit`] with explicit hard
+/// byte cap (`MAX_PUBLIC_MESSAGE_WIRE_BYTES_CHANNEL` = 4 MiB) and proposal cap
+/// (`MAX_COMMIT_PROPOSALS_CHANNEL` = 128).
+pub fn validate_public_commit_with_limits(
+    bytes: &[u8],
+    max_bytes: usize,
+    hard_cap: usize,
+    max_proposals: usize,
+) -> Result<ValidatedPublicCommit, WireValidationError> {
+    let message = preflight_exact_message(bytes, WireFormat::PublicMessage, max_bytes, hard_cap)?;
     let public_message = match message.extract() {
         MlsMessageBodyIn::PublicMessage(message) => message,
         _ => {
@@ -1252,7 +1297,7 @@ pub fn validate_public_commit(
         return Err(WireValidationError::NonCanonicalEncoding);
     }
     let aad = public_message_aad(bytes)?;
-    let (raw_proposals, path_ciphertext_counts) = raw_commit_profile(bytes)?;
+    let (raw_proposals, path_ciphertext_counts) = raw_commit_profile(bytes, max_proposals)?;
     Ok(ValidatedPublicCommit {
         group_id: public_message.group_id().as_slice().to_vec(),
         epoch: public_message.epoch().as_u64(),
@@ -1369,15 +1414,41 @@ fn process_public_commit_with_max(
     policy: PublicCommitValidationPolicy<'_>,
     max_lifetime_seconds: u64,
 ) -> Result<ProcessedPublicCommit, WireValidationError> {
-    if policy.max_members == 0 {
-        return Err(WireValidationError::InvalidLimit);
-    }
-    let maximum_members = policy.max_members.min(MAX_WELCOME_RECIPIENTS);
     let prior_snapshot = encode_public_group_snapshot(prior_state)
         .map_err(|_| WireValidationError::InvalidPublicState)?;
-    let prior_binding = policy.trusted_prior_binding;
-    let mut next_state = decode_public_group_snapshot(&prior_snapshot, prior_binding)
+    let next_state = decode_public_group_snapshot(&prior_snapshot, policy.trusted_prior_binding)
         .map_err(|_| WireValidationError::InvalidPublicState)?;
+    process_public_commit_owned(
+        next_state,
+        commit,
+        policy,
+        max_lifetime_seconds,
+        MAX_WELCOME_RECIPIENTS,
+        MAX_WELCOME_RECIPIENTS,
+    )
+}
+
+/// Single-decode, single-merge, single-encode commit processor taking ownership
+/// of a freshly decoded disposable [`PublicGroupState`].
+///
+/// Eliminates the legacy 4-decode / 3-encode snapshot cycle on commit
+/// validation: `next_state` is merged in-place into fresh binary v4 storage,
+/// encoded and tree-hash-verified once via [`encode_and_bind_public_group_snapshot`],
+/// and its exported canonical TLS `RatchetTree` is reused both for UpdatePath
+/// cardinality validation and for optional `chat.epoch_ratchet_trees` storage.
+pub fn process_public_commit_owned(
+    mut next_state: PublicGroupState,
+    commit: ValidatedPublicCommit,
+    policy: PublicCommitValidationPolicy<'_>,
+    max_lifetime_seconds: u64,
+    max_members_hard_cap: usize,
+    max_proposals: usize,
+) -> Result<ProcessedPublicCommit, WireValidationError> {
+    if policy.max_members == 0 || max_members_hard_cap == 0 || max_proposals == 0 {
+        return Err(WireValidationError::InvalidLimit);
+    }
+    let maximum_members = policy.max_members.min(max_members_hard_cap);
+    let prior_binding = policy.trusted_prior_binding;
 
     if commit.group_id() != prior_binding.group_id() || commit.epoch() != prior_binding.epoch() {
         return Err(WireValidationError::CommitCoordinateMismatch);
@@ -1397,7 +1468,7 @@ fn process_public_commit_with_max(
         _ => return Err(WireValidationError::NonMemberCommitSender),
     };
 
-    let prior_members = prior_state
+    let prior_members = next_state
         .public_group()
         .members()
         .map(|member| (member.index.u32(), member))
@@ -1419,7 +1490,7 @@ fn process_public_commit_with_max(
         next_state
             .public_group()
             .process_message_with_lifetime_policy(
-                next_state.provider().crypto(),
+                next_state.crypto(),
                 protocol_message,
                 LeafNodeLifetimePolicy::VerifyAt(policy.now_unix_seconds),
             )
@@ -1458,7 +1529,7 @@ fn process_public_commit_with_max(
         // from collapsing into a smaller, apparently valid effect set.
         return Err(WireValidationError::DuplicateCommitProposal);
     }
-    if proposal_count > MAX_WELCOME_RECIPIENTS {
+    if proposal_count > max_proposals {
         return Err(WireValidationError::TooManyCommitProposals);
     }
 
@@ -1577,25 +1648,13 @@ fn process_public_commit_with_max(
         return Err(WireValidationError::CommitCoordinateMismatch);
     }
 
-    let merge_result = {
-        let (provider, public_group) = next_state.parts_mut();
-        std::panic::catch_unwind(AssertUnwindSafe(|| {
-            public_group.merge_commit(provider.storage(), *staged_commit)
-        }))
-    };
-    merge_result
-        .map_err(|_| WireValidationError::InvalidPublicCommit)?
+    next_state
+        .merge_commit_into_v4(*staged_commit)
         .map_err(|_| WireValidationError::InvalidPublicCommit)?;
 
-    let next_snapshot = encode_public_group_snapshot(&next_state)
-        .map_err(|_| WireValidationError::InvalidPublicState)?;
-    let next_binding =
-        public_group_snapshot_binding(&next_state, &next_snapshot, policy.expected_next_coordinate)
+    let (next_snapshot, next_binding, exported_ratchet_tree) =
+        encode_and_bind_public_group_snapshot(&next_state, policy.expected_next_coordinate)
             .map_err(|_| WireValidationError::CommitCoordinateMismatch)?;
-    // Reloading is both the atomicity boundary and the cross-record coherence
-    // proof for the exact bytes handed to persistence.
-    next_state = decode_public_group_snapshot(&next_snapshot, &next_binding)
-        .map_err(|_| WireValidationError::InvalidPublicState)?;
 
     if next_binding.group_id() != prior_binding.group_id()
         || next_binding.epoch() != expected_next_epoch
@@ -1670,9 +1729,12 @@ fn process_public_commit_with_max(
         });
     }
 
-    let expected_ciphertext_counts =
-        expected_update_path_ciphertext_counts(&next_state, sender_index, &matched_add_indices)
-            .map_err(|_| WireValidationError::InconsistentCommitEffects)?;
+    let expected_ciphertext_counts = expected_update_path_ciphertext_counts_from_tree(
+        &exported_ratchet_tree,
+        sender_index,
+        &matched_add_indices,
+    )
+    .map_err(|_| WireValidationError::InconsistentCommitEffects)?;
     if path_ciphertext_counts != expected_ciphertext_counts {
         return Err(WireValidationError::InvalidCommitUpdatePath);
     }
@@ -1681,6 +1743,7 @@ fn process_public_commit_with_max(
         next_state,
         next_snapshot,
         next_binding,
+        exported_ratchet_tree,
         adds,
         removes,
         sender_update: ValidatedCommitSenderUpdate {
@@ -1830,22 +1893,23 @@ pub fn validate_group_info(
         });
     }
 
-    let provider = openmls_libcrux_crypto::Provider::new()
+    let crypto = openmls_libcrux_crypto::CryptoProvider::new()
         .map_err(|_| WireValidationError::ProviderInitialization)?;
+    let storage = BinaryPublicStorage::default();
     let expected_public_key = SignaturePublicKey::from(policy.expected_signature_key)
         .into_signature_public_key_enriched(
             verifiable_group_info.ciphersuite().signature_algorithm(),
         );
     std::panic::catch_unwind(AssertUnwindSafe(|| {
-        verifiable_group_info.verify_no_out(provider.crypto(), &expected_public_key)
+        verifiable_group_info.verify_no_out(&crypto, &expected_public_key)
     }))
     .map_err(|_| WireValidationError::WrongGroupInfoSigner)?
     .map_err(|_| WireValidationError::WrongGroupInfoSigner)?;
 
     let (public_group, _group_info) = std::panic::catch_unwind(AssertUnwindSafe(|| {
         PublicGroup::from_external_with_lifetime_policy(
-            provider.crypto(),
-            provider.storage(),
+            &crypto,
+            &storage,
             ratchet_tree,
             verifiable_group_info,
             ProposalStore::new(),
@@ -1885,7 +1949,7 @@ pub fn validate_group_info(
         canonical_bytes: canonical,
         group_context_hash,
         confirmation_tag,
-        public_state: PublicGroupState::new(provider, public_group),
+        public_state: PublicGroupState::new_binary(crypto, storage, public_group),
     })
 }
 
@@ -1971,6 +2035,200 @@ pub fn validate_welcome(
         inner_bytes: canonical[4..].to_vec(),
         key_package_refs,
     })
+}
+
+/// One validated `EncryptedGroupSecrets` entry extracted from a multi-recipient
+/// batch Welcome without decrypting it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedBatchWelcomeEntry {
+    key_package_ref: [u8; 32],
+    encrypted_group_secrets_bytes: Vec<u8>,
+    encrypted_group_secrets_sha256: [u8; 32],
+}
+
+impl ValidatedBatchWelcomeEntry {
+    pub fn key_package_ref(&self) -> &[u8; 32] {
+        &self.key_package_ref
+    }
+
+    pub fn encrypted_group_secrets_bytes(&self) -> &[u8] {
+        &self.encrypted_group_secrets_bytes
+    }
+
+    pub fn encrypted_group_secrets_sha256(&self) -> &[u8; 32] {
+        &self.encrypted_group_secrets_sha256
+    }
+}
+
+/// Validated multi-recipient (1..=64) batch Welcome decomposed into its single
+/// shared `encrypted_group_info` blob and per-recipient `EncryptedGroupSecrets`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedBatchWelcome {
+    ciphersuite: u16,
+    encrypted_group_info: Vec<u8>,
+    shared_encrypted_group_info_sha256: [u8; 32],
+    entries: Vec<ValidatedBatchWelcomeEntry>,
+}
+
+impl ValidatedBatchWelcome {
+    pub fn ciphersuite(&self) -> u16 {
+        self.ciphersuite
+    }
+
+    pub fn encrypted_group_info(&self) -> &[u8] {
+        &self.encrypted_group_info
+    }
+
+    pub fn shared_encrypted_group_info_sha256(&self) -> &[u8; 32] {
+        &self.shared_encrypted_group_info_sha256
+    }
+
+    pub fn entries(&self) -> &[ValidatedBatchWelcomeEntry] {
+        &self.entries
+    }
+}
+
+/// Validate one exact wire-format-3 multi-recipient batch Welcome (1..=64
+/// recipients) and compute the per-component SHA-256 bindings:
+/// - `shared_encrypted_group_info_sha256 = SHA256(welcome.encrypted_group_info.as_slice())`
+/// - `encrypted_group_secrets_sha256 = SHA256(egs.tls_serialize_detached())`
+pub fn validate_batch_welcome(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<ValidatedBatchWelcome, WireValidationError> {
+    let message = preflight_exact_message(
+        bytes,
+        WireFormat::Welcome,
+        max_bytes,
+        MAX_WELCOME_WIRE_BYTES_CHANNEL,
+    )?;
+    let welcome = match message.extract() {
+        MlsMessageBodyIn::Welcome(welcome) => welcome,
+        _ => {
+            return Err(WireValidationError::WrongWireFormat {
+                expected: WireFormat::Welcome,
+                actual: u16::from_be_bytes([bytes[2], bytes[3]]),
+            })
+        }
+    };
+    let canonical = canonical_wrapped(WireFormat::Welcome, &welcome)?;
+    if canonical != bytes {
+        return Err(WireValidationError::NonCanonicalEncoding);
+    }
+    let envelope = tls_deserialize_exact_no_panic::<WireWelcomeEnvelope>(&canonical)
+        .map_err(|_| WireValidationError::Malformed)?;
+    if envelope
+        .tls_serialize_detached()
+        .map_err(|_| WireValidationError::Malformed)?
+        != canonical
+    {
+        return Err(WireValidationError::NonCanonicalEncoding);
+    }
+    let actual_ciphersuite = envelope.welcome.ciphersuite;
+    if actual_ciphersuite != XWING_CIPHERSUITE as u16 {
+        return Err(WireValidationError::UnsupportedCiphersuite {
+            actual: actual_ciphersuite,
+        });
+    }
+    if envelope.welcome.secrets.is_empty() {
+        return Err(WireValidationError::EmptyWelcome);
+    }
+    if envelope.welcome.secrets.len() > MAX_BATCH_WELCOME_RECIPIENTS {
+        return Err(WireValidationError::TooManyWelcomeRecipients {
+            actual: envelope.welcome.secrets.len(),
+            maximum: MAX_BATCH_WELCOME_RECIPIENTS,
+        });
+    }
+    let encrypted_group_info = envelope.welcome.encrypted_group_info.as_slice().to_vec();
+    if encrypted_group_info.len() < 16 {
+        return Err(WireValidationError::InvalidHpkeCiphertext);
+    }
+    let shared_encrypted_group_info_sha256: [u8; 32] = Sha256::digest(&encrypted_group_info).into();
+
+    let mut seen = HashSet::with_capacity(envelope.welcome.secrets.len());
+    let mut entries = Vec::with_capacity(envelope.welcome.secrets.len());
+    for encrypted_group_secrets in &envelope.welcome.secrets {
+        validate_xwing_kem_output(
+            encrypted_group_secrets
+                .encrypted_group_secrets
+                .kem_output
+                .as_slice(),
+        )?;
+        if encrypted_group_secrets
+            .encrypted_group_secrets
+            .ciphertext
+            .as_slice()
+            .len()
+            < 16
+        {
+            return Err(WireValidationError::InvalidHpkeCiphertext);
+        }
+        let raw_ref: [u8; 32] = encrypted_group_secrets
+            .new_member
+            .as_slice()
+            .try_into()
+            .map_err(|_| WireValidationError::WrongWelcomeKeyPackageRefLength {
+                actual: encrypted_group_secrets.new_member.as_slice().len(),
+            })?;
+        if !seen.insert(raw_ref) {
+            return Err(WireValidationError::DuplicateWelcomeKeyPackageRef);
+        }
+        let egs_bytes = encrypted_group_secrets
+            .tls_serialize_detached()
+            .map_err(|_| WireValidationError::Malformed)?;
+        let egs_sha256: [u8; 32] = Sha256::digest(&egs_bytes).into();
+        entries.push(ValidatedBatchWelcomeEntry {
+            key_package_ref: raw_ref,
+            encrypted_group_secrets_bytes: egs_bytes,
+            encrypted_group_secrets_sha256: egs_sha256,
+        });
+    }
+    Ok(ValidatedBatchWelcome {
+        ciphersuite: actual_ciphersuite,
+        encrypted_group_info,
+        shared_encrypted_group_info_sha256,
+        entries,
+    })
+}
+
+/// Reconstruct a canonical single-recipient `MLSMessage(Welcome)` from one
+/// stored `EncryptedGroupSecrets` TLS slice and the shared raw
+/// `encrypted_group_info` ciphertext bytes.
+pub fn rebuild_single_recipient_welcome(
+    ciphersuite: u16,
+    encrypted_group_secrets_bytes: &[u8],
+    encrypted_group_info_bytes: &[u8],
+) -> Result<Vec<u8>, WireValidationError> {
+    if ciphersuite != XWING_CIPHERSUITE as u16 {
+        return Err(WireValidationError::UnsupportedCiphersuite {
+            actual: ciphersuite,
+        });
+    }
+    if encrypted_group_info_bytes.len() < 16 {
+        return Err(WireValidationError::InvalidHpkeCiphertext);
+    }
+    let egs =
+        tls_deserialize_exact_no_panic::<WireEncryptedGroupSecrets>(encrypted_group_secrets_bytes)
+            .map_err(|_| WireValidationError::Malformed)?;
+    if egs
+        .tls_serialize_detached()
+        .map_err(|_| WireValidationError::Malformed)?
+        != encrypted_group_secrets_bytes
+    {
+        return Err(WireValidationError::NonCanonicalEncoding);
+    }
+    let envelope = WireWelcomeEnvelope {
+        version: MLS_1_0_WIRE_VALUE,
+        wire_format: WireFormat::Welcome as u16,
+        welcome: WireWelcome {
+            ciphersuite,
+            secrets: vec![egs],
+            encrypted_group_info: VLBytes::new(encrypted_group_info_bytes.to_vec()),
+        },
+    };
+    envelope
+        .tls_serialize_detached()
+        .map_err(|_| WireValidationError::Malformed)
 }
 
 /// Validate one exact wire-format-2 Application ciphertext and expose only

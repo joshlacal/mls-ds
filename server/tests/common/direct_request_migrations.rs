@@ -46,7 +46,7 @@ pub fn reviewed_baseline() -> [BaselineMigration; 14] {
     ]
 }
 
-pub fn reviewed_request_migrations() -> [BaselineMigration; 85] {
+pub fn reviewed_request_migrations() -> [BaselineMigration; 86] {
     [
         baseline!(20260919000001, "direct request preparation", "20260919000001_direct_request_preparation.sql", "d4d3527aa77b8fe91d8d754f72290b682571cc6731866d72c059f10d4b2f7cf8ef629069737addeedaabd6f6eee682ca"),
         baseline!(20260919000002, "direct request publication", "20260919000002_direct_request_publication.sql", "7fda0b09fcdef20e4da2e1701f6a56c12f636f7881b46e2f6e249cb0d5fc2aa63c734dc07cbb543169398253e29cec9e"),
@@ -133,6 +133,7 @@ pub fn reviewed_request_migrations() -> [BaselineMigration; 85] {
         baseline!(20261224000001, "restore historical bootstrap invitation quota", "20261224000001_restore_historical_bootstrap_invitation_quota.sql", "a512e32e58d75c467cbbcf1d2e87db18fc3ffe7e341d38ee4fe7ab16f14f9c24a20e04056fcf98b131a3b8bc7dcab9c2"),
         baseline!(20261225000001, "chat account deletion records", "20261225000001_chat_account_deletion_records.sql", "218375d326eac1fb2b356a53af80b6037cce607bbfec67e2250b7ae92b05010ca758ad7fe344415905bf867c80e7704e"),
         baseline!(20261228000001, "channel kind and moderator role", "20261228000001_channel_kind_and_moderator_role.sql", "952e026494347c8b9de52ffe9b14a40a582f47af4cd4bc5803f81f456f269ae5ac6701f897e5d352cd600bbfe612d816"),
+        baseline!(20261229000002, "channel scaling v4", "20261229000002_channel_scaling_v4.sql", "b4f45bc2046c7268c6f7a41ff4e5ca99212e5da90ce58658a455715115fbc7db37bae696d7c902cba193d7343c50037d"),
     ]
 }
 pub fn reviewed_auth_replay_prerequisite() -> BaselineMigration {

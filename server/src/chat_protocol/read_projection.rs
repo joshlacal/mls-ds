@@ -1810,6 +1810,10 @@ pub(crate) struct CheckedConversationState {
     sequencer_did: Did,
     sequencer_term: i64,
     snapshot_seq: i64,
+    member_count: Option<i64>,
+    leaf_count: Option<i64>,
+    roster_version: Option<i64>,
+    roster_truncated: Option<bool>,
 }
 
 pub(crate) struct CheckedConversationRemoval {
@@ -1848,6 +1852,29 @@ impl ConversationProjectionSource {
             ));
         }
         state.direct_request = Some(request);
+        Ok(self)
+    }
+
+    pub(crate) fn with_roster_metadata(
+        mut self,
+        member_count: i64,
+        leaf_count: i64,
+        roster_version: i64,
+        roster_truncated: bool,
+    ) -> Result<Self, ProjectionError> {
+        let Self::State(state) = &mut self else {
+            return Err(source_inconsistency(
+                "rosterVersion",
+                "roster metadata requires conversation state",
+            ));
+        };
+        checked_sequence(member_count, 0, "memberCount")?;
+        checked_sequence(leaf_count, 0, "leafCount")?;
+        checked_sequence(roster_version, 0, "rosterVersion")?;
+        state.member_count = Some(member_count);
+        state.leaf_count = Some(leaf_count);
+        state.roster_version = Some(roster_version);
+        state.roster_truncated = roster_truncated.then_some(true);
         Ok(self)
     }
 
@@ -1906,6 +1933,10 @@ impl ConversationProjectionSource {
             sequencer_did,
             sequencer_term,
             snapshot_seq,
+            member_count: None,
+            leaf_count: None,
+            roster_version: None,
+            roster_truncated: None,
         }))
     }
 
@@ -1990,6 +2021,8 @@ pub(crate) struct RetainedWelcomeProjectionSource {
     recipient_device_id: String,
     provenance: CheckedWelcomeProvenance,
     expires_at: chat_dto::CanonicalDatetime,
+    shared_encrypted_group_info_sha256: Option<Bytes>,
+    encrypted_group_secrets_sha256: Option<Bytes>,
 }
 
 impl RetainedWelcomeProjectionSource {
@@ -2042,7 +2075,30 @@ impl RetainedWelcomeProjectionSource {
             recipient_device_id: String::from(recipient_device_id),
             provenance,
             expires_at,
+            shared_encrypted_group_info_sha256: None,
+            encrypted_group_secrets_sha256: None,
         })
+    }
+
+    pub(crate) fn with_batch_hashes(
+        mut self,
+        shared_encrypted_group_info_sha256: &[u8],
+        encrypted_group_secrets_sha256: &[u8],
+    ) -> Result<Self, ProjectionError> {
+        checked_exact_bytes(
+            shared_encrypted_group_info_sha256,
+            EXACT_SHA256_BYTES,
+            "welcome.sharedEncryptedGroupInfoSha256",
+        )?;
+        checked_exact_bytes(
+            encrypted_group_secrets_sha256,
+            EXACT_SHA256_BYTES,
+            "welcome.encryptedGroupSecretsSha256",
+        )?;
+        self.shared_encrypted_group_info_sha256 =
+            Some(Bytes(shared_encrypted_group_info_sha256.to_vec()));
+        self.encrypted_group_secrets_sha256 = Some(Bytes(encrypted_group_secrets_sha256.to_vec()));
+        Ok(self)
     }
 }
 
@@ -2521,7 +2577,7 @@ pub(crate) fn conversation_state_view(
         cipher_suite: state.cipher_suite.clone(),
         conversation_kind: state.conversation_kind.clone(),
         coordinates: conversation_coordinates_dto(&state.coordinates),
-        leaf_count: None,
+        leaf_count: state.leaf_count,
         leaves: state
             .leaves
             .iter()
@@ -2535,7 +2591,7 @@ pub(crate) fn conversation_state_view(
                 extra_data: None,
             })
             .collect(),
-        member_count: None,
+        member_count: state.member_count,
         metadata_snapshot: Box::new(chat_dto::MetadataSnapshot {
             coordinate: chat_dto::MetadataCryptoContext {
                 conversation_id: state.metadata_snapshot.coordinate.conversation_id.clone(),
@@ -2624,8 +2680,8 @@ pub(crate) fn conversation_state_view(
                 extra_data: None,
             })
             .collect(),
-        roster_truncated: None,
-        roster_version: None,
+        roster_truncated: state.roster_truncated,
+        roster_version: state.roster_version,
         sequencer_did: Some(state.sequencer_did.clone()),
         sequencer_term: Some(state.sequencer_term),
         snapshot_seq: state.snapshot_seq,
@@ -2691,7 +2747,7 @@ pub(crate) fn welcome_view(
     Ok(chat_dto::WelcomeView {
         conversation_id: source.conversation_id.clone(),
         coordinates: conversation_coordinates_dto(&source.coordinates),
-        encrypted_group_secrets_sha256: None,
+        encrypted_group_secrets_sha256: source.encrypted_group_secrets_sha256.clone(),
         expires_at: source.expires_at.clone(),
         opaque_welcome: source.opaque_welcome.clone(),
         provenance: chat_dto::RecoveryWelcomeProvenance {
@@ -2702,7 +2758,7 @@ pub(crate) fn welcome_view(
         recipient_device_id: source.recipient_device_id.clone(),
         recipient_did: source.recipient_did.clone(),
         sha256: source.sha256.clone(),
-        shared_encrypted_group_info_sha256: None,
+        shared_encrypted_group_info_sha256: source.shared_encrypted_group_info_sha256.clone(),
         status: source.status.clone(),
         transition_seq: source.transition_seq,
         welcome_id: source.welcome_id.clone(),

@@ -117,6 +117,13 @@ struct PreviewRateLimiterState {
 const DEFAULT_PREVIEW_RATE_LIMIT_PER_MIN: u32 = 30;
 const PREVIEW_RATE_WINDOW_SECS: i64 = 60;
 const PREVIEW_RATE_MAX_TRACKED_IPS: usize = 16_384;
+/// Default bounded concurrency for large-channel (>100 leaf) MLS commit
+/// verification, keeping peak heap bounded (~120-200 MiB under 4 concurrent
+/// 1,000-leaf commits per `2026-12-28-phase2-server-cost-measurements.md`).
+pub const DEFAULT_MAX_CONCURRENT_LARGE_COMMITS: usize = 4;
+/// Leaf-count threshold above which channel commit verification acquires a
+/// permit from `ChatRuntime::large_commit_semaphore`.
+pub const LARGE_COMMIT_LEAF_THRESHOLD: usize = 100;
 
 /// Shared, immutable clean-chat runtime, stored in `AppState` and extracted by
 /// every chat handler as `State<Arc<ChatRuntime>>`.
@@ -130,6 +137,7 @@ pub struct ChatRuntime {
     ws_registry: Arc<std::sync::Mutex<WsRegistryState>>,
     preview_rate_limiter: Arc<std::sync::Mutex<PreviewRateLimiterState>>,
     preview_rate_limit_per_min: u32,
+    large_commit_semaphore: Arc<tokio::sync::Semaphore>,
     activate_reset_rate_limit: crate::chat_protocol::repository::reset::ActivateResetRateLimit,
     events_notify: Arc<tokio::sync::Notify>,
     request_push_enabled: bool,
@@ -286,6 +294,11 @@ impl ChatRuntime {
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_PREVIEW_RATE_LIMIT_PER_MIN);
+        let max_concurrent_large_commits = std::env::var("CHAT_MAX_CONCURRENT_LARGE_COMMITS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_LARGE_COMMITS);
         let activate_reset_rate_limit =
             crate::chat_protocol::repository::reset::ActivateResetRateLimit::from_env();
         Ok(Self {
@@ -299,6 +312,9 @@ impl ChatRuntime {
                 PreviewRateLimiterState::default(),
             )),
             preview_rate_limit_per_min,
+            large_commit_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                max_concurrent_large_commits,
+            )),
             activate_reset_rate_limit,
             events_notify: Arc::new(tokio::sync::Notify::new()),
             request_push_enabled,
@@ -350,6 +366,23 @@ impl ChatRuntime {
         &self,
     ) -> crate::chat_protocol::repository::reset::ActivateResetRateLimit {
         self.activate_reset_rate_limit
+    }
+
+    pub fn with_max_concurrent_large_commits(mut self, permits: usize) -> Self {
+        let permits = permits.max(1);
+        self.large_commit_semaphore = Arc::new(tokio::sync::Semaphore::new(permits));
+        self
+    }
+
+    pub fn large_commit_semaphore(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.large_commit_semaphore
+    }
+
+    pub async fn acquire_large_commit_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.large_commit_semaphore)
+            .acquire_owned()
+            .await
+            .ok()
     }
 
     pub fn clock(&self) -> &Arc<dyn crate::sim_hooks::DsClock> {

@@ -14,27 +14,36 @@ use super::repository::core::LockedPublicStateHydrationGuard;
 
 use super::{
     snapshot::{
-        decode_public_group_snapshot, encode_public_group_snapshot, public_group_snapshot_binding,
-        PublicGroupSnapshotBinding, PublicGroupSnapshotCoordinate, PublicGroupSnapshotError,
-        PublicGroupSnapshotLeaf, PublicGroupSnapshotLifecycle, PublicGroupSnapshotTreeSummary,
+        decode_public_group_snapshot, encode_and_bind_public_group_snapshot,
+        encryption_key_commitment_matches, validate_trusted_coordinate, PublicGroupSnapshotBinding,
+        PublicGroupSnapshotCoordinate, PublicGroupSnapshotError, PublicGroupSnapshotLeaf,
+        PublicGroupSnapshotLifecycle, PublicGroupSnapshotTreeSummary,
     },
     wire::{
-        process_public_commit, validate_group_info, validate_public_commit, validate_welcome,
-        GroupInfoValidationPolicy, PublicCommitValidationPolicy, WireValidationError,
+        process_public_commit_owned, validate_batch_welcome, validate_group_info,
+        validate_public_commit_with_limits, validate_welcome, GroupInfoValidationPolicy,
+        PublicCommitValidationPolicy, ValidatedBatchWelcome, WireValidationError,
+        MAX_CHANNEL_LEAVES, MAX_COMMIT_PROPOSALS_CHANNEL,
+        MAX_DIRECT_REQUEST_KEY_PACKAGE_LIFETIME_SECONDS, MAX_KEY_PACKAGE_LIFETIME_SECONDS,
+        MAX_PUBLIC_MESSAGE_WIRE_BYTES, MAX_PUBLIC_MESSAGE_WIRE_BYTES_CHANNEL,
+        MAX_WELCOME_RECIPIENTS,
     },
 };
 
 const TREE_SUMMARY_MAGIC: &[u8; 8] = b"CBTSUM01";
-const TREE_SUMMARY_SCHEMA: u16 = 1;
-const MAX_TREE_SUMMARY_BYTES: usize = 256 * 1024;
-const MAX_TREE_SUMMARY_LEAVES: usize = 100;
+const TREE_SUMMARY_SCHEMA_V1: u16 = 1;
+const TREE_SUMMARY_SCHEMA_V2: u16 = 2;
+pub(crate) const MAX_TREE_SUMMARY_BYTES: usize = 2 * 1_048_576;
+pub(crate) const MAX_TREE_SUMMARY_LEAVES: usize = 2_000;
+const MAX_TREE_SUMMARY_LEAVES_V1: usize = 100;
 const ED25519_PUBLIC_KEY_BYTES: usize = 32;
 const XWING_PUBLIC_KEY_BYTES: usize = 1_216;
+const ENCRYPTION_KEY_HASH_BYTES: usize = 32;
 const MIN_BASIC_CREDENTIAL_BYTES: usize = 49;
 const MAX_BASIC_CREDENTIAL_BYTES: usize = 298;
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PublicStateError {
+pub enum PublicStateError {
     #[error("genesis coordinate is not generation-zero active state")]
     InvalidGenesisCoordinate,
     #[error("reset successor is not the exact fresh active epoch-zero generation")]
@@ -78,26 +87,26 @@ fn map_wire_error(error: WireValidationError) -> PublicStateError {
 /// The digest is stored in the separately locked generation row and is checked
 /// before any attacker-controlled length or leaf field is decoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct EncodedPublicTreeSummary {
+pub struct EncodedPublicTreeSummary {
     bytes: Vec<u8>,
     sha256: [u8; 32],
 }
 
 impl EncodedPublicTreeSummary {
-    pub(crate) fn bytes(&self) -> &[u8] {
+    pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
 
-    pub(crate) fn sha256(&self) -> &[u8; 32] {
+    pub fn sha256(&self) -> &[u8; 32] {
         &self.sha256
     }
 
-    pub(crate) fn into_parts(self) -> (Vec<u8>, [u8; 32]) {
+    pub fn into_parts(self) -> (Vec<u8>, [u8; 32]) {
         (self.bytes, self.sha256)
     }
 }
 
-pub(crate) fn encode_public_tree_summary(
+pub fn encode_public_tree_summary(
     summary: &PublicGroupSnapshotTreeSummary,
 ) -> Result<EncodedPublicTreeSummary, PublicStateError> {
     validate_tree_summary_shape(summary)?;
@@ -106,10 +115,10 @@ pub(crate) fn encode_public_tree_summary(
             + 2
             + 32
             + 2
-            + summary.leaves().len() * (4 + 2 + 64 + 32 + XWING_PUBLIC_KEY_BYTES),
+            + summary.leaves().len() * (4 + 2 + 64 + 32 + ENCRYPTION_KEY_HASH_BYTES),
     );
     bytes.extend_from_slice(TREE_SUMMARY_MAGIC);
-    bytes.extend_from_slice(&TREE_SUMMARY_SCHEMA.to_be_bytes());
+    bytes.extend_from_slice(&TREE_SUMMARY_SCHEMA_V2.to_be_bytes());
     bytes.extend_from_slice(summary.tree_hash());
     bytes.extend_from_slice(&(summary.leaves().len() as u16).to_be_bytes());
     for leaf in summary.leaves() {
@@ -119,7 +128,8 @@ pub(crate) fn encode_public_tree_summary(
         bytes.extend_from_slice(&credential_len.to_be_bytes());
         bytes.extend_from_slice(leaf.basic_credential());
         bytes.extend_from_slice(leaf.signature_key());
-        bytes.extend_from_slice(leaf.encryption_key());
+        let encryption_key_sha256 = leaf.encryption_key_sha256();
+        bytes.extend_from_slice(&encryption_key_sha256);
     }
     if bytes.len() > MAX_TREE_SUMMARY_BYTES {
         return Err(PublicStateError::InvalidTreeSummary);
@@ -128,7 +138,40 @@ pub(crate) fn encode_public_tree_summary(
     Ok(EncodedPublicTreeSummary { bytes, sha256 })
 }
 
-pub(crate) fn decode_public_tree_summary(
+fn encode_public_tree_summary_v1_for_canonical_check(
+    summary: &PublicGroupSnapshotTreeSummary,
+) -> Result<Vec<u8>, PublicStateError> {
+    validate_tree_summary_shape(summary)?;
+    if summary.leaves().len() > MAX_TREE_SUMMARY_LEAVES_V1 {
+        return Err(PublicStateError::InvalidTreeSummary);
+    }
+    let mut bytes = Vec::with_capacity(
+        TREE_SUMMARY_MAGIC.len()
+            + 2
+            + 32
+            + 2
+            + summary.leaves().len() * (4 + 2 + 64 + 32 + XWING_PUBLIC_KEY_BYTES),
+    );
+    bytes.extend_from_slice(TREE_SUMMARY_MAGIC);
+    bytes.extend_from_slice(&TREE_SUMMARY_SCHEMA_V1.to_be_bytes());
+    bytes.extend_from_slice(summary.tree_hash());
+    bytes.extend_from_slice(&(summary.leaves().len() as u16).to_be_bytes());
+    for leaf in summary.leaves() {
+        if leaf.encryption_key().len() != XWING_PUBLIC_KEY_BYTES {
+            return Err(PublicStateError::InvalidTreeSummary);
+        }
+        bytes.extend_from_slice(&leaf.leaf_index().to_be_bytes());
+        let credential_len = u16::try_from(leaf.basic_credential().len())
+            .map_err(|_| PublicStateError::InvalidTreeSummary)?;
+        bytes.extend_from_slice(&credential_len.to_be_bytes());
+        bytes.extend_from_slice(leaf.basic_credential());
+        bytes.extend_from_slice(leaf.signature_key());
+        bytes.extend_from_slice(leaf.encryption_key());
+    }
+    Ok(bytes)
+}
+
+pub fn decode_public_tree_summary(
     bytes: &[u8],
     expected_sha256: &[u8; 32],
 ) -> Result<PublicGroupSnapshotTreeSummary, PublicStateError> {
@@ -141,9 +184,11 @@ pub(crate) fn decode_public_tree_summary(
         return Err(PublicStateError::TreeSummaryDigestMismatch);
     }
     let mut cursor = TreeSummaryCursor::new(bytes);
-    if cursor.take(TREE_SUMMARY_MAGIC.len())? != TREE_SUMMARY_MAGIC
-        || cursor.take_u16()? != TREE_SUMMARY_SCHEMA
-    {
+    if cursor.take(TREE_SUMMARY_MAGIC.len())? != TREE_SUMMARY_MAGIC {
+        return Err(PublicStateError::InvalidTreeSummary);
+    }
+    let schema = cursor.take_u16()?;
+    if !matches!(schema, TREE_SUMMARY_SCHEMA_V1 | TREE_SUMMARY_SCHEMA_V2) {
         return Err(PublicStateError::InvalidTreeSummary);
     }
     let tree_hash: [u8; 32] = cursor
@@ -151,7 +196,12 @@ pub(crate) fn decode_public_tree_summary(
         .try_into()
         .map_err(|_| PublicStateError::InvalidTreeSummary)?;
     let leaf_count = usize::from(cursor.take_u16()?);
-    if !(1..=MAX_TREE_SUMMARY_LEAVES).contains(&leaf_count) {
+    let max_leaves = if schema == TREE_SUMMARY_SCHEMA_V1 {
+        MAX_TREE_SUMMARY_LEAVES_V1
+    } else {
+        MAX_TREE_SUMMARY_LEAVES
+    };
+    if !(1..=max_leaves).contains(&leaf_count) {
         return Err(PublicStateError::InvalidTreeSummary);
     }
     let mut leaves = Vec::with_capacity(leaf_count);
@@ -160,13 +210,26 @@ pub(crate) fn decode_public_tree_summary(
         let credential_len = usize::from(cursor.take_u16()?);
         let basic_credential = cursor.take(credential_len)?.to_vec();
         let signature_key = cursor.take(ED25519_PUBLIC_KEY_BYTES)?.to_vec();
-        let encryption_key = cursor.take(XWING_PUBLIC_KEY_BYTES)?.to_vec();
-        leaves.push(PublicGroupSnapshotLeaf::new(
-            leaf_index,
-            basic_credential,
-            signature_key,
-            encryption_key,
-        ));
+        if schema == TREE_SUMMARY_SCHEMA_V1 {
+            let encryption_key = cursor.take(XWING_PUBLIC_KEY_BYTES)?.to_vec();
+            leaves.push(PublicGroupSnapshotLeaf::new(
+                leaf_index,
+                basic_credential,
+                signature_key,
+                encryption_key,
+            ));
+        } else {
+            let encryption_key_sha256: [u8; 32] = cursor
+                .take(ENCRYPTION_KEY_HASH_BYTES)?
+                .try_into()
+                .map_err(|_| PublicStateError::InvalidTreeSummary)?;
+            leaves.push(PublicGroupSnapshotLeaf::new_hashed(
+                leaf_index,
+                basic_credential,
+                signature_key,
+                encryption_key_sha256,
+            ));
+        }
     }
     if !cursor.is_eof() {
         return Err(PublicStateError::InvalidTreeSummary);
@@ -174,8 +237,12 @@ pub(crate) fn decode_public_tree_summary(
     let summary = PublicGroupSnapshotTreeSummary::new(tree_hash, leaves);
     validate_tree_summary_shape(&summary)?;
     // Reject any accepted alternate encoding, including ignored/reserved data.
-    let canonical = encode_public_tree_summary(&summary)?;
-    if canonical.bytes() != bytes {
+    let canonical_matches = if schema == TREE_SUMMARY_SCHEMA_V1 {
+        encode_public_tree_summary_v1_for_canonical_check(&summary)?.as_slice() == bytes
+    } else {
+        encode_public_tree_summary(&summary)?.bytes() == bytes
+    };
+    if !canonical_matches {
         return Err(PublicStateError::InvalidTreeSummary);
     }
     Ok(summary)
@@ -191,11 +258,12 @@ fn validate_tree_summary_shape(
     let mut credentials = BTreeSet::new();
     let mut signature_keys = BTreeSet::new();
     for leaf in summary.leaves() {
+        let key_len = leaf.encryption_key().len();
         if prior_index.is_some_and(|prior| prior >= leaf.leaf_index())
             || !(MIN_BASIC_CREDENTIAL_BYTES..=MAX_BASIC_CREDENTIAL_BYTES)
                 .contains(&leaf.basic_credential().len())
             || leaf.signature_key().len() != ED25519_PUBLIC_KEY_BYTES
-            || leaf.encryption_key().len() != XWING_PUBLIC_KEY_BYTES
+            || (key_len != XWING_PUBLIC_KEY_BYTES && key_len != ENCRYPTION_KEY_HASH_BYTES)
             || !credentials.insert(leaf.basic_credential())
             || !signature_keys.insert(leaf.signature_key())
         {
@@ -453,11 +521,10 @@ fn verify_actor_only_group_info(
         return Err(PublicStateError::CoordinateMismatch);
     }
 
-    let snapshot =
-        encode_public_group_snapshot(group_info.public_state()).map_err(map_snapshot_error)?;
-    let binding = public_group_snapshot_binding(group_info.public_state(), &snapshot, &coordinate)
-        .map_err(map_snapshot_error)?;
-    decode_public_group_snapshot(&snapshot, &binding).map_err(map_snapshot_error)?;
+    let (snapshot, binding, _exported_tree) =
+        encode_and_bind_public_group_snapshot(group_info.public_state(), &coordinate)
+            .map_err(map_snapshot_error)?;
+    cache_verified_snapshot_binding(&binding)?;
 
     Ok(ActivePublicState {
         snapshot,
@@ -470,6 +537,21 @@ fn verify_actor_only_group_info(
 static VERIFIED_SNAPSHOT_BINDING_CACHE: std::sync::LazyLock<
     std::sync::RwLock<std::collections::HashSet<([u8; 32], [u8; 32])>>,
 > = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashSet::new()));
+
+fn cache_verified_snapshot_binding(
+    binding: &PublicGroupSnapshotBinding,
+) -> Result<(), PublicStateError> {
+    let binding_digest = compute_snapshot_binding_digest(binding)?;
+    let cache_key = (*binding.snapshot_sha256(), binding_digest);
+    let mut guard = VERIFIED_SNAPSHOT_BINDING_CACHE
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.len() >= 16_384 {
+        guard.clear();
+    }
+    guard.insert(cache_key);
+    Ok(())
+}
 
 fn compute_snapshot_binding_digest(
     binding: &PublicGroupSnapshotBinding,
@@ -592,6 +674,48 @@ pub(crate) fn load_persisted_active_snapshot_from_parts_for_test(
     )
 }
 
+/// Reload one persisted channel snapshot specifically for an immediately
+/// following single-decode `process_channel_commit`: verifies the SHA-256 of
+/// both `public_snapshot_bytes` and `tree_summary_bytes`, decodes only the
+/// compact `CBTSUM01` summary, and defers decoding the binary `CBPGSNAP` v4
+/// snapshot to `process_public_commit_owned` (guaranteed 1 decode + 1 merge +
+/// 1 encode even on a cold cache).
+pub(crate) fn load_persisted_channel_snapshot_for_commit(
+    coordinate: PublicGroupSnapshotCoordinate,
+    snapshot: &[u8],
+    expected_snapshot_sha256: [u8; 32],
+    encoded_tree_summary: &[u8],
+    expected_tree_summary_sha256: &[u8; 32],
+) -> Result<ActivePublicState, PublicStateError> {
+    if snapshot.is_empty() || snapshot.len() > super::snapshot::MAX_PUBLIC_GROUP_SNAPSHOT_BYTES {
+        return Err(PublicStateError::InvalidSnapshot);
+    }
+    let actual_snapshot_sha256: [u8; 32] = sha2::Sha256::digest(snapshot).into();
+    if actual_snapshot_sha256 != expected_snapshot_sha256 {
+        return Err(PublicStateError::SnapshotDigestMismatch);
+    }
+    let tree_summary =
+        decode_public_tree_summary(encoded_tree_summary, expected_tree_summary_sha256)?;
+    let binding = PublicGroupSnapshotBinding::new(
+        *coordinate.conversation_id(),
+        coordinate.generation(),
+        coordinate.state_version(),
+        *coordinate.group_id(),
+        coordinate.epoch(),
+        *coordinate.group_context_hash(),
+        *coordinate.confirmation_tag(),
+        coordinate.lifecycle(),
+        expected_snapshot_sha256,
+        tree_summary,
+    );
+    Ok(ActivePublicState {
+        snapshot: snapshot.to_vec(),
+        binding,
+        verified_group_info_sha256: None,
+        verified_group_info_signature_key: None,
+    })
+}
+
 /// Pure adversarial-test seam. Production reloads must pass through
 /// `load_persisted_active_snapshot` so tree-summary storage cannot be skipped.
 #[cfg(test)]
@@ -629,6 +753,17 @@ pub(crate) fn rebind_active_snapshot(
     if !is_coordinate_only_successor(prior.coordinate(), &next) {
         return Err(PublicStateError::CoordinateOnlyEdgeMismatch);
     }
+    validate_trusted_coordinate(&next).map_err(map_snapshot_error)?;
+    if prior.snapshot.is_empty()
+        || prior.snapshot.len() > super::snapshot::MAX_PUBLIC_GROUP_SNAPSHOT_BYTES
+    {
+        return Err(PublicStateError::InvalidSnapshot);
+    }
+    let actual_snapshot_sha256: [u8; 32] = sha2::Sha256::digest(&prior.snapshot).into();
+    if &actual_snapshot_sha256 != prior.binding.snapshot_sha256() {
+        return Err(PublicStateError::SnapshotDigestMismatch);
+    }
+    validate_tree_summary_shape(prior.binding.tree_summary())?;
     let binding = PublicGroupSnapshotBinding::new(
         *next.conversation_id(),
         next.generation(),
@@ -641,7 +776,7 @@ pub(crate) fn rebind_active_snapshot(
         *prior.binding.snapshot_sha256(),
         prior.binding.tree_summary().clone(),
     );
-    decode_public_group_snapshot(&prior.snapshot, &binding).map_err(map_snapshot_error)?;
+    cache_verified_snapshot_binding(&binding)?;
     Ok(ActivePublicState {
         snapshot: prior.snapshot.clone(),
         binding,
@@ -738,6 +873,7 @@ impl CommitSenderUpdateEffect {
 pub(crate) struct VerifiedCommitPublicState {
     prior_coordinate: PublicGroupSnapshotCoordinate,
     next: ActivePublicState,
+    exported_ratchet_tree: Option<Vec<u8>>,
     adds: Vec<CommitAddEffect>,
     removes: Vec<CommitRemoveEffect>,
     sender_update: CommitSenderUpdateEffect,
@@ -752,6 +888,10 @@ impl VerifiedCommitPublicState {
 
     pub(crate) fn next(&self) -> &ActivePublicState {
         &self.next
+    }
+
+    pub(crate) fn exported_ratchet_tree(&self) -> Option<&[u8]> {
+        self.exported_ratchet_tree.as_deref()
     }
 
     pub(crate) fn adds(&self) -> &[CommitAddEffect] {
@@ -835,8 +975,14 @@ impl VerifiedCommitPublicState {
             .ok_or(PublicStateError::CoordinateMismatch)?;
         if prior_sender.basic_credential() != next_sender.basic_credential()
             || prior_sender.signature_key() != next_sender.signature_key()
-            || prior_sender.encryption_key() != expected_prior_sender_encryption_key
-            || next_sender.encryption_key() != expected_next_sender_encryption_key
+            || !encryption_key_commitment_matches(
+                prior_sender.encryption_key(),
+                expected_prior_sender_encryption_key,
+            )
+            || !encryption_key_commitment_matches(
+                next_sender.encryption_key(),
+                expected_next_sender_encryption_key,
+            )
             || expected_prior_sender_encryption_key == expected_next_sender_encryption_key
         {
             return Err(PublicStateError::CoordinateMismatch);
@@ -850,7 +996,10 @@ impl VerifiedCommitPublicState {
             if prior_leaf.basic_credential() != next_leaf.basic_credential()
                 || prior_leaf.signature_key() != next_leaf.signature_key()
                 || (prior_leaf.leaf_index() != sender_leaf_index
-                    && prior_leaf.encryption_key() != next_leaf.encryption_key())
+                    && !encryption_key_commitment_matches(
+                        prior_leaf.encryption_key(),
+                        next_leaf.encryption_key(),
+                    ))
             {
                 return Err(PublicStateError::CoordinateMismatch);
             }
@@ -888,6 +1037,7 @@ impl VerifiedCommitPublicState {
         Ok(Self {
             prior_coordinate: *prior_coordinate,
             next,
+            exported_ratchet_tree: None,
             adds: vec![add_effect],
             removes: Vec::new(),
             sender_update,
@@ -974,6 +1124,7 @@ impl VerifiedCommitPublicState {
         Ok(Self {
             prior_coordinate: *prior_coordinate,
             next,
+            exported_ratchet_tree: None,
             adds: Vec::new(),
             removes: removed,
             sender_update: CommitSenderUpdateEffect {
@@ -1058,6 +1209,7 @@ impl VerifiedCommitPublicState {
         Ok(Self {
             prior_coordinate: *prior_coordinate,
             next,
+            exported_ratchet_tree: None,
             adds: Vec::new(),
             removes: Vec::new(),
             sender_update: CommitSenderUpdateEffect {
@@ -1172,6 +1324,7 @@ impl VerifiedCommitPublicState {
         Ok(Self {
             prior_coordinate: *prior_coordinate,
             next,
+            exported_ratchet_tree: None,
             adds,
             removes,
             sender_update: CommitSenderUpdateEffect {
@@ -1187,7 +1340,7 @@ impl VerifiedCommitPublicState {
     }
 }
 
-/// Validate and process a Commit against a fresh reload of the exact current
+/// Validate and process a Commit against a single decode of the exact current
 /// snapshot. The authoritative prior is never mutated.
 pub(crate) fn process_commit(
     prior: &ActivePublicState,
@@ -1205,6 +1358,29 @@ pub(crate) fn process_commit(
         now_unix_seconds,
         max_members,
         false,
+        max_members > MAX_WELCOME_RECIPIENTS,
+    )
+}
+
+/// Validate and process a Commit under channel scaling limits (up to 2,000
+/// leaves, 4 MiB wire Commit cap, 128 proposals).
+pub(crate) fn process_channel_commit(
+    prior: &ActivePublicState,
+    commit_bytes: &[u8],
+    expected_aad: &[u8],
+    expected_next_coordinate: PublicGroupSnapshotCoordinate,
+    now_unix_seconds: u64,
+    max_members: usize,
+) -> Result<VerifiedCommitPublicState, PublicStateError> {
+    process_commit_inner(
+        prior,
+        commit_bytes,
+        expected_aad,
+        expected_next_coordinate,
+        now_unix_seconds,
+        max_members,
+        false,
+        true,
     )
 }
 
@@ -1224,9 +1400,11 @@ pub(crate) fn process_direct_request_commit(
         now_unix_seconds,
         max_members,
         true,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_commit_inner(
     prior: &ActivePublicState,
     commit_bytes: &[u8],
@@ -1235,11 +1413,30 @@ fn process_commit_inner(
     now_unix_seconds: u64,
     max_members: usize,
     direct_request_scope: bool,
+    channel_scope: bool,
 ) -> Result<VerifiedCommitPublicState, PublicStateError> {
     let restored = decode_public_group_snapshot(&prior.snapshot, &prior.binding)
         .map_err(map_snapshot_error)?;
-    let commit =
-        validate_public_commit(commit_bytes, commit_bytes.len().max(1)).map_err(map_wire_error)?;
+    let (wire_cap, members_hard_cap, max_proposals) = if channel_scope {
+        (
+            MAX_PUBLIC_MESSAGE_WIRE_BYTES_CHANNEL,
+            MAX_CHANNEL_LEAVES,
+            MAX_COMMIT_PROPOSALS_CHANNEL,
+        )
+    } else {
+        (
+            MAX_PUBLIC_MESSAGE_WIRE_BYTES,
+            MAX_WELCOME_RECIPIENTS,
+            MAX_WELCOME_RECIPIENTS,
+        )
+    };
+    let commit = validate_public_commit_with_limits(
+        commit_bytes,
+        commit_bytes.len().max(1),
+        wire_cap,
+        max_proposals,
+    )
+    .map_err(map_wire_error)?;
     let policy = PublicCommitValidationPolicy {
         expected_aad,
         trusted_prior_binding: &prior.binding,
@@ -1247,20 +1444,39 @@ fn process_commit_inner(
         now_unix_seconds,
         max_members,
     };
-    let processed = if direct_request_scope {
-        crate::chat_protocol::wire::process_direct_request_public_commit(&restored, commit, policy)
+    let max_lifetime_seconds = if direct_request_scope {
+        MAX_DIRECT_REQUEST_KEY_PACKAGE_LIFETIME_SECONDS
     } else {
-        process_public_commit(&restored, commit, policy)
-    }
+        MAX_KEY_PACKAGE_LIFETIME_SECONDS
+    };
+    let processed = process_public_commit_owned(
+        restored,
+        commit,
+        policy,
+        max_lifetime_seconds,
+        members_hard_cap,
+        max_proposals,
+    )
     .map_err(map_wire_error)?;
 
-    let next = load_active_snapshot_from_verified_binding(
-        processed.next_snapshot(),
-        processed.next_binding(),
-    )?;
-    let adds = processed
-        .adds()
-        .iter()
+    let (
+        _next_state,
+        next_snapshot,
+        next_binding,
+        exported_ratchet_tree,
+        raw_adds,
+        raw_removes,
+        raw_sender,
+    ) = processed.into_parts();
+    cache_verified_snapshot_binding(&next_binding)?;
+    let next = ActivePublicState {
+        snapshot: next_snapshot,
+        binding: next_binding,
+        verified_group_info_sha256: None,
+        verified_group_info_signature_key: None,
+    };
+    let adds = raw_adds
+        .into_iter()
         .map(|effect| CommitAddEffect {
             leaf_index: effect.leaf_index(),
             basic_credential: effect.basic_credential().to_vec(),
@@ -1269,27 +1485,26 @@ fn process_commit_inner(
             key_package_ref: *effect.key_package().key_package_ref(),
         })
         .collect();
-    let removes = processed
-        .removes()
-        .iter()
+    let removes = raw_removes
+        .into_iter()
         .map(|effect| CommitRemoveEffect {
             leaf_index: effect.leaf_index(),
             basic_credential: effect.basic_credential().to_vec(),
             signature_key: effect.signature_key().to_vec(),
         })
         .collect();
-    let sender = processed.sender_update();
     let sender_update = CommitSenderUpdateEffect {
-        leaf_index: sender.leaf_index(),
-        basic_credential: sender.basic_credential().to_vec(),
-        signature_key: sender.signature_key().to_vec(),
-        prior_encryption_key: sender.prior_encryption_key().to_vec(),
-        next_encryption_key: sender.next_encryption_key().to_vec(),
+        leaf_index: raw_sender.leaf_index(),
+        basic_credential: raw_sender.basic_credential().to_vec(),
+        signature_key: raw_sender.signature_key().to_vec(),
+        prior_encryption_key: raw_sender.prior_encryption_key().to_vec(),
+        next_encryption_key: raw_sender.next_encryption_key().to_vec(),
     };
 
     Ok(VerifiedCommitPublicState {
         prior_coordinate: *prior.coordinate(),
         next,
+        exported_ratchet_tree: Some(exported_ratchet_tree),
         adds,
         removes,
         sender_update,
@@ -1350,4 +1565,34 @@ pub(crate) fn verify_recovery_welcome(
         inner_bytes: welcome.inner_bytes().to_vec(),
         key_package_ref: expected_key_package_ref,
     })
+}
+
+/// Validate one multi-recipient (1..=64) batch Welcome against the exact set
+/// of expected request-bound `keyPackageRef` values and signed component hashes.
+pub(crate) fn verify_batch_welcome(
+    bytes: &[u8],
+    expected_shared_group_info_sha256: &[u8; 32],
+    expected_entries: &[([u8; 32], [u8; 32])],
+    max_bytes: usize,
+) -> Result<ValidatedBatchWelcome, PublicStateError> {
+    let welcome = validate_batch_welcome(bytes, max_bytes).map_err(map_wire_error)?;
+    if welcome.shared_encrypted_group_info_sha256() != expected_shared_group_info_sha256 {
+        return Err(PublicStateError::WelcomePackageMismatch);
+    }
+    if welcome.entries().len() != expected_entries.len() {
+        return Err(PublicStateError::WelcomePackageMismatch);
+    }
+    for (kp_ref, expected_egs_sha256) in expected_entries {
+        let Some(matched) = welcome
+            .entries()
+            .iter()
+            .find(|entry| entry.key_package_ref() == kp_ref)
+        else {
+            return Err(PublicStateError::WelcomePackageMismatch);
+        };
+        if matched.encrypted_group_secrets_sha256() != expected_egs_sha256 {
+            return Err(PublicStateError::WelcomePackageMismatch);
+        }
+    }
+    Ok(welcome)
 }

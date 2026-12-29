@@ -169,11 +169,14 @@ async fn handle_inner(
         let fanout =
             crate::federation::group_fanout::prepare_group_entry_fanout(&mut transaction, &value)
                 .await
-                .map_err(|_| ChatFailure::storage(endpoint))?;
-        transaction
-            .commit()
-            .await
-            .map_err(|_| ChatFailure::storage(endpoint))?;
+                .map_err(|error| {
+                    tracing::error!(?error, "createConversation fanout preparation failed");
+                    ChatFailure::storage(endpoint)
+                })?;
+        transaction.commit().await.map_err(|error| {
+            tracing::error!(?error, "createConversation transaction commit failed");
+            ChatFailure::storage(endpoint)
+        })?;
         // Committed with its queued fan-out; the queue retries a failed send.
         if let Some(fanout) = fanout {
             let _ = fanout.deliver(pool, None).await;
@@ -231,7 +234,14 @@ fn creation_failure(endpoint: ChatEndpoint, error: CreationFacadeError) -> ChatF
     use StateMachineError as S;
 
     match error {
-        E::Database(_) | E::Delivery(_) => ChatFailure::storage(endpoint),
+        E::Database(ref db_err) => {
+            tracing::error!(?db_err, "createConversation database error");
+            ChatFailure::storage(endpoint)
+        }
+        E::Delivery(ref del_err) => {
+            tracing::error!(?del_err, "createConversation delivery error");
+            ChatFailure::storage(endpoint)
+        }
         E::Prelude(PreludeError::Authorization(error)) => {
             context::auth_repository_failure(endpoint, error)
         }

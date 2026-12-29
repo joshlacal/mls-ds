@@ -4172,6 +4172,7 @@ fn endpoint_accepts_kind(endpoint: &str, kind: SignedMutationKind) -> bool {
                 | SignedMutationKind::PolicyTransition
                 | SignedMutationKind::MetadataTransition
                 | SignedMutationKind::LeafRecoveryFulfillment
+                | SignedMutationKind::BatchMembershipFulfillment
                 | SignedMutationKind::LeaveCommitFulfillment
         ),
         "blue.catbird.chat.acceptConversation" => kind == SignedMutationKind::ParticipantAcceptance,

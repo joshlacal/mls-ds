@@ -24,8 +24,11 @@ pub(in crate::chat_protocol::state_machine) fn plan_leave_fulfillment_inner(
                 && request.status == LeaveRequestStatus::Pending
         })
         .ok_or(StateMachineError::LeaveRequestNotFound)?;
-    if request.bound_coordinate != prior.coordinate
-        || request.requester.principal() != &command.requester
+    if !leave_coordinate_matches_prior_for_kind(
+        prior.kind,
+        &request.bound_coordinate,
+        &prior.coordinate,
+    ) || request.requester.principal() != &command.requester
     {
         return Err(StateMachineError::LeaveRequestNotFound);
     }
@@ -103,6 +106,7 @@ pub(in crate::chat_protocol::state_machine) fn plan_leave_fulfillment_inner(
 
     let mut state = prior.clone();
     let mut effects = TransitionEffects::new(PlanKind::Commit);
+    effects.exported_ratchet_tree = command.commit.exported_ratchet_tree().map(|b| b.to_vec());
     for leaf in &requester_leaves {
         close_open_interval(
             &mut state.intervals,

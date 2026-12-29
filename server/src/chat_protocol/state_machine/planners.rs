@@ -127,6 +127,12 @@ pub(in crate::chat_protocol::state_machine) fn resolve_prior_bound_work(
         .filter(|participant| participant.status == ParticipantStatus::Active)
         .map(|participant| participant.principal.clone())
         .collect();
+    let active_leaves: BTreeSet<DeviceIdentity> = state
+        .leaves
+        .iter()
+        .map(|leaf| leaf.device.clone())
+        .collect();
+    let is_channel = state.kind == ConversationKind::Channel;
     let mut terminated_requests: BTreeMap<
         [u8; 16],
         (ReservationStatus, Option<WorkTerminalEvidence>),
@@ -134,7 +140,12 @@ pub(in crate::chat_protocol::state_machine) fn resolve_prior_bound_work(
     let mut superseded_ids = Vec::new();
     for request in &mut state.recovery_requests {
         if request.status != RecoveryRequestStatus::Open
-            || !recovery_coordinate_matches_prior(request.kind, &request.bound_coordinate, prior)
+            || !recovery_coordinate_matches_prior_for_kind(
+                state.kind,
+                request.kind,
+                &request.bound_coordinate,
+                prior,
+            )
         {
             continue;
         }
@@ -149,11 +160,22 @@ pub(in crate::chat_protocol::state_machine) fn resolve_prior_bound_work(
             request.terminal = terminal.clone();
             terminated_requests.insert(request.request_id, (ReservationStatus::Expired, terminal));
             superseded_ids.push(request.request_id);
-        } else if request.kind == LeafRecoveryKind::JoinAdd {
-            // Generation-scoped `joinAdd` survives sibling same-generation
-            // `stateVersion` and `epoch` advances unless the conversation resets,
-            // closes, or the target participant is removed.
-            if is_generation_or_terminal || !active_principals.contains(request.target.principal())
+        } else if request.kind == LeafRecoveryKind::JoinAdd || is_channel {
+            // Generation-scoped `joinAdd` (and all recovery kinds on `channel`)
+            // survive sibling same-generation `stateVersion` and `epoch` advances
+            // unless the conversation resets/closes, the target participant is
+            // removed, or the exact device's leaf state became incompatible with
+            // the recovery kind (`add`/`joinAdd` when leaf exists, `replace` when
+            // the replaced leaf is gone).
+            let leaf_incompatible = match request.kind {
+                LeafRecoveryKind::Add | LeafRecoveryKind::JoinAdd => {
+                    active_leaves.contains(&request.target)
+                }
+                LeafRecoveryKind::Replace => !active_leaves.contains(&request.target),
+            };
+            if is_generation_or_terminal
+                || !active_principals.contains(request.target.principal())
+                || leaf_incompatible
             {
                 request.status = RecoveryRequestStatus::Superseded;
                 let terminal = Some(WorkTerminalEvidence::Transition(evidence.clone()));
@@ -195,7 +217,13 @@ pub(in crate::chat_protocol::state_machine) fn resolve_prior_bound_work(
         }
     }
     for request in &mut state.leave_requests {
-        if request.status != LeaveRequestStatus::Pending || &request.bound_coordinate != prior {
+        if request.status != LeaveRequestStatus::Pending
+            || !leave_coordinate_matches_prior_for_kind(
+                state.kind,
+                &request.bound_coordinate,
+                prior,
+            )
+        {
             continue;
         }
         if fulfilled_leave == Some(request.request_id) {
@@ -204,18 +232,40 @@ pub(in crate::chat_protocol::state_machine) fn resolve_prior_bound_work(
         } else if evidence.received_at >= request.expires_at {
             request.status = LeaveRequestStatus::Expired;
             request.terminal = Some(WorkTerminalEvidence::Expiry(request.expires_at));
+        } else if is_channel {
+            let requester_has_leaf = state
+                .leaves
+                .iter()
+                .any(|leaf| leaf.device.principal() == request.requester.principal());
+            if is_generation_or_terminal
+                || !active_principals.contains(request.requester.principal())
+                || !requester_has_leaf
+            {
+                request.status = LeaveRequestStatus::Stale;
+                request.terminal = Some(WorkTerminalEvidence::Transition(evidence.clone()));
+            }
         } else {
             request.status = LeaveRequestStatus::Stale;
             request.terminal = Some(WorkTerminalEvidence::Transition(evidence.clone()));
         }
     }
     for welcome in &mut state.welcomes {
-        if welcome.status != WelcomeStatus::Pending || &welcome.coordinate != prior {
+        if welcome.status != WelcomeStatus::Pending
+            || !welcome_coordinate_matches_prior_for_kind(state.kind, &welcome.coordinate, prior)
+        {
             continue;
         }
         if evidence.received_at >= welcome.expires_at {
             welcome.status = WelcomeStatus::Expired;
             welcome.terminal = Some(WorkTerminalEvidence::Expiry(welcome.expires_at));
+        } else if is_channel {
+            if is_generation_or_terminal
+                || !active_principals.contains(welcome.recipient.principal())
+                || !active_leaves.contains(&welcome.recipient)
+            {
+                welcome.status = WelcomeStatus::Superseded;
+                welcome.terminal = Some(WorkTerminalEvidence::Transition(evidence.clone()));
+            }
         } else {
             welcome.status = WelcomeStatus::Superseded;
             welcome.terminal = Some(WorkTerminalEvidence::Transition(evidence.clone()));
@@ -419,7 +469,7 @@ pub(in crate::chat_protocol::state_machine) fn validate_state(
             .iter()
             .any(|interval| interval.opening.authority.is_some())
             && state.metadata.is_none())
-        || !(1..=MAX_LEAVES).contains(&state.leaves.len())
+        || !(1..=max_leaves_for_kind(state.kind)).contains(&state.leaves.len())
         || !state.terminal_proofs.is_empty()
         || state
             .leaves
@@ -447,7 +497,7 @@ pub(in crate::chat_protocol::state_machine) fn validate_state(
                 .iter()
                 .filter(|leaf| leaf.device.principal() == &participant.principal)
                 .any(|leaf| !pending_request_leaf_is_bound(state, leaf)))
-            || leaf_count > MAX_LEAVES_PER_PRINCIPAL
+            || leaf_count > max_leaves_per_principal_for_kind(state.kind)
         {
             return Err(StateMachineError::InvariantViolation);
         }
@@ -474,7 +524,10 @@ pub(in crate::chat_protocol::state_machine) fn validate_state(
                 leaf.leaf_index != public_leaf.leaf_index()
                     || leaf.basic_credential != public_leaf.basic_credential()
                     || leaf.signature_key != public_leaf.signature_key()
-                    || leaf.encryption_key != public_leaf.encryption_key()
+                    || !crate::chat_protocol::snapshot::encryption_key_commitment_matches(
+                        &leaf.encryption_key,
+                        public_leaf.encryption_key(),
+                    )
             })
     {
         return Err(StateMachineError::InvariantViolation);
@@ -508,7 +561,7 @@ pub(in crate::chat_protocol::state_machine) fn validate_state(
 pub(in crate::chat_protocol::state_machine) fn validate_participants(
     state: &ConversationState,
 ) -> Result<(), StateMachineError> {
-    if !(1..=MAX_PARTICIPANTS).contains(&state.participants.len())
+    if !(1..=max_participants_for_kind(state.kind)).contains(&state.participants.len())
         || state
             .participants
             .windows(2)
@@ -911,6 +964,10 @@ pub(in crate::chat_protocol::state_machine) fn current_state_producer_matches(
             Some(TransitionBodyBinding::LeafRecoveryFulfillment { next, .. }),
         )
         | (
+            SignedMutationKind::BatchMembershipFulfillment,
+            Some(TransitionBodyBinding::BatchMembershipFulfillment { next, .. }),
+        )
+        | (
             SignedMutationKind::ZeroLeafLeave,
             Some(TransitionBodyBinding::ZeroLeafLeave { next, .. }),
         )
@@ -974,6 +1031,7 @@ pub(in crate::chat_protocol::state_machine) fn metadata_provenance_matches(
                             | SignedMutationKind::MetadataTransition
                             | SignedMutationKind::ResetActivation
                             | SignedMutationKind::LeafRecoveryFulfillment
+                            | SignedMutationKind::BatchMembershipFulfillment
                             | SignedMutationKind::LeaveCommitFulfillment
                     )
             })

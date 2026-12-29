@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use tls_codec::Deserialize as _;
 
 const MAGIC: &[u8; 8] = b"CBPGSNAP";
-const SCHEMA: u16 = 3;
+const SCHEMA: u16 = 4;
 const TEST_ALICE_CREDENTIAL: &[u8] = b"did:web:a.co#00000000-0000-4000-8000-000000000001";
 const TEST_BOB_CREDENTIAL: &[u8] = b"did:web:b.co#00000000-0000-4000-8000-000000000002";
 #[derive(Clone, Debug, tls_codec::TlsSerialize, tls_codec::TlsDeserialize, tls_codec::TlsSize)]
@@ -580,10 +580,10 @@ fn snapshot_rejects_wrong_magic_schema_and_dependency_versions() {
     );
 
     let mut malformed = raw_genesis();
-    malformed.schema = 4;
+    malformed.schema = 5;
     assert_eq!(
-        decode_genesis(&encode_raw_snapshot(&malformed)).expect_err("schema 4 rejected"),
-        PublicGroupSnapshotError::UnsupportedSchema { actual: 4 }
+        decode_genesis(&encode_raw_snapshot(&malformed)).expect_err("schema 5 rejected"),
+        PublicGroupSnapshotError::UnsupportedSchema { actual: 5 }
     );
 
     let mut malformed = raw_genesis();
@@ -1145,8 +1145,9 @@ fn snapshot_rejects_noncanonical_locked_head_tree_summary_shape() {
         )
     };
 
-    let mut too_many = Vec::with_capacity(101);
-    for leaf_index in 0_u32..101 {
+    let max_leaves = catbird_server::chat_protocol::snapshot::MAX_PUBLIC_GROUP_LEAVES;
+    let mut too_many = Vec::with_capacity(max_leaves + 1);
+    for leaf_index in 0_u32..=(max_leaves as u32) {
         too_many.push(PublicGroupSnapshotLeaf::new(
             leaf_index,
             alice.basic_credential().to_vec(),
@@ -1168,7 +1169,7 @@ fn snapshot_rejects_noncanonical_locked_head_tree_summary_shape() {
             PublicGroupSnapshotTreeSummary::new(*expected.tree_hash(), vec![]),
         ),
         (
-            "more than 100 leaves",
+            "more than MAX_PUBLIC_GROUP_LEAVES leaves",
             PublicGroupSnapshotTreeSummary::new(*expected.tree_hash(), too_many),
         ),
         (

@@ -211,23 +211,26 @@ async fn require_current_leaf(
 async fn require_locked_application_audience(
     tx: &mut Transaction<'_, Postgres>,
     coordinate: Coordinate,
+    kind: &str,
     seq: u64,
     scope: &ScopeBoundBusinessAuthority,
 ) -> Result<(), MessageDeliveryError> {
     let seq = i64::try_from(seq).map_err(|_| MessageDeliveryError::Invariant)?;
+    let max_leaves: i64 = if kind == "channel" { 2_000 } else { 100 };
     let audience: Vec<(String, Uuid)> = sqlx::query_as(
         "SELECT recipient_did,recipient_device_id FROM chat.application_intervals \
          WHERE conversation_id=$1 AND generation=$2 AND start_seq<=$3 \
            AND (terminal_seq IS NULL OR terminal_seq>=$3) \
-         ORDER BY convert_to(recipient_did,'UTF8'),uuid_send(recipient_device_id) LIMIT 101",
+         ORDER BY convert_to(recipient_did,'UTF8'),uuid_send(recipient_device_id) LIMIT $4",
     )
     .bind(coordinate.conversation_id)
     .bind(coordinate.generation)
     .bind(seq)
+    .bind(max_leaves + 1)
     .fetch_all(&mut **tx)
     .await?;
     if audience.is_empty()
-        || audience.len() > 100
+        || (audience.len() as i64) > max_leaves
         || audience.windows(2).any(|pair| pair[0] == pair[1])
     {
         return Err(MessageDeliveryError::InvalidCoordinates);
@@ -665,7 +668,8 @@ pub(crate) async fn send_with_receipt_signer<T: PublicTransport>(
         if matches!(head.kind.as_str(), "group" | "channel") && head.is_remote {
             return Err(MessageDeliveryError::NotAuthorized);
         }
-        require_locked_application_audience(tx, head.coordinate, head.next_seq, scope).await?;
+        require_locked_application_audience(tx, head.coordinate, &head.kind, head.next_seq, scope)
+            .await?;
         require_recipient_ready(tx, head.coordinate, &scope, &head).await?;
         require_relationship_policy(tx, scope, &head, relationship_authority, traffic_prefetch)
             .await?;

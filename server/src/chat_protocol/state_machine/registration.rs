@@ -31,7 +31,12 @@ impl TransitionEffects {
             invitation_quota_cas: None,
             authority: None,
             head_cas: None,
+            exported_ratchet_tree: None,
         }
+    }
+
+    pub(crate) fn exported_ratchet_tree(&self) -> Option<&[u8]> {
+        self.exported_ratchet_tree.as_deref()
     }
 
     pub(crate) fn kind(&self) -> PlanKind {
@@ -814,7 +819,11 @@ pub(in crate::chat_protocol::state_machine) fn classify_recovery_plan_shape(
                     .is_some()
                 && !effects.leaf_changes.is_empty()
                 && !effects.interval_changes.is_empty()
-                && fulfillment_fingerprint_families_are_closed(effects, authority) =>
+                && fulfillment_fingerprint_families_are_closed_for_kind(
+                    plan.state.kind,
+                    effects,
+                    authority,
+                ) =>
         {
             RecoveryPlanClass::Fulfillment
         }

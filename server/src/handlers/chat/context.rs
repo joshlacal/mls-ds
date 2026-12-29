@@ -485,7 +485,10 @@ pub(crate) async fn try_relay_remote_lifecycle(
                 ChatEndpoint::CancelLeafRecovery,
                 K::LeafRecoveryCancellation
             )
-            | (ChatEndpoint::SubmitTransition, K::LeafRecoveryFulfillment)
+            | (
+                ChatEndpoint::SubmitTransition,
+                K::LeafRecoveryFulfillment | K::BatchMembershipFulfillment
+            )
     );
     if !relayable {
         return Ok(None);

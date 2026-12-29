@@ -116,6 +116,8 @@ use crate::chat_protocol::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OrdinaryReadEndpoint {
     GetConversationState,
+    GetConversationRoster,
+    GetRatchetTree,
     GetEntries,
     GetPendingWelcomes,
     GetLeafRecoveryInbox,
@@ -128,6 +130,8 @@ impl OrdinaryReadEndpoint {
     pub(crate) const fn nsid(self) -> &'static str {
         match self {
             Self::GetConversationState => "blue.catbird.chat.getConversationState",
+            Self::GetConversationRoster => "blue.catbird.chat.getConversationRoster",
+            Self::GetRatchetTree => "blue.catbird.chat.getRatchetTree",
             Self::GetEntries => "blue.catbird.chat.getEntries",
             Self::GetPendingWelcomes => "blue.catbird.chat.getPendingWelcomes",
             Self::GetLeafRecoveryInbox => "blue.catbird.chat.getLeafRecoveryInbox",

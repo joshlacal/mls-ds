@@ -314,6 +314,13 @@ fn map_recovery_state_machine_error(
         S::LeafRecoverySuperseded => ChatFailure::protocol(endpoint, C::LeafRecoverySuperseded),
         S::WorkExpired => ChatFailure::protocol(endpoint, C::LeafRecoveryExpired),
         S::InvalidWelcomeMapping => ChatFailure::protocol(endpoint, C::InvalidWelcomeMapping),
+        S::BatchMixedRecoveryKinds => ChatFailure::protocol(endpoint, C::BatchMixedRecoveryKinds),
+        S::ConversationLeafLimitReached => {
+            ChatFailure::protocol(endpoint, C::ConversationLeafLimitReached)
+        }
+        S::ParticipantLeafLimitReached => {
+            ChatFailure::protocol(endpoint, C::ParticipantLeafLimitReached)
+        }
         S::InvalidPolicyAuthority => ChatFailure::protocol(endpoint, C::BlockedRelationship),
         S::InvalidMetadataAuthority => ChatFailure::protocol(endpoint, C::InvalidMetadataSnapshot),
         S::InvalidTransition

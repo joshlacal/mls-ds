@@ -604,6 +604,9 @@ async fn read_entries_in_transaction(
                         Some("blue.catbird.chat.defs#leafRecoveryFulfillmentBody") => {
                             Some("blue.catbird.chat.defs#leafRecoveryFulfillmentEntry")
                         }
+                        Some("blue.catbird.chat.defs#batchMembershipFulfillmentBody") => {
+                            Some("blue.catbird.chat.defs#batchMembershipFulfillmentEntry")
+                        }
                         Some("blue.catbird.chat.defs#leaveCommitFulfillmentBody") => {
                             Some("blue.catbird.chat.defs#leaveCommitFulfillmentEntry")
                         }
@@ -713,6 +716,9 @@ fn present_transport_entry(bytes: &[u8]) -> Result<Value, EntryReadFacadeError> 
             Some("blue.catbird.chat.defs#leafRecoveryFulfillmentBody") => {
                 Some("blue.catbird.chat.defs#leafRecoveryFulfillmentEntry")
             }
+            Some("blue.catbird.chat.defs#batchMembershipFulfillmentBody") => {
+                Some("blue.catbird.chat.defs#batchMembershipFulfillmentEntry")
+            }
             Some("blue.catbird.chat.defs#leaveCommitFulfillmentBody") => {
                 Some("blue.catbird.chat.defs#leaveCommitFulfillmentEntry")
             }
@@ -779,11 +785,19 @@ async fn pending_recovery_fulfillment_page(
     let mut entry: Value =
         serde_json::from_slice(&bytes).map_err(|_| EntryReadFacadeError::Invariant)?;
     let body = &entry["signedRequest"]["body"];
-    if entry["$type"] != "blue.catbird.chat.defs#leafRecoveryFulfillmentEntry"
-        || body["$type"] != "blue.catbird.chat.defs#leafRecoveryFulfillmentBody"
-        || body["manifest"]["welcomeBundle"]["welcomeId"] != welcome.to_string()
-        || entry["seq"].as_i64() != Some(seq)
-    {
+    let is_single = entry["$type"] == "blue.catbird.chat.defs#leafRecoveryFulfillmentEntry"
+        && body["$type"] == "blue.catbird.chat.defs#leafRecoveryFulfillmentBody"
+        && body["manifest"]["welcomeBundle"]["welcomeId"] == welcome.to_string();
+    let is_batch = entry["$type"] == "blue.catbird.chat.defs#batchMembershipFulfillmentEntry"
+        && body["$type"] == "blue.catbird.chat.defs#batchMembershipFulfillmentBody"
+        && body["manifest"]["welcomeBundle"]["deliveries"]
+            .as_array()
+            .is_some_and(|rows| {
+                rows.iter().any(|d| {
+                    d["recipientDid"] == did && d["recipientDeviceId"] == device.to_string()
+                })
+            });
+    if (!is_single && !is_batch) || entry["seq"].as_i64() != Some(seq) {
         return Err(EntryReadFacadeError::NotEntitled);
     }
     crate::chat_protocol::direct_request_transcript::present_read_presentation(
@@ -1788,12 +1802,16 @@ async fn validate_recovery_opening(
     let entry: Value =
         serde_json::from_slice(&opening).map_err(|_| EntryReadFacadeError::Invariant)?;
     let bundle = &entry["signedRequest"]["body"]["manifest"]["welcomeBundle"];
-    if entry["$type"] != "blue.catbird.chat.defs#leafRecoveryFulfillmentEntry"
+    let is_single = entry["$type"] == "blue.catbird.chat.defs#leafRecoveryFulfillmentEntry"
+        && entry["signedRequest"]["body"]["$type"]
+            == "blue.catbird.chat.defs#leafRecoveryFulfillmentBody"
+        && bundle["welcomeId"] == window.welcome.to_string();
+    let is_batch = entry["$type"] == "blue.catbird.chat.defs#batchMembershipFulfillmentEntry"
+        && entry["signedRequest"]["body"]["$type"]
+            == "blue.catbird.chat.defs#batchMembershipFulfillmentBody";
+    if (!is_single && !is_batch)
         || entry["conversationId"] != conversation.to_string()
         || entry["seq"].as_i64() != Some(window.first_seq)
-        || entry["signedRequest"]["body"]["$type"]
-            != "blue.catbird.chat.defs#leafRecoveryFulfillmentBody"
-        || bundle["welcomeId"] != window.welcome.to_string()
         || !bundle["deliveries"].as_array().is_some_and(|rows| {
             rows.iter()
                 .any(|d| d["recipientDid"] == did && d["recipientDeviceId"] == device.to_string())

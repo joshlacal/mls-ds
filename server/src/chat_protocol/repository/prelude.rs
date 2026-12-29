@@ -1007,6 +1007,7 @@ impl SignedOperationReplayPostStateProof {
                             | SignedMutationKind::PolicyTransition
                             | SignedMutationKind::MetadataTransition
                             | SignedMutationKind::LeaveCommitFulfillment
+                            | SignedMutationKind::BatchMembershipFulfillment
                     )
             }
             Self::Creation(proof) => {

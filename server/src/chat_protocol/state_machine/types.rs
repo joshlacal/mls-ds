@@ -141,7 +141,7 @@ pub(in crate::chat_protocol::state_machine) fn checked_metadata_snapshot_digest(
     Ok(sealed_object_digest(object))
 }
 
-pub(in crate::chat_protocol::state_machine) fn parse_metadata_snapshot(
+pub(crate) fn parse_metadata_snapshot(
     object: &crate::chat_protocol::transcript::ClosedObjectRef<'_>,
 ) -> Result<MetadataSnapshotBinding, StateMachineError> {
     let ciphertext = match object.get("ciphertext") {
@@ -256,7 +256,7 @@ pub(in crate::chat_protocol::state_machine) fn parse_metadata_snapshot(
     })
 }
 
-pub(in crate::chat_protocol::state_machine) fn metadata_coordinate_matches(
+pub(crate) fn metadata_coordinate_matches(
     metadata: &MetadataSnapshotBinding,
     coordinate: &PublicGroupSnapshotCoordinate,
 ) -> bool {
@@ -288,6 +288,7 @@ pub(in crate::chat_protocol::state_machine) fn transition_binding_is_route_bound
         | TransitionBodyBinding::Acceptance { prior, next, .. }
         | TransitionBodyBinding::Metadata { prior, next, .. }
         | TransitionBodyBinding::LeafRecoveryFulfillment { prior, next, .. }
+        | TransitionBodyBinding::BatchMembershipFulfillment { prior, next, .. }
         | TransitionBodyBinding::ZeroLeafLeave { prior, next }
         | TransitionBodyBinding::LeaveCommitFulfillment { prior, next, .. }
         | TransitionBodyBinding::InviteLinkCreated { prior, next, .. }
@@ -326,6 +327,7 @@ pub(in crate::chat_protocol::state_machine) fn transition_body_prior(
         | TransitionBodyBinding::Metadata { prior, .. }
         | TransitionBodyBinding::ResetActivation { prior, .. }
         | TransitionBodyBinding::LeafRecoveryFulfillment { prior, .. }
+        | TransitionBodyBinding::BatchMembershipFulfillment { prior, .. }
         | TransitionBodyBinding::ConversationClose { prior, .. }
         | TransitionBodyBinding::ZeroLeafLeave { prior, .. }
         | TransitionBodyBinding::LeaveCommitFulfillment { prior, .. }
