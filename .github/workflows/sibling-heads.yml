@@ -1,20 +1,19 @@
 name: Sibling heads
 
-# mls-deploy.yml builds this repository against the sibling commits pinned in its
-# `env` block, so it cannot see a sibling's `main` moving away from this code.
-# This workflow builds and tests the same tree against each sibling's current
-# `main`, on every pull request and once a day.
+# mls-deploy.yml builds this repository against the sibling commits pinned in
+# .github/sibling-pins.json, so it cannot see a sibling's `main` moving away
+# from this code. This workflow builds and tests the same tree against each
+# sibling's current `main` on pull requests (scheduled daily drift validation
+# lives in sibling-repin.yml).
 #
 # It is not a merge gate. A failure here means the tree no longer fits what the
-# siblings look like today, and the next repin in mls-deploy.yml will hit it.
+# siblings look like today, and the next repin will hit it.
 
 on:
   pull_request:
     branches:
       - main
       - staging
-  # Scheduled runs are disabled to avoid queueing heavy cloud/self-hosted jobs
-  # automatically; trigger manually via workflow_dispatch when needed.
   workflow_dispatch:
 
 permissions:
@@ -69,7 +68,9 @@ jobs:
           df -h /
 
       - name: Clone sibling main heads and report drift from the pins
-        run: ./scripts/clone-sibling-heads.sh
+        run: |
+          rm -rf ../Petrel ../PetrelCatbird ../catbird-atproto ../catbird-mls ../labyrinth
+          ./scripts/clone-sibling-heads.sh
 
       - name: Setup Rust
         run: |
@@ -85,7 +86,7 @@ jobs:
             server
             e2e-tests
           shared-key: sibling-heads
-          save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
+          save-if: false
 
       - name: Decide whether the lock files are enforced
         # Both lock files are resolved against the pinned siblings. When a
