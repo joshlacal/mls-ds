@@ -6,6 +6,7 @@
 
 use super::delivery::{prune_acknowledged_application_payloads, APPLICATION_ENTRY_KIND};
 use crate::{
+    account_erasure::delete_account_data_with_conversations,
     chat_protocol::{
         repository::{
             direct_request_opening_tests::residue, expiry_sweep::prune_expired_application_payloads,
@@ -14,7 +15,6 @@ use crate::{
     },
     common::{fresh_db::fresh_fully_migrated_db, http_acceptance as http},
     federation::receipt::I13ReceiptSigner,
-    labyrinth::repo::retention::delete_account_data_with_conversations,
 };
 use axum::{http::StatusCode, Router};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
