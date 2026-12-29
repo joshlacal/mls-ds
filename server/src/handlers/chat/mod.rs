@@ -22,6 +22,7 @@ mod create_conversation;
 mod delete_account_data;
 mod device_views;
 mod direct_requests;
+pub(crate) mod dispatch;
 mod enroll_device;
 mod errors;
 pub(crate) mod expiry_worker;
