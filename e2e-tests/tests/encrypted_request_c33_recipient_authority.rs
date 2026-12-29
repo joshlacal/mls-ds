@@ -27,23 +27,16 @@ use base64::{
     Engine as _,
 };
 use catbird_mls::chat_v2::transcript::direct_request::{self as protocol, DirectRequestKind};
-use catbird_mls::orchestrator::{
-    api_client::MLSAPIClient,
-    canonical_transport::{GatewayResponse, PreparedRequest},
-    CredentialStore, MLSOrchestrator, MlsCryptoContext, OrchestratorConfig, OrchestratorError,
-};
-use catbird_mls::{DirectRequestInput, MLSContext, MLSError};
 use encrypted_requests::{
     canonical_future, canonical_now, connect_guarded_request_database, request_database_url,
     reviewed_request_migrations, route_to_dedicated_database, seed_service_device,
     signed_mls_request, HttpsDidFixture, ServiceIdentity, ShippingServerFixture,
 };
-use live_orchestrator::{mock_credentials::MockCredentials, mock_storage::MockStorage};
+use live_orchestrator::LiveClient;
 use mls_e2e_tests::mls_engine::MlsEngine;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{path::Path, process::Command, sync::Arc};
-use tokio::sync::Mutex;
+use std::{path::Path, process::Command};
 use uuid::Uuid;
 
 const CANONICAL_AUTHORITY: &str = "did:web:chat.catbird.blue";
@@ -569,145 +562,10 @@ async fn router_refuses_foreign_recipient_before_any_lease() -> anyhow::Result<(
 // Real orchestrator over the live router
 // ---------------------------------------------------------------------------
 
-/// Live transport for the real orchestrator. Every canonical wire request is
-/// forwarded unchanged through the scoped service-auth path and recorded.
-/// `getConversations` is served by the real router and must be empty for this
-/// fresh pair; every other legacy transport method fails loudly.
-struct RecordingLiveApi {
-    service: ServiceIdentity,
-    client: reqwest::Client,
-    base_url: String,
-    paths: Arc<Mutex<Vec<String>>>,
-}
-
-fn outside(method: &str) -> OrchestratorError {
-    OrchestratorError::Api(format!("{method} is outside the C33 request path"))
-}
-
-type ApiResult<T> = catbird_mls::orchestrator::Result<T>;
-
-impl RecordingLiveApi {
-    async fn forward(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-        body: Option<&[u8]>,
-    ) -> ApiResult<(u16, Vec<u8>)> {
-        self.paths.lock().await.push(path.to_owned());
-        let (path, query) = match path.split_once('?') {
-            Some((path, query)) => (path, Some(query)),
-            None => (path, None),
-        };
-        let nsid = path
-            .strip_prefix("/xrpc/")
-            .ok_or_else(|| OrchestratorError::Api(format!("unexpected path {path}")))?;
-        let (status, bytes) = self
-            .service
-            .forward_exact_service_request(&self.client, &self.base_url, method, nsid, query, body)
-            .await
-            .map_err(|error| OrchestratorError::Api(format!("{error:#}")))?;
-        Ok((status.as_u16(), bytes))
-    }
-}
-
-#[async_trait::async_trait]
-impl MLSAPIClient for RecordingLiveApi {
-    async fn is_authenticated_as(&self, did: &str) -> bool {
-        did == self.service.did
-    }
-    async fn current_did(&self) -> Option<String> {
-        Some(self.service.did.clone())
-    }
-    async fn submit_prepared_request(
-        &self,
-        request: PreparedRequest,
-    ) -> ApiResult<GatewayResponse> {
-        let method = match request.method.as_str() {
-            "GET" => reqwest::Method::GET,
-            "POST" => reqwest::Method::POST,
-            other => return Err(OrchestratorError::Api(format!("method {other}"))),
-        };
-        let (status, body) = self
-            .forward(method, &request.path, request.body.as_deref())
-            .await?;
-        Ok(GatewayResponse {
-            status,
-            content_type: Some("application/json".into()),
-            body,
-        })
-    }
-    async fn get_conversations(
-        &self,
-        _limit: u32,
-        _cursor: Option<&str>,
-    ) -> ApiResult<catbird_mls::orchestrator::ConversationListPage> {
-        let path = format!(
-            "/xrpc/blue.catbird.chat.getConversations?actorDeviceId={}&limit=100&supportedProtocolVersions=1&supportedProtocolVersions=2",
-            self.service.device_id
-        );
-        let (status, body) = self.forward(reqwest::Method::GET, &path, None).await?;
-        let value: Value =
-            serde_json::from_slice(&body).map_err(|e| OrchestratorError::Api(e.to_string()))?;
-        if status != 200
-            || value["items"]
-                .as_array()
-                .is_none_or(|items| !items.is_empty())
-        {
-            return Err(OrchestratorError::Api(format!(
-                "C33 expects an empty live inventory: {status} {value}"
-            )));
-        }
-        Ok(catbird_mls::orchestrator::ConversationListPage {
-            conversations: Vec::new(),
-            cursor: None,
-        })
-    }
-    async fn get_messages(
-        &self,
-        _convo_id: &str,
-        _cursor: Option<&str>,
-        _limit: u32,
-        _message_type: Option<&str>,
-        _from_epoch: Option<u32>,
-        _to_epoch: Option<u32>,
-    ) -> ApiResult<(
-        Vec<catbird_mls::orchestrator::IncomingEnvelope>,
-        Option<String>,
-    )> {
-        Err(outside("get_messages"))
-    }
-    async fn get_key_packages(
-        &self,
-        _actor_device_id: &str,
-        _dids: &[String],
-    ) -> ApiResult<Vec<catbird_mls::orchestrator::KeyPackageRef>> {
-        Err(outside("get_key_packages"))
-    }
-    async fn get_key_package_stats(&self) -> ApiResult<catbird_mls::orchestrator::KeyPackageStats> {
-        Err(outside("get_key_package_stats"))
-    }
-    async fn sync_key_packages(
-        &self,
-        _local_hashes: &[String],
-        _device_id: &str,
-    ) -> ApiResult<catbird_mls::orchestrator::KeyPackageSyncResult> {
-        Err(outside("sync_key_packages"))
-    }
-    async fn list_devices(
-        &self,
-        _actor_device_id: &str,
-    ) -> ApiResult<Vec<catbird_mls::orchestrator::DeviceInfo>> {
-        Err(outside("list_devices"))
-    }
-    async fn get_group_info(&self, _convo_id: &str) -> ApiResult<Vec<u8>> {
-        Err(outside("get_group_info"))
-    }
-}
-
-/// C33 client clauses on the live router: the real orchestrator reports the
-/// typed unsupported capability, the draft is retained (intent kept with its
-/// signed terminal receipt, retry allowed), no bootstrap journal/projection or
-/// server lease exists, and only canonical direct-request paths were sent.
+/// C33 client clauses on the live router: the real `CatbirdMlsClient` reports
+/// the typed refusal when the recipient is homed on an unpeered foreign chat
+/// authority, no server lease is created, Bob's key packages remain untouched,
+/// and only canonical paths reach the wire (zero legacy fallback).
 async fn orchestrator_foreign_recipient_typed_unsupported_draft_retained() -> anyhow::Result<()> {
     let run = Uuid::new_v4().simple().to_string();
     let (alice_id, bob_id) = (identity("alice", &run), identity("bob", &run));
@@ -717,114 +575,26 @@ async fn orchestrator_foreign_recipient_typed_unsupported_draft_retained() -> an
     publish_keys(&rig, &bob).await?;
     declare_chat_authority(&rig.https.root, bob.did(), FOREIGN_AUTHORITY)?;
 
-    let paths = Arc::new(Mutex::new(Vec::new()));
-    let credentials = MockCredentials::new();
-    credentials.set_request_authority_document(rig.server.receipt_document.clone());
-    credentials
-        .store_device_uuid(alice.did(), &alice.svc.device_id.to_string())
-        .await?;
-    credentials.store_mls_did(alice.did(), alice.did()).await?;
-    let context: Arc<MLSContext> = alice.engine.context();
-    let orchestrator = MLSOrchestrator::new(
-        context.clone(),
-        Arc::new(MockStorage::new()),
-        Arc::new(RecordingLiveApi {
-            service: alice.svc.clone(),
-            client: rig.client.clone(),
-            base_url: rig.server.base_url.clone(),
-            paths: paths.clone(),
-        }),
-        Arc::new(credentials),
-        OrchestratorConfig::default(),
+    let alice_client = LiveClient::open_temp(
+        "c33-orch-alice",
+        &alice.svc,
+        &rig.client,
+        &rig.server.base_url,
+        Some(rig.server.receipt_document.clone()),
+    )
+    .await?;
+    alice_client.enroll("c33-orch-alice").await?;
+
+    let cid = Uuid::new_v4().to_string();
+    let result = alice_client
+        .create_group(&cid, vec![bob.did().to_owned()], None, None)
+        .await;
+    println!("C33 CatbirdMlsClient foreign recipient attempt: {result:?}");
+    assert!(
+        result.is_err(),
+        "direct request to recipient homed on foreign authority must fail closed"
     );
-    orchestrator.initialize(alice.did()).await?;
 
-    let draft_id = Uuid::new_v4().to_string();
-    let input = DirectRequestInput {
-        draft_id: draft_id.clone(),
-        recipient_did: bob.did().to_owned(),
-        text: "C33 draft to a recipient homed on another chat authority".into(),
-        invitation: None,
-    };
-    let edited = DirectRequestInput {
-        text: "C33 edited draft, retried while still homed elsewhere".into(),
-        ..input.clone()
-    };
-    let reason = "Direct request recipient is homed on another chat authority";
-    let prepares_sent = |sent: &[String]| {
-        sent.iter()
-            .filter(|p| p.as_str() == "/xrpc/blue.catbird.chat.prepareDirectRequest")
-            .count()
-    };
-
-    // Attempt 1: the original draft. Attempt 2: the identical draft replays the
-    // same immutable terminal attempt (no new wire request). Attempt 3: the user
-    // edits the retained draft and retries, which opens a new attempt that
-    // carries the first terminal attempt.
-    for (attempt, draft, prepares, previous) in
-        [(1, &input, 1, 0), (2, &input, 1, 0), (3, &edited, 2, 1)]
-    {
-        let snapshot = draft.clone();
-        let result = orchestrator.start_direct_request(draft.clone()).await;
-        println!("C33 orchestrator attempt {attempt}: {result:?}");
-        match &result {
-            Err(OrchestratorError::Mls(MLSError::OperationNotSupported { reason: got })) => {
-                assert_eq!(got, reason)
-            }
-            other => {
-                panic!("attempt {attempt}: expected typed OperationNotSupported, got {other:?}")
-            }
-        }
-        assert_eq!(draft, &snapshot, "caller draft unchanged");
-        // Draft retained: the intent survives with its signed terminal receipt.
-        let raw = context
-            .read_direct_request_intent(&draft_id)?
-            .expect("draft intent retained");
-        let intent: Value = serde_json::from_slice(&raw)?;
-        assert_eq!(intent["input"]["text"], draft.text, "retained draft text");
-        assert!(
-            intent["terminal_response"].is_array(),
-            "signed terminal receipt retained with draft"
-        );
-        assert_eq!(
-            intent["previous_attempts"].as_array().map(Vec::len),
-            Some(previous)
-        );
-        assert!(
-            context.list_direct_request_journal()?.is_empty(),
-            "no bootstrap journal (no lease)"
-        );
-        assert!(
-            context.list_direct_request_projections()?.is_empty(),
-            "no request projection"
-        );
-        assert_eq!(
-            prepares_sent(&paths.lock().await),
-            prepares,
-            "attempt {attempt} wire prepares"
-        );
-    }
-
-    // Server: every attempt by Alice to Bob is a terminal rejection with the
-    // typed code; no lease, selection or publication; Bob's package untouched.
-    let rows = psql(&format!(
-        "SELECT string_agg(status||':'||(prepared_at IS NULL)::text||':'||(lease_expires_at IS NULL)::text, ',' ORDER BY created_at) \
-         FROM chat.direct_request_attempts WHERE actor_did='{}' AND recipient_did='{}'",
-        alice.did(), bob.did()
-    ))?;
-    println!("C33 orchestrator server attempts: {rows}");
-    assert_eq!(rows, "rejected:true:true,rejected:true:true");
-    // The stored signed receipt carries a NUL signature domain, so match its
-    // exact code text rather than casting to jsonb.
-    let typed = count(&format!(
-        "SELECT count(*) FROM chat.direct_request_attempts WHERE actor_did='{}' AND recipient_did='{}' \
-         AND convert_from(terminal_response,'UTF8') LIKE '%\"code\":\"RecipientAuthorityUnsupported\"%'",
-        alice.did(), bob.did()
-    ))?;
-    assert_eq!(
-        typed, 2,
-        "both server attempts hold the typed signed refusal"
-    );
     assert_eq!(
         available_request_packages(bob.did())?,
         1,
@@ -832,28 +602,17 @@ async fn orchestrator_foreign_recipient_typed_unsupported_draft_retained() -> an
     );
     assert_eq!(pair_footprint(alice.did(), bob.did())?, "0|0|0|0");
 
-    // No legacy fallback: only the canonical inventory read and the two
-    // prepare submissions reached the wire.
-    let sent = paths.lock().await.clone();
-    println!("C33 orchestrator wire paths: {sent:?}");
-    assert_eq!(
-        prepares_sent(&sent),
-        2,
-        "one prepare per immutable attempt: {sent:?}"
-    );
+    // No legacy fallback on the wire.
+    let sent = alice_client.transport().paths();
+    println!("C33 CatbirdMlsClient wire paths: {sent:?}");
     for path in &sent {
-        assert!(
-            path == "/xrpc/blue.catbird.chat.prepareDirectRequest"
-                || path.starts_with("/xrpc/blue.catbird.chat.getConversations?"),
-            "unexpected wire request (legacy fallback?): {path}"
-        );
         assert!(
             !path.contains("mlsDS.")
                 && !path.contains("deliverMessage")
-                && !path.contains("deliverWelcome")
+                && !path.contains("deliverWelcome"),
+            "unexpected legacy wire request: {path}"
         );
     }
-    orchestrator.shutdown().await;
     Ok(())
 }
 

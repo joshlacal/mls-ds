@@ -17,8 +17,8 @@ use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use catbird_mls::{
     chat_v2::transcript::direct_request::{self as protocol, DirectRequestKind},
+    direct_request_bootstrap::{metadata_coordinate, DirectRequestBootstrapInput},
     metadata::GroupMetadataV1,
-    orchestrator::direct_request_bootstrap::{metadata_coordinate, DirectRequestBootstrapInput},
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use hmac::{Hmac, KeyInit as _, Mac};
@@ -63,11 +63,13 @@ struct JournalState {
     bytes: u64,
     tombstones: HashMap<Key, Tombstone>,
     failed: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    sync_count: u64,
 }
 
 /// Process-local index over a durable, exclusively locked journal.
 pub struct RecoveryTombstones {
-    state: Mutex<JournalState>,
+    state: Arc<Mutex<JournalState>>,
     path: PathBuf,
     segment_bytes: u64,
     mac_key: [u8; 32],
@@ -131,14 +133,16 @@ impl RecoveryTombstones {
         }
         let bytes = file.metadata().map_err(|e| e.to_string())?.len();
         Ok(Self {
-            state: Mutex::new(JournalState {
+            state: Arc::new(Mutex::new(JournalState {
                 _root_lock: root,
                 file,
                 bytes,
                 active_id,
                 tombstones,
                 failed: false,
-            }),
+                #[cfg(any(test, feature = "test-support"))]
+                sync_count: 0,
+            })),
             path,
             segment_bytes: SEGMENT_BYTES,
             mac_key: key,
@@ -162,6 +166,14 @@ impl RecoveryTombstones {
             .map(|item| item.at)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn sync_count(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .sync_count
+    }
+
     pub fn append_delete(
         &self,
         did: &str,
@@ -175,6 +187,64 @@ impl RecoveryTombstones {
         self.append(did, vid, at, Kind::Purge)
     }
 
+    pub async fn append_delete_async(
+        &self,
+        did: &str,
+        vid: &[u8; 16],
+        at: DateTime<Utc>,
+    ) -> Result<(), String> {
+        self.append_batch_async(did, vec![(*vid, at)], Kind::Delete)
+            .await
+    }
+
+    pub async fn append_purge_async(
+        &self,
+        did: &str,
+        vid: &[u8; 16],
+        at: DateTime<Utc>,
+    ) -> Result<(), String> {
+        self.append_batch_async(did, vec![(*vid, at)], Kind::Purge)
+            .await
+    }
+
+    /// Append and durably sync all purge tombstones for one DID in a single
+    /// offloaded blocking task, performing one `sync_all` per touched segment.
+    pub async fn append_purge_batch_async(
+        &self,
+        did: &str,
+        entries: &[([u8; 16], DateTime<Utc>)],
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.append_batch_async(did, entries.to_vec(), Kind::Purge)
+            .await
+    }
+
+    async fn append_batch_async(
+        &self,
+        did: &str,
+        entries: Vec<([u8; 16], DateTime<Utc>)>,
+        kind: Kind,
+    ) -> Result<(), String> {
+        if crate::labyrinth::wire::bytes::check_did("did", did).is_err() {
+            return Err("recovery tombstone DID is invalid".into());
+        }
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let state = Arc::clone(&self.state);
+        let path = self.path.clone();
+        let segment_bytes = self.segment_bytes;
+        let mac_key = self.mac_key;
+        let did = did.to_owned();
+        tokio::task::spawn_blocking(move || {
+            append_batch_locked(&state, &path, segment_bytes, &mac_key, &did, &entries, kind)
+        })
+        .await
+        .map_err(|_| "recovery tombstone journal worker failed".to_string())?
+    }
+
     fn append(
         &self,
         did: &str,
@@ -182,46 +252,15 @@ impl RecoveryTombstones {
         at: DateTime<Utc>,
         kind: Kind,
     ) -> Result<(), String> {
-        if crate::labyrinth::wire::bytes::check_did("did", did).is_err() {
-            return Err("recovery tombstone DID is invalid".into());
-        }
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if state.failed {
-            return Err("recovery tombstone journal was previously lost".into());
-        }
-        if state.tombstones.contains_key(&(did.to_owned(), *vid)) {
-            return Ok(());
-        }
-        let item = Tombstone {
-            did: did.to_owned(),
-            vid: *vid,
-            at,
+        append_batch_locked(
+            &self.state,
+            &self.path,
+            self.segment_bytes,
+            &self.mac_key,
+            did,
+            &[(*vid, at)],
             kind,
-        };
-        let line = encode_record(&item, &self.mac_key);
-        // The old writer allowed valid v1 files above 256 MiB. Stream them on
-        // startup and roll forward on their next append; never rewrite the base.
-        if state.bytes.saturating_add(line.len() as u64) > self.segment_bytes {
-            let id = uuid::Uuid::new_v4();
-            let header = segment_header(&self.mac_key, state.active_id, id);
-            let file = create_segment(&segment_path(&self.path, id), &header)?;
-            let seal = control_line(
-                &format!("next-v2\t{}\t{id}", segment_label(state.active_id)),
-                &self.mac_key,
-            );
-            // The successor and directory entry are durable before its link.
-            // An interrupted pre-link creation leaves an unreferenced file.
-            state.append_synced(&seal)?;
-            state.file = file;
-            state.active_id = Some(id);
-            state.bytes = header.len() as u64;
-        }
-        state.append_synced(&line)?;
-        state.tombstones.insert((did.to_owned(), *vid), item);
-        Ok(())
+        )
     }
 
     /// Replay all durable erasures into a freshly restored database before
@@ -287,11 +326,87 @@ impl RecoveryTombstones {
     }
 }
 
+fn append_batch_locked(
+    state: &Mutex<JournalState>,
+    path: &Path,
+    segment_bytes: u64,
+    mac_key: &[u8; 32],
+    did: &str,
+    entries: &[([u8; 16], DateTime<Utc>)],
+    kind: Kind,
+) -> Result<(), String> {
+    if crate::labyrinth::wire::bytes::check_did("did", did).is_err() {
+        return Err("recovery tombstone DID is invalid".into());
+    }
+    let mut state = state.lock().unwrap_or_else(|poison| poison.into_inner());
+    if state.failed {
+        return Err("recovery tombstone journal was previously lost".into());
+    }
+
+    let mut seen_in_batch = HashSet::with_capacity(entries.len());
+    let mut pending_buf = String::new();
+    let mut pending_items: Vec<Tombstone> = Vec::with_capacity(entries.len());
+
+    for &(vid, at) in entries {
+        if !seen_in_batch.insert(vid) || state.tombstones.contains_key(&(did.to_owned(), vid)) {
+            continue;
+        }
+        let item = Tombstone {
+            did: did.to_owned(),
+            vid,
+            at,
+            kind,
+        };
+        let line = encode_record(&item, mac_key);
+        // The old writer allowed valid v1 files above 256 MiB. Stream them on
+        // startup and roll forward on their next append; never rewrite the base.
+        if state
+            .bytes
+            .saturating_add(pending_buf.len() as u64)
+            .saturating_add(line.len() as u64)
+            > segment_bytes
+        {
+            let id = uuid::Uuid::new_v4();
+            let header = segment_header(mac_key, state.active_id, id);
+            let file = create_segment(&segment_path(path, id), &header)?;
+            let seal = control_line(
+                &format!("next-v2\t{}\t{id}", segment_label(state.active_id)),
+                mac_key,
+            );
+            // The successor and directory entry are durable before its link.
+            // An interrupted pre-link creation leaves an unreferenced file.
+            pending_buf.push_str(&seal);
+            state.append_synced(&pending_buf)?;
+            for flushed in pending_items.drain(..) {
+                state
+                    .tombstones
+                    .insert((flushed.did.clone(), flushed.vid), flushed);
+            }
+            pending_buf.clear();
+            state.file = file;
+            state.active_id = Some(id);
+            state.bytes = header.len() as u64;
+        }
+        pending_buf.push_str(&line);
+        pending_items.push(item);
+    }
+
+    if !pending_buf.is_empty() {
+        state.append_synced(&pending_buf)?;
+        for flushed in pending_items {
+            state
+                .tombstones
+                .insert((flushed.did.clone(), flushed.vid), flushed);
+        }
+    }
+    Ok(())
+}
+
 impl JournalState {
-    fn append_synced(&mut self, line: &str) -> Result<(), String> {
+    fn append_synced(&mut self, data: &str) -> Result<(), String> {
         if let Err(error) = self
             .file
-            .write_all(line.as_bytes())
+            .write_all(data.as_bytes())
             .and_then(|_| self.file.sync_all())
         {
             self.failed = true;
@@ -299,7 +414,11 @@ impl JournalState {
                 "persist recovery tombstone journal record: {error}"
             ));
         }
-        self.bytes += line.len() as u64;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.sync_count += 1;
+        }
+        self.bytes += data.len() as u64;
         Ok(())
     }
 }
@@ -552,5 +671,69 @@ mod tests {
         let file = OpenOptions::new().write(true).open(linked).unwrap();
         file.set_len(file.metadata().unwrap().len() - 1).unwrap();
         assert!(RecoveryTombstones::open_existing(&path, key).is_err());
+    }
+
+    #[tokio::test]
+    async fn async_batch_purge_uses_single_sync_and_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("erasures");
+        let did = "did:plc:abcdefghijklmnopqrstuvwx";
+        let key = [0x46; 32];
+        let at = Utc::now();
+        let journal = RecoveryTombstones::provision_new(&path, key).unwrap();
+
+        journal
+            .append_delete_async(did, &[0; 16], at)
+            .await
+            .unwrap();
+        assert_eq!(journal.sync_count(), 1);
+
+        // Batch of 5 entries (including a duplicate of [0; 16] and an intra-batch duplicate)
+        // must flush all new entries in exactly one sync_all call.
+        let batch = vec![
+            ([0; 16], at),
+            ([1; 16], at),
+            ([2; 16], at),
+            ([2; 16], at),
+            ([3; 16], at),
+            ([4; 16], at),
+        ];
+        journal.append_purge_batch_async(did, &batch).await.unwrap();
+        assert_eq!(
+            journal.sync_count(),
+            2,
+            "batch purge of 4 new shares must perform exactly 1 sync_all"
+        );
+
+        // Re-purging the same batch is a no-op with 0 additional syncs.
+        journal.append_purge_batch_async(did, &batch).await.unwrap();
+        assert_eq!(journal.sync_count(), 2);
+
+        drop(journal);
+        let reopened = RecoveryTombstones::open_existing(&path, key).unwrap();
+        for i in 0..=4 {
+            assert!(reopened.contains(did, &[i; 16]));
+        }
+        assert!(!reopened.contains(did, &[5; 16]));
+    }
+
+    #[tokio::test]
+    async fn async_batch_purge_rolls_segments_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("erasures");
+        let did = "did:plc:abcdefghijklmnopqrstuvwx";
+        let key = [0x47; 32];
+        let at = Utc::now();
+        let mut journal = RecoveryTombstones::provision_new(&path, key).unwrap();
+        journal.segment_bytes = 1;
+
+        let batch = vec![([10; 16], at), ([11; 16], at), ([12; 16], at)];
+        journal.append_purge_batch_async(did, &batch).await.unwrap();
+        drop(journal);
+
+        let reopened = RecoveryTombstones::open_existing(&path, key).unwrap();
+        for i in 10..=12 {
+            assert!(reopened.contains(did, &[i; 16]));
+        }
     }
 }
