@@ -2454,7 +2454,7 @@ pub(crate) async fn recheck_existing_business_authority_for_test(
         .await?;
     let device: Option<DeviceRow> = sqlx::query_as(
         r#"
-        SELECT status,dpop_jkt,auth_generation
+        SELECT status,dpop_jkt,auth_generation,NULL::timestamptz AS dormant_at
           FROM chat.devices
          WHERE user_did=$1 AND device_id=$2
          FOR UPDATE
