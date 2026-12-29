@@ -330,16 +330,12 @@ async fn authenticate_credential_request(
 }
 
 #[allow(clippy::result_large_err)]
-async fn authenticate_credential_request_allowing_repo_audience(
+async fn verify_credential_header(
     runtime: &SpaceHostRuntime,
     headers: &HeaderMap,
     space_uri: &str,
-    extra_audience_did: Option<&str>,
-) -> Result<(SpaceStatusRow, SpaceTokenClaims), Response> {
-    let status = load_active_space_status(runtime.pool(), space_uri).await?;
-    let now = crate::sim_hooks::current_utc();
-    let now_sec = now.timestamp().max(0) as u64;
-
+    now_sec: u64,
+) -> Result<SpaceTokenClaims, Response> {
     let auth_hdr = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -361,8 +357,29 @@ async fn authenticate_credential_request_allowing_repo_audience(
     }
     let cred_jwt = auth_hdr[prefix.len()..].trim();
 
-    let claims = runtime
-        .verify_space_token_send(SpaceTokenKind::Credential, cred_jwt, now_sec)
+    let parsed_cred =
+        super::tokens::ParsedToken::parse(SpaceTokenKind::Credential, cred_jwt, now_sec).map_err(
+            |e| {
+                xrpc_err(
+                    StatusCode::UNAUTHORIZED,
+                    "InvalidSpaceCredential",
+                    e.to_string(),
+                )
+            },
+        )?;
+
+    // Validate local claims before key lookup so forged credentials for foreign DIDs
+    // or other Spaces never touch `did_cache` or trigger outbound DID resolution.
+    if parsed_cred.claims.iss != runtime.authority_did() || parsed_cred.claims.sub != space_uri {
+        return Err(xrpc_err(
+            StatusCode::UNAUTHORIZED,
+            "InvalidSpaceCredential",
+            "credential issuer or subject mismatch",
+        ));
+    }
+
+    runtime
+        .verify_parsed_space_token_send(SpaceTokenKind::Credential, parsed_cred)
         .await
         .map_err(|e| {
             xrpc_err(
@@ -370,16 +387,21 @@ async fn authenticate_credential_request_allowing_repo_audience(
                 "InvalidSpaceCredential",
                 e.to_string(),
             )
-        })?;
+        })
+}
 
-    // The credential `sub` is compared to the Space ref exactly, as the reference does.
-    if claims.iss != runtime.authority_did() || claims.sub != space_uri {
-        return Err(xrpc_err(
-            StatusCode::UNAUTHORIZED,
-            "InvalidSpaceCredential",
-            "credential issuer or subject mismatch",
-        ));
-    }
+#[allow(clippy::result_large_err)]
+async fn authenticate_credential_request_allowing_repo_audience(
+    runtime: &SpaceHostRuntime,
+    headers: &HeaderMap,
+    space_uri: &str,
+    extra_audience_did: Option<&str>,
+) -> Result<(SpaceStatusRow, SpaceTokenClaims), Response> {
+    let status = load_active_space_status(runtime.pool(), space_uri).await?;
+    let now = crate::sim_hooks::current_utc();
+    let now_sec = now.timestamp().max(0) as u64;
+
+    let claims = verify_credential_header(runtime, headers, space_uri, now_sec).await?;
 
     let cnf_kid = claims.cnf_kid().ok_or_else(|| {
         xrpc_err(
@@ -667,6 +689,111 @@ async fn confirm_subscriber(
     Ok(endpoint_base)
 }
 
+#[allow(clippy::result_large_err)]
+async fn verify_authorize_client_attestation(
+    runtime: &SpaceHostRuntime,
+    att_jwt: &str,
+    credential_key: &str,
+    now_sec: u64,
+) -> Result<(), Response> {
+    let att_token =
+        super::tokens::ParsedToken::parse(SpaceTokenKind::ClientAttestation, att_jwt, now_sec)
+            .map_err(|e| {
+                xrpc_err(
+                    StatusCode::BAD_REQUEST,
+                    "InvalidClientAttestation",
+                    e.to_string(),
+                )
+            })?;
+    let expected_aud = format!("{}#atproto_pds", runtime.authority_did());
+    if att_token.claims.aud.as_deref() != Some(expected_aud.as_str()) {
+        return Err(xrpc_err(
+            StatusCode::BAD_REQUEST,
+            "InvalidClientAttestation",
+            "client attestation aud mismatch",
+        ));
+    }
+    if att_token
+        .claims
+        .cnf_kid()
+        .is_some_and(|kid| kid != credential_key)
+    {
+        return Err(xrpc_err(
+            StatusCode::BAD_REQUEST,
+            "InvalidClientAttestation",
+            "client attestation cnf.kid mismatch",
+        ));
+    }
+    runtime
+        .verify_parsed_space_token_send(SpaceTokenKind::ClientAttestation, att_token)
+        .await
+        .map_err(|e| {
+            xrpc_err(
+                StatusCode::BAD_REQUEST,
+                "InvalidClientAttestation",
+                e.to_string(),
+            )
+        })?;
+    Ok(())
+}
+
+#[allow(clippy::result_large_err)]
+async fn verify_authorize_delegation(
+    runtime: &SpaceHostRuntime,
+    delegation_jwt: &str,
+    space_uri: &str,
+    credential_key: &str,
+    now_sec: u64,
+) -> Result<SpaceTokenClaims, Response> {
+    let del_token =
+        super::tokens::ParsedToken::parse(SpaceTokenKind::Delegation, delegation_jwt, now_sec)
+            .map_err(|e| {
+                xrpc_err(
+                    StatusCode::UNAUTHORIZED,
+                    "InvalidDelegationToken",
+                    e.to_string(),
+                )
+            })?;
+
+    if del_token.claims.sub != space_uri
+        || del_token
+            .claims
+            .cnf_kid()
+            .is_some_and(|kid| kid != credential_key)
+    {
+        return Err(xrpc_err(
+            StatusCode::UNAUTHORIZED,
+            "InvalidDelegationToken",
+            "delegation sub or cnf.kid mismatch",
+        ));
+    }
+    let Some(ref del_aud) = del_token.claims.aud else {
+        return Err(xrpc_err(
+            StatusCode::UNAUTHORIZED,
+            "InvalidDelegationToken",
+            "delegation missing aud",
+        ));
+    };
+    if crate::identity::canonical_did(del_aud) != runtime.authority_did() {
+        return Err(xrpc_err(
+            StatusCode::UNAUTHORIZED,
+            "InvalidDelegationToken",
+            "delegation aud mismatch",
+        ));
+    }
+
+    runtime
+        .verify_parsed_space_token_send(SpaceTokenKind::Delegation, del_token)
+        .await
+        .map_err(|e| {
+            xrpc_err(
+                StatusCode::UNAUTHORIZED,
+                "InvalidDelegationToken",
+                e.to_string(),
+            )
+        })
+}
+
 async fn authorize_space_sync(
     State(runtime): State<Arc<SpaceHostRuntime>>,
     body: Bytes,
@@ -704,78 +831,25 @@ async fn authorize_space_sync(
     let now = crate::sim_hooks::current_utc();
     let now_sec = now.timestamp().max(0) as u64;
     if let Some(att_jwt) = input.client_attestation.as_deref() {
-        let att_claims = match runtime
-            .verify_space_token_send(SpaceTokenKind::ClientAttestation, att_jwt, now_sec)
-            .await
+        if let Err(resp) =
+            verify_authorize_client_attestation(&runtime, att_jwt, credential_key, now_sec).await
         {
-            Ok(c) => c,
-            Err(e) => {
-                return xrpc_err(
-                    StatusCode::BAD_REQUEST,
-                    "InvalidClientAttestation",
-                    e.to_string(),
-                );
-            }
-        };
-        let expected_aud = format!("{}#atproto_pds", runtime.authority_did());
-        if att_claims.aud.as_deref() != Some(expected_aud.as_str()) {
-            return xrpc_err(
-                StatusCode::BAD_REQUEST,
-                "InvalidClientAttestation",
-                "client attestation aud mismatch",
-            );
-        }
-        if att_claims
-            .cnf_kid()
-            .is_some_and(|kid| kid != credential_key)
-        {
-            return xrpc_err(
-                StatusCode::BAD_REQUEST,
-                "InvalidClientAttestation",
-                "client attestation cnf.kid mismatch",
-            );
+            return resp;
         }
     }
 
-    let del_claims = match runtime
-        .verify_space_token_send(SpaceTokenKind::Delegation, delegation_jwt, now_sec)
-        .await
+    let del_claims = match verify_authorize_delegation(
+        &runtime,
+        delegation_jwt,
+        space_uri,
+        credential_key,
+        now_sec,
+    )
+    .await
     {
         Ok(c) => c,
-        Err(e) => {
-            return xrpc_err(
-                StatusCode::UNAUTHORIZED,
-                "InvalidDelegationToken",
-                e.to_string(),
-            );
-        }
+        Err(resp) => return resp,
     };
-
-    if del_claims.sub != space_uri
-        || del_claims
-            .cnf_kid()
-            .is_some_and(|kid| kid != credential_key)
-    {
-        return xrpc_err(
-            StatusCode::UNAUTHORIZED,
-            "InvalidDelegationToken",
-            "delegation sub or cnf.kid mismatch",
-        );
-    }
-    let Some(ref del_aud) = del_claims.aud else {
-        return xrpc_err(
-            StatusCode::UNAUTHORIZED,
-            "InvalidDelegationToken",
-            "delegation missing aud",
-        );
-    };
-    if crate::identity::canonical_did(del_aud) != runtime.authority_did() {
-        return xrpc_err(
-            StatusCode::UNAUTHORIZED,
-            "InvalidDelegationToken",
-            "delegation aud mismatch",
-        );
-    }
 
     let denied = || {
         let coordinates = (
@@ -3881,5 +3955,469 @@ mod tests {
         assert!(
             decode_inventory_cursor(&key, space, std::str::from_utf8(&tampered).unwrap()).is_err()
         );
+    }
+
+    #[cfg(feature = "sim")]
+    #[tokio::test]
+    async fn forged_space_credentials_with_external_iss_trigger_zero_did_fetches() {
+        use crate::sim_hooks::{scope_ds_clock, scope_sim_ds, DsClock as _, SimDsHooks};
+        use p256::ecdsa::signature::Signer as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        const AUTHORITY: &str = "did:web:space-cred-guard.example";
+        const EXTERNAL_DID: &str = "did:web:victim-external.example";
+
+        let now = chrono::DateTime::from_timestamp(1_600_000_000, 0).unwrap();
+        let clock = Arc::new(ManualDsClock::new(now));
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1/space_cred_guard_test")
+            .unwrap();
+        let runtime = Arc::new(
+            SpaceHostRuntime::new(
+                pool,
+                SpaceHostConfig::for_test(
+                    AUTHORITY.to_string(),
+                    SigningKey::from_slice(&[15; 32]).unwrap(),
+                ),
+            )
+            .with_clock(clock.clone()),
+        );
+        let forged_key = SigningKey::from_slice(&[16; 32]).unwrap();
+        let cred_kid = petrel_spaces::encode_p256_did_key(
+            forged_key.verifying_key().to_encoded_point(true).as_bytes(),
+        )
+        .unwrap();
+
+        let calls = Arc::new(AtomicU64::new(0));
+        let transport_calls = Arc::clone(&calls);
+        let hooks = Arc::new(SimDsHooks {
+            service_did: AUTHORITY.to_string(),
+            self_endpoint: "https://space-cred-guard.example".to_string(),
+            signing_key_pem: None,
+            group_relay_hmac_secret: None,
+            http_transport: Arc::new(move |_| {
+                transport_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move { Err("outbound fetch must never happen".to_string()) })
+            }),
+            dns_resolver: Arc::new(|_| Ok(vec!["93.184.216.34".parse().unwrap()])),
+            retain_application_ciphertext: false,
+        });
+
+        let space_uri = format!("at:space/{AUTHORITY}/blue.catbird.partridge.conversation/test-0");
+        let foreign_space_uri =
+            format!("at:space/{EXTERNAL_DID}/blue.catbird.partridge.conversation/test-0");
+
+        let mint_forged_cred = |iss: &str, sub: &str| {
+            let ts = clock.now_utc().timestamp() as u64;
+            let header = URL_SAFE_NO_PAD.encode(format!(
+                r##"{{"alg":"ES256","typ":"{}","kid":"#atproto"}}"##,
+                petrel_spaces::CREDENTIAL_JWT_TYP
+            ));
+            let claims = URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&json!({
+                    "iss": iss,
+                    "sub": sub,
+                    "iat": ts,
+                    "exp": ts + 600,
+                    "jti": "forged-cred-jti",
+                    "cnf": { "kid": cred_kid },
+                }))
+                .unwrap(),
+            );
+            let signing_input = format!("{header}.{claims}");
+            let sig: p256::ecdsa::Signature = forged_key.sign(signing_input.as_bytes());
+            let norm = sig.normalize_s().unwrap_or(sig);
+            format!(
+                "{signing_input}.{}",
+                URL_SAFE_NO_PAD.encode(norm.to_bytes())
+            )
+        };
+
+        scope_ds_clock(
+            clock.clone(),
+            scope_sim_ds(hooks, async {
+                // Foreign iss + matching foreign sub (passes ParsedToken::parse, must fail before DID fetch).
+                let foreign_jwt = mint_forged_cred(EXTERNAL_DID, &foreign_space_uri);
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    axum::http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&format!("Atproto-Space-Credential {foreign_jwt}"))
+                        .unwrap(),
+                );
+                let resp = verify_credential_header(
+                    &runtime,
+                    &headers,
+                    &space_uri,
+                    clock.now_utc().timestamp() as u64,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+                let err: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(err["error"], "InvalidSpaceCredential");
+
+                // Wrong space_uri with matching authority iss must also fail before key verification.
+                let other_space =
+                    format!("at:space/{AUTHORITY}/blue.catbird.partridge.conversation/other-0");
+                let wrong_sub_jwt = mint_forged_cred(AUTHORITY, &other_space);
+                let mut headers2 = HeaderMap::new();
+                headers2.insert(
+                    axum::http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&format!("Atproto-Space-Credential {wrong_sub_jwt}"))
+                        .unwrap(),
+                );
+                let resp2 = verify_credential_header(
+                    &runtime,
+                    &headers2,
+                    &space_uri,
+                    clock.now_utc().timestamp() as u64,
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(resp2.status(), StatusCode::UNAUTHORIZED);
+
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    0,
+                    "forged credentials with external iss or mismatched sub must trigger zero outbound fetches"
+                );
+                assert!(
+                    clock
+                        .simulation_counters()
+                        .unwrap()
+                        .space_did_cache
+                        .read()
+                        .unwrap()
+                        .is_empty(),
+                    "did_cache must remain untouched"
+                );
+            }),
+        )
+        .await;
+    }
+
+    #[cfg(feature = "sim")]
+    #[tokio::test]
+    async fn authorize_space_sync_forged_tokens_respect_cooldown_and_allow_key_rotation() {
+        use crate::sim_hooks::{scope_ds_clock, scope_sim_ds, DsClock as _, SimDsHooks};
+        use p256::ecdsa::signature::Signer as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::RwLock as StdRwLock;
+
+        const AUTHORITY: &str = "did:web:space-authz-throttle.example";
+        const MEMBER_DID: &str = "did:web:member-throttle.example";
+        const CLIENT_ID: &str = "https://oauth-client.example/client-metadata.json";
+        const CLIENT_JWKS: &str = "https://oauth-client.example/jwks.json";
+        const CLIENT_KID: &str = "att-key-1";
+
+        let now = chrono::DateTime::from_timestamp(1_600_000_000, 0).unwrap();
+        let clock = Arc::new(ManualDsClock::new(now));
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1/space_authz_throttle_test")
+            .unwrap();
+        let runtime = Arc::new(
+            SpaceHostRuntime::new(
+                pool,
+                SpaceHostConfig::for_test(
+                    AUTHORITY.to_string(),
+                    SigningKey::from_slice(&[19; 32]).unwrap(),
+                ),
+            )
+            .with_clock(clock.clone()),
+        );
+
+        let member_key_v1 = SigningKey::from_slice(&[21; 32]).unwrap();
+        let member_key_v2 = SigningKey::from_slice(&[22; 32]).unwrap();
+        let client_key_v1 = SigningKey::from_slice(&[23; 32]).unwrap();
+        let client_key_v2 = SigningKey::from_slice(&[24; 32]).unwrap();
+        let forged_key = SigningKey::from_slice(&[25; 32]).unwrap();
+        let cred_kid = petrel_spaces::encode_p256_did_key(
+            member_key_v1
+                .verifying_key()
+                .to_encoded_point(true)
+                .as_bytes(),
+        )
+        .unwrap();
+
+        let p256_jwk = |sk: &SigningKey, kid: &str| {
+            let point = sk.verifying_key().to_encoded_point(false);
+            json!({
+                "kty": "EC",
+                "crv": "P-256",
+                "alg": "ES256",
+                "kid": kid,
+                "x": URL_SAFE_NO_PAD.encode(point.x().unwrap().as_slice()),
+                "y": URL_SAFE_NO_PAD.encode(point.y().unwrap().as_slice()),
+            })
+        };
+
+        let make_did_doc = |sk: &SigningKey| {
+            serde_json::to_vec(&json!({
+                "id": MEMBER_DID,
+                "verificationMethod": [{
+                    "id": "#atproto",
+                    "type": "Multikey",
+                    "controller": MEMBER_DID,
+                    "publicKeyMultibase": crate::identity::did_doc::encode_p256_multikey(sk.verifying_key()),
+                }],
+            }))
+            .unwrap()
+        };
+
+        let active_did_doc = Arc::new(StdRwLock::new(make_did_doc(&member_key_v1)));
+        let active_jwks_doc = Arc::new(StdRwLock::new(
+            serde_json::to_vec(&json!({ "keys": [p256_jwk(&client_key_v1, CLIENT_KID)] })).unwrap(),
+        ));
+        let client_meta_doc = serde_json::to_vec(&json!({
+            "client_id": CLIENT_ID,
+            "jwks_uri": CLIENT_JWKS,
+        }))
+        .unwrap();
+
+        let did_calls = Arc::new(AtomicU64::new(0));
+        let client_calls = Arc::new(AtomicU64::new(0));
+        let did_calls_t = Arc::clone(&did_calls);
+        let client_calls_t = Arc::clone(&client_calls);
+        let active_did_doc_t = Arc::clone(&active_did_doc);
+        let active_jwks_doc_t = Arc::clone(&active_jwks_doc);
+
+        let hooks = Arc::new(SimDsHooks {
+            service_did: AUTHORITY.to_string(),
+            self_endpoint: "https://space-authz-throttle.example".to_string(),
+            signing_key_pem: None,
+            group_relay_hmac_secret: None,
+            http_transport: Arc::new(move |req| {
+                let url = req.url.as_str().to_string();
+                let body = if url.contains("member-throttle.example") {
+                    did_calls_t.fetch_add(1, Ordering::SeqCst);
+                    active_did_doc_t.read().unwrap().clone()
+                } else if url == CLIENT_ID {
+                    client_calls_t.fetch_add(1, Ordering::SeqCst);
+                    client_meta_doc.clone()
+                } else if url == CLIENT_JWKS {
+                    client_calls_t.fetch_add(1, Ordering::SeqCst);
+                    active_jwks_doc_t.read().unwrap().clone()
+                } else {
+                    return Box::pin(async move { Err(format!("unexpected URL: {url}")) });
+                };
+                Box::pin(async move {
+                    Ok(http::Response::builder()
+                        .header("content-type", "application/json")
+                        .body(body)
+                        .unwrap())
+                })
+            }),
+            dns_resolver: Arc::new(|_| Ok(vec!["93.184.216.34".parse().unwrap()])),
+            retain_application_ciphertext: false,
+        });
+
+        let space_uri = format!("at:space/{AUTHORITY}/blue.catbird.partridge.conversation/test-0");
+
+        let sign_jwt = |sk: &SigningKey, header: Value, claims: Value| {
+            let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
+            let c = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+            let signing_input = format!("{h}.{c}");
+            let sig: p256::ecdsa::Signature = sk.sign(signing_input.as_bytes());
+            let norm = sig.normalize_s().unwrap_or(sig);
+            format!(
+                "{signing_input}.{}",
+                URL_SAFE_NO_PAD.encode(norm.to_bytes())
+            )
+        };
+
+        let mint_delegation = |sk: &SigningKey, sub: &str, aud: &str, idx: usize| {
+            let ts = clock.now_utc().timestamp() as u64;
+            sign_jwt(
+                sk,
+                json!({
+                    "alg": "ES256",
+                    "typ": petrel_spaces::DELEGATION_JWT_TYP,
+                    "kid": "#atproto",
+                }),
+                json!({
+                    "iss": MEMBER_DID,
+                    "sub": sub,
+                    "aud": aud,
+                    "iat": ts,
+                    "exp": ts + 30,
+                    "jti": format!("del-{idx}"),
+                }),
+            )
+        };
+
+        let mint_attestation = |sk: &SigningKey, aud: &str, cnf: Option<&str>, idx: usize| {
+            let ts = clock.now_utc().timestamp() as u64;
+            let mut claims = json!({
+                "iss": CLIENT_ID,
+                "sub": CLIENT_ID,
+                "aud": aud,
+                "iat": ts,
+                "exp": ts + 300,
+                "jti": format!("att-{idx}"),
+            });
+            if let Some(kid) = cnf {
+                claims["cnf"] = json!({ "kid": kid });
+            }
+            sign_jwt(
+                sk,
+                json!({
+                    "alg": "ES256",
+                    "typ": petrel_spaces::CLIENT_ATTESTATION_JWT_TYP,
+                    "kid": CLIENT_KID,
+                }),
+                claims,
+            )
+        };
+
+        scope_ds_clock(
+            clock.clone(),
+            scope_sim_ds(hooks, async {
+                let ts = || clock.now_utc().timestamp() as u64;
+
+                // 1. Pre-fetch claim mismatches trigger ZERO outbound fetches.
+                let bad_att_aud = mint_attestation(
+                    &forged_key,
+                    "did:web:other.example#atproto_pds",
+                    Some(&cred_kid),
+                    0,
+                );
+                let resp = verify_authorize_client_attestation(&runtime, &bad_att_aud, &cred_kid, ts())
+                    .await
+                    .unwrap_err();
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+                let bad_att_cnf = mint_attestation(
+                    &forged_key,
+                    &format!("{AUTHORITY}#atproto_pds"),
+                    Some("did:key:zWrongKey"),
+                    1,
+                );
+                let resp = verify_authorize_client_attestation(&runtime, &bad_att_cnf, &cred_kid, ts())
+                    .await
+                    .unwrap_err();
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+                let bad_del_sub = mint_delegation(
+                    &forged_key,
+                    &format!("at:space/{AUTHORITY}/blue.catbird.partridge.conversation/other-0"),
+                    &format!("{AUTHORITY}#atproto_pds"),
+                    0,
+                );
+                let resp =
+                    verify_authorize_delegation(&runtime, &bad_del_sub, &space_uri, &cred_kid, ts())
+                        .await
+                        .unwrap_err();
+                assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(did_calls.load(Ordering::SeqCst), 0);
+                assert_eq!(client_calls.load(Ordering::SeqCst), 0);
+
+                // 2. Five consecutive forged delegation tokens trigger at most 1 outbound fetch.
+                for idx in 1..=5 {
+                    let forged_del = mint_delegation(
+                        &forged_key,
+                        &space_uri,
+                        &format!("{AUTHORITY}#atproto_pds"),
+                        idx,
+                    );
+                    let resp = verify_authorize_delegation(
+                        &runtime,
+                        &forged_del,
+                        &space_uri,
+                        &cred_kid,
+                        ts(),
+                    )
+                    .await
+                    .unwrap_err();
+                    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                }
+                assert_eq!(
+                    did_calls.load(Ordering::SeqCst),
+                    1,
+                    "five forged delegations within cooldown must trigger at most one DID fetch"
+                );
+                // Valid cached key is intact and verifies without another fetch.
+                let valid_del_v1 = mint_delegation(
+                    &member_key_v1,
+                    &space_uri,
+                    &format!("{AUTHORITY}#atproto_pds"),
+                    10,
+                );
+                verify_authorize_delegation(&runtime, &valid_del_v1, &space_uri, &cred_kid, ts())
+                    .await
+                    .unwrap();
+                assert_eq!(did_calls.load(Ordering::SeqCst), 1);
+
+                // 3. Five consecutive forged client attestations trigger at most 1 fetch sequence
+                //    (metadata + jwks_uri = 2 HTTP calls total).
+                for idx in 1..=5 {
+                    let forged_att = mint_attestation(
+                        &forged_key,
+                        &format!("{AUTHORITY}#atproto_pds"),
+                        Some(&cred_kid),
+                        idx,
+                    );
+                    let resp = verify_authorize_client_attestation(
+                        &runtime,
+                        &forged_att,
+                        &cred_kid,
+                        ts(),
+                    )
+                    .await
+                    .unwrap_err();
+                    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+                }
+                assert_eq!(
+                    client_calls.load(Ordering::SeqCst),
+                    2,
+                    "five forged client attestations within cooldown must trigger at most one metadata+jwks sequence"
+                );
+                // Valid cached client key is intact.
+                let valid_att_v1 = mint_attestation(
+                    &client_key_v1,
+                    &format!("{AUTHORITY}#atproto_pds"),
+                    Some(&cred_kid),
+                    10,
+                );
+                verify_authorize_client_attestation(&runtime, &valid_att_v1, &cred_kid, ts())
+                    .await
+                    .unwrap();
+                assert_eq!(client_calls.load(Ordering::SeqCst), 2);
+
+                // 4. Rotate both keys remotely; advancing past 30s cooldown allows one bounded
+                //    refresh and accepts tokens signed by the new keys.
+                *active_did_doc.write().unwrap() = make_did_doc(&member_key_v2);
+                *active_jwks_doc.write().unwrap() =
+                    serde_json::to_vec(&json!({ "keys": [p256_jwk(&client_key_v2, CLIENT_KID)] }))
+                        .unwrap();
+
+                clock.advance(chrono::TimeDelta::seconds(
+                    crate::space_host::DEFAULT_IDENTITY_REFRESH_COOLDOWN_SECS as i64,
+                ));
+
+                let valid_del_v2 = mint_delegation(
+                    &member_key_v2,
+                    &space_uri,
+                    &format!("{AUTHORITY}#atproto_pds"),
+                    20,
+                );
+                verify_authorize_delegation(&runtime, &valid_del_v2, &space_uri, &cred_kid, ts())
+                    .await
+                    .unwrap();
+                assert_eq!(did_calls.load(Ordering::SeqCst), 2);
+
+                let valid_att_v2 = mint_attestation(
+                    &client_key_v2,
+                    &format!("{AUTHORITY}#atproto_pds"),
+                    Some(&cred_kid),
+                    20,
+                );
+                verify_authorize_client_attestation(&runtime, &valid_att_v2, &cred_kid, ts())
+                    .await
+                    .unwrap();
+                assert_eq!(client_calls.load(Ordering::SeqCst), 4);
+            }),
+        )
+        .await;
     }
 }

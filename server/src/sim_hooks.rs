@@ -337,6 +337,8 @@ pub struct DsClockCounters {
     pub(crate) auth_did_cache: RwLock<HashMap<String, crate::auth::CachedDidDoc>>,
     pub(crate) space_did_cache:
         RwLock<HashMap<String, HashMap<String, crate::space_host::SimCachedDidEntry>>>,
+    pub(crate) space_did_negative_cache:
+        RwLock<HashMap<String, HashMap<String, crate::space_host::SimNegativeDidEntry>>>,
 }
 
 impl DsClockCounters {
@@ -350,6 +352,10 @@ impl DsClockCounters {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.space_did_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.space_did_negative_cache
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
