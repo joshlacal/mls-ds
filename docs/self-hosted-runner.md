@@ -1,45 +1,38 @@
-# Self-Hosted CI Runner
+# Self-Hosted CI Runner Preparation
 
-Heavy Rust compilation and PostgreSQL/Docker test jobs in this repository run on a self-hosted GitHub Actions runner instead of GitHub-hosted cloud runners.
+Heavy Rust compilation and PostgreSQL/Docker test jobs in `.github/workflows/mls-deploy.yml` and `.github/workflows/sibling-heads.yml` currently remain on GitHub-hosted `ubuntu-latest` runners until an isolated self-hosted runner is explicitly approved.
 
-## Expected Runner Label
+The workflows are structured so they do not assume exclusive ownership of a shared host or mutate pre-existing files/containers if moved to an isolated self-hosted runner later.
 
-- **Label:** `self-hosted` (the default label applied automatically when registering a GitHub Actions runner).
-- **Workflows/jobs using `self-hosted`:**
-  - `.github/workflows/mls-deploy.yml`: `test` (`Run Tests`) and `db-integration-tests` (`DB-gated regression suites (--include-ignored)`)
-  - `.github/workflows/sibling-heads.yml`: `heads` (runs on `pull_request` and `workflow_dispatch`; daily `schedule` is disabled)
-- **Workflows/jobs remaining on GitHub-hosted runners:**
-  - `mls-deploy.yml` release/security jobs (`build`, `security-scan-pr`, `security-scan`), plus `workflow-lint.yml`, `security-audit.yml`, `claude-code-review.yml`, and `claude.yml`.
+## Current Runner Selection
 
-## Required Local Tools
+- **All jobs currently stay on `ubuntu-latest`** (no unapproved `runs-on: self-hosted` routing).
+- Once an isolated self-hosted runner is explicitly approved, heavy test jobs (`mls-deploy.yml`: `test`, `db-integration-tests`; `sibling-heads.yml`: `heads`) can be opted in by updating their `runs-on:` target to the approved isolated runner label.
 
-Install these tools on the machine hosting the runner:
+## Shared-Host and Workspace Protections
+
+- **No deletion of pre-existing sibling directories**: `test`, `db-integration-tests`, and `heads` each create a fresh job-owned parent directory under `${GITHUB_WORKSPACE}/.ci-jobs/<run_id>-<attempt>-<job>-XXXXXX`, check out `mls-ds` inside it, clone pinned/head siblings into that same job-owned parent directory via `--dest`, and remove only that job-owned directory in an `if: always()` cleanup step. Pre-existing sibling directories outside the checkout are never touched.
+- **No deletion of pre-existing database containers**: `db-integration-tests` uses `.github/scripts/job-postgres.sh` to start a uniquely named disposable `postgres:16` container, records its exact container ID in a job-owned state file, and cleans up only that container ID in an `if: always()` step. Any pre-existing `postgres` container is never removed.
+- **Host-destructive steps gated**: Disk-reclaiming steps (`sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc`), `sudo apt-get install -y ripgrep`, and `Swatinem/rust-cache` are gated behind `if: runner.environment == 'github-hosted'`.
+- **Portable PostgreSQL role setup**: `db-integration-tests` creates the PostgreSQL role matching `$(id -un)` in addition to `runner`.
+
+## Required Tools for an Approved Isolated Runner
+
+Before opting a job onto an isolated self-hosted runner, provision the runner environment with:
 
 - **Rust toolchain (`rustup`)**: Workflows run `rustup install` using `rust-toolchain.toml`.
-- **Docker Engine + Docker Compose + Buildx**: Required for the PostgreSQL 16 service container, host-network PostgreSQL container (`db-integration-tests`), and the two-node federation Docker image test. Ensure port `5432` is free when test jobs run.
+- **Docker Engine + Docker Compose + Buildx**: Required for the PostgreSQL 16 service container, host-network disposable PostgreSQL container (`db-integration-tests`), and the two-node federation Docker image test. Ensure port `5432` is free inside the isolated runner environment when `db-integration-tests` runs.
 - **PostgreSQL client (`psql`)**: Required by `db-integration-tests` to initialize roles and the reviewed test schema.
 - **`ripgrep` (`rg`)**: Required by static policy lint scripts (`did_web_builder_lint.sh`, `check_deploy_policy.sh`, etc.).
 - **`python3`**: Required by repository hygiene and operations safety checks.
 - **Cargo tools**: `sqlx-cli` (postgres feature), `cargo-machete`, and `cargo-deny` (installed automatically if missing, or pre-installed on `PATH`).
 
-## Local Machine Protections
-
-- Destructive disk-reclaiming steps (`sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc`) and `sudo apt-get` installs are gated behind `if: runner.environment == 'github-hosted'` so they never run on your machine.
-- `Swatinem/rust-cache` is gated behind `if: runner.environment == 'github-hosted'`, keeping your local `~/.cargo` cache untouched and fast.
-- The `db-integration-tests` job always removes its temporary `postgres` container in an `if: always()` cleanup step and creates the PostgreSQL role matching the runner's OS user (`$(id -un)`).
-- Scheduled runs on `sibling-heads.yml` are disabled; trigger manually via `workflow_dispatch` or PRs.
-
-## Registering the Runner
+## Registering an Isolated Runner (When Approved)
 
 1. Open **Settings → Actions → Runners → New self-hosted runner** in `joshlacal/mls-ds`.
-2. Download and unpack the GitHub Actions runner package for your OS/architecture.
-3. Configure the runner (the `self-hosted` label is added automatically):
+2. Download and unpack the GitHub Actions runner package inside the isolated runner environment (VM/container/ephemeral host).
+3. Configure the runner with an explicit label for the approved isolated pool:
    ```bash
    ./config.sh --url https://github.com/joshlacal/mls-ds --token <REGISTRATION_TOKEN>
    ```
-4. Start the runner interactively or install it as a background service:
-   ```bash
-   ./run.sh
-   # Or as a service:
-   ./svc.sh install && ./svc.sh start
-   ```
+4. Start the runner service and update `runs-on:` in the approved workflow jobs.
