@@ -22,6 +22,9 @@ use url::Url;
 
 pub const PUSH_DELIVER_PATH: &str = "/xrpc/blue.catbird.push.deliver";
 
+/// Bounded timeout for offloaded blocking OS DNS resolution.
+pub const SYSTEM_DNS_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedGatewayTarget {
     pub url: Url,
@@ -225,6 +228,66 @@ pub fn validate_push_gateway_url(
     }
 
     validate_push_gateway_url_with_resolver(raw_url, system_dns_resolve)
+}
+
+async fn run_blocking_ssrf_check<F>(
+    raw_url: &str,
+    check: F,
+) -> Result<ValidatedGatewayTarget, PushGatewaySsrfError>
+where
+    F: FnOnce() -> Result<ValidatedGatewayTarget, PushGatewaySsrfError> + Send + 'static,
+{
+    let timeout_host = Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| raw_url.to_string());
+
+    #[cfg(feature = "sim")]
+    let sim = crate::sim_hooks::active_sim_ds();
+
+    let handle = tokio::task::spawn_blocking(move || {
+        #[cfg(feature = "sim")]
+        if let Some(sim) = sim {
+            return crate::sim_hooks::with_sim_ds(sim, check);
+        }
+        check()
+    });
+
+    match tokio::time::timeout(SYSTEM_DNS_TIMEOUT, handle).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) | Err(_) => Err(PushGatewaySsrfError::DnsResolutionFailed(timeout_host)),
+    }
+}
+
+/// Async version of [`validate_push_gateway_url`] that offloads blocking OS DNS
+/// resolution onto Tokio's blocking pool with a bounded timeout while preserving
+/// simulation DNS hook context under the `sim` feature.
+pub async fn validate_push_gateway_url_async(
+    raw_url: &str,
+) -> Result<ValidatedGatewayTarget, PushGatewaySsrfError> {
+    let owned_url = raw_url.to_string();
+    run_blocking_ssrf_check(raw_url, move || validate_push_gateway_url(&owned_url)).await
+}
+
+/// Async version of [`validate_https_url_with_resolver`] using [`system_dns_resolve`]
+/// offloaded onto Tokio's blocking pool with a bounded timeout while preserving
+/// simulation DNS hook context under the `sim` feature.
+pub async fn validate_https_url_async(
+    raw_url: &str,
+    required_exact_path: Option<&str>,
+    allow_query: bool,
+) -> Result<ValidatedGatewayTarget, PushGatewaySsrfError> {
+    let owned_url = raw_url.to_string();
+    let owned_path = required_exact_path.map(str::to_string);
+    run_blocking_ssrf_check(raw_url, move || {
+        validate_https_url_with_resolver(
+            &owned_url,
+            owned_path.as_deref(),
+            allow_query,
+            system_dns_resolve,
+        )
+    })
+    .await
 }
 
 /// Validate a Push Gateway URL with an explicit hostname -> IP resolver (deterministic unit/integration testing).
@@ -504,6 +567,87 @@ mod tests {
             };
             build_pinned_http_client(&target, Duration::from_secs(5))
                 .expect("build shared pinned client")
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn async_ssrf_validators_preserve_rules_and_reject_private_ips() {
+        let err = validate_push_gateway_url_async(
+            "https://169.254.169.254/xrpc/blue.catbird.push.deliver",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, PushGatewaySsrfError::ForbiddenIp(_)));
+
+        let err = validate_https_url_async("https://10.0.0.1/well-known", None, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PushGatewaySsrfError::ForbiddenIp(_)));
+
+        let err = validate_https_url_async("http://93.184.216.34/well-known", None, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err, PushGatewaySsrfError::NonHttpsOrBadPort);
+
+        let ok =
+            validate_push_gateway_url_async("https://93.184.216.34/xrpc/blue.catbird.push.deliver")
+                .await
+                .expect("public literal IP push gateway URL");
+        assert_eq!(
+            ok.pinned_addrs,
+            vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                443
+            )]
+        );
+
+        let ok = validate_https_url_async("https://93.184.216.34/path?a=1", None, true)
+            .await
+            .expect("public literal IP https URL with query");
+        assert_eq!(ok.pinned_addrs.len(), 1);
+    }
+
+    #[cfg(feature = "sim")]
+    #[tokio::test]
+    async fn async_ssrf_validators_propagate_sim_dns_context() {
+        use crate::sim_hooks::{scope_sim_ds, SimDsHooks};
+        use std::sync::Arc;
+
+        let hooks = Arc::new(SimDsHooks {
+            service_did: "did:web:sim-ssrf.example".to_string(),
+            self_endpoint: "https://sim-ssrf.example".to_string(),
+            signing_key_pem: None,
+            group_relay_hmac_secret: None,
+            http_transport: Arc::new(|_| Box::pin(async { Err("unused".to_string()) })),
+            dns_resolver: Arc::new(|host| {
+                if host == "sim-gateway.example" {
+                    Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+                } else {
+                    Ok(vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))])
+                }
+            }),
+            retain_application_ciphertext: false,
+        });
+
+        scope_sim_ds(hooks, async {
+            let ok = validate_push_gateway_url_async(
+                "https://sim-gateway.example/xrpc/blue.catbird.push.deliver",
+            )
+            .await
+            .expect("sim DNS should resolve to public IP");
+            assert_eq!(
+                ok.pinned_addrs,
+                vec![SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                    443
+                )]
+            );
+
+            let err = validate_https_url_async("https://private.example/doc", None, false)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, PushGatewaySsrfError::ForbiddenIp(_)));
         })
         .await;
     }
