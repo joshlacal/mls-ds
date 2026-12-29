@@ -11,17 +11,21 @@ pub enum PeerStatus {
     Block,
 }
 
-impl PeerStatus {
-    pub fn from_str(status: &str) -> Option<Self> {
+impl std::str::FromStr for PeerStatus {
+    type Err = ();
+
+    fn from_str(status: &str) -> Result<Self, Self::Err> {
         match status {
-            "pending" => Some(Self::Pending),
-            "allow" => Some(Self::Allow),
-            "suspend" => Some(Self::Suspend),
-            "block" => Some(Self::Block),
-            _ => None,
+            "pending" => Ok(Self::Pending),
+            "allow" => Ok(Self::Allow),
+            "suspend" => Ok(Self::Suspend),
+            "block" => Ok(Self::Block),
+            _ => Err(()),
         }
     }
+}
 
+impl PeerStatus {
     pub fn as_db_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
@@ -40,17 +44,21 @@ pub enum RiskTier {
     Critical,
 }
 
-impl RiskTier {
-    pub fn from_str(value: &str) -> Option<Self> {
+impl std::str::FromStr for RiskTier {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "low" => Some(Self::Low),
-            "medium" => Some(Self::Medium),
-            "high" => Some(Self::High),
-            "critical" => Some(Self::Critical),
-            _ => None,
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "critical" => Ok(Self::Critical),
+            _ => Err(()),
         }
     }
+}
 
+impl RiskTier {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Low => "low",
@@ -71,7 +79,7 @@ pub struct PeerPolicy {
 }
 
 fn parse_status(status: &str) -> PeerStatus {
-    PeerStatus::from_str(status).unwrap_or(PeerStatus::Pending)
+    status.parse().unwrap_or(PeerStatus::Pending)
 }
 
 const FEDERATION_EMERGENCY_KILL_SWITCH_ENV: &str = "FEDERATION_EMERGENCY_KILL_SWITCH";
@@ -241,7 +249,7 @@ fn parse_min_effective_limit(raw: Option<&str>) -> u32 {
 }
 
 fn parse_auto_quarantine_min_tier(raw: Option<&str>) -> RiskTier {
-    raw.and_then(RiskTier::from_str)
+    raw.and_then(|value| value.parse().ok())
         .unwrap_or(AUTO_QUARANTINE_MIN_RISK_TIER_DEFAULT)
 }
 

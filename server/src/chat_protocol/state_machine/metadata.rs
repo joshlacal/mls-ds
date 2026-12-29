@@ -6,6 +6,8 @@ impl HydrationAuthority {
     /// separately retained exact signed wrapper. Stored canonical projection,
     /// special server fields, fingerprint, and the digest of the complete
     /// durable row are all compared before sealed state evidence is returned.
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn hydrate_persisted_control(
         &self,
         row: PersistedControlRow,
@@ -59,6 +61,8 @@ impl HydrationAuthority {
     /// checking the frozen digest of the complete durable row. Stored
     /// `receivedAt` participates in that digest and therefore cannot be
     /// rewritten during restart.
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn hydrate_persisted_signed_request(
         &self,
         row: PersistedSignedRequestRow,
@@ -85,6 +89,8 @@ impl HydrationAuthority {
 
     /// Re-verifies a persisted global device-revocation wrapper using its
     /// historical key and the frozen server acceptance instant.
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn hydrate_persisted_device_revocation(
         row: PersistedDeviceRevocationRow,
         raw_signed_request: &[u8],
@@ -187,6 +193,8 @@ impl HydrationAuthority {
         })
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn locked_registration_from_guard(
         &self,
         guard: BusinessAuthorityGuard,
@@ -599,6 +607,7 @@ impl PersistedControlRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PersistedControlAuthority {
     Transition(TransitionEvidence),
     Request(RequestEvidence),

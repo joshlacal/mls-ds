@@ -16,7 +16,7 @@ pub fn next_tid() -> String {
         None => {
             let now = crate::sim_hooks::current_utc().timestamp_micros().max(0) as u64;
             let micros = LAST_MICROS
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
                     Some(now.max(last.saturating_add(1)))
                 })
                 .map(|last| now.max(last.saturating_add(1)))

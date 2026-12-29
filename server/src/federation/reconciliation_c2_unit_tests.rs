@@ -5,7 +5,7 @@
 use super::*;
 use crate::chat_protocol::test_support::sign_mutation_json_for_test;
 use crate::federation::receipt::{AccountDeletion, I13ReceiptSigner};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::engine::general_purpose::STANDARD;
 use chrono::{SecondsFormat, TimeZone as _, Utc};
 use serde_json::{json, Value};
 use uuid::Uuid;

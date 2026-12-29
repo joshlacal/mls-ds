@@ -358,7 +358,7 @@ mod tests {
 
         // Missing participant in manifest -> DriftDetected
         assert!(matches!(
-            intent.recheck_manifest_dids(&[user1.clone()]),
+            intent.recheck_manifest_dids(std::slice::from_ref(&user1)),
             Err(FederationRoutingError::DriftDetected { .. })
         ));
     }

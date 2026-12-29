@@ -133,7 +133,7 @@ pub(crate) async fn prune_coordinator_opening(
     at: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
     if ciphertext_retained()
-        || !opening_columns_exist(&mut **tx, "chat.entries", "pruned_payload_bytes").await?
+        || !opening_columns_exist(tx, "chat.entries", "pruned_payload_bytes").await?
     {
         return Ok(false);
     }
@@ -231,7 +231,8 @@ pub(crate) async fn coordinator_opening_response(
     connection: &mut PgConnection,
     request_id: Uuid,
 ) -> Result<Option<(Value, bool)>, sqlx::Error> {
-    let row: Option<(Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
+    type RowTuple234 = (Option<Vec<u8>>, Option<Vec<u8>>);
+    let row: Option<RowTuple234> = sqlx::query_as(
         "SELECT e.accepted_payload_bytes, \
                 CASE WHEN e.accepted_payload_bytes IS NULL \
                      THEN (to_jsonb(e) ->> 'pruned_payload_bytes')::bytea END \
@@ -386,7 +387,7 @@ pub(crate) async fn prune_acknowledged_transport_openings(
     acked_through_seq: i64,
     at: DateTime<Utc>,
 ) -> Result<Vec<i64>, sqlx::Error> {
-    if ciphertext_retained() || !transport_opening_supported(&mut **tx).await? {
+    if ciphertext_retained() || !transport_opening_supported(tx).await? {
         return Ok(Vec::new());
     }
     let ready: Vec<(i64, Uuid)> = sqlx::query_as(&format!(
@@ -506,7 +507,7 @@ async fn prune_transport_openings(
     bounds: Option<(i64, DateTime<Utc>)>,
     at: DateTime<Utc>,
 ) -> Result<usize, sqlx::Error> {
-    if ciphertext_retained() || !transport_opening_supported(&mut **tx).await? {
+    if ciphertext_retained() || !transport_opening_supported(tx).await? {
         return Ok(0);
     }
     let legacy: Vec<(i64, Vec<u8>)> = sqlx::query_as(
@@ -517,13 +518,9 @@ async fn prune_transport_openings(
     .fetch_all(&mut **tx)
     .await?;
     for (seq, entry_bytes) in legacy {
-        if let Err(error) = super::delivery::classify_legacy_transport_entry(
-            &mut **tx,
-            conversation_id,
-            seq,
-            &entry_bytes,
-        )
-        .await
+        if let Err(error) =
+            super::delivery::classify_legacy_transport_entry(tx, conversation_id, seq, &entry_bytes)
+                .await
         {
             // A malformed legacy row keeps its bytes rather than gaining false evidence.
             tracing::warn!(
@@ -577,7 +574,7 @@ pub(crate) async fn prune_held_transport_openings_sent_by(
     did: &str,
     at: DateTime<Utc>,
 ) -> Result<usize, sqlx::Error> {
-    if ciphertext_retained() || !transport_opening_supported(&mut **tx).await? {
+    if ciphertext_retained() || !transport_opening_supported(tx).await? {
         return Ok(0);
     }
     let conversations: Vec<Uuid> = sqlx::query_scalar(

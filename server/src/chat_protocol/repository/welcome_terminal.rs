@@ -500,6 +500,7 @@ pub(crate) struct AppliedWelcomeMutation {
     pub(crate) response: WelcomeCanonicalResponse,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum WelcomeTerminalTransactionOutcome {
     Prepared(PreparedWelcomeMutation),
     Classified {
@@ -1466,195 +1467,6 @@ fn canonical_datetime(value: DateTime<Utc>) -> String {
     value.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn welcome_id() -> Uuid {
-        Uuid::parse_str("9ceacb0c-610d-4df3-b538-5e8d6bd96278").unwrap()
-    }
-
-    fn terminal_at() -> DateTime<Utc> {
-        DateTime::from_timestamp_millis(1_700_000_000_123).unwrap()
-    }
-
-    #[test]
-    fn first_execution_material_retains_the_terminal_instant() {
-        let terminal_at = terminal_at();
-
-        assert_eq!(
-            first_execution_material(WelcomeEndpoint::Acknowledge, welcome_id(), terminal_at),
-            WelcomeCanonicalMaterial::Acknowledged {
-                welcome_id: welcome_id(),
-                terminal_at,
-            }
-        );
-        assert_eq!(
-            first_execution_material(WelcomeEndpoint::Reject, welcome_id(), terminal_at),
-            WelcomeCanonicalMaterial::Rejected {
-                welcome_id: welcome_id(),
-                terminal_at,
-            }
-        );
-    }
-
-    #[test]
-    fn exact_terminal_replay_retains_the_historic_terminal_instant() {
-        let terminal_at = terminal_at();
-        let material = terminal_material(
-            welcome_id(),
-            WelcomeTerminalSnapshot {
-                classification: WelcomeTerminalClass::Acknowledged,
-                terminal_at: Some(terminal_at),
-                cause: None,
-            },
-            WelcomeTerminalDecision::ExactAcknowledgementReplay,
-        )
-        .unwrap();
-
-        assert_eq!(
-            material,
-            WelcomeCanonicalMaterial::ExactReplay {
-                welcome_id: welcome_id(),
-                terminal: WelcomeTerminalClass::Acknowledged,
-                terminal_at,
-            }
-        );
-    }
-
-    #[test]
-    fn completed_replay_requires_a_closed_terminal_and_exact_status_family() {
-        let terminal_at = terminal_at();
-        let exact = completed_replay_material(
-            welcome_id(),
-            WelcomeEndpoint::Acknowledge,
-            WelcomeTerminalSnapshot {
-                classification: WelcomeTerminalClass::Acknowledged,
-                terminal_at: Some(terminal_at),
-                cause: None,
-            },
-            true,
-        )
-        .unwrap();
-        assert_eq!(completed_replay_status(&exact), Some(200));
-
-        let conflict = completed_replay_material(
-            welcome_id(),
-            WelcomeEndpoint::Reject,
-            WelcomeTerminalSnapshot {
-                classification: WelcomeTerminalClass::Acknowledged,
-                terminal_at: Some(terminal_at),
-                cause: None,
-            },
-            false,
-        )
-        .unwrap();
-        assert_eq!(completed_replay_status(&conflict), Some(400));
-
-        let pending = completed_replay_material(
-            welcome_id(),
-            WelcomeEndpoint::Acknowledge,
-            WelcomeTerminalSnapshot {
-                classification: WelcomeTerminalClass::PendingNotDue,
-                terminal_at: None,
-                cause: None,
-            },
-            false,
-        );
-        assert!(matches!(
-            pending,
-            Err(WelcomeTerminalFacadeError::ReplayPostState)
-        ));
-    }
-
-    #[test]
-    fn canonical_replay_response_is_endpoint_and_terminal_bound() {
-        let terminal_at = terminal_at();
-        let acknowledgement = canonical_welcome_response(
-            WelcomeEndpoint::Acknowledge,
-            &WelcomeCanonicalMaterial::ExactReplay {
-                welcome_id: welcome_id(),
-                terminal: WelcomeTerminalClass::Acknowledged,
-                terminal_at,
-            },
-        )
-        .unwrap();
-        assert_eq!(acknowledgement.status(), 200);
-        assert_eq!(
-            acknowledgement.as_bytes(),
-            br#"{"acknowledgedAt":"2023-11-14T22:13:20.123Z","status":"acknowledged"}"#
-        );
-        assert_eq!(
-            acknowledgement.sha256(),
-            &<[u8; 32]>::from(Sha256::digest(acknowledgement.as_bytes()))
-        );
-
-        assert!(matches!(
-            canonical_welcome_response(
-                WelcomeEndpoint::Reject,
-                &WelcomeCanonicalMaterial::ExactReplay {
-                    welcome_id: welcome_id(),
-                    terminal: WelcomeTerminalClass::Acknowledged,
-                    terminal_at,
-                },
-            ),
-            Err(WelcomeTerminalFacadeError::ReplayPostState)
-        ));
-    }
-
-    #[test]
-    fn fresh_rejection_responses_preserve_missing_and_endpoint_conflict_semantics() {
-        for (endpoint, conflict_code) in [
-            (WelcomeEndpoint::Acknowledge, "AcknowledgementConflict"),
-            (WelcomeEndpoint::Reject, "RejectionConflict"),
-        ] {
-            let missing = canonical_welcome_response(
-                endpoint,
-                &WelcomeCanonicalMaterial::WelcomeNotFound {
-                    welcome_id: welcome_id(),
-                },
-            )
-            .unwrap();
-            let conflict = seal_welcome_response(protocol_error_response(conflict_code)).unwrap();
-            for (response, code) in [(missing, "WelcomeNotFound"), (conflict, conflict_code)] {
-                assert_eq!(response.status(), 400);
-                let value: serde_json::Value = serde_json::from_slice(response.as_bytes()).unwrap();
-                assert_eq!(value, json!({ "error": code, "message": code }));
-                assert_eq!(
-                    response.sha256(),
-                    &<[u8; 32]>::from(Sha256::digest(response.as_bytes()))
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn replay_post_state_seal_covers_expected_response_and_terminal_facts() {
-        let mut proof = WelcomeReplayPostStateProof::from_locked_facts(
-            "41".to_owned(),
-            Uuid::parse_str("6b4f6314-7e4d-4478-bcd0-80dfa8f9b640").unwrap(),
-            "did:plc:welcome-proof".to_owned(),
-            "blue.catbird.chat.acknowledgeWelcome",
-            SignedMutationKind::WelcomeAcknowledgement,
-            [1; 32],
-            [2; 32],
-            [3; 64],
-            Uuid::parse_str("2b123e2e-d0aa-4c6b-9c8a-9c2896024482").unwrap(),
-            welcome_id(),
-            Some(WelcomeTerminalClass::Acknowledged),
-            Some(terminal_at()),
-            [4; 32],
-            200,
-            [5; 32],
-        )
-        .unwrap();
-        assert!(proof.validates_seal());
-
-        proof.expected_status = 400;
-        assert!(!proof.validates_seal());
-    }
-}
-
 async fn try_prepare_direct_request_welcome_terminal(
     transaction: &mut Transaction<'_, Postgres>,
     aggregate: &LockedConversationStateGuard,
@@ -1921,4 +1733,193 @@ pub(super) async fn direct_request_welcome_terminal(
     };
     let digest=Sha256::digest(serde_json::to_vec(&json!({"request":parsed.welcome_id,"device":mutation.actor_device_id().as_str(),"did":mutation.actor_did().as_str(),"status":status,"at":at,"publication":row.try_get::<Vec<u8>,_>("publication_digest")?,"requestDigest":row.try_get::<Option<Vec<u8>>,_>("request_digest")?})).map_err(|_|WelcomeTerminalFacadeError::InvalidRequest)?).into();
     Ok(Some((material, Some(class), Some(at), digest)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn welcome_id() -> Uuid {
+        Uuid::parse_str("9ceacb0c-610d-4df3-b538-5e8d6bd96278").unwrap()
+    }
+
+    fn terminal_at() -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(1_700_000_000_123).unwrap()
+    }
+
+    #[test]
+    fn first_execution_material_retains_the_terminal_instant() {
+        let terminal_at = terminal_at();
+
+        assert_eq!(
+            first_execution_material(WelcomeEndpoint::Acknowledge, welcome_id(), terminal_at),
+            WelcomeCanonicalMaterial::Acknowledged {
+                welcome_id: welcome_id(),
+                terminal_at,
+            }
+        );
+        assert_eq!(
+            first_execution_material(WelcomeEndpoint::Reject, welcome_id(), terminal_at),
+            WelcomeCanonicalMaterial::Rejected {
+                welcome_id: welcome_id(),
+                terminal_at,
+            }
+        );
+    }
+
+    #[test]
+    fn exact_terminal_replay_retains_the_historic_terminal_instant() {
+        let terminal_at = terminal_at();
+        let material = terminal_material(
+            welcome_id(),
+            WelcomeTerminalSnapshot {
+                classification: WelcomeTerminalClass::Acknowledged,
+                terminal_at: Some(terminal_at),
+                cause: None,
+            },
+            WelcomeTerminalDecision::ExactAcknowledgementReplay,
+        )
+        .unwrap();
+
+        assert_eq!(
+            material,
+            WelcomeCanonicalMaterial::ExactReplay {
+                welcome_id: welcome_id(),
+                terminal: WelcomeTerminalClass::Acknowledged,
+                terminal_at,
+            }
+        );
+    }
+
+    #[test]
+    fn completed_replay_requires_a_closed_terminal_and_exact_status_family() {
+        let terminal_at = terminal_at();
+        let exact = completed_replay_material(
+            welcome_id(),
+            WelcomeEndpoint::Acknowledge,
+            WelcomeTerminalSnapshot {
+                classification: WelcomeTerminalClass::Acknowledged,
+                terminal_at: Some(terminal_at),
+                cause: None,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(completed_replay_status(&exact), Some(200));
+
+        let conflict = completed_replay_material(
+            welcome_id(),
+            WelcomeEndpoint::Reject,
+            WelcomeTerminalSnapshot {
+                classification: WelcomeTerminalClass::Acknowledged,
+                terminal_at: Some(terminal_at),
+                cause: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(completed_replay_status(&conflict), Some(400));
+
+        let pending = completed_replay_material(
+            welcome_id(),
+            WelcomeEndpoint::Acknowledge,
+            WelcomeTerminalSnapshot {
+                classification: WelcomeTerminalClass::PendingNotDue,
+                terminal_at: None,
+                cause: None,
+            },
+            false,
+        );
+        assert!(matches!(
+            pending,
+            Err(WelcomeTerminalFacadeError::ReplayPostState)
+        ));
+    }
+
+    #[test]
+    fn canonical_replay_response_is_endpoint_and_terminal_bound() {
+        let terminal_at = terminal_at();
+        let acknowledgement = canonical_welcome_response(
+            WelcomeEndpoint::Acknowledge,
+            &WelcomeCanonicalMaterial::ExactReplay {
+                welcome_id: welcome_id(),
+                terminal: WelcomeTerminalClass::Acknowledged,
+                terminal_at,
+            },
+        )
+        .unwrap();
+        assert_eq!(acknowledgement.status(), 200);
+        assert_eq!(
+            acknowledgement.as_bytes(),
+            br#"{"acknowledgedAt":"2023-11-14T22:13:20.123Z","status":"acknowledged"}"#
+        );
+        assert_eq!(
+            acknowledgement.sha256(),
+            &<[u8; 32]>::from(Sha256::digest(acknowledgement.as_bytes()))
+        );
+
+        assert!(matches!(
+            canonical_welcome_response(
+                WelcomeEndpoint::Reject,
+                &WelcomeCanonicalMaterial::ExactReplay {
+                    welcome_id: welcome_id(),
+                    terminal: WelcomeTerminalClass::Acknowledged,
+                    terminal_at,
+                },
+            ),
+            Err(WelcomeTerminalFacadeError::ReplayPostState)
+        ));
+    }
+
+    #[test]
+    fn fresh_rejection_responses_preserve_missing_and_endpoint_conflict_semantics() {
+        for (endpoint, conflict_code) in [
+            (WelcomeEndpoint::Acknowledge, "AcknowledgementConflict"),
+            (WelcomeEndpoint::Reject, "RejectionConflict"),
+        ] {
+            let missing = canonical_welcome_response(
+                endpoint,
+                &WelcomeCanonicalMaterial::WelcomeNotFound {
+                    welcome_id: welcome_id(),
+                },
+            )
+            .unwrap();
+            let conflict = seal_welcome_response(protocol_error_response(conflict_code)).unwrap();
+            for (response, code) in [(missing, "WelcomeNotFound"), (conflict, conflict_code)] {
+                assert_eq!(response.status(), 400);
+                let value: serde_json::Value = serde_json::from_slice(response.as_bytes()).unwrap();
+                assert_eq!(value, json!({ "error": code, "message": code }));
+                assert_eq!(
+                    response.sha256(),
+                    &<[u8; 32]>::from(Sha256::digest(response.as_bytes()))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn replay_post_state_seal_covers_expected_response_and_terminal_facts() {
+        let mut proof = WelcomeReplayPostStateProof::from_locked_facts(
+            "41".to_owned(),
+            Uuid::parse_str("6b4f6314-7e4d-4478-bcd0-80dfa8f9b640").unwrap(),
+            "did:plc:welcome-proof".to_owned(),
+            "blue.catbird.chat.acknowledgeWelcome",
+            SignedMutationKind::WelcomeAcknowledgement,
+            [1; 32],
+            [2; 32],
+            [3; 64],
+            Uuid::parse_str("2b123e2e-d0aa-4c6b-9c8a-9c2896024482").unwrap(),
+            welcome_id(),
+            Some(WelcomeTerminalClass::Acknowledged),
+            Some(terminal_at()),
+            [4; 32],
+            200,
+            [5; 32],
+        )
+        .unwrap();
+        assert!(proof.validates_seal());
+
+        proof.expected_status = 400;
+        assert!(!proof.validates_seal());
+    }
 }

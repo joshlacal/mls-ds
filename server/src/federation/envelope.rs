@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 use crate::blue_catbird::chat::ConversationCoordinates;
 use crate::blue_catbird::mls_ds::{EntryLocatorV1, EnvelopeHeaderV1, FederationReceiptV1};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -60,7 +60,7 @@ pub struct ValidatedEntryLocator {
 pub fn validate_envelope_header(
     header: &EnvelopeHeaderV1,
 ) -> Result<ValidatedEnvelopeHeader, FederationError> {
-    if header.extra_data.as_ref().map_or(false, |m| !m.is_empty()) {
+    if header.extra_data.as_ref().is_some_and(|m| !m.is_empty()) {
         return Err(FederationError::InvalidEnvelope {
             reason: "unknown fields in envelope header".to_string(),
         });
@@ -149,7 +149,7 @@ pub fn validate_envelope_header(
 pub fn validate_entry_locator(
     locator: &EntryLocatorV1,
 ) -> Result<ValidatedEntryLocator, FederationError> {
-    if locator.extra_data.as_ref().map_or(false, |m| !m.is_empty()) {
+    if locator.extra_data.as_ref().is_some_and(|m| !m.is_empty()) {
         return Err(FederationError::InvalidEnvelope {
             reason: "unknown fields in entry locator".to_string(),
         });
@@ -338,6 +338,7 @@ pub fn compute_commit_envelope_digest(
 }
 
 /// Construct canonical bytes for signing a receipt.
+#[allow(clippy::too_many_arguments)]
 pub fn canonical_receipt_bytes(
     endpoint: &str,
     delivery_id: Uuid,
@@ -415,7 +416,7 @@ pub fn sign_receipt(
         accepted_payload_sha256: petrel_core::Bytes(<[u8]>::to_vec(
             &source_locator.accepted_payload_sha256,
         )),
-        entry_id: String::from(source_locator.entry_id.hyphenated().to_string()),
+        entry_id: source_locator.entry_id.hyphenated().to_string(),
         outer_entry_fingerprint: petrel_core::Bytes(<[u8]>::to_vec(
             &source_locator.outer_entry_fingerprint,
         )),
@@ -425,8 +426,8 @@ pub fn sign_receipt(
 
     Ok(FederationReceiptV1 {
         completed_at: completed_at_dt,
-        conversation_id: String::from(conversation_id.hyphenated().to_string()),
-        delivery_id: String::from(delivery_id.hyphenated().to_string()),
+        conversation_id: conversation_id.hyphenated().to_string(),
+        delivery_id: delivery_id.hyphenated().to_string(),
         endpoint: crate::atproto_conv::open_enum(endpoint),
         envelope_sha256: petrel_core::Bytes(<[u8]>::to_vec(&envelope_sha256)),
         protocol_version: crate::atproto_conv::open_enum("1"),

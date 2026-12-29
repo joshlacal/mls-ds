@@ -10,7 +10,6 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::chat_protocol::repository::auth::RepositoryAuthorityClass;
-use crate::chat_protocol::repository::core::hydrate_locked_conversation_state;
 use crate::chat_protocol::repository::prelude::{
     arbitrate_operation, prepare_identity_scope_prelude, OperationArbitration,
     PreparedBusinessPrelude,

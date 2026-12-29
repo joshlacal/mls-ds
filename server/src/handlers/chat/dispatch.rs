@@ -140,6 +140,7 @@ impl WsSlotGuard {
         *self.wake_rx.borrow()
     }
 
+    #[cfg(test)]
     pub(crate) async fn wait_for_wakeup(&mut self) -> Option<DeviceWakeState> {
         self.wake_rx
             .changed()
