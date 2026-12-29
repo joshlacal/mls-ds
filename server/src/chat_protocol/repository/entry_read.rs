@@ -191,6 +191,9 @@ pub(crate) async fn get_entries_for_admission_with_options(
         EntryReadFacadeError::Invariant
     })?
     .into_attempt();
+    let schema_tables = catbird_server::db::chat_schema_table_presence(pool)
+        .await
+        .map_err(|_| EntryReadFacadeError::Storage)?;
     let mut transaction = pool
         .begin()
         .await
@@ -209,6 +212,7 @@ pub(crate) async fn get_entries_for_admission_with_options(
         read_local_state,
         deletions_after,
         pre_relayed_state_bytes,
+        schema_tables,
     )
     .await;
     let _ = transaction.rollback().await;
@@ -232,6 +236,7 @@ async fn read_entries_in_transaction(
     read_local_state: bool,
     deletions_after: Option<i64>,
     pre_relayed_state_bytes: Option<Vec<u8>>,
+    schema_tables: catbird_server::db::ChatSchemaTablePresence,
 ) -> Result<CanonicalEntriesResponse, EntryReadFacadeError> {
     let device = read_authority::lock_read_device_authority_once(transaction, attempt)
         .await
@@ -239,21 +244,15 @@ async fn read_entries_in_transaction(
             tracing::error!("lock_read_device_authority_once failed: {:?}", e);
             map_authority_error(e)
         })?;
-    let (convo_is_remote, has_group_grants, has_transport_inbox, has_remote_memberships): (
-        Option<bool>,
-        bool,
-        bool,
-        bool,
-    ) = sqlx::query_as(
-        "SELECT (SELECT is_remote FROM chat.conversations WHERE conversation_id = $1), \
-                to_regclass('chat.group_transport_entry_recipients') IS NOT NULL, \
-                to_regclass('chat.direct_request_transport_inbox') IS NOT NULL, \
-                to_regclass('chat.remote_group_memberships') IS NOT NULL",
-    )
-    .bind(conversation_id)
-    .fetch_one(&mut **transaction)
-    .await
-    .map_err(|_| EntryReadFacadeError::Storage)?;
+    let convo_is_remote: Option<bool> =
+        sqlx::query_scalar("SELECT is_remote FROM chat.conversations WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(|_| EntryReadFacadeError::Storage)?;
+    let has_group_grants = schema_tables.group_transport_entry_recipients;
+    let has_transport_inbox = schema_tables.direct_request_transport_inbox;
+    let has_remote_memberships = schema_tables.remote_group_memberships;
     let is_local_convo = convo_is_remote.is_some();
     let is_remote_convo = convo_is_remote.unwrap_or(false);
     // A remote group member only the home's index knows reads exactly its

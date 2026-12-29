@@ -424,6 +424,19 @@ impl VerifiedServicePrincipal {
             token: "federated-s2s-token".to_string(),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_jti(did: &str, endpoint_nsid: &str, jti: &str) -> Self {
+        let now = crate::sim_hooks::current_utc().timestamp();
+        Self {
+            did: did.to_string(),
+            endpoint_nsid: endpoint_nsid.to_string(),
+            jti: jti.to_string(),
+            iat: now,
+            exp: now + SERVICE_AUTH_MAX_LIFETIME_SECONDS,
+            token: format!("test.jwt.{jti}"),
+        }
+    }
 }
 
 /// Opaque exact bearer artifact produced only after `AuthMiddleware` accepts

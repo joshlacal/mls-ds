@@ -3593,7 +3593,7 @@ fn b_auth_read_authority_privacy_and_call_graph_guards() {
         ],
     );
     assert!(
-        B_AUTH_INVENTORY_SOURCE.contains("FOR UPDATE OF device, device_key"),
+        B_AUTH_INVENTORY_SOURCE.contains("FOR SHARE OF device, device_key"),
         "the pre-existing joined lock still exists elsewhere in the file"
     );
     let ordered_device_sql = B_AUTH_INVENTORY_SOURCE
@@ -3619,8 +3619,8 @@ fn b_auth_read_authority_privacy_and_call_graph_guards() {
                 .expect("lock SQL terminates");
         let sql = &B_AUTH_INVENTORY_SOURCE[start..end];
         assert!(
-            !sql.contains("FOR UPDATE OF"),
-            "{sql_name} must be a single-table FOR UPDATE, never a joined one"
+            !sql.contains("FOR UPDATE OF") && !sql.contains("FOR SHARE OF"),
+            "{sql_name} must be a single-table row lock, never a joined one"
         );
         assert_eq!(
             count_occurrences(sql, "FROM"),
