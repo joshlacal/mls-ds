@@ -951,7 +951,7 @@ impl PinnedDestination {
 pub struct ReqwestPinnedTransport<R: DnsResolver> {
     resolver: R,
     max_dns_answers: usize,
-    clients: crate::push_gateway::ssrf::PinnedHttpClientPool,
+    clients: catbird_server::push_gateway::ssrf::PinnedHttpClientPool,
 }
 
 impl<R: DnsResolver> ReqwestPinnedTransport<R> {
@@ -959,14 +959,14 @@ impl<R: DnsResolver> ReqwestPinnedTransport<R> {
         Self::with_client_pool(
             resolver,
             max_dns_answers,
-            crate::push_gateway::ssrf::shared_pinned_http_client_pool().clone(),
+            catbird_server::push_gateway::ssrf::shared_pinned_http_client_pool().clone(),
         )
     }
 
     pub(crate) fn with_client_pool(
         resolver: R,
         max_dns_answers: usize,
-        clients: crate::push_gateway::ssrf::PinnedHttpClientPool,
+        clients: catbird_server::push_gateway::ssrf::PinnedHttpClientPool,
     ) -> Result<Self, TransportError> {
         if max_dns_answers == 0 || max_dns_answers > HARD_MAX_DNS_ANSWERS {
             return Err(TransportError::DnsCapacity);
