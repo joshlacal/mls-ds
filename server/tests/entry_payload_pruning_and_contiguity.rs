@@ -606,18 +606,17 @@ async fn delete_account_data_sequences_account_deleted_entry_in_active_conversat
     http::cache_device_did(&sender_dev).await;
 
     // Invoke deleteAccountData for sender_did via labyrinth retention repo
-    let deleted_seqs =
-        catbird_server::labyrinth::repo::retention::delete_account_data_with_conversations(
-            &pool,
-            &fixture.sender_did,
-            Utc::now(),
-            Some(&I13ReceiptSigner::new(
-                http::random_p256(),
-                "did:web:chat.catbird.blue".to_owned(),
-            )),
-        )
-        .await
-        .expect("delete_account_data_with_conversations");
+    let deleted_seqs = catbird_server::account_erasure::delete_account_data_with_conversations(
+        &pool,
+        &fixture.sender_did,
+        Utc::now(),
+        Some(&I13ReceiptSigner::new(
+            http::random_p256(),
+            "did:web:chat.catbird.blue".to_owned(),
+        )),
+    )
+    .await
+    .expect("delete_account_data_with_conversations");
     assert_eq!(
         deleted_seqs, 1,
         "one active conversation must receive accountDeletedEntry"

@@ -8,11 +8,17 @@ The Rust/Axum delivery service and per-group RFC 9420 MLS sequencer behind `blue
 
 Place the pinned `Petrel` and `PetrelCatbird` checkouts (plus `labyrinth` for the current `labyrinth-protocol` dependency under `CB-44`–`CB-48`) beside this repository. Before running the binary, configure a development PostgreSQL 16 database and [service identity](../SELF_HOSTING.md#2-identity-and-keys). See the [developer quickstart](../DEVELOPER_QUICKSTART.md).
 
-From `server/` (default features `namespace-bluecatbird` and `server-bin`):
+From `server/` (default features `namespace-bluecatbird`, `server-bin`, and `compat-servers`):
 
 ```sh
 cargo build --locked --bin catbird-server
 cargo run --locked --bin catbird-server
+```
+
+To build the optional smaller binary without the built-in Partridge/Space compatibility servers (or the matching `--target runtime-minimal` Docker stage), disable default features and enable only `namespace-bluecatbird,server-bin`:
+
+```sh
+cargo build --locked --no-default-features --features namespace-bluecatbird,server-bin --bin catbird-server
 ```
 
 `CMAKE_POLICY_VERSION_MINIMUM=3.5` is set in `.cargo/config.toml`. For the reproducible release toolchain (`1.97.1`) and sibling revisions, see [../.github/workflows/mls-deploy.yml](../.github/workflows/mls-deploy.yml).

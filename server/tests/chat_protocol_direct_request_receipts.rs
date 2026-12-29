@@ -1,5 +1,5 @@
 //! Dedicated receipt configuration and durable rotation trust checks.
-#![allow(dead_code)]
+#![allow(dead_code, clippy::items_after_test_module)]
 pub use catbird_server::chat_protocol::direct_request_transcript;
 pub use catbird_server::sim_hooks;
 #[path = "common/chat_protocol.rs"]

@@ -1,4 +1,5 @@
 //! Integration and unit test suite for clean federation envelopes, digests, and receipts.
+#![allow(clippy::useless_conversion)]
 
 use catbird_server::blue_catbird::mls_ds::{EntryLocatorV1, EnvelopeHeaderV1};
 use chrono::Utc;

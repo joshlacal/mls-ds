@@ -54,6 +54,20 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && mkdir -p /build/out \
     && cp /build/target/release/catbird-server /build/out/catbird-server
 
+# ---------- minimal-builder (optional smaller build without compat-servers) ----------
+FROM cacher AS minimal-builder
+
+COPY Cargo.toml Cargo.lock ./
+COPY server server
+COPY lexicon lexicon
+COPY e2e-tests e2e-tests
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=mls-ds-minimal-target,target=/build/target,from=cacher,source=/build/target,sharing=locked \
+    cargo build --locked --release -p catbird-server --no-default-features --features namespace-bluecatbird,server-bin --bin catbird-server \
+    && mkdir -p /build/out \
+    && cp /build/target/release/catbird-server /build/out/catbird-server
+
 # ---------- federation-builder (test-only builder) ----------
 FROM cacher AS federation-builder
 
@@ -64,7 +78,7 @@ COPY e2e-tests e2e-tests
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=mls-ds-federation-target,target=/build/target,from=cacher,source=/build/target,sharing=locked \
-    cargo build --locked --release -p catbird-server --features test-support --bin federation_fixture --bin provision_recovery_journal --bin catbird-server \
+    cargo build --locked --release -p catbird-server --features test-support,compat-servers --bin federation_fixture --bin provision_recovery_journal --bin catbird-server \
     && mkdir -p /build/out \
     && cp /build/target/release/catbird-server /build/out/catbird-server \
     && cp /build/target/release/federation_fixture /build/out/federation_fixture \
@@ -105,6 +119,11 @@ COPY e2e-tests/fixtures /app/fixtures
 RUN chown -R catbird:catbird /app/fixtures /usr/local/bin/federation_fixture
 
 USER catbird
+
+# ---------- runtime-minimal (optional smaller production stage without compat-servers) ----------
+FROM runtime-base AS runtime-minimal
+
+COPY --from=minimal-builder /build/out/catbird-server /usr/local/bin/catbird-server
 
 # ---------- runtime (production default final stage) ----------
 FROM runtime-base AS runtime

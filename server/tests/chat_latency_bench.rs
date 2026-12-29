@@ -27,9 +27,7 @@ use ed25519_dalek::SigningKey as EdSigningKey;
 use k256::ecdsa::{
     signature::Signer as _, Signature as K256Signature, SigningKey as K256SigningKey,
 };
-use p256::ecdsa::{
-    signature::Signer as _, Signature as P256Signature, SigningKey as P256SigningKey,
-};
+use p256::ecdsa::{Signature as P256Signature, SigningKey as P256SigningKey};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -90,7 +88,8 @@ async fn bench_mls_ds_auth_jwt_cached_did_verify() {
         .unwrap(),
     );
     let es256_input = format!("{es256_h}.{es256_c}");
-    let es256_sig: P256Signature = p256_sk.sign(es256_input.as_bytes());
+    let es256_sig: P256Signature =
+        p256::ecdsa::signature::Signer::sign(&p256_sk, es256_input.as_bytes());
     let es256_jwt = format!(
         "{es256_input}.{}",
         URL_SAFE_NO_PAD.encode(es256_sig.to_bytes())
@@ -167,7 +166,7 @@ async fn bench_mls_ds_auth_jwt_cached_did_verify() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bench_mls_ds_sse_typing_fanout_contention() {
     let sse = Arc::new(SseState::new(256));
-    let convos: Vec<String> = (0..32).map(|i| Uuid::new_v4().to_string()).collect();
+    let convos: Vec<String> = (0..32).map(|_| Uuid::new_v4().to_string()).collect();
     let mut receivers = Vec::with_capacity(32);
     for c in &convos {
         let tx = sse.get_channel(c).await;

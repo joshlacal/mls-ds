@@ -7,7 +7,7 @@ use super::super::entry_ack_relay::account_deletion_relay::{
     accept_account_deletion_relay, AccountDeletionRelay,
 };
 use super::*;
-use crate::labyrinth::repo::retention::delete_account_data_with_conversations;
+use crate::account_erasure::delete_account_data_with_conversations;
 
 const ACCOUNT_DELETED: &str = "blue.catbird.chat.defs#accountDeletedEntry";
 
@@ -905,7 +905,7 @@ async fn a_c33_coordinator_applies_the_deletion_its_transport_only_home_relays()
         for _ in 0..2 {
             let local = scope_sim_ds(
                 Arc::clone(&home_hooks),
-                crate::labyrinth::repo::retention::delete_account_data_with_fixture_authority(
+                crate::account_erasure::delete_account_data_with_fixture_authority(
                     &home_pool, deleted, at, None,
                 ),
             )
@@ -1110,7 +1110,7 @@ async fn a_c33_peer_home_that_cannot_be_resolved_now_holds_the_deletion_back() {
     let mut conn = pool.acquire().await.unwrap();
     let unresolved = scope_sim_ds(
         Arc::clone(&seq_hooks),
-        crate::labyrinth::repo::retention::purge_account(
+        crate::account_erasure::purge_account(
             &mut conn,
             deleted,
             at,
@@ -1202,7 +1202,7 @@ async fn a_deleted_accounts_home_relays_the_devices_signed_write_and_key_proof()
         for _ in 0..2 {
             let sequenced = scope_sim_ds(
                 hooks(HOME, Some(&home_key), false, &network),
-                crate::labyrinth::repo::retention::delete_account_data_with_evidence(
+                crate::account_erasure::delete_account_data_with_evidence(
                     &pool,
                     &deleted,
                     at,

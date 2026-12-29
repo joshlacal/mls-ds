@@ -21,7 +21,7 @@ use axum::http::StatusCode;
 use catbird_server::labyrinth::repo::retention::run_gc;
 use chrono::Duration;
 use harness::*;
-use serde_json::{json, Value};
+use serde_json::json;
 
 const VECTOR_SEEDS: [[u8; 32]; 3] = [[0x10; 32], [0x11; 32], [0x12; 32]];
 

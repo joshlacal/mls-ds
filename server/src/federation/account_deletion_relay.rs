@@ -14,9 +14,9 @@ use super::*;
 use chrono::SecondsFormat;
 use sha2::{Digest, Sha256};
 
+use crate::account_erasure as retention;
 use crate::federation::receipt::AccountDeletionEvidence;
 use crate::federation::resolver::{build_resolver_http_client, DsResolver};
-use crate::labyrinth::repo::retention;
 
 pub(crate) const RELAY_ACCOUNT_DELETION_NSID: &str = "blue.catbird.mlsDS.relayAccountDeletion";
 const SIGNING_DOMAIN: &[u8] = b"CATBIRD-MLSDS-ACCOUNT-DELETION-RELAY-V1\0";
@@ -295,7 +295,7 @@ pub(crate) async fn accept_account_deletion_relay(
             .check_shape()
             .and_then(|()| evidence.signed_at())
             .map_err(|error| invalid(&error))?;
-        if (signed_at - deleted_at).num_seconds().abs() > crate::labyrinth::auth::WRITE_SKEW_SECONDS
+        if (signed_at - deleted_at).num_seconds().abs() > crate::account_erasure::WRITE_SKEW_SECONDS
         {
             return Err(invalid(
                 "actorWrite was not signed within the deletion's write window",
@@ -360,7 +360,7 @@ pub(crate) async fn accept_account_deletion_relay(
             .key_proof
             .as_deref()
             .ok_or_else(|| denied("missing deleting device key proof"))?;
-        let write: crate::labyrinth::auth::WriteBodyWire =
+        let write: crate::account_erasure::WriteBodyWire =
             serde_json::from_slice(&evidence.actor_write.write_body)
                 .map_err(|_| denied("malformed deleting device write"))?;
         let repository_key = resolver
@@ -410,7 +410,7 @@ pub(crate) async fn accept_account_deletion_relay(
     }
     let signed_at = verify_user_deletion(&resolver, &relay.deleted_did, Some(evidence)).await?;
     let cutoff = deleted_at
-        .min(signed_at + chrono::Duration::seconds(crate::labyrinth::auth::WRITE_SKEW_SECONDS));
+        .min(signed_at + chrono::Duration::seconds(crate::account_erasure::WRITE_SKEW_SECONDS));
     let now = crate::sim_hooks::current_utc();
     let mut tx = state.pool.begin().await.map_err(storage)?;
     let before_seq: Option<i64> = sqlx::query_scalar(
