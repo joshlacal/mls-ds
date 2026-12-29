@@ -24,11 +24,11 @@ use base64::{
 };
 use catbird_mls::{
     chat_v2::transcript::direct_request::{self as protocol, DirectRequestKind},
-    metadata::GroupMetadataV1,
-    orchestrator::direct_request_bootstrap::{
+    direct_request_bootstrap::{
         metadata_coordinate, DirectRequestBootstrapInput, DirectRequestIntroductionResult,
         DirectRequestWelcomeInput,
     },
+    metadata::GroupMetadataV1,
 };
 use encrypted_requests::{
     canonical_future, canonical_now, connect_guarded_request_database, request_database_snapshot,
@@ -396,7 +396,7 @@ fn build_publication(
     prep: &Prep,
 ) -> anyhow::Result<(
     Value,
-    catbird_mls::orchestrator::direct_request_bootstrap::DirectRequestBootstrap,
+    catbird_mls::direct_request_bootstrap::DirectRequestBootstrap,
 )> {
     let preparation = prep.preparation()?;
     let preparation = protocol::verify_direct_request_preparation(
@@ -532,7 +532,7 @@ async fn release_by_accept(
     accepter: (&MlsEngine, &str, &ServiceIdentity),
     alice: &Account,
     prep: &Prep,
-    bootstrap: &catbird_mls::orchestrator::direct_request_bootstrap::DirectRequestBootstrap,
+    bootstrap: &catbird_mls::direct_request_bootstrap::DirectRequestBootstrap,
 ) -> anyhow::Result<()> {
     let (engine, identity, svc) = accepter;
     let public = engine.identity_public_key(identity)?;

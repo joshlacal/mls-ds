@@ -7,7 +7,7 @@
 `rate_limit_middleware` charges every request to its client IP.
 
 - `RATE_LIMIT_IP_PER_MINUTE` (default 300) is the refill rate. `IP_RATE_BURST` (default: the larger of that value and 60) is the bucket size.
-- The client IP is the TCP peer address. Only when the peer is inside `TRUSTED_PROXY_CIDRS` does the server read `CF-Connecting-IP`, then the right-most untrusted `X-Forwarded-For` hop, then `X-Real-IP`. An unset or empty list trusts no proxies. Configure only the ingress addresses you operate and have them strip client-supplied forwarding headers before adding their own.
+- The client IP is the TCP peer address. Only when the peer is inside `TRUSTED_PROXY_CIDRS` does the server read a forwarded client IP header. By default (`TRUSTED_PROXY_CLIENT_IP_HEADER=x-forwarded-for`, or unset), it reads only the right-most untrusted `X-Forwarded-For` hop and ignores `CF-Connecting-IP` and `X-Real-IP`. Operators directly behind Cloudflare or nginx can explicitly set `TRUSTED_PROXY_CLIENT_IP_HEADER` to `cf-connecting-ip` or `x-real-ip` (case-insensitive; validated at startup). The server never falls back across different forwarded header types: if the configured header is missing or invalid, it falls back directly to the TCP peer address. An unset or empty `TRUSTED_PROXY_CIDRS` trusts no proxies. Configure only the ingress addresses you operate; for Caddy, stripping client-supplied `CF-Connecting-IP` and `X-Real-IP` headers (`header_up -CF-Connecting-IP` and `header_up -X-Real-IP`) is recommended defense-in-depth.
 - The response body is `{"error":"RateLimitExceeded", ...}`.
 - `RATE_LIMIT_IP_MAX_KEYS` (100,000) and `RATE_LIMIT_BUCKET_TTL_SECONDS` (600) bound the bucket cache.
 

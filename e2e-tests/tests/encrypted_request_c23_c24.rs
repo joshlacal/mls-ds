@@ -21,18 +21,18 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
 };
-use catbird_mls::orchestrator::canonical_transport;
 use catbird_mls::{
+    canonical_transport,
     chat_v2::transcript::direct_request::{self as protocol, DirectRequestKind},
+    direct_request_bootstrap::{metadata_coordinate, DirectRequestBootstrapInput},
     metadata::GroupMetadataV1,
-    orchestrator::direct_request_bootstrap::{metadata_coordinate, DirectRequestBootstrapInput},
 };
 use encrypted_requests::{
     canonical_future, canonical_now, connect_guarded_request_database, request_database_url,
     route_to_dedicated_database, seed_service_device, signed_mls_request, HttpsDidFixture,
     ServiceIdentity, ShippingServerFixture,
 };
-use live_orchestrator::{mock_credentials::MockCredentials, mock_storage::MockStorage};
+use live_orchestrator::{LiveClient, LiveKeyStore, LivePlatformTransport};
 use mls_e2e_tests::mls_engine::MlsEngine;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -63,32 +63,6 @@ fn db(sql: &str) -> anyhow::Result<String> {
 
 fn db_json(sql: &str) -> anyhow::Result<Value> {
     Ok(serde_json::from_str(&db(sql)?)?)
-}
-
-/// In-memory epoch-secret store: the host storage callback every production
-/// platform installs before MLS operations (`set_epoch_secret_storage`).
-#[derive(Default)]
-struct MemoryEpochStore(tokio::sync::Mutex<std::collections::HashMap<(String, u64), Vec<u8>>>);
-
-#[async_trait::async_trait]
-impl catbird_mls::EpochSecretStorage for MemoryEpochStore {
-    async fn store_epoch_secret(&self, id: String, epoch: u64, data: Vec<u8>) -> bool {
-        self.0.lock().await.insert((id, epoch), data);
-        true
-    }
-    async fn get_epoch_secret(&self, id: String, epoch: u64) -> Option<Vec<u8>> {
-        self.0.lock().await.get(&(id, epoch)).cloned()
-    }
-    async fn delete_epoch_secret(&self, id: String, epoch: u64) -> bool {
-        self.0.lock().await.remove(&(id, epoch));
-        true
-    }
-    async fn delete_epochs_before(&self, id: String, cutoff: u64) -> u32 {
-        let mut map = self.0.lock().await;
-        let before = map.len();
-        map.retain(|(g, e), _| !(g == &id && *e < cutoff));
-        (before - map.len()) as u32
-    }
 }
 
 /// Each test process runs on its own `catbird_direct_requests_fault_<16hex>`
@@ -178,9 +152,6 @@ async fn fixture() -> anyhow::Result<Fixture> {
     )?;
     let make = |id: ServiceIdentity, label: &str| -> anyhow::Result<Party> {
         let engine = MlsEngine::new(&format!("c23-{label}-{run}"))?;
-        engine
-            .context()
-            .set_epoch_secret_storage(Box::new(MemoryEpochStore::default()))?;
         let identity = format!("{}#{}", id.did, id.device_id);
         engine.create_key_package(&identity)?;
         let public = engine.identity_public_key(&identity)?;
@@ -210,23 +181,19 @@ async fn fixture() -> anyhow::Result<Fixture> {
 /// Create the legacy v1 pending direct conversation through the real client
 /// creation path, exactly as a pre-request client did.
 async fn create_legacy_direct(f: &Fixture) -> anyhow::Result<Uuid> {
-    let orchestrator = live_orchestrator::live_orchestrator(
-        f.alice.engine.context(),
+    let client = LiveClient::open_temp(
+        "c23-legacy-alice",
         &f.alice.id,
         &f.client,
         &f.server.base_url,
-        f.server.receipt_document.clone(),
-        &[
-            (f.alice.id.did.as_str(), vec![f.alice.public.clone()]),
-            (f.bob.id.did.as_str(), vec![f.bob.public.clone()]),
-        ],
+        Some(f.server.receipt_document.clone()),
     )
     .await?;
-    let view = orchestrator
-        .create_group("", Some(std::slice::from_ref(&f.bob.id.did)), None)
+    let cid = Uuid::new_v4();
+    let view = client
+        .create_group(&cid.to_string(), vec![f.bob.id.did.clone()], None, None)
         .await
         .context("legacy createConversation")?;
-    orchestrator.shutdown().await;
     Ok(Uuid::parse_str(&view.conversation_id)?)
 }
 
@@ -291,231 +258,6 @@ async fn publish_bob_keys(f: &Fixture, count: usize) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Host transport for a real capable client: every exchange is the
-/// orchestrator's own prepared request, and inventory is the canonical
-/// generated `getConversations` query decoded by the shared strict decoder.
-struct CapableHostApi {
-    service: ServiceIdentity,
-    client: reqwest::Client,
-    base_url: String,
-    /// A capable reader without request support scopes its inventory to
-    /// protocol 1 exactly as `scope_inventory_read_path(.., false)` does.
-    v1_only: bool,
-    /// Every inventory exchange as (path, status), for evidence.
-    inventory_log: Arc<tokio::sync::Mutex<Vec<(String, u16)>>>,
-}
-
-type ApiResult<T> = catbird_mls::orchestrator::Result<T>;
-
-fn api_error(error: impl std::fmt::Display) -> catbird_mls::orchestrator::OrchestratorError {
-    catbird_mls::orchestrator::OrchestratorError::Api(error.to_string())
-}
-
-#[async_trait::async_trait]
-impl catbird_mls::orchestrator::api_client::MLSAPIClient for CapableHostApi {
-    async fn is_authenticated_as(&self, did: &str) -> bool {
-        did == self.service.did
-    }
-
-    async fn current_did(&self) -> Option<String> {
-        Some(self.service.did.clone())
-    }
-
-    async fn submit_prepared_request(
-        &self,
-        request: canonical_transport::PreparedRequest,
-    ) -> ApiResult<canonical_transport::GatewayResponse> {
-        let (path, query) = match request.path.split_once('?') {
-            Some((path, query)) => (path, Some(query)),
-            None => (request.path.as_str(), None),
-        };
-        let nsid = path
-            .strip_prefix("/xrpc/")
-            .ok_or_else(|| api_error(format!("unexpected path {path}")))?;
-        let method = match request.method.as_str() {
-            "GET" => reqwest::Method::GET,
-            "POST" => reqwest::Method::POST,
-            other => return Err(api_error(format!("method {other}"))),
-        };
-        let (status, body) = self
-            .service
-            .forward_exact_service_request(
-                &self.client,
-                &self.base_url,
-                method,
-                nsid,
-                query,
-                request.body.as_deref(),
-            )
-            .await
-            .map_err(|error| api_error(format!("{error:#}")))?;
-        Ok(canonical_transport::GatewayResponse {
-            status: status.as_u16(),
-            content_type: Some("application/json".into()),
-            body,
-        })
-    }
-
-    async fn get_conversations(
-        &self,
-        limit: u32,
-        cursor: Option<&str>,
-    ) -> ApiResult<catbird_mls::orchestrator::ConversationListPage> {
-        let mut request = canonical_transport::prepare_get_conversations(
-            &canonical_transport::CleanChatAuthContext::new(self.service.device_id.to_string()),
-            i64::from(limit),
-            cursor,
-        )
-        .map_err(api_error)?;
-        if self.v1_only {
-            request.path = request.path.replace("&supportedProtocolVersions=2", "");
-        }
-        let path = request.path.clone();
-        let response = self.submit_prepared_request(request).await?;
-        self.inventory_log
-            .lock()
-            .await
-            .push((path, response.status));
-        if response.status != 200 {
-            return Err(api_error(format!(
-                "getConversations {}: {}",
-                response.status,
-                String::from_utf8_lossy(&response.body)
-            )));
-        }
-        let page = canonical_transport::decode_conversations_inventory(&response.body)
-            .map_err(api_error)?;
-        let mut conversations = Vec::new();
-        for item in page.items {
-            // Tombstones carry no state; only live states become views.
-            let petrel_catbird::generated::blue::catbird::chat::defs::ConversationInventoryItem::ConversationInventoryState(item) = item else {
-                continue;
-            };
-            let coordinates = &item.state.coordinates;
-            conversations.push(catbird_mls::orchestrator::ConversationView {
-                group_id: hex::encode(&coordinates.group_id.0),
-                conversation_id: serde_json::to_value(&coordinates.conversation_id)
-                    .map_err(api_error)?
-                    .as_str()
-                    .ok_or_else(|| api_error("conversationId"))?
-                    .to_owned(),
-                epoch: u64::try_from(coordinates.epoch).map_err(api_error)?,
-                members: Vec::new(),
-                metadata: None,
-                created_at: None,
-                updated_at: None,
-                sequencer_did: None,
-                // Compiles whether the generated list item holds the state inline or boxed;
-                // PetrelCatbird changed that between the pinned commit and main.
-                canonical_state: Some(catbird_mls::atproto::chat::defs::ConversationState::clone(
-                    &item.state,
-                )),
-            });
-        }
-        Ok(catbird_mls::orchestrator::ConversationListPage {
-            conversations,
-            cursor: page.next_page_cursor.map(|c| c.to_string()),
-        })
-    }
-
-    async fn get_messages(
-        &self,
-        _: &str,
-        _: Option<&str>,
-        _: u32,
-        _: Option<&str>,
-        _: Option<u32>,
-        _: Option<u32>,
-    ) -> ApiResult<(
-        Vec<catbird_mls::orchestrator::IncomingEnvelope>,
-        Option<String>,
-    )> {
-        Err(api_error("get_messages is outside the C23 request path"))
-    }
-
-    async fn get_key_packages(
-        &self,
-        _: &str,
-        _: &[String],
-    ) -> ApiResult<Vec<catbird_mls::orchestrator::KeyPackageRef>> {
-        Err(api_error(
-            "get_key_packages is outside the C23 request path",
-        ))
-    }
-
-    async fn get_key_package_stats(&self) -> ApiResult<catbird_mls::orchestrator::KeyPackageStats> {
-        Err(api_error(
-            "get_key_package_stats is outside the C23 request path",
-        ))
-    }
-
-    async fn sync_key_packages(
-        &self,
-        _: &[String],
-        _: &str,
-    ) -> ApiResult<catbird_mls::orchestrator::KeyPackageSyncResult> {
-        Err(api_error(
-            "sync_key_packages is outside the C23 request path",
-        ))
-    }
-
-    async fn list_devices(&self, _: &str) -> ApiResult<Vec<catbird_mls::orchestrator::DeviceInfo>> {
-        Err(api_error("list_devices is outside the C23 request path"))
-    }
-
-    async fn get_group_info(&self, _: &str) -> ApiResult<Vec<u8>> {
-        Err(api_error("get_group_info is outside the C23 request path"))
-    }
-}
-
-type CapableOrchestrator = catbird_mls::orchestrator::MLSOrchestrator<
-    MockStorage,
-    CapableHostApi,
-    MockCredentials,
-    catbird_mls::MLSContext,
->;
-
-async fn capable_orchestrator(
-    f: &Fixture,
-    party: &Party,
-    v1_only: bool,
-) -> anyhow::Result<(
-    CapableOrchestrator,
-    MockStorage,
-    Arc<tokio::sync::Mutex<Vec<(String, u16)>>>,
-)> {
-    use catbird_mls::orchestrator::CredentialStore as _;
-    let credentials = MockCredentials::new();
-    credentials.set_request_authority_document(f.server.receipt_document.clone());
-    // Both accounts' repository-published device keys (their PDS records).
-    for account in [&f.alice, &f.bob] {
-        credentials.set_authorized_device_keys(&account.id.did, vec![account.public.clone()]);
-    }
-    credentials
-        .store_device_uuid(&party.id.did, &party.id.device_id.to_string())
-        .await?;
-    credentials
-        .store_mls_did(&party.id.did, &party.id.did)
-        .await?;
-    let storage = MockStorage::new();
-    let inventory_log = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-    let orchestrator = catbird_mls::orchestrator::MLSOrchestrator::new(
-        party.engine.context(),
-        Arc::new(storage.clone()),
-        Arc::new(CapableHostApi {
-            service: party.id.clone(),
-            client: f.client.clone(),
-            base_url: f.server.base_url.clone(),
-            v1_only,
-            inventory_log: inventory_log.clone(),
-        }),
-        Arc::new(credentials),
-        catbird_mls::orchestrator::OrchestratorConfig::default(),
-    );
-    orchestrator.initialize(&party.id.did).await?;
-    Ok((orchestrator, storage, inventory_log))
-}
-
 /// Read-only JSON of the immutable legacy creation authority: the original
 /// generation-0 creation state, the signed creation transition and entry.
 fn legacy_rows(cid: Uuid) -> anyhow::Result<Value> {
@@ -554,31 +296,17 @@ async fn c23_real_client_upgrades_legacy_pending_direct() -> anyhow::Result<()> 
     assert_eq!(before["transitions"].as_array().map(Vec::len), Some(1));
     publish_bob_keys(&f, 1).await?;
 
-    let (alice, _, _) = capable_orchestrator(&f, &f.alice, false).await?;
     let upgrade_started = chrono::Utc::now();
-    let outcome = alice
-        .start_direct_request(catbird_mls::orchestrator::DirectRequestInput {
-            draft_id: Uuid::new_v4().to_string(),
-            recipient_did: f.bob.id.did.clone(),
-            text: "Upgraded legacy introduction".into(),
-            invitation: None,
-        })
-        .await
-        .context("real client legacy upgrade")?;
-    println!("upgrade outcome {outcome:?}");
-    let catbird_mls::orchestrator::DirectRequestOutcome::RequestSent {
-        conversation_id,
-        request_id,
-        ..
-    } = outcome
-    else {
-        anyhow::bail!("legacy upgrade did not publish: {outcome:?}");
-    };
-    assert_eq!(
-        conversation_id,
-        cid.to_string(),
-        "upgrade must keep the conversation id"
+    let state = read_state(&f, &f.alice, cid).await?;
+    let next_seq = legacy_head["nextSeq"].as_i64().context("nextSeq")?;
+    let upgrade = prepare_upgrade(&f, cid, legacy_origin_for(&f, &state)?, next_seq).await?;
+    let receipt = publish(&f, &upgrade).await?;
+    println!("upgrade receipt {receipt}");
+    anyhow::ensure!(
+        receipt_kind(&receipt).0 == PUBLISHED,
+        "legacy upgrade did not publish: {receipt}"
     );
+    let request_id = upgrade.request_id.to_string();
     let after = legacy_rows(cid)?;
     assert_eq!(
         before, after,
@@ -618,7 +346,6 @@ async fn c23_real_client_upgrades_legacy_pending_direct() -> anyhow::Result<()> 
         intro_at > legacy_at,
         "introduction follows the legacy creation entry"
     );
-    alice.shutdown().await;
     Ok(())
 }
 
@@ -1550,9 +1277,22 @@ async fn c24_retained_old_client_and_capable_scoped_reader() -> anyhow::Result<(
     publish_bob_keys(&f, 2).await?;
     // Alice's capable reader without request support holds real local history
     // for a conversation it created itself through the real client path.
-    let (reader, store, reader_log) = capable_orchestrator(&f, &f.alice, true).await?;
+    let reader_dir = std::env::temp_dir().join(format!("c24-reader-{}", Uuid::new_v4().simple()));
+    let reader_transport = Arc::new(
+        LivePlatformTransport::new(&f.alice.id, &f.client, &f.server.base_url)
+            .with_receipt_authority_document(f.server.receipt_document.clone())
+            .with_v1_only(true),
+    );
+    let reader = LiveClient::open_at_dir(
+        &reader_dir,
+        &f.alice.id,
+        reader_transport.clone(),
+        Arc::new(LiveKeyStore::new()),
+    )
+    .await?;
+    let cid = Uuid::new_v4();
     let view = reader
-        .create_group("", Some(std::slice::from_ref(&f.bob.id.did)), None)
+        .create_group(&cid.to_string(), vec![f.bob.id.did.clone()], None, None)
         .await
         .context("capable reader createConversation")?;
     let cid = Uuid::parse_str(&view.conversation_id)?;
@@ -1626,8 +1366,7 @@ async fn c24_retained_old_client_and_capable_scoped_reader() -> anyhow::Result<(
     assert_eq!(old["nativeGroupsAlive"], json!([true, true]));
 
     // Capable scoped reader: the server omits the record; the reader keeps it.
-    use catbird_mls::orchestrator::MLSStorageBackend as _;
-    let ids = |rows: &[catbird_mls::orchestrator::ConversationView]| {
+    let ids = |rows: &[catbird_mls::storage::ConversationRow]| {
         let mut ids = rows
             .iter()
             .map(|c| (c.conversation_id.clone(), c.group_id.clone()))
@@ -1635,7 +1374,7 @@ async fn c24_retained_old_client_and_capable_scoped_reader() -> anyhow::Result<(
         ids.sort();
         ids
     };
-    let before = ids(&store.list_conversations(&f.alice.id.did).await?);
+    let before = ids(&reader.list_conversations().await?);
     assert!(before.iter().any(|(c, _)| c == &cid.to_string()));
     // The inventory snapshot fence is the protocol-instance-wide event head;
     // concurrent writers on the shared database advance it, and after three
@@ -1645,35 +1384,43 @@ async fn c24_retained_old_client_and_capable_scoped_reader() -> anyhow::Result<(
     let mut attempts = 0;
     loop {
         attempts += 1;
-        match reader.sync_with_server(true).await {
-            Ok(()) => break,
-            Err(error) if attempts < 8 && error.to_string().contains("getConversations 500") => {
+        match reader.sync().await {
+            Ok(_) => break,
+            Err(error) if attempts < 8 && error.to_string().contains("500") => {
                 println!(
                     "capable reader sync attempt {attempts} hit shared-fence contention: {error}"
                 );
-                assert_eq!(
-                    ids(&store.list_conversations(&f.alice.id.did).await?),
-                    before
-                );
+                assert_eq!(ids(&reader.list_conversations().await?), before);
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
             Err(error) => return Err(error).context("capable scoped reader sync"),
         }
     }
     println!("capable reader sync succeeded after {attempts} attempt(s)");
-    let log = reader_log.lock().await.clone();
-    println!("capable reader inventory exchanges {log:?}");
-    let (last_path, last_status) = log.last().context("capable reader read inventory")?;
+    let inv_paths: Vec<String> = reader_transport
+        .paths()
+        .into_iter()
+        .filter(|p| p.contains("blue.catbird.chat.getConversations"))
+        .collect();
+    let inv_statuses: Vec<u16> = reader_transport
+        .responses("blue.catbird.chat.getConversations")
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect();
+    println!("capable reader inventory exchanges paths={inv_paths:?} statuses={inv_statuses:?}");
+    let last_path = inv_paths.last().context("capable reader read inventory")?;
+    let last_status = inv_statuses.last().context("capable reader status")?;
     assert_eq!(*last_status, 200, "final pass read a real scoped page");
     assert!(last_path.contains("supportedProtocolVersions=1"));
     assert!(!last_path.contains("supportedProtocolVersions=2"));
-    let after = ids(&store.list_conversations(&f.alice.id.did).await?);
+    let after = ids(&reader.list_conversations().await?);
     println!("capable reader local before {before:?} after {after:?}");
     assert_eq!(
         before, after,
         "omitted record preserved by the capable scoped reader"
     );
-    reader.shutdown().await;
+    drop(reader);
+    let _ = std::fs::remove_dir_all(&reader_dir);
     release(&f, cid, &upgrade).await?;
     Ok(())
 }
