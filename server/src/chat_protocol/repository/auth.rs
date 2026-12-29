@@ -1147,35 +1147,6 @@ pub(crate) struct TestBusinessIdempotencyGuard {
     signature: [u8; 64],
 }
 
-#[derive(Debug)]
-struct ReplayInsertRow {
-    replay_id: Uuid,
-    replay_namespace: &'static str,
-    issuer: Option<String>,
-    token_jti: Option<Uuid>,
-    jkt: Option<String>,
-    proof_jti_bytes: Option<Vec<u8>>,
-    auth_txn: Option<Uuid>,
-    token_hash: Option<Vec<u8>>,
-    proof_hash: Option<Vec<u8>>,
-    subject_did: Option<String>,
-    audience: Option<String>,
-    lxm: Option<String>,
-    device_id: Option<Uuid>,
-    chat_instance: Option<Uuid>,
-    htu: Option<String>,
-    htm: Option<String>,
-    key_id: Option<String>,
-    signing_key_sha256: Option<Vec<u8>>,
-    enrollment_transcript_sha256: Option<Vec<u8>>,
-    auth_time: Option<DateTime<Utc>>,
-    token_iat: Option<DateTime<Utc>>,
-    token_exp: Option<DateTime<Utc>>,
-    proof_iat: Option<DateTime<Utc>>,
-    consumed_at: DateTime<Utc>,
-    retain_until: DateTime<Utc>,
-}
-
 pub(crate) async fn authorize_unsigned_request(
     pool: &PgPool,
     pre_replay: PreReplayCryptographicVerification,
@@ -1259,8 +1230,7 @@ pub(crate) async fn authorize_signed_request(
 ) -> Result<AuthorizationOutcome, AuthRepositoryError> {
     let unsupported_shape =
         !endpoint_accepts_kind(pre_replay.endpoint().as_str(), canonical.kind())
-            || pre_replay.enrollment_body().is_some()
-            || pre_replay.auth_transaction_replay().is_some();
+            || pre_replay.enrollment_body().is_some();
 
     let mut transaction = pool.begin().await?;
     let replay_ids = consume_replay_set(&mut transaction, &pre_replay).await?;
@@ -1293,9 +1263,7 @@ pub(crate) async fn authorize_enrollment_operation_only(
     pre_replay: PreReplayCryptographicVerification,
 ) -> Result<EnrollmentOperationAdmission, AuthRepositoryError> {
     let unsupported_shape = pre_replay.endpoint().as_str() != "blue.catbird.chat.enrollDevice"
-        || pre_replay.enrollment_body().is_none()
-        || (!pre_replay.is_standard_service_auth()
-            && pre_replay.auth_transaction_replay().is_none());
+        || pre_replay.enrollment_body().is_none();
     let mut transaction = pool.begin().await?;
     let replay_ids = consume_replay_set(&mut transaction, &pre_replay).await?;
     let decision = if unsupported_shape {
@@ -1338,8 +1306,7 @@ pub(crate) async fn authorize_signed_operation_only_with_activity(
     let unsupported_shape = !endpoint_accepts_operation_only_signed_kind(
         pre_replay.endpoint().as_str(),
         canonical.kind(),
-    ) || pre_replay.enrollment_body().is_some()
-        || pre_replay.auth_transaction_replay().is_some();
+    ) || pre_replay.enrollment_body().is_some();
     let has_dormant_at = catbird_server::db::chat_schema_table_presence(pool)
         .await?
         .devices_dormant_at;
@@ -2935,18 +2902,6 @@ pub(super) async fn persist_enrollment_bootstrap_effects(
         Some(CanonicalValueRef::Bytes(value)) => value,
         _ => return Err(AuthRepositoryError::RequestBindingMismatch),
     };
-    if !authority.is_standard_service_auth() {
-        if mutation.key_id().as_str()
-            != authority
-                .pre_replay()
-                .enrollment()
-                .ok_or(AuthRepositoryError::UnsupportedAuthorizationShape)?
-                .key_id()
-                .as_str()
-        {
-            return Err(AuthRepositoryError::RequestBindingMismatch);
-        }
-    }
 
     let trusted_at = scope.trusted_instant();
     sqlx::query(
@@ -3801,219 +3756,40 @@ async fn consume_replay_set(
     transaction: &mut Transaction<'_, Postgres>,
     pre_replay: &PreReplayCryptographicVerification,
 ) -> Result<ReplayAuditIds, AuthRepositoryError> {
-    if let Some(standard) = pre_replay.standard_service_evidence() {
-        let admission_id = Uuid::new_v4();
-        let token_iat = numeric_datetime(standard.token_iat)?;
-        let token_exp = numeric_datetime(standard.token_exp)?;
-        let inserted = sqlx::query(
-            r#"
-            INSERT INTO chat.service_auth_admissions (
-                admission_id, issuer_did, endpoint_nsid, device_id,
-                jti_sha256, token_sha256, token_iat, token_exp, consumed_at
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-            ON CONFLICT (issuer_did, jti_sha256) DO NOTHING
-            "#,
-        )
-        .bind(admission_id)
-        .bind(standard.subject.as_str())
-        .bind(standard.endpoint.as_str())
-        .bind(canonical_uuid(&standard.device_id))
-        .bind(standard.jti_sha256.as_slice())
-        .bind(standard.token_sha256.as_slice())
-        .bind(token_iat)
-        .bind(token_exp)
-        .bind(standard.trusted_instant.datetime())
-        .execute(&mut **transaction)
-        .await?;
-        if inserted.rows_affected() != 1 {
-            return Err(AuthRepositoryError::ReplayDetected);
-        }
-        return Ok(ReplayAuditIds {
-            token: admission_id,
-            proof: Uuid::new_v4(),
-            auth_transaction: None,
-        });
-    }
-
-    let ids = ReplayAuditIds {
-        token: Uuid::new_v4(),
-        proof: Uuid::new_v4(),
-        auth_transaction: pre_replay.auth_transaction_replay().map(|_| Uuid::new_v4()),
-    };
-    let rows = replay_rows(pre_replay, ids)?;
-    let expected_rows = rows.len() as u64;
-    let mut query = QueryBuilder::<Postgres>::new(
-        r#"
-        INSERT INTO chat.dpop_replays (
-            replay_id, replay_namespace, issuer, token_jti, jkt,
-            proof_jti_bytes, auth_txn, token_hash, proof_hash, subject_did,
-            audience, lxm, device_id, chat_instance, htu, htm, key_id,
-            signing_key_sha256, enrollment_transcript_sha256, auth_time,
-            token_iat, token_exp, proof_iat, consumed_at, retain_until
-        )
-        "#,
-    );
-    query.push_values(rows.iter(), |mut values, row| {
-        values
-            .push_bind(row.replay_id)
-            .push_bind(row.replay_namespace)
-            .push_bind(row.issuer.as_deref())
-            .push_bind(row.token_jti)
-            .push_bind(row.jkt.as_deref())
-            .push_bind(row.proof_jti_bytes.as_deref())
-            .push_bind(row.auth_txn)
-            .push_bind(row.token_hash.as_deref())
-            .push_bind(row.proof_hash.as_deref())
-            .push_bind(row.subject_did.as_deref())
-            .push_bind(row.audience.as_deref())
-            .push_bind(row.lxm.as_deref())
-            .push_bind(row.device_id)
-            .push_bind(row.chat_instance)
-            .push_bind(row.htu.as_deref())
-            .push_bind(row.htm.as_deref())
-            .push_bind(row.key_id.as_deref())
-            .push_bind(row.signing_key_sha256.as_deref())
-            .push_bind(row.enrollment_transcript_sha256.as_deref())
-            .push_bind(row.auth_time)
-            .push_bind(row.token_iat)
-            .push_bind(row.token_exp)
-            .push_bind(row.proof_iat)
-            .push_bind(row.consumed_at)
-            .push_bind(row.retain_until);
-    });
-
-    match query.build().execute(&mut **transaction).await {
-        Ok(result) if result.rows_affected() == expected_rows => Ok(ids),
-        Ok(_) => Err(AuthRepositoryError::Database(sqlx::Error::RowNotFound)),
-        Err(error) if is_unique_violation(&error) => Err(AuthRepositoryError::ReplayDetected),
-        Err(error) => Err(AuthRepositoryError::Database(error)),
-    }
-}
-
-fn replay_rows(
-    pre_replay: &PreReplayCryptographicVerification,
-    ids: ReplayAuditIds,
-) -> Result<Vec<ReplayInsertRow>, AuthRepositoryError> {
-    let legacy = pre_replay
-        .legacy_dpop_evidence()
+    let standard = pre_replay
+        .standard_service_evidence()
         .ok_or(AuthRepositoryError::UnsupportedAuthorizationShape)?;
-    let consumed_at = legacy.trusted_instant.datetime();
-    let token_iat = numeric_datetime(legacy.token_iat)?;
-    let token_exp = numeric_datetime(legacy.token_exp)?;
-    let proof_iat = numeric_datetime(legacy.proof_iat)?;
-    let proof_retain_until = proof_iat
-        .checked_add_signed(Duration::seconds(120))
-        .ok_or_else(|| AuthPrimitiveError::invalid("proof retention overflow"))?;
-    let common_subject = legacy.subject.as_str().to_owned();
-    let common_audience = legacy.audience.clone();
-    let common_lxm = legacy.endpoint.as_str().to_owned();
-    let common_device = canonical_uuid(&legacy.device_id);
-    let common_instance = canonical_uuid(&legacy.chat_instance);
-    let common_jkt = legacy.dpop_jkt.as_str().to_owned();
-
-    let token = ReplayInsertRow {
-        replay_id: ids.token,
-        replay_namespace: "token",
-        issuer: Some(legacy.token_replay.issuer().to_owned()),
-        token_jti: Some(canonical_uuid(legacy.token_replay.jti())),
-        jkt: Some(common_jkt.clone()),
-        proof_jti_bytes: None,
-        auth_txn: None,
-        token_hash: Some(legacy.token_sha256.to_vec()),
-        proof_hash: None,
-        subject_did: Some(common_subject.clone()),
-        audience: Some(common_audience.clone()),
-        lxm: Some(common_lxm.clone()),
-        device_id: Some(common_device),
-        chat_instance: Some(common_instance),
-        htu: None,
-        htm: None,
-        key_id: None,
-        signing_key_sha256: None,
-        enrollment_transcript_sha256: None,
-        auth_time: None,
-        token_iat: Some(token_iat),
-        token_exp: Some(token_exp),
-        proof_iat: None,
-        consumed_at,
-        retain_until: token_exp,
-    };
-    let proof = ReplayInsertRow {
-        replay_id: ids.proof,
-        replay_namespace: "proof",
-        issuer: None,
-        token_jti: None,
-        jkt: Some(common_jkt.clone()),
-        proof_jti_bytes: Some(legacy.proof_replay.jti_bytes().to_vec()),
-        auth_txn: None,
-        token_hash: Some(legacy.token_sha256.to_vec()),
-        proof_hash: Some(legacy.proof_sha256.to_vec()),
-        subject_did: Some(common_subject.clone()),
-        audience: Some(common_audience.clone()),
-        lxm: Some(common_lxm.clone()),
-        device_id: Some(common_device),
-        chat_instance: Some(common_instance),
-        htu: Some(legacy.htu.clone()),
-        htm: Some(legacy.method.as_str().to_owned()),
-        key_id: None,
-        signing_key_sha256: None,
-        enrollment_transcript_sha256: None,
-        auth_time: None,
-        token_iat: None,
-        token_exp: None,
-        proof_iat: Some(proof_iat),
-        consumed_at,
-        retain_until: proof_retain_until,
-    };
-    let mut rows = vec![token, proof];
-
-    if let Some(auth_transaction) = legacy.auth_transaction_replay.as_ref() {
-        let enrollment = legacy
-            .enrollment
-            .as_ref()
-            .ok_or(AuthRepositoryError::UnsupportedAuthorizationShape)?;
-        let auth_time = numeric_datetime(enrollment.auth_time())?;
-        let auth_retain_until = [
-            token_exp,
-            proof_retain_until,
-            auth_time
-                .checked_add_signed(Duration::seconds(300))
-                .ok_or_else(|| AuthPrimitiveError::invalid("auth retention overflow"))?,
-        ]
-        .into_iter()
-        .max()
-        .expect("fixed non-empty retention set");
-        rows.push(ReplayInsertRow {
-            replay_id: ids
-                .auth_transaction
-                .expect("auth transaction replay ID is allocated with evidence"),
-            replay_namespace: "authTxn",
-            issuer: Some(auth_transaction.issuer().to_owned()),
-            token_jti: None,
-            jkt: Some(common_jkt),
-            proof_jti_bytes: None,
-            auth_txn: Some(canonical_uuid(auth_transaction.auth_txn())),
-            token_hash: Some(legacy.token_sha256.to_vec()),
-            proof_hash: Some(legacy.proof_sha256.to_vec()),
-            subject_did: Some(common_subject),
-            audience: Some(common_audience),
-            lxm: Some(common_lxm),
-            device_id: Some(common_device),
-            chat_instance: Some(common_instance),
-            htu: Some(legacy.htu.clone()),
-            htm: Some(legacy.method.as_str().to_owned()),
-            key_id: Some(enrollment.key_id().as_str().to_owned()),
-            signing_key_sha256: Some(enrollment.signing_key_sha256().to_vec()),
-            enrollment_transcript_sha256: Some(enrollment.enrollment_transcript_sha256().to_vec()),
-            auth_time: Some(auth_time),
-            token_iat: Some(token_iat),
-            token_exp: Some(token_exp),
-            proof_iat: Some(proof_iat),
-            consumed_at,
-            retain_until: auth_retain_until,
-        });
+    let admission_id = Uuid::new_v4();
+    let token_iat = numeric_datetime(standard.token_iat)?;
+    let token_exp = numeric_datetime(standard.token_exp)?;
+    let inserted = sqlx::query(
+        r#"
+        INSERT INTO chat.service_auth_admissions (
+            admission_id, issuer_did, endpoint_nsid, device_id,
+            jti_sha256, token_sha256, token_iat, token_exp, consumed_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+        ON CONFLICT (issuer_did, jti_sha256) DO NOTHING
+        "#,
+    )
+    .bind(admission_id)
+    .bind(standard.subject.as_str())
+    .bind(standard.endpoint.as_str())
+    .bind(canonical_uuid(&standard.device_id))
+    .bind(standard.jti_sha256.as_slice())
+    .bind(standard.token_sha256.as_slice())
+    .bind(token_iat)
+    .bind(token_exp)
+    .bind(standard.trusted_instant.datetime())
+    .execute(&mut **transaction)
+    .await?;
+    if inserted.rows_affected() != 1 {
+        return Err(AuthRepositoryError::ReplayDetected);
     }
-    Ok(rows)
+    Ok(ReplayAuditIds {
+        token: admission_id,
+        proof: Uuid::new_v4(),
+        auth_transaction: None,
+    })
 }
 
 async fn commit_semantic_decision<T>(
