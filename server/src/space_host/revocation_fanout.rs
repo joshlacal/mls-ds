@@ -12,8 +12,7 @@ use uuid::Uuid;
 
 use super::SpaceHostRuntime;
 use crate::push_gateway::ssrf::{
-    build_pinned_http_client, system_dns_resolve, validate_https_url_with_resolver,
-    ValidatedGatewayTarget,
+    build_pinned_http_client, validate_https_url_async, ValidatedGatewayTarget,
 };
 
 pub(crate) fn allow_loopback_space_endpoint(url: &str) -> bool {
@@ -27,7 +26,7 @@ fn build_pinned_space_webhook_client(
     build_pinned_http_client(validated, Duration::from_secs(10)).map_err(|e| e.to_string())
 }
 
-pub(crate) fn build_space_webhook_client(
+pub(crate) async fn build_space_webhook_client(
     full_url: &str,
     is_test_override: bool,
 ) -> Result<(String, reqwest::Client), String> {
@@ -45,7 +44,8 @@ pub(crate) fn build_space_webhook_client(
             .clone();
         return Ok((full_url.to_string(), client));
     }
-    let validated = validate_https_url_with_resolver(full_url, None, false, system_dns_resolve)
+    let validated = validate_https_url_async(full_url, None, false)
+        .await
         .map_err(|e| format!("Space notice SSRF check failed: {e}"))?;
     let client = build_pinned_space_webhook_client(&validated)?;
     Ok((validated.effective_url, client))
@@ -67,7 +67,7 @@ async fn post_pds_space_notice(
     }
 
     let full_url = format!("{endpoint_base}/xrpc/{nsid}");
-    let (effective_url, http_client) = build_space_webhook_client(&full_url, is_override)?;
+    let (effective_url, http_client) = build_space_webhook_client(&full_url, is_override).await?;
 
     let aud = if target_did_or_ref.contains('#') {
         target_did_or_ref.to_string()
@@ -107,7 +107,7 @@ pub(crate) async fn post_syncer_space_update(
     }
     let full_url = format!("{endpoint_base}/xrpc/com.atproto.space.notifySpaceUpdate");
     let is_override = allow_loopback_space_endpoint(&full_url);
-    let (effective_url, http_client) = build_space_webhook_client(&full_url, is_override)?;
+    let (effective_url, http_client) = build_space_webhook_client(&full_url, is_override).await?;
 
     let payload = json!({
         "space": space_uri,
