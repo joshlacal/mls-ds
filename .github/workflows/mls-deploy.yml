@@ -73,10 +73,12 @@ jobs:
       packages: read
     env:
       # This shipping-feature workspace links many large Rust test binaries. Keep
-      # CI artifacts compact; debug information is not part of the test gate
-      # and previously exhausted the hosted runner before tests could start.
+      # CI artifacts compact; debug information and incremental compilation caches
+      # across multiple feature sets are not part of the test gate (nor cached by
+      # rust-cache) and otherwise exhaust the hosted runner disk.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     
     services:
       postgres:
@@ -278,6 +280,13 @@ jobs:
         env:
           FEDERATION_TEST_IMAGE: mls-ds-federation-test:ci
         run: cargo test --locked --test federation_two_node -- --ignored --test-threads=1
+
+      - name: Reclaim Docker disk before clean-slate reset/recovery E2E
+        run: |
+          docker image rm -f mls-ds-federation-test:ci || true
+          docker buildx prune -af || true
+          docker system prune -af || true
+          df -h /
 
       - name: Build clean-slate federation fixture for live reset/recovery E2E
         working-directory: ./server
