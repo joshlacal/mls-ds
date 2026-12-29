@@ -249,16 +249,32 @@ async fn prepare_fanout(
         // D1 channel broadcast: select distinct remote home DS DIDs from
         // `chat.participants` (zero `chat.entry_recipients` dependency, 1 relay
         // per distinct remote home DS regardless of remote member count).
+        // Include participants removed or whose application interval closed at
+        // `seq` so the sole remote member's home DS receives the removal commit
+        // (`removeParticipant` / `leaveCommit` / `zeroLeafLeave`) and marks its
+        // `remote_group_memberships` row removed.
         let remote_homes: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT p.ds_did \
                FROM chat.participants p \
               WHERE p.conversation_id = $1 \
                 AND p.ds_did IS NOT NULL \
-                AND ($2 OR p.current_membership) \
+                AND ( \
+                    $2 \
+                    OR p.current_membership \
+                    OR p.removing_seq = $3 \
+                    OR EXISTS ( \
+                        SELECT 1 \
+                          FROM chat.application_intervals ai \
+                         WHERE ai.conversation_id = p.conversation_id \
+                           AND ai.recipient_did = p.user_did \
+                           AND ai.terminal_seq = $3 \
+                    ) \
+                ) \
               ORDER BY p.ds_did ASC",
         )
         .bind(convo_id)
         .bind(is_close)
+        .bind(seq)
         .fetch_all(&mut **tx)
         .await
         .map_err(|e| format!("channel fanout remote homes query failed: {e}"))?;
@@ -872,7 +888,7 @@ impl PreparedGroupEntryFanout {
 /// `D1` S2S federation relay version negotiation (Spec §6.6 item 8):
 /// when the remote home DS advertises `channel-events-v1`, deliver the compact
 /// `channelBroadcast = true` payload (empty per-recipient lists). When the peer
-/// is a legacy DS (capabilities known and lacking `channel-events-v1`), expand
+/// is a legacy DS (capabilities absent or lacking `channel-events-v1`), expand
 /// the per-recipient device list for that home DS and clear `channelBroadcast`
 /// so legacy receivers process the entry normally.
 pub async fn adapt_channel_relay_for_peer_capabilities(
@@ -884,17 +900,13 @@ pub async fn adapt_channel_relay_for_peer_capabilities(
     if request.channel_broadcast != Some(true) {
         return request;
     }
-    // If the peer explicitly advertises `channel-events-v1`, keep the compact
-    // broadcast payload untouched.
+    // Only keep the compact broadcast payload when the remote DS explicitly
+    // advertises `channel-events-v1`. If peer capabilities are absent (`None`)
+    // or lack `channel-events-v1` (legacy peer), fail closed to legacy
+    // per-recipient expansion consistent with `target_supports_channel_events_v1`.
     if super::target_supports_channel_events_v1(peer_capabilities, None) {
         return request;
     }
-    // If peer capabilities are completely absent (unadvertised/test stub without
-    // capability metadata), preserve broadcast unless the peer explicitly
-    // advertised a legacy capability set excluding `channel-events-v1`.
-    let Some(_) = peer_capabilities else {
-        return request;
-    };
     let seq = request
         .entry
         .get("seq")
@@ -909,10 +921,19 @@ pub async fn adapt_channel_relay_for_peer_capabilities(
             AND ai.start_seq <= $3 AND (ai.terminal_seq IS NULL OR $3 <= ai.terminal_seq) \
             AND p.ds_did = $4 \
          UNION \
+         SELECT DISTINCT m.user_did, m.device_id \
+           FROM chat.member_devices m \
+           JOIN chat.participants p \
+             ON p.conversation_id = m.conversation_id AND p.user_did = m.user_did \
+          WHERE m.conversation_id = $1 AND m.generation = $2 \
+            AND (p.current_membership OR p.removing_seq = $3) \
+            AND p.ds_did = $4 \
+         UNION \
          SELECT DISTINCT p.user_did, d.device_id \
            FROM chat.participants p \
            JOIN chat.devices d ON d.user_did = p.user_did \
-          WHERE p.conversation_id = $1 AND p.current_membership \
+          WHERE p.conversation_id = $1 \
+            AND (p.current_membership OR p.removing_seq = $3) \
             AND p.ds_did = $4 AND d.status = 'active' AND d.revoked_at IS NULL \
           ORDER BY 1, 2",
     )

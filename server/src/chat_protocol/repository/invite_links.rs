@@ -933,13 +933,13 @@ async fn emit_conversation_changed(
         conversation_id.hyphenated()
     )
     .into_bytes();
-    let channel_head: Option<(String, i64, i64)> = sqlx::query_as(
-        "SELECT kind, current_generation, next_entry_seq FROM chat.conversations WHERE conversation_id = $1",
+    let channel_head: Option<(String, i64)> = sqlx::query_as(
+        "SELECT kind, current_generation FROM chat.conversations WHERE conversation_id = $1",
     )
     .bind(conversation_id)
     .fetch_optional(&mut **transaction)
     .await?;
-    if let Some((kind, generation, next_entry_seq)) = channel_head {
+    if let Some((kind, generation)) = channel_head {
         if kind == "channel" {
             let protocol_instance_id: Uuid = sqlx::query_scalar(
                 "SELECT protocol_instance_id FROM chat.protocol_instances WHERE singleton FOR SHARE",
@@ -957,13 +957,14 @@ async fn emit_conversation_changed(
                 },
             )
             .await?;
-            let entry_seq = (next_entry_seq > 1).then_some(next_entry_seq - 1);
+            // Entryless (`entry_seq = None`) so only currently active members
+            // receive this event; removed devices with closed intervals never match.
             delivery::insert_channel_event(
                 transaction,
                 conversation_id,
                 event_position,
                 generation,
-                entry_seq,
+                None,
                 created_at,
             )
             .await?;

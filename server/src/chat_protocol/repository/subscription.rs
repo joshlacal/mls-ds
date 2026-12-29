@@ -184,9 +184,12 @@ pub(crate) async fn visible_events(
                                      WHERE ai.conversation_id = ce.conversation_id
                                        AND ai.recipient_did = $1
                                        AND ai.recipient_device_id = $2
-                                       AND (ce.entry_seq IS NULL
-                                            OR (ai.start_seq <= ce.entry_seq
-                                                AND (ai.terminal_seq IS NULL OR ce.entry_seq <= ai.terminal_seq)))
+                                       AND (
+                                           (ce.entry_seq IS NULL AND ai.terminal_seq IS NULL)
+                                           OR (ce.entry_seq IS NOT NULL
+                                               AND ai.start_seq <= ce.entry_seq
+                                               AND (ai.terminal_seq IS NULL OR ce.entry_seq <= ai.terminal_seq))
+                                       )
                                 )
                                 OR EXISTS (
                                     SELECT 1
@@ -194,7 +197,8 @@ pub(crate) async fn visible_events(
                                      WHERE tp.conversation_id = ce.conversation_id
                                        AND tp.recipient_did = $1
                                        AND tp.recipient_device_id = $2
-                                       AND (ce.entry_seq IS NULL OR ce.entry_seq <= tp.terminal_seq)
+                                       AND ce.entry_seq IS NOT NULL
+                                       AND ce.entry_seq <= tp.terminal_seq
                                 )
                                 OR EXISTS (
                                     SELECT 1
@@ -595,6 +599,23 @@ pub(crate) async fn ensure_initial_receipt(
     .await
 }
 
+/// Derive a session-bound, deterministic in-memory wire cursor for a channel
+/// event. Uses the session-invariant sealed snapshot ciphertext + nonce (so
+/// resuming from either the snapshot cursor or any later durable receipt on
+/// the same `inventory_session_id` produces the exact same cursor for a given
+/// `event_position`) with zero DB queries or locks.
+fn derive_channel_cursor(ticket: &ConsumedTicket, event_position: i64) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"CATBIRD-CHAT-CHANNEL-CURSOR-V1\0");
+    hasher.update(ticket.inventory_session_id.as_bytes());
+    hasher.update(ticket.device_id.as_bytes());
+    hasher.update(ticket.snapshot_cursor_nonce);
+    hasher.update(&ticket.snapshot_cursor_ciphertext);
+    hasher.update(event_position.to_be_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+    URL_SAFE_NO_PAD.encode(digest)
+}
+
 /// Materialize a channel-scoped event envelope purely in memory: zero DB
 /// writes, zero `chat.inventory_sessions FOR UPDATE` lock, and zero
 /// `chat.event_cursor_receipts` row. Durable channel progress is persisted in
@@ -607,9 +628,7 @@ pub(crate) fn materialize_channel_envelope(
     if crate::sim_hooks::current_utc() >= ticket.expires_at {
         return Err(TicketRepositoryError::TicketExpired);
     }
-    let token = mint_capability_token(&mut OsSecureRandom::new())
-        .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
-    let cursor = token.encode();
+    let cursor = derive_channel_cursor(ticket, event.event_position);
     let message = SubscriptionMessage::EventEnvelope(Box::new(EventEnvelope {
         created_at: chrono_to_canonical_datetime(event.created_at),
         cursor: cursor.clone().into(),
@@ -661,11 +680,44 @@ pub(crate) async fn flush_channel_device_cursors(
 /// producer digest is verified on replay, including the one historical
 /// microsecond-timestamp producer. Transport always emits canonical millis;
 /// compatibility never rewrites the retained digest, cursor, or deadline.
+#[allow(dead_code)]
 pub(crate) async fn materialize_envelope(
     transaction: &mut Transaction<'_, Postgres>,
     ticket: &ConsumedTicket,
     event: VisibleEvent,
     previous_cursor: &str,
+    previous_cursor_hash: [u8; 32],
+    sealer: &CursorSealer,
+) -> Result<(SubscriptionMessage, String, [u8; 32]), TicketRepositoryError> {
+    materialize_envelope_with_durable_predecessor(
+        transaction,
+        ticket,
+        event,
+        previous_cursor,
+        previous_cursor,
+        previous_cursor_hash,
+        sealer,
+    )
+    .await
+}
+
+/// Like [`materialize_envelope`], separating the contiguous wire
+/// `wire_previous_cursor` (which may be a deterministic in-memory channel
+/// cursor) from `durable_previous_cursor` (the exact receipt predecessor whose
+/// SHA-256 equals `previous_cursor_hash`).
+///
+/// On pure direct/group streams, `wire_previous_cursor == durable_previous_cursor`
+/// and the sealed `canonical_envelope_sha256` is byte-for-byte identical. On
+/// mixed streams where an ephemeral channel event preceded this event, sealing
+/// against `durable_previous_cursor` preserves replay verification across
+/// same-session reconnects both when the channel event still exists AND after
+/// `O7` close wipe or `Y-7` rolling TTL removes it.
+pub(crate) async fn materialize_envelope_with_durable_predecessor(
+    transaction: &mut Transaction<'_, Postgres>,
+    ticket: &ConsumedTicket,
+    event: VisibleEvent,
+    wire_previous_cursor: &str,
+    durable_previous_cursor: &str,
     previous_cursor_hash: [u8; 32],
     sealer: &CursorSealer,
 ) -> Result<(SubscriptionMessage, String, [u8; 32]), TicketRepositoryError> {
@@ -763,10 +815,20 @@ pub(crate) async fn materialize_envelope(
         created_at: chrono_to_canonical_datetime(event_created_at),
         cursor: cursor.clone().into(),
         payload: event.payload,
-        previous_cursor: previous_cursor.into(),
+        previous_cursor: wire_previous_cursor.into(),
         extra_data: None,
     }));
-    let canonical_bytes = catbird_server::atproto_conv::wire_json_bytes(&message)
+    let durable_message = if wire_previous_cursor == durable_previous_cursor {
+        None
+    } else {
+        let mut durable = message.clone();
+        if let SubscriptionMessage::EventEnvelope(env) = &mut durable {
+            env.previous_cursor = durable_previous_cursor.into();
+        }
+        Some(durable)
+    };
+    let sealed_message = durable_message.as_ref().unwrap_or(&message);
+    let canonical_bytes = catbird_server::atproto_conv::wire_json_bytes(sealed_message)
         .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
     let envelope_hash: [u8; 32] = Sha256::digest(&canonical_bytes).into();
 
@@ -789,11 +851,14 @@ pub(crate) async fn materialize_envelope(
                     Ok(<[u8; 32]>::from(Sha256::digest(&legacy_bytes)) == expected_envelope_hash)
                 };
 
-            let mut matched = matches_known_variant(&message)?;
+            let mut matched = matches_known_variant(sealed_message)?;
+            if !matched && durable_message.is_some() {
+                matched = matches_known_variant(&message)?;
+            }
             if !matched {
                 // Pre-WP-1 receipts were sealed over the lean `{conversationId, seq}`
                 // `messageAvailableEvent` before inline `entry` hydration existed.
-                let mut stripped = message.clone();
+                let mut stripped = sealed_message.clone();
                 if let SubscriptionMessage::EventEnvelope(env) = &mut stripped {
                     if let ProtocolEventPayload::MessageAvailableEvent(msg) = &mut env.payload {
                         if msg.entry.is_some() || msg.sequencer_receipt.is_some() {
@@ -808,7 +873,7 @@ pub(crate) async fn materialize_envelope(
                 if let Some(previous_payload) = event.previous_inline_projection {
                     // A current membership change can narrow this replay. Verify
                     // the original digest privately, then return the lean message.
-                    let mut previous = message.clone();
+                    let mut previous = sealed_message.clone();
                     if let SubscriptionMessage::EventEnvelope(env) = &mut previous {
                         env.payload = *previous_payload;
                         matched = matches_known_variant(&previous)?;

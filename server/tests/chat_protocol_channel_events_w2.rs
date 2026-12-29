@@ -22,7 +22,16 @@
 //! 6. `channel_s2s_federation_relays_once_per_remote_home_ds_with_capability_negotiation`
 //!    (§6.6 #8 + `D1` — 1 compact broadcast relay per distinct remote home DS,
 //!    zero `group_transport_entry_recipients` / `event_recipients`, remote read
-//!    & stream delivery, plus capability fallback for legacy peers)
+//!    & stream delivery, capability fallback for legacy & absent-cap peers, and
+//!    sole-remote-member removal fanout)
+//! 7. `channel_mixed_stream_same_session_reconnect_replays_cleanly_before_and_after_close`
+//!    (§6.6 #1, #2 — deterministic channel cursors + durable-predecessor receipt
+//!    sealing so mixed channel+group streams replay cleanly on same-session WS
+//!    reconnect both while channel events exist and after `O7` close wipe)
+//! 8. `channel_removed_device_cannot_receive_future_entryless_events`
+//!    (§6.6 #1 — removed device with closed `application_intervals` and
+//!    `application_schedule_terminal_proofs` never receives post-removal
+//!    `entry_seq IS NULL` channel events while active members still do)
 
 mod common;
 
@@ -1291,13 +1300,14 @@ async fn close_conversation(
     .await
 }
 
-async fn open_subscribe_events_ws(
+async fn open_subscribe_events_ws_with_session(
     router: &Router,
     ws_addr: std::net::SocketAddr,
     ident: &Identity,
 ) -> (
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-    Uuid,
+    String,
+    String,
 ) {
     let (st, inv_resp) = send_signed_get(
         router,
@@ -1325,6 +1335,18 @@ async fn open_subscribe_events_ws(
         .await;
         assert_eq!(st, StatusCode::OK, "{ep}={resp}");
     }
+    let ws_stream =
+        reconnect_subscribe_events_ws(router, ws_addr, ident, &inv_session_id, &event_cursor).await;
+    (ws_stream, inv_session_id, event_cursor)
+}
+
+async fn reconnect_subscribe_events_ws(
+    router: &Router,
+    ws_addr: std::net::SocketAddr,
+    ident: &Identity,
+    inv_session_id: &str,
+    event_cursor: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
     let (t_st, t_resp) = send_post_json(
         router,
         &ident.device,
@@ -1345,8 +1367,19 @@ async fn open_subscribe_events_ws(
     let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
         .expect("connect subscribeEvents WS");
-    let session_uuid = Uuid::nil();
-    (ws_stream, session_uuid)
+    ws_stream
+}
+
+async fn open_subscribe_events_ws(
+    router: &Router,
+    ws_addr: std::net::SocketAddr,
+    ident: &Identity,
+) -> (
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    Uuid,
+) {
+    let (ws_stream, _, _) = open_subscribe_events_ws_with_session(router, ws_addr, ident).await;
+    (ws_stream, Uuid::nil())
 }
 
 async fn next_envelope(
@@ -2738,7 +2771,7 @@ async fn channel_s2s_federation_relays_once_per_remote_home_ds_with_capability_n
             &seq_pool,
             legacy_ds_b,
             Some(&[CAPABILITY_BASELINE.to_string()]),
-            parsed_b,
+            parsed_b.clone(),
         )
         .await;
     assert_eq!(
@@ -2749,6 +2782,26 @@ async fn channel_s2s_federation_relays_once_per_remote_home_ds_with_capability_n
         adapted_legacy.recipient_devices,
         vec![(dave.device.did.clone(), dave.device.device_id)],
         "legacy peer downgrade must populate that home DS's recipient devices"
+    );
+
+    // Absent peer capabilities (`None`) must ALSO fail closed to legacy per-recipient
+    // expansion, matching `target_supports_channel_events_v1(None, None) == false`.
+    let adapted_absent_caps =
+        catbird_server::federation::group_fanout::adapt_channel_relay_for_peer_capabilities(
+            &seq_pool,
+            legacy_ds_b,
+            None,
+            parsed_b,
+        )
+        .await;
+    assert_eq!(
+        adapted_absent_caps.channel_broadcast, None,
+        "absent peer capabilities (`None`) must fail closed to legacy per-recipient format"
+    );
+    assert_eq!(
+        adapted_absent_caps.recipient_devices,
+        vec![(dave.device.did.clone(), dave.device.device_id)],
+        "absent peer capabilities downgrade must populate that home DS's recipient devices"
     );
 
     // Allow sequencer DID in remote DS peer policy table.
@@ -2854,5 +2907,601 @@ async fn channel_s2s_federation_relays_once_per_remote_home_ds_with_capability_n
         assert_eq!(entries[0]["seq"].as_i64(), Some(msg1_seq));
     }
 
-    let _ = payload_b;
+    // Removing Dave (the SOLE member on `legacy_ds_b`) must STILL fan out both the
+    // `removeLeaf` commit (closing Dave's interval at `rm_leaf_seq`) AND the subsequent
+    // `removeParticipant` policy transition (setting `p.current_membership = FALSE` and
+    // `p.removing_seq = rm_part_seq`) to `legacy_ds_b` so Dave's home DS receives them.
+    let (st, rm_leaf_resp, _) = submit_remove_leaf_commit(
+        &seq_pool,
+        &seq_router,
+        &alice,
+        &a_prov,
+        &a_signer,
+        &mut a_grp,
+        &dave,
+        channel_id,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "removeLeaf(dave)={rm_leaf_resp}");
+    sqlx::query("DELETE FROM outbound_queue WHERE convo_id = $1")
+        .bind(channel_id.to_string())
+        .execute(&seq_pool)
+        .await
+        .unwrap();
+    let mut tx = seq_pool.begin().await.unwrap();
+    let rm_leaf_fanout =
+        prepare_group_entry_fanout_for_sequencer(&mut tx, &rm_leaf_resp, Some(DEFAULT_DS_DID))
+            .await
+            .unwrap()
+            .expect("removeLeaf fanout must include both remote_ds_a and legacy_ds_b");
+    tx.commit().await.unwrap();
+    let _ = rm_leaf_fanout;
+    let rm_leaf_queued: Vec<(String, Vec<u8>)> = sqlx::query_as(
+        "SELECT target_ds_did, payload FROM outbound_queue \
+          WHERE convo_id = $1 AND method = 'blue.catbird.mlsDS.deliverGroupEntry' \
+          ORDER BY target_ds_did ASC",
+    )
+    .bind(channel_id.to_string())
+    .fetch_all(&seq_pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rm_leaf_queued.len(),
+        2,
+        "removeLeaf of sole member on legacy_ds_b must still target both remote homes"
+    );
+    assert_eq!(rm_leaf_queued[0].0, legacy_ds_b);
+    assert_eq!(rm_leaf_queued[1].0, remote_ds_a);
+
+    let (st, rm_part_resp) = submit_policy_transition(
+        &seq_pool,
+        &seq_router,
+        &alice,
+        channel_id,
+        json!([{
+            "$type": "blue.catbird.chat.defs#removeParticipant",
+            "userDid": dave.device.did,
+        }]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "removeParticipant(dave)={rm_part_resp}");
+    let dave_current: bool = sqlx::query_scalar(
+        "SELECT current_membership FROM chat.participants \
+          WHERE conversation_id = $1 AND user_did = $2",
+    )
+    .bind(channel_id)
+    .bind(&dave.device.did)
+    .fetch_one(&seq_pool)
+    .await
+    .unwrap();
+    assert!(
+        !dave_current,
+        "removeParticipant must set Dave's current_membership = FALSE"
+    );
+
+    sqlx::query("DELETE FROM outbound_queue WHERE convo_id = $1")
+        .bind(channel_id.to_string())
+        .execute(&seq_pool)
+        .await
+        .unwrap();
+    let mut tx = seq_pool.begin().await.unwrap();
+    let rm_part_fanout =
+        prepare_group_entry_fanout_for_sequencer(&mut tx, &rm_part_resp, Some(DEFAULT_DS_DID))
+            .await
+            .unwrap()
+            .expect("removeParticipant fanout must include legacy_ds_b");
+    tx.commit().await.unwrap();
+    let _ = rm_part_fanout;
+    let rm_part_queued: Vec<(String, Vec<u8>)> = sqlx::query_as(
+        "SELECT target_ds_did, payload FROM outbound_queue \
+          WHERE convo_id = $1 AND method = 'blue.catbird.mlsDS.deliverGroupEntry' \
+          ORDER BY target_ds_did ASC",
+    )
+    .bind(channel_id.to_string())
+    .fetch_all(&seq_pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rm_part_queued.len(),
+        2,
+        "sole remote member's home DS MUST still receive the removeParticipant transition"
+    );
+    assert_eq!(rm_part_queued[0].0, legacy_ds_b);
+    assert_eq!(rm_part_queued[1].0, remote_ds_a);
+    let rm_part_req_b: catbird_server::federation::group_relay::DeliverGroupEntryRequest =
+        serde_json::from_slice(&rm_part_queued[0].1).unwrap();
+    let rm_part_adapted_b =
+        catbird_server::federation::group_fanout::adapt_channel_relay_for_peer_capabilities(
+            &seq_pool,
+            legacy_ds_b,
+            None,
+            rm_part_req_b,
+        )
+        .await;
+    assert_eq!(
+        rm_part_adapted_b.channel_broadcast, None,
+        "legacy downgrade on removeParticipant must clear channelBroadcast"
+    );
+    assert_eq!(
+        rm_part_adapted_b.recipient_devices,
+        vec![(dave.device.did.clone(), dave.device.device_id)],
+        "legacy downgrade on removeParticipant must still address removed sole member Dave"
+    );
+}
+
+// ============================================================================
+// TEST 7: Mixed-stream same-session WS reconnect replay before & after O7 close
+// ============================================================================
+
+#[tokio::test]
+async fn channel_mixed_stream_same_session_reconnect_replays_cleanly_before_and_after_close() {
+    ensure_test_env();
+    let db = fresh_fully_migrated_db("chat_channel_w2_").await;
+    let pool = db.connect(8).await;
+    http::ensure_fence(&pool).await;
+
+    let rules = Arc::new(SimRelationshipRules::default());
+    let router = http::router_for_authenticated_acceptance_with(pool.clone(), |rt| {
+        rt.with_sim_relationship_rules(rules.clone()).unwrap()
+    })
+    .await;
+
+    let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let ws_router = router.clone();
+    let ws_server = tokio::spawn(async move {
+        axum::serve(ws_listener, ws_router).await.unwrap();
+    });
+
+    let alice = Identity::enroll(&pool).await;
+    let bob = Identity::enroll(&pool).await;
+    let bob_prov = openmls_libcrux_crypto::Provider::new().unwrap();
+    let bob_signer = bob.mls_signer(&bob_prov);
+
+    // Create a channel (Alice + Bob) and a group (Alice + Bob).
+    let (channel_id, a_c_prov, a_c_signer, mut a_c_grp) =
+        create_live_conversation(&router, "channel", &alice).await;
+    let (st, _, clink_id, clink_secret) =
+        create_invite_link(&pool, &router, &alice, channel_id, "open", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let bob_ckp = bob.mint_key_package(&bob_prov, &bob_signer, Utc::now(), 24);
+    let (_, _, bob_crr) =
+        redeem_invite_link(&router, &bob, channel_id, clink_id, &clink_secret, &bob_ckp).await;
+    let _ = fulfill_join_add(
+        &pool,
+        &router,
+        &alice,
+        &a_c_prov,
+        &a_c_signer,
+        &mut a_c_grp,
+        &bob,
+        &bob_prov,
+        &bob_ckp,
+        channel_id,
+        bob_crr,
+    )
+    .await;
+
+    let (group_id, a_g_prov, a_g_signer, mut a_g_grp) =
+        create_live_conversation(&router, "group", &alice).await;
+    let (st, _, glink_id, glink_secret) =
+        create_invite_link(&pool, &router, &alice, group_id, "open", Some(5)).await;
+    assert_eq!(st, StatusCode::OK);
+    let bob_gkp = bob.mint_key_package(&bob_prov, &bob_signer, Utc::now(), 24);
+    let (_, _, bob_grr) =
+        redeem_invite_link(&router, &bob, group_id, glink_id, &glink_secret, &bob_gkp).await;
+    let _ = fulfill_join_add(
+        &pool,
+        &router,
+        &alice,
+        &a_g_prov,
+        &a_g_signer,
+        &mut a_g_grp,
+        &bob,
+        &bob_prov,
+        &bob_gkp,
+        group_id,
+        bob_grr,
+    )
+    .await;
+
+    // Connection 1: open inventory session and snapshot cursor C0.
+    let (mut bob_ws1, inv_session_id, snapshot_cursor) =
+        open_subscribe_events_ws_with_session(&router, ws_addr, &bob).await;
+
+    // Interleave: channel msg 1 -> group msg 1 -> channel msg 2 -> group msg 2.
+    let (st, c1) = send_app_message(
+        &pool,
+        &router,
+        &alice,
+        &a_c_prov,
+        &a_c_signer,
+        &mut a_c_grp,
+        channel_id,
+        b"mixed chan 1",
+        1,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "c1={c1}");
+    let (st, g1) = send_app_message(
+        &pool,
+        &router,
+        &alice,
+        &a_g_prov,
+        &a_g_signer,
+        &mut a_g_grp,
+        group_id,
+        b"mixed grp 1",
+        1,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "g1={g1}");
+    let (st, c2) = send_app_message(
+        &pool,
+        &router,
+        &alice,
+        &a_c_prov,
+        &a_c_signer,
+        &mut a_c_grp,
+        channel_id,
+        b"mixed chan 2",
+        2,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "c2={c2}");
+    let (st, g2) = send_app_message(
+        &pool,
+        &router,
+        &alice,
+        &a_g_prov,
+        &a_g_signer,
+        &mut a_g_grp,
+        group_id,
+        b"mixed grp 2",
+        2,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "g2={g2}");
+
+    let mut conn1_cursors = Vec::new();
+    let mut expected_prev = snapshot_cursor.clone();
+    for i in 0..4 {
+        let env = next_envelope(&mut bob_ws1, 5)
+            .await
+            .unwrap_or_else(|| panic!("conn1 expected event {i}"));
+        assert_eq!(
+            env.previous_cursor.as_str(),
+            expected_prev.as_str(),
+            "conn1 event {i} previous_cursor must chain contiguously"
+        );
+        expected_prev = env.cursor.to_string();
+        conn1_cursors.push(env.cursor.to_string());
+    }
+    let _ = bob_ws1.close(None).await;
+
+    // Connection 2: same-session reconnect from snapshot_cursor C0 while channel events still exist.
+    let mut bob_ws2 =
+        reconnect_subscribe_events_ws(&router, ws_addr, &bob, &inv_session_id, &snapshot_cursor)
+            .await;
+    let mut conn2_cursors = Vec::new();
+    let mut expected_prev = snapshot_cursor.clone();
+    for i in 0..4 {
+        let env = next_envelope(&mut bob_ws2, 5)
+            .await
+            .unwrap_or_else(|| panic!("conn2 replay expected event {i} without InvalidReceipt"));
+        assert_eq!(
+            env.previous_cursor.as_str(),
+            expected_prev.as_str(),
+            "conn2 replay event {i} previous_cursor must chain contiguously"
+        );
+        expected_prev = env.cursor.to_string();
+        conn2_cursors.push(env.cursor.to_string());
+    }
+    assert_eq!(
+        conn2_cursors, conn1_cursors,
+        "same-session replay must reproduce identical channel and durable cursors"
+    );
+    let _ = bob_ws2.close(None).await;
+
+    // Close channel (O7 wipes chat.channel_events, removing c1 & c2, and appends conversationClosed).
+    let (st, close_resp) = close_conversation(&pool, &router, &alice, channel_id, "channel").await;
+    assert_eq!(st, StatusCode::OK, "close={close_resp}");
+    let close_seq = close_resp["result"]["entry"]["seq"].as_i64().unwrap();
+
+    // Connection 3: same-session reconnect from C0 AFTER O7 close wipe deleted c1 & c2!
+    let mut bob_ws3 =
+        reconnect_subscribe_events_ws(&router, ws_addr, &bob, &inv_session_id, &snapshot_cursor)
+            .await;
+    let env_g1 = next_envelope(&mut bob_ws3, 5)
+        .await
+        .expect("conn3 post-wipe replay must deliver g1 without InvalidReceipt");
+    assert_eq!(env_g1.previous_cursor.as_str(), snapshot_cursor.as_str());
+    assert_eq!(env_g1.cursor.as_str(), conn1_cursors[1].as_str());
+
+    let env_g2 = next_envelope(&mut bob_ws3, 5)
+        .await
+        .expect("conn3 post-wipe replay must deliver g2 without InvalidReceipt");
+    assert_eq!(env_g2.previous_cursor.as_str(), env_g1.cursor.as_str());
+    assert_eq!(env_g2.cursor.as_str(), conn1_cursors[3].as_str());
+
+    let env_close = next_envelope(&mut bob_ws3, 5)
+        .await
+        .expect("conn3 post-wipe replay must deliver conversationClosedEvent");
+    assert_eq!(env_close.previous_cursor.as_str(), env_g2.cursor.as_str());
+    match env_close.payload {
+        catbird_server::blue_catbird::chat::ProtocolEventPayload::ConversationClosedEvent(ev) => {
+            assert_eq!(
+                ev.conversation_id.as_ref(),
+                channel_id.hyphenated().to_string()
+            );
+            assert_eq!(ev.terminal_seq, close_seq);
+        }
+        other => panic!("expected ConversationClosedEvent, got {other:?}"),
+    }
+
+    // Send one more group message g3 AFTER the channel close event, then verify
+    // a fourth same-session reconnect replays g1 -> g2 -> conversationClosed -> g3 cleanly.
+    let (st, g3) = send_app_message(
+        &pool,
+        &router,
+        &alice,
+        &a_g_prov,
+        &a_g_signer,
+        &mut a_g_grp,
+        group_id,
+        b"mixed grp 3 post-close",
+        3,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "g3={g3}");
+    let env_g3 = next_envelope(&mut bob_ws3, 5)
+        .await
+        .expect("conn3 live must deliver g3 after conversationClosedEvent");
+    assert_eq!(env_g3.previous_cursor.as_str(), env_close.cursor.as_str());
+    let g3_cursor = env_g3.cursor.to_string();
+    let close_cursor = env_close.cursor.to_string();
+    let _ = bob_ws3.close(None).await;
+
+    let mut bob_ws4 =
+        reconnect_subscribe_events_ws(&router, ws_addr, &bob, &inv_session_id, &snapshot_cursor)
+            .await;
+    let mut conn4_cursors = Vec::new();
+    let mut expected_prev = snapshot_cursor.clone();
+    for i in 0..4 {
+        let env = next_envelope(&mut bob_ws4, 5)
+            .await
+            .unwrap_or_else(|| panic!("conn4 replay expected event {i} without InvalidReceipt"));
+        assert_eq!(
+            env.previous_cursor.as_str(),
+            expected_prev.as_str(),
+            "conn4 replay event {i} previous_cursor must chain contiguously"
+        );
+        expected_prev = env.cursor.to_string();
+        conn4_cursors.push(env.cursor.to_string());
+    }
+    assert_eq!(
+        conn4_cursors,
+        vec![
+            conn1_cursors[1].clone(),
+            conn1_cursors[3].clone(),
+            close_cursor,
+            g3_cursor,
+        ],
+        "post-close same-session replay must reproduce identical durable + close cursors"
+    );
+
+    let _ = bob_ws4.close(None).await;
+    ws_server.abort();
+}
+
+// ============================================================================
+// TEST 8: Removed device never receives future entryless channel events
+// ============================================================================
+
+#[tokio::test]
+async fn channel_removed_device_cannot_receive_future_entryless_events() {
+    ensure_test_env();
+    let db = fresh_fully_migrated_db("chat_channel_w2_").await;
+    let pool = db.connect(8).await;
+    http::ensure_fence(&pool).await;
+
+    let rules = Arc::new(SimRelationshipRules::default());
+    let router = http::router_for_authenticated_acceptance_with(pool.clone(), |rt| {
+        rt.with_sim_relationship_rules(rules.clone()).unwrap()
+    })
+    .await;
+
+    let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let ws_router = router.clone();
+    let ws_server = tokio::spawn(async move {
+        axum::serve(ws_listener, ws_router).await.unwrap();
+    });
+
+    let alice = Identity::enroll(&pool).await;
+    let bob = Identity::enroll(&pool).await;
+    let charlie = Identity::enroll(&pool).await;
+
+    let (channel_id, a_prov, a_signer, mut a_grp) =
+        create_live_conversation(&router, "channel", &alice).await;
+    let (st, _, link_id, link_secret) =
+        create_invite_link(&pool, &router, &alice, channel_id, "open", None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    for member in [&bob, &charlie] {
+        let prov = openmls_libcrux_crypto::Provider::new().unwrap();
+        let signer = member.mls_signer(&prov);
+        let kp = member.mint_key_package(&prov, &signer, Utc::now(), 24);
+        let (st, _, rr) =
+            redeem_invite_link(&router, member, channel_id, link_id, &link_secret, &kp).await;
+        assert_eq!(st, StatusCode::OK);
+        let _ = fulfill_join_add(
+            &pool, &router, &alice, &a_prov, &a_signer, &mut a_grp, member, &prov, &kp, channel_id,
+            rr,
+        )
+        .await;
+    }
+
+    // Remove Charlie's leaf AND remove Charlie as a participant so Charlie has:
+    // - a closed `chat.application_intervals` row (`terminal_seq IS NOT NULL`),
+    // - a `chat.application_schedule_terminal_proofs` row, and
+    // - `chat.participants.current_membership = FALSE`.
+    let (st, rm_leaf, _) = submit_remove_leaf_commit(
+        &pool, &router, &alice, &a_prov, &a_signer, &mut a_grp, &charlie, channel_id,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "removeLeaf={rm_leaf}");
+    let rm_seq = rm_leaf["entry"]["seq"].as_i64().unwrap();
+
+    let (st, rm_part) = submit_policy_transition(
+        &pool,
+        &router,
+        &alice,
+        channel_id,
+        json!([{
+            "$type": "blue.catbird.chat.defs#removeParticipant",
+            "userDid": charlie.device.did,
+        }]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "removeParticipant={rm_part}");
+
+    // Ensure Charlie has a closed `chat.application_intervals` row (`terminal_seq = rm_seq`)
+    // and `current_membership = FALSE`. (`chat.application_schedule_terminal_proofs` is
+    // trigger-restricted to closed/superseded conversations; its branch in `visible_events`
+    // likewise requires `ce.entry_seq IS NOT NULL`.)
+    let closed_intervals: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM chat.application_intervals \
+          WHERE conversation_id = $1 AND recipient_did = $2 AND recipient_device_id = $3 \
+            AND terminal_seq = $4",
+    )
+    .bind(channel_id)
+    .bind(&charlie.device.did)
+    .bind(charlie.device.device_id)
+    .bind(rm_seq)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        closed_intervals, 1,
+        "Charlie must have a closed application_intervals row"
+    );
+
+    // Open fresh WS subscriptions for both active Bob and removed Charlie AFTER removal.
+    let (mut bob_ws, _) = open_subscribe_events_ws(&router, ws_addr, &bob).await;
+    let (mut charlie_ws, _) = open_subscribe_events_ws(&router, ws_addr, &charlie).await;
+
+    // 1. Emit a real entryless (`entry_seq IS NULL`) `conversationChangedEvent` by creating a new invite link.
+    let (st, link2_resp, _, _) =
+        create_invite_link(&pool, &router, &alice, channel_id, "open", None).await;
+    assert_eq!(st, StatusCode::OK, "link2={link2_resp}");
+
+    // 2. Emit a real entryless (`entry_seq IS NULL`) `leafRecoveryEvent` in `chat.events` + `chat.channel_events`.
+    let recovery_request_id = Uuid::new_v4();
+    let protocol_instance_id: Uuid = sqlx::query_scalar(
+        "SELECT protocol_instance_id FROM chat.protocol_instances WHERE singleton",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let lr_payload = format!(
+        r#"{{"$type":"blue.catbird.chat.defs#leafRecoveryEvent","recoveryRequestId":"{}","conversationId":"{}","status":"pending"}}"#,
+        recovery_request_id.hyphenated(),
+        channel_id.hyphenated(),
+    )
+    .into_bytes();
+    let lr_sha: [u8; 32] = Sha256::digest(&lr_payload).into();
+    let now = Utc::now();
+    let lr_pos: i64 = sqlx::query_scalar(
+        "INSERT INTO chat.events \
+            (event_id, event_kind, payload_bytes, payload_sha256, created_at, protocol_instance_id) \
+         VALUES ($1, 'leafRecovery', $2, $3, $4, $5) \
+         RETURNING event_position",
+    )
+    .bind(Uuid::new_v4())
+    .bind(&lr_payload)
+    .bind(lr_sha.as_slice())
+    .bind(now)
+    .bind(protocol_instance_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO chat.channel_events \
+            (conversation_id, event_position, generation, entry_seq, created_at) \
+         VALUES ($1, $2, 0, NULL, $3)",
+    )
+    .bind(channel_id)
+    .bind(lr_pos)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO chat.outbox \
+            (outbox_id, event_position, work_kind, status, attempt_count, next_attempt_at, created_at) \
+         VALUES ($1, $2, 'stream', 'pending', 0, $3, $3)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(lr_pos)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("SELECT pg_notify('chat_events', $1)")
+        .bind(lr_pos.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Active Bob MUST receive BOTH the entryless `conversationChangedEvent` AND `leafRecoveryEvent`!
+    let mut bob_saw_changed = false;
+    let mut bob_saw_recovery = false;
+    for _ in 0..2 {
+        let env = next_envelope(&mut bob_ws, 5)
+            .await
+            .expect("active Bob must receive both post-removal entryless channel events");
+        match env.payload {
+            catbird_server::blue_catbird::chat::ProtocolEventPayload::ConversationChangedEvent(
+                ev,
+            ) => {
+                assert_eq!(
+                    ev.conversation_id.as_ref(),
+                    channel_id.hyphenated().to_string()
+                );
+                bob_saw_changed = true;
+            }
+            catbird_server::blue_catbird::chat::ProtocolEventPayload::LeafRecoveryEvent(ev) => {
+                assert_eq!(
+                    ev.conversation_id.as_ref(),
+                    channel_id.hyphenated().to_string()
+                );
+                assert_eq!(
+                    ev.recovery_request_id.as_ref(),
+                    recovery_request_id.hyphenated().to_string()
+                );
+                bob_saw_recovery = true;
+            }
+            other => panic!("unexpected event for Bob: {other:?}"),
+        }
+    }
+    assert!(
+        bob_saw_changed,
+        "active Bob must see entryless conversationChangedEvent"
+    );
+    assert!(
+        bob_saw_recovery,
+        "active Bob must see entryless leafRecoveryEvent"
+    );
+
+    // Removed Charlie MUST receive ZERO post-removal entryless events!
+    let leaked = next_envelope(&mut charlie_ws, 1).await;
+    assert!(
+        leaked.is_none(),
+        "removed Charlie must NOT receive post-removal entryless channel events, got {leaked:?}"
+    );
+
+    let _ = bob_ws.close(None).await;
+    let _ = charlie_ws.close(None).await;
+    ws_server.abort();
 }

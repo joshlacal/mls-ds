@@ -21,7 +21,7 @@ use crate::{
         repository::{
             subscription::{
                 ensure_initial_receipt, flush_channel_device_cursors, materialize_channel_envelope,
-                materialize_envelope, replay_high_water, visible_events,
+                materialize_envelope_with_durable_predecessor, replay_high_water, visible_events,
                 CHANNEL_CURSOR_FLUSH_BATCH_THRESHOLD, CHANNEL_CURSOR_FLUSH_INTERVAL,
             },
             ticket::{
@@ -318,11 +318,14 @@ async fn stream_inner(
         return;
     };
     let mut scan_position = ticket.event_position;
-    let mut previous_cursor = initial_cursor;
-    // Track the durable `chat.event_cursor_receipts` chain hash separately from
-    // the wire `previous_cursor`: channel events advance `previous_cursor` in
-    // memory without inserting receipt rows, while non-channel (`direct`/`group`)
-    // receipts continue chaining cleanly on `last_receipt_cursor_hash`.
+    let mut previous_cursor = initial_cursor.clone();
+    // Track the durable `chat.event_cursor_receipts` predecessor cursor & hash
+    // separately from the wire `previous_cursor`: channel events advance
+    // `previous_cursor` deterministically in memory without inserting receipt
+    // rows, while non-channel (`direct`/`group`) receipts chain and seal over
+    // `last_receipt_cursor` / `last_receipt_cursor_hash` so same-session
+    // reconnects replay cleanly even if an intervening channel event vanishes.
+    let mut last_receipt_cursor = initial_cursor;
     let mut last_receipt_cursor_hash = ticket.event_cursor_hash;
 
     // Replay to the transaction-frozen high-water first. New commits can race
@@ -335,6 +338,7 @@ async fn stream_inner(
         sealer,
         &mut scan_position,
         &mut previous_cursor,
+        &mut last_receipt_cursor,
         &mut last_receipt_cursor_hash,
         pending_channel_cursors,
         pending_channel_event_count,
@@ -395,6 +399,7 @@ async fn stream_inner(
             sealer,
             &mut scan_position,
             &mut previous_cursor,
+            &mut last_receipt_cursor,
             &mut last_receipt_cursor_hash,
             pending_channel_cursors,
             pending_channel_event_count,
@@ -608,6 +613,7 @@ async fn send_through(
     sealer: &crate::chat_protocol::CursorSealer,
     scan_position: &mut i64,
     previous_cursor: &mut String,
+    last_receipt_cursor: &mut String,
     last_receipt_cursor_hash: &mut [u8; 32],
     pending_channel_cursors: &mut HashMap<uuid::Uuid, (i64, Option<i64>)>,
     pending_channel_event_count: &mut usize,
@@ -663,11 +669,12 @@ async fn send_through(
                 }
                 frames.push(frame);
             } else {
-                let (message, cursor, cursor_hash) = materialize_envelope(
+                let (message, cursor, cursor_hash) = materialize_envelope_with_durable_predecessor(
                     &mut transaction,
                     ticket,
                     event,
                     previous_cursor,
+                    last_receipt_cursor,
                     *last_receipt_cursor_hash,
                     sealer,
                 )
@@ -679,7 +686,8 @@ async fn send_through(
                 let frame = encode_subscription_frame(&message).map_err(|()| {
                     StreamCloseError::CloseFrame(close_code::ERROR, "EncodingError")
                 })?;
-                *previous_cursor = cursor;
+                *previous_cursor = cursor.clone();
+                *last_receipt_cursor = cursor;
                 *last_receipt_cursor_hash = cursor_hash;
                 frames.push(frame);
             }
