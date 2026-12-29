@@ -62,6 +62,7 @@ pub(crate) enum DeviceApprovalFacadeError {
     Database(#[from] sqlx::Error),
 }
 
+#[allow(dead_code)]
 pub(crate) enum DeviceApprovalTransactionOutcome {
     First {
         // Retained for test/feature-gated surfaces (tests, test-support, or sim).
