@@ -37,14 +37,12 @@ use catbird_mls::{
         direct_request::{self as protocol, DirectRequestKind},
         project_signed_body, SignedMutationKind, SigningTranscript,
     },
-    metadata::GroupMetadataV1,
-    orchestrator::{
-        direct_request_bootstrap::{
-            metadata_coordinate, DirectRequestBootstrapInput, DirectRequestIntroductionResult,
-            DirectRequestWelcomeInput,
-        },
-        MLSMessagePayload,
+    direct_request_bootstrap::{
+        metadata_coordinate, DirectRequestBootstrapInput, DirectRequestIntroductionResult,
+        DirectRequestWelcomeInput,
     },
+    metadata::GroupMetadataV1,
+    MLSMessagePayload,
 };
 use encrypted_requests::{
     canonical_future, canonical_now, connect_guarded_request_database, request_database_snapshot,
@@ -56,41 +54,6 @@ use mls_e2e_tests::mls_engine::MlsEngine;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-
-#[derive(Default)]
-struct MemoryEpochStore(tokio::sync::Mutex<std::collections::HashMap<(String, u64), Vec<u8>>>);
-
-#[async_trait::async_trait]
-impl catbird_mls::EpochSecretStorage for MemoryEpochStore {
-    async fn store_epoch_secret(
-        &self,
-        conversation_id: String,
-        epoch: u64,
-        secret_data: Vec<u8>,
-    ) -> bool {
-        self.0
-            .lock()
-            .await
-            .insert((conversation_id, epoch), secret_data);
-        true
-    }
-    async fn get_epoch_secret(&self, conversation_id: String, epoch: u64) -> Option<Vec<u8>> {
-        self.0.lock().await.get(&(conversation_id, epoch)).cloned()
-    }
-    async fn delete_epoch_secret(&self, conversation_id: String, epoch: u64) -> bool {
-        self.0
-            .lock()
-            .await
-            .remove(&(conversation_id, epoch))
-            .is_some()
-    }
-    async fn delete_epochs_before(&self, conversation_id: String, cutoff_epoch: u64) -> u32 {
-        let mut store = self.0.lock().await;
-        let before = store.len();
-        store.retain(|(cid, ep), _| cid != &conversation_id || *ep >= cutoff_epoch);
-        (before - store.len()) as u32
-    }
-}
 
 fn decode_bytes(value: &Value) -> anyhow::Result<Vec<u8>> {
     Ok(STANDARD.decode(
@@ -826,10 +789,6 @@ async fn ipados_ios_second_device_device_added_after_acceptance() -> anyhow::Res
     assert_ne!(late_device.service.device_id, f.bob.device_id);
     assert_ne!(late_device.service.device_id, sibling.service.device_id);
     assert_eq!(late_device.service.did, f.bob.did);
-    late_device
-        .engine
-        .context()
-        .set_epoch_secret_storage(Box::new(MemoryEpochStore::default()))?;
 
     // 6. Active member (Bob-iPhone) adds the late device to the active group
     //    With F26 fixed on mainline core, metadata reseal on request-born groups succeeds
