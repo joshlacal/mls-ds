@@ -47,9 +47,10 @@ mod membership;
 pub(crate) use membership::{
     active_device_key, recovery_window_for_home, stage_remote_group_participants,
     stage_verified_remote_device, try_relay_group_state_page, try_relay_home_group_operation,
-    try_relay_index_only_welcome, try_relay_labyrinth_directory,
-    try_relay_labyrinth_member_devices, try_relay_recovery_entries,
+    try_relay_index_only_welcome, try_relay_recovery_entries,
 };
+#[cfg(feature = "compat-servers")]
+pub(crate) use membership::{try_relay_labyrinth_directory, try_relay_labyrinth_member_devices};
 
 #[path = "remote_group_index.rs"]
 mod remote_group_index;

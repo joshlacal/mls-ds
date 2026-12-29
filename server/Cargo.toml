@@ -123,12 +123,17 @@ required-features = ["test-support"]
 [[bin]]
 name = "encrypted_request_server_fixture"
 path = "../e2e-tests/support/encrypted_request_server_fixture.rs"
-required-features = ["test-support"]
+required-features = ["test-support", "compat-servers"]
 
 [[bin]]
 name = "clean_slate_federation_fixture"
 path = "../e2e-tests/support/clean_slate_federation_fixture.rs"
-required-features = ["test-support"]
+required-features = ["test-support", "compat-servers"]
+
+[[bin]]
+name = "provision_recovery_journal"
+path = "src/bin/provision_recovery_journal.rs"
+required-features = ["compat-servers"]
 
 [[example]]
 name = "seal_mls_chat_crypto_wire_v09"
@@ -211,17 +216,22 @@ path = "tests/chat_protocol_generated_transition_migration.rs"
 [[test]]
 name = "labyrinth_directory"
 path = "tests/labyrinth_directory.rs"
-required-features = ["test-support"]
+required-features = ["test-support", "compat-servers"]
 
 [[test]]
 name = "labyrinth_retention"
 path = "tests/labyrinth_retention.rs"
-required-features = ["test-support"]
+required-features = ["test-support", "compat-servers"]
 
 [[test]]
 name = "labyrinth_recovery_shares"
 path = "tests/labyrinth_recovery_shares.rs"
-required-features = ["test-support"]
+required-features = ["test-support", "compat-servers"]
+
+[[test]]
+name = "labyrinth_account_deletion"
+path = "tests/labyrinth_account_deletion.rs"
+required-features = ["test-support", "compat-servers"]
 
 [[test]]
 name = "entry_payload_pruning_and_contiguity"
@@ -241,7 +251,7 @@ required-features = ["test-support"]
 [[test]]
 name = "space_host_and_revocation"
 path = "tests/space_host_and_revocation.rs"
-required-features = ["test-support"]
+required-features = ["test-support", "compat-servers"]
 
 [[test]]
 name = "push_gateway_and_ssrf"
@@ -251,7 +261,7 @@ required-features = ["test-support"]
 [[test]]
 name = "federation_group_and_space_relay"
 path = "tests/federation_group_and_space_relay.rs"
-required-features = ["test-support"]
+required-features = ["test-support", "compat-servers"]
 
 [[test]]
 name = "chat_protocol_invite_links"
@@ -266,12 +276,12 @@ required-features = ["test-support"]
 [[test]]
 name = "deterministic_server_clock_test"
 path = "tests/deterministic_server_clock_test.rs"
-required-features = ["sim"]
+required-features = ["sim", "compat-servers"]
 
 [[test]]
 name = "w2d_multidevice_pruning_and_spaces_nov12"
 path = "tests/w2d_multidevice_pruning_and_spaces_nov12.rs"
-required-features = ["test-support"]
+required-features = ["test-support", "compat-servers"]
 
 [[test]]
 name = "workstream_c_resilience"
@@ -279,9 +289,10 @@ path = "tests/workstream_c_resilience.rs"
 required-features = ["test-support"]
 
 [features]
-default = ["namespace-bluecatbird", "server-bin"]
+default = ["namespace-bluecatbird", "server-bin", "compat-servers"]
 namespace-bluecatbird = []
 server-bin = []
+compat-servers = []
 chat-protocol-production-proof = []
 subscription-production-proof = []
 test-support = []
