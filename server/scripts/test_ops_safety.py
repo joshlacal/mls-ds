@@ -597,10 +597,21 @@ class SiblingBuildInputTests(unittest.TestCase):
     def test_sibling_repin_workflow_is_read_only(self):
         repin_wf = (REPO / ".github" / "workflows" / "sibling-repin.yml").read_text(encoding="utf-8")
         self.assertIn("contents: read", repin_wf)
+        self.assertIn("packages: read", repin_wf)
         self.assertNotIn("contents: write", repin_wf)
+        self.assertNotIn("packages: write", repin_wf)
         self.assertNotIn("pull-requests: write", repin_wf)
         self.assertNotIn("push --force", repin_wf)
         self.assertNotIn("gh pr create", repin_wf)
+        self.assertNotIn("type=gha", repin_wf)
+        self.assertNotIn("cache-to:", repin_wf)
+        self.assertIn(
+            "save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}",
+            repin_wf,
+        )
+        heads_wf = (REPO / ".github" / "workflows" / "sibling-heads.yml").read_text(encoding="utf-8")
+        self.assertIn("save-if: false", heads_wf)
+        self.assertNotIn("type=gha", heads_wf)
 
     def test_sibling_helpers_refuse_existing_targets_and_symlinks_without_modifying_them(self):
         checkout_helper = REPO / ".github" / "scripts" / "checkout-siblings.sh"

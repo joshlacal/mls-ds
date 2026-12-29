@@ -82,7 +82,7 @@ jobs:
             server
             e2e-tests
           shared-key: sibling-heads
-          save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
+          save-if: false
 
       - name: Decide whether the lock files are enforced
         # Both lock files are resolved against the pinned siblings. When a
