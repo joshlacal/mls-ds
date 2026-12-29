@@ -57,7 +57,7 @@ async fn publish(
         .as_ref()
         .and_then(|v| crate::chat_protocol::channel_auth::extract_delegation_token(Some(v)));
     if let Some(conversation_id) = conversation_id {
-        context::authorize_channel_send_if_channel(
+        let _ = context::authorize_channel_send_if_channel(
             pool,
             runtime,
             ENDPOINT,

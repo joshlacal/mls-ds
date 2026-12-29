@@ -558,7 +558,7 @@ pub(in crate::chat_protocol::state_machine) enum TransitionBodyBinding {
     },
     InviteLinkRedemption {
         next: PublicGroupSnapshotCoordinate,
-        invite_link_id: [u8; 16],
+        invite_link_id: Option<[u8; 16]>,
         recovery_request_id: [u8; 16],
         key_package_ref: [u8; 32],
         recovery: AcceptanceRecoveryBinding,
@@ -568,7 +568,7 @@ pub(in crate::chat_protocol::state_machine) enum TransitionBodyBinding {
         next: PublicGroupSnapshotCoordinate,
         join_request_id: [u8; 16],
         join_request_digest: [u8; 32],
-        invite_link_id: [u8; 16],
+        invite_link_id: Option<[u8; 16]>,
         requester: DeviceIdentity,
         requester_key_id: [u8; 32],
         requester_auth_generation: u64,
@@ -584,6 +584,10 @@ pub(in crate::chat_protocol::state_machine) enum TransitionBodyBinding {
         commit_sha256: [u8; 32],
         metadata: MetadataSnapshotBinding,
         era_roll: bool,
+    },
+    SetWorkspaceBinding {
+        prior: PublicGroupSnapshotCoordinate,
+        next: PublicGroupSnapshotCoordinate,
     },
 }
 

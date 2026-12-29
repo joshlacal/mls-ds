@@ -524,6 +524,20 @@ async fn execute_first_creation<T: PublicTransport>(
     };
     let response = creation_response(&plan, &response_entry)?;
     let accepted = products.durable_json().to_vec();
+    let initial_workspace_binding = match mutation.projection() {
+        VerifiedMutationProjection::Creation(value) => match value.workspace_binding() {
+            Some(obj) => {
+                if kind != "channel" {
+                    return Err(CreationFacadeError::InvalidCanonicalMaterial);
+                }
+                let parsed = super::workspace_binding::parse_workspace_binding_object(&obj)
+                    .map_err(|_| CreationFacadeError::InvalidCanonicalMaterial)?;
+                Some(parsed)
+            }
+            None => None,
+        },
+        _ => return Err(CreationFacadeError::InvalidCanonicalMaterial),
+    };
     let genesis = match mutation.projection() {
         VerifiedMutationProjection::Creation(value) => {
             match value.genesis_group_info().get("bytes") {
@@ -559,6 +573,18 @@ async fn execute_first_creation<T: PublicTransport>(
             conversation_id,
             1,
             &receipt_bytes,
+        )
+        .await?;
+    }
+    if let Some(binding) = &initial_workspace_binding {
+        super::workspace_binding::insert_initial_channel_workspace_binding(
+            transaction,
+            conversation_id,
+            binding,
+            transition_id,
+            authority.subject().as_str(),
+            Uuid::from_bytes(*authority.device_id().as_bytes()),
+            scope.trusted_instant(),
         )
         .await?;
     }

@@ -99,6 +99,28 @@ async fn handle_inner(
         .ok()
         .map(creation_admission_operation);
 
+    // Pre-tx OD-1C workspace-binding validation & unauthenticated `publicRead: false`
+    // probe (invariant `O3`: zero network I/O inside PostgreSQL write transactions).
+    if !completed_preflight {
+        let initial_adm = admission.as_ref().expect("initial admission");
+        let parsed_binding = initial_adm
+            .workspace_binding()
+            .map_err(|_| ChatFailure::protocol(endpoint, ChatProtocolErrorCode::InvalidRequest))?;
+        if let Some(binding) = parsed_binding {
+            if initial_adm.creation_conversation_kind().ok() != Some("channel") {
+                return Err(ChatFailure::protocol(
+                    endpoint,
+                    ChatProtocolErrorCode::InvalidRequest,
+                ));
+            }
+            runtime
+                .channel_authorizer()
+                .verify_workspace_binding(&binding)
+                .await
+                .map_err(|err| ChatFailure::channel_auth(endpoint, err))?;
+        }
+    }
+
     for attempt in 0..2 {
         let current_admission = if attempt == 0 {
             admission

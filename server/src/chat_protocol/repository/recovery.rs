@@ -2330,8 +2330,10 @@ fn leaf_recovery_response_from_rows(
     } = request.recovery_kind
     {
         response["recovery"]["boundGeneration"] = serde_json::json!(request.generation);
-        response["recovery"]["inviteLinkId"] =
-            serde_json::json!(invite_link_id.hyphenated().to_string());
+        if let Some(invite_link_id) = invite_link_id {
+            response["recovery"]["inviteLinkId"] =
+                serde_json::json!(invite_link_id.hyphenated().to_string());
+        }
         if let Some(join_request_id) = join_request_id {
             response["recovery"]["joinRequestId"] =
                 serde_json::json!(join_request_id.hyphenated().to_string());
@@ -7716,7 +7718,7 @@ fn new_request_from_row(
         ("replace", Some(replaced_leaf_period_id), None) => LeafRecoveryKind::Replace {
             replaced_leaf_period_id,
         },
-        ("joinAdd", None, Some(invite_link_id)) => LeafRecoveryKind::JoinAdd {
+        ("joinAdd", None, invite_link_id) => LeafRecoveryKind::JoinAdd {
             invite_link_id,
             join_request_id: row.join_request_id,
         },

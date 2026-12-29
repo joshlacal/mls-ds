@@ -160,6 +160,14 @@ impl ChatFailure {
                 endpoint,
                 NonZeroU64::new(retry_after_secs.max(1)).unwrap_or(NonZeroU64::MIN),
             ),
+            ChannelAuthError::PublicReadSpaceForbidden => {
+                let code = if endpoint.declares(ChatProtocolErrorCode::PublicReadSpaceForbidden) {
+                    ChatProtocolErrorCode::PublicReadSpaceForbidden
+                } else {
+                    ChatProtocolErrorCode::InvalidRequest
+                };
+                Self::protocol(endpoint, code)
+            }
             other => {
                 let code = other
                     .protocol_error_code()

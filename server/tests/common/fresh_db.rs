@@ -152,6 +152,8 @@ pub const DISPOSABLE_PREFIXES: &[&str] = &[
     "chat_channel_p2t_",
     // `tests/chat_protocol_channel_archive_token.rs`
     "chat_channel_w3_",
+    // `tests/chat_protocol_channel_od1c.rs`
+    "chat_channel_w4_",
     // `src/federation/group_membership.rs` (`reenrollment_tests`)
     "chat_remote_reenroll_",
     "chat_remote_export_",

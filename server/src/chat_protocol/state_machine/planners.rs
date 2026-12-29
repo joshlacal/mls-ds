@@ -645,11 +645,14 @@ pub(in crate::chat_protocol::state_machine) fn initial_participant_role(
             {
                 Some(ParticipantRole::Member)
             }
-            Some(TransitionBodyBinding::InviteLinkCreated { .. })
-                if matches!(
-                    conversation_kind,
-                    ConversationKind::Group | ConversationKind::Channel
-                ) =>
+            Some(
+                TransitionBodyBinding::InviteLinkCreated { .. }
+                | TransitionBodyBinding::InviteLinkRedemption { .. }
+                | TransitionBodyBinding::JoinRequestApproved { .. },
+            ) if matches!(
+                conversation_kind,
+                ConversationKind::Group | ConversationKind::Channel
+            ) =>
             {
                 Some(ParticipantRole::Member)
             }
@@ -772,6 +775,14 @@ pub(in crate::chat_protocol::state_machine) fn invitation_matches_participant(
                     conversation_kind,
                     ConversationKind::Group | ConversationKind::Channel
                 )
+        }
+        Some(TransitionBodyBinding::InviteLinkRedemption { .. }) => {
+            authority.kind == SignedMutationKind::InviteLinkRedemption
+                && conversation_kind == ConversationKind::Channel
+        }
+        Some(TransitionBodyBinding::JoinRequestApproved { .. }) => {
+            authority.kind == SignedMutationKind::JoinRequestApprove
+                && conversation_kind == ConversationKind::Channel
         }
         _ => false,
     }
@@ -974,6 +985,10 @@ pub(in crate::chat_protocol::state_machine) fn current_state_producer_matches(
         | (
             SignedMutationKind::LeaveCommitFulfillment,
             Some(TransitionBodyBinding::LeaveCommitFulfillment { next, .. }),
+        )
+        | (
+            SignedMutationKind::SetWorkspaceBinding,
+            Some(TransitionBodyBinding::SetWorkspaceBinding { next, .. }),
         )
         | (
             SignedMutationKind::InviteLinkCreate,

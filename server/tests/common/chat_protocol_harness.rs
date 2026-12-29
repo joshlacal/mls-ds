@@ -68,6 +68,9 @@ pub mod invite_link;
 #[allow(dead_code)]
 #[path = "../../../server/src/chat_protocol/request_push.rs"]
 pub mod request_push;
+pub mod channel_auth {
+    pub use catbird_server::chat_protocol::channel_auth::*;
+}
 pub mod error {
     pub use catbird_server::chat_protocol::error::*;
 }
@@ -219,6 +222,8 @@ pub mod repository {
     pub mod welcome;
     #[path = "../../../server/src/chat_protocol/repository/welcome_terminal.rs"]
     pub mod welcome_terminal;
+    #[path = "../../../server/src/chat_protocol/repository/workspace_binding.rs"]
+    pub mod workspace_binding;
     pub mod federation {
         use catbird_server::blue_catbird::chat::ConversationCoordinates;
         use catbird_server::blue_catbird::mls_ds::submit_commit::Input as SubmitCommit;

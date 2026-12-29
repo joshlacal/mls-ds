@@ -25,6 +25,7 @@ pub(crate) fn allowed_while_pending(kind: SignedMutationKind) -> bool {
         | LeafRecoveryCancellation
         | LeafRecoveryFulfillment
         | BatchMembershipFulfillment
+        | SetWorkspaceBinding
         | LeaveRequest
         | ZeroLeafLeave
         | LeaveCancellation

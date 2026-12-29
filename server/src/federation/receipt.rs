@@ -892,6 +892,8 @@ pub(crate) fn control_receipt_coordinate<'a>(
         | K::Creation
         | K::ParticipantAcceptance
         | K::LeafRecoveryFulfillment
+        | K::BatchMembershipFulfillment
+        | K::SetWorkspaceBinding
         | K::ZeroLeafLeave
         | K::LeaveCommitFulfillment
         | K::InviteLinkCreate

@@ -1382,7 +1382,7 @@ async fn message_and_invite_writers_read_the_tail_after_the_device_lock_wait() {
                 JoinRequestEventKind::Requested,
                 fixture.conversation_id,
                 "did:web:sequencer.example",
-                Uuid::new_v4(),
+                Some(Uuid::new_v4()),
                 Uuid::new_v4(),
                 &fixture.actor_did,
                 vec![actor.clone(), missing, actor],

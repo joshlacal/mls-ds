@@ -6411,6 +6411,7 @@ pub(crate) fn retained_metadata_head_from_current_evidence<'a>(
         SignedMutationKind::ResetActivation => "resetActivation",
         SignedMutationKind::LeafRecoveryFulfillment => "leafRecovery",
         SignedMutationKind::BatchMembershipFulfillment => "batchMembershipFulfillment",
+        SignedMutationKind::SetWorkspaceBinding => "setWorkspaceBinding",
         SignedMutationKind::ConversationClose => "closeConversation",
         SignedMutationKind::ZeroLeafLeave => "leavePolicy",
         SignedMutationKind::LeaveCommitFulfillment => "leaveCommit",
@@ -6540,7 +6541,8 @@ pub(crate) fn select_retained_metadata_producer(
         | "inviteLinkCreate"
         | "inviteLinkRevoke"
         | "inviteLinkRedeem"
-        | "joinRequestApprove" => {
+        | "joinRequestApprove"
+        | "setWorkspaceBinding" => {
             if candidate.transition_id == head.current_transition_id
                 || candidate.seq >= head.current_seq
             {

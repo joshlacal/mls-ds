@@ -87,6 +87,10 @@ pub(crate) struct RelayInviteLinkMutationRequest {
     /// and the device's signature on `signed_request_bytes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) actor_signing_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) delegation_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) approval_required: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,7 +117,8 @@ pub(crate) struct DeliverJoinRequestEventRequest {
     pub(crate) kind: String,
     pub(crate) conversation_id: Uuid,
     pub(crate) sequencer_did: String,
-    pub(crate) invite_link_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) invite_link_id: Option<Uuid>,
     pub(crate) join_request_id: Uuid,
     pub(crate) requester_did: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -761,6 +766,8 @@ async fn handle_relay_invite_link_mutation(
         encrypted_preview,
         req.key_package.as_ref(),
         Some(&caller_ds),
+        req.delegation_token,
+        req.approval_required.unwrap_or(false),
     )
     .await
 }
@@ -1035,7 +1042,7 @@ async fn apply_remote_join_request_event(
             "requested event requires admin recipient",
         ));
     }
-    let existing: Option<(Uuid, String)> = sqlx::query_as(
+    let existing: Option<(Option<Uuid>, String)> = sqlx::query_as(
         "SELECT invite_link_id, status FROM chat.remote_join_requests \
          WHERE join_request_id = $1 AND conversation_id = $2 \
            AND requester_did = $3 AND sequencer_did = $4 FOR UPDATE",

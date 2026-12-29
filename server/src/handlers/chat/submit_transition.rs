@@ -155,7 +155,7 @@ async fn execute_admitted_inner(
     let conversation_id = admission.conversation_id().ok();
     if !completed_preflight {
         if let Some(cid) = conversation_id {
-            context::authorize_channel_send_if_channel(
+            let _ = context::authorize_channel_send_if_channel(
                 pool,
                 runtime,
                 ENDPOINT,
@@ -165,6 +165,29 @@ async fn execute_admitted_inner(
                 delegation_token,
             )
             .await?;
+        }
+        if admission.mutation_kind() == SignedMutationKind::SetWorkspaceBinding {
+            let binding = admission
+                .workspace_binding()
+                .map_err(|_| {
+                    SubmitExecError::Failure(ChatFailure::protocol(
+                        ENDPOINT,
+                        ChatProtocolErrorCode::InvalidRequest,
+                    ))
+                })?
+                .ok_or_else(|| {
+                    SubmitExecError::Failure(ChatFailure::protocol(
+                        ENDPOINT,
+                        ChatProtocolErrorCode::InvalidRequest,
+                    ))
+                })?;
+            runtime
+                .channel_authorizer()
+                .verify_workspace_binding(&binding)
+                .await
+                .map_err(|err| {
+                    SubmitExecError::Failure(ChatFailure::channel_auth(ENDPOINT, err))
+                })?;
         }
     }
     let prefetched = match (completed_preflight, conversation_id, admission.mutation_kind()) {
@@ -343,6 +366,27 @@ async fn execute_admitted_inner(
                 local_push,
             )
         }
+        SignedMutationKind::SetWorkspaceBinding => {
+            let outcome = crate::chat_protocol::repository::workspace_binding::execute_prepared_set_workspace_binding(
+                &mut transaction,
+                prepared,
+                runtime.i13_receipt_signer(),
+            )
+            .await
+            .map_err(|error| SubmitExecError::Failure(submit_failure(mutation_kind, error)))?;
+            let bytes = outcome.response_bytes().to_vec();
+            enqueue_c33_control(&mut transaction, c33_control_home.as_deref(), &bytes).await?;
+            let (fanout, local_push) =
+                prepare_post_commit_work(&mut transaction, runtime, &bytes).await?;
+            let resp = context::canonical_json_response(ENDPOINT, outcome.status(), bytes)
+                .inspect_err(|error| {
+                    tracing::error!(
+                        ?error,
+                        "submitTransition setWorkspaceBinding response construction failed"
+                    );
+                })?;
+            (resp, None, fanout, local_push)
+        }
         SignedMutationKind::CommitTransition
         | SignedMutationKind::PolicyTransition
         | SignedMutationKind::MetadataTransition
@@ -514,6 +558,7 @@ async fn try_relay_remote_group_submit_transition(
         SignedMutationKind::CommitTransition
             | SignedMutationKind::PolicyTransition
             | SignedMutationKind::MetadataTransition
+            | SignedMutationKind::SetWorkspaceBinding
             | SignedMutationKind::LeaveCommitFulfillment
     ) {
         return Ok(None);
@@ -693,6 +738,9 @@ fn map_state_machine_error(
         }
         S::WorkExpired => ChatFailure::protocol(ENDPOINT, C::LeafRecoveryExpired),
         S::InvalidMetadataAuthority => ChatFailure::protocol(ENDPOINT, C::InvalidMetadataSnapshot),
+        S::InvalidTransition if mutation_kind == SignedMutationKind::SetWorkspaceBinding => {
+            ChatFailure::protocol(ENDPOINT, C::InvalidRequest)
+        }
         S::InvalidTransition | S::InvalidCommitEffects | S::InvalidPublicState
             if mutation_kind == SignedMutationKind::MetadataTransition =>
         {

@@ -525,6 +525,7 @@ fn every_signing_domain_now_has_a_server_vector() {
         "leafRecoveryCancellationBody",
         "leafRecoveryFulfillmentBody",
         "batchMembershipFulfillmentBody",
+        "setWorkspaceBindingBody",
         "conversationCloseBody",
         "leaveRequestBody",
         "zeroLeafLeaveBody",
@@ -553,10 +554,10 @@ fn every_signing_domain_now_has_a_server_vector() {
         .collect();
     let unpinned = unpinned_body_names();
     // Fifteen control domains before invite links, plus the four invite-link
-    // control domains and Phase 2 `batchMembershipFulfillmentBody`. The two
-    // join-request kinds with no control entry are the remaining two of the six
-    // the invite-link fixture pins.
-    assert_eq!(control.len(), 20);
+    // control domains, Phase 2 `batchMembershipFulfillmentBody`, and Phase 4
+    // `setWorkspaceBindingBody`. The two join-request kinds with no control
+    // entry are the remaining two of the six the invite-link fixture pins.
+    assert_eq!(control.len(), 21);
     assert_eq!(unpinned.len(), 11);
     let invite_link = invite_link_vectors::invite_link_fixture_body_names();
     assert_eq!(invite_link.len(), 6);
@@ -612,6 +613,11 @@ fn every_signing_domain_now_has_a_server_vector() {
         b"CATBIRD-CHAT-BATCH-MEMBERSHIP-FULFILL\0"
     );
     fixture_kinds.insert("batchMembershipFulfillmentBody".to_owned());
+    assert_eq!(
+        SignedMutationKind::SetWorkspaceBinding.domain(),
+        b"CATBIRD-CHAT-SET-WORKSPACE-BINDING\0"
+    );
+    fixture_kinds.insert("setWorkspaceBindingBody".to_owned());
     assert_eq!(
         fixture_kinds,
         expected.iter().map(|name| (*name).to_owned()).collect(),

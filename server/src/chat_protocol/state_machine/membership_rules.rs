@@ -606,6 +606,7 @@ pub(in crate::chat_protocol::state_machine) fn transition_consumes_recovery_coor
         | Some(TransitionBodyBinding::ResetActivation { prior, .. })
         | Some(TransitionBodyBinding::LeafRecoveryFulfillment { prior, .. })
         | Some(TransitionBodyBinding::BatchMembershipFulfillment { prior, .. })
+        | Some(TransitionBodyBinding::SetWorkspaceBinding { prior, .. })
         | Some(TransitionBodyBinding::ConversationClose { prior, .. })
         | Some(TransitionBodyBinding::ZeroLeafLeave { prior, .. })
         | Some(TransitionBodyBinding::LeaveCommitFulfillment { prior, .. })
@@ -1023,7 +1024,7 @@ pub(in crate::chat_protocol::state_machine) fn join_add_origin_matches_recovery(
                 && recovery.kind == LeafRecoveryKind::JoinAdd
                 && recovery.bound_coordinate == request.bound_coordinate
                 && recovery.bound_generation == Some(request.bound_coordinate.generation())
-                && recovery.invite_link_id == Some(*invite_link_id)
+                && recovery.invite_link_id == *invite_link_id
                 && recovery.join_request_id.is_none()
                 && recovery.requester_key_id == authority.key_id
                 && recovery.requester_auth_generation == authority.auth_generation
@@ -1066,7 +1067,7 @@ pub(in crate::chat_protocol::state_machine) fn join_add_origin_matches_recovery(
                 && recovery.kind == LeafRecoveryKind::JoinAdd
                 && recovery.bound_coordinate == request.bound_coordinate
                 && recovery.bound_generation == Some(request.bound_coordinate.generation())
-                && recovery.invite_link_id == Some(*invite_link_id)
+                && recovery.invite_link_id == *invite_link_id
                 && recovery.join_request_id == Some(*join_request_id)
                 && recovery.requester_key_id == *requester_key_id
                 && recovery.requester_auth_generation == *requester_auth_generation

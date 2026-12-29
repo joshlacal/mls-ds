@@ -1099,6 +1099,11 @@ signed_mutation_kinds!(
         "CATBIRD-CHAT-BATCH-MEMBERSHIP-FULFILL\0"
     ),
     (
+        SetWorkspaceBinding,
+        "setWorkspaceBindingBody",
+        "CATBIRD-CHAT-SET-WORKSPACE-BINDING\0"
+    ),
+    (
         ConversationClose,
         "conversationCloseBody",
         "CATBIRD-CHAT-CLOSE\0"
@@ -1377,6 +1382,19 @@ impl CanonicalSignedMutation {
         }
     }
 
+    pub(crate) fn workspace_binding_object(&self) -> Option<ClosedObjectRef<'_>> {
+        if !matches!(
+            self.kind,
+            SignedMutationKind::Creation | SignedMutationKind::SetWorkspaceBinding
+        ) {
+            return None;
+        }
+        match self.body.get("workspaceBinding") {
+            Some(DagValue::Map(value)) => Some(ClosedObjectRef(value)),
+            _ => None,
+        }
+    }
+
     pub fn recovery_request_id(&self) -> Result<&CanonicalUuidV4, AuthPrimitiveError> {
         if !matches!(
             self.kind,
@@ -1566,6 +1584,11 @@ fn generated_transition_body_name(type_id: &str) -> Result<&'static str, AuthPri
             "signedTransition",
             "signedBatchMembershipFulfillment",
             "batchMembershipFulfillmentBody",
+        ),
+        Some("signedSetWorkspaceBinding") => (
+            "signedTransition",
+            "signedSetWorkspaceBinding",
+            "setWorkspaceBindingBody",
         ),
         Some("signedMetadataTransition") => (
             "signedTransition",
@@ -2264,6 +2287,7 @@ projection_types!(
         BatchMembershipFulfillment,
         BatchMembershipFulfillmentProjection
     ),
+    (SetWorkspaceBinding, SetWorkspaceBindingProjection),
     (ConversationClose, ConversationCloseProjection),
     (LeaveRequest, LeaveRequestProjection),
     (ZeroLeafLeave, ZeroLeafLeaveProjection),
@@ -2358,6 +2382,9 @@ fn projection_for(value: &VerifiedSignedMutation) -> VerifiedMutationProjection<
                 BatchMembershipFulfillmentProjection(value),
             )
         }
+        SignedMutationKind::SetWorkspaceBinding => {
+            VerifiedMutationProjection::SetWorkspaceBinding(SetWorkspaceBindingProjection(value))
+        }
         SignedMutationKind::ConversationClose => {
             VerifiedMutationProjection::ConversationClose(ConversationCloseProjection(value))
         }
@@ -2431,6 +2458,7 @@ projection_body!(
     LeafRecoveryCancellationProjection,
     LeafRecoveryFulfillmentProjection,
     BatchMembershipFulfillmentProjection,
+    SetWorkspaceBindingProjection,
     ConversationCloseProjection,
     LeaveRequestProjection,
     ZeroLeafLeaveProjection,
@@ -2510,6 +2538,7 @@ transition_projection!(ParticipantAcceptanceProjection, "transitionId");
 transition_projection!(MetadataTransitionProjection, "transitionId");
 transition_projection!(LeafRecoveryFulfillmentProjection, "transitionId");
 transition_projection!(BatchMembershipFulfillmentProjection, "transitionId");
+transition_projection!(SetWorkspaceBindingProjection, "transitionId");
 transition_projection!(ZeroLeafLeaveProjection, "transitionId");
 transition_projection!(LeaveCommitFulfillmentProjection, "transitionId");
 transition_projection!(InviteLinkCreateProjection, "transitionId");
@@ -2537,6 +2566,12 @@ impl<'a> CreationProjection<'a> {
     }
     pub fn metadata_snapshot(&self) -> ClosedObjectRef<'a> {
         body_object(&self.0.canonical.body, "metadataSnapshot")
+    }
+    pub fn workspace_binding(&self) -> Option<ClosedObjectRef<'a>> {
+        match self.0.canonical.body.get("workspaceBinding") {
+            Some(DagValue::Map(value)) => Some(ClosedObjectRef(value)),
+            _ => None,
+        }
     }
 }
 
@@ -2732,6 +2767,11 @@ impl<'a> BatchMembershipFulfillmentProjection<'a> {
             Some(DagValue::Bool(value)) => *value,
             _ => false,
         }
+    }
+}
+impl<'a> SetWorkspaceBindingProjection<'a> {
+    pub fn workspace_binding(&self) -> ClosedObjectRef<'a> {
+        body_object(&self.0.canonical.body, "workspaceBinding")
     }
 }
 impl<'a> ConversationCloseProjection<'a> {
@@ -3393,6 +3433,12 @@ control_entry_kinds!(
         BatchMembershipFulfillment,
         &[]
     ),
+    (
+        SetWorkspaceBinding,
+        "setWorkspaceBindingEntry",
+        SetWorkspaceBinding,
+        &[]
+    ),
     (LeaveRequest, "leaveRequestEntry", LeaveRequest, &[]),
     (ZeroLeafLeave, "zeroLeafLeaveEntry", ZeroLeafLeave, &[]),
     (
@@ -3470,6 +3516,7 @@ impl ControlEntryKind {
             | Self::Metadata
             | Self::LeafRecoveryFulfillment
             | Self::BatchMembershipFulfillment
+            | Self::SetWorkspaceBinding
             | Self::LeaveCommitFulfillment => "blue.catbird.chat.submitTransition",
         }
     }
@@ -3491,6 +3538,7 @@ pub(crate) enum CleanEntryKind {
     ResetActivation,
     LeafRecoveryFulfillment,
     BatchMembershipFulfillment,
+    SetWorkspaceBinding,
     LeaveRequest,
     ZeroLeafLeave,
     LeaveCancellation,
@@ -3506,7 +3554,7 @@ pub(crate) enum CleanEntryKind {
 }
 
 impl CleanEntryKind {
-    pub(crate) const ALL: [Self; 22] = [
+    pub(crate) const ALL: [Self; 23] = [
         Self::Application,
         Self::Commit,
         Self::Policy,
@@ -3518,6 +3566,7 @@ impl CleanEntryKind {
         Self::ResetActivation,
         Self::LeafRecoveryFulfillment,
         Self::BatchMembershipFulfillment,
+        Self::SetWorkspaceBinding,
         Self::LeaveRequest,
         Self::ZeroLeafLeave,
         Self::LeaveCancellation,
@@ -3546,6 +3595,7 @@ impl CleanEntryKind {
             Self::BatchMembershipFulfillment => {
                 ControlEntryKind::BatchMembershipFulfillment.type_id()
             }
+            Self::SetWorkspaceBinding => ControlEntryKind::SetWorkspaceBinding.type_id(),
             Self::LeaveRequest => ControlEntryKind::LeaveRequest.type_id(),
             Self::ZeroLeafLeave => ControlEntryKind::ZeroLeafLeave.type_id(),
             Self::LeaveCancellation => ControlEntryKind::LeaveCancellation.type_id(),
@@ -3583,6 +3633,7 @@ impl CleanEntryKind {
             ControlEntryKind::ResetActivation => Self::ResetActivation,
             ControlEntryKind::LeafRecoveryFulfillment => Self::LeafRecoveryFulfillment,
             ControlEntryKind::BatchMembershipFulfillment => Self::BatchMembershipFulfillment,
+            ControlEntryKind::SetWorkspaceBinding => Self::SetWorkspaceBinding,
             ControlEntryKind::LeaveRequest => Self::LeaveRequest,
             ControlEntryKind::ZeroLeafLeave => Self::ZeroLeafLeave,
             ControlEntryKind::LeaveCancellation => Self::LeaveCancellation,
@@ -5332,7 +5383,7 @@ mod tests {
 
     #[test]
     fn clean_entry_kind_matches_all_twenty_one_definitions() {
-        assert_eq!(CleanEntryKind::ALL.len(), 22);
+        assert_eq!(CleanEntryKind::ALL.len(), 23);
         for kind in CleanEntryKind::ALL {
             let type_id = kind.type_id();
             assert!(type_id.starts_with("blue.catbird.chat.defs#"));

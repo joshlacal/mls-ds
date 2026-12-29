@@ -1814,6 +1814,7 @@ pub(crate) struct CheckedConversationState {
     leaf_count: Option<i64>,
     roster_version: Option<i64>,
     roster_truncated: Option<bool>,
+    workspace_binding: Option<chat_dto::WorkspaceBinding>,
 }
 
 pub(crate) struct CheckedConversationRemoval {
@@ -1878,6 +1879,58 @@ impl ConversationProjectionSource {
         Ok(self)
     }
 
+    pub(crate) fn with_workspace_binding(
+        mut self,
+        binding: &catbird_server::chat_protocol::channel_auth::ChannelWorkspaceBinding,
+    ) -> Result<Self, ProjectionError> {
+        let Self::State(state) = &mut self else {
+            return Err(source_inconsistency(
+                "workspaceBinding",
+                "workspace binding requires conversation state",
+            ));
+        };
+        if state.conversation_kind.as_str() != CONVERSATION_KIND_CHANNEL {
+            return Err(source_inconsistency(
+                "workspaceBinding",
+                "workspace binding requires channel conversation",
+            ));
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert("groupDid".to_owned(), serde_json::json!(binding.group_did));
+        obj.insert(
+            "channelSpaceUri".to_owned(),
+            serde_json::json!(binding.channel_space_uri),
+        );
+        obj.insert(
+            "channelRkey".to_owned(),
+            serde_json::json!(binding.channel_rkey),
+        );
+        if let Some(ref mode) = binding.channel_mode {
+            obj.insert("channelMode".to_owned(), serde_json::json!(mode));
+        }
+        if let Some(ref hist) = binding.history_policy {
+            obj.insert("historyPolicy".to_owned(), serde_json::json!(hist));
+        }
+        if let Some(ref post) = binding.post_policy {
+            obj.insert("postPolicy".to_owned(), serde_json::json!(post));
+        }
+        if let Some(pred) = binding.predecessor_conversation_id {
+            obj.insert(
+                "predecessorConversationId".to_owned(),
+                serde_json::json!(pred.hyphenated().to_string()),
+            );
+        }
+        let dto: chat_dto::WorkspaceBinding =
+            serde_json::from_value(serde_json::Value::Object(obj)).map_err(|_| {
+                source_inconsistency(
+                    "workspaceBinding",
+                    "workspace binding does not match generated DTO",
+                )
+            })?;
+        state.workspace_binding = Some(dto);
+        Ok(self)
+    }
+
     pub(crate) fn state(
         cipher_suite: &str,
         conversation_kind: &str,
@@ -1937,6 +1990,7 @@ impl ConversationProjectionSource {
             leaf_count: None,
             roster_version: None,
             roster_truncated: None,
+            workspace_binding: None,
         }))
     }
 
@@ -2261,17 +2315,13 @@ impl RetainedLeafRecoveryProjectionSource {
         join_request_id: Option<String>,
     ) -> Result<Self, ProjectionError> {
         if self.recovery_kind.as_str() == LEAF_RECOVERY_KIND_JOIN_ADD {
-            let link_id = invite_link_id.ok_or_else(|| {
-                source_inconsistency(
-                    "leafRecovery.inviteLinkId",
-                    "joinAdd recovery must carry inviteLinkId",
-                )
-            })?;
-            checked_nonempty(&link_id, "leafRecovery.inviteLinkId")?;
+            if let Some(ref link_id) = invite_link_id {
+                checked_nonempty(link_id, "leafRecovery.inviteLinkId")?;
+            }
             if let Some(ref req_id) = join_request_id {
                 checked_nonempty(req_id, "leafRecovery.joinRequestId")?;
             }
-            self.invite_link_id = Some(link_id);
+            self.invite_link_id = invite_link_id;
             self.join_request_id = join_request_id;
         } else if invite_link_id.is_some() || join_request_id.is_some() {
             return Err(source_inconsistency(
@@ -2685,7 +2735,7 @@ pub(crate) fn conversation_state_view(
         sequencer_did: Some(state.sequencer_did.clone()),
         sequencer_term: Some(state.sequencer_term),
         snapshot_seq: state.snapshot_seq,
-        workspace_binding: None,
+        workspace_binding: state.workspace_binding.clone().map(Box::new),
         extra_data: None,
     })
 }

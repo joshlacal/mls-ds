@@ -671,6 +671,9 @@ async fn read_entries_in_transaction(
                         Some("blue.catbird.chat.defs#batchMembershipFulfillmentBody") => {
                             Some("blue.catbird.chat.defs#batchMembershipFulfillmentEntry")
                         }
+                        Some("blue.catbird.chat.defs#setWorkspaceBindingBody") => {
+                            Some("blue.catbird.chat.defs#setWorkspaceBindingEntry")
+                        }
                         Some("blue.catbird.chat.defs#leaveCommitFulfillmentBody") => {
                             Some("blue.catbird.chat.defs#leaveCommitFulfillmentEntry")
                         }
@@ -782,6 +785,9 @@ fn present_transport_entry(bytes: &[u8]) -> Result<Value, EntryReadFacadeError> 
             }
             Some("blue.catbird.chat.defs#batchMembershipFulfillmentBody") => {
                 Some("blue.catbird.chat.defs#batchMembershipFulfillmentEntry")
+            }
+            Some("blue.catbird.chat.defs#setWorkspaceBindingBody") => {
+                Some("blue.catbird.chat.defs#setWorkspaceBindingEntry")
             }
             Some("blue.catbird.chat.defs#leaveCommitFulfillmentBody") => {
                 Some("blue.catbird.chat.defs#leaveCommitFulfillmentEntry")

@@ -6210,6 +6210,18 @@ pub(crate) async fn load_conversation_state_source(
             .with_roster_metadata(member_count, leaf_count, roster_version, truncate_roster)
             .map_err(InventoryRepositoryError::Projection)?;
     }
+    if is_channel {
+        if let Some(binding) = super::workspace_binding::load_channel_workspace_binding(
+            &mut **transaction,
+            conversation_id,
+        )
+        .await?
+        {
+            source = source
+                .with_workspace_binding(&binding)
+                .map_err(InventoryRepositoryError::Projection)?;
+        }
+    }
     match request {
         Some((_, request)) => source
             .with_direct_request(request)
@@ -7069,12 +7081,9 @@ async fn retained_recovery_inbox_entries(
         )
         .map_err(InventoryRepositoryError::Projection)?;
         if row.recovery_kind == "joinAdd" {
-            let invite_link_id = row
-                .invite_link_id
-                .ok_or(InventoryRepositoryError::DurableRowInvalid)?;
             source = source
                 .with_join_add_context(
-                    Some(invite_link_id.to_string()),
+                    row.invite_link_id.map(|id| id.to_string()),
                     row.join_request_id.map(|id| id.to_string()),
                 )
                 .map_err(InventoryRepositoryError::Projection)?;

@@ -148,7 +148,7 @@ async fn execute_admitted_with_retry_signal(
             .is_some();
     if !completed_preflight && endpoint == ChatEndpoint::RequestLeafRecovery {
         if let Ok(conversation_id) = admission.conversation_id() {
-            context::authorize_channel_join_if_channel(
+            let _ = context::authorize_channel_join_if_channel(
                 pool,
                 runtime,
                 endpoint,

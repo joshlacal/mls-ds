@@ -55,7 +55,7 @@ pub(crate) async fn authorize_channel_join_if_channel(
     actor_did: &str,
     actor_device_id: uuid::Uuid,
     delegation_token: Option<String>,
-) -> Result<(), ChatFailure> {
+) -> Result<crate::chat_protocol::channel_auth::ChannelAuthDecision, ChatFailure> {
     let kind: Option<String> =
         sqlx::query_scalar("SELECT kind FROM chat.conversations WHERE conversation_id = $1")
             .bind(conversation_id)
@@ -63,19 +63,26 @@ pub(crate) async fn authorize_channel_join_if_channel(
             .await
             .map_err(|_| ChatFailure::storage(endpoint))?;
     if kind.as_deref() != Some("channel") {
-        return Ok(());
+        return Ok(crate::chat_protocol::channel_auth::ChannelAuthDecision { stale_allow: false });
     }
+    let workspace_binding =
+        crate::chat_protocol::repository::workspace_binding::load_channel_workspace_binding(
+            pool,
+            conversation_id,
+        )
+        .await
+        .map_err(|_| ChatFailure::storage(endpoint))?;
     let ctx = crate::chat_protocol::channel_auth::ChannelJoinContext {
         conversation_id,
         actor_did: actor_did.to_owned(),
         actor_device_id,
         delegation_token,
+        workspace_binding,
     };
     runtime
         .channel_authorizer()
         .authorize_join(&ctx)
         .await
-        .map(|_| ())
         .map_err(|err| ChatFailure::channel_auth(endpoint, err))
 }
 
@@ -91,7 +98,7 @@ pub(crate) async fn authorize_channel_send_if_channel(
     actor_did: &str,
     actor_device_id: uuid::Uuid,
     delegation_token: Option<String>,
-) -> Result<(), ChatFailure> {
+) -> Result<crate::chat_protocol::channel_auth::ChannelAuthDecision, ChatFailure> {
     let row: Option<(String, bool)> = sqlx::query_as(
         "SELECT c.kind, \
                 EXISTS( \
@@ -112,23 +119,31 @@ pub(crate) async fn authorize_channel_send_if_channel(
     .await
     .map_err(|_| ChatFailure::storage(endpoint))?;
     let Some((kind, has_active_leaf)) = row else {
-        return Ok(());
+        return Ok(crate::chat_protocol::channel_auth::ChannelAuthDecision { stale_allow: false });
     };
     if kind != "channel" {
-        return Ok(());
+        return Ok(crate::chat_protocol::channel_auth::ChannelAuthDecision { stale_allow: false });
     }
+    let workspace_binding =
+        crate::chat_protocol::repository::workspace_binding::load_channel_workspace_binding(
+            pool,
+            conversation_id,
+        )
+        .await
+        .map_err(|_| ChatFailure::storage(endpoint))?;
     let ctx = crate::chat_protocol::channel_auth::ChannelSendContext {
         conversation_id,
         actor_did: actor_did.to_owned(),
         actor_device_id,
         has_active_leaf,
+        allow_stale_grace: endpoint == ChatEndpoint::SendMessage,
         delegation_token,
+        workspace_binding,
     };
     runtime
         .channel_authorizer()
         .authorize_send(&ctx)
         .await
-        .map(|_| ())
         .map_err(|err| ChatFailure::channel_auth(endpoint, err))
 }
 

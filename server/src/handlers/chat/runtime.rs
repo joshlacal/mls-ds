@@ -10,7 +10,9 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::chat_protocol::channel_auth::{ChannelMembershipAuthorizer, ServerBlindAuthorizer};
+use crate::chat_protocol::channel_auth::{
+    od1c::Od1cDelegationAuthorizer, ChannelMembershipAuthorizer, ServerBlindAuthorizer,
+};
 use crate::chat_protocol::repository::relationship::load_fixed_relationship_authority_startup_guard;
 use crate::chat_protocol::{relationship_policy::ProductionRelationshipAuthority, CursorSealer};
 use crate::labyrinth::recovery_crypto::RecoveryCrypto;
@@ -331,7 +333,7 @@ impl ChatRuntime {
             request_push_enabled,
             requests_ready: std::sync::atomic::AtomicBool::new(false),
             relationship_authority,
-            channel_authorizer: Arc::new(ServerBlindAuthorizer),
+            channel_authorizer: build_channel_authorizer_from_env()?,
             sse_state,
             cursor_sealer,
             recovery_crypto: None,
@@ -1377,6 +1379,18 @@ fn parse_subscription_endpoint(raw: &str) -> Result<String, String> {
 
 fn require_var(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|_| format!("{name} must be configured"))
+}
+
+fn build_channel_authorizer_from_env() -> Result<Arc<dyn ChannelMembershipAuthorizer>, String> {
+    let raw = std::env::var("CHAT_CHANNEL_AUTH_MODE").unwrap_or_default();
+    let mode = raw.trim().to_ascii_lowercase();
+    match mode.as_str() {
+        "" | "od1a" | "1a" | "server-blind" => Ok(Arc::new(ServerBlindAuthorizer)),
+        "od1c" | "1c" | "delegation" => Ok(Arc::new(Od1cDelegationAuthorizer::from_env()?)),
+        other => Err(format!(
+            "unknown CHAT_CHANNEL_AUTH_MODE '{other}' (expected 'od1a' or 'od1c')"
+        )),
+    }
 }
 
 #[cfg(test)]

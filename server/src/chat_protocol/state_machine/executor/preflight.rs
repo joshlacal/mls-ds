@@ -564,12 +564,20 @@ pub(in crate::chat_protocol::state_machine::executor) fn preflight_leaf_recovery
     let own_welcome = own_welcome.ok_or(ExecutorError::InconsistentPlan(
         "fulfillment carries no own pending welcome",
     ))?;
+    let expected_welcome_expiry = crate::chat_protocol::state_machine::expected_welcome_expires_at(
+        hydration.kind,
+        producer.received_at,
+        own_reservation.package_not_after,
+    )
+    .map_err(|_| {
+        ExecutorError::InconsistentPlan("fulfillment Welcome expiry calculation overflow")
+    })?;
     if own_welcome.recipient != own_request.target
         || own_welcome.recovery_request_id != own_request.request_id
         || own_welcome.key_package_ref != own_request.key_package_ref
         || own_welcome.coordinate != hydration.coordinate
         || i64::try_from(own_welcome.transition_seq).ok() != Some(seq_i64)
-        || own_welcome.expires_at != own_reservation.package_not_after
+        || own_welcome.expires_at != expected_welcome_expiry
         || own_welcome.sha256 != <[u8; 32]>::from(sha2::Sha256::digest(&own_welcome.opaque_welcome))
     {
         return Err(ExecutorError::InconsistentPlan(

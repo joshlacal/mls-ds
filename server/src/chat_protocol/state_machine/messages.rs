@@ -624,6 +624,13 @@ impl HydrationAuthority {
                     metadata: parse_metadata_snapshot(&value.metadata_snapshot())?,
                 },
             ),
+            VerifiedMutationProjection::SetWorkspaceBinding(value) => (
+                *value.transition_id().as_bytes(),
+                TransitionBodyBinding::SetWorkspaceBinding {
+                    prior: closed_coordinate(&value.prior())?,
+                    next: closed_coordinate(&value.next())?,
+                },
+            ),
             VerifiedMutationProjection::InviteLinkCreate(value) => (
                 *value.transition_id().as_bytes(),
                 TransitionBodyBinding::InviteLinkCreated {
@@ -650,14 +657,12 @@ impl HydrationAuthority {
                     .key_package_ref()
                     .try_into()
                     .map_err(|_| StateMachineError::InvalidHydrationAuthority)?;
-                let invite_link_id = value
-                    .invite_link_id()
-                    .ok_or(StateMachineError::InvalidHydrationAuthority)?;
+                let invite_link_id = value.invite_link_id().map(|id| *id.as_bytes());
                 (
                     *value.transition_id().as_bytes(),
                     TransitionBodyBinding::InviteLinkRedemption {
                         next,
-                        invite_link_id: *invite_link_id.as_bytes(),
+                        invite_link_id,
                         recovery_request_id: *value.recovery_request_id().as_bytes(),
                         key_package_ref,
                         recovery,

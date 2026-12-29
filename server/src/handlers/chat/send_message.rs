@@ -516,7 +516,7 @@ async fn send(
         let prefetch_conversation_id = (!completed_preflight)
             .then(|| current_admission.conversation_id().ok())
             .flatten();
-        if let Some(conversation_id) = prefetch_conversation_id {
+        let channel_auth_decision = if let Some(conversation_id) = prefetch_conversation_id {
             context::authorize_channel_send_if_channel(
                 pool,
                 runtime,
@@ -526,8 +526,10 @@ async fn send(
                 current_admission.device_id(),
                 delegation_token.clone(),
             )
-            .await?;
-        }
+            .await?
+        } else {
+            crate::chat_protocol::channel_auth::ChannelAuthDecision { stale_allow: false }
+        };
         let traffic_prefetch = if let Some(conversation_id) = prefetch_conversation_id {
             crate::chat_protocol::repository::relationship::prefetch_conversation_traffic_projection(
                 pool,
@@ -715,14 +717,35 @@ async fn send(
                 )
                 .await?;
 
-                if let Some((acked_seq, pruned_count)) = piggybacked_outcome {
+                if piggybacked_outcome.is_some() || channel_auth_decision.stale_allow {
                     let mut out_val =
                         response_value.ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
-                    out_val["acknowledgedSeq"] = serde_json::json!(acked_seq);
-                    out_val["prunedCount"] = serde_json::json!(pruned_count);
+                    if let Some((acked_seq, pruned_count)) = piggybacked_outcome {
+                        out_val["acknowledgedSeq"] = serde_json::json!(acked_seq);
+                        out_val["prunedCount"] = serde_json::json!(pruned_count);
+                    }
+                    if channel_auth_decision.stale_allow {
+                        out_val["workspaceHostStaleAllow"] = serde_json::json!(true);
+                    }
                     let out_bytes = serde_json::to_vec(&out_val)
                         .map_err(|_| ChatFailure::invariant(ENDPOINT))?;
-                    return context::canonical_json_response(ENDPOINT, 200, out_bytes);
+                    let mut resp = context::canonical_json_response(ENDPOINT, 200, out_bytes)?;
+                    if channel_auth_decision.stale_allow {
+                        let headers = resp.headers_mut();
+                        headers.insert(
+                            axum::http::header::HeaderName::from_static(
+                                "x-catbird-workspace-host-stale-allow",
+                            ),
+                            axum::http::HeaderValue::from_static("true"),
+                        );
+                        headers.append(
+                            axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                            axum::http::HeaderValue::from_static(
+                                crate::chat_protocol::channel_auth::WORKSPACE_HOST_STALE_ALLOW_HEADER,
+                            ),
+                        );
+                    }
+                    return Ok(resp);
                 }
 
                 return context::canonical_json_response(ENDPOINT, 200, response_bytes);

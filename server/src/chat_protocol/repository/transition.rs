@@ -1066,7 +1066,7 @@ pub(crate) enum LeafRecoveryKind {
         replaced_leaf_period_id: Uuid,
     },
     JoinAdd {
-        invite_link_id: Uuid,
+        invite_link_id: Option<Uuid>,
         join_request_id: Option<Uuid>,
     },
 }
@@ -1091,7 +1091,7 @@ impl LeafRecoveryKind {
 
     fn invite_link_id(&self) -> Option<Uuid> {
         match self {
-            Self::JoinAdd { invite_link_id, .. } => Some(*invite_link_id),
+            Self::JoinAdd { invite_link_id, .. } => *invite_link_id,
             Self::Add | Self::Replace { .. } => None,
         }
     }
@@ -2672,6 +2672,7 @@ pub(crate) enum GenerationStateKind {
     InviteLinkRevoked,
     InviteLinkRedemption,
     JoinRequestApproved,
+    SetWorkspaceBinding,
 }
 
 impl GenerationStateKind {
@@ -2690,6 +2691,7 @@ impl GenerationStateKind {
             Self::InviteLinkRevoked => "inviteLinkRevoke",
             Self::InviteLinkRedemption => "inviteLinkRedeem",
             Self::JoinRequestApproved => "joinRequestApprove",
+            Self::SetWorkspaceBinding => "setWorkspaceBinding",
         }
     }
 }
@@ -2772,6 +2774,7 @@ pub(crate) enum TransitionKind {
     InviteLinkRevoked,
     InviteLinkRedemption,
     JoinRequestApproved,
+    SetWorkspaceBinding,
 }
 
 impl TransitionKind {
@@ -2792,6 +2795,7 @@ impl TransitionKind {
             Self::InviteLinkRevoked => "inviteLinkRevoke",
             Self::InviteLinkRedemption => "inviteLinkRedeem",
             Self::JoinRequestApproved => "joinRequestApprove",
+            Self::SetWorkspaceBinding => "setWorkspaceBinding",
         }
     }
 }

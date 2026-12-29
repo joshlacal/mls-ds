@@ -275,6 +275,11 @@ path = "tests/chat_protocol_channel_archive_token.rs"
 required-features = ["test-support"]
 
 [[test]]
+name = "chat_protocol_channel_od1c"
+path = "tests/chat_protocol_channel_od1c.rs"
+required-features = ["test-support"]
+
+[[test]]
 name = "federation_dispatch_pause"
 path = "tests/federation_dispatch_pause.rs"
 required-features = ["test-support"]

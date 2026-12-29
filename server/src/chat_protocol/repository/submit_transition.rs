@@ -827,6 +827,7 @@ pub(in crate::chat_protocol::repository) fn control_kind(
         SignedMutationKind::BatchMembershipFulfillment => {
             Ok(ControlEntryKind::BatchMembershipFulfillment)
         }
+        SignedMutationKind::SetWorkspaceBinding => Ok(ControlEntryKind::SetWorkspaceBinding),
         _ => Err(SubmitTransitionFacadeError::UnsupportedMutation),
     }
 }
@@ -931,6 +932,11 @@ pub(crate) fn parse_submit_transition(
             value.prior(),
             Vec::new(),
         ),
+        VerifiedMutationProjection::SetWorkspaceBinding(value) => (
+            Uuid::from_bytes(*value.transition_id().as_bytes()),
+            value.prior(),
+            Vec::new(),
+        ),
         _ => return Err(SubmitTransitionFacadeError::UnsupportedMutation),
     };
     let idempotency_key = match mutation.projection() {
@@ -939,6 +945,7 @@ pub(crate) fn parse_submit_transition(
         VerifiedMutationProjection::MetadataTransition(value) => value.body(),
         VerifiedMutationProjection::LeaveCommitFulfillment(value) => value.body(),
         VerifiedMutationProjection::BatchMembershipFulfillment(value) => value.body(),
+        VerifiedMutationProjection::SetWorkspaceBinding(value) => value.body(),
         _ => return Err(SubmitTransitionFacadeError::UnsupportedMutation),
     };
     let idempotency_key = match idempotency_key.get("idempotencyKey") {
@@ -961,7 +968,7 @@ pub(crate) fn parse_submit_transition(
     })
 }
 
-fn parse_coordinate(
+pub(super) fn parse_coordinate(
     value: &ClosedObjectRef<'_>,
 ) -> Result<PublicGroupSnapshotCoordinate, SubmitTransitionFacadeError> {
     let conversation_id = match value.get("conversationId") {
@@ -1626,6 +1633,7 @@ fn validate_replay_transition(
         | SignedMutationKind::BatchMembershipFulfillment => "commit",
         SignedMutationKind::PolicyTransition => "policy",
         SignedMutationKind::MetadataTransition => "metadata",
+        SignedMutationKind::SetWorkspaceBinding => "setWorkspaceBinding",
         _ => return Err(SubmitTransitionFacadeError::UnsupportedMutation),
     };
     let prior_generation = i64::try_from(parsed.prior.generation())
@@ -1732,6 +1740,7 @@ fn persisted_transition_kind(
         SignedMutationKind::MetadataTransition => Ok("metadata"),
         SignedMutationKind::LeaveCommitFulfillment => Ok("leaveCommit"),
         SignedMutationKind::BatchMembershipFulfillment => Ok("batchMembershipFulfillment"),
+        SignedMutationKind::SetWorkspaceBinding => Ok("setWorkspaceBinding"),
         _ => Err(SubmitTransitionFacadeError::UnsupportedMutation),
     }
 }
@@ -1747,7 +1756,7 @@ fn replay_successor_coordinate(
         || !matches!(row.lifecycle.as_str(), "active" | "superseded")
         || !matches!(
             row.state_kind.as_str(),
-            "commit" | "policy" | "metadata" | "leavePolicy"
+            "commit" | "policy" | "metadata" | "leavePolicy" | "setWorkspaceBinding"
         )
         || row.snapshot_sha256.len() != 32
         || row.tree_summary_sha256.len() != 32

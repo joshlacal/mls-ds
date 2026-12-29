@@ -289,6 +289,7 @@ pub(in crate::chat_protocol::state_machine) fn transition_binding_is_route_bound
         | TransitionBodyBinding::Metadata { prior, next, .. }
         | TransitionBodyBinding::LeafRecoveryFulfillment { prior, next, .. }
         | TransitionBodyBinding::BatchMembershipFulfillment { prior, next, .. }
+        | TransitionBodyBinding::SetWorkspaceBinding { prior, next }
         | TransitionBodyBinding::ZeroLeafLeave { prior, next }
         | TransitionBodyBinding::LeaveCommitFulfillment { prior, next, .. }
         | TransitionBodyBinding::InviteLinkCreated { prior, next, .. }
@@ -328,6 +329,7 @@ pub(in crate::chat_protocol::state_machine) fn transition_body_prior(
         | TransitionBodyBinding::ResetActivation { prior, .. }
         | TransitionBodyBinding::LeafRecoveryFulfillment { prior, .. }
         | TransitionBodyBinding::BatchMembershipFulfillment { prior, .. }
+        | TransitionBodyBinding::SetWorkspaceBinding { prior, .. }
         | TransitionBodyBinding::ConversationClose { prior, .. }
         | TransitionBodyBinding::ZeroLeafLeave { prior, .. }
         | TransitionBodyBinding::LeaveCommitFulfillment { prior, .. }
@@ -390,7 +392,7 @@ pub(in crate::chat_protocol::state_machine) fn validate_special_server_fields(
 }
 
 pub(in crate::chat_protocol::state_machine) struct JoinRequestApprovedRedemption {
-    pub(in crate::chat_protocol::state_machine) invite_link_id: [u8; 16],
+    pub(in crate::chat_protocol::state_machine) invite_link_id: Option<[u8; 16]>,
     pub(in crate::chat_protocol::state_machine) requester: DeviceIdentity,
     pub(in crate::chat_protocol::state_machine) requester_key_id: [u8; 32],
     pub(in crate::chat_protocol::state_machine) requester_auth_generation: u64,
@@ -408,8 +410,13 @@ pub(in crate::chat_protocol::state_machine) fn parse_join_request_approved_redem
     let Some(CanonicalValueRef::Object(body)) = redemption.get("body") else {
         return Err(StateMachineError::InvalidHydrationAuthority);
     };
+    let invite_link_id = match body.get("inviteLinkId") {
+        Some(CanonicalValueRef::Uuid(value)) => Some(*value.as_bytes()),
+        None => None,
+        _ => return Err(StateMachineError::InvalidHydrationAuthority),
+    };
     Ok(JoinRequestApprovedRedemption {
-        invite_link_id: closed_uuid(&body, "inviteLinkId")?,
+        invite_link_id,
         requester: closed_device(&body, "actorDid", "actorDeviceId")?,
         requester_key_id: closed_key_id(&body, "keyId")?,
         requester_auth_generation: closed_integer(&body, "authGeneration")?,
@@ -453,7 +460,7 @@ pub(in crate::chat_protocol::state_machine) fn parse_acceptance_recovery(
         _ => return Err(StateMachineError::InvalidHydrationAuthority),
     };
     if kind == LeafRecoveryKind::JoinAdd {
-        if bound_generation != Some(bound_coordinate.generation()) || invite_link_id.is_none() {
+        if bound_generation != Some(bound_coordinate.generation()) {
             return Err(StateMachineError::InvalidHydrationAuthority);
         }
     } else if bound_generation.is_some() || invite_link_id.is_some() || join_request_id.is_some() {

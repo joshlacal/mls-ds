@@ -682,7 +682,7 @@ impl RecoveryPlanEncoder {
             } => {
                 self.u8(15);
                 self.coordinate(next);
-                self.bytes(invite_link_id);
+                self.option(invite_link_id.as_ref(), |encoder, id| encoder.bytes(id));
                 self.bytes(recovery_request_id);
                 self.bytes(key_package_ref);
                 self.acceptance_recovery(recovery);
@@ -705,13 +705,18 @@ impl RecoveryPlanEncoder {
                 self.coordinate(next);
                 self.bytes(join_request_id);
                 self.bytes(join_request_digest);
-                self.bytes(invite_link_id);
+                self.option(invite_link_id.as_ref(), |encoder, id| encoder.bytes(id));
                 self.device(requester);
                 self.bytes(requester_key_id);
                 self.u64(*requester_auth_generation);
                 self.bytes(recovery_request_id);
                 self.bytes(key_package_ref);
                 self.option(recovery.as_ref(), Self::acceptance_recovery);
+            }
+            TransitionBodyBinding::SetWorkspaceBinding { prior, next } => {
+                self.u8(18);
+                self.coordinate(prior);
+                self.coordinate(next);
             }
         }
     }

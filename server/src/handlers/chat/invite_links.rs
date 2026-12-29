@@ -125,6 +125,8 @@ async fn handle_create_invite_link(
                     encrypted_preview: Some(STANDARD.encode(&encrypted_preview)),
                     key_package: None,
                     actor_signing_public_key: pk_b64,
+                    delegation_token: None,
+                    approval_required: None,
                 };
                 let bytes = relay_invite_link_mutation_to_sequencer(
                     pool,
@@ -149,6 +151,7 @@ async fn handle_create_invite_link(
         None,
         None,
         None,
+        false,
     )
     .await
 }
@@ -201,6 +204,8 @@ async fn handle_revoke_invite_link(
                     encrypted_preview: None,
                     key_package: None,
                     actor_signing_public_key: pk_b64,
+                    delegation_token: None,
+                    approval_required: None,
                 };
                 let bytes = relay_invite_link_mutation_to_sequencer(
                     pool,
@@ -216,7 +221,10 @@ async fn handle_revoke_invite_link(
         }
     }
 
-    execute_admitted_invite_link(pool, runtime, ENDPOINT, admission, None, None, None, None).await
+    execute_admitted_invite_link(
+        pool, runtime, ENDPOINT, admission, None, None, None, None, false,
+    )
+    .await
 }
 
 // ============================================================================
@@ -487,8 +495,7 @@ async fn handle_redeem_invite_link(
         let invite_link_id = signed_value
             .pointer("/body/inviteLinkId")
             .and_then(Value::as_str)
-            .and_then(|id| Uuid::parse_str(id).ok())
-            .ok_or_else(invalid)?;
+            .and_then(|id| Uuid::parse_str(id).ok());
         // Refuse a link that contradicts a conversation recorded here before
         // the sequencer can act on it. The write below checks again.
         let mut tx = pool
@@ -554,6 +561,12 @@ async fn handle_redeem_invite_link(
             }
         };
 
+        let delegation_token =
+            crate::chat_protocol::channel_auth::extract_delegation_token(Some(&body_json));
+        let approval_required_hint = body_json
+            .get("approvalRequired")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let req = RelayInviteLinkMutationRequest {
             conversation_id: None,
             endpoint: ENDPOINT.nsid().to_owned(),
@@ -564,6 +577,8 @@ async fn handle_redeem_invite_link(
             encrypted_preview: None,
             key_package: relay_kp_val,
             actor_signing_public_key: Some(pk_b64),
+            delegation_token,
+            approval_required: approval_required_hint.then_some(true),
         };
         let bytes = relay_invite_link_mutation_to_sequencer(
             pool,
@@ -655,6 +670,10 @@ async fn handle_redeem_invite_link(
 
     let delegation_token =
         crate::chat_protocol::channel_auth::extract_delegation_token(Some(&body_json));
+    let approval_required_hint = body_json
+        .get("approvalRequired")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     execute_admitted_invite_link(
         pool,
         runtime,
@@ -664,6 +683,7 @@ async fn handle_redeem_invite_link(
         inline_kp_parsed,
         None,
         delegation_token,
+        approval_required_hint,
     )
     .await
 }
@@ -716,6 +736,8 @@ async fn handle_resolve_join_request(
                     encrypted_preview: None,
                     key_package: None,
                     actor_signing_public_key: pk_b64,
+                    delegation_token: None,
+                    approval_required: None,
                 };
                 let bytes = relay_invite_link_mutation_to_sequencer(
                     pool,
@@ -731,7 +753,10 @@ async fn handle_resolve_join_request(
         }
     }
 
-    execute_admitted_invite_link(pool, runtime, ENDPOINT, admission, None, None, None, None).await
+    execute_admitted_invite_link(
+        pool, runtime, ENDPOINT, admission, None, None, None, None, false,
+    )
+    .await
 }
 
 // ============================================================================
@@ -789,6 +814,8 @@ async fn handle_withdraw_join_request(
                     encrypted_preview: None,
                     key_package: None,
                     actor_signing_public_key: pk_b64,
+                    delegation_token: None,
+                    approval_required: None,
                 };
                 let bytes = relay_invite_link_mutation_to_sequencer(
                     pool,
@@ -806,8 +833,7 @@ async fn handle_withdraw_join_request(
                 let link_id = response
                     .pointer("/joinRequest/inviteLinkId")
                     .and_then(Value::as_str)
-                    .and_then(|id| Uuid::parse_str(id).ok())
-                    .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
+                    .and_then(|id| Uuid::parse_str(id).ok());
                 let resolved_at = response
                     .pointer("/joinRequest/resolvedAt")
                     .and_then(Value::as_str)
@@ -862,7 +888,10 @@ async fn handle_withdraw_join_request(
         }
     }
 
-    execute_admitted_invite_link(pool, runtime, ENDPOINT, admission, None, None, None, None).await
+    execute_admitted_invite_link(
+        pool, runtime, ENDPOINT, admission, None, None, None, None, false,
+    )
+    .await
 }
 
 // ============================================================================
@@ -971,6 +1000,7 @@ async fn handle_list_own_join_requests(
 // Federated S2S execution entrypoints (called by `federation/invite_link_relay.rs`)
 // ============================================================================
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_federated_invite_link(
     pool: &DbPool,
     runtime: &ChatRuntime,
@@ -979,6 +1009,8 @@ pub(crate) async fn execute_federated_invite_link(
     encrypted_preview: Option<Vec<u8>>,
     key_package_json: Option<&Value>,
     requester_home_ds_did: Option<&str>,
+    delegation_token: Option<String>,
+    approval_required_hint: bool,
 ) -> Response {
     let inline_kp = match key_package_json {
         Some(v) if !v.is_null() => match parse_inline_key_package(v) {
@@ -995,7 +1027,8 @@ pub(crate) async fn execute_federated_invite_link(
         encrypted_preview,
         inline_kp,
         requester_home_ds_did,
-        None,
+        delegation_token,
+        approval_required_hint,
     )
     .await
     .unwrap_or_else(IntoResponse::into_response)
@@ -1069,6 +1102,7 @@ async fn execute_admitted_invite_link(
     inline_key_package: Option<InlineKeyPackageInput>,
     requester_home_ds_did: Option<&str>,
     delegation_token: Option<String>,
+    approval_required_hint: bool,
 ) -> Result<Response, ChatFailure> {
     let mut pending_admission = Some(admission);
     for attempt in 0..MAX_INVITE_STALE_PROJECTION_ATTEMPTS {
@@ -1092,6 +1126,7 @@ async fn execute_admitted_invite_link(
             inline_key_package.clone(),
             requester_home_ds_did,
             delegation_token.clone(),
+            approval_required_hint,
         )
         .await
         {
@@ -1132,6 +1167,7 @@ async fn execute_admitted_invite_link_with_retry_signal(
     inline_key_package: Option<InlineKeyPackageInput>,
     requester_home_ds_did: Option<&str>,
     delegation_token: Option<String>,
+    approval_required_hint: bool,
 ) -> Result<Response, InviteLinkExecError> {
     let self_did = runtime_self_did(runtime);
     let completed_preflight = matches!(
@@ -1150,7 +1186,7 @@ async fn execute_admitted_invite_link_with_retry_signal(
         match endpoint {
             ChatEndpoint::RedeemInviteLink => {
                 if let Ok(conversation_id) = admission.conversation_id() {
-                    context::authorize_channel_join_if_channel(
+                    let _ = context::authorize_channel_join_if_channel(
                         pool,
                         runtime,
                         endpoint,
@@ -1281,6 +1317,8 @@ async fn execute_admitted_invite_link_with_retry_signal(
             min_block_projection_revision,
             runtime.relationship_authority().as_ref(),
             runtime.i13_receipt_signer(),
+            runtime.channel_authorizer().enforces_workspace_binding(),
+            approval_required_hint,
         )
         .await
         {

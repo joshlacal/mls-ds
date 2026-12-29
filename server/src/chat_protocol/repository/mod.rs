@@ -21,6 +21,11 @@ pub(crate) mod batch_fulfillment;
 pub mod batch_fulfillment;
 
 #[cfg(not(any(test, feature = "test-support")))]
+pub(crate) mod workspace_binding;
+#[cfg(any(test, feature = "test-support"))]
+pub mod workspace_binding;
+
+#[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod conversation;
 #[cfg(any(test, feature = "test-support"))]
 pub mod conversation;
