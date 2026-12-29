@@ -1,13 +1,14 @@
 name: Sibling heads
 
-# mls-deploy.yml builds this repository against the sibling commits pinned in its
-# `env` block, so it cannot see a sibling's `main` moving away from this code.
-# This workflow builds and tests the same tree against each sibling's current
-# `main`, once a day, on manual dispatch, or when a pull request receives the
-# `run-sibling-heads` label.
+# mls-deploy.yml builds this repository against the sibling commits pinned in
+# .github/sibling-pins.json, so it cannot see a sibling's `main` moving away
+# from this code. This workflow builds and tests the same tree against each
+# sibling's current `main` on manual dispatch or when a pull request receives
+# the `run-sibling-heads` label (scheduled daily drift validation lives in
+# sibling-repin.yml).
 #
 # It is not a merge gate. A failure here means the tree no longer fits what the
-# siblings look like today, and the next repin in mls-deploy.yml will hit it.
+# siblings look like today, and the next repin will hit it.
 
 on:
   pull_request:
@@ -16,8 +17,6 @@ on:
       - staging
     types:
       - labeled
-  schedule:
-    - cron: '23 7 * * *'
   workflow_dispatch:
 
 permissions:
@@ -87,7 +86,7 @@ jobs:
             server
             e2e-tests
           shared-key: sibling-heads
-          save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
+          save-if: false
 
       - name: Decide whether the lock files are enforced
         # Both lock files are resolved against the pinned siblings. When a
