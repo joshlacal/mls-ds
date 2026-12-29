@@ -92,7 +92,97 @@
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, Postgres, Transaction};
+use std::sync::atomic::{AtomicI64, Ordering};
 use uuid::Uuid;
+
+/// Monotonic non-zero transaction-identity generator for read transactions.
+/// Starts at `1 << 40` so transaction-local read identities remain disjoint from
+/// 32-bit PostgreSQL XIDs without eagerly calling `txid_current()`.
+static NEXT_READ_TX_ID: AtomicI64 = AtomicI64::new(1_i64 << 40);
+
+/// Return a stable identity for `tx` using a transaction-local PostgreSQL GUC
+/// (`set_config(..., true)`), avoiding the eager XID assignment of
+/// `txid_current()`.
+///
+/// The first call in a transaction binds a fresh monotonic `i64` to
+/// `catbird.read_tx_id` for the lifetime of `tx` only; subsequent calls in the
+/// same transaction return the exact same value, while any different
+/// transaction observes a distinct value.
+///
+/// Calling this helper alone leaves `pg_current_xact_id_if_assigned()` as
+/// `NULL`. Note that once a subsequent statement executes `SELECT ... FOR SHARE`
+/// on a real row (for example in `lock_read_device_authority_once`), PostgreSQL
+/// itself assigns a transaction XID to record the tuple lock.
+pub(in crate::chat_protocol) async fn current_read_transaction_id(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<i64, sqlx::Error> {
+    let candidate = NEXT_READ_TX_ID.fetch_add(1, Ordering::Relaxed);
+    let raw: String = sqlx::query_scalar(
+        "SELECT COALESCE(\
+            NULLIF(current_setting('catbird.read_tx_id', true), ''), \
+            set_config('catbird.read_tx_id', $1, true)\
+         )",
+    )
+    .bind(candidate.to_string())
+    .fetch_one(&mut **tx)
+    .await?;
+    raw.parse::<i64>()
+        .map_err(|e| sqlx::Error::Protocol(format!("invalid catbird.read_tx_id: {e}")))
+}
+
+/// Read the transaction-local identity previously bound to `tx` without
+/// allocating a new identity or calling `txid_current()`. Returns `Ok(None)` if
+/// `tx` never bound a read transaction identity.
+async fn peek_read_transaction_id(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<Option<i64>, ReadAuthorityError> {
+    let raw: Option<String> =
+        sqlx::query_scalar("SELECT NULLIF(current_setting('catbird.read_tx_id', true), '')")
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|_| ReadAuthorityError::Storage)?;
+    match raw {
+        Some(value) => value
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| ReadAuthorityError::Invariant),
+        None => Ok(None),
+    }
+}
+
+/// Purely parsed and claim-validated `catbird-chat-read` proof ready to be
+/// verified against the device's active Ed25519 signing key during admission
+/// without a separate database round-trip.
+pub(crate) struct ParsedChatReadProof {
+    pub(crate) device_uuid: Uuid,
+    transcript: Vec<u8>,
+    signature: [u8; 64],
+}
+
+impl ParsedChatReadProof {
+    pub(crate) fn new(device_uuid: Uuid, transcript: Vec<u8>, signature: [u8; 64]) -> Self {
+        Self {
+            device_uuid,
+            transcript,
+            signature,
+        }
+    }
+
+    pub(crate) fn verify_with_signing_key(
+        &self,
+        signing_public_key: &[u8],
+    ) -> Result<(), crate::chat_protocol::error::ChatProtocolErrorCode> {
+        if signing_public_key.len() != 32 {
+            return Err(crate::chat_protocol::error::ChatProtocolErrorCode::NotAuthorized);
+        }
+        crate::chat_protocol::transcript::verify_ed25519_strict(
+            signing_public_key,
+            &self.transcript,
+            &self.signature,
+        )
+        .map_err(|_| crate::chat_protocol::error::ChatProtocolErrorCode::NotAuthorized)
+    }
+}
 
 use crate::chat_protocol::{
     dpop::{
@@ -179,6 +269,9 @@ pub(crate) enum ReadAuthorityError {
     /// The requesting device registration or bound authentication generation
     /// is revoked.
     DeviceRevoked,
+    /// A PostgreSQL serialization failure (SQLSTATE `40001`) on a locked row
+    /// under `REPEATABLE READ`; retryable within a bounded attempt budget.
+    SerializationConflict,
     /// A storage failure with no declared wire code.
     Storage,
     /// An internal invariant failure (drift, splicing, foreign transaction,
@@ -186,6 +279,15 @@ pub(crate) enum ReadAuthorityError {
     /// it to an internal error through `ChatFailure`; no protocol code is
     /// invented.
     Invariant,
+}
+
+fn map_sqlx_error(error: sqlx::Error) -> ReadAuthorityError {
+    match error {
+        sqlx::Error::Database(ref database) if database.code().as_deref() == Some("40001") => {
+            ReadAuthorityError::SerializationConflict
+        }
+        _ => ReadAuthorityError::Storage,
+    }
 }
 
 /// Closed one-attempt budget for an ordinary G7 read. Nonconstructible
@@ -301,13 +403,13 @@ impl LockedReadDeviceAuthority {
 
 /// The exact requester `chat.devices` row. Deliberately a single-table
 /// statement: the device barrier must complete before the key statement is
-/// even issued, and a joined `FOR UPDATE OF device, device_key` is not proof
+/// even issued, and a joined `FOR SHARE OF device, device_key` is not proof
 /// of that order (BREAD-06).
 const LOCK_READ_DEVICE_SQL: &str = r#"
     SELECT user_did, device_id, status, dpop_jkt, auth_generation
       FROM chat.devices
      WHERE user_did = $1 AND device_id = $2
-     FOR UPDATE
+     FOR SHARE
 "#;
 
 /// The exact requester `chat.device_keys` row, in a SEPARATE statement issued
@@ -318,7 +420,7 @@ const LOCK_READ_DEVICE_KEY_SQL: &str = r#"
      WHERE user_did = $1 AND device_id = $2
        AND enrollment_auth_generation <= $3
      ORDER BY enrollment_auth_generation DESC LIMIT 1
-     FOR UPDATE
+     FOR SHARE
 "#;
 
 #[derive(FromRow)]
@@ -405,13 +507,10 @@ pub(in crate::chat_protocol) async fn lock_read_device_authority_once(
         (coordinates.did.to_owned(), coordinates.device_id)
     };
 
-    let transaction_id: String = sqlx::query_scalar("SELECT txid_current()::text")
-        .fetch_one(&mut **tx)
+    let txid = current_read_transaction_id(tx)
         .await
         .map_err(|_| ReadAuthorityError::Storage)?;
-    let txid: i64 = transaction_id
-        .parse()
-        .map_err(|_| ReadAuthorityError::Invariant)?;
+    let transaction_id = txid.to_string();
 
     // BARRIER 1 — the exact requester device row.
     let device: Option<LockedReadRequesterDeviceRow> = sqlx::query_as(LOCK_READ_DEVICE_SQL)
@@ -419,7 +518,7 @@ pub(in crate::chat_protocol) async fn lock_read_device_authority_once(
         .bind(lock_device_id)
         .fetch_optional(&mut **tx)
         .await
-        .map_err(|_| ReadAuthorityError::Storage)?;
+        .map_err(map_sqlx_error)?;
     let Some(device) = device else {
         tracing::error!(
             "lock_read_device_authority_once: missing device row for did={} device_id={}",
@@ -436,7 +535,7 @@ pub(in crate::chat_protocol) async fn lock_read_device_authority_once(
         .bind(device.auth_generation)
         .fetch_optional(&mut **tx)
         .await
-        .map_err(|_| ReadAuthorityError::Storage)?;
+        .map_err(map_sqlx_error)?;
     let Some(key) = key else {
         tracing::error!(
             "lock_read_device_authority_once: missing key row for did={} device_id={}",
@@ -492,21 +591,16 @@ pub(in crate::chat_protocol) async fn lock_read_device_authority_once(
     })
 }
 
-/// Read the current `txid_current()` and refuse any authority minted under a
-/// different transaction. Every downstream authority runs this BEFORE any
-/// conversation existence, state, entry, inventory, or fence query.
+/// Read the current transaction-local read identity and refuse any authority
+/// minted under a different transaction. Every downstream authority runs this
+/// BEFORE any conversation existence, state, entry, inventory, or fence query.
 async fn assert_same_transaction(
     tx: &mut Transaction<'_, Postgres>,
     expected: i64,
 ) -> Result<(), ReadAuthorityError> {
-    let current: i64 = sqlx::query_scalar("SELECT txid_current()::bigint")
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|_| ReadAuthorityError::Storage)?;
-    if current == expected {
-        Ok(())
-    } else {
-        Err(ReadAuthorityError::Invariant)
+    match peek_read_transaction_id(tx).await? {
+        Some(current) if current == expected => Ok(()),
+        _ => Err(ReadAuthorityError::Invariant),
     }
 }
 
@@ -761,7 +855,8 @@ fn map_hydration_error(error: ConversationStateHydrationError) -> ReadAuthorityE
         ConversationStateHydrationError::Head(
             ConversationHeadHydrationError::ConversationMissing,
         ) => ReadAuthorityError::ConversationNotFound,
-        ConversationStateHydrationError::Database(_) => ReadAuthorityError::Storage,
+        ConversationStateHydrationError::Head(ConversationHeadHydrationError::Database(error))
+        | ConversationStateHydrationError::Database(error) => map_sqlx_error(error),
         _ => ReadAuthorityError::Invariant,
     }
 }
@@ -2019,7 +2114,7 @@ async fn revalidate_fence_after_heads(
     .bind(fence.protocol_instance_id)
     .fetch_optional(&mut **tx)
     .await
-    .map_err(|_| ReadAuthorityError::Storage)?;
+    .map_err(map_sqlx_error)?;
     let Some((_, live_cursor_key)) = live else {
         return Err(ReadAuthorityError::Invariant);
     };
@@ -2036,7 +2131,7 @@ async fn revalidate_fence_after_heads(
     .bind(fence.protocol_instance_id)
     .fetch_optional(&mut **tx)
     .await
-    .map_err(|_| ReadAuthorityError::Storage)?;
+    .map_err(map_sqlx_error)?;
     if let Some(floor) = live_floor {
         if u64::try_from(floor).map_err(|_| ReadAuthorityError::Invariant)? > fence.event_position {
             return Err(ReadAuthorityError::Invariant);
@@ -2058,10 +2153,9 @@ async fn revalidate_fence_after_heads(
     }
 
     // The device lock and the fence remain the same transaction.
-    let current: i64 = sqlx::query_scalar("SELECT txid_current()::bigint")
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|_| ReadAuthorityError::Storage)?;
+    let current = peek_read_transaction_id(tx)
+        .await?
+        .ok_or(ReadAuthorityError::Invariant)?;
     fence.verify_same_transaction(current)
 }
 

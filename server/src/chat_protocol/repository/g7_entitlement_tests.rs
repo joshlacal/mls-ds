@@ -3593,7 +3593,7 @@ fn b_auth_read_authority_privacy_and_call_graph_guards() {
         ],
     );
     assert!(
-        B_AUTH_INVENTORY_SOURCE.contains("FOR UPDATE OF device, device_key"),
+        B_AUTH_INVENTORY_SOURCE.contains("FOR SHARE OF device, device_key"),
         "the pre-existing joined lock still exists elsewhere in the file"
     );
     let ordered_device_sql = B_AUTH_INVENTORY_SOURCE
@@ -3619,8 +3619,8 @@ fn b_auth_read_authority_privacy_and_call_graph_guards() {
                 .expect("lock SQL terminates");
         let sql = &B_AUTH_INVENTORY_SOURCE[start..end];
         assert!(
-            !sql.contains("FOR UPDATE OF"),
-            "{sql_name} must be a single-table FOR UPDATE, never a joined one"
+            !sql.contains("FOR UPDATE OF") && !sql.contains("FOR SHARE OF"),
+            "{sql_name} must be a single-table row lock, never a joined one"
         );
         assert_eq!(
             count_occurrences(sql, "FROM"),
@@ -3954,16 +3954,17 @@ fn b_auth_read_authority_privacy_and_call_graph_guards() {
         0,
         "the facade has no independent clock that could bypass the truncation"
     );
-    // The receiving check that makes the truncation load-bearing rather than
-    // cosmetic: a sub-second value is rejected as an invalid durable row.
+    // At the cursor sealer boundary, sub-second timestamps are converted to
+    // integer unix seconds (while non-negative range checks still hold).
     assert!(
         B_AUTH_INVENTORY_SOURCE.contains(concat!(
             "fn unix_seconds(value: DateTime<Utc>) -> Option<u64> {\n",
-            "    if value.timestamp_subsec_nanos() != 0 {\n",
-            "        return None;\n",
-            "    }",
+            "    u64::try_from(value.timestamp())\n",
+            "        .ok()\n",
+            "        .filter(|value| *value <= MAX_PROTOCOL_INTEGER)\n",
+            "}",
         )),
-        "the durable-row validator still rejects any sub-second timestamp"
+        "unix_seconds converts timestamps to non-negative integer seconds at the sealer boundary"
     );
     // The behavioural half in `b_auth_real_repository_receipt_seals_..._once`
     // is only meaningful if its fixture instant is genuinely sub-second. That

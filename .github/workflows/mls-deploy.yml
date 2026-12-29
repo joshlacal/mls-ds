@@ -17,6 +17,8 @@ on:
       - 'e2e-birdaemon/**'
       - 'lexicon/**'
       - 'scripts/**'
+      - '.github/sibling-pins.json'
+      - '.github/scripts/**'
       - '.github/workflows/mls-deploy.yml'
       - 'docker-compose.federation.yml'
   pull_request:
@@ -35,6 +37,8 @@ on:
       - 'e2e-birdaemon/**'
       - 'lexicon/**'
       - 'scripts/**'
+      - '.github/sibling-pins.json'
+      - '.github/scripts/**'
       - '.github/workflows/mls-deploy.yml'
       - 'docker-compose.federation.yml'
   workflow_dispatch:
@@ -49,14 +53,6 @@ concurrency:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}/mls-server
-  # Single source for every sibling checkout below. Repin these together when
-  # the candidate sibling commits are final.
-  PETREL_REV: "75784f9d7a3b1219fb97143b9fca90e3ca1985f4"
-  PETREL_CATBIRD_REV: "51143a7354ce59a831a36bddab5e0fc56e2bcb23"
-  # The client uses the Petrel-backed atproto-spaces compatibility crate.
-  CATBIRD_ATPROTO_REV: "7bd820b0b3228286c050c6e964bbd8f08f5f6f7f"
-  CATBIRD_MLS_REV: "3acf77caa7c2b74b173c55cc7a16b278e8717b0f"
-  LABYRINTH_REV: "40365ae66282dc589ded100bb40b45dfb87caef7"
   # Bound stalls when fetching Git-pinned dependencies.
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   CARGO_NET_RETRY: "10"
@@ -68,6 +64,9 @@ jobs:
     name: Run Tests
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: read
     env:
       # This shipping-feature workspace links many large Rust test binaries. Keep
       # CI artifacts compact; debug information is not part of the test gate
@@ -110,17 +109,7 @@ jobs:
         # catbird-mls and its atproto-spaces sibling. Only e2e-birdaemon/ needs
         # ../BIRDaemon, and CI does not
         # build it.
-        run: |
-          git clone --filter=blob:none https://github.com/joshlacal/Petrel.git ../Petrel
-          git -C ../Petrel checkout --detach "$PETREL_REV"
-          git clone --filter=blob:none https://github.com/joshlacal/PetrelCatbird.git ../PetrelCatbird
-          git -C ../PetrelCatbird checkout --detach "$PETREL_CATBIRD_REV"
-          git clone --filter=blob:none https://github.com/joshlacal/catbird-atproto.git ../catbird-atproto
-          git -C ../catbird-atproto checkout --detach "$CATBIRD_ATPROTO_REV"
-          git clone --filter=blob:none https://github.com/joshlacal/catbird-mls.git ../catbird-mls
-          git -C ../catbird-mls checkout --detach "$CATBIRD_MLS_REV"
-          git clone --filter=blob:none https://github.com/joshlacal/labyrinth.git ../labyrinth
-          git -C ../labyrinth checkout --detach "$LABYRINTH_REV"
+        run: ./.github/scripts/checkout-siblings.sh Petrel PetrelCatbird catbird-atproto catbird-mls labyrinth
 
       - name: Setup Rust
         run: |
@@ -134,6 +123,7 @@ jobs:
           workspaces: |
             server
             e2e-tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install ripgrep (required by static policy lint scripts)
         run: sudo apt-get install -y ripgrep
@@ -245,6 +235,13 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      - name: Log in to Container Registry (read-only cache)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Build federation-test Docker image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -258,8 +255,7 @@ jobs:
           tags: mls-ds-federation-test:ci
           push: false
           load: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
 
       - name: Run two-node federation lifecycle
         # The BIRDaemon-driven cutover test lives in e2e-birdaemon/, so this
@@ -290,13 +286,7 @@ jobs:
           persist-credentials: false
 
       - name: Clone pinned sibling repos
-        run: |
-          git clone --filter=blob:none https://github.com/joshlacal/Petrel.git ../Petrel
-          git -C ../Petrel checkout --detach "$PETREL_REV"
-          git clone --filter=blob:none https://github.com/joshlacal/PetrelCatbird.git ../PetrelCatbird
-          git -C ../PetrelCatbird checkout --detach "$PETREL_CATBIRD_REV"
-          git clone --filter=blob:none https://github.com/joshlacal/labyrinth.git ../labyrinth
-          git -C ../labyrinth checkout --detach "$LABYRINTH_REV"
+        run: ./.github/scripts/checkout-siblings.sh Petrel PetrelCatbird labyrinth
 
       - name: Setup Rust
         run: |
@@ -308,6 +298,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: server
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Not a service container: through Docker port mapping PostgreSQL sees
       # itself at the container IP, and the simulation reset guard
@@ -593,13 +584,7 @@ jobs:
           persist-credentials: false
 
       - name: Clone pinned sibling repos
-        run: |
-          git clone --filter=blob:none https://github.com/joshlacal/Petrel.git ../Petrel
-          git -C ../Petrel checkout --detach "$PETREL_REV"
-          git clone --filter=blob:none https://github.com/joshlacal/PetrelCatbird.git ../PetrelCatbird
-          git -C ../PetrelCatbird checkout --detach "$PETREL_CATBIRD_REV"
-          git clone --filter=blob:none https://github.com/joshlacal/labyrinth.git ../labyrinth
-          git -C ../labyrinth checkout --detach "$LABYRINTH_REV"
+        run: ./.github/scripts/checkout-siblings.sh Petrel PetrelCatbird labyrinth
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -636,8 +621,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache,mode=max
           # The current staging/production deploy target is the x86_64 Linux
           # host described in the ops runbook. Keep this release-image gate
           # native and bounded; re-enable arm64 through a native arm64 runner
@@ -676,6 +661,9 @@ jobs:
           # SQLx orders versions numerically. Fail closed on an empty catalog.
           newest=$(printf '%s\n' server/migrations/*.sql | sed -nE 's|^server/migrations/([0-9]+)_.*[.]sql$|\1|p' | sort -n | tail -n1)
           test -n "$newest"
+          petrel_rev=$(jq -er '.Petrel' .github/sibling-pins.json)
+          petrel_catbird_rev=$(jq -er '.PetrelCatbird' .github/sibling-pins.json)
+          labyrinth_rev=$(jq -er '.labyrinth' .github/sibling-pins.json)
           mkdir -p release
           jq -n \
             --arg service mls-ds \
@@ -685,9 +673,9 @@ jobs:
             --arg binary_sha256 "$binary_sha" \
             --arg runtime_id "$runtime_id" \
             --arg newest_migration "$newest" \
-            --arg petrel "$PETREL_REV" \
-            --arg petrel_catbird "$PETREL_CATBIRD_REV" \
-            --arg labyrinth "$LABYRINTH_REV" \
+            --arg petrel "$petrel_rev" \
+            --arg petrel_catbird "$petrel_catbird_rev" \
+            --arg labyrinth "$labyrinth_rev" \
             --arg run "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             '{schema: 1, service: $service, repository: $repository, commit: $commit,
               image: $image, binary_sha256: $binary_sha256, runtime_id: $runtime_id,

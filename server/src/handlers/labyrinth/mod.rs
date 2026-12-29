@@ -130,13 +130,51 @@ where
 mod tests {
     use super::*;
 
+    const PARTRIDGE_LEXICON_DIR_ENV: &str = "PARTRIDGE_LEXICON_DIR";
+
+    fn resolve_partridge_lexicon_dir(
+        env_override: Option<&std::ffi::OsStr>,
+        manifest_dir: &std::path::Path,
+    ) -> Result<std::path::PathBuf, String> {
+        let (dir, from_env) = match env_override.filter(|v| !v.is_empty()) {
+            Some(v) => (std::path::PathBuf::from(v), true),
+            None => (
+                manifest_dir.join("../../PetrelCatbird/lexicons/blue/catbird/partridge"),
+                false,
+            ),
+        };
+        if !dir.is_dir() {
+            return Err(if from_env {
+                format!(
+                    "Partridge lexicon directory set via {PARTRIDGE_LEXICON_DIR_ENV} does not exist: {}. \
+                     Point {PARTRIDGE_LEXICON_DIR_ENV} at PetrelCatbird/lexicons/blue/catbird/partridge.",
+                    dir.display()
+                )
+            } else {
+                format!(
+                    "Canonical Partridge lexicon directory not found at {}. \
+                     Clone joshlacal/PetrelCatbird beside mls-ds or set {PARTRIDGE_LEXICON_DIR_ENV} \
+                     to PetrelCatbird/lexicons/blue/catbird/partridge.",
+                    dir.display()
+                )
+            });
+        }
+        Ok(dir)
+    }
+
     #[test]
     fn every_lexicon_endpoint_is_registered_exactly_once() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../lexicon/blue/catbird/partridge");
+        let dir = resolve_partridge_lexicon_dir(
+            std::env::var_os(PARTRIDGE_LEXICON_DIR_ENV).as_deref(),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
         let mut lexicon = std::collections::BTreeSet::new();
-        for entry in std::fs::read_dir(dir).expect("partridge lexicon dir") {
+        for entry in std::fs::read_dir(&dir).expect("partridge lexicon dir") {
             let path = entry.expect("entry").path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
             let doc: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
             let kind = doc["defs"]["main"]["type"].as_str().unwrap_or_default();
@@ -157,5 +195,34 @@ mod tests {
         }
         assert_eq!(served, lexicon);
         assert_eq!(served.len(), 13);
+    }
+
+    #[test]
+    fn missing_partridge_lexicon_dir_reports_actionable_error() {
+        let missing_manifest = std::path::Path::new("/nonexistent/mls-ds-workspace/mls-ds/server");
+        let err = resolve_partridge_lexicon_dir(None, missing_manifest).unwrap_err();
+        assert!(
+            err.contains("PetrelCatbird/lexicons/blue/catbird/partridge"),
+            "missing sibling error should name expected path: {err}"
+        );
+        assert!(
+            err.contains(PARTRIDGE_LEXICON_DIR_ENV),
+            "missing sibling error should name env override: {err}"
+        );
+
+        let missing_override = std::ffi::OsStr::new("/nonexistent/custom/partridge");
+        let err =
+            resolve_partridge_lexicon_dir(Some(missing_override), missing_manifest).unwrap_err();
+        assert!(err.contains("/nonexistent/custom/partridge"), "{err}");
+        assert!(err.contains(PARTRIDGE_LEXICON_DIR_ENV), "{err}");
+
+        let canonical = resolve_partridge_lexicon_dir(
+            std::env::var_os(PARTRIDGE_LEXICON_DIR_ENV).as_deref(),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        )
+        .expect("canonical partridge dir");
+        let resolved = resolve_partridge_lexicon_dir(Some(canonical.as_os_str()), missing_manifest)
+            .expect("explicit override should resolve");
+        assert_eq!(resolved, canonical);
     }
 }

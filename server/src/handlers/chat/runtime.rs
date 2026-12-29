@@ -30,82 +30,10 @@ pub fn install_test_https_relationship_resolver(
 use crate::db::DbPool;
 use crate::realtime::{SseState, StreamEvent};
 
-pub const MAX_WS_PER_DEVICE: usize = 4;
-pub const MAX_WS_PER_DID: usize = 16;
-pub const MAX_WS_GLOBAL: usize = 8_192;
-
-/// Typed reason for server-initiated WebSocket eviction on `subscribeEvents`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WsCloseReason {
-    /// The device was explicitly revoked (`revokeDevice`).
-    DeviceRevoked,
-    /// A pending device expired without approval.
-    DeviceExpired,
-}
-
-impl WsCloseReason {
-    /// RFC 6455 close code (4000-4999 private application range) and short
-    /// UTF-8 reason string.
-    pub fn close_code_and_reason(self) -> (u16, &'static str) {
-        match self {
-            Self::DeviceRevoked => (4001, "DeviceRevoked"),
-            Self::DeviceExpired => (4002, "DeviceExpired"),
-        }
-    }
-}
-
-#[derive(Default)]
-struct WsRegistryState {
-    total: usize,
-    per_did: std::collections::HashMap<String, usize>,
-    per_device: std::collections::HashMap<
-        (String, uuid::Uuid),
-        Vec<(u64, tokio::sync::watch::Sender<Option<WsCloseReason>>)>,
-    >,
-    next_conn_id: u64,
-}
-
-/// RAII guard for an active `subscribeEvents` WebSocket connection (`M-F05`, `M-F08`).
-pub struct WsSlotGuard {
-    registry: Arc<std::sync::Mutex<WsRegistryState>>,
-    did: String,
-    device_id: uuid::Uuid,
-    conn_id: u64,
-    cancel_rx: tokio::sync::watch::Receiver<Option<WsCloseReason>>,
-}
-
-impl WsSlotGuard {
-    pub async fn cancelled(&mut self) -> WsCloseReason {
-        loop {
-            if let Some(reason) = *self.cancel_rx.borrow() {
-                return reason;
-            }
-            if self.cancel_rx.changed().await.is_err() {
-                return WsCloseReason::DeviceRevoked;
-            }
-        }
-    }
-}
-
-impl Drop for WsSlotGuard {
-    fn drop(&mut self) {
-        let mut guard = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        guard.total = guard.total.saturating_sub(1);
-        if let Some(count) = guard.per_did.get_mut(&self.did) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                guard.per_did.remove(&self.did);
-            }
-        }
-        let key = (self.did.clone(), self.device_id);
-        if let Some(entries) = guard.per_device.get_mut(&key) {
-            entries.retain(|(id, _)| *id != self.conn_id);
-            if entries.is_empty() {
-                guard.per_device.remove(&key);
-            }
-        }
-    }
-}
+use super::dispatch::DeviceDispatchHub;
+pub use super::dispatch::{
+    WsCloseReason, WsSlotGuard, MAX_WS_GLOBAL, MAX_WS_PER_DEVICE, MAX_WS_PER_DID,
+};
 
 #[derive(Default)]
 struct PreviewRateLimiterState {
@@ -126,11 +54,10 @@ pub struct ChatRuntime {
         Arc<crate::chat_protocol::repository::direct_request_receipts::DirectRequestReceiptSigner>,
     >,
     i13_receipt_signer: Option<Arc<crate::federation::receipt::I13ReceiptSigner>>,
-    ws_registry: Arc<std::sync::Mutex<WsRegistryState>>,
+    device_dispatch: Arc<DeviceDispatchHub>,
     preview_rate_limiter: Arc<std::sync::Mutex<PreviewRateLimiterState>>,
     preview_rate_limit_per_min: u32,
     activate_reset_rate_limit: crate::chat_protocol::repository::reset::ActivateResetRateLimit,
-    events_notify: Arc<tokio::sync::Notify>,
     request_push_enabled: bool,
     requests_ready: std::sync::atomic::AtomicBool,
     relationship_authority: Arc<ProductionRelationshipAuthority>,
@@ -291,13 +218,12 @@ impl ChatRuntime {
             request_receipt_signer,
             // Only startup's validated signer issues receipts (`from_env_with_federation`).
             i13_receipt_signer: None,
-            ws_registry: Arc::new(std::sync::Mutex::new(WsRegistryState::default())),
+            device_dispatch: Arc::new(DeviceDispatchHub::new()),
             preview_rate_limiter: Arc::new(std::sync::Mutex::new(
                 PreviewRateLimiterState::default(),
             )),
             preview_rate_limit_per_min,
             activate_reset_rate_limit,
-            events_notify: Arc::new(tokio::sync::Notify::new()),
             request_push_enabled,
             requests_ready: std::sync::atomic::AtomicBool::new(false),
             relationship_authority,
@@ -531,20 +457,27 @@ impl ChatRuntime {
             ));
         }
 
-        let retention_exists = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM chat.event_retention \
-             WHERE protocol_instance_id = $1)",
+        let retained_floor: Option<i64> = sqlx::query_scalar(
+            "SELECT retained_floor FROM chat.event_retention \
+             WHERE protocol_instance_id = $1",
         )
         .bind(protocol.0)
-        .fetch_one(&mut *conn)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|error| format!("failed to load clean-chat event-retention fence: {error}"))?;
-        if !retention_exists {
+        let Some(retained_floor) = retained_floor else {
             return Err(format!(
                 "clean-chat event-retention row is missing for protocol instance {}",
                 protocol.0
             ));
-        }
+        };
+        self.device_dispatch.set_protocol_fence(
+            crate::chat_protocol::repository::ticket::CachedProtocolFence {
+                protocol_instance_id: protocol.0,
+                cursor_key_id: protocol.1,
+                retained_floor,
+            },
+        );
         drop(conn);
         if self.request_receipt_signer.is_none() {
             let schema_present: bool = sqlx::query_scalar(
@@ -692,33 +625,7 @@ impl ChatRuntime {
     /// Acquire a bounded WebSocket slot (`<= 4` per device, `<= 16` per DID,
     /// `<= 8192` global) or fail closed for `RateLimited` (`M-F05`).
     pub fn acquire_ws_slot(&self, did: &str, device_id: uuid::Uuid) -> Result<WsSlotGuard, ()> {
-        let mut guard = self.ws_registry.lock().unwrap_or_else(|e| e.into_inner());
-        let did_count = guard.per_did.get(did).copied().unwrap_or(0);
-        let key = (did.to_owned(), device_id);
-        let dev_count = guard.per_device.get(&key).map(Vec::len).unwrap_or(0);
-        if guard.total >= MAX_WS_GLOBAL
-            || did_count >= MAX_WS_PER_DID
-            || dev_count >= MAX_WS_PER_DEVICE
-        {
-            return Err(());
-        }
-        guard.total += 1;
-        *guard.per_did.entry(did.to_owned()).or_insert(0) += 1;
-        guard.next_conn_id += 1;
-        let conn_id = guard.next_conn_id;
-        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
-        guard
-            .per_device
-            .entry(key)
-            .or_default()
-            .push((conn_id, cancel_tx));
-        Ok(WsSlotGuard {
-            registry: Arc::clone(&self.ws_registry),
-            did: did.to_owned(),
-            device_id,
-            conn_id,
-            cancel_rx,
-        })
+        self.device_dispatch.acquire_ws_slot(did, device_id)
     }
 
     /// Evict all active WebSocket connections for `(did, device_id)` (`M-F08`)
@@ -729,26 +636,40 @@ impl ChatRuntime {
         device_id: uuid::Uuid,
         reason: WsCloseReason,
     ) -> usize {
-        let guard = self.ws_registry.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entries) = guard.per_device.get(&(did.to_owned(), device_id)) else {
-            return 0;
-        };
-        for (_, tx) in entries {
-            let _ = tx.send(Some(reason));
-        }
-        entries.len()
+        self.device_dispatch
+            .disconnect_device_ws(did, device_id, reason)
     }
 
-    /// Wake all `subscribeEvents` loops immediately after durable event commits (`M-F05`).
+    /// Nudge the single shared event coordinator immediately after durable event commits (`M-F05`).
     pub fn notify_events(&self) {
-        self.events_notify.notify_waiters();
+        self.device_dispatch.wake_coordinator();
     }
 
     /// Wait for either `notify_events()` or `timeout` fallback (`M-F05`).
     pub async fn wait_for_events_or_timeout(&self, timeout_dur: std::time::Duration) -> bool {
-        tokio::time::timeout(timeout_dur, self.events_notify.notified())
+        self.device_dispatch
+            .wait_for_coordinator_wake_or_timeout(timeout_dur)
             .await
-            .is_ok()
+    }
+
+    /// Ensure the single shared PostgreSQL LISTEN/NOTIFY + fallback poll
+    /// coordinator is running for this server process.
+    pub fn ensure_event_coordinator_started(&self, pool: &DbPool) {
+        self.device_dispatch
+            .ensure_coordinator_started(pool, &self.spawner, &self.clock);
+    }
+
+    pub(crate) fn cached_protocol_fence(
+        &self,
+    ) -> Option<crate::chat_protocol::repository::ticket::CachedProtocolFence> {
+        self.device_dispatch.cached_protocol_fence()
+    }
+
+    pub(crate) fn set_protocol_fence(
+        &self,
+        fence: crate::chat_protocol::repository::ticket::CachedProtocolFence,
+    ) {
+        self.device_dispatch.set_protocol_fence(fence);
     }
 
     pub fn push_gateway_client(

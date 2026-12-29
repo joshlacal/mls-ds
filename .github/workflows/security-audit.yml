@@ -18,11 +18,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  PETREL_REV: "75784f9d7a3b1219fb97143b9fca90e3ca1985f4"
-  PETREL_CATBIRD_REV: "51143a7354ce59a831a36bddab5e0fc56e2bcb23"
-  CATBIRD_ATPROTO_REV: "7bd820b0b3228286c050c6e964bbd8f08f5f6f7f"
-  CATBIRD_MLS_REV: "3acf77caa7c2b74b173c55cc7a16b278e8717b0f"
-  LABYRINTH_REV: "40365ae66282dc589ded100bb40b45dfb87caef7"
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   CARGO_NET_RETRY: "10"
   GIT_HTTP_LOW_SPEED_LIMIT: "1000"
@@ -42,19 +37,7 @@ jobs:
           persist-credentials: false
 
       - name: Check out pinned sibling repositories
-        run: |
-          set -euo pipefail
-          for pair in \
-            "Petrel:$PETREL_REV" \
-            "PetrelCatbird:$PETREL_CATBIRD_REV" \
-            "catbird-atproto:$CATBIRD_ATPROTO_REV" \
-            "catbird-mls:$CATBIRD_MLS_REV" \
-            "labyrinth:$LABYRINTH_REV"; do
-            name="${pair%%:*}"; rev="${pair#*:}"
-            git init -q "../$name"
-            git -C "../$name" fetch -q --depth 1 "https://github.com/joshlacal/$name" "$rev"
-            git -C "../$name" checkout -q FETCH_HEAD
-          done
+        run: ./.github/scripts/checkout-siblings.sh Petrel PetrelCatbird catbird-atproto catbird-mls labyrinth
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 

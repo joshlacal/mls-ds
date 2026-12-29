@@ -1,24 +1,24 @@
 name: Sibling heads
 
-# mls-deploy.yml builds this repository against the sibling commits pinned in its
-# `env` block, so it cannot see a sibling's `main` moving away from this code.
-# This workflow builds and tests the same tree against each sibling's current
-# `main`, on every pull request and once a day.
+# mls-deploy.yml builds this repository against the sibling commits pinned in
+# .github/sibling-pins.json, so it cannot see a sibling's `main` moving away
+# from this code. This workflow builds and tests the same tree against each
+# sibling's current `main` on pull requests (scheduled daily drift validation
+# lives in sibling-repin.yml).
 #
 # It is not a merge gate. A failure here means the tree no longer fits what the
-# siblings look like today, and the next repin in mls-deploy.yml will hit it.
+# siblings look like today, and the next repin will hit it.
 
 on:
   pull_request:
     branches:
       - main
       - staging
-  schedule:
-    - cron: '23 7 * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
+  packages: read
 
 concurrency:
   group: sibling-heads-${{ github.event.pull_request.number || github.ref }}
@@ -82,6 +82,7 @@ jobs:
             server
             e2e-tests
           shared-key: sibling-heads
+          save-if: false
 
       - name: Decide whether the lock files are enforced
         # Both lock files are resolved against the pinned siblings. When a
@@ -140,6 +141,13 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      - name: Log in to Container Registry (read-only cache)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Build federation-test Docker image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -153,8 +161,7 @@ jobs:
           tags: mls-ds-federation-test:ci
           push: false
           load: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}/mls-server:buildcache
 
       - name: Run two-node federation lifecycle
         working-directory: ./e2e-tests
