@@ -3186,6 +3186,30 @@ async fn discover_reset_identity_scope_for_actor(
     actor_did: &str,
     actor_device_id: Uuid,
 ) -> Result<CanonicalLockScope, ResetRepositoryError> {
+    let conversation_kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM chat.conversations WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    if conversation_kind.as_deref() == Some("channel") {
+        let seed = CanonicalLockScope::new(
+            vec![actor_did.to_owned()],
+            vec![CanonicalDeviceIdentity::new(actor_did, actor_device_id)],
+        )
+        .map_err(|_| ResetRepositoryError::NonCanonicalScope)?;
+        return discover_conversation_event_lock_scope(
+            transaction,
+            conversation_id,
+            &seed,
+            &[],
+            false,
+        )
+        .await
+        .map_err(|error| match error {
+            PreludeError::Database(error) => ResetRepositoryError::Database(error),
+            _ => ResetRepositoryError::NonCanonicalScope,
+        });
+    }
     let principals: Vec<String> = sqlx::query_scalar(
         r#"
         SELECT user_did

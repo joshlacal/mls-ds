@@ -138,7 +138,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_device_revo
 
     // 5. No control entry (internal op) -> no entry recipients; only events.
     let event_positions =
-        write_events_with_cursor(transaction, ctx, event_cursor.as_deref_mut(), None).await?;
+        write_events_with_cursor(transaction, plan, ctx, event_cursor.as_deref_mut(), None).await?;
 
     Ok(AppliedTransition {
         // No control entry / seq was allocated; echo the unchanged counter.
@@ -413,8 +413,10 @@ pub(crate) fn prepare_device_revocation_batch_members<'plan>(
                 &slots,
             )?);
         }
-        for event in &member.context.events {
-            schedule.push(prepared_revocation_event_from_fanout(event, &slots)?);
+        if member.plan.state().kind != ConversationKind::Channel {
+            for event in &member.context.events {
+                schedule.push(prepared_revocation_event_from_fanout(event, &slots)?);
+            }
         }
         members.push(member);
     }
@@ -532,8 +534,14 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_prepared_de
         )
         .await?;
     }
-    let event_positions =
-        write_events_with_cursor(transaction, &member.context, Some(event_cursor), None).await?;
+    let event_positions = write_events_with_cursor(
+        transaction,
+        member.plan,
+        &member.context,
+        Some(event_cursor),
+        None,
+    )
+    .await?;
     Ok(AppliedTransition {
         allocated_seq: u64::try_from(member.next_entry_seq)
             .expect("prepared next entry sequence is nonnegative"),

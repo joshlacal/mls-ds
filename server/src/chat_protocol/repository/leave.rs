@@ -484,6 +484,26 @@ async fn discover_scope(
 ) -> Result<CanonicalLockScope, LeaveFacadeError> {
     let actor_did = authority.subject().as_str();
     let actor_device = Uuid::from_bytes(*authority.device_id().as_bytes());
+    let conversation_kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM chat.conversations WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    if conversation_kind.as_deref() == Some("channel") {
+        let seed = CanonicalLockScope::new(
+            vec![actor_did.to_owned()],
+            vec![CanonicalDeviceIdentity::new(actor_did, actor_device)],
+        )?;
+        return discover_conversation_event_lock_scope(
+            transaction,
+            conversation_id,
+            &seed,
+            &[],
+            false,
+        )
+        .await
+        .map_err(Into::into);
+    }
     let principals: Vec<String> = sqlx::query_scalar(
         "SELECT user_did FROM chat.participants WHERE conversation_id=$1 AND current_membership ORDER BY convert_to(user_did,'UTF8')",
     ).bind(conversation_id).fetch_all(&mut **transaction).await?;

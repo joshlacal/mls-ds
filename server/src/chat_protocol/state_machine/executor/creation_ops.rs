@@ -298,7 +298,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_creation(
     }
 
     // 9. Events + audience + outbox.
-    let event_positions = write_events(transaction, ctx, historical_write_authority).await?;
+    let event_positions = write_events(transaction, plan, ctx, historical_write_authority).await?;
 
     Ok(AppliedTransition {
         allocated_seq: u64::try_from(seq_i64).unwrap(),
@@ -521,7 +521,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_policy(
         )
         .await?;
     }
-    let event_positions = write_events(transaction, ctx, historical_write_authority).await?;
+    let event_positions = write_events(transaction, plan, ctx, historical_write_authority).await?;
 
     // 8. Supersede prior-coordinate open work the policy edge retired (an open
     //    recovery request / active reservation / reserved package + a prior pending
@@ -715,14 +715,16 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_metadata_tr
 
     // 7. Frozen entry audience + canonical server event schedule.
     let recipients = build_entry_recipients(&ctx.entry_recipients)?;
-    delivery::insert_entry_recipients(
-        transaction,
-        conversation_id,
-        u64::try_from(seq_i64).unwrap(),
-        &recipients,
-    )
-    .await?;
-    let event_positions = write_events(transaction, ctx, None).await?;
+    if !recipients.is_empty() {
+        delivery::insert_entry_recipients(
+            transaction,
+            conversation_id,
+            u64::try_from(seq_i64).unwrap(),
+            &recipients,
+        )
+        .await?;
+    }
+    let event_positions = write_events(transaction, plan, ctx, None).await?;
 
     // 8. Terminalize every prior-coordinate work item retired by this
     // coordinate change, then prove no family was silently skipped.

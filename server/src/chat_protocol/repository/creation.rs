@@ -316,14 +316,20 @@ async fn execute_first_creation<T: PublicTransport>(
         Uuid::from_bytes(*authority.device_id().as_bytes()),
     )];
     let scope = CanonicalLockScope::new(principals.clone(), std::mem::take(&mut devices))?;
-    let scope = super::prelude::discover_conversation_event_lock_scope(
-        transaction,
-        conversation_id,
-        &scope,
-        &principals,
-        false,
-    )
-    .await?;
+    let scope = if kind == "channel" {
+        // Channel creation writes channel-scoped events (zero event_recipients),
+        // so only initial principals and the creator's own device require locks.
+        scope
+    } else {
+        super::prelude::discover_conversation_event_lock_scope(
+            transaction,
+            conversation_id,
+            &scope,
+            &principals,
+            false,
+        )
+        .await?
+    };
     let prelude =
         prepare_identity_scope_prelude(transaction, &authority, reservation, scope).await?;
     let prelude = prelude.verify_creation_operation(operation_id, mutation)?;

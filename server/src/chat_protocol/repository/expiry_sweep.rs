@@ -1108,18 +1108,56 @@ pub async fn prune_expired_application_payloads(
 ) -> Result<u64, ExpirySweepError> {
     let app_cutoff = now - chrono::Duration::days(crate::config::APPLICATION_RETENTION_DAYS);
     let opening_cutoff = now - chrono::Duration::days(30);
-    let targets: Vec<(Uuid, i64, i64)> = sqlx::query_as(
-        "SELECT e.conversation_id, e.generation, e.seq \
-           FROM chat.entries e \
-          WHERE e.entry_kind = 'blue.catbird.chat.defs#applicationEntry' \
-            AND e.payload_pruned_at IS NULL \
-            AND e.received_at <= $1 \
-          ORDER BY e.received_at ASC, e.conversation_id ASC, e.seq ASC \
-          LIMIT 256",
+    let channel_default_days = crate::config::channel_retention_days_from_env();
+    let has_channel_retention: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 \
+               FROM pg_attribute a \
+               JOIN pg_class c ON c.oid = a.attrelid \
+               JOIN pg_namespace n ON n.oid = c.relnamespace \
+              WHERE n.nspname = 'chat' \
+                AND c.relname = 'conversations' \
+                AND a.attname = 'channel_retention_days' \
+                AND a.attnum > 0 \
+                AND NOT a.attisdropped \
+         )",
     )
-    .bind(app_cutoff)
-    .fetch_all(pool)
+    .fetch_one(pool)
     .await?;
+    let targets: Vec<(Uuid, i64, i64)> = if has_channel_retention {
+        sqlx::query_as(
+            "SELECT e.conversation_id, e.generation, e.seq \
+               FROM chat.entries e \
+               JOIN chat.conversations c ON c.conversation_id = e.conversation_id \
+              WHERE e.entry_kind = 'blue.catbird.chat.defs#applicationEntry' \
+                AND e.payload_pruned_at IS NULL \
+                AND ( \
+                    (c.kind <> 'channel' AND e.received_at <= $1) \
+                    OR (c.kind = 'channel' \
+                        AND e.received_at <= ($2 - make_interval(days => COALESCE(c.channel_retention_days, $3)::int))) \
+                ) \
+              ORDER BY e.received_at ASC, e.conversation_id ASC, e.seq ASC \
+              LIMIT 256",
+        )
+        .bind(app_cutoff)
+        .bind(now)
+        .bind(channel_default_days as i32)
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT e.conversation_id, e.generation, e.seq \
+               FROM chat.entries e \
+              WHERE e.entry_kind = 'blue.catbird.chat.defs#applicationEntry' \
+                AND e.payload_pruned_at IS NULL \
+                AND e.received_at <= $1 \
+              ORDER BY e.received_at ASC, e.conversation_id ASC, e.seq ASC \
+              LIMIT 256",
+        )
+        .bind(app_cutoff)
+        .fetch_all(pool)
+        .await?
+    };
     let mut batches: std::collections::BTreeMap<(Uuid, i64), Vec<i64>> = Default::default();
     for (conversation_id, generation, seq) in targets {
         batches
@@ -1197,23 +1235,53 @@ pub async fn prune_expired_application_payloads(
     }
     drop(connection);
 
-    let transport: Vec<(Uuid, i64)> = sqlx::query_as(
-        "SELECT conversation_id, seq FROM chat.direct_request_transport_entries \
-          WHERE application_message_id IS NOT NULL AND payload_pruned_at IS NULL \
-            AND chat.transport_application_retention_start(pruned_entry_bytes, created_at, conversation_id, entry_id, seq) <= $1 \
-          ORDER BY chat.transport_application_retention_start(pruned_entry_bytes, created_at, conversation_id, entry_id, seq), conversation_id, seq \
-          LIMIT 256",
-    )
-    .bind(app_cutoff)
-    .fetch_all(pool)
-    .await?;
-    for (conversation_id, seq) in transport {
+    let transport: Vec<(Uuid, i64, DateTime<Utc>)> = if has_channel_retention {
+        sqlx::query_as(
+            "SELECT te.conversation_id, te.seq, \
+                    CASE WHEN c.kind = 'channel' OR te.channel_broadcast \
+                         THEN $2 - make_interval(days => COALESCE(c.channel_retention_days, $3)::int) \
+                         ELSE $1 \
+                    END AS effective_cutoff \
+               FROM chat.direct_request_transport_entries te \
+               LEFT JOIN chat.conversations c ON c.conversation_id = te.conversation_id \
+              WHERE te.application_message_id IS NOT NULL \
+                AND te.payload_pruned_at IS NULL \
+                AND chat.transport_application_retention_start(te.pruned_entry_bytes, te.created_at, te.conversation_id, te.entry_id, te.seq) \
+                    <= CASE WHEN c.kind = 'channel' OR te.channel_broadcast \
+                            THEN $2 - make_interval(days => COALESCE(c.channel_retention_days, $3)::int) \
+                            ELSE $1 \
+                       END \
+              ORDER BY chat.transport_application_retention_start(te.pruned_entry_bytes, te.created_at, te.conversation_id, te.entry_id, te.seq), \
+                       te.conversation_id, te.seq \
+              LIMIT 256",
+        )
+        .bind(app_cutoff)
+        .bind(now)
+        .bind(channel_default_days as i32)
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query_as::<_, (Uuid, i64)>(
+            "SELECT conversation_id, seq FROM chat.direct_request_transport_entries \
+              WHERE application_message_id IS NOT NULL AND payload_pruned_at IS NULL \
+                AND chat.transport_application_retention_start(pruned_entry_bytes, created_at, conversation_id, entry_id, seq) <= $1 \
+              ORDER BY chat.transport_application_retention_start(pruned_entry_bytes, created_at, conversation_id, entry_id, seq), conversation_id, seq \
+              LIMIT 256",
+        )
+        .bind(app_cutoff)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|(cid, seq)| (cid, seq, app_cutoff))
+        .collect()
+    };
+    for (conversation_id, seq, effective_cutoff) in transport {
         let mut tx = pool.begin().await?;
         let did_prune = super::delivery::prune_expired_transport_application_payload(
             &mut tx,
             conversation_id,
             seq,
-            app_cutoff,
+            effective_cutoff,
             now,
         )
         .await

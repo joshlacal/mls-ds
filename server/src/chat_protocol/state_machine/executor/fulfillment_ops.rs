@@ -657,7 +657,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_leaf_recove
         )
         .await?;
     }
-    let event_positions = write_events(transaction, ctx, historical_write_authority).await?;
+    let event_positions = write_events(transaction, plan, ctx, historical_write_authority).await?;
     // Prior-coordinate open-work supersession (a legal interleaving): the corpus
     // fulfillment carries none, but the path composes it for the general case.
     let receipt =

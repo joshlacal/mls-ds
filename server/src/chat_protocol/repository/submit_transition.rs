@@ -1012,6 +1012,28 @@ async fn discover_submit_transition_identity_scope_for_actor(
     actor_device_id: Uuid,
     add_principals: &[String],
 ) -> Result<CanonicalLockScope, SubmitTransitionFacadeError> {
+    let conversation_kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM chat.conversations WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    if conversation_kind.as_deref() == Some("channel") {
+        let mut principals = vec![actor_did.to_owned()];
+        principals.extend(add_principals.iter().cloned());
+        let seed = CanonicalLockScope::new(
+            principals,
+            vec![CanonicalDeviceIdentity::new(actor_did, actor_device_id)],
+        )?;
+        return discover_conversation_event_lock_scope(
+            transaction,
+            conversation_id,
+            &seed,
+            add_principals,
+            false,
+        )
+        .await
+        .map_err(SubmitTransitionFacadeError::from);
+    }
     let principals: Vec<String> = sqlx::query_scalar(
         r#"
         SELECT user_did

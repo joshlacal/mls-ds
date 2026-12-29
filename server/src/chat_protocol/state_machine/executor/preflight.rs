@@ -320,23 +320,36 @@ pub(in crate::chat_protocol::state_machine::executor) fn preflight_reset_activat
     // Validate entry/event shapes exhaustively. UUIDs and predecessors are
     // server-minted, but every security-relevant recipient, entitlement,
     // event kind, and outbox direction is fixed here before any write.
-    let entry_devices = ctx
-        .entry_recipients
-        .iter()
-        .map(|(device, entitlement)| {
-            if *entitlement != EntryEntitlementKind::IntervalClose {
-                return Err(ExecutorError::InconsistentPlan(
-                    "reset entry recipient has the wrong entitlement",
-                ));
-            }
-            Ok(device.clone())
-        })
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    if entry_devices != closed_devices || entry_devices.len() != ctx.entry_recipients.len() {
-        return Err(ExecutorError::InconsistentPlan(
-            "reset entry audience is not complete/bijective",
-        ));
-    }
+    // Channels write zero per-recipient `entry_recipients` and `event_recipients`
+    // rows (`chat.channel_events` instead).
+    let is_channel = hydration.kind == ConversationKind::Channel;
+    let entry_devices = if is_channel {
+        if !ctx.entry_recipients.is_empty() {
+            return Err(ExecutorError::InconsistentPlan(
+                "channel reset entry must have empty entry_recipients",
+            ));
+        }
+        BTreeSet::new()
+    } else {
+        let entry_devices = ctx
+            .entry_recipients
+            .iter()
+            .map(|(device, entitlement)| {
+                if *entitlement != EntryEntitlementKind::IntervalClose {
+                    return Err(ExecutorError::InconsistentPlan(
+                        "reset entry recipient has the wrong entitlement",
+                    ));
+                }
+                Ok(device.clone())
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        if entry_devices != closed_devices || entry_devices.len() != ctx.entry_recipients.len() {
+            return Err(ExecutorError::InconsistentPlan(
+                "reset entry audience is not complete/bijective",
+            ));
+        }
+        entry_devices
+    };
     let disposition_devices = ctx
         .welcome_dispositions
         .iter()

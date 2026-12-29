@@ -445,10 +445,80 @@ impl PushGatewayClient {
     }
 }
 
+/// Active-member threshold above which a channel defaults to `mentions` push
+/// level instead of `all` (Spec §6.6 item 6).
+pub const CHANNEL_DEFAULT_MENTIONS_MEMBER_THRESHOLD: i64 = 50;
+
+/// Active-leaf threshold above which a channel emits content-free push wakes
+/// (`ciphertext: None`, Spec §6.6 item 6).
+pub const CHANNEL_CONTENT_FREE_WAKE_LEAF_THRESHOLD: i64 = 100;
+
+/// Per-(device, conversation) channel push subscription preference (`7A`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelPushLevel {
+    All,
+    Mentions,
+    Muted,
+}
+
+impl ChannelPushLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Mentions => "mentions",
+            Self::Muted => "muted",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "all" => Some(Self::All),
+            "mentions" => Some(Self::Mentions),
+            "muted" => Some(Self::Muted),
+            _ => None,
+        }
+    }
+}
+
+/// Default push level for a channel with `active_member_count` active members:
+/// `mentions` when `active_member_count > 50`, else `all`.
+pub fn default_channel_push_level(active_member_count: i64) -> ChannelPushLevel {
+    if active_member_count > CHANNEL_DEFAULT_MENTIONS_MEMBER_THRESHOLD {
+        ChannelPushLevel::Mentions
+    } else {
+        ChannelPushLevel::All
+    }
+}
+
+/// Under zero-mention-hint invariant `7A`, the DS cannot distinguish mentions
+/// server-side, so only `all` emits background push wakes; `mentions` and
+/// `muted` skip server push wakes (clients filter locally when foreground/synced).
+pub fn should_emit_channel_wake(level: ChannelPushLevel) -> bool {
+    matches!(level, ChannelPushLevel::All)
+}
+
+/// Strip inline MLS ciphertext for channels exceeding 100 active leaves so
+/// large channels emit content-free wakes (`ciphertext: None`). Direct and
+/// group conversations retain their existing behavior unchanged.
+pub fn channel_wake_ciphertext(
+    conversation_kind: &str,
+    active_leaf_count: i64,
+    raw_ciphertext: Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    if conversation_kind == "channel"
+        && active_leaf_count > CHANNEL_CONTENT_FREE_WAKE_LEAF_THRESHOLD
+    {
+        None
+    } else {
+        raw_ciphertext
+    }
+}
+
 /// Local devices to wake for one entry this DS has just sequenced (`D2`, `I12`).
 pub struct PreparedLocalWake {
-    candidates: Vec<(String, Uuid)>,
-    wake: PushWakeDispatch,
+    pub candidates: Vec<(String, Uuid)>,
+    pub wake: PushWakeDispatch,
 }
 
 impl PreparedLocalWake {
@@ -488,8 +558,8 @@ pub async fn prepare_local_entry_wake(
     else {
         return Ok(None);
     };
-    let Some(current_generation) = sqlx::query_scalar::<_, i64>(
-        "SELECT current_generation FROM chat.conversations \
+    let Some((conversation_kind, current_generation)) = sqlx::query_as::<_, (String, i64)>(
+        "SELECT kind, current_generation FROM chat.conversations \
           WHERE conversation_id = $1 AND NOT is_remote",
     )
     .bind(conversation_id)
@@ -541,7 +611,84 @@ pub async fn prepare_local_entry_wake(
         .map(|(_, dev)| *dev)
         .or(json_actor_device);
 
-    let mut candidates: Vec<(String, Uuid)> = if is_application {
+    let mut active_leaf_count: i64 = 0;
+    let mut candidates: Vec<(String, Uuid)> = if conversation_kind == "channel" {
+        let active_member_count: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM chat.participants \
+              WHERE conversation_id = $1 AND current_membership AND status = 'active'",
+        )
+        .bind(conversation_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        active_leaf_count = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM chat.member_devices \
+              WHERE conversation_id = $1 AND generation = $2 AND active",
+        )
+        .bind(conversation_id)
+        .bind(generation)
+        .fetch_one(&mut **tx)
+        .await?;
+        let default_level = default_channel_push_level(active_member_count).as_str();
+        let has_push_subs: bool =
+            sqlx::query_scalar("SELECT to_regclass('chat.channel_push_subscriptions') IS NOT NULL")
+                .fetch_one(&mut **tx)
+                .await?;
+        if has_push_subs {
+            sqlx::query_as(
+                "SELECT DISTINCT ai.recipient_did, ai.recipient_device_id \
+                   FROM chat.application_intervals ai \
+                   JOIN chat.participants p \
+                     ON p.conversation_id = ai.conversation_id \
+                    AND p.user_did = ai.recipient_did \
+                    AND p.current_membership \
+                   JOIN chat.push_gateway_bindings b \
+                     ON b.user_did = ai.recipient_did AND b.device_id = ai.recipient_device_id \
+                   LEFT JOIN chat.channel_push_subscriptions sub \
+                     ON sub.user_did = ai.recipient_did \
+                    AND sub.device_id = ai.recipient_device_id \
+                    AND sub.conversation_id = ai.conversation_id \
+                  WHERE ai.conversation_id = $1 AND ai.generation = $2 AND ai.start_seq <= $3 \
+                    AND (ai.terminal_seq IS NULL OR $3 <= ai.terminal_seq) AND p.ds_did IS NULL \
+                    AND COALESCE(sub.level, $6) = 'all' \
+                    AND NOT ($4::text IS NOT NULL AND $5::uuid IS NOT NULL \
+                             AND ai.recipient_did = $4 AND ai.recipient_device_id = $5) \
+                  ORDER BY 1, 2",
+            )
+            .bind(conversation_id)
+            .bind(generation)
+            .bind(seq)
+            .bind(sender_did)
+            .bind(sender_device_id)
+            .bind(default_level)
+            .fetch_all(&mut **tx)
+            .await?
+        } else if should_emit_channel_wake(default_channel_push_level(active_member_count)) {
+            sqlx::query_as(
+                "SELECT DISTINCT ai.recipient_did, ai.recipient_device_id \
+                   FROM chat.application_intervals ai \
+                   JOIN chat.participants p \
+                     ON p.conversation_id = ai.conversation_id \
+                    AND p.user_did = ai.recipient_did \
+                    AND p.current_membership \
+                   JOIN chat.push_gateway_bindings b \
+                     ON b.user_did = ai.recipient_did AND b.device_id = ai.recipient_device_id \
+                  WHERE ai.conversation_id = $1 AND ai.generation = $2 AND ai.start_seq <= $3 \
+                    AND (ai.terminal_seq IS NULL OR $3 <= ai.terminal_seq) AND p.ds_did IS NULL \
+                    AND NOT ($4::text IS NOT NULL AND $5::uuid IS NOT NULL \
+                             AND ai.recipient_did = $4 AND ai.recipient_device_id = $5) \
+                  ORDER BY 1, 2",
+            )
+            .bind(conversation_id)
+            .bind(generation)
+            .bind(seq)
+            .bind(sender_did)
+            .bind(sender_device_id)
+            .fetch_all(&mut **tx)
+            .await?
+        } else {
+            Vec::new()
+        }
+    } else if is_application {
         sqlx::query_as(
             "SELECT DISTINCT ai.recipient_did, ai.recipient_device_id \
                FROM chat.application_intervals ai \
@@ -588,7 +735,7 @@ pub async fn prepare_local_entry_wake(
     if candidates.is_empty() {
         return Ok(None);
     }
-    let ciphertext = if is_application {
+    let raw_ciphertext = if is_application {
         field("applicationMessage")
             .and_then(|message| message.get("bytes"))
             .and_then(|bytes| {
@@ -605,6 +752,7 @@ pub async fn prepare_local_entry_wake(
     } else {
         None
     };
+    let ciphertext = channel_wake_ciphertext(&conversation_kind, active_leaf_count, raw_ciphertext);
     Ok(Some(PreparedLocalWake {
         candidates,
         wake: PushWakeDispatch {
@@ -892,5 +1040,32 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[test]
+    fn channel_push_level_defaults_and_content_free_threshold() {
+        assert_eq!(ChannelPushLevel::parse("all"), Some(ChannelPushLevel::All));
+        assert_eq!(
+            ChannelPushLevel::parse("mentions"),
+            Some(ChannelPushLevel::Mentions)
+        );
+        assert_eq!(
+            ChannelPushLevel::parse("muted"),
+            Some(ChannelPushLevel::Muted)
+        );
+        assert_eq!(ChannelPushLevel::parse("invalid"), None);
+
+        assert_eq!(default_channel_push_level(0), ChannelPushLevel::All);
+        assert_eq!(default_channel_push_level(50), ChannelPushLevel::All);
+        assert_eq!(default_channel_push_level(51), ChannelPushLevel::Mentions);
+
+        assert!(should_emit_channel_wake(ChannelPushLevel::All));
+        assert!(!should_emit_channel_wake(ChannelPushLevel::Mentions));
+        assert!(!should_emit_channel_wake(ChannelPushLevel::Muted));
+
+        assert!(channel_wake_ciphertext("channel", 100, Some(vec![1, 2])).is_some());
+        assert!(channel_wake_ciphertext("channel", 101, Some(vec![1, 2])).is_none());
+        assert!(channel_wake_ciphertext("group", 500, Some(vec![1, 2])).is_some());
+        assert!(channel_wake_ciphertext("direct", 500, Some(vec![1, 2])).is_some());
     }
 }

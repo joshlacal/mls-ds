@@ -16,6 +16,7 @@ use crate::storage::DbPool;
 mod accept_conversation;
 mod acknowledge_entries;
 mod approve_device;
+mod channel_push;
 mod context;
 mod conversation_state;
 mod create_conversation;
@@ -364,6 +365,14 @@ where
         .route(
             &xrpc_path(ChatEndpoint::RegisterPushGateway),
             spost(register_push_gateway::handle).layer(DefaultBodyLimit::max(65_536)),
+        )
+        .route(
+            "/xrpc/blue.catbird.chat.setConversationPushLevel",
+            spost(channel_push::handle_set).layer(DefaultBodyLimit::max(16_384)),
+        )
+        .route(
+            "/xrpc/blue.catbird.chat.getConversationPushLevel",
+            sget(channel_push::handle_get),
         )
         .route(
             &xrpc_path(ChatEndpoint::RelaySpaceCredential),

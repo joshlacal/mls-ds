@@ -86,6 +86,12 @@ pub(crate) async fn lock_wipe_request_budget(
 /// Attach the signed close entry to the `conversationClosed` event this
 /// transaction's close produced. `first_event_position` is the close
 /// operation's first applied event; the close event is at or after it.
+///
+/// For `channel` conversations, also snapshot each entitled device's final
+/// membership interval into `chat.channel_close_memberships` BEFORE the `O7`
+/// wipe deletes `chat.application_intervals`, `chat.participants`, and
+/// `chat.channel_events`, so devices can still observe `conversationClosed`
+/// via `subscribeEvents` and fetch the retained tombstone via `getEntries`.
 pub(crate) async fn attach_local_close_entry(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -103,7 +109,76 @@ pub(crate) async fn attach_local_close_entry(
     .bind(conversation_id.hyphenated().to_string())
     .fetch_one(&mut **transaction)
     .await?;
-    insert_attachment(transaction, event_position, None, None, entry).await
+    insert_attachment(transaction, event_position, None, None, entry).await?;
+
+    let conversation_kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM chat.conversations WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    if conversation_kind.as_deref() == Some("channel") {
+        let has_table: bool =
+            sqlx::query_scalar("SELECT to_regclass('chat.channel_close_memberships') IS NOT NULL")
+                .fetch_one(&mut **transaction)
+                .await?;
+        if has_table {
+            let terminal_seq = entry.get("seq").and_then(Value::as_i64).unwrap_or(0).max(0);
+            sqlx::query(
+                r#"
+                WITH raw_members AS (
+                    SELECT ai.recipient_did AS user_did,
+                           ai.recipient_device_id AS device_id,
+                           GREATEST(ai.start_seq, 0) AS start_seq,
+                           GREATEST(COALESCE(ai.terminal_seq, $3), GREATEST(ai.start_seq, 0)) AS terminal_seq
+                      FROM chat.application_intervals ai
+                     WHERE ai.conversation_id = $2
+                    UNION ALL
+                    SELECT tp.recipient_did AS user_did,
+                           tp.recipient_device_id AS device_id,
+                           0::bigint AS start_seq,
+                           GREATEST(tp.terminal_seq, 0) AS terminal_seq
+                      FROM chat.application_schedule_terminal_proofs tp
+                     WHERE tp.conversation_id = $2
+                    UNION ALL
+                    SELECT p.user_did AS user_did,
+                           d.device_id AS device_id,
+                           0::bigint AS start_seq,
+                           $3::bigint AS terminal_seq
+                      FROM chat.participants p
+                      JOIN chat.devices d ON d.user_did = p.user_did
+                     WHERE p.conversation_id = $2
+                       AND p.current_membership
+                       AND d.status = 'active'
+                ),
+                grouped AS (
+                    SELECT rm.user_did,
+                           rm.device_id,
+                           MIN(rm.start_seq) AS final_start_seq,
+                           MAX(rm.terminal_seq) AS final_terminal_seq
+                      FROM raw_members rm
+                      JOIN chat.devices d
+                        ON d.user_did = rm.user_did AND d.device_id = rm.device_id
+                     GROUP BY rm.user_did, rm.device_id
+                )
+                INSERT INTO chat.channel_close_memberships (
+                    event_position, conversation_id, user_did, device_id,
+                    final_start_seq, final_terminal_seq
+                )
+                SELECT $1, $2, g.user_did, g.device_id,
+                       g.final_start_seq,
+                       GREATEST(g.final_terminal_seq, g.final_start_seq)
+                  FROM grouped g
+                ON CONFLICT (event_position, user_did, device_id) DO NOTHING
+                "#,
+            )
+            .bind(event_position)
+            .bind(conversation_id)
+            .bind(terminal_seq)
+            .execute(&mut **transaction)
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Serialize acceptance of a remote close with invite membership handoffs.
@@ -203,6 +278,174 @@ pub(crate) async fn append_remote_close_event(
     )
     .fetch_one(&mut **transaction)
     .await?;
+
+    let payload_bytes = encode(&json!({
+        "$type": "blue.catbird.chat.defs#conversationClosedEvent",
+        "conversationId": conversation_id.hyphenated().to_string(),
+        "conversationKind": conversation_kind,
+        "terminalSeq": terminal_seq,
+    }))?;
+    let event_id = crate::sim_hooks::mint_entry_uuid_v4(
+        b"federation.close.event",
+        &[conversation_id.as_bytes(), entry_id.as_bytes()],
+    );
+
+    if conversation_kind == "channel" {
+        // Channels write zero chat.event_recipients rows and acquire no
+        // per-device FOR UPDATE locks; retain close authorization in
+        // chat.channel_close_memberships from both explicit audience (legacy
+        // peers) and local channel membership state before the wipe runs.
+        let event_position = append_event(
+            transaction,
+            &NewEvent {
+                event_id,
+                event_kind: EventKind::ConversationClosed,
+                payload_bytes,
+                created_at,
+                protocol_instance_id,
+            },
+        )
+        .await?;
+        enqueue_outbox(
+            transaction,
+            crate::sim_hooks::mint_entry_uuid_v4(
+                b"federation.close.outbox",
+                &[conversation_id.as_bytes(), event_id.as_bytes()],
+            ),
+            event_position,
+            OutboxWorkKind::Stream,
+            created_at,
+        )
+        .await?;
+        insert_attachment(
+            transaction,
+            event_position,
+            Some(source_ds_did),
+            source_authority_bytes,
+            entry,
+        )
+        .await?;
+        let has_table: bool =
+            sqlx::query_scalar("SELECT to_regclass('chat.channel_close_memberships') IS NOT NULL")
+                .fetch_one(&mut **transaction)
+                .await?;
+        if has_table {
+            let safe_terminal = terminal_seq.max(0);
+            let explicit_dids: Vec<String> = audience.iter().map(|(d, _)| d.clone()).collect();
+            let explicit_ids: Vec<Uuid> = audience.iter().map(|(_, id)| *id).collect();
+            let has_remote_memberships: bool = sqlx::query_scalar(
+                "SELECT to_regclass('chat.remote_group_memberships') IS NOT NULL",
+            )
+            .fetch_one(&mut **transaction)
+            .await?;
+            let sql = if has_remote_memberships {
+                r#"
+                WITH raw_members AS (
+                    SELECT u.user_did, u.device_id, 0::bigint AS start_seq, $3::bigint AS terminal_seq
+                      FROM unnest($4::text[], $5::uuid[]) AS u(user_did, device_id)
+                    UNION ALL
+                    SELECT ai.recipient_did AS user_did,
+                           ai.recipient_device_id AS device_id,
+                           GREATEST(ai.start_seq, 0) AS start_seq,
+                           GREATEST(COALESCE(ai.terminal_seq, $3), GREATEST(ai.start_seq, 0)) AS terminal_seq
+                      FROM chat.application_intervals ai
+                     WHERE ai.conversation_id = $2
+                    UNION ALL
+                    SELECT p.user_did AS user_did,
+                           d.device_id AS device_id,
+                           0::bigint AS start_seq,
+                           $3::bigint AS terminal_seq
+                      FROM chat.participants p
+                      JOIN chat.devices d ON d.user_did = p.user_did
+                     WHERE p.conversation_id = $2
+                       AND p.current_membership
+                       AND d.status = 'active'
+                    UNION ALL
+                    SELECT rm.user_did AS user_did,
+                           d.device_id AS device_id,
+                           0::bigint AS start_seq,
+                           $3::bigint AS terminal_seq
+                      FROM chat.remote_group_memberships rm
+                      JOIN chat.devices d ON d.user_did = rm.user_did
+                     WHERE rm.conversation_id = $2
+                       AND d.status = 'active'
+                ),
+                grouped AS (
+                    SELECT rm.user_did,
+                           rm.device_id,
+                           MIN(rm.start_seq) AS final_start_seq,
+                           MAX(rm.terminal_seq) AS final_terminal_seq
+                      FROM raw_members rm
+                      JOIN chat.devices d
+                        ON d.user_did = rm.user_did AND d.device_id = rm.device_id
+                     GROUP BY rm.user_did, rm.device_id
+                )
+                INSERT INTO chat.channel_close_memberships (
+                    event_position, conversation_id, user_did, device_id,
+                    final_start_seq, final_terminal_seq
+                )
+                SELECT $1, $2, g.user_did, g.device_id,
+                       g.final_start_seq,
+                       GREATEST(g.final_terminal_seq, g.final_start_seq)
+                  FROM grouped g
+                ON CONFLICT (event_position, user_did, device_id) DO NOTHING
+                "#
+            } else {
+                r#"
+                WITH raw_members AS (
+                    SELECT u.user_did, u.device_id, 0::bigint AS start_seq, $3::bigint AS terminal_seq
+                      FROM unnest($4::text[], $5::uuid[]) AS u(user_did, device_id)
+                    UNION ALL
+                    SELECT ai.recipient_did AS user_did,
+                           ai.recipient_device_id AS device_id,
+                           GREATEST(ai.start_seq, 0) AS start_seq,
+                           GREATEST(COALESCE(ai.terminal_seq, $3), GREATEST(ai.start_seq, 0)) AS terminal_seq
+                      FROM chat.application_intervals ai
+                     WHERE ai.conversation_id = $2
+                    UNION ALL
+                    SELECT p.user_did AS user_did,
+                           d.device_id AS device_id,
+                           0::bigint AS start_seq,
+                           $3::bigint AS terminal_seq
+                      FROM chat.participants p
+                      JOIN chat.devices d ON d.user_did = p.user_did
+                     WHERE p.conversation_id = $2
+                       AND p.current_membership
+                       AND d.status = 'active'
+                ),
+                grouped AS (
+                    SELECT rm.user_did,
+                           rm.device_id,
+                           MIN(rm.start_seq) AS final_start_seq,
+                           MAX(rm.terminal_seq) AS final_terminal_seq
+                      FROM raw_members rm
+                      JOIN chat.devices d
+                        ON d.user_did = rm.user_did AND d.device_id = rm.device_id
+                     GROUP BY rm.user_did, rm.device_id
+                )
+                INSERT INTO chat.channel_close_memberships (
+                    event_position, conversation_id, user_did, device_id,
+                    final_start_seq, final_terminal_seq
+                )
+                SELECT $1, $2, g.user_did, g.device_id,
+                       g.final_start_seq,
+                       GREATEST(g.final_terminal_seq, g.final_start_seq)
+                  FROM grouped g
+                ON CONFLICT (event_position, user_did, device_id) DO NOTHING
+                "#
+            };
+            sqlx::query(sql)
+                .bind(event_position)
+                .bind(conversation_id)
+                .bind(safe_terminal)
+                .bind(&explicit_dids)
+                .bind(&explicit_ids)
+                .execute(&mut **transaction)
+                .await?;
+        }
+        return Ok(Some(event_position));
+    }
+
     let mut recipients = Vec::with_capacity(audience.len());
     for (user_did, device_id) in audience {
         sqlx::query("SELECT 1 FROM chat.devices WHERE user_did = $1 AND device_id = $2 FOR UPDATE")
@@ -226,16 +469,6 @@ pub(crate) async fn append_remote_close_event(
         });
     }
 
-    let payload_bytes = encode(&json!({
-        "$type": "blue.catbird.chat.defs#conversationClosedEvent",
-        "conversationId": conversation_id.hyphenated().to_string(),
-        "conversationKind": conversation_kind,
-        "terminalSeq": terminal_seq,
-    }))?;
-    let event_id = crate::sim_hooks::mint_entry_uuid_v4(
-        b"federation.close.event",
-        &[conversation_id.as_bytes(), entry_id.as_bytes()],
-    );
     let event_position = append_event(
         transaction,
         &NewEvent {
@@ -286,22 +519,57 @@ pub(crate) async fn retained_close_entry_for_device(
     if !table_exists {
         return Ok(None);
     }
-    let bytes: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT terminal.entry_bytes \
-           FROM chat.event_recipients recipient \
-           JOIN chat.events event USING (event_position) \
-           JOIN chat.conversation_close_terminal_entries terminal USING (event_position) \
-          WHERE recipient.user_did = $1 \
-            AND recipient.device_id = $2 \
-            AND event.event_kind = 'conversationClosed' \
-            AND convert_from(event.payload_bytes, 'UTF8')::jsonb->>'conversationId' = $3 \
-          ORDER BY event.event_position DESC LIMIT 1",
-    )
-    .bind(user_did)
-    .bind(device_id)
-    .bind(conversation_id.hyphenated().to_string())
-    .fetch_optional(&mut **transaction)
-    .await?;
+    let has_channel_close_table: bool =
+        sqlx::query_scalar("SELECT to_regclass('chat.channel_close_memberships') IS NOT NULL")
+            .fetch_one(&mut **transaction)
+            .await?;
+    let bytes: Option<Vec<u8>> = if has_channel_close_table {
+        sqlx::query_scalar(
+            "SELECT entry_bytes FROM ( \
+                 SELECT event.event_position, terminal.entry_bytes \
+                   FROM chat.event_recipients recipient \
+                   JOIN chat.events event USING (event_position) \
+                   JOIN chat.conversation_close_terminal_entries terminal USING (event_position) \
+                  WHERE recipient.user_did = $1 \
+                    AND recipient.device_id = $2 \
+                    AND event.event_kind = 'conversationClosed' \
+                    AND convert_from(event.payload_bytes, 'UTF8')::jsonb->>'conversationId' = $3 \
+                 UNION ALL \
+                 SELECT event.event_position, terminal.entry_bytes \
+                   FROM chat.channel_close_memberships ccm \
+                   JOIN chat.events event USING (event_position) \
+                   JOIN chat.conversation_close_terminal_entries terminal USING (event_position) \
+                  WHERE ccm.conversation_id = $4 \
+                    AND ccm.user_did = $1 \
+                    AND ccm.device_id = $2 \
+                    AND event.event_kind = 'conversationClosed' \
+             ) retained \
+             ORDER BY event_position DESC LIMIT 1",
+        )
+        .bind(user_did)
+        .bind(device_id)
+        .bind(conversation_id.hyphenated().to_string())
+        .bind(conversation_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT terminal.entry_bytes \
+               FROM chat.event_recipients recipient \
+               JOIN chat.events event USING (event_position) \
+               JOIN chat.conversation_close_terminal_entries terminal USING (event_position) \
+              WHERE recipient.user_did = $1 \
+                AND recipient.device_id = $2 \
+                AND event.event_kind = 'conversationClosed' \
+                AND convert_from(event.payload_bytes, 'UTF8')::jsonb->>'conversationId' = $3 \
+              ORDER BY event.event_position DESC LIMIT 1",
+        )
+        .bind(user_did)
+        .bind(device_id)
+        .bind(conversation_id.hyphenated().to_string())
+        .fetch_optional(&mut **transaction)
+        .await?
+    };
     let Some(bytes) = bytes else {
         return Ok(None);
     };

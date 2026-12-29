@@ -112,6 +112,9 @@ async fn a_group_mirror_stores_only_its_sequencers_signed_account_deletion_verba
             entry,
             close_authority: None,
             migration_reset_request_entry: None,
+            channel_broadcast: None,
+            channel_leaf_count: None,
+            channel_member_count: None,
         })
         .unwrap();
         scope_sim_ds(
@@ -250,6 +253,9 @@ async fn mirror_serves_device_evidence(pad_to: usize, key_proof_len: usize) {
         entry: genuine.clone(),
         close_authority: None,
         migration_reset_request_entry: None,
+        channel_broadcast: None,
+        channel_leaf_count: None,
+        channel_member_count: None,
     })
     .unwrap();
     let response = scope_sim_ds(
@@ -372,6 +378,9 @@ async fn a_group_mirror_verifies_new_and_archived_deletions_after_a_key_rotation
             entry,
             close_authority: None,
             migration_reset_request_entry: None,
+            channel_broadcast: None,
+            channel_leaf_count: None,
+            channel_member_count: None,
         })
         .unwrap();
         scope_sim_ds(

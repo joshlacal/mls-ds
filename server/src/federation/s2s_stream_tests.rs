@@ -1089,6 +1089,9 @@ impl GroupStream {
                 }),
                 close_authority: None,
                 migration_reset_request_entry: None,
+                channel_broadcast: None,
+                channel_leaf_count: None,
+                channel_member_count: None,
             },
         );
         let mut tx = self.seq_pool.begin().await.unwrap();
@@ -1648,6 +1651,9 @@ impl GroupStream {
                 entry,
                 close_authority: None,
                 migration_reset_request_entry: None,
+                channel_broadcast: None,
+                channel_leaf_count: None,
+                channel_member_count: None,
             },
         );
         let mut tx = self.seq_pool.begin().await.unwrap();

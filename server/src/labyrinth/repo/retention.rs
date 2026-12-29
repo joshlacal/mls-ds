@@ -542,8 +542,8 @@ pub async fn sequence_account_deleted_entry(
     evidence: Option<&AccountDeletionEvidence>,
 ) -> LabyrinthResult<Option<Value>> {
     // A remote sequencer owns a mirror's seq chain: it learns of the deletion by relay.
-    let head: Option<(i64, i64, i64)> = sqlx::query_as(
-        "SELECT current_generation, current_state_version, next_entry_seq \
+    let head: Option<(String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT kind, current_generation, current_state_version, next_entry_seq \
            FROM chat.conversations \
           WHERE conversation_id = $1 AND lifecycle = 'active' AND NOT is_remote \
           FOR UPDATE",
@@ -551,7 +551,7 @@ pub async fn sequence_account_deleted_entry(
     .bind(conversation_id)
     .fetch_optional(&mut **tx)
     .await?;
-    let Some((generation, state_version, seq)) = head else {
+    let Some((conversation_kind, generation, state_version, seq)) = head else {
         return Ok(None);
     };
     let legacy_id = account_deleted_entry_id(conversation_id, did, deleted_at);
@@ -739,18 +739,66 @@ pub async fn sequence_account_deleted_entry(
     .execute(&mut **tx)
     .await?;
 
-    sqlx::query(
-        "INSERT INTO chat.entry_recipients (conversation_id, seq, user_did, device_id, entitlement_kind) \
-         SELECT DISTINCT m.conversation_id, $2, m.user_did, m.device_id, 'control' \
-           FROM chat.member_devices m \
-          WHERE m.conversation_id = $1 AND m.generation = $3 AND m.active \
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(conversation_id)
-    .bind(seq)
-    .bind(generation)
-    .execute(&mut **tx)
-    .await?;
+    if conversation_kind == "channel" {
+        // Channel retention/account-deletion control events write zero per-recipient
+        // `chat.entry_recipients` / `chat.event_recipients` rows and append one
+        // `chat.channel_events` row instead (Spec §6.6 item 3).
+        let protocol_instance_id: Uuid = sqlx::query_scalar(
+            "SELECT protocol_instance_id FROM chat.protocol_instances WHERE singleton FOR SHARE",
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        let payload_bytes = format!(
+            r#"{{"$type":"blue.catbird.chat.defs#conversationChangedEvent","conversationId":"{}"}}"#,
+            conversation_id.hyphenated()
+        )
+        .into_bytes();
+        let event_position = crate::chat_protocol::repository::delivery::append_event(
+            tx,
+            &crate::chat_protocol::repository::delivery::NewEvent {
+                event_id: Uuid::new_v4(),
+                event_kind:
+                    crate::chat_protocol::repository::delivery::EventKind::ConversationChanged,
+                payload_bytes,
+                created_at: at,
+                protocol_instance_id,
+            },
+        )
+        .await
+        .map_err(|_| LabyrinthError::internal())?;
+        crate::chat_protocol::repository::delivery::insert_channel_event(
+            tx,
+            conversation_id,
+            event_position,
+            generation,
+            Some(seq),
+            at,
+        )
+        .await
+        .map_err(|_| LabyrinthError::internal())?;
+        crate::chat_protocol::repository::delivery::enqueue_outbox(
+            tx,
+            Uuid::new_v4(),
+            event_position,
+            crate::chat_protocol::repository::delivery::OutboxWorkKind::Stream,
+            at,
+        )
+        .await
+        .map_err(|_| LabyrinthError::internal())?;
+    } else {
+        sqlx::query(
+            "INSERT INTO chat.entry_recipients (conversation_id, seq, user_did, device_id, entitlement_kind) \
+             SELECT DISTINCT m.conversation_id, $2, m.user_did, m.device_id, 'control' \
+               FROM chat.member_devices m \
+              WHERE m.conversation_id = $1 AND m.generation = $3 AND m.active \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(conversation_id)
+        .bind(seq)
+        .bind(generation)
+        .execute(&mut **tx)
+        .await?;
+    }
 
     // Every remote home gets the signed entry in seq order, exactly as `getEntries`
     // presents it.

@@ -2212,7 +2212,9 @@ async fn channel_multi_member_admin_close_wipes_and_delivers_tombstone() {
         assert_eq!(count, 0, "O7 wipe must clear {table}");
     }
 
-    // Verify `conversationClosed` terminal event was delivered to ALL active (admin, member_b) AND former (former_c) devices!
+    // Verify `conversationClosed` terminal event was authorized via `chat.channel_close_memberships`
+    // (zero `chat.event_recipients` rows per Wave 2 §6.6 #5) for ALL active (admin, member_b)
+    // AND former (former_c) devices!
     for (label, ident) in [
         ("admin", &admin),
         ("member_b", &member_b),
@@ -2221,16 +2223,18 @@ async fn channel_multi_member_admin_close_wipes_and_delivers_tombstone() {
         let delivered: bool = sqlx::query_scalar(
             "SELECT EXISTS( \
                 SELECT 1 FROM chat.events e \
-                JOIN chat.event_recipients r USING (event_position) \
+                JOIN chat.channel_close_memberships m USING (event_position) \
                 JOIN chat.conversation_close_terminal_entries t USING (event_position) \
                WHERE e.event_kind = 'conversationClosed' \
-                 AND r.user_did = $1 AND r.device_id = $2 \
-                 AND convert_from(e.payload_bytes, 'UTF8')::jsonb->>'conversationId' = $3 \
+                 AND m.conversation_id = $3 \
+                 AND m.user_did = $1 AND m.device_id = $2 \
+                 AND convert_from(e.payload_bytes, 'UTF8')::jsonb->>'conversationId' = $4 \
                  AND convert_from(e.payload_bytes, 'UTF8')::jsonb->>'conversationKind' = 'channel' \
              )",
         )
         .bind(&ident.device.did)
         .bind(ident.device.device_id)
+        .bind(channel_id)
         .bind(channel_id.to_string())
         .fetch_one(&pool)
         .await

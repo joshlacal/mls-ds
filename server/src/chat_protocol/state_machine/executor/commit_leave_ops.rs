@@ -362,14 +362,16 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_generic_com
 
     // 8. Audience + events.
     let recipients = build_entry_recipients(&ctx.entry_recipients)?;
-    delivery::insert_entry_recipients(
-        transaction,
-        conversation_id,
-        u64::try_from(seq_i64).unwrap(),
-        &recipients,
-    )
-    .await?;
-    let event_positions = write_events(transaction, ctx, None).await?;
+    if !recipients.is_empty() {
+        delivery::insert_entry_recipients(
+            transaction,
+            conversation_id,
+            u64::try_from(seq_i64).unwrap(),
+            &recipients,
+        )
+        .await?;
+    }
+    let event_positions = write_events(transaction, plan, ctx, None).await?;
     // Supersede prior-coordinate open work (requests/reservations/packages) +
     // any prior pending Welcome the epoch change retired.
     let receipt =
@@ -847,14 +849,16 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_leave_fulfi
 
     // 11. Audience + events.
     let recipients = build_entry_recipients(&ctx.entry_recipients)?;
-    delivery::insert_entry_recipients(
-        transaction,
-        conversation_id,
-        u64::try_from(seq_i64).unwrap(),
-        &recipients,
-    )
-    .await?;
-    let event_positions = write_events(transaction, ctx, None).await?;
+    if !recipients.is_empty() {
+        delivery::insert_entry_recipients(
+            transaction,
+            conversation_id,
+            u64::try_from(seq_i64).unwrap(),
+            &recipients,
+        )
+        .await?;
+    }
+    let event_positions = write_events(transaction, plan, ctx, None).await?;
 
     // 12. Shared prior-bound supersession + welcome supersession + reset/leave
     //     STALING + the silent-drop reconciliation (own recovery/reservation/

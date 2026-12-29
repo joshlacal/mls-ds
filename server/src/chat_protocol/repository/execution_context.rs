@@ -1918,6 +1918,47 @@ async fn required_conversation_event_scope(
         plan.effects().kind(),
         PlanKind::WelcomeAcknowledgement | PlanKind::WelcomeRejection | PlanKind::WelcomeExpiry
     );
+    if plan.state().kind == ConversationKind::Channel {
+        // Channels write channel-scoped events (zero per-recipient event_recipients
+        // rows), so only the actor, Welcome recipients, newly opened leaves, and
+        // newly added principals require pre-head identity locks.
+        let mut principals = vec![device_did(actor)?];
+        for change in plan.effects().leaf_changes() {
+            if change.before().is_none() {
+                if let Some(after) = change.after() {
+                    let did = device_did(after.device())?;
+                    principals.push(did.clone());
+                    exact.push(CanonicalDeviceIdentity::new(
+                        did,
+                        device_uuid(after.device()),
+                    ));
+                }
+            }
+        }
+        for change in plan.effects().participant_changes() {
+            if change.before().is_none() {
+                if let Some(after) = change.after() {
+                    let did = String::from_utf8(after.principal().as_bytes().to_vec())
+                        .map_err(|_| ExecutionContextHydrationError::OutOfDomain)?;
+                    principals.push(did);
+                }
+            }
+        }
+        let seed = CanonicalLockScope::new(principals, exact)
+            .map_err(|_| ExecutionContextHydrationError::AudienceMismatch)?;
+        if terminal_welcome {
+            return Ok(seed);
+        }
+        return discover_conversation_event_lock_scope(
+            transaction,
+            Uuid::from_bytes(*plan.state().coordinate.conversation_id()),
+            &seed,
+            &[],
+            false,
+        )
+        .await
+        .map_err(|_| ExecutionContextHydrationError::AudienceMismatch);
+    }
     let prospective_principals = if terminal_welcome {
         Vec::new()
     } else {
@@ -2012,27 +2053,31 @@ async fn hydrate_execution_context_inner_with_g6(
         plan.effects().kind(),
         PlanKind::WelcomeAcknowledgement | PlanKind::WelcomeRejection | PlanKind::WelcomeExpiry
     );
-    let (normal_audience, historical_audience, invitee_audience) = if g6_prelude.is_some() {
-        // G6 locked the exact device-global scope before conversation heads.
-        // Device revocation is entryless and has no broad primary event, so its
-        // only recipients are the pending-Welcome recipients projected below.
-        (Vec::new(), Vec::new(), Vec::new())
-    } else if plan.effects().kind() == PlanKind::Close {
-        (
-            Vec::new(),
-            historical_schedule_audience(transaction, conversation_id, &facts.actor).await?,
-            Vec::new(),
-        )
-    } else if terminal_welcome {
-        // A terminal Welcome event has one historical recipient fixed by the
-        // locked Welcome itself. Do not relock the conversation's broad current
-        // audience: `event()` below takes the exact recipient's device-global
-        // serialization lock before reading its predecessor.
-        (Vec::new(), Vec::new(), Vec::new())
-    } else {
-        let (audience, invitees) = standard_audience(transaction, plan, &facts.actor).await?;
-        (audience, Vec::new(), invitees)
-    };
+    let is_channel = plan.state().kind == ConversationKind::Channel;
+    let (normal_audience, historical_audience, invitee_audience) =
+        if g6_prelude.is_some() || is_channel {
+            // G6 locked the exact device-global scope before conversation heads.
+            // Channels use channel-scoped events (`chat.channel_events`) with zero
+            // per-recipient `chat.event_recipients` / `chat.entry_recipients` rows,
+            // so neither `standard_audience` nor `historical_schedule_audience` is
+            // locked or populated for channels.
+            (Vec::new(), Vec::new(), Vec::new())
+        } else if plan.effects().kind() == PlanKind::Close {
+            (
+                Vec::new(),
+                historical_schedule_audience(transaction, conversation_id, &facts.actor).await?,
+                Vec::new(),
+            )
+        } else if terminal_welcome {
+            // A terminal Welcome event has one historical recipient fixed by the
+            // locked Welcome itself. Do not relock the conversation's broad current
+            // audience: `event()` below takes the exact recipient's device-global
+            // serialization lock before reading its predecessor.
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let (audience, invitees) = standard_audience(transaction, plan, &facts.actor).await?;
+            (audience, Vec::new(), invitees)
+        };
     let actor_row = match g6_prelude {
         Some(prelude) => g6_actor(plan, &facts, prelude)?,
         None => lock_actor(transaction, &facts).await?,
@@ -2066,11 +2111,12 @@ async fn hydrate_execution_context_inner_with_g6(
         .iter()
         .map(|(device, _)| device.clone())
         .collect::<BTreeSet<_>>();
-    let entry_recipients = if plan
-        .effects()
-        .head_cas()
-        .and_then(|head| head.allocated_entry_id())
-        .is_none()
+    let entry_recipients = if is_channel
+        || plan
+            .effects()
+            .head_cas()
+            .and_then(|head| head.allocated_entry_id())
+            .is_none()
     {
         Vec::new()
     } else if plan.effects().kind() == PlanKind::Close {
@@ -2154,7 +2200,11 @@ async fn hydrate_execution_context_inner_with_g6(
     let primary_kind = primary_event_kind(plan);
     let events = match (primary_kind, artifacts.primary_event_payload.clone()) {
         (Some(kind), Some(payload)) => {
-            let recipients = if kind == EventKind::ConversationClosed {
+            let recipients = if is_channel {
+                // Channel control events write one row to `chat.channel_events`
+                // with zero `chat.event_recipients` rows and zero audience device locks.
+                Vec::new()
+            } else if kind == EventKind::ConversationClosed {
                 historical_audience
                     .iter()
                     .cloned()

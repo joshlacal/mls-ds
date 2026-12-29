@@ -271,14 +271,16 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_zero_leaf_l
 
     // 7. Audience + events.
     let recipients = build_entry_recipients(&ctx.entry_recipients)?;
-    delivery::insert_entry_recipients(
-        transaction,
-        conversation_id,
-        u64::try_from(seq_i64).unwrap(),
-        &recipients,
-    )
-    .await?;
-    let event_positions = write_events(transaction, ctx, None).await?;
+    if !recipients.is_empty() {
+        delivery::insert_entry_recipients(
+            transaction,
+            conversation_id,
+            u64::try_from(seq_i64).unwrap(),
+            &recipients,
+        )
+        .await?;
+    }
+    let event_positions = write_events(transaction, plan, ctx, None).await?;
 
     // Supersede prior-coordinate open work the leave retired (an open recovery
     // request / active reservation / reserved package + a prior pending Welcome)
@@ -586,16 +588,18 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_close(
 
     // 9. Retained scheduleTerminal audience + the conversation-close event.
     let recipients = build_entry_recipients(&ctx.entry_recipients)?;
-    delivery::insert_entry_recipients(
-        transaction,
-        conversation_id,
-        u64::try_from(seq_i64).unwrap(),
-        &recipients,
-    )
-    .await?;
-    let mut chain = close_event_chain(ctx, effects, transition_id)?;
+    if !recipients.is_empty() {
+        delivery::insert_entry_recipients(
+            transaction,
+            conversation_id,
+            u64::try_from(seq_i64).unwrap(),
+            &recipients,
+        )
+        .await?;
+    }
+    let mut chain = close_event_chain(plan, ctx, effects, transition_id)?;
     let event_positions =
-        write_events_with_cursor(transaction, ctx, Some(&mut chain), None).await?;
+        write_events_with_cursor(transaction, plan, ctx, Some(&mut chain), None).await?;
 
     // 10. Supersede prior-coordinate open work the close retired: an open
     //     leaf-recovery request (Open->Superseded) + its reservation
@@ -648,11 +652,19 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_close(
 /// Welcome's recipient is also in the close's historical audience, so its
 /// disposition chains after the close event instead of sharing its tail.
 fn close_event_chain(
+    plan: &ConversationPersistencePlan,
     ctx: &ExecutionContext,
     effects: &TransitionEffects,
     transition_id: Uuid,
 ) -> Result<EventChainCursor, ExecutorError> {
-    let mut events: Vec<&EventFanout> = ctx.events.iter().collect();
+    let mut events: Vec<&EventFanout> = if plan.state().kind == ConversationKind::Channel {
+        // Channel close events write to `chat.channel_events` with zero
+        // per-recipient `chat.event_recipients` rows, so only superseded
+        // Welcome dispositions participate in the per-device event chain cursor.
+        Vec::new()
+    } else {
+        ctx.events.iter().collect()
+    };
     for change in effects.welcome_changes() {
         let (Some(before), Some(after)) = (change.before(), change.after()) else {
             continue;
@@ -842,14 +854,16 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_reset_reque
 
     // 4. Audience + event.
     let recipients = build_entry_recipients(&ctx.entry_recipients)?;
-    delivery::insert_entry_recipients(
-        transaction,
-        conversation_id,
-        u64::try_from(seq_i64).unwrap(),
-        &recipients,
-    )
-    .await?;
-    let event_positions = write_events(transaction, ctx, historical_write_authority).await?;
+    if !recipients.is_empty() {
+        delivery::insert_entry_recipients(
+            transaction,
+            conversation_id,
+            u64::try_from(seq_i64).unwrap(),
+            &recipients,
+        )
+        .await?;
+    }
+    let event_positions = write_events(transaction, plan, ctx, historical_write_authority).await?;
 
     Ok(AppliedTransition {
         allocated_seq: u64::try_from(seq_i64).unwrap(),
@@ -1035,14 +1049,16 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_leave_reque
 
     // 5. Audience + event.
     let recipients = build_entry_recipients(&ctx.entry_recipients)?;
-    delivery::insert_entry_recipients(
-        transaction,
-        conversation_id,
-        u64::try_from(seq_i64).unwrap(),
-        &recipients,
-    )
-    .await?;
-    let event_positions = write_events(transaction, ctx, None).await?;
+    if !recipients.is_empty() {
+        delivery::insert_entry_recipients(
+            transaction,
+            conversation_id,
+            u64::try_from(seq_i64).unwrap(),
+            &recipients,
+        )
+        .await?;
+    }
+    let event_positions = write_events(transaction, plan, ctx, None).await?;
 
     Ok(AppliedTransition {
         allocated_seq: u64::try_from(seq_i64).unwrap(),

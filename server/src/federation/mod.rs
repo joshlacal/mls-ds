@@ -148,7 +148,12 @@ pub(crate) fn queue_concurrency() -> usize {
 pub const CAPABILITY_BASELINE: &str = "baseline";
 pub const CAPABILITY_RECONCILIATION_V1: &str = "reconciliation-v1";
 pub const CAPABILITY_CANONICAL_PREFIX_BOOTSTRAP_V1: &str = "canonical-prefix-bootstrap-v1";
-const DEFAULT_FEDERATION_CAPABILITIES: &[&str] = &[CAPABILITY_BASELINE];
+/// Channel-scoped S2S relay capability (`D1`, Spec §6.6 item 8): enables one
+/// compact broadcast `deliverGroupEntry` per distinct remote home DS instead
+/// of per-remote-recipient device lists.
+pub const CAPABILITY_CHANNEL_EVENTS_V1: &str = "channel-events-v1";
+const DEFAULT_FEDERATION_CAPABILITIES: &[&str] =
+    &[CAPABILITY_BASELINE, CAPABILITY_CHANNEL_EVENTS_V1];
 
 fn normalize_capability(raw: &str) -> Option<String> {
     let normalized = raw.trim().to_ascii_lowercase();
@@ -201,6 +206,7 @@ pub fn local_federation_capabilities() -> Vec<String> {
         return vec![
             CAPABILITY_BASELINE.to_string(),
             CAPABILITY_CANONICAL_PREFIX_BOOTSTRAP_V1.to_string(),
+            CAPABILITY_CHANNEL_EVENTS_V1.to_string(),
             CAPABILITY_RECONCILIATION_V1.to_string(),
         ];
     }
@@ -270,6 +276,19 @@ pub fn target_supports_capability(
 ) -> bool {
     known_target_capabilities(resolver_capabilities, discovery_payload)
         .is_some_and(|capabilities| capabilities_contain(&capabilities, required))
+}
+
+/// Returns `true` when the remote DS advertises `channel-events-v1`, allowing
+/// compact channel-broadcast relays instead of legacy per-recipient lists.
+pub fn target_supports_channel_events_v1(
+    resolver_capabilities: Option<&[String]>,
+    discovery_payload: Option<&serde_json::Value>,
+) -> bool {
+    target_supports_capability(
+        CAPABILITY_CHANNEL_EVENTS_V1,
+        resolver_capabilities,
+        discovery_payload,
+    )
 }
 
 #[cfg(test)]
@@ -348,6 +367,23 @@ mod tests {
             None,
             Some(&json!({ "federationCapabilities": [CAPABILITY_BASELINE] }))
         ));
+    }
+
+    #[test]
+    fn channel_events_v1_capability_advertised_by_default_and_negotiated() {
+        assert!(local_supports_capability(CAPABILITY_CHANNEL_EVENTS_V1));
+        assert!(target_supports_channel_events_v1(
+            Some(&[
+                CAPABILITY_BASELINE.to_string(),
+                CAPABILITY_CHANNEL_EVENTS_V1.to_string()
+            ]),
+            None,
+        ));
+        assert!(!target_supports_channel_events_v1(
+            Some(&[CAPABILITY_BASELINE.to_string()]),
+            None,
+        ));
+        assert!(!target_supports_channel_events_v1(None, None));
     }
 }
 

@@ -698,6 +698,9 @@ fn close_request(fixture: &CleanSlateApplicationFixture, entry: Value) -> Delive
         entry,
         close_authority: None,
         migration_reset_request_entry: None,
+        channel_broadcast: None,
+        channel_leaf_count: None,
+        channel_member_count: None,
     }
 }
 
@@ -913,6 +916,9 @@ async fn account_deletion_key_outage_stays_retryable() {
         entry: deletion.entry(&authority),
         close_authority: None,
         migration_reset_request_entry: None,
+        channel_broadcast: None,
+        channel_leaf_count: None,
+        channel_member_count: None,
     };
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://127.0.0.1/deletion_key_outage")

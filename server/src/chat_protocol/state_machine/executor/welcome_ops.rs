@@ -135,7 +135,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_leaf_recove
     }
 
     // 3. No control entry (internal op) -> no entry recipients; only events.
-    let event_positions = write_events(transaction, ctx, None).await?;
+    let event_positions = write_events(transaction, plan, ctx, None).await?;
 
     Ok(AppliedTransition {
         // No control entry / seq was allocated; echo the unchanged counter.

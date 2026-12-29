@@ -557,16 +557,87 @@ pub(in crate::chat_protocol::state_machine::executor) async fn append_one_event_
     Ok(position)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ChannelEventScope {
+    conversation_id: Uuid,
+    generation: i64,
+    entry_seq: Option<i64>,
+}
+
+fn channel_event_scope(
+    plan: &ConversationPersistencePlan,
+) -> Result<Option<ChannelEventScope>, ExecutorError> {
+    if plan.state().kind != ConversationKind::Channel {
+        return Ok(None);
+    }
+    let conversation_id = Uuid::from_bytes(*plan.state().coordinate.conversation_id());
+    let generation = checked_i64(plan.state().coordinate.generation())?;
+    let entry_seq = match plan
+        .effects()
+        .head_cas()
+        .and_then(|head| head.allocated_seq())
+    {
+        Some(seq) => Some(checked_i64(seq)?),
+        None => None,
+    };
+    Ok(Some(ChannelEventScope {
+        conversation_id,
+        generation,
+        entry_seq,
+    }))
+}
+
+async fn append_one_channel_event(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ctx: &ExecutionContext,
+    event: &EventFanout,
+    scope: ChannelEventScope,
+) -> Result<i64, ExecutorError> {
+    let position = delivery::append_event(
+        transaction,
+        &NewEvent {
+            event_id: event.event_id,
+            event_kind: event.event_kind,
+            payload_bytes: event.payload_bytes.clone(),
+            created_at: ctx.applied_at,
+            protocol_instance_id: ctx.protocol_instance_id,
+        },
+    )
+    .await?;
+    delivery::insert_channel_event(
+        transaction,
+        scope.conversation_id,
+        position,
+        scope.generation,
+        scope.entry_seq,
+        ctx.applied_at,
+    )
+    .await?;
+    for (outbox_id, work_kind) in &event.outbox {
+        delivery::enqueue_outbox(
+            transaction,
+            *outbox_id,
+            position,
+            *work_kind,
+            ctx.applied_at,
+        )
+        .await?;
+    }
+    Ok(position)
+}
+
 pub(in crate::chat_protocol::state_machine::executor) async fn write_events(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    plan: &ConversationPersistencePlan,
     ctx: &ExecutionContext,
     historical_write_authority: Option<&HistoricalExecutionWriteAuthority>,
 ) -> Result<Vec<i64>, ExecutorError> {
-    write_events_with_cursor(transaction, ctx, None, historical_write_authority).await
+    write_events_with_cursor(transaction, plan, ctx, None, historical_write_authority).await
 }
 
 pub(in crate::chat_protocol::state_machine::executor) async fn write_events_with_cursor(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    plan: &ConversationPersistencePlan,
     ctx: &ExecutionContext,
     mut event_cursor: Option<&mut EventChainCursor>,
     historical_write_authority: Option<&HistoricalExecutionWriteAuthority>,
@@ -586,11 +657,15 @@ pub(in crate::chat_protocol::state_machine::executor) async fn write_events_with
         return Ok(Vec::new());
     }
 
+    let channel_scope = channel_event_scope(plan)?;
     let mut positions = Vec::with_capacity(ctx.events.len());
     for event in &ctx.events {
-        let position =
+        let position = if let Some(scope) = channel_scope {
+            append_one_channel_event(transaction, ctx, event, scope).await?
+        } else {
             append_one_event_with_cursor(transaction, ctx, event, event_cursor.as_deref_mut())
-                .await?;
+                .await?
+        };
         positions.push(position);
     }
     Ok(positions)

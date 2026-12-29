@@ -212,9 +212,38 @@ async fn require_locked_application_audience(
     tx: &mut Transaction<'_, Postgres>,
     coordinate: Coordinate,
     seq: u64,
+    kind: &str,
     scope: &ScopeBoundBusinessAuthority,
 ) -> Result<(), MessageDeliveryError> {
     let seq = i64::try_from(seq).map_err(|_| MessageDeliveryError::Invariant)?;
+    if kind == "channel" {
+        // Channels write a single channel-scoped event row without per-recipient
+        // fan-out or audience device locks. Verify only that the sender holds a
+        // covering interval at `seq` and is locked in the pre-head scope.
+        let sender_covered: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chat.application_intervals \
+              WHERE conversation_id=$1 AND generation=$2 \
+                AND recipient_did=$3 AND recipient_device_id=$4 \
+                AND start_seq<=$5 AND (terminal_seq IS NULL OR terminal_seq>=$5))",
+        )
+        .bind(coordinate.conversation_id)
+        .bind(coordinate.generation)
+        .bind(scope.actor_did())
+        .bind(scope.actor_device_id())
+        .bind(seq)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !sender_covered {
+            return Err(MessageDeliveryError::DeviceNotLeaf);
+        }
+        let sender_locked = scope.devices().iter().any(|locked| {
+            locked.user_did() == scope.actor_did() && locked.device_id() == scope.actor_device_id()
+        });
+        if !sender_locked {
+            return Err(MessageDeliveryError::InvalidCoordinates);
+        }
+        return Ok(());
+    }
     let audience: Vec<(String, Uuid)> = sqlx::query_as(
         "SELECT recipient_did,recipient_device_id FROM chat.application_intervals \
          WHERE conversation_id=$1 AND generation=$2 AND start_seq<=$3 \
@@ -665,7 +694,8 @@ pub(crate) async fn send_with_receipt_signer<T: PublicTransport>(
         if matches!(head.kind.as_str(), "group" | "channel") && head.is_remote {
             return Err(MessageDeliveryError::NotAuthorized);
         }
-        require_locked_application_audience(tx, head.coordinate, head.next_seq, scope).await?;
+        require_locked_application_audience(tx, head.coordinate, head.next_seq, &head.kind, scope)
+            .await?;
         require_recipient_ready(tx, head.coordinate, &scope, &head).await?;
         require_relationship_policy(tx, scope, &head, relationship_authority, traffic_prefetch)
             .await?;

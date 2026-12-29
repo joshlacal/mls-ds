@@ -920,18 +920,65 @@ pub(crate) async fn emit_join_request_event_to_devices(
     .await
 }
 
-/// Emit `conversationChanged` event to all active devices of all current participants.
+/// Emit `conversationChanged` event to all active devices of all current
+/// participants, or as a single channel-scoped event row for `channel`
+/// conversations (zero `chat.event_recipients`, zero audience device locks).
 async fn emit_conversation_changed(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
     created_at: DateTime<Utc>,
 ) -> Result<Option<i64>, InviteLinkRepositoryError> {
-    let devices = current_participant_active_devices(transaction, conversation_id).await?;
     let payload = format!(
         r#"{{"$type":"blue.catbird.chat.defs#conversationChangedEvent","conversationId":"{}"}}"#,
         conversation_id.hyphenated()
     )
     .into_bytes();
+    let channel_head: Option<(String, i64, i64)> = sqlx::query_as(
+        "SELECT kind, current_generation, next_entry_seq FROM chat.conversations WHERE conversation_id = $1",
+    )
+    .bind(conversation_id)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    if let Some((kind, generation, next_entry_seq)) = channel_head {
+        if kind == "channel" {
+            let protocol_instance_id: Uuid = sqlx::query_scalar(
+                "SELECT protocol_instance_id FROM chat.protocol_instances WHERE singleton FOR SHARE",
+            )
+            .fetch_one(&mut **transaction)
+            .await?;
+            let event_position = delivery::append_event(
+                transaction,
+                &NewEvent {
+                    event_id: Uuid::new_v4(),
+                    event_kind: EventKind::ConversationChanged,
+                    payload_bytes: payload,
+                    created_at,
+                    protocol_instance_id,
+                },
+            )
+            .await?;
+            let entry_seq = (next_entry_seq > 1).then_some(next_entry_seq - 1);
+            delivery::insert_channel_event(
+                transaction,
+                conversation_id,
+                event_position,
+                generation,
+                entry_seq,
+                created_at,
+            )
+            .await?;
+            delivery::enqueue_outbox(
+                transaction,
+                Uuid::new_v4(),
+                event_position,
+                OutboxWorkKind::Stream,
+                created_at,
+            )
+            .await?;
+            return Ok(Some(event_position));
+        }
+    }
+    let devices = current_participant_active_devices(transaction, conversation_id).await?;
     emit_event_to_devices(
         transaction,
         EventKind::ConversationChanged,
@@ -1790,6 +1837,16 @@ async fn insert_control_entry_recipients_for_participants(
     conversation_id: Uuid,
     seq: u64,
 ) -> Result<(), InviteLinkRepositoryError> {
+    let conversation_kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM chat.conversations WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    if conversation_kind.as_deref() == Some("channel") {
+        // Channels write zero per-recipient `chat.entry_recipients` rows;
+        // control visibility is authorized via membership intervals/participants.
+        return Ok(());
+    }
     let devices = current_participant_active_devices(transaction, conversation_id).await?;
     let recipients: Vec<EntryRecipient> = devices
         .into_iter()

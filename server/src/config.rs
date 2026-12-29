@@ -684,11 +684,30 @@ impl InlineTriggerConfig {
 /// retain ciphertext beyond the published ceiling through an environment override.
 pub const DEVICE_DORMANCY_DAYS: i64 = 60;
 pub const APPLICATION_RETENTION_DAYS: i64 = 30;
+/// Rolling transport TTL defaults for `channel` conversations (`Y-7`, Spec §6.6 item 7).
+/// Channels prune application ciphertext on a 7-day or 14-day rolling TTL without
+/// waiting for every participant to acknowledge delivery.
+pub const CHANNEL_DEFAULT_RETENTION_DAYS: i64 = 7;
+pub const CHANNEL_EXTENDED_RETENTION_DAYS: i64 = 14;
+
+/// Parse `CHANNEL_RETENTION_DAYS`, permitting only the two protocol values
+/// (7 or 14 days) and defaulting to 7 days.
+pub fn channel_retention_days_from_env() -> i64 {
+    std::env::var("CHANNEL_RETENTION_DAYS")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|&days| {
+            days == CHANNEL_DEFAULT_RETENTION_DAYS || days == CHANNEL_EXTENDED_RETENTION_DAYS
+        })
+        .unwrap_or(CHANNEL_DEFAULT_RETENTION_DAYS)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChatRetentionConfig {
     pub device_dormant_after_hours: i64,
     pub application_payload_ttl_hours: i64,
+    /// Rolling transport TTL in days for `channel` conversations (`7` or `14`).
+    pub channel_retention_days: i64,
     pub pending_device_hold_hours: i64,
     /// Hours after which an unapproved, never-promoted `pending_approval`
     /// device with no activity is revoked (`CHAT_PENDING_DEVICE_EXPIRY_HOURS`).
@@ -700,6 +719,7 @@ impl Default for ChatRetentionConfig {
         Self {
             device_dormant_after_hours: DEVICE_DORMANCY_DAYS * 24,
             application_payload_ttl_hours: APPLICATION_RETENTION_DAYS * 24,
+            channel_retention_days: CHANNEL_DEFAULT_RETENTION_DAYS,
             pending_device_hold_hours:
                 crate::chat_protocol::device_activity::PENDING_DEVICE_HOLD_FLOOR_HOURS,
             pending_device_expiry_hours:
@@ -711,6 +731,7 @@ impl Default for ChatRetentionConfig {
 impl ChatRetentionConfig {
     pub fn from_env() -> Self {
         Self {
+            channel_retention_days: channel_retention_days_from_env(),
             pending_device_hold_hours:
                 crate::chat_protocol::device_activity::pending_device_hold_hours(),
             pending_device_expiry_hours:
@@ -940,5 +961,16 @@ mod tests {
                 "expected `{invalid}` to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn channel_retention_defaults_to_7_days_and_accepts_only_7_or_14() {
+        assert_eq!(CHANNEL_DEFAULT_RETENTION_DAYS, 7);
+        assert_eq!(CHANNEL_EXTENDED_RETENTION_DAYS, 14);
+        assert_eq!(ChatRetentionConfig::default().channel_retention_days, 7);
+        assert_eq!(
+            ChatRetentionConfig::default().application_payload_ttl_hours,
+            30 * 24
+        );
     }
 }

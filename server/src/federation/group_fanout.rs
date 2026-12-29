@@ -245,6 +245,142 @@ async fn prepare_fanout(
     }
     let (c33_peer, c33_home) = c33.filter(|_| kind == "direct" && is_close).unzip();
 
+    if kind == "channel" {
+        // D1 channel broadcast: select distinct remote home DS DIDs from
+        // `chat.participants` (zero `chat.entry_recipients` dependency, 1 relay
+        // per distinct remote home DS regardless of remote member count).
+        let remote_homes: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT p.ds_did \
+               FROM chat.participants p \
+              WHERE p.conversation_id = $1 \
+                AND p.ds_did IS NOT NULL \
+                AND ($2 OR p.current_membership) \
+              ORDER BY p.ds_did ASC",
+        )
+        .bind(convo_id)
+        .bind(is_close)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|e| format!("channel fanout remote homes query failed: {e}"))?;
+        let distinct_homes: BTreeSet<String> = remote_homes
+            .into_iter()
+            .map(|raw| canonical_did(&raw).to_string())
+            .filter(|norm| !norm.is_empty() && !dids_equivalent(norm, &sequencer_did))
+            .collect();
+        if distinct_homes.is_empty() {
+            return Ok(None);
+        }
+        let channel_member_count: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM chat.participants \
+              WHERE conversation_id = $1 AND current_membership AND status = 'active'",
+        )
+        .bind(convo_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| format!("channel fanout member count query failed: {e}"))?;
+        let channel_leaf_count: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM chat.member_devices \
+              WHERE conversation_id = $1 AND generation = $2 AND active",
+        )
+        .bind(convo_id)
+        .bind(generation)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| format!("channel fanout leaf count query failed: {e}"))?;
+
+        let migration_reset_request_entry: Option<Value> = if is_reset_activation_migration {
+            if let Some(reset_request_id) = entry
+                .pointer("/signedRequest/body/resetRequestId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+            {
+                let req_bytes: Option<Vec<u8>> = sqlx::query_scalar(
+                    "SELECT e.accepted_payload_bytes \
+                       FROM chat.reset_requests r \
+                       JOIN chat.entries e \
+                         ON e.conversation_id = r.conversation_id \
+                        AND e.entry_kind = 'blue.catbird.chat.defs#resetRequestEntry' \
+                        AND e.request_digest = r.request_digest \
+                      WHERE r.reset_request_id = $1 AND r.conversation_id = $2 \
+                      ORDER BY e.seq DESC LIMIT 1",
+                )
+                .bind(reset_request_id)
+                .bind(convo_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(|e| format!("migration reset request lookup failed: {e}"))?;
+                req_bytes.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let stored_space_uri: Option<String> = sqlx::query_scalar(
+            "SELECT space_uri FROM chat.conversation_spaces \
+              WHERE conversation_id = $1 AND generation = $2",
+        )
+        .bind(convo_id)
+        .bind(generation)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| format!("channel fanout space lookup failed: {e}"))?;
+        let space_uri = match stored_space_uri {
+            Some(uri) => uri,
+            None => crate::space_host::conversation_space_ref(
+                &sequencer_did,
+                &format!("{convo_id}-{generation}"),
+            )
+            .map_err(|e| format!("channel fanout space URI invalid: {e}"))?
+            .to_string(),
+        };
+
+        let targets = distinct_homes
+            .into_iter()
+            .map(|remote_home_did| RemoteHomeTarget {
+                remote_home_did,
+                request: DeliverGroupEntryRequest {
+                    conversation_id: convo_id,
+                    generation,
+                    space_uri: space_uri.clone(),
+                    recipient_dids: Vec::new(),
+                    recipient_devices: Vec::new(),
+                    entry: entry.clone(),
+                    close_authority: None,
+                    migration_reset_request_entry: migration_reset_request_entry.clone(),
+                    channel_broadcast: Some(true),
+                    channel_leaf_count: Some(channel_leaf_count),
+                    channel_member_count: Some(channel_member_count),
+                },
+            })
+            .collect();
+        let mut fanout = PreparedGroupEntryFanout {
+            sequencer_did,
+            targets,
+            not_before: BTreeMap::new(),
+        };
+        if !is_close {
+            fanout.enqueue(tx).await?;
+            return Ok(Some(fanout));
+        }
+        let queued: Vec<(String, String, Option<DateTime<Utc>>)> = sqlx::query_as(
+            "SELECT target_ds_did, status, claim_expires_at FROM outbound_queue \
+              WHERE convo_id = $1 FOR UPDATE",
+        )
+        .bind(convo_id.to_string())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|e| format!("channel close queue lock failed: {e}"))?;
+        for (home, status, lease) in queued {
+            if let (true, Some(lease)) = (status == "in_flight", lease) {
+                let due = fanout.not_before.entry(home).or_insert(lease);
+                *due = (*due).max(lease);
+            }
+        }
+        return Ok(Some(fanout));
+    }
+
     let rows: Vec<(String, Uuid, String)> = if is_application {
         sqlx::query_as(
             "SELECT DISTINCT ai.recipient_did, ai.recipient_device_id, p.ds_did \
@@ -425,6 +561,9 @@ async fn prepare_fanout(
                 entry: entry.clone(),
                 close_authority: None,
                 migration_reset_request_entry: migration_reset_request_entry.clone(),
+                channel_broadcast: None,
+                channel_leaf_count: None,
+                channel_member_count: None,
             },
         })
         .collect();
@@ -730,6 +869,72 @@ impl PreparedGroupEntryFanout {
     }
 }
 
+/// `D1` S2S federation relay version negotiation (Spec §6.6 item 8):
+/// when the remote home DS advertises `channel-events-v1`, deliver the compact
+/// `channelBroadcast = true` payload (empty per-recipient lists). When the peer
+/// is a legacy DS (capabilities known and lacking `channel-events-v1`), expand
+/// the per-recipient device list for that home DS and clear `channelBroadcast`
+/// so legacy receivers process the entry normally.
+pub async fn adapt_channel_relay_for_peer_capabilities(
+    pool: &DbPool,
+    home: &str,
+    peer_capabilities: Option<&[String]>,
+    mut request: DeliverGroupEntryRequest,
+) -> DeliverGroupEntryRequest {
+    if request.channel_broadcast != Some(true) {
+        return request;
+    }
+    // If the peer explicitly advertises `channel-events-v1`, keep the compact
+    // broadcast payload untouched.
+    if super::target_supports_channel_events_v1(peer_capabilities, None) {
+        return request;
+    }
+    // If peer capabilities are completely absent (unadvertised/test stub without
+    // capability metadata), preserve broadcast unless the peer explicitly
+    // advertised a legacy capability set excluding `channel-events-v1`.
+    let Some(_) = peer_capabilities else {
+        return request;
+    };
+    let seq = request
+        .entry
+        .get("seq")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let rows: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT DISTINCT ai.recipient_did, ai.recipient_device_id \
+           FROM chat.application_intervals ai \
+           JOIN chat.participants p \
+             ON p.conversation_id = ai.conversation_id AND p.user_did = ai.recipient_did \
+          WHERE ai.conversation_id = $1 AND ai.generation = $2 \
+            AND ai.start_seq <= $3 AND (ai.terminal_seq IS NULL OR $3 <= ai.terminal_seq) \
+            AND p.ds_did = $4 \
+         UNION \
+         SELECT DISTINCT p.user_did, d.device_id \
+           FROM chat.participants p \
+           JOIN chat.devices d ON d.user_did = p.user_did \
+          WHERE p.conversation_id = $1 AND p.current_membership \
+            AND p.ds_did = $4 AND d.status = 'active' AND d.revoked_at IS NULL \
+          ORDER BY 1, 2",
+    )
+    .bind(request.conversation_id)
+    .bind(request.generation)
+    .bind(seq)
+    .bind(home)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    if !rows.is_empty() {
+        let mut dids = BTreeSet::new();
+        for (did, _) in &rows {
+            dids.insert(did.clone());
+        }
+        request.recipient_dids = dids.into_iter().collect();
+        request.recipient_devices = rows;
+        request.channel_broadcast = None;
+    }
+    request
+}
+
 /// Send `stream`'s due head, then each successor, until the stream is empty,
 /// its head is in flight elsewhere or not yet due, or a send fails.
 async fn drain_stream(
@@ -753,32 +958,48 @@ async fn drain_stream(
         .pop()
     {
         let sent = match serde_json::from_slice::<DeliverGroupEntryRequest>(&item.payload) {
-            Ok(request) => match resolver.resolve_ds_destination(home).await {
-                Ok(dest) => {
-                    let result = deliver_group_entry_to_remote_home(
-                        &dest,
-                        sequencer_did,
+            Ok(mut request) => {
+                if request.channel_broadcast == Some(true) {
+                    let peer_caps = resolver
+                        .resolve_ds_did(home)
+                        .await
+                        .ok()
+                        .and_then(|ep| ep.federation_capabilities);
+                    request = adapt_channel_relay_for_peer_capabilities(
+                        pool,
                         home,
-                        secret.as_bytes(),
-                        &request,
+                        peer_caps.as_deref(),
+                        request,
                     )
                     .await;
-                    if let Err(ref err) = result {
-                        if matches!(
-                            err,
-                            OutboundError::ConnectionFailed { .. }
-                                | OutboundError::RequestFailed { .. }
-                                | OutboundError::Timeout { .. }
-                        ) {
-                            resolver.invalidate_ds_destination(home).await;
-                        }
-                    }
-                    result
                 }
-                Err(err) => Err(OutboundQueue::outbound_error_from_federation_error(
-                    &err, home,
-                )),
-            },
+                match resolver.resolve_ds_destination(home).await {
+                    Ok(dest) => {
+                        let result = deliver_group_entry_to_remote_home(
+                            &dest,
+                            sequencer_did,
+                            home,
+                            secret.as_bytes(),
+                            &request,
+                        )
+                        .await;
+                        if let Err(ref err) = result {
+                            if matches!(
+                                err,
+                                OutboundError::ConnectionFailed { .. }
+                                    | OutboundError::RequestFailed { .. }
+                                    | OutboundError::Timeout { .. }
+                            ) {
+                                resolver.invalidate_ds_destination(home).await;
+                            }
+                        }
+                        result
+                    }
+                    Err(err) => Err(OutboundQueue::outbound_error_from_federation_error(
+                        &err, home,
+                    )),
+                }
+            }
             Err(err) => Err(OutboundError::InvalidResponse {
                 reason: format!("invalid queued group entry: {err}"),
             }),
