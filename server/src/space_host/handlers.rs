@@ -1018,7 +1018,7 @@ fn inventory_failure(
     }
 }
 
-fn inventory_commitment(rows: &[WriterRow]) -> Result<[u8; 32], InventoryFailure> {
+fn inventory_state(rows: &[WriterRow]) -> Result<[u8; 2048], InventoryFailure> {
     let mut hash = [0u8; 2048];
     let mut previous_did: Option<&str> = None;
     for row in rows {
@@ -1067,7 +1067,83 @@ fn inventory_commitment(rows: &[WriterRow]) -> Result<[u8; 32], InventoryFailure
             })?;
         previous_did = Some(&row.writer_did);
     }
-    Ok(Sha256::digest(hash).into())
+    Ok(hash)
+}
+
+#[cfg(test)]
+fn inventory_commitment(rows: &[WriterRow]) -> Result<[u8; 32], InventoryFailure> {
+    inventory_state(rows).map(|hash| Sha256::digest(hash).into())
+}
+
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+async fn next_inventory_lthash_on_writer_upsert(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    space_uri: &str,
+    prev_space_rev: Option<&str>,
+    current_state: Option<Vec<u8>>,
+    writer_did: &str,
+    old_active: Option<(&str, &str, &[u8; 32])>,
+    new_repo_rev: &str,
+    new_space_rev: &str,
+    new_data_cid: &[u8; 32],
+) -> Result<Option<Vec<u8>>, Response> {
+    let mut state: [u8; 2048] = match current_state {
+        Some(raw) => raw.as_slice().try_into().map_err(|_| {
+            xrpc_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                "stored inventory_lthash_state is not 2048 bytes",
+            )
+        })?,
+        None => {
+            if prev_space_rev.is_some() {
+                return Ok(None);
+            }
+            let has_other_active_writer: bool = sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                     SELECT 1 \
+                       FROM chat.conversation_space_writers \
+                      WHERE space_uri = $1 \
+                        AND writer_did <> $2 \
+                        AND removed_at IS NULL \
+                 )",
+            )
+            .bind(space_uri)
+            .bind(writer_did)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(space_storage_error)?;
+            if has_other_active_writer {
+                return Ok(None);
+            }
+            [0u8; 2048]
+        }
+    };
+    if let Some((old_repo_rev, old_space_rev, old_data_cid)) = old_active {
+        if wire::remove_inventory_entry(
+            &mut state,
+            writer_did,
+            old_repo_rev,
+            old_space_rev,
+            old_data_cid,
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
+    }
+    if wire::add_inventory_entry(
+        &mut state,
+        writer_did,
+        new_repo_rev,
+        new_space_rev,
+        new_data_cid,
+    )
+    .is_err()
+    {
+        return Ok(None);
+    }
+    Ok(Some(state.to_vec()))
 }
 
 fn cursor_mac(key: &[u8; 32], payload: &[u8]) -> [u8; 32] {
@@ -1202,11 +1278,21 @@ fn decode_inventory_cursor(
     })
 }
 
-async fn load_complete_writer_inventory(
+struct InventoryPageResult {
+    snapshot_rev: String,
+    commitment: [u8; 32],
+    rows: Vec<WriterRow>,
+    end: usize,
+    complete: bool,
+}
+
+async fn load_writer_inventory_page(
     runtime: &SpaceHostRuntime,
     conversation_id: Uuid,
     space_uri: &str,
-) -> Result<(String, Vec<WriterRow>, [u8; 32]), InventoryFailure> {
+    cursor: Option<&InventoryCursor>,
+    limit: usize,
+) -> Result<InventoryPageResult, InventoryFailure> {
     let mut tx = runtime.pool().begin().await.map_err(|_| {
         inventory_failure(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1224,8 +1310,10 @@ async fn load_complete_writer_inventory(
                 "could not establish inventory snapshot",
             )
         })?;
-    let status: Option<(Option<String>, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "SELECT latest_space_rev, deleted_at FROM chat.conversation_spaces WHERE space_uri = $1",
+    let status: Option<SpaceRevStateRow> = sqlx::query_as(
+        "SELECT latest_space_rev, deleted_at, inventory_lthash_state \
+           FROM chat.conversation_spaces \
+          WHERE space_uri = $1",
     )
     .bind(space_uri)
     .fetch_optional(&mut *tx)
@@ -1237,7 +1325,7 @@ async fn load_complete_writer_inventory(
             "could not read inventory snapshot revision",
         )
     })?;
-    let Some((latest_space_rev, deleted_at)) = status else {
+    let Some((latest_space_rev, deleted_at, inventory_lthash_state)) = status else {
         return Err(inventory_failure(
             StatusCode::NOT_FOUND,
             "SpaceNotFound",
@@ -1251,6 +1339,133 @@ async fn load_complete_writer_inventory(
             "Space generation is closed",
         ));
     }
+
+    let offset = cursor.map_or(0, |c| c.offset);
+    if let Some(raw_state) = inventory_lthash_state {
+        let state: [u8; 2048] = raw_state.as_slice().try_into().map_err(|_| {
+            inventory_failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                "stored inventory commitment state is malformed",
+            )
+        })?;
+        let commitment: [u8; 32] = Sha256::digest(state).into();
+        let snapshot_rev = latest_space_rev.unwrap_or_else(|| EMPTY_SPACE_SNAPSHOT_REV.to_owned());
+        if snapshot_rev.len() != 13 || decode_tid_micros(&snapshot_rev).is_none() {
+            return Err(inventory_failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                "Space snapshot revision is invalid",
+            ));
+        }
+        if let Some(cursor) = cursor {
+            if cursor.snapshot_rev != snapshot_rev || cursor.commitment != commitment {
+                return Err(inventory_failure(
+                    StatusCode::CONFLICT,
+                    "SnapshotChanged",
+                    "writer inventory changed during pagination",
+                ));
+            }
+        }
+        let limit_plus_one = i64::try_from(limit.saturating_add(1)).map_err(|_| {
+            inventory_failure(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "invalid page limit",
+            )
+        })?;
+        let offset_i64 = i64::try_from(offset).map_err(|_| {
+            inventory_failure(
+                StatusCode::BAD_REQUEST,
+                "InvalidCursor",
+                "inventory cursor offset is out of range",
+            )
+        })?;
+        let mut page_rows: Vec<WriterRow> = sqlx::query_as(
+            "SELECT w.writer_did, w.repo_rev, w.space_rev, w.data_cid, w.removed_at \
+               FROM chat.conversation_space_writers w \
+              WHERE w.space_uri = $2 \
+                AND w.removed_at IS NULL \
+                AND ( \
+                    EXISTS ( \
+                        SELECT 1 \
+                          FROM chat.participants p \
+                         WHERE p.conversation_id = $1 \
+                           AND p.user_did = w.writer_did \
+                           AND p.status IN ('active', 'left', 'removed') \
+                    ) \
+                    OR EXISTS ( \
+                        SELECT 1 \
+                          FROM chat.managed_space_members m \
+                         WHERE m.space_uri = w.space_uri \
+                           AND m.member_did = w.writer_did \
+                           AND m.can_write = TRUE \
+                    ) \
+                ) \
+              ORDER BY w.writer_did ASC \
+              LIMIT $3 OFFSET $4",
+        )
+        .bind(conversation_id)
+        .bind(space_uri)
+        .bind(limit_plus_one)
+        .bind(offset_i64)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| {
+            inventory_failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                "could not read writer inventory page",
+            )
+        })?;
+        tx.commit().await.map_err(|_| {
+            inventory_failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                "could not finish inventory snapshot",
+            )
+        })?;
+        if offset > 0 && page_rows.is_empty() {
+            return Err(inventory_failure(
+                StatusCode::BAD_REQUEST,
+                "InvalidCursor",
+                "inventory cursor is past the terminal page",
+            ));
+        }
+        let has_more = page_rows.len() > limit;
+        if has_more {
+            page_rows.truncate(limit);
+        }
+        let end = offset.saturating_add(page_rows.len());
+        if (end as i64) > MAX_SNAPSHOT_WRITERS || (has_more && (end as i64) >= MAX_SNAPSHOT_WRITERS)
+        {
+            return Err(inventory_failure(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "InventoryTooLarge",
+                "writer inventory exceeds the supported snapshot size",
+            ));
+        }
+        if page_rows
+            .iter()
+            .any(|row| row.space_rev.as_str() > snapshot_rev.as_str())
+        {
+            return Err(inventory_failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                "Space revision precedes a writer revision",
+            ));
+        }
+        return Ok(InventoryPageResult {
+            snapshot_rev,
+            commitment,
+            rows: page_rows,
+            end,
+            complete: !has_more,
+        });
+    }
+
+    // Fallback initialization when `inventory_lthash_state` is NULL: compute once in this
+    // snapshot, persist conditionally if `latest_space_rev` has not advanced, and return the page.
     let rows: Vec<WriterRow> = sqlx::query_as(
         "SELECT w.writer_did, w.repo_rev, w.space_rev, w.data_cid, w.removed_at \
            FROM chat.conversation_space_writers w \
@@ -1302,6 +1517,7 @@ async fn load_complete_writer_inventory(
         ));
     }
     let snapshot_rev = latest_space_rev
+        .clone()
         .or_else(|| rows.iter().map(|row| row.space_rev.clone()).max())
         .unwrap_or_else(|| EMPTY_SPACE_SNAPSHOT_REV.to_owned());
     if snapshot_rev.len() != 13 || decode_tid_micros(&snapshot_rev).is_none() {
@@ -1321,8 +1537,49 @@ async fn load_complete_writer_inventory(
             "Space revision precedes a writer revision",
         ));
     }
-    let commitment = inventory_commitment(&rows)?;
-    Ok((snapshot_rev, rows, commitment))
+    let state = inventory_state(&rows)?;
+    let commitment: [u8; 32] = Sha256::digest(state).into();
+
+    // Best-effort conditional persistence so subsequent pages use the O(1) SQL-paginated path.
+    let _ = sqlx::query(
+        "UPDATE chat.conversation_spaces \
+            SET inventory_lthash_state = $2 \
+          WHERE space_uri = $1 \
+            AND inventory_lthash_state IS NULL \
+            AND latest_space_rev IS NOT DISTINCT FROM $3",
+    )
+    .bind(space_uri)
+    .bind(state.as_slice())
+    .bind(latest_space_rev.as_deref())
+    .execute(runtime.pool())
+    .await;
+
+    if let Some(cursor) = cursor {
+        if cursor.snapshot_rev != snapshot_rev || cursor.commitment != commitment {
+            return Err(inventory_failure(
+                StatusCode::CONFLICT,
+                "SnapshotChanged",
+                "writer inventory changed during pagination",
+            ));
+        }
+    }
+    if offset >= rows.len() && !(offset == 0 && rows.is_empty()) {
+        return Err(inventory_failure(
+            StatusCode::BAD_REQUEST,
+            "InvalidCursor",
+            "inventory cursor is past the terminal page",
+        ));
+    }
+    let end = offset.saturating_add(limit).min(rows.len());
+    let complete = end == rows.len();
+    let page_rows = rows.into_iter().skip(offset).take(end - offset).collect();
+    Ok(InventoryPageResult {
+        snapshot_rev,
+        commitment,
+        rows: page_rows,
+        end,
+        complete,
+    })
 }
 
 fn writer_row_to_json(row: &WriterRow) -> Result<Value, StatusCode> {
@@ -1346,6 +1603,21 @@ fn writer_row_to_json(row: &WriterRow) -> Result<Value, StatusCode> {
         }))
     }
 }
+
+type SpaceRevStateRow = (Option<String>, Option<DateTime<Utc>>, Option<Vec<u8>>);
+type SpaceCounterStatusRow = (
+    Option<String>,
+    Option<DateTime<Utc>>,
+    i64,
+    i64,
+    Option<Vec<u8>>,
+);
+type WriterInventoryRow = (
+    Option<String>,
+    String,
+    Option<Vec<u8>>,
+    Option<DateTime<Utc>>,
+);
 
 async fn list_writers_snapshot(
     runtime: &SpaceHostRuntime,
@@ -1408,29 +1680,22 @@ async fn list_writers_snapshot(
         .get("cursor")
         .map(|cursor| decode_inventory_cursor(runtime.inventory_cursor_key(), space_uri, cursor))
         .transpose()?;
-    let (snapshot_rev, rows, commitment) =
-        load_complete_writer_inventory(runtime, status.conversation_id, space_uri).await?;
-    let offset = cursor.as_ref().map_or(0, |cursor| cursor.offset);
-    if let Some(cursor) = cursor {
-        if cursor.snapshot_rev != snapshot_rev || cursor.commitment != commitment {
-            return Err(inventory_failure(
-                StatusCode::CONFLICT,
-                "SnapshotChanged",
-                "writer inventory changed during pagination",
-            ));
-        }
-    }
-    if offset >= rows.len() && !(offset == 0 && rows.is_empty()) {
-        return Err(inventory_failure(
-            StatusCode::BAD_REQUEST,
-            "InvalidCursor",
-            "inventory cursor is past the terminal page",
-        ));
-    }
-    let end = offset.saturating_add(limit).min(rows.len());
-    let complete = end == rows.len();
-    let mut repos = Vec::with_capacity(end.saturating_sub(offset));
-    for row in &rows[offset..end] {
+    let InventoryPageResult {
+        snapshot_rev,
+        commitment,
+        rows,
+        end,
+        complete,
+    } = load_writer_inventory_page(
+        runtime,
+        status.conversation_id,
+        space_uri,
+        cursor.as_ref(),
+        limit,
+    )
+    .await?;
+    let mut repos = Vec::with_capacity(rows.len());
+    for row in &rows {
         repos.push(writer_row_to_json(row).map_err(|_| {
             inventory_failure(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1766,11 +2031,11 @@ async fn notify_repo_update(
 
     // Acquire parent Space lock before child writer lock (same order as `put_record`)
     // so concurrent writers and first-time writer inserts serialize cleanly without deadlocks.
-    let space_row: Option<(Option<String>, Option<DateTime<Utc>>)> = match sqlx::query_as(
-        "SELECT latest_space_rev, deleted_at \
-           FROM chat.conversation_spaces \
-          WHERE space_uri = $1 \
-          FOR UPDATE",
+    let space_row: Option<SpaceRevStateRow> = match sqlx::query_as(
+        "SELECT latest_space_rev, deleted_at, inventory_lthash_state \
+               FROM chat.conversation_spaces \
+              WHERE space_uri = $1 \
+              FOR UPDATE",
     )
     .bind(space_uri)
     .fetch_optional(&mut *tx)
@@ -1779,7 +2044,7 @@ async fn notify_repo_update(
         Ok(v) => v,
         Err(e) => return space_storage_error(e),
     };
-    let Some((prev_space_rev, deleted_at)) = space_row else {
+    let Some((prev_space_rev, deleted_at, current_inventory_state)) = space_row else {
         return xrpc_err(
             StatusCode::NOT_FOUND,
             "SpaceNotFound",
@@ -1794,9 +2059,10 @@ async fn notify_repo_update(
         );
     }
 
-    let existing_repo_rev: Option<String> = match sqlx::query_scalar(
-        "SELECT repo_rev FROM chat.conversation_space_writers \
-          WHERE space_uri = $1 AND writer_did = $2 AND removed_at IS NULL \
+    let existing_writer: Option<WriterInventoryRow> = match sqlx::query_as(
+        "SELECT repo_rev, space_rev, data_cid, removed_at \
+           FROM chat.conversation_space_writers \
+          WHERE space_uri = $1 AND writer_did = $2 \
           FOR UPDATE",
     )
     .bind(space_uri)
@@ -1804,18 +2070,29 @@ async fn notify_repo_update(
     .fetch_optional(&mut *tx)
     .await
     {
-        Ok(v) => v.flatten(),
+        Ok(v) => v,
         Err(e) => return space_storage_error(e),
     };
-    if let Some(prev_repo_rev) = existing_repo_rev {
-        if input.repo_rev <= prev_repo_rev {
-            return xrpc_err(
-                StatusCode::BAD_REQUEST,
-                "FutureRev",
-                "repoRev must be strictly monotonic",
-            );
+    let old_active_inventory: Option<(String, String, [u8; 32])> = match &existing_writer {
+        Some((Some(old_repo_rev), old_space_rev, Some(old_data_cid), None)) => {
+            if input.repo_rev <= *old_repo_rev {
+                return xrpc_err(
+                    StatusCode::BAD_REQUEST,
+                    "FutureRev",
+                    "repoRev must be strictly monotonic",
+                );
+            }
+            let Ok(old_data_32): Result<[u8; 32], _> = old_data_cid.as_slice().try_into() else {
+                return xrpc_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "InternalServerError",
+                    "writer data_cid is not 32 bytes",
+                );
+            };
+            Some((old_repo_rev.clone(), old_space_rev.clone(), old_data_32))
         }
-    }
+        _ => None,
+    };
 
     let space_rev = runtime.next_monotonic_tid(now_sec, prev_space_rev.as_deref());
 
@@ -1844,11 +2121,34 @@ async fn notify_repo_update(
         return space_storage_error(e);
     }
 
+    let next_inventory_state = match next_inventory_lthash_on_writer_upsert(
+        &mut tx,
+        space_uri,
+        prev_space_rev.as_deref(),
+        current_inventory_state,
+        &caller_did,
+        old_active_inventory
+            .as_ref()
+            .map(|(r, s, d)| (r.as_str(), s.as_str(), d)),
+        &input.repo_rev,
+        &space_rev,
+        &data_cid,
+    )
+    .await
+    {
+        Ok(state) => state,
+        Err(resp) => return resp,
+    };
+
     if let Err(e) = sqlx::query(
-        "UPDATE chat.conversation_spaces SET latest_space_rev = $2 WHERE space_uri = $1",
+        "UPDATE chat.conversation_spaces \
+            SET latest_space_rev = $2, \
+                inventory_lthash_state = $3 \
+          WHERE space_uri = $1",
     )
     .bind(space_uri)
     .bind(&space_rev)
+    .bind(next_inventory_state.as_deref())
     .execute(&mut *tx)
     .await
     {
@@ -1930,11 +2230,58 @@ async fn remove_writer(
 
     let now = crate::sim_hooks::current_utc();
     let now_sec = now.timestamp().max(0) as u64;
-    let prev_space_rev = status.latest_space_rev.clone();
-    let new_space_rev = runtime.next_monotonic_tid(now_sec, prev_space_rev.as_deref());
 
     let mut tx = match runtime.pool().begin().await {
         Ok(tx) => tx,
+        Err(e) => return space_storage_error(e),
+    };
+
+    // Acquire parent Space lock before child writer lock to match `put_record` and
+    // `notify_repo_update` and prevent deadlocks.
+    let space_row: Option<SpaceCounterStatusRow> = match sqlx::query_as(
+        "SELECT latest_space_rev, deleted_at, record_count, total_bytes, inventory_lthash_state \
+           FROM chat.conversation_spaces \
+          WHERE space_uri = $1 \
+          FOR UPDATE",
+    )
+    .bind(space_uri)
+    .fetch_optional(&mut *tx)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return space_storage_error(e),
+    };
+    let Some((prev_space_rev, deleted_at, space_records, space_bytes, mut inventory_state_bytes)) =
+        space_row
+    else {
+        return xrpc_err(
+            StatusCode::NOT_FOUND,
+            "SpaceNotFound",
+            format!("space not found: {space_uri}"),
+        );
+    };
+    if deleted_at.is_some() {
+        return xrpc_err(
+            StatusCode::GONE,
+            "SpaceDeleted",
+            format!("space has been closed/deleted: {space_uri}"),
+        );
+    }
+
+    let new_space_rev = runtime.next_monotonic_tid(now_sec, prev_space_rev.as_deref());
+
+    let existing_writer: Option<WriterInventoryRow> = match sqlx::query_as(
+        "SELECT repo_rev, space_rev, data_cid, removed_at \
+           FROM chat.conversation_space_writers \
+          WHERE space_uri = $1 AND writer_did = $2 \
+          FOR UPDATE",
+    )
+    .bind(space_uri)
+    .bind(&writer_did)
+    .fetch_optional(&mut *tx)
+    .await
+    {
+        Ok(v) => v,
         Err(e) => return space_storage_error(e),
     };
 
@@ -1945,6 +2292,9 @@ async fn remove_writer(
                 prev_space_rev = $3, \
                 space_rev = $4, \
                 removed_at = $5, \
+                record_count = 0, \
+                total_bytes = 0, \
+                lt_hash_state = NULL, \
                 updated_at = $5 \
           WHERE space_uri = $1 AND writer_did = $2 AND removed_at IS NULL",
     )
@@ -1960,34 +2310,98 @@ async fn remove_writer(
         Err(e) => return space_storage_error(e),
     };
 
-    if let Err(e) = sqlx::query(
-        "DELETE FROM chat.conversation_space_records WHERE space_uri = $1 AND writer_did = $2",
+    let deleted_records: Vec<(i64, bool)> = match sqlx::query_as(
+        "DELETE FROM chat.conversation_space_records \
+          WHERE space_uri = $1 AND writer_did = $2 \
+          RETURNING octet_length(record_cbor)::BIGINT, cardinality(archived_seqs) > 0",
     )
     .bind(space_uri)
     .bind(&writer_did)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await
     {
-        return space_storage_error(e);
-    }
+        Ok(rows) => rows,
+        Err(e) => return space_storage_error(e),
+    };
 
-    if let Err(e) = recompute_space_archived_through_seq(
-        &mut tx,
-        space_uri,
-        status.conversation_id,
-        status.generation,
-    )
-    .await
-    {
-        return space_storage_error(e);
+    let deleted_count = deleted_records.len() as i64;
+    let deleted_bytes: i64 = deleted_records
+        .iter()
+        .fold(0i64, |acc, (b, _)| acc.saturating_add((*b).max(0)));
+    let any_archived_seqs = deleted_records.iter().any(|(_, has_arch)| *has_arch);
+
+    if any_archived_seqs {
+        if let Err(e) = recompute_space_archived_through_seq(
+            &mut tx,
+            space_uri,
+            status.conversation_id,
+            status.generation,
+        )
+        .await
+        {
+            return space_storage_error(e);
+        }
     }
 
     if updated > 0 {
+        if let (
+            Some(raw_state),
+            Some((Some(old_repo_rev), old_space_rev, Some(old_data_cid), None)),
+        ) = (inventory_state_bytes.as_mut(), existing_writer.as_ref())
+        {
+            let removed_ok = raw_state
+                .as_mut_slice()
+                .try_into()
+                .ok()
+                .zip(old_data_cid.as_slice().try_into().ok())
+                .is_some_and(|(state_arr, old_data_32): (&mut [u8; 2048], &[u8; 32])| {
+                    wire::remove_inventory_entry(
+                        state_arr,
+                        &writer_did,
+                        old_repo_rev,
+                        old_space_rev,
+                        old_data_32,
+                    )
+                    .is_ok()
+                });
+            if !removed_ok {
+                inventory_state_bytes = None;
+            }
+        }
+    }
+
+    let next_space_records = space_records.saturating_sub(deleted_count).max(0);
+    let next_space_bytes = space_bytes.saturating_sub(deleted_bytes).max(0);
+
+    if updated > 0 {
         if let Err(e) = sqlx::query(
-            "UPDATE chat.conversation_spaces SET latest_space_rev = $2 WHERE space_uri = $1",
+            "UPDATE chat.conversation_spaces \
+                SET latest_space_rev = $2, \
+                    record_count = $3, \
+                    total_bytes = $4, \
+                    inventory_lthash_state = $5 \
+              WHERE space_uri = $1",
         )
         .bind(space_uri)
         .bind(&new_space_rev)
+        .bind(next_space_records)
+        .bind(next_space_bytes)
+        .bind(inventory_state_bytes.as_deref())
+        .execute(&mut *tx)
+        .await
+        {
+            return space_storage_error(e);
+        }
+    } else if deleted_count > 0 {
+        if let Err(e) = sqlx::query(
+            "UPDATE chat.conversation_spaces \
+                SET record_count = $2, \
+                    total_bytes = $3 \
+              WHERE space_uri = $1",
+        )
+        .bind(space_uri)
+        .bind(next_space_records)
+        .bind(next_space_bytes)
         .execute(&mut *tx)
         .await
         {
@@ -2097,6 +2511,19 @@ async fn put_members(
         Ok(tx) => tx,
         Err(e) => return space_storage_error(e),
     };
+    if !normalized.is_empty() {
+        if let Err(e) = sqlx::query(
+            "UPDATE chat.conversation_spaces \
+                SET inventory_lthash_state = NULL \
+              WHERE space_uri = $1",
+        )
+        .bind(space_uri)
+        .execute(&mut *tx)
+        .await
+        {
+            return space_storage_error(e);
+        }
+    }
     for (did, can_read, can_write) in &normalized {
         if let Err(e) = sqlx::query(
             "INSERT INTO chat.managed_space_members (space_uri, member_did, can_read, can_write, updated_at) \
@@ -2200,14 +2627,32 @@ async fn remove_members(
     }
 
     if !bare_dids.is_empty() {
+        let mut tx = match runtime.pool().begin().await {
+            Ok(tx) => tx,
+            Err(e) => return space_storage_error(e),
+        };
+        if let Err(e) = sqlx::query(
+            "UPDATE chat.conversation_spaces \
+                SET inventory_lthash_state = NULL \
+              WHERE space_uri = $1",
+        )
+        .bind(space_uri)
+        .execute(&mut *tx)
+        .await
+        {
+            return space_storage_error(e);
+        }
         if let Err(e) = sqlx::query(
             "DELETE FROM chat.managed_space_members WHERE space_uri = $1 AND member_did = ANY($2)",
         )
         .bind(space_uri)
         .bind(&bare_dids)
-        .execute(runtime.pool())
+        .execute(&mut *tx)
         .await
         {
+            return space_storage_error(e);
+        }
+        if let Err(e) = tx.commit().await {
             return space_storage_error(e);
         }
     }
@@ -2745,8 +3190,8 @@ async fn put_record(
 
     // Acquire parent Space lock before child writer lock (same order as `notify_repo_update`)
     // to prevent deadlocks between concurrent `put_record` and `notify_repo_update` transactions.
-    let space_row: Option<(Option<String>, Option<DateTime<Utc>>)> = match sqlx::query_as(
-        "SELECT latest_space_rev, deleted_at \
+    let space_row: Option<SpaceCounterStatusRow> = match sqlx::query_as(
+        "SELECT latest_space_rev, deleted_at, record_count, total_bytes, inventory_lthash_state \
            FROM chat.conversation_spaces \
           WHERE space_uri = $1 \
           FOR UPDATE",
@@ -2758,7 +3203,9 @@ async fn put_record(
         Ok(v) => v,
         Err(e) => return space_storage_error(e),
     };
-    let Some((prev_space_rev, deleted_at)) = space_row else {
+    let Some((prev_space_rev, deleted_at, space_records, space_bytes, current_inventory_state)) =
+        space_row
+    else {
         return xrpc_err(
             StatusCode::NOT_FOUND,
             "SpaceNotFound",
@@ -2773,9 +3220,21 @@ async fn put_record(
         );
     }
 
-    let prev_repo_rev: Option<String> = match sqlx::query_scalar(
-        "SELECT repo_rev FROM chat.conversation_space_writers \
-          WHERE space_uri = $1 AND writer_did = $2 AND removed_at IS NULL \
+    #[derive(FromRow)]
+    struct WriterLockRow {
+        repo_rev: Option<String>,
+        space_rev: String,
+        data_cid: Option<Vec<u8>>,
+        removed_at: Option<DateTime<Utc>>,
+        record_count: i64,
+        total_bytes: i64,
+        lt_hash_state: Option<Vec<u8>>,
+    }
+
+    let existing_writer: Option<WriterLockRow> = match sqlx::query_as(
+        "SELECT repo_rev, space_rev, data_cid, removed_at, record_count, total_bytes, lt_hash_state \
+           FROM chat.conversation_space_writers \
+          WHERE space_uri = $1 AND writer_did = $2 \
           FOR UPDATE",
     )
     .bind(space_uri)
@@ -2783,16 +3242,45 @@ async fn put_record(
     .fetch_optional(&mut *tx)
     .await
     {
-        Ok(v) => v.flatten(),
+        Ok(v) => v,
         Err(e) => return space_storage_error(e),
     };
+
+    let (prev_repo_rev, writer_records, writer_bytes, existing_lt_hash_state, old_active_inventory) =
+        match existing_writer {
+            Some(row) if row.removed_at.is_none() => {
+                let old_active = match (row.repo_rev.as_ref(), row.data_cid.as_ref()) {
+                    (Some(old_repo_rev), Some(old_data_cid)) => {
+                        let Ok(old_data_32): Result<[u8; 32], _> =
+                            old_data_cid.as_slice().try_into()
+                        else {
+                            return xrpc_err(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "InternalServerError",
+                                "writer data_cid is not 32 bytes",
+                            );
+                        };
+                        Some((old_repo_rev.clone(), row.space_rev, old_data_32))
+                    }
+                    _ => None,
+                };
+                (
+                    row.repo_rev,
+                    row.record_count,
+                    row.total_bytes,
+                    row.lt_hash_state,
+                    old_active,
+                )
+            }
+            _ => (None, 0, 0, None, None),
+        };
 
     let repo_rev = runtime.next_monotonic_tid(now_sec, prev_repo_rev.as_deref());
     let space_rev = runtime.next_monotonic_tid(now_sec, prev_space_rev.as_deref());
 
     let limits = runtime.limits();
-    let existing_record_bytes: Option<i64> = match sqlx::query_scalar(
-        "SELECT octet_length(record_cbor)::BIGINT \
+    let existing_record: Option<(i64, String, bool)> = match sqlx::query_as(
+        "SELECT octet_length(record_cbor)::BIGINT, cid, cardinality(archived_seqs) > 0 \
            FROM chat.conversation_space_records \
           WHERE space_uri = $1 AND writer_did = $2 AND collection = $3 AND rkey = $4",
     )
@@ -2807,31 +3295,14 @@ async fn put_record(
         Err(e) => return space_storage_error(e),
     };
 
-    let (writer_records, writer_bytes, space_records, space_bytes): (i64, i64, i64, i64) =
-        match sqlx::query_as(
-            "SELECT \
-                 COUNT(*) FILTER (WHERE writer_did = $2)::BIGINT, \
-                 COALESCE(SUM(octet_length(record_cbor)) FILTER (WHERE writer_did = $2), 0)::BIGINT, \
-                 COUNT(*)::BIGINT, \
-                 COALESCE(SUM(octet_length(record_cbor)), 0)::BIGINT \
-               FROM chat.conversation_space_records \
-              WHERE space_uri = $1",
-        )
-        .bind(space_uri)
-        .bind(&caller_did)
-        .fetch_one(&mut *tx)
-        .await
-        {
-            Ok(v) => v,
-            Err(e) => return space_storage_error(e),
-        };
-
-    let added_records: u64 = if existing_record_bytes.is_some() {
-        0
-    } else {
-        1
-    };
-    let existing_bytes: u64 = existing_record_bytes.unwrap_or(0).max(0) as u64;
+    let added_records: u64 = if existing_record.is_some() { 0 } else { 1 };
+    let existing_bytes: u64 = existing_record
+        .as_ref()
+        .map(|(b, _, _)| (*b).max(0) as u64)
+        .unwrap_or(0);
+    let existing_has_archived_seqs = existing_record
+        .as_ref()
+        .is_some_and(|(_, _, has_archived)| *has_archived);
     let new_bytes: u64 = record_cbor.len() as u64;
 
     let next_writer_records = (writer_records.max(0) as u64).saturating_add(added_records);
@@ -2918,55 +3389,106 @@ async fn put_record(
         return space_storage_error(e);
     }
 
-    if let Err(e) = recompute_space_archived_through_seq(
-        &mut tx,
-        space_uri,
-        status.conversation_id,
-        status.generation,
-    )
-    .await
-    {
-        return space_storage_error(e);
+    if !verified_archived_seqs.is_empty() || existing_has_archived_seqs {
+        if let Err(e) = recompute_space_archived_through_seq(
+            &mut tx,
+            space_uri,
+            status.conversation_id,
+            status.generation,
+        )
+        .await
+        {
+            return space_storage_error(e);
+        }
     }
 
-    let all_records: Vec<(String, String, String)> = match sqlx::query_as(
-        "SELECT collection, rkey, cid \
-           FROM chat.conversation_space_records \
-          WHERE space_uri = $1 AND writer_did = $2 \
-          ORDER BY collection ASC, rkey ASC",
-    )
-    .bind(space_uri)
-    .bind(&caller_did)
-    .fetch_all(&mut *tx)
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => return space_storage_error(e),
-    };
-
-    let mut lt = LtHash::new();
-    for (col, rk, cid_s) in &all_records {
-        let Ok(parsed_cid) = cid_s.parse::<cid::Cid>() else {
+    let record_path = format!("{}/{}", input.collection, input.rkey);
+    let lt = if let Some(raw_lt_state) = existing_lt_hash_state {
+        let Ok(state_arr): Result<[u8; 2048], _> = raw_lt_state.as_slice().try_into() else {
             return xrpc_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "InternalServerError",
-                "stored record CID is malformed",
+                "stored writer lt_hash_state is not 2048 bytes",
             );
         };
-        lt.add_entry(&format!("{col}/{rk}"), &parsed_cid.to_string());
-    }
+        let mut lt = LtHash::from_state(state_arr);
+        if let Some((_, old_cid, _)) = &existing_record {
+            let Ok(parsed_old_cid) = old_cid.parse::<cid::Cid>() else {
+                return xrpc_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "InternalServerError",
+                    "stored record CID is malformed",
+                );
+            };
+            lt.remove_entry(&record_path, &parsed_old_cid.to_string());
+        }
+        let Ok(parsed_new_cid) = record_cid_str.parse::<cid::Cid>() else {
+            return xrpc_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                "record CID is malformed",
+            );
+        };
+        lt.add_entry(&record_path, &parsed_new_cid.to_string());
+        lt
+    } else if writer_records == 0 && existing_record.is_none() {
+        let mut lt = LtHash::new();
+        let Ok(parsed_new_cid) = record_cid_str.parse::<cid::Cid>() else {
+            return xrpc_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                "record CID is malformed",
+            );
+        };
+        lt.add_entry(&record_path, &parsed_new_cid.to_string());
+        lt
+    } else {
+        // Automatic one-time rebuild for pre-migration writers whose `lt_hash_state` is NULL.
+        let all_records: Vec<(String, String, String)> = match sqlx::query_as(
+            "SELECT collection, rkey, cid \
+               FROM chat.conversation_space_records \
+              WHERE space_uri = $1 AND writer_did = $2 \
+              ORDER BY collection ASC, rkey ASC",
+        )
+        .bind(space_uri)
+        .bind(&caller_did)
+        .fetch_all(&mut *tx)
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return space_storage_error(e),
+        };
+
+        let mut lt = LtHash::new();
+        for (col, rk, cid_s) in &all_records {
+            let Ok(parsed_cid) = cid_s.parse::<cid::Cid>() else {
+                return xrpc_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "InternalServerError",
+                    "stored record CID is malformed",
+                );
+            };
+            lt.add_entry(&format!("{col}/{rk}"), &parsed_cid.to_string());
+        }
+        lt
+    };
     let data_cid = lt.digest();
+    let lt_hash_state = lt.state();
 
     if let Err(e) = sqlx::query(
         "INSERT INTO chat.conversation_space_writers ( \
-             space_uri, writer_did, repo_rev, space_rev, prev_space_rev, data_cid, removed_at, updated_at \
-         ) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7) \
+             space_uri, writer_did, repo_rev, space_rev, prev_space_rev, data_cid, removed_at, \
+             record_count, total_bytes, lt_hash_state, updated_at \
+         ) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9, $10) \
          ON CONFLICT (space_uri, writer_did) DO UPDATE SET \
              repo_rev = EXCLUDED.repo_rev, \
              space_rev = EXCLUDED.space_rev, \
              prev_space_rev = EXCLUDED.prev_space_rev, \
              data_cid = EXCLUDED.data_cid, \
              removed_at = NULL, \
+             record_count = EXCLUDED.record_count, \
+             total_bytes = EXCLUDED.total_bytes, \
+             lt_hash_state = EXCLUDED.lt_hash_state, \
              updated_at = EXCLUDED.updated_at",
     )
     .bind(space_uri)
@@ -2975,6 +3497,9 @@ async fn put_record(
     .bind(&space_rev)
     .bind(prev_space_rev.as_deref())
     .bind(data_cid.as_slice())
+    .bind(next_writer_records as i64)
+    .bind(next_writer_bytes as i64)
+    .bind(lt_hash_state.as_slice())
     .bind(now)
     .execute(&mut *tx)
     .await
@@ -2982,11 +3507,38 @@ async fn put_record(
         return space_storage_error(e);
     }
 
+    let next_inventory_state = match next_inventory_lthash_on_writer_upsert(
+        &mut tx,
+        space_uri,
+        prev_space_rev.as_deref(),
+        current_inventory_state,
+        &caller_did,
+        old_active_inventory
+            .as_ref()
+            .map(|(r, s, d)| (r.as_str(), s.as_str(), d)),
+        &repo_rev,
+        &space_rev,
+        &data_cid,
+    )
+    .await
+    {
+        Ok(state) => state,
+        Err(resp) => return resp,
+    };
+
     if let Err(e) = sqlx::query(
-        "UPDATE chat.conversation_spaces SET latest_space_rev = $2 WHERE space_uri = $1",
+        "UPDATE chat.conversation_spaces \
+            SET latest_space_rev = $2, \
+                record_count = $3, \
+                total_bytes = $4, \
+                inventory_lthash_state = $5 \
+          WHERE space_uri = $1",
     )
     .bind(space_uri)
     .bind(&space_rev)
+    .bind(next_space_records as i64)
+    .bind(next_space_bytes as i64)
+    .bind(next_inventory_state.as_deref())
     .execute(&mut *tx)
     .await
     {
@@ -3325,7 +3877,7 @@ async fn get_repo(
         );
     };
 
-    let Some(_export_permit) = runtime.try_acquire_export_permit() else {
+    let Some(export_permit) = runtime.try_acquire_export_permit() else {
         let mut resp = xrpc_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "ExportOverloaded",
@@ -3406,17 +3958,34 @@ async fn get_repo(
         );
     }
 
-    let star_bytes =
-        match encode_repo_archive(&parsed_space, repo_did, &repo_rev, &data_32, record_rows) {
-            Ok(b) => b,
-            Err(e) => {
-                return xrpc_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "InternalServerError",
-                    e.to_string(),
-                );
-            }
-        };
+    let space_for_blocking = parsed_space.clone();
+    let repo_did_owned = repo_did.to_owned();
+    let repo_rev_owned = repo_rev.clone();
+    let star_bytes = match tokio::task::spawn_blocking(move || {
+        let _permit = export_permit;
+        encode_repo_archive(
+            &space_for_blocking,
+            &repo_did_owned,
+            &repo_rev_owned,
+            &data_32,
+            record_rows,
+        )
+    })
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => {
+            return xrpc_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e);
+        }
+        Err(join_err) => {
+            tracing::error!(error = %join_err, "get_repo blocking encode task failed");
+            return xrpc_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                "repository archive encoding failed",
+            );
+        }
+    };
 
     let mut response = (StatusCode::OK, star_bytes).into_response();
     response.headers_mut().insert(

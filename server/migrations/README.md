@@ -4,7 +4,7 @@ SQL migrations for `catbird-server`, applied in version order by SQLx (`sqlx::mi
 
 ## Status
 
-The [database preflight](../scripts/assert_clean_chat_empty.sql) accepts the full 170-migration catalog through `20261225000001_chat_account_deletion_records.sql` and two frozen historical catalogs of 75 and 84 migrations. It checks the installed migration versions, descriptions and checksums, the exact chat tables and views, and the required empty state.
+The [database preflight](../scripts/assert_clean_chat_empty.sql) accepts the full 171-migration catalog through `20261229000001_space_host_lthash_and_counters.sql` and two frozen historical catalogs of 75 and 84 migrations. It checks the installed migration versions, descriptions and checksums, the exact chat tables and views, and the required empty state.
 
 After adding a migration, follow the [PostgreSQL 16 reseal instructions](../README.md#tests) to regenerate the catalog against a disposable database. CI runs the full `clean_chat_empty_preflight` suite, including the generator in check mode. It fails if the migration files and the checked-in catalog differ.
 
@@ -772,3 +772,15 @@ timestamps. Seed DID documents inside `scope_ds_clock` after schema/counter
 reset, including both service DIDs in a two-DS run. A shared authentication
 middleware instance does not share those scoped caches. Production clocks,
 entropy and ordinary cache behavior remain unchanged.
+
+## SpaceHost incremental counters, LtHash state, and archive index
+
+`20261229000001_space_host_lthash_and_counters.sql` adds `record_count` and
+`total_bytes` quota counters to `chat.conversation_spaces` and
+`chat.conversation_space_writers`, adds 2,048-byte `lt_hash_state` to
+`chat.conversation_space_writers` and `inventory_lthash_state` to
+`chat.conversation_spaces`, backfills the counters from existing
+`chat.conversation_space_records` rows, and creates a GIN index on
+`chat.conversation_space_records (archived_seqs)`. Raw-file size: `2359` bytes.
+SQLx SHA-384:
+`c50c54b3dfda5df340eb86ff0624bc6997404d1288e1fd58774ff5f363b823f52850a8c7a48b7ef53fc7aecd6e658f44`.

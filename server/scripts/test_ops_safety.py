@@ -941,6 +941,7 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
                 "10-apply-reset-sequencer-migration.sql",
                 "11-apply-import-invitation-quota-migration.sql",
                 "11b-apply-account-deletion-records-migration.sql",
+                "12-apply-space-host-lthash-and-counters-migration.sql",
             ],
         )
         for sql_file in sql_files:
@@ -1050,7 +1051,8 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             + list(self.PAIR_PIN_MIGRATIONS.values())
             + list(self.RESET_MIGRATION_MIGRATIONS.values())
             + list(self.IMPORT_QUOTA_MIGRATIONS.values())
-            + list(self.DELETION_RECORDS_MIGRATIONS.values()),
+            + list(self.DELETION_RECORDS_MIGRATIONS.values())
+            + list(self.SPACE_HOST_LTHASH_MIGRATIONS.values()),
         )
         # 04 pins 159 migrations, so the runner must finish before this step.
         self.assertNotIn("05-apply-invite-link-migrations", self.runner_py.read_text())
@@ -1246,10 +1248,37 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
             self.assertIn(f"'{description}'", step)
         self.assertIn("tgenabled = 'D'", step)
-        newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
-        self.assertEqual(newest, list(self.DELETION_RECORDS_MIGRATIONS.values())[-1])
+        # Step 12 starts from the state this step leaves.
+        lthash_step = (
+            self.cutover_dir / "12-apply-space-host-lthash-and-counters-migration.sql"
+        ).read_text()
+        newest_here = list(self.DELETION_RECORDS_MIGRATIONS.values())[-1]
+        checksum = hashlib.sha384((SERVER / "migrations" / newest_here).read_bytes()).hexdigest()
+        self.assertIn(checksum, lthash_step)
         self.assertNotIn("11b-apply-account-deletion-records", self.runner_py.read_text())
         self.assertNotIn("11b-apply-account-deletion-records", self.runner_sh.read_text())
+
+    SPACE_HOST_LTHASH_MIGRATIONS = {
+        "20261229000001": "20261229000001_space_host_lthash_and_counters.sql",
+    }
+
+    def test_space_host_lthash_migration_step_pins_real_checksums_and_stays_out_of_the_runner(self):
+        name = "12-apply-space-host-lthash-and-counters-migration.sql"
+        step = (self.cutover_dir / name).read_text()
+        self.assertIn("170 AND v_max_version = 20261225000001", step)
+        self.assertIn("171 AND v_max_version = 20261229000001", step)
+        for version, migration in self.SPACE_HOST_LTHASH_MIGRATIONS.items():
+            checksum = hashlib.sha384((SERVER / "migrations" / migration).read_bytes()).hexdigest()
+            self.assertIn(checksum, step, migration)
+            self.assertIn(version, step, migration)
+            self.assertIn("\\ir ../../server/migrations/" + migration, step)
+            description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
+            self.assertIn(f"'{description}'", step)
+        self.assertIn("tgenabled = 'D'", step)
+        newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
+        self.assertEqual(newest, list(self.SPACE_HOST_LTHASH_MIGRATIONS.values())[-1])
+        self.assertNotIn("12-apply-space-host-lthash-and-counters", self.runner_py.read_text())
+        self.assertNotIn("12-apply-space-host-lthash-and-counters", self.runner_sh.read_text())
 
     def _run_cutover_with_stubs(
         self,

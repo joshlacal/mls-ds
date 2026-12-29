@@ -208,13 +208,13 @@ pub(super) fn sign_record_mac(
     Ok(LabeledMac(MacProfile::Record, label.to_owned(), headers))
 }
 
-// The v1 inventory hashes a length-delimited tuple and the binary repository digest.
-pub fn add_inventory_entry(
+fn apply_inventory_entry(
     state: &mut [u8; 2048],
     did: &str,
     rev: &str,
     space_rev: &str,
     data: &[u8; 32],
+    subtract: bool,
 ) -> Result<(), std::num::TryFromIntError> {
     let mut h = petrel_crypto::blake3::Hasher::new();
     h.update(b"atproto-space-writer-inventory-v1");
@@ -231,16 +231,92 @@ pub fn add_inventory_entry(
         .iter_mut()
         .zip(mask.as_chunks::<2>().0)
     {
-        let v = u16::from_le_bytes([lane[0], lane[1]])
-            .wrapping_add(u16::from_le_bytes([delta[0], delta[1]]));
+        let cur = u16::from_le_bytes([lane[0], lane[1]]);
+        let step = u16::from_le_bytes([delta[0], delta[1]]);
+        let v = if subtract {
+            cur.wrapping_sub(step)
+        } else {
+            cur.wrapping_add(step)
+        };
         lane.copy_from_slice(&v.to_le_bytes());
     }
     Ok(())
 }
 
+// The v1 inventory hashes a length-delimited tuple and the binary repository digest.
+pub fn add_inventory_entry(
+    state: &mut [u8; 2048],
+    did: &str,
+    rev: &str,
+    space_rev: &str,
+    data: &[u8; 32],
+) -> Result<(), std::num::TryFromIntError> {
+    apply_inventory_entry(state, did, rev, space_rev, data, false)
+}
+
+pub fn remove_inventory_entry(
+    state: &mut [u8; 2048],
+    did: &str,
+    rev: &str,
+    space_rev: &str,
+    data: &[u8; 32],
+) -> Result<(), std::num::TryFromIntError> {
+    apply_inventory_entry(state, did, rev, space_rev, data, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_entry_add_and_remove_are_inverses() {
+        let mut state = [0u8; 2048];
+        let mut expected = [0u8; 2048];
+        let data_a = [0x11u8; 32];
+        let data_b = [0x22u8; 32];
+        add_inventory_entry(
+            &mut state,
+            "did:plc:alice",
+            "3k2aaaa000001",
+            "3k2bbbb000001",
+            &data_a,
+        )
+        .unwrap();
+        add_inventory_entry(
+            &mut state,
+            "did:plc:bob",
+            "3k2aaaa000002",
+            "3k2bbbb000002",
+            &data_b,
+        )
+        .unwrap();
+        remove_inventory_entry(
+            &mut state,
+            "did:plc:alice",
+            "3k2aaaa000001",
+            "3k2bbbb000001",
+            &data_a,
+        )
+        .unwrap();
+        add_inventory_entry(
+            &mut expected,
+            "did:plc:bob",
+            "3k2aaaa000002",
+            "3k2bbbb000002",
+            &data_b,
+        )
+        .unwrap();
+        assert_eq!(state, expected);
+        remove_inventory_entry(
+            &mut state,
+            "did:plc:bob",
+            "3k2aaaa000002",
+            "3k2bbbb000002",
+            &data_b,
+        )
+        .unwrap();
+        assert_eq!(state, [0u8; 2048]);
+    }
 
     #[test]
     fn accepts_a_peer_selected_label_for_a_signed_presentation() {

@@ -216,18 +216,121 @@ async fn purge_new_account_operation(
         .bind(did)
         .execute(&mut *conn)
         .await?;
-    sqlx::query("DELETE FROM chat.conversation_space_records WHERE writer_did = $1")
+    {
+        let mut space_tx = conn.begin().await?;
+        let affected_spaces: Vec<(String, i64, i64, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT space_uri, record_count, total_bytes, inventory_lthash_state \
+               FROM chat.conversation_spaces \
+              WHERE space_uri IN ( \
+                  SELECT space_uri FROM chat.conversation_space_records WHERE writer_did = $1 \
+                  UNION \
+                  SELECT space_uri FROM chat.conversation_space_writers WHERE writer_did = $1 \
+                  UNION \
+                  SELECT space_uri FROM chat.managed_space_members WHERE member_did = $1 \
+              ) \
+              ORDER BY space_uri ASC \
+              FOR UPDATE",
+        )
         .bind(did)
-        .execute(&mut *conn)
+        .fetch_all(&mut *space_tx)
         .await?;
-    sqlx::query("DELETE FROM chat.managed_space_members WHERE member_did = $1")
+
+        let deleted_records: Vec<(String, i64)> = sqlx::query_as(
+            "DELETE FROM chat.conversation_space_records \
+              WHERE writer_did = $1 \
+              RETURNING space_uri, octet_length(record_cbor)::BIGINT",
+        )
         .bind(did)
-        .execute(&mut *conn)
+        .fetch_all(&mut *space_tx)
         .await?;
-    sqlx::query("DELETE FROM chat.conversation_space_writers WHERE writer_did = $1")
+
+        sqlx::query("DELETE FROM chat.managed_space_members WHERE member_did = $1")
+            .bind(did)
+            .execute(&mut *space_tx)
+            .await?;
+
+        type DeletedWriterRow = (
+            String,
+            Option<String>,
+            String,
+            Option<Vec<u8>>,
+            Option<DateTime<Utc>>,
+        );
+        type DeletedWriterInfo = (
+            Option<String>,
+            String,
+            Option<Vec<u8>>,
+            Option<DateTime<Utc>>,
+        );
+
+        let deleted_writers: Vec<DeletedWriterRow> = sqlx::query_as(
+            "DELETE FROM chat.conversation_space_writers \
+              WHERE writer_did = $1 \
+              RETURNING space_uri, repo_rev, space_rev, data_cid, removed_at",
+        )
         .bind(did)
-        .execute(&mut *conn)
+        .fetch_all(&mut *space_tx)
         .await?;
+
+        let mut deleted_by_space: std::collections::HashMap<String, (i64, i64)> =
+            std::collections::HashMap::new();
+        for (space_uri, bytes) in deleted_records {
+            let entry = deleted_by_space.entry(space_uri).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = entry.1.saturating_add(bytes.max(0));
+        }
+
+        let mut writer_by_space: std::collections::HashMap<String, DeletedWriterInfo> =
+            std::collections::HashMap::new();
+        for (space_uri, repo_rev, space_rev, data_cid, removed_at) in deleted_writers {
+            writer_by_space.insert(space_uri, (repo_rev, space_rev, data_cid, removed_at));
+        }
+
+        for (space_uri, space_records, space_bytes, mut inv_state) in affected_spaces {
+            let (del_count, del_bytes) =
+                deleted_by_space.get(&space_uri).copied().unwrap_or((0, 0));
+            if let Some((Some(old_repo_rev), old_space_rev, Some(old_data_cid), None)) =
+                writer_by_space.get(&space_uri)
+            {
+                if let Some(raw_state) = inv_state.as_mut() {
+                    let removed_ok = raw_state
+                        .as_mut_slice()
+                        .try_into()
+                        .ok()
+                        .zip(old_data_cid.as_slice().try_into().ok())
+                        .is_some_and(|(state_arr, old_data_32): (&mut [u8; 2048], &[u8; 32])| {
+                            crate::space_host::remove_inventory_entry(
+                                state_arr,
+                                did,
+                                old_repo_rev,
+                                old_space_rev,
+                                old_data_32,
+                            )
+                            .is_ok()
+                        });
+                    if !removed_ok {
+                        inv_state = None;
+                    }
+                }
+            }
+            let next_records = space_records.saturating_sub(del_count).max(0);
+            let next_bytes = space_bytes.saturating_sub(del_bytes).max(0);
+            sqlx::query(
+                "UPDATE chat.conversation_spaces \
+                    SET record_count = $2, \
+                        total_bytes = $3, \
+                        inventory_lthash_state = $4 \
+                  WHERE space_uri = $1",
+            )
+            .bind(&space_uri)
+            .bind(next_records)
+            .bind(next_bytes)
+            .bind(inv_state.as_deref())
+            .execute(&mut *space_tx)
+            .await?;
+        }
+        space_tx.commit().await?;
+    }
     sqlx::query(
         "UPDATE chat.space_credential_jtis \
             SET revoked_at = COALESCE(revoked_at, $2) \

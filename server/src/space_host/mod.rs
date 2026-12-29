@@ -20,6 +20,7 @@ pub(crate) mod tokens;
 mod wire;
 #[cfg(feature = "test-support")]
 pub use wire::add_inventory_entry;
+pub(crate) use wire::remove_inventory_entry;
 
 #[cfg(any(test, feature = "test-support"))]
 use std::{collections::HashMap, sync::RwLock};
