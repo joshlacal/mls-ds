@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::SpaceHostRuntime;
 use crate::push_gateway::ssrf::{
-    build_pinned_http_client, validate_https_url_async, ValidatedGatewayTarget,
+    shared_pinned_http_client_pool, validate_https_url_async, ValidatedGatewayTarget,
 };
 
 pub(crate) fn allow_loopback_space_endpoint(url: &str) -> bool {
@@ -20,10 +20,13 @@ pub(crate) fn allow_loopback_space_endpoint(url: &str) -> bool {
         && (url.starts_with("http://127.0.0.1:") || url.starts_with("http://[::1]:"))
 }
 
-fn build_pinned_space_webhook_client(
+async fn build_pinned_space_webhook_client(
     validated: &ValidatedGatewayTarget,
 ) -> Result<reqwest::Client, String> {
-    build_pinned_http_client(validated, Duration::from_secs(10)).map_err(|e| e.to_string())
+    shared_pinned_http_client_pool()
+        .get_or_build_for_target(validated, Some(Duration::from_secs(10)), None)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) async fn build_space_webhook_client(
@@ -47,7 +50,7 @@ pub(crate) async fn build_space_webhook_client(
     let validated = validate_https_url_async(full_url, None, false)
         .await
         .map_err(|e| format!("Space notice SSRF check failed: {e}"))?;
-    let client = build_pinned_space_webhook_client(&validated)?;
+    let client = build_pinned_space_webhook_client(&validated).await?;
     Ok((validated.effective_url, client))
 }
 
@@ -575,9 +578,9 @@ mod tests {
     #[tokio::test]
     async fn pinned_space_webhook_client_ignores_env_proxies() {
         let host = "space-webhook-proxy-test.example";
-        crate::push_gateway::ssrf::test_support::assert_pinned_client_ignores_env_proxies(
+        crate::push_gateway::ssrf::test_support::assert_pinned_client_ignores_env_proxies_async(
             host,
-            |target_addr| {
+            |target_addr| async move {
                 let effective_url =
                     format!("https://{host}/xrpc/com.atproto.space.notifySpaceUpdate");
                 let validated = ValidatedGatewayTarget {
@@ -588,9 +591,46 @@ mod tests {
                     is_test_override: false,
                 };
                 build_pinned_space_webhook_client(&validated)
+                    .await
                     .expect("build pinned space webhook client")
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn pinned_space_webhook_client_reuses_pooled_client_for_same_target() {
+        let host = "space-webhook-pool-reuse-test.example";
+        let effective_url = format!("https://{host}/xrpc/com.atproto.space.notifySpaceUpdate");
+        let addr_a: std::net::SocketAddr = "93.184.216.41:443".parse().unwrap();
+        let addr_b: std::net::SocketAddr = "93.184.216.42:443".parse().unwrap();
+        let validated_first = ValidatedGatewayTarget {
+            url: url::Url::parse(&effective_url).unwrap(),
+            host: host.to_string(),
+            pinned_addrs: vec![addr_b, addr_a],
+            effective_url: effective_url.clone(),
+            is_test_override: false,
+        };
+        let validated_second = ValidatedGatewayTarget {
+            url: url::Url::parse(&effective_url).unwrap(),
+            host: host.to_uppercase(),
+            pinned_addrs: vec![addr_a, addr_b, addr_a],
+            effective_url,
+            is_test_override: false,
+        };
+
+        let before = shared_pinned_http_client_pool().build_count_for_host(host);
+        let _ = build_pinned_space_webhook_client(&validated_first)
+            .await
+            .expect("first pooled webhook client");
+        let _ = build_pinned_space_webhook_client(&validated_second)
+            .await
+            .expect("second pooled webhook client");
+        let after = shared_pinned_http_client_pool().build_count_for_host(host);
+        assert_eq!(
+            after - before,
+            1,
+            "repeated webhook deliveries to the same canonical host/addrs must reuse one pooled client"
+        );
     }
 }

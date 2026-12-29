@@ -2558,3 +2558,119 @@ fn public_ip_filter_rejects_every_private_or_reserved_class() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_transport_evicts_by_lru_and_ttl_and_handles_dns_rotation_without_saturation() {
+    let pool = crate::push_gateway::ssrf::PinnedHttpClientPool::new(2, Duration::from_secs(60));
+    let transport = ReqwestPinnedTransport::with_client_pool(
+        resolver(vec![
+            vec!["93.184.216.10:443"],
+            vec!["93.184.216.10:443"],
+            vec!["93.184.216.11:443"],
+            vec!["93.184.216.12:443"],
+            vec!["93.184.216.12:443"],
+            vec!["93.184.216.13:443"],
+            vec!["93.184.216.13:443"],
+        ]),
+        8,
+        pool.clone(),
+    )
+    .unwrap();
+    let request = || {
+        PublicGet::new(
+            Url::parse("https://rotating-pds.example.net/xrpc/test").unwrap(),
+            Instant::now() + Duration::from_secs(5),
+            1024,
+        )
+    };
+
+    // Repeated calls to the same pinned IP reuse one pooled client.
+    let d1 = transport.pin_destination(&request()).await.unwrap();
+    transport.client_for_destination(&d1).await.unwrap();
+    let d2 = transport.pin_destination(&request()).await.unwrap();
+    transport.client_for_destination(&d2).await.unwrap();
+    assert_eq!(pool.build_count(), 1);
+
+    // Rotate DNS through multiple IP sets beyond capacity=2; newest entries remain
+    // cached and reused without permanent saturation, while pool size stays bounded.
+    let d3 = transport.pin_destination(&request()).await.unwrap();
+    transport.client_for_destination(&d3).await.unwrap();
+    let d4 = transport.pin_destination(&request()).await.unwrap();
+    transport.client_for_destination(&d4).await.unwrap();
+    pool.run_pending_tasks().await;
+    assert!(pool.entry_count() <= 2);
+
+    let builds_before_reuse = pool.build_count();
+    let d5 = transport.pin_destination(&request()).await.unwrap();
+    transport.client_for_destination(&d5).await.unwrap();
+    assert_eq!(
+        pool.build_count(),
+        builds_before_reuse,
+        "rotated IP entry after capacity eviction must be cached and reused"
+    );
+
+    let d6 = transport.pin_destination(&request()).await.unwrap();
+    transport.client_for_destination(&d6).await.unwrap();
+    pool.run_pending_tasks().await;
+    assert!(pool.entry_count() <= 2);
+    let builds_before_latest = pool.build_count();
+    let d7 = transport.pin_destination(&request()).await.unwrap();
+    transport.client_for_destination(&d7).await.unwrap();
+    assert_eq!(
+        pool.build_count(),
+        builds_before_latest,
+        "latest DNS-rotated IP must stay cached without permanent saturation"
+    );
+
+    // TTL expiration evicts stale entries and rebuilds on next access.
+    let short_ttl_pool =
+        crate::push_gateway::ssrf::PinnedHttpClientPool::new(8, Duration::from_millis(40));
+    let ttl_transport = ReqwestPinnedTransport::with_client_pool(
+        resolver(vec![vec!["93.184.216.20:443"], vec!["93.184.216.20:443"]]),
+        8,
+        short_ttl_pool.clone(),
+    )
+    .unwrap();
+    let ttl_dest = ttl_transport.pin_destination(&request()).await.unwrap();
+    ttl_transport
+        .client_for_destination(&ttl_dest)
+        .await
+        .unwrap();
+    assert_eq!(short_ttl_pool.build_count(), 1);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    short_ttl_pool.run_pending_tasks().await;
+    let ttl_dest_2 = ttl_transport.pin_destination(&request()).await.unwrap();
+    ttl_transport
+        .client_for_destination(&ttl_dest_2)
+        .await
+        .unwrap();
+    assert_eq!(short_ttl_pool.build_count(), 2);
+
+    // Concurrent client lookups for the same destination coalesce without holding an async mutex.
+    let concurrent_pool =
+        crate::push_gateway::ssrf::PinnedHttpClientPool::new(16, Duration::from_secs(60));
+    let concurrent_transport = Arc::new(
+        ReqwestPinnedTransport::with_client_pool(
+            resolver(vec![vec!["93.184.216.30:443"]]),
+            8,
+            concurrent_pool.clone(),
+        )
+        .unwrap(),
+    );
+    let shared_dest = concurrent_transport
+        .pin_destination(&request())
+        .await
+        .unwrap();
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let transport = Arc::clone(&concurrent_transport);
+        let dest = shared_dest.clone();
+        tasks.push(tokio::spawn(async move {
+            transport.client_for_destination(&dest).await.unwrap()
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    assert_eq!(concurrent_pool.build_count(), 1);
+}
