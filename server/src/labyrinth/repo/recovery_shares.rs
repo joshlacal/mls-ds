@@ -374,13 +374,15 @@ pub async fn delete(
         // Preserve an existing database tombstone in the out-of-DB journal
         // before answering an idempotent delete.
         journal
-            .append_delete(did, vid, deleted_at)
+            .append_delete_async(did, vid, deleted_at)
+            .await
             .map_err(journal_failure)?;
         return Ok(Some(deleted_at));
     }
     let at = at.max(created_at);
     journal
-        .append_delete(did, vid, at)
+        .append_delete_async(did, vid, at)
+        .await
         .map_err(journal_failure)?;
     let effective_at = journal.deleted_at(did, vid).unwrap_or(at);
     erase_row(conn, did, vid, effective_at).await?;
@@ -547,17 +549,21 @@ pub async fn purge(
     .bind(did)
     .fetch_all(&mut *conn)
     .await?;
-    for (vid, created_at) in &rows {
-        let vid = fixed::<16>(vid.clone())?;
+    let mut parsed_rows = Vec::with_capacity(rows.len());
+    for (vid, created_at) in rows {
+        let vid = fixed::<16>(vid)?;
+        parsed_rows.push((vid, at.max(created_at)));
+    }
+    if !parsed_rows.is_empty() {
         journal
-            .append_purge(did, &vid, at.max(*created_at))
+            .append_purge_batch_async(did, &parsed_rows)
+            .await
             .map_err(journal_failure)?;
     }
-    for (vid, _) in &rows {
-        let vid = fixed::<16>(vid.clone())?;
-        let effective_at = journal.deleted_at(did, &vid).unwrap_or(at);
-        erase_row(conn, did, &vid, effective_at).await?;
-        event(conn, did, &vid, "purge", None, effective_at).await?;
+    for (vid, fallback_at) in &parsed_rows {
+        let effective_at = journal.deleted_at(did, vid).unwrap_or(*fallback_at);
+        erase_row(conn, did, vid, effective_at).await?;
+        event(conn, did, vid, "purge", None, effective_at).await?;
     }
-    Ok(rows.len())
+    Ok(parsed_rows.len())
 }

@@ -609,6 +609,7 @@ async fn confirm_subscriber(
         let confirm_url = format!("{endpoint_base}/xrpc/com.atproto.space.confirmRegistration");
         let is_override = allow_loopback_space_endpoint(&confirm_url);
         let (effective_url, client) = build_space_webhook_client(&confirm_url, is_override)
+            .await
             .map_err(|e| xrpc_err(StatusCode::BAD_REQUEST, "RegistrationNotConfirmed", e))?;
         let challenge = runtime.mint_credential_jti(space_uri, &format!("confirm:{endpoint_base}"));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
