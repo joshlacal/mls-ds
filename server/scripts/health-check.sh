@@ -4,9 +4,11 @@ set -e
 # Health check script for monitoring systems
 # Usage: ./health-check.sh [URL]
 
-URL="${1:-http://localhost:3000}"
-TIMEOUT=10
-MAX_RETRIES=3
+SERVER_PORT="${SERVER_PORT:-3001}"
+URL="${1:-http://localhost:${SERVER_PORT}}"
+TIMEOUT="${HEALTH_CHECK_TIMEOUT:-10}"
+MAX_RETRIES="${HEALTH_CHECK_MAX_RETRIES:-3}"
+RETRY_DELAY="${HEALTH_CHECK_RETRY_DELAY:-2}"
 
 echo "Checking health of Catbird MLS Server at $URL..."
 
@@ -20,7 +22,7 @@ for i in $(seq 1 $MAX_RETRIES); do
             echo "❌ Server is not alive after $MAX_RETRIES attempts"
             exit 1
         fi
-        sleep 2
+        sleep "$RETRY_DELAY"
         continue
     fi
     echo "✓ Liveness check passed"
@@ -32,20 +34,19 @@ for i in $(seq 1 $MAX_RETRIES); do
             echo "❌ Server is not ready after $MAX_RETRIES attempts"
             exit 2
         fi
-        sleep 2
+        sleep "$RETRY_DELAY"
         continue
     fi
     echo "✓ Readiness check passed"
     
     # Detailed health check
-    HEALTH_RESPONSE=$(curl -sf --max-time $TIMEOUT "$URL/health" 2>&1)
-    if [ $? -ne 0 ]; then
+    if ! HEALTH_RESPONSE=$(curl -sf --max-time $TIMEOUT "$URL/health" 2>&1); then
         echo "⚠ Health endpoint failed"
         if [ $i -eq $MAX_RETRIES ]; then
             echo "❌ Health check failed after $MAX_RETRIES attempts"
             exit 3
         fi
-        sleep 2
+        sleep "$RETRY_DELAY"
         continue
     fi
     

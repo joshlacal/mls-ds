@@ -68,7 +68,7 @@ restore:
 
 # Health check
 health-check:
-	./scripts/health-check.sh http://localhost:3000
+	./scripts/health-check.sh $(URL)
 
 # View logs
 logs:

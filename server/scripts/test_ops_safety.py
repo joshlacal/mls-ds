@@ -2159,5 +2159,337 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class DeployAndToolchainParityTests(unittest.TestCase):
+    DEPLOY_SCRIPT = REPO / "deploy.sh"
+    DOCKERFILE = SERVER / "Dockerfile"
+    TOOLCHAIN = REPO / "rust-toolchain.toml"
+    HEALTH_CHECK = SCRIPTS / "health-check.sh"
+    SMOKE_TEST = SCRIPTS / "smoke-test.sh"
+    ROLLBACK = SCRIPTS / "rollback.sh"
+    SAMPLE_DIGEST = "a" * 64
+    SAMPLE_IMAGE = f"ghcr.io/joshlacal/mls-ds/mls-server@sha256:{SAMPLE_DIGEST}"
+
+    def test_dockerfile_rust_toolchain_matches_rust_toolchain_toml(self):
+        toolchain_match = re.search(
+            r'^channel\s*=\s*"([^"]+)"',
+            self.TOOLCHAIN.read_text(),
+            re.M,
+        )
+        self.assertIsNotNone(toolchain_match, "rust-toolchain.toml must pin a channel")
+        toolchain_version = toolchain_match.group(1)
+
+        dockerfile_match = re.search(
+            r"^FROM\s+rust:([0-9]+\.[0-9]+\.[0-9]+)-bookworm@sha256:([0-9a-f]{64})\s+AS\s+chef\s*$",
+            self.DOCKERFILE.read_text(),
+            re.M,
+        )
+        self.assertIsNotNone(
+            dockerfile_match,
+            "server/Dockerfile must pin rust:<version>-bookworm@sha256:<64-hex> AS chef",
+        )
+        self.assertEqual(
+            dockerfile_match.group(1),
+            toolchain_version,
+            "server/Dockerfile Rust version must match rust-toolchain.toml",
+        )
+
+    def test_operational_scripts_and_makefile_share_server_port_default(self):
+        dockerfile_port = re.search(r"^ENV\s+SERVER_PORT=([0-9]+)\s*$", self.DOCKERFILE.read_text(), re.M)
+        self.assertIsNotNone(dockerfile_port, "server/Dockerfile must set ENV SERVER_PORT")
+        expected_port = dockerfile_port.group(1)
+        self.assertEqual(expected_port, "3001")
+
+        for script in (self.DEPLOY_SCRIPT, self.HEALTH_CHECK, self.SMOKE_TEST, self.ROLLBACK):
+            text = script.read_text()
+            self.assertNotIn("localhost:3000", text, f"{script.name} must not hardcode port 3000")
+            self.assertIn(
+                f'SERVER_PORT="${{SERVER_PORT:-{expected_port}}}"',
+                text,
+                f"{script.name} must default SERVER_PORT to {expected_port}",
+            )
+
+        makefile = (SERVER / "Makefile").read_text()
+        self.assertRegex(makefile, r"(?m)^health-check:\n\t\./scripts/health-check\.sh \$\(URL\)$")
+        self.assertNotIn("localhost:3000", makefile)
+
+        stub_curl = """#!/bin/sh
+printf 'curl %s\\n' "$*" >> "$STUB_LOG"
+with_status=0
+case "$*" in
+  *" -w "*) with_status=1 ;;
+esac
+case "$*" in
+  *"/invalid-endpoint"*)
+    [ "$with_status" -eq 1 ] && printf '\\n404'
+    ;;
+  *" -I "*)
+    printf 'HTTP/1.1 200 OK\\r\\naccess-control-allow-origin: *\\r\\nx-frame-options: DENY\\r\\n'
+    ;;
+  *"/health/ready"*)
+    printf '{"checks":{"database":true}}'
+    [ "$with_status" -eq 1 ] && printf '\\n200'
+    ;;
+  *"/health/live"*)
+    printf 'ok'
+    [ "$with_status" -eq 1 ] && printf '\\n200'
+    ;;
+  *"/health"*)
+    printf '{"status":"healthy","checks":{"database":"healthy"}}'
+    [ "$with_status" -eq 1 ] && printf '\\n200'
+    ;;
+  *)
+    printf 'ok'
+    [ "$with_status" -eq 1 ] && printf '\\n200'
+    ;;
+esac
+exit 0
+"""
+        for script in (self.HEALTH_CHECK, self.SMOKE_TEST):
+            for label, extra_env, args, expected_prefix in (
+                ("default", {}, [], f"http://localhost:{expected_port}"),
+                ("env-override", {"SERVER_PORT": "4123"}, [], "http://localhost:4123"),
+                ("arg-override", {"SERVER_PORT": "4123"}, ["http://127.0.0.1:4567"], "http://127.0.0.1:4567"),
+            ):
+                with self.subTest(script=script.name, mode=label):
+                    with tempfile.TemporaryDirectory(prefix="mls-port-test-") as tmp:
+                        stubs = Path(tmp)
+                        curl_bin = stubs / "curl"
+                        curl_bin.write_text(stub_curl)
+                        curl_bin.chmod(0o755)
+                        log = stubs / "calls.log"
+                        log.touch()
+                        env = {
+                            "PATH": f"{stubs}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                            "STUB_LOG": str(log),
+                            "HEALTH_CHECK_MAX_RETRIES": "1",
+                            "HEALTH_CHECK_RETRY_DELAY": "0",
+                            **extra_env,
+                        }
+                        result = subprocess.run(
+                            ["bash", str(script), *args],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=30,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        calls = log.read_text()
+                        self.assertIn(f"{expected_prefix}/health/live", calls)
+                        self.assertIn(f"{expected_prefix}/health/ready", calls)
+                        self.assertIn(f"{expected_prefix}/health", calls)
+
+    def _prepare_deploy_sandbox(self, root, *, old_binary=b"old-binary-v1", new_binary=b"new-binary-v2",
+                                gh_exit=0, manifest_overrides=None, local_migration="20261215000002"):
+        stubs = root / "stubs"
+        stubs.mkdir()
+        mls_root = root / "mls"
+        (mls_root / "target" / "release").mkdir(parents=True)
+        (mls_root / "server" / "scripts").mkdir(parents=True)
+        (mls_root / "server" / "migrations").mkdir(parents=True)
+        (mls_root / "release").mkdir(parents=True)
+
+        binary_path = mls_root / "target" / "release" / "catbird-server"
+        if old_binary is not None:
+            binary_path.write_bytes(old_binary)
+            binary_path.chmod(0o755)
+
+        extracted_src = root / "image-catbird-server"
+        extracted_src.write_bytes(new_binary)
+        extracted_src.chmod(0o755)
+
+        (mls_root / "server" / "migrations" / f"{local_migration}_test.sql").write_text("SELECT 1;\n")
+
+        for name in ("bootstrap-sqlx-migrations.sh", "run-migrations.sh"):
+            script = mls_root / "server" / "scripts" / name
+            script.write_text(f"#!/bin/sh\nprintf 'script {name}\\n' >> \"$STUB_LOG\"\n")
+            script.chmod(0o755)
+        shutil.copy2(self.HEALTH_CHECK, mls_root / "server" / "scripts" / "health-check.sh")
+        (mls_root / "server" / "scripts" / "health-check.sh").chmod(0o755)
+        shutil.copy2(self.ROLLBACK, mls_root / "server" / "scripts" / "rollback.sh")
+        (mls_root / "server" / "scripts" / "rollback.sh").chmod(0o755)
+
+        manifest = {
+            "schema": 1,
+            "service": "mls-ds",
+            "image": self.SAMPLE_IMAGE,
+            "binary_sha256": hashlib.sha256(new_binary).hexdigest(),
+            "newest_migration": local_migration,
+        }
+        if manifest_overrides:
+            manifest.update(manifest_overrides)
+        manifest_path = mls_root / "release" / "release-manifest.json"
+        manifest_path.write_text(json.dumps(manifest))
+
+        log = root / "calls.log"
+        log.touch()
+
+        stub_defs = {
+            "gh": f"""#!/bin/sh
+printf 'gh %s\\n' "$*" >> "$STUB_LOG"
+exit {gh_exit}
+""",
+            "docker": f"""#!/bin/sh
+printf 'docker %s\\n' "$*" >> "$STUB_LOG"
+case "$1" in
+  create) echo "stub-container-123" ;;
+  cp) cp "{extracted_src}" "$3" ;;
+esac
+""",
+            "doppler": """#!/bin/sh
+printf 'doppler %s\\n' "$*" >> "$STUB_LOG"
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--" ]; then
+    shift
+    exec "$@"
+  fi
+  shift
+done
+""",
+            "sudo": """#!/bin/sh
+printf 'sudo %s\\n' "$*" >> "$STUB_LOG"
+exec "$@"
+""",
+            "systemctl": """#!/bin/sh
+printf 'systemctl %s\\n' "$*" >> "$STUB_LOG"
+""",
+            "journalctl": """#!/bin/sh
+printf 'journalctl %s\\n' "$*" >> "$STUB_LOG"
+""",
+            "curl": """#!/bin/sh
+printf 'curl %s\\n' "$*" >> "$STUB_LOG"
+printf '{"status":"healthy"}'
+""",
+        }
+        for name, body in stub_defs.items():
+            path = stubs / name
+            path.write_text(body)
+            path.chmod(0o755)
+
+        env = {
+            "PATH": f"{stubs}{os.pathsep}/usr/bin{os.pathsep}/bin",
+            "STUB_LOG": str(log),
+            "MLS_ROOT": str(mls_root),
+            "HEALTH_CHECK_MAX_RETRIES": "1",
+            "HEALTH_CHECK_RETRY_DELAY": "0",
+            "HEALTH_WAIT_SECONDS": "0",
+        }
+        return mls_root, manifest_path, log, env
+
+    def test_deploy_script_verifies_attestation_manifest_backups_migrations_and_health(self):
+        with tempfile.TemporaryDirectory(prefix="mls-deploy-ok-") as tmp:
+            root = Path(tmp)
+            mls_root, manifest_path, log, env = self._prepare_deploy_sandbox(root)
+            result = subprocess.run(
+                ["bash", str(self.DEPLOY_SCRIPT), self.SAMPLE_IMAGE, str(manifest_path)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            calls = log.read_text().splitlines()
+            self.assertIn(
+                f"gh attestation verify oci://{self.SAMPLE_IMAGE} --repo joshlacal/mls-ds "
+                "--signer-workflow joshlacal/mls-ds/.github/workflows/mls-deploy.yml",
+                calls,
+            )
+            self.assertIn(f"docker pull --quiet {self.SAMPLE_IMAGE}", calls)
+            self.assertIn("systemctl stop catbird-mls-server", calls)
+            self.assertIn("script bootstrap-sqlx-migrations.sh", calls)
+            self.assertIn("script run-migrations.sh", calls)
+            self.assertIn("systemctl start catbird-mls-server", calls)
+
+            # Verify ordering: attestation & pull happen before stop; migrations before start; health after start.
+            attest_idx = next(i for i, line in enumerate(calls) if line.startswith("gh attestation verify"))
+            stop_idx = calls.index("systemctl stop catbird-mls-server")
+            mig_idx = calls.index("script run-migrations.sh")
+            start_idx = calls.index("systemctl start catbird-mls-server")
+            health_idx = next(i for i, line in enumerate(calls) if "http://localhost:3001/health/live" in line)
+            self.assertLess(attest_idx, stop_idx)
+            self.assertLess(stop_idx, mig_idx)
+            self.assertLess(mig_idx, start_idx)
+            self.assertLess(start_idx, health_idx)
+
+            backups = list((mls_root / "backups").glob("catbird-server.*"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_bytes(), b"old-binary-v1")
+            self.assertEqual((mls_root / "target" / "release" / "catbird-server").read_bytes(), b"new-binary-v2")
+
+    def test_deploy_script_rejects_unverified_or_mismatched_releases_before_stopping_service(self):
+        cases = (
+            ("mutable-tag", "ghcr.io/joshlacal/mls-ds/mls-server:latest", 0, None, "immutable digest"),
+            ("failed-attestation", self.SAMPLE_IMAGE, 1, None, "attestation verification failed"),
+            ("mismatched-binary-sha", self.SAMPLE_IMAGE, 0, {"binary_sha256": "0" * 64}, "SHA-256 mismatch"),
+            (
+                "mismatched-manifest-image",
+                self.SAMPLE_IMAGE,
+                0,
+                {"image": f"ghcr.io/joshlacal/mls-ds/mls-server@sha256:{'b' * 64}"},
+                "does not match requested image",
+            ),
+            (
+                "newer-migration-in-manifest",
+                self.SAMPLE_IMAGE,
+                0,
+                {"newest_migration": "20261215000099"},
+                "older than release newest_migration",
+            ),
+        )
+        for label, image_ref, gh_exit, overrides, expected_msg in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory(prefix=f"mls-deploy-reject-{label}-") as tmp:
+                    root = Path(tmp)
+                    mls_root, manifest_path, log, env = self._prepare_deploy_sandbox(
+                        root, gh_exit=gh_exit, manifest_overrides=overrides
+                    )
+                    result = subprocess.run(
+                        ["bash", str(self.DEPLOY_SCRIPT), image_ref, str(manifest_path)],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertNotEqual(result.returncode, 0, f"{label} should fail")
+                    self.assertIn(expected_msg, result.stdout + result.stderr)
+                    calls = log.read_text()
+                    self.assertNotIn("systemctl stop", calls, f"{label} must fail before stopping service")
+                    self.assertEqual(
+                        (mls_root / "target" / "release" / "catbird-server").read_bytes(),
+                        b"old-binary-v1",
+                    )
+
+    def test_rollback_restores_backup_created_by_deploy_and_probes_server_port(self):
+        with tempfile.TemporaryDirectory(prefix="mls-deploy-rollback-") as tmp:
+            root = Path(tmp)
+            mls_root, manifest_path, log, env = self._prepare_deploy_sandbox(root)
+            deploy_result = subprocess.run(
+                ["bash", str(self.DEPLOY_SCRIPT), self.SAMPLE_IMAGE, str(manifest_path)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(deploy_result.returncode, 0, deploy_result.stdout + deploy_result.stderr)
+            self.assertEqual((mls_root / "target" / "release" / "catbird-server").read_bytes(), b"new-binary-v2")
+
+            log.write_text("")
+            rollback_env = {**env, "SERVER_PORT": "3099"}
+            rollback_result = subprocess.run(
+                ["bash", str(mls_root / "server" / "scripts" / "rollback.sh")],
+                input="latest\nyes\n",
+                env=rollback_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(rollback_result.returncode, 0, rollback_result.stdout + rollback_result.stderr)
+            self.assertEqual((mls_root / "target" / "release" / "catbird-server").read_bytes(), b"old-binary-v1")
+            calls = log.read_text()
+            self.assertIn("systemctl stop catbird-mls-server", calls)
+            self.assertIn("systemctl start catbird-mls-server", calls)
+            self.assertIn("http://localhost:3099/health", calls)
+
+
 if __name__ == "__main__":
     unittest.main()

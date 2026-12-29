@@ -27,8 +27,14 @@ log_warn() {
     echo -e "${YELLOW}[WARN]${NC} $1"
 }
 
-BACKUP_DIR="/home/ubuntu/mls/backups"
-BINARY_PATH="/home/ubuntu/mls/target/release/catbird-server"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MLS_ROOT="${MLS_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
+BACKUP_DIR="${BACKUP_DIR:-$MLS_ROOT/backups}"
+BINARY_PATH="${BINARY_PATH:-$MLS_ROOT/target/release/catbird-server}"
+SERVICE_NAME="${SERVICE_NAME:-catbird-mls-server}"
+SERVER_PORT="${SERVER_PORT:-3001}"
+BASE_URL="${1:-http://localhost:${SERVER_PORT}}"
+HEALTH_WAIT_SECONDS="${HEALTH_WAIT_SECONDS:-5}"
 
 echo "=========================================="
 echo "  MLS Server Rollback"
@@ -75,7 +81,7 @@ fi
 
 # Stop the service
 log_info "Stopping server..."
-sudo systemctl stop catbird-mls-server
+sudo systemctl stop "$SERVICE_NAME"
 
 # Backup current binary
 CURRENT_BACKUP="$BACKUP_DIR/catbird-server.$(date +%Y%m%d_%H%M%S).pre-rollback"
@@ -84,24 +90,27 @@ cp "$BINARY_PATH" "$CURRENT_BACKUP" 2>/dev/null || true
 
 # Restore the backup
 log_info "Restoring backup..."
+mkdir -p "$(dirname "$BINARY_PATH")"
 cp "$BACKUP_FILE" "$BINARY_PATH"
 chmod +x "$BINARY_PATH"
 
 # Start the service
 log_info "Starting server..."
-sudo systemctl start catbird-mls-server
+sudo systemctl start "$SERVICE_NAME"
 
 # Wait and check health
 log_info "Waiting for server to be healthy..."
-sleep 5
+if [ "$HEALTH_WAIT_SECONDS" -gt 0 ]; then
+    sleep "$HEALTH_WAIT_SECONDS"
+fi
 
 # Run health checks
-log_info "Running health checks..."
-if curl -sf http://localhost:3000/health > /dev/null 2>&1; then
+log_info "Running health checks against ${BASE_URL}/health..."
+if curl -sf "${BASE_URL}/health" > /dev/null 2>&1; then
     log_success "Health check passed"
 else
     log_error "Health check failed - consider rolling forward"
-    sudo journalctl -u catbird-mls-server -n 20 --no-pager
+    sudo journalctl -u "$SERVICE_NAME" -n 20 --no-pager
     exit 1
 fi
 
@@ -110,11 +119,11 @@ log_info "Restored from: $BACKUP_FILE"
 
 echo ""
 echo "To verify the rollback:"
-echo "  curl http://localhost:3000/health"
-echo "  sudo journalctl -u catbird-mls-server -f"
+echo "  curl ${BASE_URL}/health"
+echo "  sudo journalctl -u $SERVICE_NAME -f"
 echo ""
 echo "To undo this rollback:"
 echo "  cp $CURRENT_BACKUP $BINARY_PATH"
-echo "  sudo systemctl restart catbird-mls-server"
+echo "  sudo systemctl restart $SERVICE_NAME"
 
 exit 0
