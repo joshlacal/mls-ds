@@ -1141,6 +1141,7 @@ impl I13ReceiptSigner {
     }
 
     /// Sign an `I13` `SequencerReceiptPayload` binding `archive_commitment` to the sequenced entry.
+    #[allow(clippy::too_many_arguments)]
     pub fn sign_application_receipt(
         &self,
         conversation_id: &str,

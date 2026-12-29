@@ -45,7 +45,10 @@ pub async fn get_federation_peers(
     require_federation_admin(&auth_user)?;
 
     let status_filter = match params.status.as_deref() {
-        Some(raw) => Some(peer_policy::PeerStatus::from_str(raw).ok_or(StatusCode::BAD_REQUEST)?),
+        Some(raw) => Some(
+            raw.parse::<peer_policy::PeerStatus>()
+                .map_err(|_| StatusCode::BAD_REQUEST)?,
+        ),
         None => None,
     };
     let records =
@@ -80,7 +83,10 @@ pub async fn upsert_federation_peer(
     enforce_standard(&auth_user.claims, UPSERT_NSID).map_err(|_| StatusCode::UNAUTHORIZED)?;
     require_federation_admin(&auth_user)?;
 
-    let status = peer_policy::PeerStatus::from_str(&input.status).ok_or(StatusCode::BAD_REQUEST)?;
+    let status = input
+        .status
+        .parse::<peer_policy::PeerStatus>()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
     let record = peer_policy::upsert_peer_policy(
         &pool,
         auth_user.issuer_did(),

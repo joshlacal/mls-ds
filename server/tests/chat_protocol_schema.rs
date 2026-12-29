@@ -3494,8 +3494,8 @@ fn rust_statement_end_token(
     boundary: usize,
 ) -> Result<usize, String> {
     let mut stack = Vec::new();
-    for cursor in start..boundary {
-        match tokens[cursor].text.as_str() {
+    for (cursor, token) in tokens.iter().enumerate().take(boundary).skip(start) {
+        match token.text.as_str() {
             "(" => stack.push(")"),
             "[" => stack.push("]"),
             "{" => stack.push("}"),
@@ -3503,7 +3503,7 @@ fn rust_statement_end_token(
                 let expected = stack
                     .pop()
                     .ok_or_else(|| "unopened item delimiter".to_owned())?;
-                if tokens[cursor].text != expected {
+                if token.text != expected {
                     return Err("mismatched item delimiter".to_owned());
                 }
             }
@@ -3948,7 +3948,7 @@ fn validate_owned_complete_source_module(
         }
         let arguments_sha256 = hex::encode(Sha256::digest(normalized_arguments.as_bytes()));
         let raw_arguments_sha256 = hex::encode(Sha256::digest(
-            source[tokens[open_cursor].end..tokens[close_cursor].start].as_bytes(),
+            &source.as_bytes()[tokens[open_cursor].end..tokens[close_cursor].start],
         ));
         observed_macro_invocations.push(format!(
             "{path}|{delimiter}|proof_span={}..{}|depth={}|args_sha256={arguments_sha256}|\
@@ -4327,13 +4327,12 @@ fn validate_closed_complete_source_authority(
     let top_level_functions = tokens
         .iter()
         .enumerate()
-        .filter_map(|(cursor, token)| {
-            (depths[cursor] == 0 && token.text == "fn").then(|| {
-                tokens
-                    .get(cursor + 1)
-                    .map(|name| name.text.clone())
-                    .unwrap_or_else(|| "<missing>".to_owned())
-            })
+        .filter(|&(cursor, token)| depths[cursor] == 0 && token.text == "fn")
+        .map(|(cursor, _token)| {
+            tokens
+                .get(cursor + 1)
+                .map(|name| name.text.clone())
+                .unwrap_or_else(|| "<missing>".to_owned())
         })
         .collect::<Vec<_>>();
     let top_level_function_digest =
@@ -4618,7 +4617,7 @@ fn validate_closed_complete_source_authority(
             hex::encode(Sha256::digest(normalized_definition.as_bytes())),
             hex::encode(Sha256::digest(normalized_body.as_bytes())),
             hex::encode(Sha256::digest(
-                source[tokens[macro_cursor].start..tokens[body_close].end].as_bytes()
+                &source.as_bytes()[tokens[macro_cursor].start..tokens[body_close].end]
             )),
         ));
         macro_cursor = body_close + 1;
@@ -9977,10 +9976,10 @@ async fn operation_claim_completeness_cutover_matches_durable_classification() {
     assert_eq!(database_name, database.name());
     assert_eq!(server_address.as_deref(), Some("127.0.0.1"));
     assert_eq!(server_port, Some(5432));
-    a0_assert_exact_ledger(&mut *connection).await;
-    a0_assert_post_clean_catalog(&mut *connection).await;
+    a0_assert_exact_ledger(&mut connection).await;
+    a0_assert_post_clean_catalog(&mut connection).await;
     let evidence = crate::common::chat_protocol::validate_durable_operation_claim_completeness(
-        &mut *connection,
+        &mut connection,
     )
     .await
     .expect("exact-manifest durable operation-claim classification");
@@ -10364,8 +10363,8 @@ async fn clean_chat_schema_is_exact_and_validation_only() {
         expected_tables(),
         "unexpected exact-13 chat table set"
     );
-    let ledger_hash = a0_assert_exact_ledger(&mut *connection).await;
-    let catalog_hash = a0_assert_post_clean_catalog(&mut *connection).await;
+    let ledger_hash = a0_assert_exact_ledger(&mut connection).await;
+    let catalog_hash = a0_assert_post_clean_catalog(&mut connection).await;
     eprintln!(
         "A-final validation_only=true ledger_sha256={ledger_hash} \
          catalog_allowlist_sha256={catalog_hash}"

@@ -5,6 +5,7 @@ impl HydrationAuthority {
     /// Consume the exact signed Policy body and the complete relationship
     /// projection under the conversation lock. No caller-selected roster or
     /// participant-change command crosses this seam.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_policy<T: PublicTransport>(
         &self,
         locked: &LockedConversationStateGuard,

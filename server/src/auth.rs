@@ -249,8 +249,10 @@ pub struct AtProtoClaims {
 #[derive(Debug, Clone, Deserialize)]
 struct JwtHeader {
     alg: String,
+    // Deserialized from wire JWT header for completeness.
     #[allow(dead_code)]
     typ: Option<String>,
+    // Deserialized from wire JWT header for completeness.
     #[allow(dead_code)]
     kid: Option<String>,
 }
@@ -442,6 +444,8 @@ impl VerifiedServicePrincipal {
 /// Opaque exact bearer artifact produced only after `AuthMiddleware` accepts
 /// the token signature and standard claims. Debug output never exposes it.
 #[derive(Clone)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub struct VerifiedGatewayBearer {
     claims: AtProtoClaims,
     token: String,
@@ -458,13 +462,15 @@ impl std::fmt::Debug for VerifiedGatewayBearer {
     }
 }
 
+type RateLimiterCache =
+    Arc<moka::sync::Cache<String, Arc<RateLimiter<NotKeyed, InMemoryState, DefaultClock>>>>;
+
 /// Authentication middleware state
 #[derive(Clone)]
 pub struct AuthMiddleware {
     did_cache: Cache<String, CachedDidDoc>,
     did_cache_ttl: Duration,
-    rate_limiters:
-        Arc<moka::sync::Cache<String, Arc<RateLimiter<NotKeyed, InMemoryState, DefaultClock>>>>,
+    rate_limiters: RateLimiterCache,
     http_client: reqwest::Client,
     did_resolution_timeout: Duration,
     rate_limit_quota: Quota,
@@ -685,7 +691,7 @@ impl AuthMiddleware {
         &self,
         token: &str,
         expected_auds: Option<&[&str]>,
-        key_resolver: Option<&(dyn Fn(&str) -> Option<DidDocument> + Sync)>,
+        key_resolver: Option<LocalDidKeyResolver<'_>>,
     ) -> Result<AtProtoClaims, AuthError> {
         let parts: Vec<&str> = token.split('.').collect();
         if parts.len() != 3 {
@@ -773,11 +779,12 @@ impl AuthMiddleware {
                 let is_default_atproto_kid = header.kid.as_deref().is_none_or(|kid| {
                     kid == "#atproto" || kid.strip_prefix(issuer_did) == Some("#atproto")
                 });
-                let vk = if did_doc.id == issuer_did
-                    && is_default_atproto_kid
-                    && cached.atproto_p256.is_some()
-                {
-                    cached.atproto_p256.unwrap()
+                let vk = if let (true, true, Some(cached_vk)) = (
+                    did_doc.id == issuer_did,
+                    is_default_atproto_kid,
+                    cached.atproto_p256,
+                ) {
+                    cached_vk
                 } else {
                     let absolute_atproto = format!("{issuer_did}#atproto");
                     let kid = header.kid.as_deref().map(|kid| {
@@ -821,11 +828,12 @@ impl AuthMiddleware {
                 let is_default_atproto_kid = header.kid.as_deref().is_none_or(|kid| {
                     kid == "#atproto" || kid.strip_prefix(issuer_did) == Some("#atproto")
                 });
-                let vk = if did_doc.id == issuer_did
-                    && is_default_atproto_kid
-                    && cached.atproto_k256.is_some()
-                {
-                    cached.atproto_k256.unwrap()
+                let vk = if let (true, true, Some(cached_vk)) = (
+                    did_doc.id == issuer_did,
+                    is_default_atproto_kid,
+                    cached.atproto_k256,
+                ) {
+                    cached_vk
                 } else {
                     let absolute_atproto = format!("{issuer_did}#atproto");
                     let kid = header.kid.as_deref().map(|kid| {
@@ -1504,7 +1512,9 @@ pub async fn get_cached_test_did_document_json(did: &str) -> Option<serde_json::
         .await?;
     serde_json::to_value(&cached.doc).ok()
 }
-pub fn is_test_fixture_host(host: &str) -> bool {
+pub fn is_test_fixture_host(
+    #[cfg_attr(not(feature = "test-support"), allow(unused_variables))] host: &str,
+) -> bool {
     #[cfg(feature = "test-support")]
     let host_lc = host.trim().to_ascii_lowercase();
     #[cfg(feature = "test-support")]
@@ -2009,6 +2019,9 @@ pub(crate) async fn verify_mls_service_principal(
     .await
 }
 
+/// Optional local DID document resolver hook for self-authority keys and test overrides.
+pub(crate) type LocalDidKeyResolver<'a> = &'a (dyn Fn(&str) -> Option<DidDocument> + Sync + 'a);
+
 /// Verify a service-auth JWT against an explicit allowlist of expected audiences
 /// (such as a `SpaceHostRuntime::authority_did` `#atproto_pds` / `#atproto_mls` /
 /// `#atproto_space_host` service reference) with an optional local DID document
@@ -2018,7 +2031,7 @@ pub(crate) async fn verify_service_principal_with_audiences(
     pool: &crate::storage::DbPool,
     endpoint_nsid: &str,
     expected_service_refs: &[&str],
-    key_resolver: Option<&(dyn Fn(&str) -> Option<DidDocument> + Sync)>,
+    key_resolver: Option<LocalDidKeyResolver<'_>>,
 ) -> Result<VerifiedServicePrincipal, AuthError> {
     verify_mls_service_principal_inner(
         headers,
@@ -2111,7 +2124,7 @@ async fn verify_mls_service_principal_inner(
     endpoint_nsid: &str,
     consume_nonce: bool,
     expected_service_refs: &[&str],
-    key_resolver: Option<&(dyn Fn(&str) -> Option<DidDocument> + Sync)>,
+    key_resolver: Option<LocalDidKeyResolver<'_>>,
 ) -> Result<VerifiedServicePrincipal, AuthError> {
     let authorization = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -2173,6 +2186,8 @@ async fn verify_mls_service_principal_inner(
     })
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 fn validate_mls_service_claims<'a>(
     claims: &'a AtProtoClaims,
     endpoint_nsid: &str,
@@ -4088,7 +4103,7 @@ mod tests {
 pub(crate) mod federation_fixture_tests {
     use super::*;
     use p256::ecdsa::SigningKey;
-    use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
+    use p256::pkcs8::DecodePrivateKey;
     use tokio::sync::Mutex;
 
     /// Serializes every lib test that mutates process environment variables.

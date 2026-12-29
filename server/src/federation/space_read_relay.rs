@@ -15,11 +15,12 @@
 //!   signature under `targetDid`'s resolved `#atproto` key, and authenticated MST inclusion or
 //!   non-inclusion before accepting any record or `404 RecordNotFound`.
 
+#[cfg(any(test, feature = "test-support"))]
+use std::{collections::BTreeMap, sync::RwLock};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     io::Cursor,
     net::SocketAddr,
-    sync::RwLock,
     time::Duration,
 };
 
@@ -2750,7 +2751,7 @@ mod tests {
     };
     use serde_json::json;
     use std::sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     };
 

@@ -12,9 +12,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::params::{
-    admit_procedure, admit_procedure_allowing_pending, begin_write, begin_write_allowing_pending,
-};
+use super::params::{admit_procedure_allowing_pending, begin_write, begin_write_allowing_pending};
 use super::respond;
 use crate::federation::receipt::{
     AccountDeletionActorWrite, AccountDeletionEvidence, DELETE_ACCOUNT_DATA_NSID,

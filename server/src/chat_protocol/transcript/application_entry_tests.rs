@@ -1,4 +1,3 @@
-use super::model;
 use super::transcript::*;
 use super::validation::{
     ed25519_key_id, CanonicalTimestamp, CanonicalUuidV4, TrustedRequestInstant,
@@ -621,7 +620,7 @@ fn application_authority_has_no_public_raw_constructor_and_is_non_clone() {
         fn marker() {}
     }
     impl<T: ?Sized> AmbiguousIfClone<()> for T {}
-    impl<T: ?Sized + Clone> AmbiguousIfClone<u8> for T {}
+    impl<T: Clone> AmbiguousIfClone<u8> for T {}
     let _ = <VerifiedApplicationEntry as AmbiguousIfClone<_>>::marker;
 
     let source = include_str!("../transcript.rs");

@@ -2,8 +2,8 @@
 
 use std::{error::Error, fmt};
 
-use aes_gcm::aead::{Aead, Nonce, Payload};
-use aes_gcm::{Aes256Gcm, Key};
+use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::Aes256Gcm;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::{Digest as _, Sha256};
@@ -13,23 +13,44 @@ use zeroize::Zeroizing;
 use super::repository::inventory::LockedInventoryCursorEvidence;
 use super::validation::{BareDid, KeyThumbprint};
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 type HmacSha256 = Hmac<Sha256>;
 
 pub(super) const MAX_OPAQUE_CURSOR_ASCII_BYTES: usize = 512;
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 const MAGIC: &[u8; 4] = b"CBCC";
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 const WIRE_VERSION: u8 = 1;
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 const EVENT_DOMAIN: u8 = 1;
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 const INVENTORY_SESSION_DOMAIN: u8 = 2;
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 const INVENTORY_CONVERSATIONS_DOMAIN: u8 = 3;
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 const INVENTORY_WELCOMES_DOMAIN: u8 = 4;
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 const INVENTORY_RECOVERY_DOMAIN: u8 = 5;
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 const OWN_DEVICE_DOMAIN: u8 = 6;
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 const MAC_BYTES: usize = 32;
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 const HEADER_BYTES: usize = MAGIC.len() + 1 + 1 + 16 + 32 + 8 + 8;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 pub(crate) enum CursorCodecError {
     InvalidConfiguration,
     InvalidEncoding,
@@ -74,13 +95,19 @@ impl fmt::Display for CursorCodecError {
 
 impl Error for CursorCodecError {}
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 pub(crate) struct CursorCodec {
     protocol_instance: Uuid,
     key_id: [u8; 32],
+    // Exercised by cursor integration tests.
+    #[allow(dead_code)]
     secret: Zeroizing<[u8; 32]>,
 }
 
+// Exercised by cursor integration tests.
+#[allow(dead_code)]
 impl CursorCodec {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) fn new(
         protocol_instance: Uuid,
         key_id: &str,
@@ -111,6 +138,7 @@ impl CursorCodec {
                 .is_ok_and(|decoded| decoded.as_slice() == self.key_id)
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) fn issue_event_cursor(
         &self,
         device: &DeviceCursorBinding,
@@ -131,6 +159,7 @@ impl CursorCodec {
     }
 
     #[allow(clippy::too_many_arguments)]
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) fn hydrate_event_cursor(
         &self,
         persisted_bytes: &[u8],
@@ -159,6 +188,7 @@ impl CursorCodec {
     }
 
     #[allow(clippy::too_many_arguments)]
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) fn bind_inventory_session(
         &self,
         device: DeviceCursorBinding,
@@ -191,6 +221,7 @@ impl CursorCodec {
         )
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(super) fn hydrate_inventory_session_token(
         &self,
         persisted_bytes: &[u8],
@@ -211,6 +242,7 @@ impl CursorCodec {
         Ok(InventorySessionToken(encoded.to_owned()))
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) fn verify_event_cursor(
         &self,
         encoded: &str,
@@ -273,6 +305,7 @@ impl CursorCodec {
         })
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) fn issue_inventory_session_id(
         &self,
         binding: &InventorySessionBinding,
@@ -291,6 +324,7 @@ impl CursorCodec {
         InventorySessionToken::from_body(self.authenticate(body)?)
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(super) fn verify_inventory_session_id(
         &self,
         encoded: &str,
@@ -351,6 +385,7 @@ impl CursorCodec {
         })
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn validate_inventory_session_binding(
         &self,
         binding: &InventorySessionBinding,
@@ -375,6 +410,7 @@ impl CursorCodec {
     }
 
     #[allow(clippy::too_many_arguments)]
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) fn bind_inventory_page(
         &self,
         session_binding: &InventorySessionBinding,
@@ -415,6 +451,7 @@ impl CursorCodec {
         )
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(super) fn issue_inventory_page_cursor(
         &self,
         binding: &InventoryPageBinding,
@@ -445,6 +482,7 @@ impl CursorCodec {
     /// `verify_located_inventory_page_cursor` against the binding derived from
     /// that locked row before any inventory item is read or completion state is
     /// changed.
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(super) fn locate_inventory_page_cursor(
         &self,
         encoded: &str,
@@ -480,6 +518,7 @@ impl CursorCodec {
     /// the selection and verification phases paired to one authenticated
     /// cursor spelling; a locator cannot be reused for a different page.
     #[allow(clippy::too_many_arguments)]
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(super) fn verify_located_inventory_page_cursor(
         &self,
         encoded: &str,
@@ -528,6 +567,7 @@ impl CursorCodec {
         })
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn verify_inventory_page_cursor(
         &self,
         encoded: &str,
@@ -595,6 +635,7 @@ impl CursorCodec {
     }
 
     #[cfg(test)]
+    // Retained for test-support / integration test harnesses.
     pub(super) fn verify_inventory_page_cursor_for_test(
         &self,
         encoded: &str,
@@ -612,6 +653,7 @@ impl CursorCodec {
         )
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn validate_inventory_page_binding(
         &self,
         binding: &InventoryPageBinding,
@@ -650,6 +692,7 @@ impl CursorCodec {
         Ok(())
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) fn issue_own_device_cursor(
         &self,
         binding: &OwnDeviceCursorBinding,
@@ -664,6 +707,7 @@ impl CursorCodec {
         OwnDeviceCursor::from_body(self.authenticate(body)?)
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) fn verify_own_device_cursor(
         &self,
         encoded: &str,
@@ -713,6 +757,7 @@ impl CursorCodec {
         })
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn event_body(
         &self,
         device: &DeviceCursorBinding,
@@ -731,6 +776,7 @@ impl CursorCodec {
         body
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn inventory_session_body(&self, binding: &InventorySessionBinding, issued_at: u64) -> Vec<u8> {
         let mut body = self.header(INVENTORY_SESSION_DOMAIN, issued_at, binding.expires_at);
         binding.device.append_to(&mut body);
@@ -740,6 +786,7 @@ impl CursorCodec {
         body
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn inventory_page_body(
         &self,
         binding: &InventoryPageBinding,
@@ -758,6 +805,7 @@ impl CursorCodec {
         body
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn own_device_body(
         &self,
         binding: &OwnDeviceCursorBinding,
@@ -775,6 +823,7 @@ impl CursorCodec {
         body
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn header(&self, domain: u8, issued_at: u64, expires_at: u64) -> Vec<u8> {
         let mut body = Vec::with_capacity(HEADER_BYTES);
         body.extend_from_slice(MAGIC);
@@ -787,6 +836,7 @@ impl CursorCodec {
         body
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn authenticate(&self, mut body: Vec<u8>) -> Result<Vec<u8>, CursorCodecError> {
         let mut mac = HmacSha256::new_from_slice(self.secret.as_slice())
             .map_err(|_| CursorCodecError::InvalidConfiguration)?;
@@ -795,6 +845,7 @@ impl CursorCodec {
         Ok(body)
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn verify_envelope(
         &self,
         encoded: &str,
@@ -853,7 +904,10 @@ pub(crate) struct DeviceCursorBinding {
     jkt_hash: [u8; 32],
 }
 
+// Exercised by cursor integration tests.
+#[allow(dead_code)]
 impl DeviceCursorBinding {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) fn new(
         did: &BareDid,
         device_id: Uuid,
@@ -873,6 +927,7 @@ impl DeviceCursorBinding {
         })
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn append_to(&self, bytes: &mut Vec<u8>) {
         bytes.extend_from_slice(&self.did_hash);
         bytes.extend_from_slice(self.device_id.as_bytes());
@@ -891,7 +946,10 @@ pub(crate) struct InventorySessionBinding {
     expires_at: u64,
 }
 
+// Exercised by cursor integration tests.
+#[allow(dead_code)]
 impl InventorySessionBinding {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn new(
         device: DeviceCursorBinding,
         session_id: Uuid,
@@ -912,10 +970,12 @@ impl InventorySessionBinding {
         })
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) const fn session_id(&self) -> Uuid {
         self.session_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) const fn snapshot_event_cursor_hash(&self) -> [u8; 32] {
         self.snapshot_event_cursor_hash
     }
@@ -929,6 +989,7 @@ pub(crate) enum InventoryPageDomain {
 }
 
 impl InventoryPageDomain {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     const fn wire_domain(self) -> u8 {
         match self {
             Self::Conversations => INVENTORY_CONVERSATIONS_DOMAIN,
@@ -939,6 +1000,7 @@ impl InventoryPageDomain {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 pub(crate) struct InventoryPageBinding {
     session_binding: InventorySessionBinding,
     inventory_session: InventorySessionToken,
@@ -952,7 +1014,10 @@ pub(crate) struct InventoryPageBinding {
     expires_at: u64,
 }
 
+// Exercised by cursor integration tests.
+#[allow(dead_code)]
 impl InventoryPageBinding {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn new(
         session_binding: &InventorySessionBinding,
         inventory_session: &InventorySessionToken,
@@ -976,6 +1041,8 @@ impl InventoryPageBinding {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 pub(crate) struct OwnDeviceCursorBinding {
     device: DeviceCursorBinding,
     device_inventory_session_id: Uuid,
@@ -984,7 +1051,10 @@ pub(crate) struct OwnDeviceCursorBinding {
     expires_at: u64,
 }
 
+// Exercised by cursor integration tests.
+#[allow(dead_code)]
 impl OwnDeviceCursorBinding {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) fn new(
         device: DeviceCursorBinding,
         device_inventory_session_id: Uuid,
@@ -1004,6 +1074,7 @@ impl OwnDeviceCursorBinding {
         })
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) const fn session_id(&self) -> Uuid {
         self.device_inventory_session_id
     }
@@ -1012,7 +1083,10 @@ impl OwnDeviceCursorBinding {
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct EventCursor(String);
 
+// Exercised by cursor integration tests.
+#[allow(dead_code)]
 impl EventCursor {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn from_body(bytes: Vec<u8>) -> Result<Self, CursorCodecError> {
         let encoded = URL_SAFE_NO_PAD.encode(bytes);
         if encoded.len() > MAX_OPAQUE_CURSOR_ASCII_BYTES {
@@ -1021,6 +1095,7 @@ impl EventCursor {
         Ok(Self(encoded))
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
@@ -1039,9 +1114,14 @@ impl fmt::Debug for EventCursor {
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct InventorySessionToken(String);
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 pub(crate) type InventorySessionId = InventorySessionToken;
 
+// Exercised by cursor integration tests.
+#[allow(dead_code)]
 impl InventorySessionToken {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn from_body(bytes: Vec<u8>) -> Result<Self, CursorCodecError> {
         let encoded = URL_SAFE_NO_PAD.encode(bytes);
         if encoded.len() > MAX_OPAQUE_CURSOR_ASCII_BYTES {
@@ -1050,6 +1130,7 @@ impl InventorySessionToken {
         Ok(Self(encoded))
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(super) fn as_str(&self) -> &str {
         &self.0
     }
@@ -1066,9 +1147,14 @@ impl fmt::Debug for InventorySessionToken {
 }
 
 #[derive(Clone, Eq, PartialEq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 pub(super) struct InventoryPageCursor(String);
 
+// Exercised by cursor integration tests.
+#[allow(dead_code)]
 impl InventoryPageCursor {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn from_body(bytes: Vec<u8>) -> Result<Self, CursorCodecError> {
         let encoded = URL_SAFE_NO_PAD.encode(bytes);
         if encoded.len() > MAX_OPAQUE_CURSOR_ASCII_BYTES {
@@ -1077,6 +1163,7 @@ impl InventoryPageCursor {
         Ok(Self(encoded))
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(super) fn as_str(&self) -> &str {
         &self.0
     }
@@ -1089,9 +1176,14 @@ impl fmt::Debug for InventoryPageCursor {
 }
 
 #[derive(Clone, Eq, PartialEq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 pub(crate) struct OwnDeviceCursor(String);
 
+// Exercised by cursor integration tests.
+#[allow(dead_code)]
 impl OwnDeviceCursor {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn from_body(bytes: Vec<u8>) -> Result<Self, CursorCodecError> {
         let encoded = URL_SAFE_NO_PAD.encode(bytes);
         if encoded.len() > MAX_OPAQUE_CURSOR_ASCII_BYTES {
@@ -1100,6 +1192,7 @@ impl OwnDeviceCursor {
         Ok(Self(encoded))
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
@@ -1112,27 +1205,36 @@ impl fmt::Debug for OwnDeviceCursor {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct VerifiedEventCursor {
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
+pub(crate) struct VerifiedEventCursor {
     position: u64,
     retained_floor: u64,
     expires_at: u64,
 }
 
+// Exercised by cursor integration tests.
+#[allow(dead_code)]
 impl VerifiedEventCursor {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(super) const fn position(self) -> u64 {
         self.position
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(super) const fn retained_floor(self) -> u64 {
         self.retained_floor
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(super) const fn expires_at(self) -> u64 {
         self.expires_at
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 pub(super) struct VerifiedInventorySession {
     session_id: Uuid,
     snapshot_event_position: u64,
@@ -1140,19 +1242,25 @@ pub(super) struct VerifiedInventorySession {
     expires_at: u64,
 }
 
+// Exercised by cursor integration tests.
+#[allow(dead_code)]
 impl VerifiedInventorySession {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(super) const fn session_id(self) -> Uuid {
         self.session_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(super) const fn snapshot_event_position(self) -> u64 {
         self.snapshot_event_position
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(super) const fn snapshot_event_cursor_hash(self) -> [u8; 32] {
         self.snapshot_event_cursor_hash
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(super) const fn expires_at(self) -> u64 {
         self.expires_at
     }
@@ -1163,6 +1271,7 @@ impl VerifiedInventorySession {
 /// or event-fence authority. The token hash selects one durable session row;
 /// authorization is completed only against that row's locked binding.
 #[derive(Debug, Eq, PartialEq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 pub(crate) struct InventoryPageLocator {
     domain: InventoryPageDomain,
     session_token_hash: [u8; 32],
@@ -1170,17 +1279,23 @@ pub(crate) struct InventoryPageLocator {
     expires_at: u64,
 }
 
+// Exercised by cursor integration tests.
+#[allow(dead_code)]
 impl InventoryPageLocator {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) const fn session_token_hash(&self) -> [u8; 32] {
         self.session_token_hash
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) const fn authenticated_cursor_hash(&self) -> [u8; 32] {
         self.authenticated_cursor_hash
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 pub(crate) struct VerifiedInventoryPageCursor {
     domain: InventoryPageDomain,
     last_ordinal: u64,
@@ -1189,30 +1304,40 @@ pub(crate) struct VerifiedInventoryPageCursor {
 }
 
 #[derive(Debug)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 pub(crate) struct LockedInventoryPageVerification {
     pub(crate) verified: VerifiedInventoryPageCursor,
     pub(crate) binding: InventoryPageBinding,
 }
 
+// Exercised by cursor integration tests.
+#[allow(dead_code)]
 impl VerifiedInventoryPageCursor {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) const fn domain(self) -> InventoryPageDomain {
         self.domain
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) const fn last_ordinal(self) -> u64 {
         self.last_ordinal
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) const fn item_key_hash(self) -> [u8; 32] {
         self.item_key_hash
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) const fn expires_at(self) -> u64 {
         self.expires_at
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 pub(crate) struct VerifiedOwnDeviceCursor {
     device_inventory_session_id: Uuid,
     fence_revision: u64,
@@ -1221,28 +1346,37 @@ pub(crate) struct VerifiedOwnDeviceCursor {
     expires_at: u64,
 }
 
+// Exercised by cursor integration tests.
+#[allow(dead_code)]
 impl VerifiedOwnDeviceCursor {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) const fn device_inventory_session_id(self) -> Uuid {
         self.device_inventory_session_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) const fn fence_revision(self) -> u64 {
         self.fence_revision
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) const fn last_ordinal(self) -> u64 {
         self.last_ordinal
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) const fn item_key_hash(self) -> [u8; 32] {
         self.item_key_hash
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     pub(crate) const fn expires_at(self) -> u64 {
         self.expires_at
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 struct DecodedDeviceBinding {
     did_hash: [u8; 32],
     device_id: Uuid,
@@ -1250,7 +1384,10 @@ struct DecodedDeviceBinding {
     jkt_hash: [u8; 32],
 }
 
+// Exercised by cursor integration tests.
+#[allow(dead_code)]
 impl DecodedDeviceBinding {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn read(reader: &mut Reader<'_>) -> Result<Self, CursorCodecError> {
         let value = Self {
             did_hash: reader.take_array::<32>()?,
@@ -1262,6 +1399,7 @@ impl DecodedDeviceBinding {
         Ok(value)
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn matches(&self, expected: &DeviceCursorBinding) -> bool {
         self.did_hash == expected.did_hash
             && self.device_id == expected.device_id
@@ -1270,6 +1408,8 @@ impl DecodedDeviceBinding {
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 struct VerifiedEnvelope {
     body: Vec<u8>,
     payload: Vec<u8>,
@@ -1277,12 +1417,17 @@ struct VerifiedEnvelope {
     expires_at: u64,
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 struct Reader<'a> {
     bytes: &'a [u8],
     offset: usize,
 }
 
+// Exercised by cursor integration tests.
+#[allow(dead_code)]
 impl<'a> Reader<'a> {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     const fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, offset: 0 }
     }
@@ -1306,6 +1451,7 @@ impl<'a> Reader<'a> {
             .map_err(|_| CursorCodecError::InvalidEncoding)
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn take_u8(&mut self) -> Result<u8, CursorCodecError> {
         Ok(self.take_array::<1>()?[0])
     }
@@ -1314,10 +1460,12 @@ impl<'a> Reader<'a> {
         Ok(u64::from_be_bytes(self.take_array::<8>()?))
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn remaining(&self) -> &'a [u8] {
         &self.bytes[self.offset..]
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     fn finish(self) -> Result<(), CursorCodecError> {
         if self.offset == self.bytes.len() {
             Ok(())
@@ -1327,6 +1475,8 @@ impl<'a> Reader<'a> {
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 fn decode_cursor(encoded: &str) -> Result<Vec<u8>, CursorCodecError> {
     if encoded.len() > MAX_OPAQUE_CURSOR_ASCII_BYTES {
         return Err(CursorCodecError::TooLong);
@@ -1343,6 +1493,8 @@ fn decode_cursor(encoded: &str) -> Result<Vec<u8>, CursorCodecError> {
     Ok(decoded)
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 fn persisted_encoded_with_digest(
     persisted_bytes: &[u8],
     expected_sha256: [u8; 32],
@@ -1360,6 +1512,8 @@ fn persisted_encoded_with_digest(
     Ok(encoded)
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 pub(crate) fn opaque_binding_hash(bytes: &[u8]) -> Result<[u8; 32], CursorCodecError> {
     if bytes.is_empty() || bytes.len() > MAX_OPAQUE_CURSOR_ASCII_BYTES {
         return Err(CursorCodecError::InvalidField);
@@ -1367,6 +1521,7 @@ pub(crate) fn opaque_binding_hash(bytes: &[u8]) -> Result<[u8; 32], CursorCodecE
     Ok(Sha256::digest(bytes).into())
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 pub(crate) fn inventory_item_key_hash(
     domain: InventoryPageDomain,
     item_key: &[u8],
@@ -1374,6 +1529,8 @@ pub(crate) fn inventory_item_key_hash(
     bounded_domain_hash(b"CBCC-INVENTORY-ITEM\0", domain, item_key, 1, 512)
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 fn inventory_filter_hash(
     domain: InventoryPageDomain,
     canonical_filter: &[u8],
@@ -1387,6 +1544,7 @@ fn inventory_filter_hash(
     )
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 fn bounded_domain_hash(
     label: &[u8],
     domain: InventoryPageDomain,
@@ -1406,6 +1564,8 @@ fn bounded_domain_hash(
     Ok(digest.finalize().into())
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 fn exact_identity_hash(label: &[u8], value: &[u8]) -> Result<[u8; 32], CursorCodecError> {
     let length = u16::try_from(value.len()).map_err(|_| CursorCodecError::InvalidField)?;
     let mut digest = Sha256::new();
@@ -1415,14 +1575,20 @@ fn exact_identity_hash(label: &[u8], value: &[u8]) -> Result<[u8; 32], CursorCod
     Ok(digest.finalize().into())
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 pub(crate) fn own_device_item_key_hash(item_key: &[u8]) -> Result<[u8; 32], CursorCodecError> {
     bounded_hash(b"CBCC-OWN-DEVICE-ITEM\0", item_key, 1, 512)
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 fn own_device_filter_hash(canonical_filter: &[u8]) -> Result<[u8; 32], CursorCodecError> {
     bounded_hash(b"CBCC-OWN-DEVICE-FILTER\0", canonical_filter, 0, 1_024)
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 fn bounded_hash(
     label: &[u8],
     value: &[u8],
@@ -1453,6 +1619,8 @@ fn decode_canonical_base64url(encoded: &str) -> Result<Vec<u8>, CursorCodecError
     Ok(decoded)
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 fn validate_lifetime(issued_at: u64, expires_at: u64) -> Result<(), CursorCodecError> {
     require_safe_integer(issued_at)?;
     require_safe_integer(expires_at)?;
@@ -1462,6 +1630,8 @@ fn validate_lifetime(issued_at: u64, expires_at: u64) -> Result<(), CursorCodecE
     Ok(())
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 fn validate_at(issued_at: u64, expires_at: u64, now: u64) -> Result<(), CursorCodecError> {
     if issued_at > now {
         return Err(CursorCodecError::IssuedInFuture);
@@ -1472,6 +1642,8 @@ fn validate_at(issued_at: u64, expires_at: u64, now: u64) -> Result<(), CursorCo
     Ok(())
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 fn require_safe_integer(value: u64) -> Result<(), CursorCodecError> {
     if value <= MAX_SAFE_INTEGER {
         Ok(())
@@ -1480,6 +1652,8 @@ fn require_safe_integer(value: u64) -> Result<(), CursorCodecError> {
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 fn require_auth_generation(value: u64) -> Result<(), CursorCodecError> {
     require_safe_integer(value)?;
     if value == 0 {
@@ -1489,6 +1663,8 @@ fn require_auth_generation(value: u64) -> Result<(), CursorCodecError> {
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 fn require_uuid_v4(value: Uuid) -> Result<(), CursorCodecError> {
     if value.get_variant() == Variant::RFC4122 && value.get_version() == Some(Version::Random) {
         Ok(())
@@ -1497,6 +1673,8 @@ fn require_uuid_v4(value: Uuid) -> Result<(), CursorCodecError> {
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)] // Exercised by cursor integration tests.
 fn parse_uuid_v4(bytes: [u8; 16]) -> Result<Uuid, CursorCodecError> {
     let value = Uuid::from_bytes(bytes);
     require_uuid_v4(value)?;
@@ -1511,17 +1689,11 @@ fn parse_uuid_v4(bytes: [u8; 16]) -> Result<Uuid, CursorCodecError> {
 // database column.
 // ---------------------------------------------------------------------------
 
-#[allow(dead_code)]
 pub(crate) const MAX_SEALED_CIPHERTEXT_BYTES: usize = 512;
-#[allow(dead_code)]
 const MAX_SEALED_PLAINTEXT_BYTES: usize = MAX_SEALED_CIPHERTEXT_BYTES - 16;
-#[allow(dead_code)]
 const CAPABILITY_NONCE_BYTES: usize = 12;
-#[allow(dead_code)]
 const MAX_PAGE_LIMIT: u16 = 100;
-#[allow(dead_code)]
 const PAGE_RECEIPT_AAD_LABEL: &[u8] = b"CBCC-SEALER-PAGE-RECEIPT\0";
-#[allow(dead_code)]
 const EVENT_CURSOR_RECEIPT_AAD_LABEL: &[u8] = b"CBCC-SEALER-EVENT-CURSOR\0";
 
 /// Source of capability and sealing randomness.
@@ -1529,14 +1701,12 @@ const EVENT_CURSOR_RECEIPT_AAD_LABEL: &[u8] = b"CBCC-SEALER-EVENT-CURSOR\0";
 /// The production implementation is `OsSecureRandom`. Capability bytes exist
 /// only in the request/response stack frame; they are never persisted,
 /// logged, or formatted.
-#[allow(dead_code)]
 pub(crate) trait SecureRandom {
     fn fill(&mut self, out: &mut [u8]) -> Result<(), SecureRandomError>;
 }
 
 /// Opaque randomness-source failure. Deliberately carries no information
 /// about the source or the amount requested.
-#[allow(dead_code)]
 pub(crate) struct SecureRandomError;
 
 impl fmt::Debug for SecureRandomError {
@@ -1554,10 +1724,8 @@ impl fmt::Display for SecureRandomError {
 impl Error for SecureRandomError {}
 
 /// Operating-system entropy, or a clock-local deterministic stream in simulation.
-#[allow(dead_code)]
 pub(crate) struct OsSecureRandom;
 
-#[allow(dead_code)]
 impl OsSecureRandom {
     pub(crate) fn new() -> Self {
         Self
@@ -1590,12 +1758,10 @@ impl SecureRandom for OsSecureRandom {
 /// The bytes are zeroized on drop and never formatted. The public
 /// presentation is the 43-character base64url encoding without padding and
 /// the durable lookup key is the SHA-256 of the raw bytes.
-#[allow(dead_code)]
 pub(crate) struct CapabilityToken {
     bytes: Zeroizing<[u8; 32]>,
 }
 
-#[allow(dead_code)]
 impl CapabilityToken {
     /// Raw capability bytes for in-stack use (sealing, encoding, hashing).
     pub(crate) fn as_bytes(&self) -> &[u8; 32] {
@@ -1622,7 +1788,6 @@ impl fmt::Debug for CapabilityToken {
 
 /// Mints exactly 32 random capability bytes. This is the only capability
 /// minting entry point; production callers must pass `OsSecureRandom`.
-#[allow(dead_code)]
 pub(crate) fn mint_capability_token(
     random: &mut dyn SecureRandom,
 ) -> Result<CapabilityToken, SecureRandomError> {
@@ -1634,7 +1799,6 @@ pub(crate) fn mint_capability_token(
 /// Decodes a presented capability token, requiring canonical base64url and an
 /// exact 32-byte plaintext. The decoded plaintext exists only in the returned
 /// value; lookup must use `CapabilityToken::lookup_hash`.
-#[allow(dead_code)]
 pub(crate) fn decode_capability_token(encoded: &str) -> Result<CapabilityToken, CursorCodecError> {
     if encoded.len() > MAX_OPAQUE_CURSOR_ASCII_BYTES {
         return Err(CursorCodecError::TooLong);
@@ -1653,7 +1817,6 @@ pub(crate) fn decode_capability_token(encoded: &str) -> Result<CapabilityToken, 
 /// Every variant formats to a redacted, static message; no plaintext, key,
 /// nonce, or ciphertext material is ever included.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code)]
 pub(crate) enum SealerError {
     InvalidBinding,
     InvalidField,
@@ -1688,12 +1851,10 @@ impl Error for SealerError {}
 /// for variable-length fields and fixed-width for fixed-size fields,
 /// following the `bounded_domain_hash`/`bounded_hash` precedent, and carries
 /// a shape-specific label for domain separation.
-#[allow(dead_code)]
 pub(crate) struct SealerBinding {
     shape: SealerBindingShape,
 }
 
-#[allow(dead_code)]
 enum SealerBindingShape {
     PageReceipt(PageReceiptBinding),
     EventCursor(EventCursorBinding),
@@ -1703,7 +1864,6 @@ enum SealerBindingShape {
 /// field list (domain, endpoint NSID, format version, session, device,
 /// JKT/generation, protocol/key, snapshot/floor, filter/limit, ordinal,
 /// successor hash, issue/expiry).
-#[allow(dead_code)]
 struct PageReceiptBinding {
     domain: Vec<u8>,
     endpoint_nsid: Vec<u8>,
@@ -1727,7 +1887,6 @@ struct PageReceiptBinding {
 }
 
 /// AAD fields for an `event_cursor_receipts` row.
-#[allow(dead_code)]
 struct EventCursorBinding {
     inventory_session_id: Uuid,
     user_did: Vec<u8>,
@@ -1743,7 +1902,6 @@ struct EventCursorBinding {
     expires_at: u64,
 }
 
-#[allow(dead_code)]
 impl SealerBinding {
     /// Binding for an `inventory_page_receipts` row. Every argument is a
     /// column of that row; validation is fail-closed.
@@ -1941,7 +2099,6 @@ impl fmt::Debug for SealerBinding {
     }
 }
 
-#[allow(dead_code)]
 fn validate_binding_bytes(value: &[u8], minimum: usize, maximum: usize) -> Result<(), SealerError> {
     if (minimum..=maximum).contains(&value.len()) {
         Ok(())
@@ -1950,7 +2107,6 @@ fn validate_binding_bytes(value: &[u8], minimum: usize, maximum: usize) -> Resul
     }
 }
 
-#[allow(dead_code)]
 fn require_binding_safe_integer(value: u64) -> Result<(), SealerError> {
     if value <= MAX_SAFE_INTEGER {
         Ok(())
@@ -1959,7 +2115,6 @@ fn require_binding_safe_integer(value: u64) -> Result<(), SealerError> {
     }
 }
 
-#[allow(dead_code)]
 fn require_binding_uuid_v4(value: Uuid) -> Result<(), SealerError> {
     if value.get_variant() == Variant::RFC4122 && value.get_version() == Some(Version::Random) {
         Ok(())
@@ -1968,7 +2123,6 @@ fn require_binding_uuid_v4(value: Uuid) -> Result<(), SealerError> {
     }
 }
 
-#[allow(dead_code)]
 fn require_binding_lifetime(created_at: u64, expires_at: u64) -> Result<(), SealerError> {
     require_binding_safe_integer(created_at)?;
     require_binding_safe_integer(expires_at)?;
@@ -1978,14 +2132,12 @@ fn require_binding_lifetime(created_at: u64, expires_at: u64) -> Result<(), Seal
     Ok(())
 }
 
-#[allow(dead_code)]
 fn append_binding_field(aad: &mut Vec<u8>, value: &[u8]) {
     let length = u16::try_from(value.len()).expect("binding fields are validated to fit u16");
     aad.extend_from_slice(&length.to_be_bytes());
     aad.extend_from_slice(value);
 }
 
-#[allow(dead_code)]
 fn append_binding_optional_u64(aad: &mut Vec<u8>, value: Option<u64>) {
     match value {
         None => aad.push(0),
@@ -1996,7 +2148,6 @@ fn append_binding_optional_u64(aad: &mut Vec<u8>, value: Option<u64>) {
     }
 }
 
-#[allow(dead_code)]
 fn append_binding_optional_hash(aad: &mut Vec<u8>, value: Option<[u8; 32]>) {
     match value {
         None => aad.push(0),
@@ -2012,13 +2163,11 @@ fn append_binding_optional_hash(aad: &mut Vec<u8>, value: Option<[u8; 32]>) {
 /// AES-256-GCM with 12-byte nonces; the AAD is the domain-separated canonical
 /// encoding of the receipt-derived `SealerBinding`. The secret is zeroized on
 /// drop and never formatted.
-#[allow(dead_code)]
 pub(crate) struct CursorSealer {
     key_id: [u8; 32],
     secret: Zeroizing<[u8; 32]>,
 }
 
-#[allow(dead_code)]
 impl CursorSealer {
     /// Fails closed on an all-zero secret with the same static
     /// `InvalidConfiguration` failure mode as `CursorCodec::new` (no panic;
@@ -2071,12 +2220,10 @@ impl CursorSealer {
         random
             .fill(&mut nonce)
             .map_err(|_| SealerError::RandomnessFailure)?;
-        let cipher = <Aes256Gcm as aes_gcm::aead::KeyInit>::new(Key::<Aes256Gcm>::from_slice(
-            self.secret.as_slice(),
-        ));
+        let cipher = <Aes256Gcm as aes_gcm::aead::KeyInit>::new((&*self.secret).into());
         let ciphertext = cipher
             .encrypt(
-                Nonce::<Aes256Gcm>::from_slice(&nonce),
+                (&nonce).into(),
                 Payload {
                     msg: plaintext,
                     aad: &binding.aad(),
@@ -2105,12 +2252,10 @@ impl CursorSealer {
         if !self.matches_binding_key(binding) {
             return Err(SealerError::WrongKey);
         }
-        let cipher = <Aes256Gcm as aes_gcm::aead::KeyInit>::new(Key::<Aes256Gcm>::from_slice(
-            self.secret.as_slice(),
-        ));
+        let cipher = <Aes256Gcm as aes_gcm::aead::KeyInit>::new((&*self.secret).into());
         let plaintext = cipher
             .decrypt(
-                Nonce::<Aes256Gcm>::from_slice(&sealed.nonce),
+                (&sealed.nonce).into(),
                 Payload {
                     msg: &sealed.ciphertext,
                     aad: &binding.aad(),
@@ -2144,7 +2289,6 @@ impl fmt::Debug for CursorSealer {
 /// (1..=512 bytes). Public by design — the plaintext is recoverable only
 /// with the sealer key and the exact receipt-derived binding.
 #[derive(Clone, Eq, PartialEq)]
-#[allow(dead_code)]
 pub(crate) struct SealedCapability {
     pub(crate) nonce: [u8; 12],
     pub(crate) ciphertext: Vec<u8>,

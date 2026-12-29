@@ -149,11 +149,12 @@ pub(crate) async fn verify_chat_read_headers(
         .await
         .map_err(|_| ChatFailure::storage(endpoint))?
         .devices_dormant_at;
-    let key_row: Option<(
+    type DeviceKeyRow = (
         String,
         Option<chrono::DateTime<chrono::Utc>>,
         Option<Vec<u8>>,
-    )> = if has_dormant_at {
+    );
+    let key_row: Option<DeviceKeyRow> = if has_dormant_at {
         sqlx::query_as(
             "SELECT d.status, d.dormant_at, dk.signing_public_key \
                  FROM chat.devices d \
