@@ -176,10 +176,12 @@ jobs:
           context: ${{ steps.job_workspace.outputs.repo_rel }}
           file: ${{ steps.job_workspace.outputs.repo_rel }}/server/Dockerfile
           target: federation-test
+          build-args: |
+            CARGO_LOCKED=${{ env.SERVER_LOCKED }}
           build-contexts: |
             petrel=${{steps.job_workspace.outputs.parent_rel}}/Petrel/rust
             petrel-catbird=${{steps.job_workspace.outputs.parent_rel}}/PetrelCatbird/rust/petrel-catbird
-            labyrinth-protocol=${{steps.job_workspace.outputs.parent_rel}}/labyrinth/labyrinth-protocol
+            labyrinth=${{steps.job_workspace.outputs.parent_rel}}/labyrinth
           tags: mls-ds-federation-test:ci
           push: false
           load: true
