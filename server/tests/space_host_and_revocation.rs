@@ -2807,7 +2807,7 @@ async fn space_host_storage_errors_are_sanitized() {
 }
 
 #[tokio::test]
-async fn incremental_lthash_counters_watermark_skip_and_sql_snapshot_pagination() {
+async fn incremental_lthash_counters_watermark_and_sql_snapshot_pagination() {
     let _env = SPACE_HOST_ENV.lock().await;
     let authority = "did:web:ds-incremental.example.com";
     std::env::set_var("SERVICE_DID", authority);
@@ -3101,11 +3101,14 @@ async fn incremental_lthash_counters_watermark_skip_and_sql_snapshot_pagination(
     );
     assert_all_invariants(&pool, &space).await;
 
-    // 4. Watermark skip on ordinary non-archived writes vs recompute when overwriting archived record.
+    // 4. Watermark recomputation when another record has trusted archived_seqs vs overwrite clearing it.
     sqlx::query(
-        "UPDATE chat.conversation_spaces SET archived_through_seq = 999 WHERE space_uri = $1",
+        "UPDATE chat.conversation_space_records \
+            SET archived_seqs = ARRAY[1::BIGINT] \
+          WHERE space_uri = $1 AND writer_did = $2 AND rkey = '3k2inc000003'",
     )
     .bind(&space)
+    .bind(&fixture.sender_did)
     .execute(&pool)
     .await
     .unwrap();
@@ -3120,7 +3123,7 @@ async fn incremental_lthash_counters_watermark_skip_and_sql_snapshot_pagination(
         .status(),
         StatusCode::OK
     );
-    let watermark_after_plain: i64 = sqlx::query_scalar(
+    let watermark_after_other_record_write: i64 = sqlx::query_scalar(
         "SELECT archived_through_seq FROM chat.conversation_spaces WHERE space_uri = $1",
     )
     .bind(&space)
@@ -3128,25 +3131,15 @@ async fn incremental_lthash_counters_watermark_skip_and_sql_snapshot_pagination(
     .await
     .unwrap();
     assert_eq!(
-        watermark_after_plain, 999,
-        "ordinary non-archived putRecord must skip recompute_space_archived_through_seq"
+        watermark_after_other_record_write, 1,
+        "putRecord on another record must recompute space-wide archived_through_seq"
     );
 
-    sqlx::query(
-        "UPDATE chat.conversation_space_records \
-            SET archived_seqs = ARRAY[1::BIGINT] \
-          WHERE space_uri = $1 AND writer_did = $2 AND rkey = '3k2inc000004'",
-    )
-    .bind(&space)
-    .bind(&fixture.sender_did)
-    .execute(&pool)
-    .await
-    .unwrap();
     assert_eq!(
         put_rec(
             &fixture.sender_did,
             &sender_key,
-            "3k2inc000004",
+            "3k2inc000003",
             "overwrite-archived"
         )
         .await

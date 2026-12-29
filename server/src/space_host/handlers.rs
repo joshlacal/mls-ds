@@ -3279,8 +3279,8 @@ async fn put_record(
     let space_rev = runtime.next_monotonic_tid(now_sec, prev_space_rev.as_deref());
 
     let limits = runtime.limits();
-    let existing_record: Option<(i64, String, bool)> = match sqlx::query_as(
-        "SELECT octet_length(record_cbor)::BIGINT, cid, cardinality(archived_seqs) > 0 \
+    let existing_record: Option<(i64, String)> = match sqlx::query_as(
+        "SELECT octet_length(record_cbor)::BIGINT, cid \
            FROM chat.conversation_space_records \
           WHERE space_uri = $1 AND writer_did = $2 AND collection = $3 AND rkey = $4",
     )
@@ -3298,11 +3298,8 @@ async fn put_record(
     let added_records: u64 = if existing_record.is_some() { 0 } else { 1 };
     let existing_bytes: u64 = existing_record
         .as_ref()
-        .map(|(b, _, _)| (*b).max(0) as u64)
+        .map(|(b, _)| (*b).max(0) as u64)
         .unwrap_or(0);
-    let existing_has_archived_seqs = existing_record
-        .as_ref()
-        .is_some_and(|(_, _, has_archived)| *has_archived);
     let new_bytes: u64 = record_cbor.len() as u64;
 
     let next_writer_records = (writer_records.max(0) as u64).saturating_add(added_records);
@@ -3389,17 +3386,15 @@ async fn put_record(
         return space_storage_error(e);
     }
 
-    if !verified_archived_seqs.is_empty() || existing_has_archived_seqs {
-        if let Err(e) = recompute_space_archived_through_seq(
-            &mut tx,
-            space_uri,
-            status.conversation_id,
-            status.generation,
-        )
-        .await
-        {
-            return space_storage_error(e);
-        }
+    if let Err(e) = recompute_space_archived_through_seq(
+        &mut tx,
+        space_uri,
+        status.conversation_id,
+        status.generation,
+    )
+    .await
+    {
+        return space_storage_error(e);
     }
 
     let record_path = format!("{}/{}", input.collection, input.rkey);
@@ -3412,7 +3407,7 @@ async fn put_record(
             );
         };
         let mut lt = LtHash::from_state(state_arr);
-        if let Some((_, old_cid, _)) = &existing_record {
+        if let Some((_, old_cid)) = &existing_record {
             let Ok(parsed_old_cid) = old_cid.parse::<cid::Cid>() else {
                 return xrpc_err(
                     StatusCode::INTERNAL_SERVER_ERROR,
