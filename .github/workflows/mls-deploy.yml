@@ -23,20 +23,6 @@ on:
     branches:
       - main
       - staging
-    paths:
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-      - 'rustfmt.toml'
-      - 'clippy.toml'
-      - 'deny.toml'
-      - 'server/**'
-      - 'e2e-tests/**'
-      - 'e2e-birdaemon/**'
-      - 'lexicon/**'
-      - 'scripts/**'
-      - '.github/workflows/mls-deploy.yml'
-      - 'docker-compose.federation.yml'
   workflow_dispatch:
 
 permissions:
@@ -64,8 +50,52 @@ env:
   GIT_HTTP_LOW_SPEED_TIME: "60"
 
 jobs:
+  changes:
+    name: Detect code changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Evaluate changed paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            echo "code=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          python3 .github/scripts/check-changed-paths.py \
+            --base "origin/${BASE_REF}" \
+            --github-output "${GITHUB_OUTPUT}" \
+            --include 'Cargo.toml' \
+            --include 'Cargo.lock' \
+            --include 'rust-toolchain.toml' \
+            --include 'rustfmt.toml' \
+            --include 'clippy.toml' \
+            --include 'deny.toml' \
+            --include 'server/**' \
+            --include 'e2e-tests/**' \
+            --include 'e2e-birdaemon/**' \
+            --include 'lexicon/**' \
+            --include 'scripts/**' \
+            --include '.github/workflows/mls-deploy.yml' \
+            --include '.github/scripts/check-changed-paths.py' \
+            --include 'docker-compose.federation.yml'
+
   test:
     name: Run Tests
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -282,11 +312,12 @@ jobs:
   # N33: the `#[ignore]`-gated DB regressions in `db_tests` and the handler,
   # Labyrinth and clock-determinism suites below only execute with a live Postgres. Without
   # this job they never run in CI and the regressions they pin can silently
-  # return. Keep this job in the required-for-merge status checks for
-  # `main`/`staging` (GitHub branch protection lists it as
-  # "DB-gated regression suites (--include-ignored)").
+  # return. Keep this job enforced through the required `CI Gate` check for
+  # `main`/`staging`.
   db-integration-tests:
     name: DB-gated regression suites (--include-ignored)
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -735,6 +766,8 @@ jobs:
 
   security-scan-pr:
     name: Security Scanning (Filesystem & Dockerfile)
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -822,3 +855,33 @@ jobs:
         with:
           sarif_file: 'trivy-results.sarif'
           category: 'trivy-image'
+
+  ci-gate:
+    name: CI Gate
+    needs: [changes, test, db-integration-tests, security-scan-pr]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require all CI validation jobs to pass when code changed
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code }}
+          TEST_RESULT: ${{ needs.test.result }}
+          DB_RESULT: ${{ needs.db-integration-tests.result }}
+          SECURITY_SCAN_RESULT: ${{ needs.security-scan-pr.result }}
+        run: |
+          set -euo pipefail
+          RESULTS="${TEST_RESULT} ${DB_RESULT} ${SECURITY_SCAN_RESULT}"
+          echo "changes=${CHANGES_RESULT} code=${CODE_CHANGED} results=${RESULTS}"
+          if [ "${CHANGES_RESULT}" != "success" ]; then
+            echo "Change detection job did not succeed (${CHANGES_RESULT})." >&2
+            exit 1
+          fi
+          for result in ${RESULTS}; do
+            if [ "${CODE_CHANGED}" = "true" ]; then
+              [ "${result}" = "success" ] || exit 1
+            else
+              [ "${result}" = "skipped" ] || [ "${result}" = "success" ] || exit 1
+            fi
+          done

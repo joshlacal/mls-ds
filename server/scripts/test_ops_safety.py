@@ -566,7 +566,8 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
 
     def test_workflow_triggers_on_scripts_directory(self):
         workflow = WORKFLOW.read_text()
-        self.assertGreaterEqual(workflow.count("- 'scripts/**'"), 2)
+        self.assertIn("- 'scripts/**'", workflow)
+        self.assertIn("--include 'scripts/**'", workflow)
 
     def test_sql_scripts_default_to_rollback_and_protect_sessions(self):
         sql_files = sorted(self.cutover_dir.glob("*.sql"))
@@ -2022,7 +2023,7 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
         job_names = set(re.findall(r"^  ([a-zA-Z0-9_-]+):\s*$", jobs_block, re.M))
         self.assertEqual(
             job_names,
-            {"test", "db-integration-tests", "build", "security-scan-pr", "security-scan"},
+            {"changes", "test", "db-integration-tests", "build", "security-scan-pr", "security-scan", "ci-gate"},
         )
         for match in re.finditer(r"^\s*-?\s*uses:\s*(\S+)", self.workflow_text, re.M):
             self.assertRegex(match.group(1), r"@[0-9a-f]{40}$", match.group(1))
