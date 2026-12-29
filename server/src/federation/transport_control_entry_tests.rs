@@ -9,6 +9,7 @@ use super::super::super::entry_ack_relay::transport_control_entry::{
 };
 use super::*;
 use crate::{
+    account_erasure::purge_account,
     chat_protocol::{repository::delivery, test_support::CleanSlateApplicationFixture},
     common::{fresh_db::DisposableDatabase, http_acceptance as http},
     federation::{
@@ -16,7 +17,6 @@ use crate::{
         queue::{claim_due_heads, mark_item_delivered},
         receipt::AccountDeletion,
     },
-    labyrinth::repo::retention::purge_account,
 };
 
 const CONTROL_PREFIX: &str = "transport-control-";
@@ -1598,7 +1598,7 @@ async fn survivor_metadata_never_resolves_or_queues_to_a_deleted_peer() {
     scope_ds_clock(p.clock.clone(), async {
         let sequenced = scope_sim_ds(
             Arc::clone(&p.seq_hooks),
-            crate::labyrinth::repo::retention::delete_account_data_with_fixture_authority(
+            crate::account_erasure::delete_account_data_with_fixture_authority(
                 &p.seq_pool,
                 p.deleted(),
                 current_utc(),
@@ -1878,7 +1878,7 @@ async fn a_c33_coordinator_delivers_its_own_partys_deletion_to_the_peers_home() 
         // was not resolved before the transaction, the deletion commits nothing.
         let unsigned = scope_sim_ds(
             Arc::clone(&p.seq_hooks),
-            crate::labyrinth::repo::retention::delete_account_data_with_fixture_authority(
+            crate::account_erasure::delete_account_data_with_fixture_authority(
                 &p.seq_pool,
                 &deleted,
                 at,
@@ -1916,7 +1916,7 @@ async fn a_c33_coordinator_delivers_its_own_partys_deletion_to_the_peers_home() 
         assert_eq!(
             scope_sim_ds(
                 Arc::clone(&p.seq_hooks),
-                crate::labyrinth::repo::retention::delete_account_data_with_fixture_authority(
+                crate::account_erasure::delete_account_data_with_fixture_authority(
                     &p.seq_pool,
                     &deleted,
                     at,
@@ -2239,7 +2239,7 @@ async fn a_c33_deletion_carries_the_devices_signed_write_and_key_proof_to_the_pe
             assert!(
                 scope_sim_ds(
                     Arc::clone(&p.seq_hooks),
-                    crate::labyrinth::repo::retention::delete_account_data_with_evidence(
+                    crate::account_erasure::delete_account_data_with_evidence(
                         &p.seq_pool,
                         &deleted,
                         at,

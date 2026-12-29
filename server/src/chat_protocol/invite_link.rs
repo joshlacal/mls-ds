@@ -7,11 +7,12 @@
 //! cross-language golden test vectors (`chat-invite-link-v1/manifest.json`)
 //! identically to Rust/Swift/TypeScript clients.
 
+#[cfg(test)]
 use std::collections::BTreeMap;
 
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
-    Aes256Gcm, Nonce,
+    Aes256Gcm,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
@@ -361,7 +362,7 @@ pub fn encrypt_preview(
         .map_err(|_| InviteLinkError::Invalid("preview key"))?;
     let ciphertext = cipher
         .encrypt(
-            Nonce::from_slice(nonce),
+            nonce.into(),
             Payload {
                 msg: &cbor,
                 aad: &aad,
@@ -392,7 +393,7 @@ pub fn decrypt_preview(
         .map_err(|_| InviteLinkError::PreviewDecryptionFailed)?;
     let raw = cipher
         .decrypt(
-            Nonce::from_slice(nonce),
+            nonce.into(),
             Payload {
                 msg: ciphertext,
                 aad: &aad,

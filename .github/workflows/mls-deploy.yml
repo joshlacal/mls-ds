@@ -69,10 +69,12 @@ jobs:
       packages: read
     env:
       # This shipping-feature workspace links many large Rust test binaries. Keep
-      # CI artifacts compact; debug information is not part of the test gate
-      # and previously exhausted the hosted runner before tests could start.
+      # CI artifacts compact; debug information and incremental compilation caches
+      # across multiple feature sets are not part of the test gate (nor cached by
+      # rust-cache) and otherwise exhaust the hosted runner disk.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     
     services:
       postgres:
@@ -181,7 +183,9 @@ jobs:
         # 2026 without any check noticing. Type-checking all of them is cheap
         # next to linking them, and keeps a target that CI does not run from
         # rotting unseen.
-        run: cargo check --locked --all-targets --features test-support,sim
+        run: |
+          cargo check --locked --all-targets --features test-support,sim
+          cargo check --locked --no-default-features --features namespace-bluecatbird,server-bin --lib --bins
 
       - name: Install cargo-deny
         uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
@@ -208,6 +212,7 @@ jobs:
         run: |
           ./server/scripts/check_deploy_policy.sh
           ./server/scripts/check_chat_production_proof_policy.sh
+          ./server/scripts/check_lint_policy.sh
           ./server/scripts/check_codegen_guardrails.sh
 
       - name: Repository hygiene lint
@@ -294,6 +299,24 @@ jobs:
         env:
           FEDERATION_TEST_IMAGE: mls-ds-federation-test:ci
         run: cargo test --locked --test federation_two_node -- --ignored --test-threads=1
+
+      - name: Reclaim Docker disk before clean-slate reset/recovery E2E
+        if: runner.environment == 'github-hosted'
+        run: |
+          docker image rm -f mls-ds-federation-test:ci || true
+          docker buildx prune -af || true
+          docker system prune -af || true
+          df -h /
+
+      - name: Build clean-slate federation fixture for live reset/recovery E2E
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
+        run: cargo build --locked --features test-support --bin clean_slate_federation_fixture
+
+      - name: Run live leaf recovery and reset E2E suite
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/e2e-tests
+        env:
+          CLEAN_SLATE_PG_ADMIN_URL: postgresql://catbird:test_password@127.0.0.1:5432/postgres
+        run: cargo test --locked --features labyrinth --test leaf_recovery_reset_live -- --test-threads=1
 
       - name: Clean up job-owned workspace
         if: always()
@@ -455,7 +478,7 @@ jobs:
         # superuser selected by PGUSER. Serialize each binary's tests because
         # they deliberately vary process-wide service identity settings.
         run: |
-          cargo test --locked --features sim,test-support \
+          cargo test --locked --features sim,test-support,compat-servers \
             --test w2d_multidevice_pruning_and_spaces_nov12 \
             --test entry_payload_pruning_and_contiguity \
             -- --test-threads=1
@@ -543,7 +566,7 @@ jobs:
         # their own. Serialize tests because the harness varies process-wide
         # cutover configuration while constructing runtimes.
         run: |
-          cargo test --locked --features sim,test-support --test labyrinth_directory --test labyrinth_retention --test labyrinth_recovery_shares --test labyrinth_account_deletion -- --test-threads=1
+          cargo test --locked --features sim,test-support,compat-servers --test labyrinth_directory --test labyrinth_retention --test labyrinth_recovery_shares --test labyrinth_account_deletion -- --test-threads=1
 
       - name: Run deterministic clock and federated send regressions
         working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
@@ -559,8 +582,8 @@ jobs:
         # not a speed budget. Its disposable database takes the superuser reset
         # path, as in the local gate.
         run: |
-          cargo test --locked --features sim,test-support --test deterministic_server_clock_test
-          cargo test --locked --features sim,test-support --test federation_group_and_space_relay \
+          cargo test --locked --features sim,test-support,compat-servers --test deterministic_server_clock_test
+          cargo test --locked --features sim,test-support,compat-servers --test federation_group_and_space_relay \
             a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_homes \
             -- --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/federated-send-ack.log"
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/federated-send-ack.log"

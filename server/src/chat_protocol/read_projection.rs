@@ -66,6 +66,8 @@ use sha2::{Digest, Sha256};
 use super::validation::CanonicalTimestamp;
 
 /// Version of the canonical chat JSON encoding frozen by Checkpoint C1.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) const CANONICAL_CHAT_JSON_VERSION: u16 = 1;
 
 const CHAT_NSID: &str = "blue.catbird.chat.defs";
@@ -103,6 +105,8 @@ impl CanonicalChatJsonV1 {
     }
 
     /// Lowercase hexadecimal SHA-256 of the canonical bytes.
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn sha256_hex(&self) -> String {
         let mut out = String::with_capacity(64);
         for byte in self.sha256 {
@@ -329,8 +333,7 @@ fn parse_strict_canonical_json(bytes: &[u8]) -> Result<CanonValue, ProjectionErr
         ));
     }
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    let value =
-        CanonValue::deserialize(&mut deserializer).map_err(|error| classify_parse_error(error))?;
+    let value = CanonValue::deserialize(&mut deserializer).map_err(classify_parse_error)?;
     deserializer.end().map_err(|_| {
         ProjectionError::new(
             ProjectionErrorKind::InvalidJsonSyntax,
@@ -1255,6 +1258,7 @@ pub(crate) struct CheckedConversationCoordinates {
 }
 
 impl CheckedConversationCoordinates {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         conversation_id: &str,
         generation: i64,
@@ -1481,6 +1485,7 @@ pub(crate) struct CheckedMetadataAuthorProof {
 }
 
 impl CheckedMetadataAuthorProof {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         author_did: &str,
         author_device_id: &str,
@@ -1791,6 +1796,7 @@ impl CheckedWelcomeProvenance {
 /// union). The removal arm yields only its tombstone
 /// (`AccessOutsideMembershipInterval`-shaped semantics); the close arm yields
 /// only the close tombstone.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum ConversationProjectionSource {
     State(CheckedConversationState),
     Removal(CheckedConversationRemoval),
@@ -1849,6 +1855,7 @@ impl ConversationProjectionSource {
         Ok(self)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn state(
         cipher_suite: &str,
         conversation_kind: &str,
@@ -2401,6 +2408,10 @@ impl RetainedRecoveryWorkProjectionSource {
 
 /// Closed leaf-recovery inbox input: exactly the generated five variants.
 /// A sixth variant is unrepresentable.
+// Variant names mirror the lexicon union DTO variants (`*View`) and are pinned
+// by schema/projection invariant tests.
+#[allow(clippy::enum_variant_names)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum LeafRecoveryInboxInput {
     LeafRecoveryView(RetainedLeafRecoveryProjectionSource),
     RecoveryWorkPendingView(RetainedRecoveryWorkProjectionSource),
@@ -2913,6 +2924,8 @@ fn recovery_work_superseded_by_revocation_dto(
 /// Project the retained recovery-work source to the generated
 /// `RecoveryWorkView` union. The DTO status is derived from the closed
 /// terminal arm, so every arm is consistent with its status by construction.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) fn recovery_work(
     source: &RetainedRecoveryWorkProjectionSource,
 ) -> Result<chat_dto::RecoveryWorkView, ProjectionError> {

@@ -53,7 +53,7 @@ impl FederatedOperationAdmission {
         let mut digest = Sha256::new();
         digest.update(b"CATBIRD-CHAT-REPOSITORY-AUTHORITY-GUARD\0");
         digest.update(*conversation_id.as_bytes());
-        digest.update((actor_did.as_str().as_bytes().len() as u64).to_be_bytes());
+        digest.update((actor_did.as_str().len() as u64).to_be_bytes());
         digest.update(actor_did.as_str().as_bytes());
         digest.update(*actor_device_id.as_bytes());
         digest.update(key_id);
@@ -91,10 +91,14 @@ impl FederatedOperationAdmission {
         })
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn delivery_id(&self) -> Uuid {
         self.delivery_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn envelope_digest(&self) -> &[u8; 32] {
         &self.envelope_digest
     }
@@ -115,6 +119,8 @@ impl FederatedOperationAdmission {
         &self.mutation_signature
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn requester_ds(&self) -> &str {
         &self.requester_ds
     }
@@ -123,14 +129,20 @@ impl FederatedOperationAdmission {
         self.actor_did.as_str()
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn actor_device_id(&self) -> &CanonicalUuidV4 {
         &self.actor_device_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn actor_key_id(&self) -> &KeyThumbprint {
         &self.actor_key_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn actor_auth_generation(&self) -> u64 {
         self.auth_generation
     }
@@ -139,6 +151,8 @@ impl FederatedOperationAdmission {
         self.trusted_read_at
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn transaction_id(&self) -> &str {
         &self.transaction_id
     }
@@ -149,6 +163,8 @@ impl FederatedOperationAdmission {
 /// its digest, current registration binding, MLS wire, lifetime, and captured
 /// server instant.
 #[cfg(test)]
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 pub(crate) struct PersistedRecoveryReservationSelectionRow {
     pub(in crate::chat_protocol::state_machine) conversation_id: [u8; 16],
     pub(in crate::chat_protocol::state_machine) request_id: [u8; 16],
@@ -167,6 +183,8 @@ pub(crate) struct PersistedRecoveryReservationSelectionRow {
 }
 
 #[cfg(test)]
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 impl PersistedRecoveryReservationSelectionRow {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -598,6 +616,8 @@ pub(crate) fn reserved_package_cas_for_request(
 }
 
 #[cfg(test)]
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 pub(in crate::chat_protocol::state_machine) fn recovery_reservation_selection_digest(
     row: &PersistedRecoveryReservationSelectionRow,
 ) -> [u8; 32] {
@@ -620,6 +640,8 @@ pub(in crate::chat_protocol::state_machine) fn recovery_reservation_selection_di
 
 #[allow(clippy::too_many_arguments)]
 #[cfg(test)]
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 pub(in crate::chat_protocol::state_machine) fn recovery_reservation_selection_digest_fields(
     conversation_id: &[u8; 16],
     request_id: &[u8; 16],
@@ -657,6 +679,8 @@ pub(in crate::chat_protocol::state_machine) fn recovery_reservation_selection_di
 }
 
 #[cfg(test)]
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 pub(in crate::chat_protocol::state_machine) fn coordinate_digest(
     coordinate: &PublicGroupSnapshotCoordinate,
 ) -> [u8; 32] {
@@ -685,6 +709,7 @@ pub(in crate::chat_protocol::state_machine) fn uuid_from_test_byte(byte: u8) -> 
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub(in crate::chat_protocol::state_machine) enum WorkTerminalEvidence {
     Transition(TransitionEvidence),
     Request(RequestEvidence),
@@ -789,8 +814,7 @@ pub(in crate::chat_protocol::state_machine) fn validate_request_evidence(
         })
         || (evidence.authority.is_some()
             && if is_control {
-                durable_control_request_row_digest(evidence)
-                    .map_or(true, |digest| evidence.durable_row_digest != digest)
+                durable_control_request_row_digest(evidence) != Ok(evidence.durable_row_digest)
             } else {
                 evidence.durable_row_digest != durable_signed_request_evidence_digest(evidence)
             })

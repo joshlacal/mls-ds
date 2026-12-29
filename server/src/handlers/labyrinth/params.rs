@@ -49,6 +49,8 @@ impl Params {
 
     /// Every parameter of a query string, first value per key, unchecked
     /// (reading a signed claim's query).
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn parse_any(query: &str) -> BTreeMap<String, String> {
         let mut map = BTreeMap::new();
         for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
@@ -62,6 +64,8 @@ impl Params {
     }
 
     /// Every value of an array parameter (empty when absent).
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn all(&self, k: &str) -> &[String] {
         self.0.get(k).map(Vec::as_slice).unwrap_or_default()
     }
@@ -76,6 +80,8 @@ impl Params {
     }
 
     /// An RFC 3339 datetime parameter.
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn datetime(&self, k: &str) -> LabyrinthResult<Option<DateTime<Utc>>> {
         self.opt(k)
             .map(|v| {
@@ -124,6 +130,8 @@ impl Params {
 
     /// The sender-timestamp window (`fromMs`, `untilMs`) and the server
     /// `receivedAt` window (`since`, `until`) of a list.
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn range(&self) -> LabyrinthResult<TimeRange> {
         const MAX: u64 = (1 << 53) - 1;
         Ok(TimeRange {
@@ -169,6 +177,8 @@ pub async fn admit_query_allowing_pending(
 }
 
 /// Admit a signed query whose only accepted parameters are `allowed`.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub async fn admit_fixed_query(
     pool: &DbPool,
     runtime: &ChatRuntime,
@@ -207,6 +217,8 @@ pub async fn admit_fixed_query_allowing_pending(
 }
 
 /// Admit a procedure for `name` over this exact body.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub async fn admit_procedure(
     pool: &DbPool,
     runtime: &ChatRuntime,

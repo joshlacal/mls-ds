@@ -12,7 +12,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use uuid::Uuid;
 
 use crate::{
     atproto_conv::chrono_to_datetime,
@@ -172,7 +171,7 @@ async fn issue(
         inventory_scope,
         endpoint,
         expires_at: chrono_to_datetime(expires_at),
-        ticket: ticket.into(),
+        ticket,
     };
     let bytes = catbird_server::atproto_conv::wire_json_bytes(&output)
         .map_err(|_| ChatFailure::invariant(ENDPOINT))?;

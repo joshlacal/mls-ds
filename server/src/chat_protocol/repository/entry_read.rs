@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::delivery::{self, DeliveredEntryRow, DeliveryRepositoryError};
 use crate::chat_protocol::{
     dpop::VerifiedReadAdmission,
-    read_authority::{self, EntryReadAuthority, ReadAuthorityError},
+    read_authority::{self, ReadAuthorityError},
     read_projection::encode_canonical_generated_chat_json_v1,
 };
 use crate::federation::receipt::{
@@ -151,6 +151,8 @@ impl CanonicalEntriesResponse {
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) async fn get_entries_for_admission(
     pool: &sqlx::PgPool,
     admission: VerifiedReadAdmission,
@@ -260,7 +262,7 @@ async fn read_entries_in_transaction(
     // Note `remote_group_standing` inner-joins `chat.conversations` on `c.is_remote`,
     // so non-remote local conversations are guaranteed `Untracked` with zero query.
     let standing = if is_remote_convo && has_remote_memberships {
-        remote_group_standing_indexed(&mut **transaction, conversation_id, device.user_did())
+        remote_group_standing_indexed(transaction, conversation_id, device.user_did())
             .await
             .map_err(|_| EntryReadFacadeError::Storage)?
     } else {
@@ -273,14 +275,15 @@ async fn read_entries_in_transaction(
     if !is_local_convo || index_only {
         let actor_did = device.user_did().to_owned();
         let actor_device_uuid = device.device_id();
-        let inbox_opt: Option<(
+        type RowTuple277 = (
             String,
             String,
             Option<Uuid>,
             String,
             Uuid,
             chrono::DateTime<Utc>,
-        )> = if has_transport_inbox && !index_only {
+        );
+        let inbox_opt: Option<RowTuple277> = if has_transport_inbox && !index_only {
             sqlx::query_as(
                 "SELECT status, sender_did, sender_device_id, recipient_did, recipient_device_id, import_until \
                  FROM chat.direct_request_transport_inbox \
@@ -871,6 +874,8 @@ pub async fn entry_json_for_test(
 
 /// A just-applied control entry exactly as delivery serves it, including its
 /// sequencer receipt. Used before commit to prepare remote-home fan-out.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) async fn entry_for_fanout(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -1648,6 +1653,7 @@ pub(crate) async fn acknowledged_recovery_read_window(
     Ok(window)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn granted_recovery_page(
     pool: &sqlx::PgPool,
     window: RecoveryReadWindow,

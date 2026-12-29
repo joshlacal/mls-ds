@@ -126,6 +126,7 @@ pub struct StoredShare {
 
 /// Store a new share. A repeat of the exact plaintext/verifier/mechanism is
 /// idempotent even though AES-GCM would choose a different nonce on retry.
+#[allow(clippy::too_many_arguments)]
 pub async fn put(
     conn: &mut PgConnection,
     did: &str,
@@ -435,14 +436,15 @@ pub async fn list(
             fixed::<16>(bytes)
         })
         .transpose()?;
-    let rows: Vec<(
+    type RowTuple436 = (
         Vec<u8>,
         String,
         DateTime<Utc>,
         Uuid,
         Option<DateTime<Utc>>,
         i64,
-    )> = sqlx::query_as(
+    );
+    let rows: Vec<RowTuple436> = sqlx::query_as(
         "SELECT vdevice_id,mechanism,created_at,created_by_device_id, \
                     last_fetched_at,fetch_count \
                FROM partridge.recovery_shares \
@@ -501,7 +503,8 @@ pub async fn list_events(
         })
         .transpose()?
         .unwrap_or(0);
-    let rows: Vec<(i64, Vec<u8>, String, Option<Uuid>, DateTime<Utc>)> = sqlx::query_as(
+    type RowTuple502 = (i64, Vec<u8>, String, Option<Uuid>, DateTime<Utc>);
+    let rows: Vec<RowTuple502> = sqlx::query_as(
         "SELECT id,vdevice_id,kind,actor_device_id,at \
          FROM partridge.recovery_share_events \
          WHERE owner_did=$1 AND id>$2 ORDER BY id LIMIT $3",
