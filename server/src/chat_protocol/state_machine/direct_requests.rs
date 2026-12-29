@@ -277,7 +277,6 @@ impl HydrationAuthority {
     /// Consume the exact request repository input and produce one fully bound
     /// transition. No handler identity, prelude, durable row, or payload enters
     /// this planner as a separate argument.
-    #[allow(private_interfaces)]
     pub(crate) fn plan_recovery_request_input<T: PublicTransport>(
         input: RecoveryRequestPlanInput,
         relationship_authority: &RelationshipAuthority<T>,
@@ -329,7 +328,6 @@ impl HydrationAuthority {
         })
     }
 
-    #[allow(private_interfaces)]
     pub(crate) fn plan_recovery_cancellation_input(
         input: RecoveryCancellationPlanInput,
     ) -> Result<PlannedRecoveryMutation, StateMachineError> {
@@ -374,7 +372,6 @@ impl HydrationAuthority {
         })
     }
 
-    #[allow(private_interfaces)]
     pub(crate) fn plan_client_recovery_expiry_input(
         input: RecoveryClientExpiryPlanInput,
     ) -> Result<PlannedClientRecoveryExpiry, StateMachineError> {
@@ -415,7 +412,6 @@ impl HydrationAuthority {
         })
     }
 
-    #[allow(private_interfaces)]
     pub(crate) fn plan_scheduler_recovery_expiry_input(
         input: RecoverySchedulerExpiryPlanInput,
     ) -> Result<PlannedSchedulerRecoveryExpiry, StateMachineError> {
@@ -745,6 +741,7 @@ impl HydrationAuthority {
             .bind_welcome_cas(welcome_cas)
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     pub(crate) fn device_revocation(
         &self,

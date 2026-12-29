@@ -223,7 +223,7 @@ fn acceptance_evidence_with_authority() -> TransitionEvidence {
         uuid_v4_bytes(0x24),
         [0x22; 32],
         fixture_received_at(ACCEPT_SEQ),
-        direct_creation().coordinate().clone(),
+        *direct_creation().coordinate(),
         uuid_v4_bytes(0x23),
         bob(&manifest),
         uuid_v4_bytes(0x11),
@@ -2447,8 +2447,8 @@ fn coordinate_change_retires_every_prior_bound_work_item_and_emits_a_complete_de
     assert_eq!(effects.before_counts().participants(), 2);
     assert_eq!(effects.after_counts().participants(), 2);
     assert_eq!(effects.interval_changes().len(), 1);
-    assert!(effects.recovery_request_changes().len() >= 1);
-    assert!(effects.reservation_changes().len() >= 1);
+    assert!(!effects.recovery_request_changes().is_empty());
+    assert!(!effects.reservation_changes().is_empty());
     assert_eq!(effects.reset_request_changes().len(), 1);
     assert_eq!(effects.leave_request_changes().len(), 1);
     assert_eq!(effects.welcome_changes().len(), 1);

@@ -25,10 +25,10 @@ use url::Url;
 use uuid::Uuid;
 
 use self::outbound_body::{collect_bounded, ResponseBodyBudget};
-
-use super::repository::relationship::RelationshipAuthorityStartupGuard;
 #[cfg(test)]
 use super::validation::TrustedRequestInstant;
+
+use super::repository::relationship::RelationshipAuthorityStartupGuard;
 
 pub(crate) use super::repository::core::AllocatedProjectionRevisionGuard;
 pub(crate) use super::repository::relationship::{
@@ -91,24 +91,33 @@ pub struct PlannerCapacityProof {
     max_traffic_graph_calls: usize,
 }
 
-#[allow(dead_code)]
 impl PlannerCapacityProof {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn roster_sizes_verified(&self) -> usize {
         self.roster_sizes_verified
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn max_admission_graph_calls(&self) -> usize {
         self.max_admission_graph_calls
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn max_declaration_http_calls(&self) -> usize {
         self.max_declaration_http_calls
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn max_admission_source_calls(&self) -> usize {
         self.max_admission_source_calls
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn max_traffic_graph_calls(&self) -> usize {
         self.max_traffic_graph_calls
     }
@@ -169,11 +178,11 @@ pub struct RelationshipPolicyConfig {
     admission_source_capacity: usize,
     traffic_graph_capacity: usize,
     fingerprint: [u8; 32],
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     readiness: RelationshipAuthorityReadiness,
 }
 
-#[allow(dead_code)]
 impl RelationshipPolicyConfig {
     fn validate_and_build(
         input: RelationshipPolicyConfigInput,
@@ -252,6 +261,8 @@ impl RelationshipPolicyConfig {
         &self.appview_origin
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn plc_directory_origin(&self) -> &CanonicalOrigin {
         &self.plc_directory_origin
     }
@@ -260,6 +271,8 @@ impl RelationshipPolicyConfig {
         self.fingerprint
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn readiness(&self) -> &RelationshipAuthorityReadiness {
         &self.readiness
     }
@@ -684,6 +697,7 @@ impl PublicResponse {
         Self { status, body }
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     pub fn json(status: u16, value: Value) -> Self {
         Self::new(
@@ -698,6 +712,7 @@ pub enum TransportError {
     InvalidRequest,
     UnsafeDestination,
     DnsCapacity,
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     DnsRebinding,
     Redirect,
@@ -924,6 +939,7 @@ pub struct PinnedDestination {
 }
 
 impl PinnedDestination {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     pub fn addresses(&self) -> &[SocketAddr] {
         &self.addresses
@@ -1279,6 +1295,7 @@ struct ResolvedPdsService {
     origin: CanonicalOrigin,
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub fn parse_did_document(
     expected_did: &str,
@@ -1358,16 +1375,21 @@ pub struct DeclarationRecord {
     cid: Option<String>,
 }
 
-#[allow(dead_code)]
 impl DeclarationRecord {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn incoming(&self) -> IncomingPolicy {
         self.incoming
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn group(&self) -> IncomingPolicy {
         self.group
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn is_absent(&self) -> bool {
         self.absent
     }
@@ -1728,7 +1750,7 @@ impl EvidenceKind {
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub(crate) enum ProjectionOperationScope {
+pub enum ProjectionOperationScope {
     DirectRequestPreparation,
     DirectRequestAcceptance,
     DirectRequestPushEligibility,
@@ -1821,6 +1843,7 @@ pub struct RelationshipProjection {
     config_fingerprint: [u8; 32],
     source_identity: [u8; 32],
     projection_revision: u64,
+    #[allow(dead_code)] // Read by unit-test-only export_persisted() helper.
     persistence_authority: ProjectionPersistenceAuthority,
     source_call_count: u64,
     started_at: DateTime<Utc>,
@@ -1842,6 +1865,7 @@ pub struct TrafficProjection {
     config_fingerprint: [u8; 32],
     source_identity: [u8; 32],
     projection_revision: u64,
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     persistence_authority: ProjectionPersistenceAuthority,
     source_call_count: u64,
@@ -2086,7 +2110,6 @@ impl_sealed_projection_test_access!(
 #[cfg(test)]
 impl_sealed_projection_test_access!(SealedTrafficProjection, PersistedTrafficProjection);
 
-#[allow(dead_code)]
 impl ProjectionRefreshFailure {
     fn new(started_at: DateTime<Utc>, failure_count: usize) -> Self {
         Self {
@@ -2105,10 +2128,14 @@ impl ProjectionRefreshFailure {
         }
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn started_at(&self) -> DateTime<Utc> {
         self.started_at
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn failure_count(&self) -> usize {
         self.failure_count
     }
@@ -2119,37 +2146,51 @@ impl ProjectionRefreshFailure {
     }
 }
 
-#[allow(dead_code)]
 impl RelationshipProjection {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     pub fn projection_id(&self) -> Uuid {
         self.projection_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn scope(&self) -> &ProjectionScope {
         &self.scope
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn operation_scope(&self) -> ProjectionOperationScope {
         self.operation_scope
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn projection_revision(&self) -> u64 {
         self.projection_revision
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn started_at(&self) -> DateTime<Utc> {
         self.started_at
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn completed_at(&self) -> DateTime<Utc> {
         self.completed_at
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn declaration_count(&self) -> usize {
         self.declarations.len()
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn graph_batch_count(&self) -> usize {
         self.graph_batches.len()
     }
@@ -2187,6 +2228,7 @@ impl RelationshipProjection {
             && self.evidence_digest == relationship_evidence_digest(self)
     }
 
+    #[allow(dead_code)] // Exercised by unit tests in relationship_policy/tests.rs and relationship/tests.rs.
     pub(crate) fn export_persisted<T: PublicTransport>(
         &self,
         authority: &RelationshipAuthority<T>,
@@ -2284,37 +2326,51 @@ impl RelationshipProjection {
     }
 }
 
-#[allow(dead_code)]
 impl TrafficProjection {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     pub fn projection_id(&self) -> Uuid {
         self.projection_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn scope(&self) -> &TrafficGraphScope {
         &self.scope
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn operation_scope(&self) -> ProjectionOperationScope {
         self.operation_scope
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn projection_revision(&self) -> u64 {
         self.projection_revision
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn started_at(&self) -> DateTime<Utc> {
         self.started_at
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn completed_at(&self) -> DateTime<Utc> {
         self.completed_at
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn graph_batch_count(&self) -> usize {
         self.graph_batches.len()
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn evidence_digest(&self) -> [u8; 32] {
         self.evidence_digest
     }
@@ -2343,6 +2399,8 @@ impl TrafficProjection {
             && self.evidence_digest == traffic_evidence_digest(self)
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn export_persisted<T: PublicTransport>(
         &self,
         authority: &RelationshipAuthority<T>,
@@ -3153,6 +3211,7 @@ pub(crate) type ProductionRelationshipAuthority =
 /// Stops compiling a production build if another transport leaks out of its
 /// feature gate.
 #[cfg(not(any(test, feature = "test-support", feature = "sim")))]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 fn production_relationship_transport_is_only_public(transport: &ProductionRelationshipTransport) {
     match transport {
@@ -3544,12 +3603,10 @@ impl ProductionRelationshipAuthority {
     /// The offline allow-all authority a deterministic simulation clock runs
     /// against. Always `None` in production builds.
     pub(crate) fn for_deterministic_clock(
-        #[cfg_attr(
-            not(any(test, feature = "test-support", feature = "sim")),
-            allow(unused_variables)
-        )]
         clock: &dyn crate::sim_hooks::DsClock,
     ) -> Option<Result<Self, RelationshipPolicyConfigError>> {
+        #[cfg(not(any(test, feature = "test-support", feature = "sim")))]
+        let _ = clock;
         #[cfg(any(test, feature = "test-support", feature = "sim"))]
         if clock.is_deterministic() {
             return Some(Self::sim_allow_all());
@@ -4548,7 +4605,7 @@ pub enum PolicyDenial {
     InvitationLimitReached,
 }
 
-pub(crate) fn consume_admission_projection<T: PublicTransport>(
+pub fn consume_admission_projection<T: PublicTransport>(
     projection: &RelationshipProjection,
     expected_operation_scope: ProjectionOperationScope,
     expected_request: &AdmissionRequest,
@@ -4770,7 +4827,7 @@ fn fresh_window(
 /// Consumes an exact all-pairs graph projection for recovery reservation or
 /// final Add authorization.  Declaration preferences are intentionally absent
 /// from this checkpoint; all four block directions remain mandatory.
-pub(crate) fn consume_block_projection<T: PublicTransport>(
+pub fn consume_block_projection<T: PublicTransport>(
     projection: &RelationshipProjection,
     expected_operation_scope: ProjectionOperationScope,
     expected_roster: &[String],
@@ -4994,6 +5051,8 @@ mod projection_integrity_tests {
         RelationshipAuthority::new(persistence_config(), NeverTransport)
     }
 
+    // Retained for test-support / integration test harnesses.
+    #[allow(dead_code)]
     fn trusted_at(value: DateTime<Utc>) -> TrustedRequestInstant {
         let submillisecond_nanos = value.timestamp_subsec_nanos() % 1_000_000;
         let canonical_value = if submillisecond_nanos == 0 {

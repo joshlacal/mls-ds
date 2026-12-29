@@ -61,9 +61,7 @@ mod repository {
     pub(crate) use crate::chat_protocol::repository::*;
 }
 #[allow(dead_code)]
-mod snapshot {
-    pub use catbird_server::chat_protocol::snapshot::*;
-}
+mod snapshot {}
 
 #[path = "common/executor_seed.rs"]
 mod executor_seed;

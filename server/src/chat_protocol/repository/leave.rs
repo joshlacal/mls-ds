@@ -63,10 +63,13 @@ pub(crate) enum LeaveFacadeError {
     ExecutionContext(ExecutionContextHydrationError),
     Executor(crate::chat_protocol::state_machine::executor::ExecutorError),
     Transition(TransitionRepositoryError),
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     Database(sqlx::Error),
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     Authorization(crate::chat_protocol::repository::auth::AuthRepositoryError),
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     Delivery(super::delivery::DeliveryRepositoryError),
 }
@@ -721,8 +724,8 @@ async fn lock_leave_replay_post_state(
     let accepted = mutation
         .accepted_wrapper_bytes()
         .ok_or(LeaveFacadeError::InvalidCanonicalMaterial)?;
-    #[allow(clippy::type_complexity)]
-    let entry: Option<(Uuid, i64, Vec<u8>, Vec<u8>, Vec<u8>)> = sqlx::query_as("SELECT entry_id,seq,accepted_payload_bytes,accepted_payload_sha256,signed_request_bytes FROM chat.entries WHERE conversation_id=$1 AND signed_request_bytes=$2 FOR SHARE").bind(parsed.conversation_id).bind(accepted).fetch_optional(&mut **transaction).await?;
+    type RowTuple721 = (Uuid, i64, Vec<u8>, Vec<u8>, Vec<u8>);
+    let entry: Option<RowTuple721> = sqlx::query_as("SELECT entry_id,seq,accepted_payload_bytes,accepted_payload_sha256,signed_request_bytes FROM chat.entries WHERE conversation_id=$1 AND signed_request_bytes=$2 FOR SHARE").bind(parsed.conversation_id).bind(accepted).fetch_optional(&mut **transaction).await?;
     if entry.is_none() && parsed.kind == SignedMutationKind::ConversationClose {
         let head_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM chat.conversations WHERE conversation_id=$1)",

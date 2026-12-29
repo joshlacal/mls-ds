@@ -21,7 +21,6 @@ pub(crate) struct FederatedOperationAdmission {
     pub(in crate::chat_protocol::state_machine) durable_row_digest: [u8; 32],
 }
 
-#[allow(dead_code)]
 impl FederatedOperationAdmission {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn seal(
@@ -92,11 +91,14 @@ impl FederatedOperationAdmission {
         })
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     pub(crate) fn delivery_id(&self) -> Uuid {
         self.delivery_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn envelope_digest(&self) -> &[u8; 32] {
         &self.envelope_digest
     }
@@ -117,6 +119,8 @@ impl FederatedOperationAdmission {
         &self.mutation_signature
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn requester_ds(&self) -> &str {
         &self.requester_ds
     }
@@ -125,14 +129,20 @@ impl FederatedOperationAdmission {
         self.actor_did.as_str()
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn actor_device_id(&self) -> &CanonicalUuidV4 {
         &self.actor_device_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn actor_key_id(&self) -> &KeyThumbprint {
         &self.actor_key_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn actor_auth_generation(&self) -> u64 {
         self.auth_generation
     }
@@ -141,6 +151,8 @@ impl FederatedOperationAdmission {
         self.trusted_read_at
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn transaction_id(&self) -> &str {
         &self.transaction_id
     }
@@ -151,6 +163,8 @@ impl FederatedOperationAdmission {
 /// its digest, current registration binding, MLS wire, lifetime, and captured
 /// server instant.
 #[cfg(test)]
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 pub(crate) struct PersistedRecoveryReservationSelectionRow {
     pub(in crate::chat_protocol::state_machine) conversation_id: [u8; 16],
     pub(in crate::chat_protocol::state_machine) request_id: [u8; 16],
@@ -169,6 +183,8 @@ pub(crate) struct PersistedRecoveryReservationSelectionRow {
 }
 
 #[cfg(test)]
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 impl PersistedRecoveryReservationSelectionRow {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -600,6 +616,8 @@ pub(crate) fn reserved_package_cas_for_request(
 }
 
 #[cfg(test)]
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 pub(in crate::chat_protocol::state_machine) fn recovery_reservation_selection_digest(
     row: &PersistedRecoveryReservationSelectionRow,
 ) -> [u8; 32] {
@@ -622,6 +640,8 @@ pub(in crate::chat_protocol::state_machine) fn recovery_reservation_selection_di
 
 #[allow(clippy::too_many_arguments)]
 #[cfg(test)]
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 pub(in crate::chat_protocol::state_machine) fn recovery_reservation_selection_digest_fields(
     conversation_id: &[u8; 16],
     request_id: &[u8; 16],
@@ -659,6 +679,8 @@ pub(in crate::chat_protocol::state_machine) fn recovery_reservation_selection_di
 }
 
 #[cfg(test)]
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 pub(in crate::chat_protocol::state_machine) fn coordinate_digest(
     coordinate: &PublicGroupSnapshotCoordinate,
 ) -> [u8; 32] {

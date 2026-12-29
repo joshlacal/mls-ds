@@ -38,6 +38,7 @@ const MAX_PROTOCOL_INTEGER: u64 = 9_007_199_254_740_991;
 pub(crate) const MAX_INVENTORY_PAGE_ITEMS: u64 = 100;
 
 #[derive(Debug, Error)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) enum InventoryRepositoryError {
     #[error("inventory session was not found")]
@@ -141,6 +142,7 @@ impl PartialEq for InventoryRepositoryError {
 impl Eq for InventoryRepositoryError {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) struct InventoryCompletionEvidence {
     complete: bool,
@@ -148,8 +150,8 @@ pub(crate) struct InventoryCompletionEvidence {
     items_sha256: Option<[u8; 32]>,
 }
 
-#[allow(dead_code)]
 impl InventoryCompletionEvidence {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     pub(crate) const fn incomplete() -> Self {
         Self {
@@ -159,6 +161,8 @@ impl InventoryCompletionEvidence {
         }
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn complete(
         item_count: u64,
         items_sha256: [u8; 32],
@@ -218,6 +222,7 @@ impl InventoryCompletionEvidence {
 /// hash row, current active device/key, protocol singleton, retention floor,
 /// and current event head have all been locked in one PostgreSQL transaction.
 #[derive(Debug)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) struct LockedInventorySessionGuard {
     transaction_id: String,
@@ -299,6 +304,7 @@ impl LockedInventoryCursorEvidence {
 }
 
 #[derive(Debug)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 struct InventorySessionLockMaterial {
     transaction_id: String,
@@ -336,6 +342,7 @@ struct InventorySessionLockMaterial {
 }
 
 impl LockedInventorySessionGuard {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     fn from_locked_material(
         codec: &CursorCodec,
@@ -509,6 +516,7 @@ impl LockedInventorySessionGuard {
 }
 
 #[derive(Debug)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) struct InventoryPageReadAuthority {
     session: LockedInventorySessionGuard,
@@ -519,16 +527,23 @@ pub(crate) struct InventoryPageReadAuthority {
     page_binding: InventoryPageBinding,
 }
 
+// Retained for test-support / integration test harnesses.
 #[allow(dead_code)]
 impl InventoryPageReadAuthority {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn inventory_session_id(&self) -> Uuid {
         self.session.inventory_session_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn domain(&self) -> InventoryPageDomain {
         self.domain
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn last_ordinal(&self) -> u64 {
         self.last_ordinal
     }
@@ -573,6 +588,7 @@ impl InventoryPageReadAuthority {
 }
 
 #[derive(Debug)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) struct InventoryPageCompletionAuthority {
     session: LockedInventorySessionGuard,
@@ -583,6 +599,7 @@ pub(crate) struct InventoryPageCompletionAuthority {
 }
 
 impl InventoryPageCompletionAuthority {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     fn new(
         page: InventoryPageReadAuthority,
@@ -609,6 +626,8 @@ impl InventoryPageCompletionAuthority {
     }
 
     #[cfg(test)]
+    // Retained for test-support / integration test harnesses.
+    #[allow(dead_code)]
     pub(crate) fn validate_transaction_for_test(
         &self,
         transaction_id: &str,
@@ -622,6 +641,7 @@ impl InventoryPageCompletionAuthority {
 }
 
 #[derive(Debug, FromRow)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 struct InventorySessionRow {
     inventory_session_id: Uuid,
@@ -647,6 +667,7 @@ struct InventorySessionRow {
 }
 
 #[derive(Debug, FromRow)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 struct ActiveDeviceKeyRow {
     device_status: String,
@@ -668,11 +689,13 @@ struct ProtocolInstanceRow {
 #[derive(Debug, FromRow)]
 struct EventRetentionRow {
     retained_floor: i64,
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     retention_updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, FromRow)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 struct HeadEventRow {
     head_event_position: i64,
@@ -683,6 +706,7 @@ struct HeadEventRow {
 
 /// Selects and locks the exact session identified by the authenticated locator,
 /// then locks every current authority/fence row needed for phase-two checking.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) async fn lock_inventory_session(
     transaction: &mut Transaction<'_, Postgres>,
@@ -881,6 +905,7 @@ struct InventoryMaterializationDigestRow {
 }
 
 #[derive(Debug)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) struct InventoryPageItem {
     ordinal: u64,
@@ -889,20 +914,27 @@ pub(crate) struct InventoryPageItem {
     payload_sha256: [u8; 32],
 }
 
-#[allow(dead_code)]
 impl InventoryPageItem {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn ordinal(&self) -> u64 {
         self.ordinal
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn item_key_bytes(&self) -> &[u8] {
         &self.item_key_bytes
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn payload_bytes(&self) -> &[u8] {
         &self.payload_bytes
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn payload_sha256(&self) -> &[u8; 32] {
         &self.payload_sha256
     }
@@ -934,6 +966,7 @@ impl InventoryPageItem {
 }
 
 #[derive(Debug)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) struct InventoryPageContinuationAuthority {
     session: LockedInventorySessionGuard,
@@ -944,6 +977,7 @@ pub(crate) struct InventoryPageContinuationAuthority {
 }
 
 #[derive(Debug)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) struct InventoryPageBatch {
     items: Vec<InventoryPageItem>,
@@ -951,16 +985,21 @@ pub(crate) struct InventoryPageBatch {
     completion: Option<InventoryPageCompletionAuthority>,
 }
 
-#[allow(dead_code)]
 impl InventoryPageBatch {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn items(&self) -> &[InventoryPageItem] {
         &self.items
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn has_more(&self) -> bool {
         self.continuation.is_some()
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn into_authorities(
         self,
     ) -> (
@@ -975,6 +1014,7 @@ impl InventoryPageBatch {
 /// Consumes page-read authority in the same transaction that locked the
 /// session. The cursor boundary is checked against the exact retained item
 /// before any subsequent item is returned.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) async fn read_inventory_page(
     transaction: &mut Transaction<'_, Postgres>,
@@ -1072,6 +1112,7 @@ pub(crate) async fn read_inventory_page(
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 async fn current_transaction_id(
     transaction: &mut Transaction<'_, Postgres>,
@@ -1083,6 +1124,7 @@ async fn current_transaction_id(
     )
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 async fn fetch_boundary_item(
     transaction: &mut Transaction<'_, Postgres>,
@@ -1110,6 +1152,7 @@ async fn fetch_boundary_item(
         .await?)
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 async fn fetch_inventory_items_after(
     transaction: &mut Transaction<'_, Postgres>,
@@ -1141,6 +1184,7 @@ async fn fetch_inventory_items_after(
         .await?)
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 async fn read_materialization_digest(
     transaction: &mut Transaction<'_, Postgres>,
@@ -1299,6 +1343,7 @@ pub(crate) fn lock_inventory_session_for_test(
 }
 
 #[allow(clippy::too_many_arguments)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 fn locked_inventory_session_digest(
     transaction_id: &str,
@@ -1361,22 +1406,26 @@ fn locked_inventory_session_digest(
     digest.finalize().into()
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 fn update_text(digest: &mut Sha256, value: &str) {
     update_bytes(digest, value.as_bytes());
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 fn update_bytes(digest: &mut Sha256, value: &[u8]) {
     digest.update((value.len() as u64).to_be_bytes());
     digest.update(value);
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 fn update_datetime(digest: &mut Sha256, value: DateTime<Utc>) {
     digest.update(value.timestamp_micros().to_be_bytes());
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 fn update_completion(digest: &mut Sha256, evidence: InventoryCompletionEvidence) {
     digest.update([u8::from(evidence.complete)]);
@@ -1390,6 +1439,7 @@ fn update_completion(digest: &mut Sha256, evidence: InventoryCompletionEvidence)
     update_optional_hash(digest, evidence.items_sha256);
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 fn update_optional_uuid(digest: &mut Sha256, value: Option<Uuid>) {
     match value {
@@ -1401,6 +1451,7 @@ fn update_optional_uuid(digest: &mut Sha256, value: Option<Uuid>) {
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 fn update_optional_hash(digest: &mut Sha256, value: Option<[u8; 32]>) {
     match value {
@@ -1412,6 +1463,7 @@ fn update_optional_hash(digest: &mut Sha256, value: Option<[u8; 32]>) {
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 fn update_optional_datetime(digest: &mut Sha256, value: Option<DateTime<Utc>>) {
     match value {
@@ -1448,6 +1500,7 @@ fn current_trusted_utc() -> DateTime<Utc> {
     now - chrono::Duration::nanoseconds(i64::from(now.timestamp_subsec_nanos() % 1_000))
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 fn canonical_transaction_id(value: &str) -> bool {
     !value.is_empty()
@@ -1486,6 +1539,7 @@ pub(crate) const MAX_GET_DEVICES_TOTAL: usize = 100;
 /// identity columns; the wire `deviceView` shaping (and any capability
 /// projection) is a later adapter concern.
 #[derive(Clone, Debug, sqlx::FromRow)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) struct DeviceView {
     pub(crate) user_did: String,
@@ -1903,10 +1957,8 @@ pub(crate) async fn create_inventory_session(
     //     require. All per-conversation lookups are batched with `= ANY($1)`.
     let batched_sources =
         load_batched_conversation_sources(transaction, &authorities, &user_did, device_id).await?;
-    let mut conversation_ordinal: i64 = 0;
     let mut conversation_items = Vec::with_capacity(authorities.len());
-    #[allow(clippy::explicit_counter_loop)]
-    for authority in authorities.iter() {
+    for (conversation_ordinal, authority) in (0_i64..).zip(authorities.iter()) {
         let source = conversation_projection_source_from_batch(
             &batched_sources,
             authority,
@@ -1930,7 +1982,6 @@ pub(crate) async fn create_inventory_session(
             payload_sha256,
             None::<Uuid>,
         ));
-        conversation_ordinal += 1;
     }
 
     if request
@@ -2147,9 +2198,7 @@ pub(crate) async fn create_inventory_session(
     )
     .await?;
     let mut recovery_items = Vec::with_capacity(recovery_entries.len());
-    let mut recovery_ordinal: i64 = 0;
-    #[allow(clippy::explicit_counter_loop)]
-    for entry in recovery_entries {
+    for (recovery_ordinal, entry) in (0_i64..).zip(recovery_entries) {
         let dto = super::super::read_projection::leaf_recovery_inbox_item(entry.input)
             .map_err(InventoryRepositoryError::Projection)?;
         let canonical = super::super::read_projection::encode_canonical_petrel_chat_json_v1(
@@ -2167,7 +2216,6 @@ pub(crate) async fn create_inventory_session(
             canonical.bytes().to_vec(),
             payload_sha256,
         ));
-        recovery_ordinal += 1;
     }
     for chunk in recovery_items.chunks(INVENTORY_INSERT_CHUNK_ROWS) {
         let mut query = QueryBuilder::<Postgres>::new(
@@ -2613,6 +2661,7 @@ pub(crate) async fn create_device_inventory_session(
 /// Tombstone hint: the terminal seq at which a conversation the device is being
 /// woken about was closed. Carries no close proof and no outer fingerprint.
 #[derive(Clone, Debug, Eq, PartialEq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) struct TombstoneTerminalHint {
     pub(crate) conversation_id: Uuid,
@@ -2621,6 +2670,7 @@ pub(crate) struct TombstoneTerminalHint {
 
 /// Event hint: a navigation pointer to the terminal seq an event references.
 #[derive(Clone, Debug, Eq, PartialEq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) struct EventTerminalHint {
     pub(crate) conversation_id: Uuid,
@@ -2631,6 +2681,7 @@ pub(crate) struct EventTerminalHint {
 /// inventory page. Wake/navigation only — the exact proof stays in the retained
 /// per-device materialization, not this summary.
 #[derive(Clone, Debug, Eq, PartialEq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) struct InventorySummaryTerminalHint {
     pub(crate) conversation_id: Uuid,
@@ -2640,6 +2691,7 @@ pub(crate) struct InventorySummaryTerminalHint {
 /// Interval-summary hint: the terminal seq that closed (or already-closed) an
 /// application interval a summary refers to. Carries no outer fingerprint.
 #[derive(Clone, Debug, Eq, PartialEq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) struct IntervalSummaryTerminalHint {
     pub(crate) conversation_id: Uuid,
@@ -3951,6 +4003,19 @@ impl From<super::super::read_authority::LockedReadDeviceAuthority> for PagingDev
     }
 }
 
+fn into_paging_device_authority(
+    device: super::super::read_authority::LockedReadDeviceAuthority,
+) -> PagingDeviceAuthority {
+    #[cfg(not(test))]
+    {
+        device
+    }
+    #[cfg(test)]
+    {
+        PagingDeviceAuthority::from(device)
+    }
+}
+
 #[cfg(not(test))]
 async fn verify_paging_device_fence(
     transaction: &mut Transaction<'_, Postgres>,
@@ -4393,6 +4458,7 @@ async fn page_items_digest(
 /// The served page receipt row (all columns), used by the boundary lookups and
 /// the deterministic replay path.
 #[derive(Debug, FromRow)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 struct ServedPageReceiptRow {
     page_receipt_id: Uuid,
@@ -5090,10 +5156,9 @@ async fn create_inventory_snapshot_attempt(
     if let Some(capability) = expected_inventory_session_capability {
         let inventory_session_id =
             inventory_session_id_for_capability(transaction, &device, capability).await?;
-        #[allow(clippy::useless_conversion)]
         return serve_initial_inventory_page(
             transaction,
-            Some(device.into()),
+            Some(into_paging_device_authority(device)),
             inventory_session_id,
             request,
             sealer,
@@ -5247,10 +5312,9 @@ async fn create_inventory_snapshot_attempt(
         Some(device)
     };
 
-    #[allow(clippy::useless_conversion)]
     serve_initial_inventory_page(
         transaction,
-        device.map(Into::into),
+        device.map(into_paging_device_authority),
         inventory_session_id,
         request,
         sealer,
@@ -5422,10 +5486,9 @@ pub(crate) async fn continue_inventory_page_for_admission(
         )
         .await
         .map_err(InventoryRepositoryError::ReadAuthority)?;
-        #[allow(clippy::useless_conversion)]
         match complete_inventory_page(
             &mut transaction,
-            device.into(),
+            into_paging_device_authority(device),
             presented_page_cursor,
             &request,
             expected_inventory_session_capability,
@@ -7123,6 +7186,7 @@ struct ConversationStateSourceRow {
     state_epoch: i64,
     state_group_context_hash: Vec<u8>,
     state_confirmation_tag: Vec<u8>,
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     producing_transition_id: Uuid,
     snapshot_seq: i64,
@@ -7606,6 +7670,7 @@ async fn retained_recovery_inbox_entries(
 }
 
 #[derive(Debug, FromRow)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 struct LeafRecoverySourceRow {
     recovery_request_id: Uuid,

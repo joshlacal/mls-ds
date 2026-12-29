@@ -287,7 +287,6 @@ pub(crate) struct CachedProtocolFence {
 /// intervals. When `cached_fence` is supplied, validates protocol instance and
 /// retention floor against the invalidated in-memory cache without locking
 /// singleton rows in `chat.protocol_instances` or `chat.event_retention`.
-#[cfg(test)]
 pub(crate) async fn revalidate_consumed_ticket(
     transaction: &mut Transaction<'_, Postgres>,
     ticket: &ConsumedTicket,

@@ -40,21 +40,29 @@ pub(crate) mod device_approval;
 #[cfg(any(test, feature = "test-support"))]
 pub mod device_approval;
 
+// Submodule exposes helpers used by test-support and integration test harnesses.
+// device_directory.rs is pinned by the reviewed clean-cutover SHA-256 surface
+// check in g7_entitlement_tests.rs, so narrow lint allows live on the module
+// declaration rather than modifying the reviewed file.
 #[allow(dead_code, unused_imports, clippy::manual_is_multiple_of)]
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod device_directory;
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code, unused_imports, clippy::manual_is_multiple_of)]
 #[cfg(any(test, feature = "test-support"))]
 pub mod device_directory;
 
 pub(crate) mod direct_request_opening;
 
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 pub(crate) mod direct_request_preparation;
 
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 pub(crate) mod direct_request_publication;
 
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 pub mod direct_request_receipts;
 
@@ -65,16 +73,20 @@ pub(crate) mod entry_read;
 #[cfg(any(test, feature = "test-support"))]
 pub mod entry_read;
 
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod execution_context;
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 #[cfg(any(test, feature = "test-support"))]
 pub mod execution_context;
 
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod expiry_sweep;
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 #[cfg(any(test, feature = "test-support"))]
 pub mod expiry_sweep;
@@ -94,9 +106,11 @@ pub(crate) mod invite_links;
 #[cfg(any(test, feature = "test-support"))]
 pub mod invite_links;
 
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod key_packages;
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 #[cfg(any(test, feature = "test-support"))]
 pub mod key_packages;
@@ -118,9 +132,11 @@ pub(crate) mod prelude;
 #[cfg(any(test, feature = "test-support"))]
 pub mod prelude;
 
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod recovery;
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 #[cfg(any(test, feature = "test-support"))]
 pub mod recovery;
@@ -135,16 +151,20 @@ pub(crate) mod remote_prefix;
 #[cfg(any(test, feature = "test-support"))]
 pub mod remote_prefix;
 
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod reset;
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 #[cfg(any(test, feature = "test-support"))]
 pub mod reset;
 
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod revocation;
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 #[cfg(any(test, feature = "test-support"))]
 pub mod revocation;
@@ -159,9 +179,11 @@ pub(crate) mod subscription;
 #[cfg(any(test, feature = "test-support"))]
 pub mod subscription;
 
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod ticket;
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 #[cfg(any(test, feature = "test-support"))]
 pub mod ticket;
@@ -171,16 +193,20 @@ pub(crate) mod transition;
 #[cfg(any(test, feature = "test-support"))]
 pub mod transition;
 
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod welcome;
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 #[cfg(any(test, feature = "test-support"))]
 pub mod welcome;
 
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod welcome_terminal;
+// Submodule exposes helpers used by test-support and integration test harnesses.
 #[allow(dead_code)]
 #[cfg(any(test, feature = "test-support"))]
 pub mod welcome_terminal;

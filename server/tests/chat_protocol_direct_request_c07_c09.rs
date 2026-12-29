@@ -23,6 +23,7 @@ mod common {
 }
 
 mod repository {
+    #[allow(unused_imports, clippy::manual_is_multiple_of)]
     mod device_directory {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -287,7 +288,7 @@ mod repository {
             .bind(&unscoped_ref)
             .bind(&unscoped_wrapper)
             .bind(Sha256::digest(&unscoped_wrapper).to_vec())
-            .bind(&[4u8; 32])
+            .bind([4u8; 32])
             .bind(&legacy_did)
             .bind(legacy.owner_device_id)
             .bind(&legacy.owner_key_id)
@@ -324,7 +325,7 @@ mod repository {
             .bind(&legacy_ref)
             .bind(&legacy_wrapper)
             .bind(Sha256::digest(&legacy_wrapper).to_vec())
-            .bind(&[5u8; 32])
+            .bind([5u8; 32])
             .bind(&mixed_did)
             .bind(mixed.owner_device_id)
             .bind(&mixed.owner_key_id)

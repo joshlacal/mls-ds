@@ -347,6 +347,7 @@ mod signed_admission {
     }
 }
 
+#[allow(unused_imports)]
 pub(crate) use signed_admission::latest_preparation_expiry;
 
 /// T04 consumes this single-use transaction-bound witness, never a caller-built
@@ -1089,8 +1090,8 @@ async fn load_acceptance_replay(
             .ok_or(DirectRequestStoreError::IdentityConflict)?,
     )
     .map_err(|_| DirectRequestStoreError::IdentityConflict)?;
-    #[allow(clippy::type_complexity)]
-    let row:Option<(Uuid,String,Vec<u8>,Vec<u8>,Vec<u8>,Vec<u8>,Vec<u8>)>=sqlx::query_as("SELECT request_id,principal_did,request_digest,accepted_request,signature,response_bytes,response_sha256 FROM chat.direct_request_acceptance_claims WHERE operation_id=$1")
+    type RowTuple1084 = (Uuid, String, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+    let row:Option<RowTuple1084>=sqlx::query_as("SELECT request_id,principal_did,request_digest,accepted_request,signature,response_bytes,response_sha256 FROM chat.direct_request_acceptance_claims WHERE operation_id=$1")
         .bind(id).fetch_optional(&mut **tx).await?;
     let Some((request, did, digest, raw, signature, response, response_hash)) = row else {
         return Ok(None);
@@ -1279,8 +1280,8 @@ pub(crate) async fn get_direct_request_outcome(
         return Err(DirectRequestStoreError::IdentityConflict);
     }
     let now = request_database_instant(tx).await?;
-    #[allow(clippy::type_complexity)]
-    let row:Option<(String,Uuid,String,i64,String,Vec<u8>,String)>=sqlx::query_as("SELECT actor_did,actor_device_id,actor_key_id,actor_auth_generation,recipient_did,prepare_digest,status FROM chat.direct_request_attempts WHERE request_id=$1")
+    type RowTuple1273 = (String, Uuid, String, i64, String, Vec<u8>, String);
+    let row:Option<RowTuple1273>=sqlx::query_as("SELECT actor_did,actor_device_id,actor_key_id,actor_auth_generation,recipient_did,prepare_digest,status FROM chat.direct_request_attempts WHERE request_id=$1")
         .bind(request_id).fetch_optional(&mut **tx).await?;
     let Some((actor_did, device, key, generation, recipient, prepare_digest, status)) = row else {
         return Ok(DirectRequestResult::Unknown(request_id));

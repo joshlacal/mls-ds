@@ -64,6 +64,7 @@ pub(crate) enum CreationFacadeError {
     MissingMutation,
     InvalidCanonicalMaterial,
     Prelude(PreludeError),
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     Primitive(AuthPrimitiveError),
     StateMachine(StateMachineError),
@@ -71,12 +72,16 @@ pub(crate) enum CreationFacadeError {
     DirectLookup(DirectConversationLookupError),
     InvitationQuota(InvitationQuotaHydrationError),
     Relationship(RelationshipRepositoryError),
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     ExecutionContext(ExecutionContextHydrationError),
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     Executor(ExecutorError),
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     Database(sqlx::Error),
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     Delivery(super::delivery::DeliveryRepositoryError),
 }
@@ -106,6 +111,7 @@ from_error!(super::delivery::DeliveryRepositoryError, Delivery);
 pub(crate) struct CreationCanonicalResponse {
     bytes: Box<[u8]>,
     sha256: [u8; 32],
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     binding_digest: [u8; 32],
 }
@@ -138,6 +144,7 @@ impl CreationCanonicalResponse {
     pub(crate) fn sha256(&self) -> &[u8; 32] {
         &self.sha256
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     fn validates(&self) -> bool {
         <[u8; 32]>::from(Sha256::digest(&self.bytes)) == self.sha256
@@ -156,6 +163,7 @@ impl CreationCanonicalResponse {
 pub(crate) struct CreationTransactionOutcome {
     status: i32,
     response_bytes: Box<[u8]>,
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     event_position: Option<i64>,
 }
@@ -166,6 +174,7 @@ impl CreationTransactionOutcome {
     pub(crate) fn response_bytes(&self) -> &[u8] {
         &self.response_bytes
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     pub(crate) fn event_position(&self) -> Option<i64> {
         self.event_position
@@ -755,6 +764,7 @@ mod tests {
     use chrono::{DateTime, SecondsFormat, Utc};
     use ed25519_dalek::{Signer, SigningKey};
     use serde_json::json;
+
     use sqlx::PgPool;
     async fn test_pool() -> (PgPool, fresh_db::DisposableDatabase) {
         fresh_db::fresh_full_catalog_pool("chat_creation_", 2).await
@@ -866,8 +876,8 @@ mod tests {
             "genesisGroupInfo": {
                 "framing": "mlsMessage",
                 "contentType": "groupInfo",
-                "bytes": base64::engine::general_purpose::STANDARD.encode(&[0x42u8; 32]),
-                "sha256": base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&[0x42u8; 32]))
+                "bytes": base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]),
+                "sha256": base64::engine::general_purpose::STANDARD.encode(Sha256::digest([0x42u8; 32]))
             },
             "next": {
                 "conversationId": cid.hyphenated().to_string(),
@@ -1021,7 +1031,7 @@ mod tests {
              VALUES ($1, 1, $2, 'active', $3, $4, 1, 1, $5)"
         )
         .bind(existing_convo_id)
-        .bind(&[0x42u8; 32])
+        .bind([0x42u8; 32])
         .bind(&genesis_bytes)
         .bind(&genesis_sha)
         .bind(now)
@@ -1038,9 +1048,9 @@ mod tests {
              VALUES ($1, 1, 1, $2, 1, $3, $4, 'active', 'creation', $5, $6, $7, $8, $9, 2, $10)"
         )
         .bind(existing_convo_id)
-        .bind(&[0x42u8; 32])
-        .bind(&[0x43u8; 32])
-        .bind(&[0x44u8; 32])
+        .bind([0x42u8; 32])
+        .bind([0x43u8; 32])
+        .bind([0x44u8; 32])
         .bind(Uuid::new_v4())
         .bind(&snapshot_bytes)
         .bind(&snapshot_sha)

@@ -49,6 +49,7 @@ pub(crate) enum PreludeError {
     #[error("a required device key row is missing")]
     MissingDeviceKey,
     #[error("the locked actor no longer matches request authority")]
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     AuthorityBindingMismatch,
     #[error("operation ID is already bound to different immutable material")]
@@ -503,6 +504,7 @@ impl OperationClaimBinding {
     }
 
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     fn for_test(
         operation_id: Uuid,
         principal_did: &str,
@@ -556,6 +558,7 @@ pub(crate) fn endpoint_has_operation_claim(endpoint: &str) -> bool {
     )
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) enum OperationArbitration {
     Replay(ReplayCandidate),
@@ -574,12 +577,15 @@ pub(crate) enum PreparedReplenishmentOperation {
     Replay(CompletedIdempotentResponse),
 }
 
-#[allow(clippy::large_enum_variant, dead_code)]
+#[allow(clippy::large_enum_variant)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) enum PreparedBlobOperation {
     First(PreparedBlobPrelude),
     Replay(CompletedIdempotentResponse),
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) struct PreparedBlobPrelude {
     authority: VerifiedChatDeviceRequest,
@@ -615,6 +621,7 @@ pub(crate) struct OperationReplayGuard {
     binding: OperationClaimBinding,
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) struct ReplayCandidate {
     transaction_id: String,
@@ -1095,12 +1102,15 @@ impl PreparedTypingOperation {
     }
 }
 
-#[allow(dead_code)]
 impl PreparedChatOperation {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn authority(&self) -> &VerifiedChatDeviceRequest {
         &self.authority
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn scope(&self) -> &ScopeBoundBusinessAuthority {
         &self.scope
     }
@@ -1232,6 +1242,7 @@ impl EnrollmentBootstrapEffectAuthority<'_> {
     pub(crate) fn trusted_instant(&self) -> DateTime<Utc> {
         self.scope.trusted_instant()
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     pub(crate) fn current_jkt(&self) -> Option<&str> {
         self.authority.dpop_jkt().map(|k| k.as_str())
@@ -1508,6 +1519,7 @@ pub(in crate::chat_protocol::repository) enum RecoveryPreludePersistenceMode {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(in crate::chat_protocol::repository) enum RecoveryPreludeClientExpiryError {
     CancellationConflict,
@@ -1673,6 +1685,7 @@ pub(crate) struct ReplenishmentCompletion {
 impl BootstrapCompletionGuard {
     /// Pure test seam for exercising the same sealed guard dimensions that the
     /// async completion validator re-derives before its first write.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn matches_test_material(
         &self,
         transaction_id: &str,
@@ -2372,6 +2385,7 @@ impl PreparedBusinessPrelude {
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) async fn arbitrate_operation(
     transaction: &mut Transaction<'_, Postgres>,
@@ -2729,6 +2743,7 @@ pub(crate) async fn prepare_typing_admission(
     })
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) async fn prepare_blob_operation(
     transaction: &mut Transaction<'_, Postgres>,
@@ -2769,16 +2784,21 @@ pub(crate) async fn prepare_blob_operation(
     }
 }
 
-#[allow(dead_code)]
 impl PreparedBlobPrelude {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn authority(&self) -> &VerifiedChatDeviceRequest {
         &self.authority
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn scope_authority(&self) -> &ScopeBoundBusinessAuthority {
         self.business.scope_authority()
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn into_execution_parts(
         self,
     ) -> (
@@ -3107,6 +3127,7 @@ pub(crate) async fn prepare_identity_scope_prelude(
     })
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) async fn validate_replay(
     transaction: &mut Transaction<'_, Postgres>,

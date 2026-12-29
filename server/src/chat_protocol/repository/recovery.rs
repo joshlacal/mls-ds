@@ -3221,6 +3221,7 @@ pub(crate) fn plan_scheduler_recovery_expiry(
     feature = "chat-protocol-production-proof",
     not(feature = "server-bin")
 ))]
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 #[path = "recovery"]
 pub mod production_composition_proof {
@@ -6460,92 +6461,6 @@ async fn reverify_scoped_request(
     Ok(signing_public_key)
 }
 
-#[cfg(test)]
-mod aggregate_cross_binding_tests {
-    use super::*;
-
-    fn fixture() -> RecoveryAggregateCrossBinding {
-        let mut binding = RecoveryAggregateCrossBinding {
-            transaction_id: "101".into(),
-            trusted_instant: DateTime::<Utc>::from_timestamp_millis(1_900_000_000_000).unwrap(),
-            conversation_id: Uuid::parse_str("11111111-2222-4333-8444-555555555555").unwrap(),
-            generation: 7,
-            state_version: 11,
-            group_id: [0x10; 32],
-            epoch: 13,
-            group_context_hash: [0x20; 32],
-            confirmation_tag: [0x30; 32],
-            aggregate_head_digest: [0x40; 32],
-            aggregate_graph_digest: [0x50; 32],
-            aggregate_snapshot_digest: Some([0x60; 32]),
-            recovery_head_digest: [0x70; 32],
-            recovery_graph_digest: [0x80; 32],
-            seal_digest: [0; 32],
-        };
-        binding.seal_digest = binding.rederive_digest();
-        binding
-    }
-
-    #[test]
-    fn cross_binding_digest_changes_for_every_sealed_authority_dimension() {
-        let baseline = fixture();
-        let expected = baseline.rederive_digest();
-        assert_eq!(baseline.seal_digest, expected);
-
-        macro_rules! rejects_drift {
-            ($field:ident, $value:expr) => {{
-                let mut drifted = fixture();
-                drifted.$field = $value;
-                assert_ne!(
-                    drifted.rederive_digest(),
-                    expected,
-                    "digest did not bind {}",
-                    stringify!($field)
-                );
-            }};
-        }
-
-        rejects_drift!(transaction_id, "102".into());
-        rejects_drift!(
-            trusted_instant,
-            DateTime::<Utc>::from_timestamp_millis(1_900_000_000_001).unwrap()
-        );
-        rejects_drift!(conversation_id, Uuid::new_v4());
-        rejects_drift!(generation, 8);
-        rejects_drift!(state_version, 12);
-        rejects_drift!(group_id, [0x11; 32]);
-        rejects_drift!(epoch, 14);
-        rejects_drift!(group_context_hash, [0x21; 32]);
-        rejects_drift!(confirmation_tag, [0x31; 32]);
-        rejects_drift!(aggregate_head_digest, [0x41; 32]);
-        rejects_drift!(aggregate_graph_digest, [0x51; 32]);
-        rejects_drift!(aggregate_snapshot_digest, None);
-        rejects_drift!(recovery_head_digest, [0x71; 32]);
-        rejects_drift!(recovery_graph_digest, [0x81; 32]);
-    }
-
-    #[test]
-    fn live_aggregate_graph_and_public_snapshot_drift_reject_independently() {
-        let binding = fixture();
-        assert!(binding.validates_live_aggregate_digests(
-            &[0x40; 32],
-            &[0x50; 32],
-            Some(&[0x60; 32]),
-        ));
-        assert!(!binding.validates_live_aggregate_digests(
-            &[0x40; 32],
-            &[0x51; 32],
-            Some(&[0x60; 32]),
-        ));
-        assert!(!binding.validates_live_aggregate_digests(
-            &[0x40; 32],
-            &[0x50; 32],
-            Some(&[0x61; 32]),
-        ));
-        assert!(!binding.validates_live_aggregate_digests(&[0x40; 32], &[0x50; 32], None,));
-    }
-}
-
 async fn lock_head_graph(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -8249,5 +8164,91 @@ fn digest_optional_time(digest: &mut Sha256, value: Option<DateTime<Utc>>) {
             digest.update([1]);
             digest.update(value.timestamp_millis().to_be_bytes());
         }
+    }
+}
+
+#[cfg(test)]
+mod aggregate_cross_binding_tests {
+    use super::*;
+
+    fn fixture() -> RecoveryAggregateCrossBinding {
+        let mut binding = RecoveryAggregateCrossBinding {
+            transaction_id: "101".into(),
+            trusted_instant: DateTime::<Utc>::from_timestamp_millis(1_900_000_000_000).unwrap(),
+            conversation_id: Uuid::parse_str("11111111-2222-4333-8444-555555555555").unwrap(),
+            generation: 7,
+            state_version: 11,
+            group_id: [0x10; 32],
+            epoch: 13,
+            group_context_hash: [0x20; 32],
+            confirmation_tag: [0x30; 32],
+            aggregate_head_digest: [0x40; 32],
+            aggregate_graph_digest: [0x50; 32],
+            aggregate_snapshot_digest: Some([0x60; 32]),
+            recovery_head_digest: [0x70; 32],
+            recovery_graph_digest: [0x80; 32],
+            seal_digest: [0; 32],
+        };
+        binding.seal_digest = binding.rederive_digest();
+        binding
+    }
+
+    #[test]
+    fn cross_binding_digest_changes_for_every_sealed_authority_dimension() {
+        let baseline = fixture();
+        let expected = baseline.rederive_digest();
+        assert_eq!(baseline.seal_digest, expected);
+
+        macro_rules! rejects_drift {
+            ($field:ident, $value:expr) => {{
+                let mut drifted = fixture();
+                drifted.$field = $value;
+                assert_ne!(
+                    drifted.rederive_digest(),
+                    expected,
+                    "digest did not bind {}",
+                    stringify!($field)
+                );
+            }};
+        }
+
+        rejects_drift!(transaction_id, "102".into());
+        rejects_drift!(
+            trusted_instant,
+            DateTime::<Utc>::from_timestamp_millis(1_900_000_000_001).unwrap()
+        );
+        rejects_drift!(conversation_id, Uuid::new_v4());
+        rejects_drift!(generation, 8);
+        rejects_drift!(state_version, 12);
+        rejects_drift!(group_id, [0x11; 32]);
+        rejects_drift!(epoch, 14);
+        rejects_drift!(group_context_hash, [0x21; 32]);
+        rejects_drift!(confirmation_tag, [0x31; 32]);
+        rejects_drift!(aggregate_head_digest, [0x41; 32]);
+        rejects_drift!(aggregate_graph_digest, [0x51; 32]);
+        rejects_drift!(aggregate_snapshot_digest, None);
+        rejects_drift!(recovery_head_digest, [0x71; 32]);
+        rejects_drift!(recovery_graph_digest, [0x81; 32]);
+    }
+
+    #[test]
+    fn live_aggregate_graph_and_public_snapshot_drift_reject_independently() {
+        let binding = fixture();
+        assert!(binding.validates_live_aggregate_digests(
+            &[0x40; 32],
+            &[0x50; 32],
+            Some(&[0x60; 32]),
+        ));
+        assert!(!binding.validates_live_aggregate_digests(
+            &[0x40; 32],
+            &[0x51; 32],
+            Some(&[0x60; 32]),
+        ));
+        assert!(!binding.validates_live_aggregate_digests(
+            &[0x40; 32],
+            &[0x50; 32],
+            Some(&[0x61; 32]),
+        ));
+        assert!(!binding.validates_live_aggregate_digests(&[0x40; 32], &[0x50; 32], None,));
     }
 }

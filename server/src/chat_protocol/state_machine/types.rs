@@ -119,6 +119,7 @@ pub(crate) fn checked_artifact_bytes(
     Ok(bytes.to_vec())
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(in crate::chat_protocol::state_machine) fn checked_metadata_snapshot_digest(
     object: &crate::chat_protocol::transcript::ClosedObjectRef<'_>,
@@ -858,6 +859,7 @@ pub(crate) struct PersistedRegistrationRow {
 
 #[cfg(test)]
 impl PersistedRegistrationRow {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         conversation_id: [u8; 16],
         actor_did: BareDid,

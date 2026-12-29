@@ -173,6 +173,46 @@ impl DirectRequestReceiptSigner {
     }
 }
 
+/// Opaque receipt produced by the configured dedicated authority, not by a
+/// candidate-supplied key. Completion consumers inspect its validated body.
+pub(crate) struct SignedDirectRequestReceipt {
+    body: Value,
+    bytes: Vec<u8>,
+}
+impl SignedDirectRequestReceipt {
+    pub(crate) fn body(&self) -> &Value {
+        &self.body
+    }
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+impl DirectRequestReceiptSigner {
+    pub(crate) fn seal_outcome(&self, body: Value) -> Result<SignedDirectRequestReceipt, String> {
+        use base64::Engine as _;
+        let signature =
+            self.sign_outcome(&serde_json::to_vec(&body).map_err(|_| "invalid outcome body")?)?;
+        let bytes=serde_json::to_vec(&serde_json::json!({"body":body,"signature":base64::engine::general_purpose::STANDARD.encode(signature)})).map_err(|_|"invalid outcome envelope")?;
+        Ok(SignedDirectRequestReceipt { body, bytes })
+    }
+}
+
+impl DirectRequestReceiptSigner {
+    pub(crate) fn sign_acceptance(&self, body: &[u8]) -> Result<[u8; 64], String> {
+        let value: Value =
+            serde_json::from_slice(body).map_err(|_| "invalid acceptance receipt JSON")?;
+        if value["authorityDid"].as_str() != Some(self.authority_did())
+            || value["keyId"].as_str() != Some(self.key_id())
+        {
+            return Err("acceptance receipt authority mismatch".into());
+        }
+        Ok(self.sign(
+            &direct_request_signing_bytes(DirectRequestKind::AcceptanceCommit, body)
+                .map_err(|e| e.to_string())?,
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,45 +366,5 @@ mod tests {
         let mut bad_key_id = body.clone();
         bad_key_id["keyId"] = serde_json::json!("did:web:other#key-1");
         assert!(signer.seal_outcome(bad_key_id).is_err());
-    }
-}
-
-/// Opaque receipt produced by the configured dedicated authority, not by a
-/// candidate-supplied key. Completion consumers inspect its validated body.
-pub(crate) struct SignedDirectRequestReceipt {
-    body: Value,
-    bytes: Vec<u8>,
-}
-impl SignedDirectRequestReceipt {
-    pub(crate) fn body(&self) -> &Value {
-        &self.body
-    }
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-impl DirectRequestReceiptSigner {
-    pub(crate) fn seal_outcome(&self, body: Value) -> Result<SignedDirectRequestReceipt, String> {
-        use base64::Engine as _;
-        let signature =
-            self.sign_outcome(&serde_json::to_vec(&body).map_err(|_| "invalid outcome body")?)?;
-        let bytes=serde_json::to_vec(&serde_json::json!({"body":body,"signature":base64::engine::general_purpose::STANDARD.encode(signature)})).map_err(|_|"invalid outcome envelope")?;
-        Ok(SignedDirectRequestReceipt { body, bytes })
-    }
-}
-
-impl DirectRequestReceiptSigner {
-    pub(crate) fn sign_acceptance(&self, body: &[u8]) -> Result<[u8; 64], String> {
-        let value: Value =
-            serde_json::from_slice(body).map_err(|_| "invalid acceptance receipt JSON")?;
-        if value["authorityDid"].as_str() != Some(self.authority_did())
-            || value["keyId"].as_str() != Some(self.key_id())
-        {
-            return Err("acceptance receipt authority mismatch".into());
-        }
-        Ok(self.sign(
-            &direct_request_signing_bytes(DirectRequestKind::AcceptanceCommit, body)
-                .map_err(|e| e.to_string())?,
-        ))
     }
 }

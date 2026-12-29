@@ -1236,8 +1236,8 @@ async fn metadata_avatar(
         .avatar_binding()
         .is_some_and(|binding| binding.blob_id() == signed_avatar.blob_id())
     {
-        #[allow(clippy::type_complexity)]
-        let row: Option<(Uuid, Vec<u8>, i64, Uuid, i64, String, Uuid)> = sqlx::query_as(
+        type RowTuple1187 = (Uuid, Vec<u8>, i64, Uuid, i64, String, Uuid);
+        let row: Option<RowTuple1187> = sqlx::query_as(
             r#"
             SELECT avatar_blob_id,avatar_ciphertext_sha256,avatar_ciphertext_size,
                    avatar_binding_origin_transition_id,avatar_binding_metadata_version,

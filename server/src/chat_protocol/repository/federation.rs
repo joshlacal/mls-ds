@@ -193,8 +193,7 @@ pub async fn check_delivery_receipt(
     envelope_digest: &[u8; 32],
     source_locator: Option<&ValidatedEntryLocator>,
 ) -> Result<Option<Vec<u8>>, FederationError> {
-    #[allow(clippy::type_complexity)]
-    let row: Option<(
+    type RowTuple195 = (
         String,
         Uuid,
         String,
@@ -210,7 +209,8 @@ pub async fn check_delivery_receipt(
         Vec<u8>,
         Vec<u8>,
         DateTime<Utc>,
-    )> = sqlx::query_as(
+    );
+    let row: Option<RowTuple195> = sqlx::query_as(
         r#"
         SELECT endpoint_nsid, conversation_id, sender_ds_did, receiver_ds_did,
                sequencer_did, sequencer_term, envelope_sha256, result_sha256,
@@ -467,6 +467,7 @@ pub async fn deliver_welcome_mailbox(
     // welcome_deliveries, welcome_bundles, key_packages, key_package_reservations,
     // devices, participants, conversations, transitions, entries, generation_states.
     #[derive(sqlx::FromRow)]
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     struct LockedWelcomeProvenanceRow {
         d_status: String,
@@ -479,7 +480,6 @@ pub async fn deliver_welcome_mailbox(
         stored_sv: i64,
         stored_epoch: i64,
         stored_gid: Vec<u8>,
-        #[allow(dead_code)]
         stored_gch: Vec<u8>,
         stored_ctag: Vec<u8>,
         stored_transition_id: Uuid,
@@ -953,27 +953,39 @@ pub(crate) struct FederatedOperationClaimBinding {
     claimed_at: DateTime<Utc>,
 }
 
-#[allow(dead_code)]
 impl FederatedOperationClaimBinding {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     pub(crate) fn operation_id(&self) -> Uuid {
         self.operation_id
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn principal_did(&self) -> &str {
         &self.principal_did
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn endpoint_nsid(&self) -> &str {
         &self.endpoint_nsid
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn request_digest(&self) -> &[u8; 32] {
         &self.request_digest
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn accepted_request_sha256(&self) -> &[u8; 32] {
         &self.accepted_request_sha256
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn signature(&self) -> &[u8; 64] {
         &self.signature
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn claimed_at(&self) -> DateTime<Utc> {
         self.claimed_at
     }
@@ -1005,8 +1017,8 @@ pub(crate) async fn prepare_federated_operation(
         return Err(PreludeError::ForeignTransaction);
     }
 
-    #[allow(clippy::type_complexity)]
-    let existing: Option<(Vec<u8>, Vec<u8>, Vec<u8>, String, String, String)> = sqlx::query_as(
+    type RowTuple1002 = (Vec<u8>, Vec<u8>, Vec<u8>, String, String, String);
+    let existing: Option<RowTuple1002> = sqlx::query_as(
         r#"
         SELECT request_digest, accepted_request_sha256, signature,
                principal_did, endpoint_nsid, mutation_kind
@@ -1235,8 +1247,18 @@ pub async fn deliver_message_replication(
         .map_err(|error| prelude_failure(error, "delivery lock acquisition failed"))?;
 
     // 1. Lock conversation and verify remote mailbox routing and exact term.
-    #[allow(clippy::type_complexity)]
-    let convo_row: Option<(bool, Option<String>, i64, i64, i64, i64, Vec<u8>, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+    type RowTuple1231 = (
+        bool,
+        Option<String>,
+        i64,
+        i64,
+        i64,
+        i64,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+    );
+    let convo_row: Option<RowTuple1231> = sqlx::query_as(
         r#"
         SELECT c.is_remote, c.sequencer_ds, c.sequencer_term, c.current_generation,
                c.current_state_version, s.epoch, s.group_id, s.group_context_hash, s.confirmation_tag

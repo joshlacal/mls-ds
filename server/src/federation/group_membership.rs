@@ -403,8 +403,8 @@ pub(crate) async fn stage_verified_remote_device(
                 "remote directory cannot rebind a locally enrolled device",
             ));
         }
-        #[allow(clippy::type_complexity)]
-        let key: Option<(String, Vec<u8>, i64, Option<DateTime<Utc>>)> = sqlx::query_as(
+        type RowTuple402 = (String, Vec<u8>, i64, Option<DateTime<Utc>>);
+        let key: Option<RowTuple402> = sqlx::query_as(
             "SELECT key_id,signing_public_key,enrollment_auth_generation,revoked_at \
              FROM chat.device_keys WHERE user_did=$1 AND device_id=$2 \
              ORDER BY enrollment_auth_generation DESC LIMIT 1 FOR UPDATE",
@@ -640,8 +640,14 @@ async fn export_package(
             .map_err(RelayFailure::denied)?;
         }
     }
-    #[allow(clippy::type_complexity)]
-    let candidate: Option<(Vec<u8>, Vec<u8>, DateTime<Utc>, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+    type RowTuple638 = (
+        Vec<u8>,
+        Vec<u8>,
+        DateTime<Utc>,
+        DateTime<Utc>,
+        DateTime<Utc>,
+    );
+    let candidate: Option<RowTuple638> = sqlx::query_as(
         "SELECT kp.key_package_ref,kp.wrapper_bytes,kp.created_at,kp.not_before,kp.not_after FROM chat.key_packages kp \
           LEFT JOIN chat.group_key_package_exports e USING(key_package_ref) \
          WHERE kp.owner_did=$1 AND kp.owner_device_id=$2 AND kp.owner_key_id=$3 \

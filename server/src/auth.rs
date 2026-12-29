@@ -286,8 +286,6 @@ fn system_time_to_unix_secs(time: std::time::SystemTime) -> i64 {
     }
 }
 
-pub(crate) type LocalDidResolverFn<'a> = &'a (dyn Fn(&str) -> Option<DidDocument> + Sync);
-
 fn build_service_auth_audiences(expected_auds: &[&str]) -> ServiceAuthAudience {
     let mut accepted = Vec::with_capacity(expected_auds.len() * 2);
     for &expected in expected_auds {
@@ -719,6 +717,7 @@ impl VerifiedServicePrincipal {
 /// Opaque exact bearer artifact produced only after `AuthMiddleware` accepts
 /// the token signature and standard claims. Debug output never exposes it.
 #[derive(Clone)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub struct VerifiedGatewayBearer {
     claims: AtProtoClaims,
@@ -736,14 +735,15 @@ impl std::fmt::Debug for VerifiedGatewayBearer {
     }
 }
 
+type RateLimiterCache =
+    Arc<moka::sync::Cache<String, Arc<RateLimiter<NotKeyed, InMemoryState, DefaultClock>>>>;
+
 /// Authentication middleware state
 #[derive(Clone)]
 pub struct AuthMiddleware {
     did_cache: Cache<String, CachedDidDoc>,
     did_cache_ttl: Duration,
-    #[allow(clippy::type_complexity)]
-    rate_limiters:
-        Arc<moka::sync::Cache<String, Arc<RateLimiter<NotKeyed, InMemoryState, DefaultClock>>>>,
+    rate_limiters: RateLimiterCache,
     http_client: reqwest::Client,
     did_resolution_timeout: Duration,
     rate_limit_quota: Quota,
@@ -964,7 +964,7 @@ impl AuthMiddleware {
         &self,
         token: &str,
         expected_auds: Option<&[&str]>,
-        key_resolver: Option<LocalDidResolverFn<'_>>,
+        key_resolver: Option<LocalDidKeyResolver<'_>>,
     ) -> Result<AtProtoClaims, AuthError> {
         let (audience, aud_label) = if let Some(expected_list) = expected_auds {
             (
@@ -1005,7 +1005,7 @@ impl AuthMiddleware {
         replay_store: Option<Arc<dyn ServiceAuthReplayStore>>,
         expected_aud_label: Option<&str>,
         max_lifetime_secs: i64,
-        local_key_resolver: Option<LocalDidResolverFn<'_>>,
+        local_key_resolver: Option<LocalDidKeyResolver<'_>>,
     ) -> Result<AtProtoClaims, AuthError> {
         let override_doc = local_key_resolver.and_then(|resolve| {
             let issuer_did = peek_jwt_issuer_did(token)?;
@@ -2411,6 +2411,9 @@ pub(crate) async fn verify_mls_service_principal(
     .await
 }
 
+/// Optional local DID document resolver hook for self-authority keys and test overrides.
+pub(crate) type LocalDidKeyResolver<'a> = &'a (dyn Fn(&str) -> Option<DidDocument> + Sync + 'a);
+
 /// Verify a service-auth JWT against an explicit allowlist of expected audiences
 /// (such as a `SpaceHostRuntime::authority_did` `#atproto_pds` / `#atproto_mls` /
 /// `#atproto_space_host` service reference) with an optional local DID document
@@ -2421,7 +2424,7 @@ pub(crate) async fn verify_service_principal_with_audiences(
     pool: &crate::storage::DbPool,
     endpoint_nsid: &str,
     expected_service_refs: &[&str],
-    key_resolver: Option<LocalDidResolverFn<'_>>,
+    key_resolver: Option<LocalDidKeyResolver<'_>>,
 ) -> Result<VerifiedServicePrincipal, AuthError> {
     verify_mls_service_principal_inner(
         headers,
@@ -2514,7 +2517,7 @@ async fn verify_mls_service_principal_inner(
     endpoint_nsid: &str,
     consume_nonce: bool,
     expected_service_refs: &[&str],
-    key_resolver: Option<LocalDidResolverFn<'_>>,
+    key_resolver: Option<LocalDidKeyResolver<'_>>,
 ) -> Result<VerifiedServicePrincipal, AuthError> {
     let authorization = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -2600,6 +2603,7 @@ async fn verify_mls_service_principal_inner(
     })
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 fn validate_mls_service_claims<'a>(
     claims: &'a AtProtoClaims,
@@ -4525,7 +4529,7 @@ mod tests {
 pub(crate) mod federation_fixture_tests {
     use super::*;
     use p256::ecdsa::SigningKey;
-    use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
+    use p256::pkcs8::DecodePrivateKey;
     use tokio::sync::Mutex;
 
     /// Serializes every lib test that mutates process environment variables.

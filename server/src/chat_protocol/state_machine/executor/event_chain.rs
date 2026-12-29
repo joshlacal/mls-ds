@@ -116,6 +116,7 @@ impl EventChainCursor {
         &self.initial_binding_digest
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     pub(crate) fn begin_event(
         &mut self,

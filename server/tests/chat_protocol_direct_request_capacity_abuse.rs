@@ -371,8 +371,8 @@ mod repository {
             }
 
             // Spammer publishes 10 requests.
-            for n in 0..10 {
-                let req = identity(&spammer, &targets[n]);
+            for (n, target) in targets.iter().enumerate().take(10) {
+                let req = identity(&spammer, target);
                 prepare(&mut tx, &req).await.unwrap();
                 let l = lock(&mut tx, &req).await.unwrap();
                 finish_terminal_charged(

@@ -144,6 +144,7 @@ pub(crate) fn signed_request_bytes(
     Ok(envelope.signed_request.get().as_bytes().to_vec())
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) fn actor_device_id_from_query(
     query: Option<&str>,

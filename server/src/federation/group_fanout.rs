@@ -296,8 +296,8 @@ async fn prepare_fanout(
         .map_err(|e| format!("group control fanout audience query failed: {e}"))?
     };
 
-    #[allow(clippy::type_complexity)]
-    let mut by_ds: BTreeMap<String, (BTreeSet<String>, Vec<(String, Uuid)>)> = BTreeMap::new();
+    type DsFanoutBucket = (BTreeSet<String>, Vec<(String, Uuid)>);
+    let mut by_ds: BTreeMap<String, DsFanoutBucket> = BTreeMap::new();
     for (user_did, device_id, raw_ds_did) in rows {
         let ds_norm = canonical_did(&raw_ds_did).to_string();
         if ds_norm.is_empty() || dids_equivalent(&ds_norm, &sequencer_did) {
@@ -599,6 +599,8 @@ pub async fn attach_close_authority(
 #[cfg(test)]
 impl PreparedGroupEntryFanout {
     /// One home's capture of `request`, as `prepare_group_entry_fanout` makes it.
+    // Retained for test-support / integration test harnesses.
+    #[allow(dead_code)]
     pub(crate) fn for_test(
         sequencer_did: &str,
         remote_home_did: &str,

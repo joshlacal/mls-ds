@@ -63,7 +63,7 @@ use crate::chat_protocol::state_machine::{ExecutorError, HydrationAuthority, Sta
 /// retry/logging policy can distinguish "the database said no" from "this exact
 /// row is not sweepable", and none is translated into an XRPC code here.
 #[derive(Debug, thiserror::Error)]
-#[cfg_attr(any(test, feature = "test-support"), allow(private_interfaces))]
+#[allow(private_interfaces)]
 pub enum ExpirySweepError {
     #[error("clean-chat expiry sweep database error: {0}")]
     Database(#[from] sqlx::Error),
@@ -348,8 +348,7 @@ pub async fn expire_due_published_requests(
                 continue;
             }
         };
-        #[allow(clippy::type_complexity)]
-        let row: Option<(
+        type RowTuple347 = (
             Uuid,
             String,
             Uuid,
@@ -359,7 +358,8 @@ pub async fn expire_due_published_requests(
             Vec<u8>,
             Vec<u8>,
             i64,
-        )> = sqlx::query_as(
+        );
+        let row: Option<RowTuple347> = sqlx::query_as(
             r#"
             SELECT p.conversation_id, a.actor_did, a.actor_device_id, a.actor_key_id,
                    a.actor_auth_generation, a.recipient_did, a.prepare_digest,

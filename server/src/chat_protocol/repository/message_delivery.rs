@@ -43,6 +43,7 @@ pub(crate) enum MessageDeliveryError {
     BlockedRelationship,
     RateLimited,
     BlobNotFound,
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     BlobBindingConflict,
     IdempotencyConflict,
@@ -76,6 +77,7 @@ struct Head {
     direct_did_low: Option<String>,
     direct_did_high: Option<String>,
     is_remote: bool,
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     sequencer_ds: Option<String>,
     sequencer_term: i64,
@@ -628,6 +630,7 @@ fn verified_mutation(
         .map_err(|_| MessageDeliveryError::InvalidApplicationMessage)
 }
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 pub(crate) async fn send<T: PublicTransport>(
     tx: &mut Transaction<'_, Postgres>,
@@ -867,10 +870,11 @@ pub(crate) async fn send_with_receipt_signer<T: PublicTransport>(
     Ok((response_bytes, Some(event_position)))
 }
 
-#[allow(clippy::type_complexity)]
-static TYPING_LAST: OnceLock<Mutex<HashMap<(Uuid, Uuid), (bool, DateTime<Utc>)>>> = OnceLock::new();
-#[allow(clippy::type_complexity)]
-static TYPING_RATE: OnceLock<Mutex<HashMap<(Uuid, String, Uuid), DateTime<Utc>>>> = OnceLock::new();
+type TypingLastMap = HashMap<(Uuid, Uuid), (bool, DateTime<Utc>)>;
+type TypingRateMap = HashMap<(Uuid, String, Uuid), DateTime<Utc>>;
+
+static TYPING_LAST: OnceLock<Mutex<TypingLastMap>> = OnceLock::new();
+static TYPING_RATE: OnceLock<Mutex<TypingRateMap>> = OnceLock::new();
 
 fn admit_typing(
     conversation_id: Uuid,

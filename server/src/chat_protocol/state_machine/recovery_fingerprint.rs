@@ -718,21 +718,20 @@ pub(in crate::chat_protocol::state_machine) fn welcome_response_reason_matches(
     kind: RequestEntryKind,
     rejection_reason: Option<&str>,
 ) -> bool {
-    #[allow(clippy::match_like_matches_macro)]
-    match (kind, rejection_reason) {
-        (RequestEntryKind::WelcomeAcknowledgement, None) => true,
-        (
-            RequestEntryKind::WelcomeRejection,
-            Some(
-                "noMatchingKeyPackage"
-                | "invalidWelcome"
-                | "unsupportedCipherSuite"
-                | "coordinateMismatch"
-                | "localStateConflict",
-            ),
-        ) => true,
-        _ => false,
-    }
+    matches!(
+        (kind, rejection_reason),
+        (RequestEntryKind::WelcomeAcknowledgement, None)
+            | (
+                RequestEntryKind::WelcomeRejection,
+                Some(
+                    "noMatchingKeyPackage"
+                        | "invalidWelcome"
+                        | "unsupportedCipherSuite"
+                        | "coordinateMismatch"
+                        | "localStateConflict",
+                ),
+            )
+    )
 }
 
 pub(in crate::chat_protocol::state_machine) fn welcome_endpoint_matches(

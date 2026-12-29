@@ -117,8 +117,7 @@ impl StrictCleanRemoteEvent {
         self.entry_id
     }
 
-    #[allow(private_interfaces)]
-    pub fn entry_kind(&self) -> CleanEntryKind {
+    pub(crate) fn entry_kind(&self) -> CleanEntryKind {
         self.entry_kind
     }
 
@@ -649,12 +648,11 @@ pub(crate) fn reconciliation_interval_secs() -> u64 {
         .unwrap_or(30)
 }
 
-#[allow(clippy::type_complexity)]
 pub async fn run_reconciliation_worker(
     pool: PgPool,
     resolver: Arc<DsResolver>,
     outbound: Arc<OutboundClient>,
-    auth_sign: Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>,
+    auth_sign: crate::federation::queue::OutboundAuthSignFn,
     self_did: String,
     shutdown: CancellationToken,
 ) {

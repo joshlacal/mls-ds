@@ -113,6 +113,7 @@ impl AllocatedProjectionRevisionGuard {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) enum LockedRecoveryPackageStatus {
     Available,
@@ -625,6 +626,7 @@ pub(crate) enum WelcomeLockError {
     #[error("clean-chat Welcome immutable or terminal graph is inconsistent")]
     ReadSetMismatch,
     #[error("clean-chat Welcome locked row is out of domain")]
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     OutOfDomain,
     #[error("clean-chat Welcome guard invariant was violated")]
@@ -1227,6 +1229,8 @@ impl LockedRevocationFanoutGuard {
     }
 
     #[cfg(test)]
+    // Retained for test-support / integration test harnesses.
+    #[allow(dead_code)]
     pub(crate) fn for_test(
         transaction_id: String,
         target_did: String,
@@ -2337,6 +2341,7 @@ fn revocation_fanout_manifest_digest(
 #[derive(Debug, Error)]
 pub(crate) enum RevocationScopeHydrationError {
     #[error("revocation target device is absent")]
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     TargetMissing,
     #[error("revocation scope contains an out-of-domain durable row")]
@@ -2727,6 +2732,8 @@ impl LockedConversationHeadGuard {
     }
 
     #[cfg(test)]
+    // Retained for test-support / integration test harnesses.
+    #[allow(dead_code)]
     pub(crate) fn for_test(
         transaction_id: String,
         conversation_id: Uuid,
@@ -2833,21 +2840,20 @@ pub(super) fn seal_locked_public_state_hydration(
     })
 }
 
+pub(crate) type LockedPublicStateHydrationParts = (
+    String,
+    Uuid,
+    PublicGroupSnapshotCoordinate,
+    Vec<u8>,
+    PublicGroupSnapshotBinding,
+    Vec<u8>,
+    [u8; 32],
+    DateTime<Utc>,
+    [u8; 32],
+);
+
 impl LockedPublicStateHydrationGuard {
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        String,
-        Uuid,
-        PublicGroupSnapshotCoordinate,
-        Vec<u8>,
-        PublicGroupSnapshotBinding,
-        Vec<u8>,
-        [u8; 32],
-        DateTime<Utc>,
-        [u8; 32],
-    ) {
+    pub(crate) fn into_parts(self) -> LockedPublicStateHydrationParts {
         (
             self.transaction_id,
             self.conversation_id,
@@ -3036,6 +3042,8 @@ impl LockedConversationStateGuard {
         self.locked_snapshot_digest.as_ref()
     }
 
+    // Retained for test-support / integration test harnesses.
+    #[allow(dead_code)]
     #[cfg(test)]
     pub(crate) fn for_test(
         state: ConversationState,
@@ -3254,6 +3262,8 @@ impl LockedRecoveryPackageGuard {
 
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
+    // Retained for test-support / integration test harnesses.
+    #[allow(dead_code)]
     pub(crate) fn for_test(
         transaction_id: String,
         conversation_id: Uuid,
@@ -3325,6 +3335,7 @@ fn uuid_is_canonical_v4(value: Uuid) -> bool {
 // digest is accepted.
 // ===========================================================================
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum RecoveryPackageHydrationError {
@@ -4240,6 +4251,7 @@ pub(crate) async fn hydrate_locked_conversation_head(
     .ok_or(ConversationHeadHydrationError::GuardInvariant)
 }
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 fn safe_protocol_u64(value: i64) -> Result<u64, ConversationHeadHydrationError> {
     u64::try_from(value)
@@ -4508,6 +4520,7 @@ pub(crate) async fn hydrate_locked_creation_head(
     .ok_or(CreationHeadHydrationError::GuardInvariant)
 }
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum InvitationQuotaHydrationError {
@@ -4921,6 +4934,7 @@ pub(crate) async fn hydrate_public_state_under_locked_head(
     .ok_or(PublicStateHydrationError::GuardInvariant)
 }
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 fn safe_public_state_u64(value: i64) -> Result<u64, PublicStateHydrationError> {
     u64::try_from(value)
@@ -8286,6 +8300,7 @@ fn canonical_millis(value: DateTime<Utc>) -> String {
 // no timestamp or coordinate candidate search is permitted.
 // ===========================================================================
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum WelcomeHydrationError {
@@ -9281,6 +9296,7 @@ fn canonical_welcome_coordinate_matches(
 // the re-minted evidence; no digest-only trust or placeholder evidence exists.
 // ===========================================================================
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum WorkTerminalHydrationError {
@@ -9298,6 +9314,7 @@ pub(crate) enum WorkTerminalHydrationError {
     Database(#[from] sqlx::Error),
 }
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 pub(crate) enum WorkTerminalRequestSource<'a> {
     Control {
@@ -9314,6 +9331,7 @@ pub(crate) enum WorkTerminalRequestSource<'a> {
     },
 }
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 pub(crate) enum WorkTerminalLocator<'a> {
     Transition {
@@ -10654,6 +10672,7 @@ pub(crate) fn require_terminal_timestamp(
 // timestamp search may substitute another close transition.
 // ===========================================================================
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum TerminalProofHydrationError {
@@ -10816,6 +10835,7 @@ pub(crate) fn canonicalize_terminal_proof_hydration_rows(
     Ok(rows)
 }
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 pub(crate) async fn load_terminal_proof_hydration_rows(
     transaction: &mut Transaction<'_, Postgres>,

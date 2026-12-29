@@ -28,9 +28,7 @@ pub mod labyrinth;
 #[path = "common/chat_protocol_harness.rs"]
 mod chat_protocol;
 
-mod repository {
-    pub(crate) use crate::chat_protocol::repository::*;
-}
+mod repository {}
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -41,7 +39,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
 };
-use ed25519_dalek::{Signer, SigningKey as Ed25519SigningKey};
+use ed25519_dalek::SigningKey as Ed25519SigningKey;
 use serde::{
     de::{MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer,
@@ -54,8 +52,8 @@ use chat_protocol::dpop::standard_service_auth_evidence;
 use chat_protocol::transcript::{
     build_verified_control_entry, decode_and_verify_control_entry,
     decode_and_verify_enrollment_body, decode_and_verify_signed_mutation,
-    decode_canonical_signed_mutation, decode_control_fingerprint, verify_signed_mutation,
-    CanonicalControlServerFields, ControlEntryKind, SignedMutationKind, VerifiedMutationProjection,
+    decode_canonical_signed_mutation, decode_control_fingerprint, CanonicalControlServerFields,
+    ControlEntryKind, SignedMutationKind, VerifiedMutationProjection,
 };
 use chat_protocol::validation::{
     basic_credential_identity, ed25519_key_id, enrollment_grant_expiry,

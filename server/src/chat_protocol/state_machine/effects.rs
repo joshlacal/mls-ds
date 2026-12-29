@@ -3,6 +3,8 @@ use super::*;
 
 impl PlannedTransition {
     #[cfg(test)]
+    // Retained for test-support / integration test harnesses.
+    #[allow(dead_code)]
     pub(crate) fn expected_prior(&self) -> Option<&PublicGroupSnapshotCoordinate> {
         self.expected_prior.as_ref()
     }

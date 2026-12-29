@@ -65,7 +65,11 @@ pub(crate) enum DeviceApprovalFacadeError {
 #[allow(dead_code)]
 pub(crate) enum DeviceApprovalTransactionOutcome {
     First {
+        // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+        #[allow(dead_code)]
         target_did: String,
+        // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+        #[allow(dead_code)]
         target_device_id: Uuid,
         status: i32,
         response_bytes: Vec<u8>,

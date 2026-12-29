@@ -1,43 +1,8 @@
+// Strict lint enforcement: do not add crate-level `#![allow(...)]`
+// suppressions here or blanket `[lints.rust]` / `[lints.clippy]` allows in
+// `server/Cargo.toml`. Fix violations directly or add the narrowest
+// item-level allow with an inline justification comment.
 #![forbid(unsafe_code)]
-#![cfg_attr(
-    test,
-    allow(
-        dead_code,
-        deprecated,
-        private_interfaces,
-        unused_imports,
-        unused_mut,
-        unused_variables,
-        clippy::bool_assert_comparison,
-        clippy::clone_on_copy,
-        clippy::cloned_ref_to_slice_refs,
-        clippy::doc_lazy_continuation,
-        clippy::drop_non_drop,
-        clippy::duplicate_mod,
-        clippy::duplicated_attributes,
-        clippy::empty_line_after_outer_attr,
-        clippy::err_expect,
-        clippy::explicit_auto_deref,
-        clippy::items_after_test_module,
-        clippy::large_enum_variant,
-        clippy::len_zero,
-        clippy::manual_async_fn,
-        clippy::manual_is_multiple_of,
-        clippy::missing_const_for_thread_local,
-        clippy::needless_borrow,
-        clippy::needless_borrows_for_generic_args,
-        clippy::needless_maybe_sized,
-        clippy::needless_return,
-        clippy::redundant_pattern_matching,
-        clippy::too_many_arguments,
-        clippy::type_complexity,
-        clippy::unnecessary_get_then_check,
-        clippy::unnecessary_literal_unwrap,
-        clippy::unnecessary_unwrap,
-        clippy::useless_conversion,
-        clippy::useless_vec,
-    )
-)]
 
 #[cfg(all(feature = "server-bin", feature = "chat-protocol-production-proof"))]
 compile_error!(
@@ -60,18 +25,15 @@ pub mod chat_protocol;
 pub mod config;
 pub mod crypto;
 pub mod db;
-pub mod device_utils;
 pub mod error;
 pub mod federation;
 pub mod handlers;
 pub mod health;
 pub mod identity;
-pub mod json_extract;
 #[cfg(feature = "compat-servers")]
 pub mod labyrinth;
 pub mod metrics;
 pub mod middleware;
-pub mod mls_group_info_verifier;
 pub mod moderation;
 pub mod push_gateway;
 pub mod realtime;

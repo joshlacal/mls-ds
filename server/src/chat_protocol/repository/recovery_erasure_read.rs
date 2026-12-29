@@ -254,8 +254,8 @@ impl Page {
             return Err(Failure::NotEntitled);
         }
         let seqs: Vec<_> = self.allowed.iter().map(|g| g.seq).collect();
-        #[allow(clippy::type_complexity)]
-        let rows:Vec<(i64,Uuid,Vec<u8>,Option<Vec<u8>>)>=sqlx::query_as(
+        type RowTuple257 = (i64, Uuid, Vec<u8>, Option<Vec<u8>>);
+        let rows:Vec<RowTuple257>=sqlx::query_as(
             "SELECT seq,entry_id,entry_bytes,pruned_entry_bytes FROM chat.direct_request_transport_entries \
              WHERE conversation_id=$1 AND seq=ANY($2) ORDER BY seq"
         ).bind(window.conversation).bind(&seqs).fetch_all(&mut **tx).await.map_err(|_|Failure::Storage)?;

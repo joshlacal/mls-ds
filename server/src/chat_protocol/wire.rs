@@ -158,12 +158,13 @@ enum WireLeafNodeSource {
 }
 
 #[derive(Clone, Copy, Debug, TlsSerialize, TlsDeserialize, TlsSize)]
-struct WireLifetime {
+pub(crate) struct WireLifetime {
     not_before: u64,
     not_after: u64,
 }
 
 #[derive(Clone, Debug, TlsSerialize, TlsDeserialize, TlsSize)]
+// Retained for MLS wire-format schema completeness.
 #[allow(dead_code)]
 struct WireExtension {
     extension_type: u16,
@@ -772,6 +773,7 @@ fn tls_deserialize_exact_no_panic<T: TlsDeserialize>(bytes: &[u8]) -> Result<T, 
         .map_err(|_| ())
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 fn validate_clean_lifetime(
     lifetime: WireLifetime,
@@ -780,7 +782,6 @@ fn validate_clean_lifetime(
     validate_clean_lifetime_with_max(lifetime, now_unix_seconds, MAX_KEY_PACKAGE_LIFETIME_SECONDS)
 }
 
-#[allow(private_interfaces)]
 pub(crate) fn validate_clean_lifetime_with_max(
     lifetime: WireLifetime,
     now_unix_seconds: u64,

@@ -1332,6 +1332,7 @@ struct PreparedResetAttempt {
     current_sequencer_term: i64,
 }
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 pub(crate) async fn prepare_reset_request_authority(
     transaction: &mut Transaction<'_, Postgres>,
@@ -1426,6 +1427,7 @@ pub(crate) async fn prepare_reset_request_authority_with_probe_for_test(
     finish_reset_request_authority(prepared)
 }
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 pub(crate) async fn prepare_reset_activation_authority(
     transaction: &mut Transaction<'_, Postgres>,
@@ -4130,6 +4132,7 @@ pub(crate) async fn discover_control_scope_for_proof(
 }
 
 #[cfg(test)]
+#[allow(unused_imports)]
 pub(super) use test_support::*;
 
 #[cfg(test)]

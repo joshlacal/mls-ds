@@ -71,6 +71,7 @@ pub(crate) enum SubmitTransitionFacadeError {
     InvalidCanonicalMaterial,
     CandidateScopeDrift,
     Prelude(PreludeError),
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     Primitive(AuthPrimitiveError),
     StateMachine(StateMachineError),
@@ -79,10 +80,12 @@ pub(crate) enum SubmitTransitionFacadeError {
     InvitationQuota(InvitationQuotaHydrationError),
     Relationship(RelationshipRepositoryError),
     ExecutionContext(ExecutionContextHydrationError),
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     Executor(ExecutorError),
     Database(sqlx::Error),
     Federation(crate::federation::FederationError),
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     Delivery(super::delivery::DeliveryRepositoryError),
 }
@@ -269,6 +272,7 @@ fn bind_bytes(digest: &mut Sha256, bytes: &[u8]) {
 pub(crate) struct SubmitTransitionTransactionOutcome {
     status: i32,
     response_bytes: Box<[u8]>,
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     event_position: Option<i64>,
 }
@@ -282,6 +286,7 @@ impl SubmitTransitionTransactionOutcome {
         &self.response_bytes
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     pub(crate) fn event_position(&self) -> Option<i64> {
         self.event_position
@@ -360,8 +365,8 @@ pub(crate) async fn preflight_remote_commit(
     }
 
     let conversation_id = Uuid::from_bytes(*parsed.prior.conversation_id());
-    #[allow(clippy::type_complexity)]
-    let convo_row: Option<(bool, Option<String>, i64, i64, i64, i64, bool)> = sqlx::query_as(
+    type RowTuple357 = (bool, Option<String>, i64, i64, i64, i64, bool);
+    let convo_row: Option<RowTuple357> = sqlx::query_as(
         "SELECT c.is_remote, c.sequencer_ds, c.sequencer_term, c.next_entry_seq, \
                 c.current_generation, c.current_state_version, \
                 EXISTS( \
@@ -1245,8 +1250,8 @@ fn canonical_new_pending_welcomes(
             .then_with(|| left.key_package_ref().cmp(right.key_package_ref()))
             .then_with(|| left.welcome_id().cmp(right.welcome_id()))
     });
-    #[allow(clippy::type_complexity)]
-    let mut prior_key: Option<(Vec<u8>, [u8; 16], [u8; 32], [u8; 16])> = None;
+    type RowTuple1237 = (Vec<u8>, [u8; 16], [u8; 32], [u8; 16]);
+    let mut prior_key: Option<RowTuple1237> = None;
     let mut result = Vec::with_capacity(welcomes.len());
     for welcome in welcomes {
         if welcome.coordinate() != successor

@@ -36,6 +36,7 @@ fn repo_record_url(pds_endpoint: &str, user_did: &str, collection: &str, rkey: &
     )
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 fn profile_record_url(pds_endpoint: &str, user_did: &str) -> String {
     repo_record_url(pds_endpoint, user_did, PROFILE_COLLECTION, PROFILE_RKEY)
@@ -539,6 +540,7 @@ fn clone_federation_error(err: &FederationError) -> FederationError {
 #[derive(Clone)]
 pub struct DsResolver {
     pool: PgPool,
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     http: reqwest::Client,
     self_did: String,
@@ -2673,6 +2675,7 @@ pub(crate) fn validate_endpoint_url_with_custom_policy(
     Ok(parsed)
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) fn validate_endpoint_url_with_policy(
     url_str: &str,
@@ -2840,6 +2843,7 @@ async fn resolve_system_destination_addrs(
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) async fn validate_resolved_host_is_public(
     parsed: &url::Url,
@@ -2879,7 +2883,6 @@ pub(crate) async fn send_hardened_resolution_request(
                 )),
             })?
         } else {
-            #[allow(clippy::type_complexity)]
             static RESOLUTION_PINNED_POOL: LazyLock<
                 moka::future::Cache<(String, Vec<SocketAddr>), reqwest::Client>,
             > = LazyLock::new(|| {
@@ -2984,12 +2987,13 @@ impl PinnedClientCache {
         self.build_count.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) async fn run_pending_tasks(&self) {
         self.cache.run_pending_tasks().await;
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)] // Used by test-support helper clear_pinned_client_pool_for_test.
     pub(crate) fn invalidate_all(&self) {
         self.cache.invalidate_all();
     }
@@ -3012,7 +3016,8 @@ pub(crate) fn pinned_client_pool_build_count(host: &str) -> u64 {
         .map_or(0, |count| *count)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[allow(dead_code)] // Retained test-support hook for isolating pinned client cache across tests.
 pub(crate) async fn clear_pinned_client_pool_for_test() {
     PINNED_CLIENT_POOL.invalidate_all();
     PINNED_CLIENT_POOL.run_pending_tasks().await;
@@ -3744,7 +3749,7 @@ mod tests {
                 get(move |Query(params): Query<HashMap<String, String>>| {
                     let p2_hits = pds_page2_hits_cb.clone();
                     async move {
-                        if params.get("cursor").is_none() {
+                        if !params.contains_key("cursor") {
                             (
                                 axum::http::StatusCode::OK,
                                 Json(serde_json::json!({

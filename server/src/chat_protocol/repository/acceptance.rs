@@ -50,18 +50,23 @@ pub(crate) enum AcceptanceFacadeError {
     MissingMutation,
     InvalidCanonicalMaterial,
     Prelude(PreludeError),
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     Primitive(AuthPrimitiveError),
     StateMachine(StateMachineError),
     Conversation(super::core::ConversationStateHydrationError),
     RecoveryPackage(super::core::RecoveryPackageHydrationError),
     Relationship(super::relationship::RelationshipRepositoryError),
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     ExecutionContext(ExecutionContextHydrationError),
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     Executor(ExecutorError),
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     Database(sqlx::Error),
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     Delivery(super::delivery::DeliveryRepositoryError),
 }
@@ -92,6 +97,7 @@ from_error!(super::delivery::DeliveryRepositoryError, Delivery);
 pub(crate) struct AcceptanceCanonicalResponse {
     bytes: Box<[u8]>,
     sha256: [u8; 32],
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     binding_digest: [u8; 32],
 }
@@ -123,6 +129,7 @@ impl AcceptanceCanonicalResponse {
     pub(crate) fn sha256(&self) -> &[u8; 32] {
         &self.sha256
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     fn validates(&self) -> bool {
         <[u8; 32]>::from(Sha256::digest(&self.bytes)) == self.sha256
@@ -133,6 +140,7 @@ impl AcceptanceCanonicalResponse {
 pub(crate) struct AcceptanceTransactionOutcome {
     status: i32,
     response_bytes: Box<[u8]>,
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     event_position: Option<i64>,
 }
@@ -143,6 +151,7 @@ impl AcceptanceTransactionOutcome {
     pub(crate) fn response_bytes(&self) -> &[u8] {
         &self.response_bytes
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     pub(crate) fn event_position(&self) -> Option<i64> {
         self.event_position
@@ -1070,8 +1079,8 @@ pub(crate) async fn accept_direct_request<T: PublicTransport>(
     {
         return Err(DirectAcceptanceError::NotPending);
     }
-    #[allow(clippy::type_complexity)]
-    let existing: Option<(String,Option<Vec<u8>>,Option<Vec<u8>>)> = sqlx::query_as("SELECT consent,acceptance_digest,acceptance_proof FROM chat.direct_request_lifecycle WHERE request_id=$1")
+    type RowTuple1056 = (String, Option<Vec<u8>>, Option<Vec<u8>>);
+    let existing: Option<RowTuple1056> = sqlx::query_as("SELECT consent,acceptance_digest,acceptance_proof FROM chat.direct_request_lifecycle WHERE request_id=$1")
         .bind(request_id).fetch_optional(&mut **tx).await?;
     if existing.is_some() {
         return Err(DirectAcceptanceError::NotPending);

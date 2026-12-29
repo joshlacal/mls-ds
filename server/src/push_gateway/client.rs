@@ -777,7 +777,7 @@ mod tests {
             push_key: "pk_test_1234567890abcdef".into(),
             payload: WakePayload {
                 wake_kind: WakePayloadWakeKind::ApplicationMessage,
-                conversation_id: Uuid::nil().to_string().into(),
+                conversation_id: Uuid::nil().to_string(),
                 generation: 1,
                 seq: 42,
                 epoch: 3,

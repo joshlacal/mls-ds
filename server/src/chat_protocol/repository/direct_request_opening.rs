@@ -231,8 +231,8 @@ pub(crate) async fn coordinator_opening_response(
     connection: &mut PgConnection,
     request_id: Uuid,
 ) -> Result<Option<(Value, bool)>, sqlx::Error> {
-    #[allow(clippy::type_complexity)]
-    let row: Option<(Option<Vec<u8>>, Option<Vec<u8>>)> = sqlx::query_as(
+    type RowTuple234 = (Option<Vec<u8>>, Option<Vec<u8>>);
+    let row: Option<RowTuple234> = sqlx::query_as(
         "SELECT e.accepted_payload_bytes, \
                 CASE WHEN e.accepted_payload_bytes IS NULL \
                      THEN (to_jsonb(e) ->> 'pruned_payload_bytes')::bytea END \

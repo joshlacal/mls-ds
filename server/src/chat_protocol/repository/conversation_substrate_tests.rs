@@ -4,8 +4,6 @@
 #![allow(dead_code)]
 
 use crate::common;
-use crate::common::executor_seed;
-use crate::common::frozen_public_state;
 mod chat_protocol {
     pub(super) use crate::chat_protocol::*;
 }
@@ -2855,6 +2853,7 @@ mod historical_control_path {
     ///   its `ciphertext` (`parse_metadata_snapshot`);
     /// - a metadata `authorProof`'s `authorKeyId` is rebound to
     ///   `ed25519_key_id(signaturePublicKey)` (the derivation the parser checks).
+    ///
     /// Everything else — coordinates, manifests, actor identity, server fields —
     /// is left verbatim.
     fn repair_body_digests(value: &mut Value) {
@@ -3740,8 +3739,8 @@ mod historical_control_loader {
     };
     use crate::chat_protocol::repository::delivery::{EntryEntitlementKind, EventKind};
     use crate::chat_protocol::repository::execution_context::{
-        hydrate_execution_context_unscoped_for_test, prepare_execution_context_for_test,
-        ExecutionContextArtifacts, ExecutionContextHydrationError,
+        hydrate_execution_context_unscoped_for_test, ExecutionContextArtifacts,
+        ExecutionContextHydrationError,
     };
     use crate::chat_protocol::snapshot::{
         PublicGroupSnapshotLeaf, PublicGroupSnapshotLifecycle, PublicGroupSnapshotTreeSummary,
@@ -4526,6 +4525,7 @@ mod historical_control_loader {
         .creation_transition_id
     }
 
+    // Retained for test-support / integration test harnesses.
     #[allow(dead_code)]
     async fn commit_legacy_terminal_fixture(pool: &PgPool) -> Uuid {
         use base64::{engine::general_purpose::STANDARD, Engine};
@@ -4744,7 +4744,7 @@ mod historical_control_loader {
             .bind(&snapshot)
             .bind(&snapshot_sha)
             .bind(&tree_bytes)
-            .bind(&tree_sha)
+            .bind(tree_sha)
             .bind(at)
             .execute(&mut *tx)
             .await
@@ -5218,6 +5218,7 @@ mod historical_control_loader {
         let verified_entry =
             decode_and_verify_control_entry(&entry.public_row_json, &entry.public_key)
                 .expect("creation entry remains production-verifiable");
+        #[allow(clippy::type_complexity)]
         let stored_authority: (
             Vec<u8>,
             Vec<u8>,
@@ -5599,7 +5600,7 @@ mod historical_control_loader {
         .bind(&snapshot)
         .bind(&snapshot_sha256)
         .bind(&tree_summary)
-        .bind(&tree_summary_sha)
+        .bind(tree_summary_sha)
         .bind(at)
         .execute(&mut *tx)
         .await
@@ -6622,7 +6623,7 @@ mod historical_control_loader {
         };
         use crate::chat_protocol::repository::execution_context::{
             apply_device_revocation_batch_sequential,
-            apply_device_revocation_batch_unscoped_for_test, hydrate_execution_context,
+            apply_device_revocation_batch_unscoped_for_test,
             hydrate_execution_context_unscoped_for_test, prepare_device_revocation_batch_execution,
             prepare_device_revocation_batch_execution_from_contexts_for_test,
             validate_g6_prelude_binding, ConversationExecutionArtifacts,
@@ -9868,6 +9869,7 @@ mod historical_control_loader {
             let device_id = Uuid::parse_str(bob["deviceId"].as_str().unwrap()).unwrap();
             let key_id = bob["keyId"].as_str().unwrap();
             let expected_public_key = corpus_hex::<32>(&bob["signaturePublicKeyHex"]);
+            #[allow(clippy::type_complexity)]
             let existing: Option<(
                 String,
                 i64,
@@ -10148,6 +10150,7 @@ mod historical_control_loader {
                 assert_eq!(snapshot, expected_snapshots[index]);
             }
 
+            #[allow(clippy::type_complexity)]
             let creation: (
                 Uuid,
                 Vec<u8>,
@@ -10229,6 +10232,7 @@ mod historical_control_loader {
             );
 
             let generic = states.generic.coordinate();
+            #[allow(clippy::type_complexity)]
             let leave_entry: (
                 Uuid,
                 Vec<u8>,
@@ -10263,6 +10267,7 @@ mod historical_control_loader {
             .fetch_one(pool)
             .await
             .expect("load genuine durable leave entry");
+            #[allow(clippy::type_complexity)]
             let leave_request: (
                 Uuid,
                 i64,
@@ -10468,6 +10473,7 @@ mod historical_control_loader {
                     .unwrap();
             let creation_received_at =
                 instant(manifest["creation"]["receivedAt"].as_str().unwrap());
+            #[allow(clippy::type_complexity)]
             let creation_provenance: (
                 DateTime<Utc>,
                 DateTime<Utc>,
@@ -12086,15 +12092,22 @@ mod historical_control_loader {
                     .collect::<Vec<_>>();
                 assert_eq!(actual_fanout, expected_fanout);
 
-                let actual_outbox: Vec<(Uuid, String, String, i64, DateTime<Utc>, DateTime<Utc>)> =
-                    sqlx::query_as(
-                        "SELECT outbox_id,work_kind,status,attempt_count,next_attempt_at,created_at \
+                #[allow(clippy::type_complexity)]
+                let actual_outbox: Vec<(
+                    Uuid,
+                    String,
+                    String,
+                    i64,
+                    DateTime<Utc>,
+                    DateTime<Utc>,
+                )> = sqlx::query_as(
+                    "SELECT outbox_id,work_kind,status,attempt_count,next_attempt_at,created_at \
                            FROM chat.outbox WHERE event_position=$1 ORDER BY work_kind",
-                    )
-                    .bind(position)
-                    .fetch_all(&mut **tx)
-                    .await
-                    .expect("project exact Creation outbox");
+                )
+                .bind(position)
+                .fetch_all(&mut **tx)
+                .await
+                .expect("project exact Creation outbox");
                 let mut expected_outbox = event
                     .outbox
                     .iter()
@@ -18514,6 +18527,7 @@ mod historical_control_loader {
                     expected_welcome_disposition_payload(fulfillment.welcome_id, terminal_status);
                 let canonical_request = decode_canonical_signed_mutation(raw_request)
                     .expect("rehydrate exact Welcome terminal request");
+                #[allow(clippy::type_complexity)]
                 let (
                     expected_signed_request,
                     expected_transcript,
@@ -21810,6 +21824,7 @@ mod historical_control_loader {
                     .status(),
                 WelcomeStatus::Superseded
             );
+            #[allow(clippy::type_complexity)]
             let durable: (
                 i64,
                 i64,
@@ -22066,8 +22081,6 @@ mod historical_control_loader {
                 None,
             )
         }
-
-        #[allow(clippy::too_many_arguments)]
 
         fn build_signed_recovery_request(
             entry: &RealCreationEntry,
@@ -22428,6 +22441,7 @@ mod historical_control_loader {
             .await
         }
 
+        #[allow(clippy::too_many_arguments)]
         async fn insert_recovery_pair_on_existing_graph(
             pool: &PgPool,
             entry: &RealCreationEntry,
@@ -23039,6 +23053,7 @@ mod historical_control_loader {
             .await
             .expect("insert pending invitee");
 
+            #[allow(clippy::type_complexity)]
             let spine: (
                 Vec<u8>,
                 Vec<u8>,
@@ -24630,6 +24645,7 @@ mod historical_control_loader {
             .await;
         }
 
+        #[allow(clippy::too_many_arguments)]
         async fn execute_genuine_role_change(
             pool: &PgPool,
             graph: &GenuinePolicyRoleGraph,
@@ -25052,8 +25068,6 @@ mod historical_control_loader {
                 metadata_ciphertext_byte,
             )
         }
-
-        #[allow(clippy::too_many_arguments)]
 
         fn resign_genuine_fulfillment_entry(
             entry: &RealCreationEntry,
@@ -28894,7 +28908,7 @@ mod historical_control_loader {
                 exact_coordinate.lifecycle(),
             );
             let mut wrong_successor = aggregate.clone();
-            wrong_successor.recovery_requests[0].bound_coordinate = stale_successor.clone();
+            wrong_successor.recovery_requests[0].bound_coordinate = stale_successor;
             wrong_successor.recovery_reservations[0].bound_coordinate = stale_successor;
             assert!(matches!(
                 crate::chat_protocol::state_machine::hydrate_conversation_state(
@@ -31605,6 +31619,7 @@ mod historical_control_loader {
                     (1, 0, "active".to_owned(), "resetSuccessor".to_owned()),
                 ]
             );
+            #[allow(clippy::type_complexity)]
             let reset_spines: Vec<(i64, i64, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, i64)> =
                 sqlx::query_as(
                     r#"SELECT generation,state_version,public_snapshot_bytes,snapshot_sha256,

@@ -373,31 +373,30 @@ async fn send(
             .map_err(|_| ChatFailure::storage(ENDPOINT))?;
             let request_sha256 = delivery::signed_request_sha256(signed_req)
                 .map_err(|_| ChatFailure::invariant(ENDPOINT))?;
-            #[allow(clippy::type_complexity)]
-            let candidates: Vec<(Vec<u8>, Option<uuid::Uuid>, Option<Vec<u8>>)> =
-                if has_replay_evidence {
-                    sqlx::query_as(
-                        "SELECT entry_bytes, application_message_id, application_request_sha256 \
+            type RowTuple366 = (Vec<u8>, Option<uuid::Uuid>, Option<Vec<u8>>);
+            let candidates: Vec<RowTuple366> = if has_replay_evidence {
+                sqlx::query_as(
+                    "SELECT entry_bytes, application_message_id, application_request_sha256 \
                            FROM chat.direct_request_transport_entries \
                           WHERE conversation_id = $1 \
                             AND (application_message_id = $2 OR evidence_pending) \
                           ORDER BY seq DESC",
-                    )
-                    .bind(convo_id)
-                    .bind(message_id)
-                    .fetch_all(pool)
-                    .await
-                } else {
-                    sqlx::query_as(
-                        "SELECT entry_bytes, NULL::uuid, NULL::bytea \
+                )
+                .bind(convo_id)
+                .bind(message_id)
+                .fetch_all(pool)
+                .await
+            } else {
+                sqlx::query_as(
+                    "SELECT entry_bytes, NULL::uuid, NULL::bytea \
                            FROM chat.direct_request_transport_entries \
                           WHERE conversation_id = $1 ORDER BY seq DESC",
-                    )
-                    .bind(convo_id)
-                    .fetch_all(pool)
-                    .await
-                }
-                .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+                )
+                .bind(convo_id)
+                .fetch_all(pool)
+                .await
+            }
+            .map_err(|_| ChatFailure::storage(ENDPOINT))?;
             for (entry_bytes, stored_message, stored_request) in candidates {
                 let (stored_message, stored_request) = match (stored_message, stored_request) {
                     (Some(message), Some(request)) => (message, request),

@@ -102,10 +102,13 @@ pub(crate) enum InviteLinkRepositoryError {
     ReceiptSignerUnavailable,
     InvalidCanonicalMaterial,
     Prelude(PreludeError),
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     Database(sqlx::Error),
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     Delivery(DeliveryRepositoryError),
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     Transition(TransitionRepositoryError),
 }
@@ -198,6 +201,7 @@ pub(crate) enum InviteLinkPushWake {
 
 /// Outcome of a signed invite-link or join-request procedure.
 #[derive(Debug)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) struct InviteLinkMutationOutcome {
     pub(crate) status: i32,
@@ -213,6 +217,7 @@ pub(crate) struct InviteLinkMutationOutcome {
 #[derive(Clone, Debug)]
 pub(crate) struct InlineKeyPackageInput {
     pub(crate) wrapper_bytes: Vec<u8>,
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     pub(crate) declared_sha256: [u8; 32],
     pub(crate) declared_ref: [u8; 32],
@@ -929,10 +934,9 @@ async fn supersede_prior_coordinate_work_preserving_join_add(
     // 1. Open leaf-recovery requests in this generation:
     //    - non-`joinAdd` at `prior_state_version`: expire if `applied_at >= expires_at`, else supersede.
     //    - `joinAdd`: NEVER superseded by same-generation `stateVersion` advance; ONLY expire if `applied_at >= expires_at`.
-    #[allow(clippy::type_complexity)]
-    let open_recoveries: Vec<(Uuid, String, Vec<u8>, DateTime<Utc>, DateTime<Utc>)> =
-        sqlx::query_as(
-            r#"
+    type RowTuple961 = (Uuid, String, Vec<u8>, DateTime<Utc>, DateTime<Utc>);
+    let open_recoveries: Vec<RowTuple961> = sqlx::query_as(
+        r#"
             SELECT r.recovery_request_id,
                    r.recovery_kind,
                    kr.key_package_ref,
@@ -953,13 +957,13 @@ async fn supersede_prior_coordinate_work_preserving_join_add(
              ORDER BY r.recovery_request_id
              FOR UPDATE OF r, kr, kp
             "#,
-        )
-        .bind(conversation_id)
-        .bind(generation)
-        .bind(prior_state_version)
-        .bind(applied_at)
-        .fetch_all(&mut **transaction)
-        .await?;
+    )
+    .bind(conversation_id)
+    .bind(generation)
+    .bind(prior_state_version)
+    .bind(applied_at)
+    .fetch_all(&mut **transaction)
+    .await?;
 
     for (req_id, _kind, kp_ref, expires_at, not_after) in open_recoveries {
         if applied_at >= expires_at {
@@ -1184,8 +1188,8 @@ async fn cancel_pending_join_requests_for_link(
     resolved_by_did: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<Vec<JoinRequestEventNotification>, InviteLinkRepositoryError> {
-    #[allow(clippy::type_complexity)]
-    let pending: Vec<(Uuid, String, Option<String>, Vec<u8>, bool)> = sqlx::query_as(
+    type RowTuple1215 = (Uuid, String, Option<String>, Vec<u8>, bool);
+    let pending: Vec<RowTuple1215> = sqlx::query_as(
         r#"
         SELECT join_request_id, requester_did, requester_home_ds_did, key_package_ref, key_package_reserved
           FROM chat.chat_join_requests
@@ -1817,8 +1821,8 @@ async fn build_invite_link_replay_proof(
 
     // Load the durable completion record and verify its post-state witness matches
     // the exact endpoint mutation that succeeded.
-    #[allow(clippy::type_complexity)]
-    let row: Option<(i32, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+    type RowTuple1847 = (i32, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+    let row: Option<RowTuple1847> = sqlx::query_as(
         r#"
         SELECT response_status, response_bytes, response_sha256, request_digest, signature
           FROM chat.idempotency_records
@@ -3595,8 +3599,8 @@ async fn validate_and_lock_redeem_key_package(
         }
     }
 
-    #[allow(clippy::type_complexity)]
-    let kp: Option<(Vec<u8>, Vec<u8>, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+    type RowTuple3616 = (Vec<u8>, Vec<u8>, DateTime<Utc>, DateTime<Utc>);
+    let kp: Option<RowTuple3616> = sqlx::query_as(
         r#"
         SELECT wrapper_bytes, wrapper_sha256, not_before, not_after
           FROM chat.key_packages
@@ -4419,8 +4423,8 @@ async fn check_promotable_join_request_kp(
     if !device_active {
         return Ok(None);
     }
-    #[allow(clippy::type_complexity)]
-    let kp: Option<(Vec<u8>, Vec<u8>, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+    type RowTuple4429 = (Vec<u8>, Vec<u8>, DateTime<Utc>, DateTime<Utc>);
+    let kp: Option<RowTuple4429> = sqlx::query_as(
         r#"
         SELECT wrapper_bytes, wrapper_sha256, not_before, not_after
           FROM chat.key_packages
@@ -4770,7 +4774,7 @@ pub(crate) async fn query_list_own_join_requests(
             merged.push(row);
         }
     }
-    merged.sort_by_key(|row| std::cmp::Reverse(row.requested_at));
+    merged.sort_by_key(|a| std::cmp::Reverse(a.requested_at));
     merged.truncate(100);
 
     let requests: Vec<Value> = merged

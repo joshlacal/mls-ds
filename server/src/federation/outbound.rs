@@ -20,6 +20,7 @@ use super::resolver::ValidatedRemoteDestination;
 
 /// HTTP client for outbound DS-to-DS calls.
 pub struct OutboundClient {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
     #[allow(dead_code)]
     http: Client,
     connect_timeout: Duration,

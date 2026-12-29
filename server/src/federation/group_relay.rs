@@ -343,9 +343,9 @@ pub fn configured_group_relay_hmac_secret() -> Option<String> {
                 .clone()
                 .and_then(nonempty_group_relay_secret);
         }
-        return std::env::var("FEDERATION_GROUP_RELAY_HMAC_SECRET")
+        std::env::var("FEDERATION_GROUP_RELAY_HMAC_SECRET")
             .ok()
-            .and_then(nonempty_group_relay_secret);
+            .and_then(nonempty_group_relay_secret)
     }
     #[cfg(not(any(test, feature = "test-support")))]
     None
@@ -817,8 +817,8 @@ pub(crate) async fn replay_remote_lifecycle_operation(
     let now =
         chrono::DateTime::from_timestamp_millis(crate::sim_hooks::current_utc().timestamp_millis())
             .ok_or_else(|| GroupRelayError::Internal("invalid replay instant".to_owned()))?;
-    #[allow(clippy::type_complexity)]
-    let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>, i16)> = sqlx::query_as(
+    type RowTuple807 = (Vec<u8>, Vec<u8>, Vec<u8>, i16);
+    let row: Option<RowTuple807> = sqlx::query_as(
         "SELECT signed_request_sha256,response_sha256,response_bytes,response_status \
          FROM chat.remote_lifecycle_operation_replays \
          WHERE actor_did=$1 AND actor_device_id=$2 AND endpoint_nsid=$3 \
@@ -2629,8 +2629,8 @@ async fn should_prefetch_relayed_group_application_send(
     if existing_send {
         return Ok(false);
     }
-    type RelayPrefetchAuthRow = (bool, String, String, Option<String>, Vec<u8>, i64);
-    let auth_row: Option<RelayPrefetchAuthRow> = sqlx::query_as(
+    type RelayedSendAuthRow = (bool, String, String, Option<String>, Vec<u8>, i64);
+    let auth_row: Option<RelayedSendAuthRow> = sqlx::query_as(
         "SELECT c.is_remote, c.lifecycle, c.kind, p.ds_did, k.signing_public_key, d.auth_generation \
            FROM chat.conversations c \
            JOIN chat.participants p \
@@ -4047,24 +4047,23 @@ async fn verify_and_apply_remote_sequencer_migration(
     };
 
     // Inspect local conversation head (read-only precheck).
-    #[allow(clippy::type_complexity)]
-    let head_row: Option<(String, String, bool, Option<String>, i64, i64, bool)> =
-        match sqlx::query_as(
-            "SELECT c.kind, c.lifecycle, c.is_remote, c.sequencer_ds, c.sequencer_term, \
+    type RowTuple3833 = (String, String, bool, Option<String>, i64, i64, bool);
+    let head_row: Option<RowTuple3833> = match sqlx::query_as(
+        "SELECT c.kind, c.lifecycle, c.is_remote, c.sequencer_ds, c.sequencer_term, \
                     c.current_generation, \
                     EXISTS(SELECT 1 FROM federation_sync_state \
                             WHERE convo_id = $2 AND status = 'quarantined') \
                FROM chat.conversations c \
               WHERE c.conversation_id = $1",
-        )
-        .bind(req.conversation_id)
-        .bind(req.conversation_id.to_string())
-        .fetch_optional(&state.pool)
-        .await
-        {
-            Ok(row) => row,
-            Err(error) => return storage(error),
-        };
+    )
+    .bind(req.conversation_id)
+    .bind(req.conversation_id.to_string())
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(row) => row,
+        Err(error) => return storage(error),
+    };
 
     let Some((
         local_kind,

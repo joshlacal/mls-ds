@@ -151,6 +151,7 @@ impl CanonicalEntriesResponse {
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) async fn get_entries_for_admission(
     pool: &sqlx::PgPool,
@@ -274,15 +275,15 @@ async fn read_entries_in_transaction(
     if !is_local_convo || index_only {
         let actor_did = device.user_did().to_owned();
         let actor_device_uuid = device.device_id();
-        #[allow(clippy::type_complexity)]
-        let inbox_opt: Option<(
+        type RowTuple277 = (
             String,
             String,
             Option<Uuid>,
             String,
             Uuid,
             chrono::DateTime<Utc>,
-        )> = if has_transport_inbox && !index_only {
+        );
+        let inbox_opt: Option<RowTuple277> = if has_transport_inbox && !index_only {
             sqlx::query_as(
                 "SELECT status, sender_did, sender_device_id, recipient_did, recipient_device_id, import_until \
                  FROM chat.direct_request_transport_inbox \
@@ -873,6 +874,7 @@ pub async fn entry_json_for_test(
 
 /// A just-applied control entry exactly as delivery serves it, including its
 /// sequencer receipt. Used before commit to prepare remote-home fan-out.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
 #[allow(dead_code)]
 pub(crate) async fn entry_for_fanout(
     transaction: &mut Transaction<'_, Postgres>,
