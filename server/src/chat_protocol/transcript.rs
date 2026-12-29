@@ -847,11 +847,14 @@ fn enforce_contract_order(
     }
     if matches!(
         definition_name,
-        "transitionManifest" | "policyTransitionBody"
+        "transitionManifest" | "policyTransitionBody" | "batchMembershipFulfillmentManifest"
     ) {
         enforce_did_array(object, "participantChanges", "userDid")?;
     }
-    if definition_name == "transitionManifest" {
+    if matches!(
+        definition_name,
+        "transitionManifest" | "batchMembershipFulfillmentManifest"
+    ) {
         let values = value_array(map_value(object, "leafChanges")?)?;
         let mut prior: Option<(&[u8], &[u8; 16], u8)> = None;
         for value in values {
@@ -872,6 +875,45 @@ fn enforce_contract_order(
                 ));
             }
             prior = Some((did, device, operation_rank));
+        }
+    }
+    if definition_name == "batchMembershipFulfillmentManifest" {
+        for field in ["recoveryRequestIds", "leaveRequestIds"] {
+            if let Some(raw_ids) = object.get(field) {
+                let ids = value_array(raw_ids)?;
+                let mut seen = std::collections::BTreeSet::new();
+                for id in ids {
+                    let bytes = *value_uuid(id)?.as_bytes();
+                    if !seen.insert(bytes) {
+                        return Err(AuthPrimitiveError::invalid(
+                            "duplicate request id in batch manifest",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if definition_name == "batchWelcomeBundle" {
+        let deliveries = value_array(map_value(object, "deliveries")?)?;
+        let mut seen_devices = std::collections::BTreeSet::new();
+        let mut seen_requests = std::collections::BTreeSet::new();
+        let mut seen_refs = std::collections::BTreeSet::new();
+        for delivery in deliveries {
+            let item = value_map(delivery)?;
+            let did = value_did(map_value(item, "recipientDid")?)?
+                .as_str()
+                .as_bytes();
+            let device = *value_uuid(map_value(item, "recipientDeviceId")?)?.as_bytes();
+            let request_id = *value_uuid(map_value(item, "recoveryRequestId")?)?.as_bytes();
+            let kp_ref = value_bytes(map_value(item, "keyPackageRef")?)?;
+            if !seen_devices.insert((did, device))
+                || !seen_requests.insert(request_id)
+                || !seen_refs.insert(kp_ref)
+            {
+                return Err(AuthPrimitiveError::invalid(
+                    "duplicate delivery target, request, or keyPackageRef in batchWelcomeBundle",
+                ));
+            }
         }
     }
     if matches!(
@@ -1050,6 +1092,11 @@ signed_mutation_kinds!(
         LeafRecoveryFulfillment,
         "leafRecoveryFulfillmentBody",
         "CATBIRD-CHAT-LEAF-RECOVERY-FULFILL\0"
+    ),
+    (
+        BatchMembershipFulfillment,
+        "batchMembershipFulfillmentBody",
+        "CATBIRD-CHAT-BATCH-MEMBERSHIP-FULFILL\0"
     ),
     (
         ConversationClose,
@@ -1514,6 +1561,11 @@ fn generated_transition_body_name(type_id: &str) -> Result<&'static str, AuthPri
             "signedTransition",
             "signedLeafRecoveryFulfillment",
             "leafRecoveryFulfillmentBody",
+        ),
+        Some("signedBatchMembershipFulfillment") => (
+            "signedTransition",
+            "signedBatchMembershipFulfillment",
+            "batchMembershipFulfillmentBody",
         ),
         Some("signedMetadataTransition") => (
             "signedTransition",
@@ -2208,6 +2260,10 @@ projection_types!(
     (LeafRecoveryRequest, LeafRecoveryRequestProjection),
     (LeafRecoveryCancellation, LeafRecoveryCancellationProjection),
     (LeafRecoveryFulfillment, LeafRecoveryFulfillmentProjection),
+    (
+        BatchMembershipFulfillment,
+        BatchMembershipFulfillmentProjection
+    ),
     (ConversationClose, ConversationCloseProjection),
     (LeaveRequest, LeaveRequestProjection),
     (ZeroLeafLeave, ZeroLeafLeaveProjection),
@@ -2297,6 +2353,11 @@ fn projection_for(value: &VerifiedSignedMutation) -> VerifiedMutationProjection<
                 value,
             ))
         }
+        SignedMutationKind::BatchMembershipFulfillment => {
+            VerifiedMutationProjection::BatchMembershipFulfillment(
+                BatchMembershipFulfillmentProjection(value),
+            )
+        }
         SignedMutationKind::ConversationClose => {
             VerifiedMutationProjection::ConversationClose(ConversationCloseProjection(value))
         }
@@ -2369,6 +2430,7 @@ projection_body!(
     LeafRecoveryRequestProjection,
     LeafRecoveryCancellationProjection,
     LeafRecoveryFulfillmentProjection,
+    BatchMembershipFulfillmentProjection,
     ConversationCloseProjection,
     LeaveRequestProjection,
     ZeroLeafLeaveProjection,
@@ -2447,6 +2509,7 @@ transition_projection!(PolicyTransitionProjection, "transitionId");
 transition_projection!(ParticipantAcceptanceProjection, "transitionId");
 transition_projection!(MetadataTransitionProjection, "transitionId");
 transition_projection!(LeafRecoveryFulfillmentProjection, "transitionId");
+transition_projection!(BatchMembershipFulfillmentProjection, "transitionId");
 transition_projection!(ZeroLeafLeaveProjection, "transitionId");
 transition_projection!(LeaveCommitFulfillmentProjection, "transitionId");
 transition_projection!(InviteLinkCreateProjection, "transitionId");
@@ -2649,6 +2712,26 @@ impl<'a> LeafRecoveryFulfillmentProjection<'a> {
     }
     pub fn metadata_snapshot(&self) -> ClosedObjectRef<'a> {
         body_object(&self.0.canonical.body, "metadataSnapshot")
+    }
+}
+impl<'a> BatchMembershipFulfillmentProjection<'a> {
+    pub fn aad(&self) -> ClosedObjectRef<'a> {
+        body_object(&self.0.canonical.body, "aad")
+    }
+    pub fn manifest(&self) -> ClosedObjectRef<'a> {
+        body_object(&self.0.canonical.body, "manifest")
+    }
+    pub fn commit(&self) -> ClosedObjectRef<'a> {
+        body_object(&self.0.canonical.body, "commit")
+    }
+    pub fn metadata_snapshot(&self) -> ClosedObjectRef<'a> {
+        body_object(&self.0.canonical.body, "metadataSnapshot")
+    }
+    pub fn era_roll(&self) -> bool {
+        match self.0.canonical.body.get("eraRoll") {
+            Some(DagValue::Bool(value)) => *value,
+            _ => false,
+        }
     }
 }
 impl<'a> ConversationCloseProjection<'a> {
@@ -3304,6 +3387,12 @@ control_entry_kinds!(
         LeafRecoveryFulfillment,
         &[]
     ),
+    (
+        BatchMembershipFulfillment,
+        "batchMembershipFulfillmentEntry",
+        BatchMembershipFulfillment,
+        &[]
+    ),
     (LeaveRequest, "leaveRequestEntry", LeaveRequest, &[]),
     (ZeroLeafLeave, "zeroLeafLeaveEntry", ZeroLeafLeave, &[]),
     (
@@ -3380,6 +3469,7 @@ impl ControlEntryKind {
             | Self::Policy
             | Self::Metadata
             | Self::LeafRecoveryFulfillment
+            | Self::BatchMembershipFulfillment
             | Self::LeaveCommitFulfillment => "blue.catbird.chat.submitTransition",
         }
     }
@@ -3400,6 +3490,7 @@ pub(crate) enum CleanEntryKind {
     ResetRequest,
     ResetActivation,
     LeafRecoveryFulfillment,
+    BatchMembershipFulfillment,
     LeaveRequest,
     ZeroLeafLeave,
     LeaveCancellation,
@@ -3415,7 +3506,7 @@ pub(crate) enum CleanEntryKind {
 }
 
 impl CleanEntryKind {
-    pub(crate) const ALL: [Self; 21] = [
+    pub(crate) const ALL: [Self; 22] = [
         Self::Application,
         Self::Commit,
         Self::Policy,
@@ -3426,6 +3517,7 @@ impl CleanEntryKind {
         Self::ResetRequest,
         Self::ResetActivation,
         Self::LeafRecoveryFulfillment,
+        Self::BatchMembershipFulfillment,
         Self::LeaveRequest,
         Self::ZeroLeafLeave,
         Self::LeaveCancellation,
@@ -3451,6 +3543,9 @@ impl CleanEntryKind {
             Self::ResetRequest => ControlEntryKind::ResetRequest.type_id(),
             Self::ResetActivation => ControlEntryKind::ResetActivation.type_id(),
             Self::LeafRecoveryFulfillment => ControlEntryKind::LeafRecoveryFulfillment.type_id(),
+            Self::BatchMembershipFulfillment => {
+                ControlEntryKind::BatchMembershipFulfillment.type_id()
+            }
             Self::LeaveRequest => ControlEntryKind::LeaveRequest.type_id(),
             Self::ZeroLeafLeave => ControlEntryKind::ZeroLeafLeave.type_id(),
             Self::LeaveCancellation => ControlEntryKind::LeaveCancellation.type_id(),
@@ -3487,6 +3582,7 @@ impl CleanEntryKind {
             ControlEntryKind::ResetRequest => Self::ResetRequest,
             ControlEntryKind::ResetActivation => Self::ResetActivation,
             ControlEntryKind::LeafRecoveryFulfillment => Self::LeafRecoveryFulfillment,
+            ControlEntryKind::BatchMembershipFulfillment => Self::BatchMembershipFulfillment,
             ControlEntryKind::LeaveRequest => Self::LeaveRequest,
             ControlEntryKind::ZeroLeafLeave => Self::ZeroLeafLeave,
             ControlEntryKind::LeaveCancellation => Self::LeaveCancellation,
@@ -5236,7 +5332,7 @@ mod tests {
 
     #[test]
     fn clean_entry_kind_matches_all_twenty_one_definitions() {
-        assert_eq!(CleanEntryKind::ALL.len(), 21);
+        assert_eq!(CleanEntryKind::ALL.len(), 22);
         for kind in CleanEntryKind::ALL {
             let type_id = kind.type_id();
             assert!(type_id.starts_with("blue.catbird.chat.defs#"));

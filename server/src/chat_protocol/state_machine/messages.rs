@@ -83,7 +83,7 @@ impl HydrationAuthority {
                 .ok_or(StateMachineError::InvalidServerTime)?,
                 max_wire_bytes: MAX_GROUP_INFO_WIRE_BYTES,
                 max_ratchet_tree_bytes: MAX_GROUP_INFO_WIRE_BYTES,
-                max_members: MAX_PARTICIPANTS,
+                max_members: max_participants_for_kind(kind),
             },
         )?;
         let decision = plan_creation_inner(
@@ -219,15 +219,27 @@ impl HydrationAuthority {
             locked_convo.head().transaction_id(),
             PackageStatus::Consumed,
         )?;
-        let commit = process_commit(
-            locked_convo.state().public_state(),
-            &commit_bytes,
-            &aad,
-            next,
-            trusted_unix_millis_to_seconds(transition.received_at.unix_millis())
-                .ok_or(StateMachineError::InvalidServerTime)?,
-            MAX_PARTICIPANTS,
-        )?;
+        let now_unix_seconds = trusted_unix_millis_to_seconds(transition.received_at.unix_millis())
+            .ok_or(StateMachineError::InvalidServerTime)?;
+        let commit = if locked_convo.state().kind == ConversationKind::Channel {
+            process_channel_commit(
+                locked_convo.state().public_state(),
+                &commit_bytes,
+                &aad,
+                next,
+                now_unix_seconds,
+                max_leaves_for_kind(ConversationKind::Channel),
+            )?
+        } else {
+            process_commit(
+                locked_convo.state().public_state(),
+                &commit_bytes,
+                &aad,
+                next,
+                now_unix_seconds,
+                max_leaves_for_kind(locked_convo.state().kind),
+            )?
+        };
         let signed_welcome = match transition.body_binding.as_ref() {
             Some(TransitionBodyBinding::LeafRecoveryFulfillment { manifest, .. }) => manifest
                 .welcome
@@ -320,7 +332,7 @@ impl HydrationAuthority {
                 .ok_or(StateMachineError::InvalidServerTime)?,
                 max_wire_bytes: MAX_GROUP_INFO_WIRE_BYTES,
                 max_ratchet_tree_bytes: MAX_GROUP_INFO_WIRE_BYTES,
-                max_members: MAX_PARTICIPANTS,
+                max_members: max_participants_for_kind(prior.kind),
             },
         )?;
         let planned = plan_reset_activation_inner(
@@ -573,6 +585,18 @@ impl HydrationAuthority {
                     metadata: parse_metadata_snapshot(&value.metadata_snapshot())?,
                 },
             ),
+            VerifiedMutationProjection::BatchMembershipFulfillment(value) => (
+                *value.transition_id().as_bytes(),
+                TransitionBodyBinding::BatchMembershipFulfillment {
+                    prior: closed_coordinate(&value.prior())?,
+                    next: closed_coordinate(&value.next())?,
+                    aad_digest: commit_aad_sha256(&value.aad()),
+                    manifest: parse_batch_membership_fulfillment_manifest(&value.manifest())?,
+                    commit_sha256: checked_artifact_sha256(&value.commit())?,
+                    metadata: parse_metadata_snapshot(&value.metadata_snapshot())?,
+                    era_roll: value.era_roll(),
+                },
+            ),
             VerifiedMutationProjection::ConversationClose(value) => (
                 *value.transition_id().as_bytes(),
                 TransitionBodyBinding::ConversationClose {
@@ -812,7 +836,7 @@ impl HydrationAuthority {
                 .ok_or(StateMachineError::InvalidServerTime)?,
                 max_wire_bytes: MAX_GROUP_INFO_WIRE_BYTES,
                 max_ratchet_tree_bytes: MAX_GROUP_INFO_WIRE_BYTES,
-                max_members: MAX_PARTICIPANTS,
+                max_members: max_participants_for_kind(kind),
             },
         )?;
         let authority = transition.clone();
@@ -956,7 +980,7 @@ impl HydrationAuthority {
                 .ok_or(StateMachineError::InvalidServerTime)?,
                 max_wire_bytes: MAX_GROUP_INFO_WIRE_BYTES,
                 max_ratchet_tree_bytes: MAX_GROUP_INFO_WIRE_BYTES,
-                max_members: MAX_PARTICIPANTS,
+                max_members: max_participants_for_kind(kind),
             },
         )?;
         let authority = transition.clone();

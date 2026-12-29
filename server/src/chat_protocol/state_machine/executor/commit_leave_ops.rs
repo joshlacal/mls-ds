@@ -258,6 +258,31 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_generic_com
     )
     .await?;
 
+    if hydration.kind == ConversationKind::Channel {
+        if let (Some(tree_bytes), Some(public_state)) = (
+            effects.exported_ratchet_tree(),
+            hydration.public_state.as_ref(),
+        ) {
+            let tree_hash = public_state.binding().tree_summary().tree_hash();
+            let tree_expires_at = applied_at
+                + chrono::Duration::seconds(
+                    crate::chat_protocol::repository::ratchet_tree::CHANNEL_WELCOME_MAX_TTL_SECONDS,
+                );
+            crate::chat_protocol::repository::ratchet_tree::persist_epoch_ratchet_tree(
+                transaction,
+                conversation_id,
+                generation,
+                epoch,
+                tree_hash,
+                tree_bytes,
+                applied_at,
+                tree_expires_at,
+            )
+            .await
+            .map_err(|e| ExecutorError::Delivery(DeliveryRepositoryError::Database(e)))?;
+        }
+    }
+
     // 4. Entry (commitEntry).
     let append = build_append_entry(
         ctx,
@@ -689,6 +714,31 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_leave_fulfi
         },
     )
     .await?;
+
+    if hydration.kind == ConversationKind::Channel {
+        if let (Some(tree_bytes), Some(public_state)) = (
+            effects.exported_ratchet_tree(),
+            hydration.public_state.as_ref(),
+        ) {
+            let tree_hash = public_state.binding().tree_summary().tree_hash();
+            let tree_expires_at = applied_at
+                + chrono::Duration::seconds(
+                    crate::chat_protocol::repository::ratchet_tree::CHANNEL_WELCOME_MAX_TTL_SECONDS,
+                );
+            crate::chat_protocol::repository::ratchet_tree::persist_epoch_ratchet_tree(
+                transaction,
+                conversation_id,
+                generation,
+                epoch,
+                tree_hash,
+                tree_bytes,
+                applied_at,
+                tree_expires_at,
+            )
+            .await
+            .map_err(|e| ExecutorError::Delivery(DeliveryRepositoryError::Database(e)))?;
+        }
+    }
 
     // 4. Entry (leaveCommitFulfillmentEntry).
     let append = build_append_entry(

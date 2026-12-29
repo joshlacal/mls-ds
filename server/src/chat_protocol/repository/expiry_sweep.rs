@@ -1460,3 +1460,29 @@ pub async fn prune_terminal_request_artifacts(
     }
     Ok(count)
 }
+
+/// Delete expired out-of-band channel epoch ratchet trees (`chat.epoch_ratchet_trees`)
+/// past their retention window (`<= 24h` Welcome TTL).
+pub async fn prune_expired_epoch_ratchet_trees(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    limit: i64,
+) -> Result<usize, ExpirySweepError> {
+    let result = sqlx::query(
+        r#"
+        DELETE FROM chat.epoch_ratchet_trees
+         WHERE (conversation_id, generation, epoch, tree_hash) IN (
+             SELECT conversation_id, generation, epoch, tree_hash
+               FROM chat.epoch_ratchet_trees
+              WHERE expires_at <= $1
+              ORDER BY expires_at, conversation_id, generation, epoch
+              LIMIT $2
+         )
+        "#,
+    )
+    .bind(now)
+    .bind(limit.clamp(1, 512))
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() as usize)
+}

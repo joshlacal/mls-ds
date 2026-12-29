@@ -2,14 +2,62 @@
 use super::*;
 
 pub(in crate::chat_protocol::state_machine) const MAX_PARTICIPANTS: usize = 100;
+pub(in crate::chat_protocol::state_machine) const MAX_CHANNEL_PARTICIPANTS: usize = 2_000;
 pub(in crate::chat_protocol::state_machine) const MAX_LEAVES: usize = 100;
+pub(in crate::chat_protocol::state_machine) const MAX_CHANNEL_LEAVES: usize = 2_000;
 pub(in crate::chat_protocol::state_machine) const MAX_LEAVES_PER_PRINCIPAL: usize = 20;
+pub(crate) const DEFAULT_CHANNEL_MAX_LEAVES_PER_DID: usize = 8;
+pub(in crate::chat_protocol::state_machine) const CHANNEL_WELCOME_MAX_TTL_MILLIS: i64 =
+    24 * 60 * 60 * 1_000;
 pub(in crate::chat_protocol::state_machine) const RECOVERY_RESERVATION_TTL_MILLIS: i64 = 300_000;
 pub(in crate::chat_protocol::state_machine) const JOIN_ADD_RECOVERY_TTL_MILLIS: i64 =
     7 * 86_400_000;
 pub(in crate::chat_protocol::state_machine) const CONSENT_TTL_MILLIS: i64 = 86_400_000;
 pub(in crate::chat_protocol::state_machine) const COMMIT_AAD_DOMAIN: &[u8] =
     b"CATBIRD-CHAT-MLS-AAD-COMMIT\0";
+
+/// Configured per-DID active leaf budget for `channel` conversations (Spec §12 OQ-6).
+/// Defaults to 8 and may be overridden via `CHAT_CHANNEL_MAX_LEAVES_PER_DID` (1..=20).
+pub(crate) fn channel_max_leaves_per_did() -> usize {
+    std::env::var("CHAT_CHANNEL_MAX_LEAVES_PER_DID")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|value| (1..=MAX_LEAVES_PER_PRINCIPAL).contains(value))
+        .unwrap_or(DEFAULT_CHANNEL_MAX_LEAVES_PER_DID)
+}
+
+pub(crate) fn max_participants_for_kind(kind: ConversationKind) -> usize {
+    match kind {
+        ConversationKind::Channel => MAX_CHANNEL_PARTICIPANTS,
+        ConversationKind::Direct | ConversationKind::Group => MAX_PARTICIPANTS,
+    }
+}
+
+pub(crate) fn max_leaves_for_kind(kind: ConversationKind) -> usize {
+    match kind {
+        ConversationKind::Channel => MAX_CHANNEL_LEAVES,
+        ConversationKind::Direct | ConversationKind::Group => MAX_LEAVES,
+    }
+}
+
+pub(crate) fn max_leaves_per_principal_for_kind(kind: ConversationKind) -> usize {
+    match kind {
+        ConversationKind::Channel => channel_max_leaves_per_did(),
+        ConversationKind::Direct | ConversationKind::Group => MAX_LEAVES_PER_PRINCIPAL,
+    }
+}
+
+pub(in crate::chat_protocol::state_machine) fn expected_welcome_expires_at(
+    kind: ConversationKind,
+    transition_received_at: ServerTimestamp,
+    package_not_after: ServerTimestamp,
+) -> Result<ServerTimestamp, StateMachineError> {
+    if kind != ConversationKind::Channel {
+        return Ok(package_not_after);
+    }
+    let capped = transition_received_at.checked_add_millis(CHANNEL_WELCOME_MAX_TTL_MILLIS)?;
+    Ok(package_not_after.min(capped))
+}
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StateMachineError {
@@ -87,6 +135,12 @@ pub(crate) enum StateMachineError {
     InvalidMetadataAuthority,
     #[error("metadata version would overflow")]
     MetadataVersionOverflow,
+    #[error("batch membership fulfillment mixes joinAdd with add/replace recovery requests")]
+    BatchMixedRecoveryKinds,
+    #[error("conversation active leaf limit reached")]
+    ConversationLeafLimitReached,
+    #[error("participant active leaf limit reached")]
+    ParticipantLeafLimitReached,
 }
 
 pub(in crate::chat_protocol::state_machine) fn relationship_consumption_error(
@@ -522,6 +576,15 @@ pub(in crate::chat_protocol::state_machine) enum TransitionBodyBinding {
         key_package_ref: [u8; 32],
         recovery: Option<AcceptanceRecoveryBinding>,
     },
+    BatchMembershipFulfillment {
+        prior: PublicGroupSnapshotCoordinate,
+        next: PublicGroupSnapshotCoordinate,
+        aad_digest: [u8; 32],
+        manifest: BatchMembershipFulfillmentManifestBinding,
+        commit_sha256: [u8; 32],
+        metadata: MetadataSnapshotBinding,
+        era_roll: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -728,14 +791,14 @@ pub(in crate::chat_protocol::state_machine) struct TransitionManifestBinding {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::chat_protocol::state_machine) enum ManifestParticipantChange {
+pub(crate) enum ManifestParticipantChange {
     Add(PrincipalId),
     Remove(PrincipalId),
     ChangeRole(PrincipalId, ParticipantRole),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::chat_protocol::state_machine) enum ManifestLeafChange {
+pub(crate) enum ManifestLeafChange {
     Add {
         device: DeviceIdentity,
         recovery_request_id: [u8; 16],
@@ -752,6 +815,31 @@ pub(in crate::chat_protocol::state_machine) struct ManifestWelcomeBinding {
     pub(in crate::chat_protocol::state_machine) recipient: DeviceIdentity,
     pub(in crate::chat_protocol::state_machine) recovery_request_id: [u8; 16],
     pub(in crate::chat_protocol::state_machine) key_package_ref: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BatchWelcomeDeliveryBinding {
+    pub(crate) recipient: DeviceIdentity,
+    pub(crate) recovery_request_id: [u8; 16],
+    pub(crate) key_package_ref: [u8; 32],
+    pub(crate) encrypted_group_secrets_sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BatchWelcomeBundleBinding {
+    pub(crate) welcome_id: [u8; 16],
+    pub(crate) opaque_welcome: Vec<u8>,
+    pub(crate) shared_encrypted_group_info_sha256: [u8; 32],
+    pub(crate) deliveries: Vec<BatchWelcomeDeliveryBinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BatchMembershipFulfillmentManifestBinding {
+    pub(crate) participant_changes: Vec<ManifestParticipantChange>,
+    pub(crate) leaf_changes: Vec<ManifestLeafChange>,
+    pub(crate) recovery_request_ids: Vec<[u8; 16]>,
+    pub(crate) leave_request_ids: Vec<[u8; 16]>,
+    pub(crate) welcome_bundle: Option<BatchWelcomeBundleBinding>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

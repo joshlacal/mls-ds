@@ -239,8 +239,8 @@ fn protocol_http_status(code: ChatProtocolErrorCode) -> StatusCode {
     use ChatProtocolErrorCode::{
         AccountSessionExpired, AccountTakedown, CapacityUnavailable, DeviceBindingMismatch,
         DeviceNotRegistered, DevicePendingApproval, DeviceRevoked, DeviceUnattested,
-        FederationRelayUnavailable, InvalidSignature, NotAuthorized, RateLimited,
-        RelationshipPolicyUnavailable,
+        FederationRelayUnavailable, InvalidSignature, NotAuthorized, RatchetTreeExpired,
+        RatchetTreeNotFound, RateLimited, RelationshipPolicyUnavailable, SnapshotChanged,
     };
     match code {
         AccountTakedown | DevicePendingApproval | DeviceUnattested => StatusCode::FORBIDDEN,
@@ -250,6 +250,9 @@ fn protocol_http_status(code: ChatProtocolErrorCode) -> StatusCode {
         | NotAuthorized
         | DeviceRevoked
         | DeviceNotRegistered => StatusCode::UNAUTHORIZED,
+        RatchetTreeNotFound => StatusCode::NOT_FOUND,
+        RatchetTreeExpired => StatusCode::GONE,
+        SnapshotChanged => StatusCode::CONFLICT,
         RateLimited => StatusCode::TOO_MANY_REQUESTS,
         RelationshipPolicyUnavailable | CapacityUnavailable | FederationRelayUnavailable => {
             StatusCode::SERVICE_UNAVAILABLE

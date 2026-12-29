@@ -524,6 +524,7 @@ fn every_signing_domain_now_has_a_server_vector() {
         "leafRecoveryRequestBody",
         "leafRecoveryCancellationBody",
         "leafRecoveryFulfillmentBody",
+        "batchMembershipFulfillmentBody",
         "conversationCloseBody",
         "leaveRequestBody",
         "zeroLeafLeaveBody",
@@ -552,9 +553,10 @@ fn every_signing_domain_now_has_a_server_vector() {
         .collect();
     let unpinned = unpinned_body_names();
     // Fifteen control domains before invite links, plus the four invite-link
-    // control domains. The two join-request kinds with no control entry are
-    // the remaining two of the six the invite-link fixture pins.
-    assert_eq!(control.len(), 19);
+    // control domains and Phase 2 `batchMembershipFulfillmentBody`. The two
+    // join-request kinds with no control entry are the remaining two of the six
+    // the invite-link fixture pins.
+    assert_eq!(control.len(), 20);
     assert_eq!(unpinned.len(), 11);
     let invite_link = invite_link_vectors::invite_link_fixture_body_names();
     assert_eq!(invite_link.len(), 6);
@@ -605,6 +607,11 @@ fn every_signing_domain_now_has_a_server_vector() {
         "no invite-link domain may be pinned by two fixtures"
     );
     fixture_kinds.extend(invite_link);
+    assert_eq!(
+        SignedMutationKind::BatchMembershipFulfillment.domain(),
+        b"CATBIRD-CHAT-BATCH-MEMBERSHIP-FULFILL\0"
+    );
+    fixture_kinds.insert("batchMembershipFulfillmentBody".to_owned());
     assert_eq!(
         fixture_kinds,
         expected.iter().map(|name| (*name).to_owned()).collect(),

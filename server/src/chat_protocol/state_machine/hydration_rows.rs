@@ -832,6 +832,7 @@ pub(in crate::chat_protocol::state_machine) fn signed_mutation_kind_code(
         SignedMutationKind::JoinRequestApprove => 31,
         SignedMutationKind::JoinRequestReject => 32,
         SignedMutationKind::JoinRequestWithdraw => 33,
+        SignedMutationKind::BatchMembershipFulfillment => 34,
     }
 }
 

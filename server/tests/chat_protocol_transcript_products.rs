@@ -61,7 +61,8 @@ fn control_endpoint(kind: ControlEntryKind) -> &'static str {
         | ControlEntryKind::Policy
         | ControlEntryKind::Metadata
         | ControlEntryKind::LeafRecoveryFulfillment
-        | ControlEntryKind::LeaveCommitFulfillment => "blue.catbird.chat.submitTransition",
+        | ControlEntryKind::LeaveCommitFulfillment
+        | ControlEntryKind::BatchMembershipFulfillment => "blue.catbird.chat.submitTransition",
         ControlEntryKind::InviteLinkCreated => "blue.catbird.chat.createInviteLink",
         ControlEntryKind::InviteLinkRevoked => "blue.catbird.chat.revokeInviteLink",
         ControlEntryKind::InviteLinkRedemption => "blue.catbird.chat.redeemInviteLink",
@@ -93,6 +94,7 @@ fn all_thirteen_verified_control_variants_mint_one_strict_durable_and_response_p
                     | ControlEntryKind::InviteLinkRevoked
                     | ControlEntryKind::InviteLinkRedemption
                     | ControlEntryKind::JoinRequestApproved
+                    | ControlEntryKind::BatchMembershipFulfillment
             )
         })
         .map(ControlEntryKind::type_id)

@@ -244,19 +244,21 @@ async fn require_locked_application_audience(
         }
         return Ok(());
     }
+    let max_leaves: i64 = 100;
     let audience: Vec<(String, Uuid)> = sqlx::query_as(
         "SELECT recipient_did,recipient_device_id FROM chat.application_intervals \
          WHERE conversation_id=$1 AND generation=$2 AND start_seq<=$3 \
            AND (terminal_seq IS NULL OR terminal_seq>=$3) \
-         ORDER BY convert_to(recipient_did,'UTF8'),uuid_send(recipient_device_id) LIMIT 101",
+         ORDER BY convert_to(recipient_did,'UTF8'),uuid_send(recipient_device_id) LIMIT $4",
     )
     .bind(coordinate.conversation_id)
     .bind(coordinate.generation)
     .bind(seq)
+    .bind(max_leaves + 1)
     .fetch_all(&mut **tx)
     .await?;
     if audience.is_empty()
-        || audience.len() > 100
+        || (audience.len() as i64) > max_leaves
         || audience.windows(2).any(|pair| pair[0] == pair[1])
     {
         return Err(MessageDeliveryError::InvalidCoordinates);

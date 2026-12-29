@@ -220,17 +220,20 @@ pub(super) async fn read_local_conversation_state_with_authority(
         None
     };
 
+    let leaf_count = state.leaf_count;
+    let member_count = state.member_count;
+    let roster_version = state.roster_version;
     conversation_state_response(
         catbird_server::blue_catbird::chat::get_conversation_state::Output {
             account_deletions,
             deletions_cursor,
-            leaf_count: None,
-            member_count: None,
+            leaf_count,
+            member_count,
             pending_join_request_count,
             pending_leave_requests,
             pending_leaf_recovery_requests: Some(pending_leaf_recovery_requests),
             pending_reset_requests,
-            roster_version: None,
+            roster_version,
             state,
         },
     )
@@ -443,7 +446,10 @@ fn conversation_state_response(
             bytes: canonical_conversation_state_response_page(
                 &output.account_deletions,
                 output.deletions_cursor,
+                output.leaf_count,
+                output.member_count,
                 output.pending_join_request_count,
+                output.roster_version,
                 &output.state,
                 output
                     .pending_leaf_recovery_requests
@@ -498,7 +504,10 @@ fn canonical_conversation_state_response(
     canonical_conversation_state_response_page(
         account_deletions,
         None,
+        state.leaf_count,
+        state.member_count,
         None,
+        state.roster_version,
         state,
         pending_leaf_recovery_requests,
         pending_leave_requests,
@@ -506,10 +515,14 @@ fn canonical_conversation_state_response(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn canonical_conversation_state_response_page(
     account_deletions: &[catbird_server::blue_catbird::chat::AccountDeletedEntry],
     deletions_cursor: Option<i64>,
+    leaf_count: Option<i64>,
+    member_count: Option<i64>,
     pending_join_request_count: Option<i64>,
+    roster_version: Option<i64>,
     state: &catbird_server::blue_catbird::chat::ConversationState,
     pending_leaf_recovery_requests: &[catbird_server::blue_catbird::chat::LeafRecoveryView],
     pending_leave_requests: &[catbird_server::blue_catbird::chat::LeaveRequestView],
@@ -518,7 +531,7 @@ fn canonical_conversation_state_response_page(
     let canonical_state =
         encode_canonical_petrel_chat_json_v1(state, "blue.catbird.chat.defs#conversationState")
             .map_err(|_| ConversationStateReadError::Invariant)?;
-    let mut bytes = Vec::with_capacity(canonical_state.bytes().len() + 64);
+    let mut bytes = Vec::with_capacity(canonical_state.bytes().len() + 128);
     bytes.extend_from_slice(br#"{"accountDeletions":["#);
     append_canonical_array(
         &mut bytes,
@@ -529,6 +542,14 @@ fn canonical_conversation_state_response_page(
     if let Some(cursor) = deletions_cursor {
         bytes.extend_from_slice(br#","deletionsCursor":"#);
         bytes.extend_from_slice(cursor.to_string().as_bytes());
+    }
+    if let Some(count) = leaf_count {
+        bytes.extend_from_slice(br#","leafCount":"#);
+        bytes.extend_from_slice(count.to_string().as_bytes());
+    }
+    if let Some(count) = member_count {
+        bytes.extend_from_slice(br#","memberCount":"#);
+        bytes.extend_from_slice(count.to_string().as_bytes());
     }
     if let Some(count) = pending_join_request_count {
         bytes.extend_from_slice(br#","pendingJoinRequestCount":"#);
@@ -552,7 +573,12 @@ fn canonical_conversation_state_response_page(
         pending_reset_requests,
         "blue.catbird.chat.defs#resetRequestView",
     )?;
-    bytes.extend_from_slice(br#"],"state":"#);
+    bytes.push(b']');
+    if let Some(version) = roster_version {
+        bytes.extend_from_slice(br#","rosterVersion":"#);
+        bytes.extend_from_slice(version.to_string().as_bytes());
+    }
+    bytes.extend_from_slice(br#","state":"#);
     bytes.extend_from_slice(canonical_state.bytes());
     bytes.push(b'}');
     Ok(bytes)

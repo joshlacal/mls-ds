@@ -81,6 +81,34 @@ pub(in crate::chat_protocol::state_machine) fn opening_matches_interval(
                     == 1
         }
         (
+            OpeningKind::Add,
+            Some(TransitionBodyBinding::BatchMembershipFulfillment {
+                prior,
+                next,
+                manifest,
+                ..
+            }),
+        ) => {
+            authority.kind == SignedMutationKind::BatchMembershipFulfillment
+                && conversation_kind == ConversationKind::Channel
+                && next == &interval.opening_context
+                && commit_coordinate_edge(prior, next)
+                && coordinate_is_in_lineage(next, root)
+                && manifest
+                    .leaf_changes
+                    .iter()
+                    .filter(|change| {
+                        matches!(change, ManifestLeafChange::Add {
+                            device,
+                            recovery_request_id,
+                            ..
+                        } if device == &interval.recipient
+                            && manifest.recovery_request_ids.contains(recovery_request_id))
+                    })
+                    .count()
+                    == 1
+        }
+        (
             OpeningKind::Reset,
             Some(TransitionBodyBinding::ResetActivation {
                 kind,
@@ -219,6 +247,67 @@ pub(in crate::chat_protocol::state_machine) fn end_matches_interval(
                     .filter(|change| {
                         matches!(change, ManifestLeafChange::Remove(device)
                         if device == &interval.recipient)
+                    })
+                    .count()
+                    == 1
+        }
+        (
+            CloseKind::Replace,
+            SignedMutationKind::BatchMembershipFulfillment,
+            Some(TransitionBodyBinding::BatchMembershipFulfillment {
+                prior,
+                next,
+                manifest,
+                ..
+            }),
+        ) => {
+            conversation_kind == ConversationKind::Channel
+                && coordinate_after_opening(prior, &interval.opening_context)
+                && commit_coordinate_edge(prior, next)
+                && coordinate_is_in_lineage(next, root)
+                && manifest
+                    .leaf_changes
+                    .iter()
+                    .filter(|change| {
+                        matches!(change, ManifestLeafChange::Remove(device)
+                            if device == &interval.recipient)
+                    })
+                    .count()
+                    == 1
+                && manifest
+                    .leaf_changes
+                    .iter()
+                    .filter(|change| {
+                        matches!(change, ManifestLeafChange::Add {
+                            device,
+                            recovery_request_id,
+                            ..
+                        } if device == &interval.recipient
+                            && manifest.recovery_request_ids.contains(recovery_request_id))
+                    })
+                    .count()
+                    == 1
+        }
+        (
+            CloseKind::Remove,
+            SignedMutationKind::BatchMembershipFulfillment,
+            Some(TransitionBodyBinding::BatchMembershipFulfillment {
+                prior,
+                next,
+                manifest,
+                ..
+            }),
+        ) => {
+            conversation_kind == ConversationKind::Channel
+                && coordinate_after_opening(prior, &interval.opening_context)
+                && commit_coordinate_edge(prior, next)
+                && coordinate_is_in_lineage(next, root)
+                && manifest
+                    .leaf_changes
+                    .iter()
+                    .filter(|change| {
+                        matches!(change, ManifestLeafChange::Remove(device)
+                            if device == &interval.recipient)
                     })
                     .count()
                     == 1
@@ -394,30 +483,102 @@ pub(in crate::chat_protocol::state_machine) fn recovery_coordinate_matches_prior
     bound: &PublicGroupSnapshotCoordinate,
     prior: &PublicGroupSnapshotCoordinate,
 ) -> bool {
+    recovery_coordinate_matches_prior_for_kind(ConversationKind::Group, kind, bound, prior)
+}
+
+pub(in crate::chat_protocol::state_machine) fn recovery_coordinate_matches_prior_for_kind(
+    conversation_kind: ConversationKind,
+    kind: LeafRecoveryKind,
+    bound: &PublicGroupSnapshotCoordinate,
+    prior: &PublicGroupSnapshotCoordinate,
+) -> bool {
     match kind {
-        LeafRecoveryKind::Add | LeafRecoveryKind::Replace => bound == prior,
-        LeafRecoveryKind::JoinAdd => {
-            bound.conversation_id() == prior.conversation_id()
-                && bound.generation() == prior.generation()
-                && bound.group_id() == prior.group_id()
-                && bound.state_version() <= prior.state_version()
+        LeafRecoveryKind::JoinAdd => same_generation_at_or_before(bound, prior),
+        LeafRecoveryKind::Add | LeafRecoveryKind::Replace => {
+            if conversation_kind == ConversationKind::Channel {
+                same_generation_at_or_before(bound, prior)
+            } else {
+                bound == prior
+            }
         }
     }
 }
 
+pub(in crate::chat_protocol::state_machine) fn leave_coordinate_matches_prior_for_kind(
+    conversation_kind: ConversationKind,
+    bound: &PublicGroupSnapshotCoordinate,
+    prior: &PublicGroupSnapshotCoordinate,
+) -> bool {
+    if conversation_kind == ConversationKind::Channel {
+        same_generation_at_or_before(bound, prior)
+    } else {
+        bound == prior
+    }
+}
+
+pub(in crate::chat_protocol::state_machine) fn welcome_coordinate_matches_prior_for_kind(
+    conversation_kind: ConversationKind,
+    welcome_coordinate: &PublicGroupSnapshotCoordinate,
+    prior: &PublicGroupSnapshotCoordinate,
+) -> bool {
+    if conversation_kind == ConversationKind::Channel {
+        same_generation_at_or_before(welcome_coordinate, prior)
+    } else {
+        welcome_coordinate == prior
+    }
+}
+
+fn same_generation_at_or_before(
+    bound: &PublicGroupSnapshotCoordinate,
+    prior: &PublicGroupSnapshotCoordinate,
+) -> bool {
+    bound.conversation_id() == prior.conversation_id()
+        && bound.generation() == prior.generation()
+        && bound.group_id() == prior.group_id()
+        && bound.state_version() <= prior.state_version()
+}
+
 /// A terminal transition may retire only work bound to the exact coordinate
-/// consumed by its signed body (or, for generation-scoped `joinAdd`, any
-/// same-generation transition at `prior.state_version >= bound.state_version`).
+/// consumed by its signed body (or, for generation-scoped `joinAdd` and all
+/// `channel` recovery/leave/welcome work, any same-generation transition at
+/// `prior.state_version >= bound.state_version`).
 /// Sequence ordering alone is not authority: it would allow a valid later
 /// transition from another branch to be spliced onto the row during hydration.
 pub(in crate::chat_protocol::state_machine) fn transition_consumes_coordinate(
     evidence: &TransitionEvidence,
     bound: &PublicGroupSnapshotCoordinate,
 ) -> bool {
-    transition_consumes_recovery_coordinate(evidence, LeafRecoveryKind::Add, bound)
+    transition_consumes_recovery_coordinate_for_kind(
+        ConversationKind::Group,
+        evidence,
+        LeafRecoveryKind::Add,
+        bound,
+    )
+}
+
+pub(in crate::chat_protocol::state_machine) fn transition_consumes_coordinate_for_kind(
+    conversation_kind: ConversationKind,
+    evidence: &TransitionEvidence,
+    bound: &PublicGroupSnapshotCoordinate,
+) -> bool {
+    transition_consumes_recovery_coordinate_for_kind(
+        conversation_kind,
+        evidence,
+        LeafRecoveryKind::Add,
+        bound,
+    )
 }
 
 pub(in crate::chat_protocol::state_machine) fn transition_consumes_recovery_coordinate(
+    evidence: &TransitionEvidence,
+    kind: LeafRecoveryKind,
+    bound: &PublicGroupSnapshotCoordinate,
+) -> bool {
+    transition_consumes_recovery_coordinate_for_kind(ConversationKind::Group, evidence, kind, bound)
+}
+
+pub(in crate::chat_protocol::state_machine) fn transition_consumes_recovery_coordinate_for_kind(
+    conversation_kind: ConversationKind,
     evidence: &TransitionEvidence,
     kind: LeafRecoveryKind,
     bound: &PublicGroupSnapshotCoordinate,
@@ -444,26 +605,31 @@ pub(in crate::chat_protocol::state_machine) fn transition_consumes_recovery_coor
         | Some(TransitionBodyBinding::Metadata { prior, .. })
         | Some(TransitionBodyBinding::ResetActivation { prior, .. })
         | Some(TransitionBodyBinding::LeafRecoveryFulfillment { prior, .. })
+        | Some(TransitionBodyBinding::BatchMembershipFulfillment { prior, .. })
         | Some(TransitionBodyBinding::ConversationClose { prior, .. })
         | Some(TransitionBodyBinding::ZeroLeafLeave { prior, .. })
         | Some(TransitionBodyBinding::LeaveCommitFulfillment { prior, .. })
         | Some(TransitionBodyBinding::InviteLinkCreated { prior, .. })
         | Some(TransitionBodyBinding::InviteLinkRevoked { prior, .. })
         | Some(TransitionBodyBinding::JoinRequestApproved { prior, .. }) => {
-            recovery_coordinate_matches_prior(kind, bound, prior)
+            recovery_coordinate_matches_prior_for_kind(conversation_kind, kind, bound, prior)
         }
         Some(TransitionBodyBinding::InviteLinkRedemption { next, .. }) => {
             next.conversation_id() == bound.conversation_id()
                 && next.generation() == bound.generation()
                 && next.group_id() == bound.group_id()
                 && match kind {
-                    LeafRecoveryKind::Add | LeafRecoveryKind::Replace => {
-                        bound.state_version().checked_add(1) == Some(next.state_version())
-                            && next.epoch() == bound.epoch()
-                            && next.group_context_hash() == bound.group_context_hash()
-                            && next.confirmation_tag() == bound.confirmation_tag()
-                    }
                     LeafRecoveryKind::JoinAdd => next.state_version() > bound.state_version(),
+                    LeafRecoveryKind::Add | LeafRecoveryKind::Replace => {
+                        if conversation_kind == ConversationKind::Channel {
+                            next.state_version() > bound.state_version()
+                        } else {
+                            bound.state_version().checked_add(1) == Some(next.state_version())
+                                && next.epoch() == bound.epoch()
+                                && next.group_context_hash() == bound.group_context_hash()
+                                && next.confirmation_tag() == bound.confirmation_tag()
+                        }
+                    }
                 }
         }
         _ => false,
@@ -474,7 +640,16 @@ pub(in crate::chat_protocol::state_machine) fn recovery_fulfillment_matches_requ
     evidence: &TransitionEvidence,
     request: &RecoveryRequest,
 ) -> bool {
-    recovery_fulfillment_binding_matches(
+    recovery_fulfillment_matches_request_for_kind(ConversationKind::Group, evidence, request)
+}
+
+pub(in crate::chat_protocol::state_machine) fn recovery_fulfillment_matches_request_for_kind(
+    conversation_kind: ConversationKind,
+    evidence: &TransitionEvidence,
+    request: &RecoveryRequest,
+) -> bool {
+    recovery_fulfillment_binding_matches_for_kind(
+        conversation_kind,
         evidence,
         &request.request_id,
         &request.target,
@@ -498,8 +673,32 @@ pub(crate) fn recovery_fulfillment_terminal_matches(
     key_package_ref: &[u8; 32],
     terminal_at: ServerTimestamp,
 ) -> bool {
+    recovery_fulfillment_terminal_matches_for_kind(
+        ConversationKind::Group,
+        evidence,
+        request_id,
+        target,
+        kind,
+        bound_coordinate,
+        key_package_ref,
+        terminal_at,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recovery_fulfillment_terminal_matches_for_kind(
+    conversation_kind: ConversationKind,
+    evidence: &TransitionEvidence,
+    request_id: &[u8; 16],
+    target: &DeviceIdentity,
+    kind: LeafRecoveryKind,
+    bound_coordinate: &PublicGroupSnapshotCoordinate,
+    key_package_ref: &[u8; 32],
+    terminal_at: ServerTimestamp,
+) -> bool {
     evidence.received_at() == terminal_at
-        && recovery_fulfillment_binding_matches(
+        && recovery_fulfillment_binding_matches_for_kind(
+            conversation_kind,
             evidence,
             request_id,
             target,
@@ -553,8 +752,29 @@ pub(crate) fn recovery_supersession_terminal_matches_kind(
     bound_coordinate: &PublicGroupSnapshotCoordinate,
     terminal_at: ServerTimestamp,
 ) -> bool {
+    recovery_supersession_terminal_matches_for_kind(
+        ConversationKind::Group,
+        evidence,
+        kind,
+        bound_coordinate,
+        terminal_at,
+    )
+}
+
+pub(crate) fn recovery_supersession_terminal_matches_for_kind(
+    conversation_kind: ConversationKind,
+    evidence: &TransitionEvidence,
+    kind: LeafRecoveryKind,
+    bound_coordinate: &PublicGroupSnapshotCoordinate,
+    terminal_at: ServerTimestamp,
+) -> bool {
     evidence.received_at() == terminal_at
-        && transition_consumes_recovery_coordinate(evidence, kind, bound_coordinate)
+        && transition_consumes_recovery_coordinate_for_kind(
+            conversation_kind,
+            evidence,
+            kind,
+            bound_coordinate,
+        )
 }
 
 pub(in crate::chat_protocol::state_machine) fn recovery_fulfillment_binding_matches(
@@ -565,55 +785,147 @@ pub(in crate::chat_protocol::state_machine) fn recovery_fulfillment_binding_matc
     bound_coordinate: &PublicGroupSnapshotCoordinate,
     expected_key_package_ref: &[u8; 32],
 ) -> bool {
-    if !transition_consumes_recovery_coordinate(evidence, kind, bound_coordinate) {
+    recovery_fulfillment_binding_matches_for_kind(
+        ConversationKind::Group,
+        evidence,
+        request_id,
+        target,
+        kind,
+        bound_coordinate,
+        expected_key_package_ref,
+    )
+}
+
+pub(in crate::chat_protocol::state_machine) fn recovery_fulfillment_binding_matches_for_kind(
+    conversation_kind: ConversationKind,
+    evidence: &TransitionEvidence,
+    request_id: &[u8; 16],
+    target: &DeviceIdentity,
+    kind: LeafRecoveryKind,
+    bound_coordinate: &PublicGroupSnapshotCoordinate,
+    expected_key_package_ref: &[u8; 32],
+) -> bool {
+    if !transition_consumes_recovery_coordinate_for_kind(
+        conversation_kind,
+        evidence,
+        kind,
+        bound_coordinate,
+    ) {
         return false;
     }
     let Some(authority) = evidence.authority.as_ref() else {
         return true;
     };
-    if authority.kind != SignedMutationKind::LeafRecoveryFulfillment {
+    if !matches!(
+        authority.kind,
+        SignedMutationKind::LeafRecoveryFulfillment
+            | SignedMutationKind::BatchMembershipFulfillment
+    ) {
         return false;
     }
-    matches!(
-        evidence.body_binding.as_ref(),
+    match evidence.body_binding.as_ref() {
         Some(TransitionBodyBinding::LeafRecoveryFulfillment {
             recovery_request_id,
             prior,
             next,
             manifest,
             ..
-        }) if recovery_request_id == request_id
-            && recovery_coordinate_matches_prior(kind, bound_coordinate, prior)
-            && commit_coordinate_edge(prior, next)
-            && manifest.leaf_recovery_request_id.as_ref() == Some(request_id)
-            && manifest.participant_changes.is_empty()
-            && manifest.leaf_changes.iter().filter(|change| {
-                matches!(change, ManifestLeafChange::Add {
-                    device,
-                    recovery_request_id,
-                    key_package_ref,
-                } if device == target
-                    && recovery_request_id == request_id
-                    && key_package_ref == expected_key_package_ref)
-            }).count() == 1
-            && match kind {
-                LeafRecoveryKind::Add | LeafRecoveryKind::JoinAdd => {
-                    manifest.leaf_changes.iter().all(|change| {
-                        !matches!(change, ManifestLeafChange::Remove(device)
-                            if device == target)
+        }) => {
+            authority.kind == SignedMutationKind::LeafRecoveryFulfillment
+                && recovery_request_id == request_id
+                && recovery_coordinate_matches_prior_for_kind(
+                    conversation_kind,
+                    kind,
+                    bound_coordinate,
+                    prior,
+                )
+                && commit_coordinate_edge(prior, next)
+                && manifest.leaf_recovery_request_id.as_ref() == Some(request_id)
+                && manifest.participant_changes.is_empty()
+                && manifest
+                    .leaf_changes
+                    .iter()
+                    .filter(|change| {
+                        matches!(change, ManifestLeafChange::Add {
+                            device,
+                            recovery_request_id,
+                            key_package_ref,
+                        } if device == target
+                            && recovery_request_id == request_id
+                            && key_package_ref == expected_key_package_ref)
                     })
+                    .count()
+                    == 1
+                && match kind {
+                    LeafRecoveryKind::Add | LeafRecoveryKind::JoinAdd => manifest
+                        .leaf_changes
+                        .iter()
+                        .all(|change| !matches!(change, ManifestLeafChange::Remove(device) if device == target)),
+                    LeafRecoveryKind::Replace => manifest
+                        .leaf_changes
+                        .iter()
+                        .filter(|change| matches!(change, ManifestLeafChange::Remove(device) if device == target))
+                        .count()
+                        == 1,
                 }
-                LeafRecoveryKind::Replace => manifest.leaf_changes.iter().filter(|change| {
-                    matches!(change, ManifestLeafChange::Remove(device)
-                        if device == target)
-                }).count() == 1,
-            }
-            && manifest.welcome.as_ref().is_some_and(|welcome| {
-                welcome.recipient == *target
-                    && welcome.recovery_request_id == *request_id
-                    && welcome.key_package_ref == *expected_key_package_ref
-            })
-    )
+                && manifest.welcome.as_ref().is_some_and(|welcome| {
+                    welcome.recipient == *target
+                        && welcome.recovery_request_id == *request_id
+                        && welcome.key_package_ref == *expected_key_package_ref
+                })
+        }
+        Some(TransitionBodyBinding::BatchMembershipFulfillment {
+            prior,
+            next,
+            manifest,
+            ..
+        }) => {
+            authority.kind == SignedMutationKind::BatchMembershipFulfillment
+                && conversation_kind == ConversationKind::Channel
+                && manifest.recovery_request_ids.contains(request_id)
+                && recovery_coordinate_matches_prior_for_kind(
+                    conversation_kind,
+                    kind,
+                    bound_coordinate,
+                    prior,
+                )
+                && commit_coordinate_edge(prior, next)
+                && manifest
+                    .leaf_changes
+                    .iter()
+                    .filter(|change| {
+                        matches!(change, ManifestLeafChange::Add {
+                            device,
+                            recovery_request_id,
+                            key_package_ref,
+                        } if device == target
+                            && recovery_request_id == request_id
+                            && key_package_ref == expected_key_package_ref)
+                    })
+                    .count()
+                    == 1
+                && match kind {
+                    LeafRecoveryKind::Add | LeafRecoveryKind::JoinAdd => manifest
+                        .leaf_changes
+                        .iter()
+                        .all(|change| !matches!(change, ManifestLeafChange::Remove(device) if device == target)),
+                    LeafRecoveryKind::Replace => manifest
+                        .leaf_changes
+                        .iter()
+                        .filter(|change| matches!(change, ManifestLeafChange::Remove(device) if device == target))
+                        .count()
+                        == 1,
+                }
+                && manifest.welcome_bundle.as_ref().is_some_and(|bundle| {
+                    bundle.deliveries.iter().any(|delivery| {
+                        delivery.recipient == *target
+                            && delivery.recovery_request_id == *request_id
+                            && delivery.key_package_ref == *expected_key_package_ref
+                    })
+                })
+        }
+        _ => false,
+    }
 }
 
 pub(in crate::chat_protocol::state_machine) fn acceptance_origin_matches_recovery(
@@ -811,7 +1123,7 @@ pub(in crate::chat_protocol::state_machine) fn leave_fulfillment_matches_request
     evidence: &TransitionEvidence,
     request: &LeaveRequest,
 ) -> bool {
-    if !transition_consumes_coordinate(evidence, &request.bound_coordinate) {
+    if !transition_consumes_coordinate_for_kind(state.kind, evidence, &request.bound_coordinate) {
         return false;
     }
     let Some(proof) = request.fulfilled_participant.as_ref() else {
@@ -859,25 +1171,30 @@ pub(in crate::chat_protocol::state_machine) fn leave_fulfillment_matches_request
     {
         return false;
     }
-    if evidence
-        .authority
-        .as_ref()
-        .is_some_and(|authority| authority.kind != SignedMutationKind::LeaveCommitFulfillment)
-    {
+    if evidence.authority.as_ref().is_some_and(|authority| {
+        !matches!(
+            authority.kind,
+            SignedMutationKind::LeaveCommitFulfillment
+                | SignedMutationKind::BatchMembershipFulfillment
+        )
+    }) {
         return false;
     }
     match evidence.body_binding.as_ref() {
         None => evidence.authority.is_none(),
-        body => matches!(
-            body,
-            Some(TransitionBodyBinding::LeaveCommitFulfillment {
-                leave_request_id,
-                prior,
-                next,
-                manifest,
-                ..
-            }) if *leave_request_id == request.request_id
-                && prior == &request.bound_coordinate
+        Some(TransitionBodyBinding::LeaveCommitFulfillment {
+            leave_request_id,
+            prior,
+            next,
+            manifest,
+            ..
+        }) => {
+            *leave_request_id == request.request_id
+                && leave_coordinate_matches_prior_for_kind(
+                    state.kind,
+                    &request.bound_coordinate,
+                    prior,
+                )
                 && commit_coordinate_edge(prior, next)
                 && manifest.leaf_recovery_request_id.is_none()
                 && manifest.welcome.is_none()
@@ -886,20 +1203,56 @@ pub(in crate::chat_protocol::state_machine) fn leave_fulfillment_matches_request
                     ManifestParticipantChange::Remove(principal)
                         if principal == request.requester.principal())
                 && {
-                    let removed = manifest.leaf_changes.iter().filter_map(|change| {
-                        match change {
+                    let removed = manifest
+                        .leaf_changes
+                        .iter()
+                        .filter_map(|change| match change {
                             ManifestLeafChange::Remove(device)
                                 if device.principal() == request.requester.principal() =>
                             {
                                 Some(device.clone())
                             }
                             _ => None,
-                        }
-                    }).collect::<BTreeSet<_>>();
-                    manifest.leaf_changes.len() == removed.len()
-                        && removed == pre_terminal_devices
+                        })
+                        .collect::<BTreeSet<_>>();
+                    manifest.leaf_changes.len() == removed.len() && removed == pre_terminal_devices
                 }
-        ),
+        }
+        Some(TransitionBodyBinding::BatchMembershipFulfillment {
+            prior,
+            next,
+            manifest,
+            ..
+        }) => {
+            state.kind == ConversationKind::Channel
+                && manifest.leave_request_ids.contains(&request.request_id)
+                && leave_coordinate_matches_prior_for_kind(
+                    state.kind,
+                    &request.bound_coordinate,
+                    prior,
+                )
+                && commit_coordinate_edge(prior, next)
+                && manifest.participant_changes.iter().any(|change| {
+                    matches!(change, ManifestParticipantChange::Remove(principal)
+                        if principal == request.requester.principal())
+                })
+                && {
+                    let removed = manifest
+                        .leaf_changes
+                        .iter()
+                        .filter_map(|change| match change {
+                            ManifestLeafChange::Remove(device)
+                                if device.principal() == request.requester.principal() =>
+                            {
+                                Some(device.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect::<BTreeSet<_>>();
+                    removed == pre_terminal_devices
+                }
+        }
+        _ => false,
     }
 }
 

@@ -129,7 +129,8 @@ pub(in crate::chat_protocol::state_machine) fn validate_recovery_work(
             RecoveryRequestStatus::Open => {
                 request.terminal.is_none()
                     && reservation.status == ReservationStatus::Active
-                    && recovery_coordinate_matches_prior(
+                    && recovery_coordinate_matches_prior_for_kind(
+                        state.kind,
                         request.kind,
                         &request.bound_coordinate,
                         &state.coordinate,
@@ -154,7 +155,11 @@ pub(in crate::chat_protocol::state_machine) fn validate_recovery_work(
                             origin_seq,
                             request.received_at,
                             request.expires_at,
-                        ) && recovery_fulfillment_matches_request(evidence, request))
+                        ) && recovery_fulfillment_matches_request_for_kind(
+                            state.kind,
+                            evidence,
+                            request,
+                        ))
                     })
             }
             RecoveryRequestStatus::Cancelled => {
@@ -202,7 +207,8 @@ pub(in crate::chat_protocol::state_machine) fn validate_recovery_work(
                                     request.received_at,
                                     request.expires_at,
                                 )
-                                && transition_consumes_recovery_coordinate(
+                                && transition_consumes_recovery_coordinate_for_kind(
+                                    state.kind,
                                     evidence,
                                     request.kind,
                                     &request.bound_coordinate,
@@ -344,7 +350,11 @@ pub(in crate::chat_protocol::state_machine) fn validate_reset_work(
                     request.origin.control_seq,
                     request.received_at,
                     request.expires_at,
-                ) && transition_consumes_coordinate(evidence, &request.bound_coordinate))
+                ) && transition_consumes_coordinate_for_kind(
+                    state.kind,
+                    evidence,
+                    &request.bound_coordinate,
+                ))
             }),
             ResetRequestStatus::Expired => {
                 request.terminal == Some(WorkTerminalEvidence::Expiry(request.expires_at))
@@ -409,7 +419,11 @@ pub(in crate::chat_protocol::state_machine) fn validate_leave_work(
         let valid = match request.status {
             LeaveRequestStatus::Pending => {
                 request.terminal.is_none()
-                    && request.bound_coordinate == state.coordinate
+                    && leave_coordinate_matches_prior_for_kind(
+                        state.kind,
+                        &request.bound_coordinate,
+                        &state.coordinate,
+                    )
                     && state
                         .participant(request.requester.principal())
                         .is_some_and(ParticipantRecord::is_active)
@@ -428,7 +442,10 @@ pub(in crate::chat_protocol::state_machine) fn validate_leave_work(
                     request.expires_at,
                 ) && transition_has_one_of_kinds(
                     evidence,
-                    &[SignedMutationKind::LeaveCommitFulfillment],
+                    &[
+                        SignedMutationKind::LeaveCommitFulfillment,
+                        SignedMutationKind::BatchMembershipFulfillment,
+                    ],
                 ) && leave_fulfillment_matches_request(state, evidence, request))
             }),
             LeaveRequestStatus::Stale => request.terminal.as_ref().is_some_and(|terminal| {
@@ -438,7 +455,11 @@ pub(in crate::chat_protocol::state_machine) fn validate_leave_work(
                     request.origin.control_seq,
                     request.received_at,
                     request.expires_at,
-                ) && transition_consumes_coordinate(evidence, &request.bound_coordinate))
+                ) && transition_consumes_coordinate_for_kind(
+                    state.kind,
+                    evidence,
+                    &request.bound_coordinate,
+                ))
             }),
             LeaveRequestStatus::Cancelled => request.terminal.as_ref().is_some_and(|terminal| {
                 let WorkTerminalEvidence::Request(evidence) = terminal else {
@@ -500,13 +521,22 @@ pub(in crate::chat_protocol::state_machine) fn validate_welcome_work(
             Some(WorkTerminalEvidence::Transition(evidence))
                 if transition_has_one_of_kinds(
                     evidence,
-                    &[SignedMutationKind::LeafRecoveryFulfillment],
+                    &[
+                        SignedMutationKind::LeafRecoveryFulfillment,
+                        SignedMutationKind::BatchMembershipFulfillment,
+                    ],
                 ) =>
             {
                 evidence
             }
             _ => return Err(StateMachineError::InvariantViolation),
         };
+        let expected_welcome_expiry = expected_welcome_expires_at(
+            state.kind,
+            fulfillment.received_at,
+            reservation.package_not_after,
+        )
+        .map_err(|_| StateMachineError::InvariantViolation)?;
         if !is_uuid_v4(&welcome.welcome_id)
             || !fulfilled_requests.insert(welcome.recovery_request_id)
             || !coordinate_is_in_lineage(&welcome.coordinate, &state.coordinate)
@@ -516,35 +546,64 @@ pub(in crate::chat_protocol::state_machine) fn validate_welcome_work(
             || reservation.status != ReservationStatus::Consumed
             || welcome.recipient != request.target
             || welcome.key_package_ref != request.key_package_ref
-            || welcome.expires_at != reservation.package_not_after
+            || welcome.expires_at != expected_welcome_expiry
             || welcome.transition_seq != fulfillment.seq
             || (fulfillment.authority.is_some()
-                && !fulfillment.body_binding.as_ref().is_some_and(|binding| {
-                    matches!(
-                        binding,
+                && !fulfillment
+                    .body_binding
+                    .as_ref()
+                    .is_some_and(|binding| match binding {
                         TransitionBodyBinding::LeafRecoveryFulfillment {
                             recovery_request_id,
                             next,
                             manifest,
                             ..
-                        } if recovery_request_id == &welcome.recovery_request_id
-                            && next == &welcome.coordinate
-                            && manifest.welcome.as_ref().is_some_and(|signed| {
-                                signed.welcome_id == welcome.welcome_id
-                                    && signed.recipient == welcome.recipient
-                                    && signed.recovery_request_id == welcome.recovery_request_id
-                                    && signed.key_package_ref == welcome.key_package_ref
-                                    && signed.opaque_welcome == welcome.opaque_welcome
-                                    && signed.sha256 == welcome.sha256
-                            })
-                    )
-                }))
+                        } => {
+                            recovery_request_id == &welcome.recovery_request_id
+                                && next == &welcome.coordinate
+                                && manifest.welcome.as_ref().is_some_and(|signed| {
+                                    signed.welcome_id == welcome.welcome_id
+                                        && signed.recipient == welcome.recipient
+                                        && signed.recovery_request_id == welcome.recovery_request_id
+                                        && signed.key_package_ref == welcome.key_package_ref
+                                        && signed.opaque_welcome == welcome.opaque_welcome
+                                        && signed.sha256 == welcome.sha256
+                                })
+                        }
+                        TransitionBodyBinding::BatchMembershipFulfillment {
+                            next,
+                            manifest,
+                            ..
+                        } => {
+                            next == &welcome.coordinate
+                                && manifest.welcome_bundle.as_ref().is_some_and(|bundle| {
+                                    let expected_id = derive_batch_delivery_welcome_id(
+                                        &bundle.welcome_id,
+                                        &welcome.recovery_request_id,
+                                    );
+                                    expected_id == welcome.welcome_id
+                                        && bundle.deliveries.iter().any(|delivery| {
+                                            delivery.recipient == welcome.recipient
+                                                && delivery.recovery_request_id
+                                                    == welcome.recovery_request_id
+                                                && delivery.key_package_ref
+                                                    == welcome.key_package_ref
+                                        })
+                                })
+                        }
+                        _ => false,
+                    }))
         {
             return Err(StateMachineError::InvariantViolation);
         }
         let valid = match welcome.status {
             WelcomeStatus::Pending => {
-                welcome.terminal.is_none() && welcome.coordinate == state.coordinate
+                welcome.terminal.is_none()
+                    && welcome_coordinate_matches_prior_for_kind(
+                        state.kind,
+                        &welcome.coordinate,
+                        &state.coordinate,
+                    )
             }
             WelcomeStatus::Expired => {
                 welcome.terminal == Some(WorkTerminalEvidence::Expiry(welcome.expires_at))
@@ -558,7 +617,11 @@ pub(in crate::chat_protocol::state_machine) fn validate_welcome_work(
                             validate_transition_evidence(evidence)
                                 && evidence.seq > welcome.transition_seq
                                 && evidence.received_at < welcome.expires_at
-                                && transition_consumes_coordinate(evidence, &welcome.coordinate)
+                                && transition_consumes_coordinate_for_kind(
+                                    state.kind,
+                                    evidence,
+                                    &welcome.coordinate,
+                                )
                         }
                         WorkTerminalEvidence::DeviceRevocation(evidence) => {
                             validate_device_revocation_evidence(evidence)

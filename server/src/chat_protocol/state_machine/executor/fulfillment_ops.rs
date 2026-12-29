@@ -505,8 +505,39 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_leaf_recove
         .await?;
     }
 
-    // 10. Welcome bundle + delivery (expires_at == consumed package not_after).
+    // 10. Welcome bundle + delivery (expires_at == channel-capped or package not_after).
     let welcome_id = Uuid::from_bytes(*welcome.welcome_id());
+    let welcome_expires_at = server_instant(welcome.expires_at())?;
+    if hydration.kind == ConversationKind::Channel {
+        let configured_budget = crate::chat_protocol::state_machine::channel_max_leaves_per_did();
+        if configured_budget
+            != crate::chat_protocol::state_machine::DEFAULT_CHANNEL_MAX_LEAVES_PER_DID
+        {
+            sqlx::query("SELECT set_config('chat.channel_max_leaves_per_did', $1, true)")
+                .bind(configured_budget.to_string())
+                .execute(&mut **transaction)
+                .await
+                .map_err(|e| ExecutorError::Delivery(DeliveryRepositoryError::Database(e)))?;
+        }
+        if let (Some(tree_bytes), Some(public_state)) = (
+            effects.exported_ratchet_tree(),
+            hydration.public_state.as_ref(),
+        ) {
+            let tree_hash = public_state.binding().tree_summary().tree_hash();
+            crate::chat_protocol::repository::ratchet_tree::persist_epoch_ratchet_tree(
+                transaction,
+                conversation_id,
+                generation,
+                epoch,
+                tree_hash,
+                tree_bytes,
+                applied_at,
+                welcome_expires_at,
+            )
+            .await
+            .map_err(|e| ExecutorError::Delivery(DeliveryRepositoryError::Database(e)))?;
+        }
+    }
     delivery::insert_welcome_bundle(
         transaction,
         &NewWelcomeBundle {
@@ -534,7 +565,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_leaf_recove
             recipient_device_id: device_uuid(welcome.recipient()),
             recovery_request_id,
             key_package_ref: welcome.key_package_ref().to_vec(),
-            expires_at: server_instant(welcome.expires_at())?,
+            expires_at: welcome_expires_at,
         },
     )
     .await?;

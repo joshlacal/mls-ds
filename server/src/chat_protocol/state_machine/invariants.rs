@@ -70,6 +70,7 @@ pub(in crate::chat_protocol::state_machine) fn transition_metadata(
         | TransitionBodyBinding::Metadata { metadata, .. }
         | TransitionBodyBinding::ResetActivation { metadata, .. }
         | TransitionBodyBinding::LeafRecoveryFulfillment { metadata, .. }
+        | TransitionBodyBinding::BatchMembershipFulfillment { metadata, .. }
         | TransitionBodyBinding::LeaveCommitFulfillment { metadata, .. } => Some(metadata),
         _ => None,
     }
@@ -740,7 +741,10 @@ pub(in crate::chat_protocol::state_machine) fn validate_intervals(
             }
             OpeningKind::Add => transition_has_one_of_kinds(
                 &interval.opening,
-                &[SignedMutationKind::LeafRecoveryFulfillment],
+                &[
+                    SignedMutationKind::LeafRecoveryFulfillment,
+                    SignedMutationKind::BatchMembershipFulfillment,
+                ],
             ),
             OpeningKind::Reset => transition_has_one_of_kinds(
                 &interval.opening,
@@ -754,7 +758,10 @@ pub(in crate::chat_protocol::state_machine) fn validate_intervals(
             ),
             CloseKind::Replace => transition_has_one_of_kinds(
                 &end.evidence,
-                &[SignedMutationKind::LeafRecoveryFulfillment],
+                &[
+                    SignedMutationKind::LeafRecoveryFulfillment,
+                    SignedMutationKind::BatchMembershipFulfillment,
+                ],
             ),
             CloseKind::Reset => {
                 transition_has_one_of_kinds(&end.evidence, &[SignedMutationKind::ResetActivation])
@@ -767,6 +774,7 @@ pub(in crate::chat_protocol::state_machine) fn validate_intervals(
                 &[
                     SignedMutationKind::CommitTransition,
                     SignedMutationKind::LeaveCommitFulfillment,
+                    SignedMutationKind::BatchMembershipFulfillment,
                 ],
             ),
         });

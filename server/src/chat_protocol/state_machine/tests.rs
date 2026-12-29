@@ -716,7 +716,7 @@ fn canonical_tree_summary_codec_is_digest_first_closed_and_round_trips() {
     );
 
     let mut unknown_schema = encoded.bytes().to_vec();
-    unknown_schema[8..10].copy_from_slice(&2u16.to_be_bytes());
+    unknown_schema[8..10].copy_from_slice(&3u16.to_be_bytes());
     let unknown_digest: [u8; 32] = Sha256::digest(&unknown_schema).into();
     assert_eq!(
         decode_public_tree_summary(&unknown_schema, &unknown_digest),
@@ -739,7 +739,7 @@ fn canonical_tree_summary_codec_is_digest_first_closed_and_round_trips() {
         Err(PublicStateError::InvalidTreeSummary)
     );
 
-    let oversized = vec![0u8; 256 * 1024 + 1];
+    let oversized = vec![0u8; 2 * 1024 * 1024 + 1];
     let oversized_digest: [u8; 32] = Sha256::digest(&oversized).into();
     assert_eq!(
         decode_public_tree_summary(&oversized, &oversized_digest),

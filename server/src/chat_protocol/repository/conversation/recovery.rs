@@ -79,6 +79,7 @@ const PENDING_LEAF_RECOVERIES_SQL: &str = r#"
            AND request.generation = state.generation
            AND (
              request.recovery_kind = 'joinAdd'
+             OR conversation.kind = 'channel'
              OR (
                request.bound_state_version = state.state_version
                AND request.bound_group_id = state.group_id

@@ -342,6 +342,7 @@ fn is_relayed_control_kind(kind: crate::chat_protocol::transcript::SignedMutatio
             | SignedMutationKind::LeafRecoveryRequest
             | SignedMutationKind::LeafRecoveryCancellation
             | SignedMutationKind::LeafRecoveryFulfillment
+            | SignedMutationKind::BatchMembershipFulfillment
             | SignedMutationKind::ConversationClose
             | SignedMutationKind::LeaveRequest
             | SignedMutationKind::ZeroLeafLeave

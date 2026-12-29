@@ -224,6 +224,51 @@ async fn execute_admitted_inner(
         .map_err(|error| submit_failure(preflight_kind, error))?
     };
 
+    let _large_commit_permit = if !completed_preflight
+        && matches!(
+            admission.mutation_kind(),
+            SignedMutationKind::CommitTransition
+                | SignedMutationKind::LeafRecoveryFulfillment
+                | SignedMutationKind::BatchMembershipFulfillment
+                | SignedMutationKind::LeaveCommitFulfillment
+        ) {
+        if let Some(cid) = conversation_id {
+            let is_large_channel: bool = sqlx::query_scalar(
+                r#"
+                SELECT COALESCE(
+                    (SELECT c.kind = 'channel' AND gs.leaf_count > $2
+                       FROM chat.conversations c
+                       JOIN chat.generation_states gs
+                         ON gs.conversation_id = c.conversation_id
+                        AND gs.generation = c.current_generation
+                        AND gs.state_version = c.current_state_version
+                      WHERE c.conversation_id = $1),
+                    FALSE
+                )
+                "#,
+            )
+            .bind(cid)
+            .bind(super::runtime::LARGE_COMMIT_LEAF_THRESHOLD as i64)
+            .fetch_one(pool)
+            .await
+            .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+            if is_large_channel {
+                Some(
+                    runtime
+                        .acquire_large_commit_permit()
+                        .await
+                        .ok_or_else(|| ChatFailure::unavailable(ENDPOINT))?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut transaction = pool
         .begin()
         .await
@@ -263,6 +308,41 @@ async fn execute_admitted_inner(
                 prepare_post_commit_work(&mut transaction, runtime, &bytes).await?;
             (resp, None, fanout, local_push)
         }
+        SignedMutationKind::BatchMembershipFulfillment => {
+            let outcome = crate::chat_protocol::repository::batch_fulfillment::execute_prepared_batch_fulfillment(
+                &mut transaction,
+                prepared,
+                runtime.i13_receipt_signer(),
+            )
+            .await
+            .map_err(|error| SubmitExecError::Failure(submit_failure(mutation_kind, error)))?;
+            if let Some(cid) = conversation_id {
+                crate::chat_protocol::repository::delivery::prune_unblocked_for_conversation_and_notify(
+                    &mut transaction,
+                    cid,
+                    crate::sim_hooks::current_utc(),
+                )
+                .await
+                .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+            }
+            let bytes = outcome.response_bytes().to_vec();
+            enqueue_c33_control(&mut transaction, c33_control_home.as_deref(), &bytes).await?;
+            let (fanout, local_push) =
+                prepare_post_commit_work(&mut transaction, runtime, &bytes).await?;
+            let resp = context::canonical_json_response(ENDPOINT, outcome.status(), bytes)
+                .inspect_err(|error| {
+                    tracing::error!(
+                        ?error,
+                        "submitTransition batch fulfillment response construction failed"
+                    );
+                })?;
+            (
+                resp,
+                Some(outcome.response_bytes().to_vec()),
+                fanout,
+                local_push,
+            )
+        }
         SignedMutationKind::CommitTransition
         | SignedMutationKind::PolicyTransition
         | SignedMutationKind::MetadataTransition
@@ -292,6 +372,18 @@ async fn execute_admitted_inner(
                     )));
                 }
             };
+            if mutation_kind == SignedMutationKind::PolicyTransition {
+                if let Some(cid) = conversation_id {
+                    crate::chat_protocol::repository::invite_links::auto_rotate_channel_invite_links_at_denial_cap(
+                        &mut transaction,
+                        cid,
+                        &actor,
+                        crate::sim_hooks::current_utc(),
+                    )
+                    .await
+                    .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+                }
+            }
             let bytes = outcome.response_bytes().to_vec();
             enqueue_c33_control(&mut transaction, c33_control_home.as_deref(), &bytes).await?;
             let (fanout, local_push) =
@@ -583,6 +675,13 @@ fn map_state_machine_error(
         S::AdminRequired => ChatFailure::protocol(ENDPOINT, C::AdminRequired),
         S::LastAdminRequired => ChatFailure::protocol(ENDPOINT, C::LastAdminRequired),
         S::InvalidWelcomeMapping => ChatFailure::protocol(ENDPOINT, C::InvalidWelcomeMapping),
+        S::BatchMixedRecoveryKinds => ChatFailure::protocol(ENDPOINT, C::BatchMixedRecoveryKinds),
+        S::ConversationLeafLimitReached => {
+            ChatFailure::protocol(ENDPOINT, C::ConversationLeafLimitReached)
+        }
+        S::ParticipantLeafLimitReached => {
+            ChatFailure::protocol(ENDPOINT, C::ParticipantLeafLimitReached)
+        }
         S::MetadataVersionOverflow => ChatFailure::protocol(ENDPOINT, C::MetadataVersionOverflow),
         S::InvalidPolicyAuthority => ChatFailure::protocol(ENDPOINT, C::BlockedRelationship),
         S::LeaveRequestNotFound => ChatFailure::protocol(ENDPOINT, C::LeaveRequestNotFound),

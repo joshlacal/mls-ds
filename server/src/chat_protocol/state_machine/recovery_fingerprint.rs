@@ -59,7 +59,7 @@ pub(crate) fn plan_policy_transition(
         match change {
             ManifestParticipantChange::Add(principal) => {
                 if state.participant(&principal).is_some()
-                    || state.participants.len() >= MAX_PARTICIPANTS
+                    || state.participants.len() >= max_participants_for_kind(prior.kind)
                 {
                     return Err(StateMachineError::InvariantViolation);
                 }
@@ -502,7 +502,8 @@ pub(in crate::chat_protocol::state_machine) fn plan_leaf_recovery_cancellation_i
     if request.target != command.actor {
         return Err(StateMachineError::RecoveryDeviceMismatch);
     }
-    if !recovery_coordinate_matches_prior(
+    if !recovery_coordinate_matches_prior_for_kind(
+        prior.kind,
         request.kind,
         &request.bound_coordinate,
         &prior.coordinate,

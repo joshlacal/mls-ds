@@ -1719,6 +1719,103 @@ pub(crate) async fn insert_welcome_bundle(
     Ok(())
 }
 
+/// Shared `encrypted_group_info` row written ONCE per `signedBatchMembershipFulfillment`.
+#[derive(Clone, Debug)]
+pub(crate) struct NewWelcomeSharedGroupInfo {
+    pub(crate) shared_group_info_id: Uuid,
+    pub(crate) conversation_id: Uuid,
+    pub(crate) transition_id: Uuid,
+    pub(crate) ciphersuite: i32,
+    pub(crate) encrypted_group_info_bytes: Vec<u8>,
+    pub(crate) encrypted_group_info_sha256: Vec<u8>,
+    pub(crate) created_at: DateTime<Utc>,
+}
+
+pub(crate) async fn insert_welcome_shared_group_info(
+    transaction: &mut Transaction<'_, Postgres>,
+    shared: &NewWelcomeSharedGroupInfo,
+) -> Result<(), DeliveryRepositoryError> {
+    sqlx::query(
+        r#"
+        INSERT INTO chat.welcome_shared_group_info(
+            bundle_welcome_id, conversation_id, transition_id,
+            ciphersuite, encrypted_group_info_bytes,
+            encrypted_group_info_sha256, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+        "#,
+    )
+    .bind(shared.shared_group_info_id)
+    .bind(shared.conversation_id)
+    .bind(shared.transition_id)
+    .bind(shared.ciphersuite)
+    .bind(&shared.encrypted_group_info_bytes)
+    .bind(&shared.encrypted_group_info_sha256)
+    .bind(shared.created_at)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+/// Per-recipient Welcome bundle row referencing a shared `encrypted_group_info`
+/// row (`wrapper_bytes = NULL`, `shared_group_info_id IS NOT NULL`).
+#[derive(Clone, Debug)]
+pub(crate) struct NewBatchWelcomeBundle {
+    pub(crate) welcome_id: Uuid,
+    pub(crate) conversation_id: Uuid,
+    pub(crate) transition_id: Uuid,
+    pub(crate) entry_seq: i64,
+    pub(crate) generation: i64,
+    pub(crate) state_version: i64,
+    pub(crate) group_id: Vec<u8>,
+    pub(crate) epoch: i64,
+    pub(crate) group_context_hash: Vec<u8>,
+    pub(crate) confirmation_tag: Vec<u8>,
+    pub(crate) wrapper_sha256: Vec<u8>,
+    pub(crate) shared_group_info_id: Uuid,
+    pub(crate) encrypted_group_secrets_bytes: Vec<u8>,
+    pub(crate) encrypted_group_secrets_sha256: Vec<u8>,
+    pub(crate) shared_encrypted_group_info_sha256: Vec<u8>,
+    pub(crate) created_at: DateTime<Utc>,
+}
+
+pub(crate) async fn insert_batch_welcome_bundle(
+    transaction: &mut Transaction<'_, Postgres>,
+    bundle: &NewBatchWelcomeBundle,
+) -> Result<(), DeliveryRepositoryError> {
+    sqlx::query(
+        r#"
+        INSERT INTO chat.welcome_bundles(
+            welcome_id, conversation_id, transition_id, entry_seq, generation,
+            state_version, group_id, epoch, group_context_hash, confirmation_tag,
+            wrapper_bytes, wrapper_sha256, shared_group_info_id,
+            encrypted_group_secrets_bytes, encrypted_group_secrets_sha256,
+            shared_encrypted_group_info_sha256, created_at
+        ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, $11, $12, $13, $14, $15, $16
+        )
+        "#,
+    )
+    .bind(bundle.welcome_id)
+    .bind(bundle.conversation_id)
+    .bind(bundle.transition_id)
+    .bind(bundle.entry_seq)
+    .bind(bundle.generation)
+    .bind(bundle.state_version)
+    .bind(&bundle.group_id)
+    .bind(bundle.epoch)
+    .bind(&bundle.group_context_hash)
+    .bind(&bundle.confirmation_tag)
+    .bind(&bundle.wrapper_sha256)
+    .bind(bundle.shared_group_info_id)
+    .bind(&bundle.encrypted_group_secrets_bytes)
+    .bind(&bundle.encrypted_group_secrets_sha256)
+    .bind(&bundle.shared_encrypted_group_info_sha256)
+    .bind(bundle.created_at)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Family D — chat.welcome_deliveries (the single pending recipient tuple per
 // Welcome, keyed by welcome_id).
@@ -1966,8 +2063,11 @@ struct PendingWelcomeTerminalPreflightRow {
     epoch: i64,
     group_context_hash: Vec<u8>,
     confirmation_tag: Vec<u8>,
-    wrapper_bytes: Vec<u8>,
+    wrapper_bytes: Option<Vec<u8>>,
     wrapper_sha256: Vec<u8>,
+    encrypted_group_secrets_bytes: Option<Vec<u8>>,
+    shared_ciphersuite: Option<i32>,
+    shared_encrypted_group_info_bytes: Option<Vec<u8>>,
     recipient_did: String,
     recipient_device_id: Uuid,
     recovery_request_id: Uuid,
@@ -2039,6 +2139,9 @@ pub(crate) async fn preflight_pending_welcome_terminal_cas(
             bundle.confirmation_tag,
             bundle.wrapper_bytes,
             bundle.wrapper_sha256,
+            bundle.encrypted_group_secrets_bytes,
+            sgi.ciphersuite::INTEGER AS shared_ciphersuite,
+            sgi.encrypted_group_info_bytes AS shared_encrypted_group_info_bytes,
             delivery.recipient_did,
             delivery.recipient_device_id,
             delivery.recovery_request_id,
@@ -2047,6 +2150,8 @@ pub(crate) async fn preflight_pending_welcome_terminal_cas(
             delivery.status
           FROM chat.welcome_bundles AS bundle
           JOIN chat.welcome_deliveries AS delivery USING(welcome_id)
+          LEFT JOIN chat.welcome_shared_group_info AS sgi
+            ON sgi.bundle_welcome_id = bundle.shared_group_info_id
          WHERE bundle.welcome_id=$1
          FOR UPDATE OF delivery
         "#,
@@ -2060,6 +2165,13 @@ pub(crate) async fn preflight_pending_welcome_terminal_cas(
     if row.status != "pending" {
         return Err(DeliveryRepositoryError::CompareAndSetConflict);
     }
+    let resolved_wrapper_bytes = super::inventory::resolve_welcome_wrapper_bytes(
+        row.wrapper_bytes,
+        row.shared_ciphersuite,
+        row.encrypted_group_secrets_bytes.as_deref(),
+        row.shared_encrypted_group_info_bytes.as_deref(),
+    )
+    .map_err(|_| DeliveryRepositoryError::InvalidTerminalAuthority)?;
     if row.welcome_id != welcome_id
         || row.conversation_id != Uuid::from_bytes(*binding.conversation_id())
         || row.entry_seq != transition_seq
@@ -2070,7 +2182,8 @@ pub(crate) async fn preflight_pending_welcome_terminal_cas(
         || row.group_context_hash != binding.coordinate().group_context_hash()
         || row.confirmation_tag != binding.coordinate().confirmation_tag()
         || row.wrapper_sha256 != binding.opaque_welcome_sha256()
-        || <[u8; 32]>::from(Sha256::digest(&row.wrapper_bytes)) != *binding.opaque_welcome_sha256()
+        || <[u8; 32]>::from(Sha256::digest(&resolved_wrapper_bytes))
+            != *binding.opaque_welcome_sha256()
         || row.recipient_did != recipient_did
         || row.recipient_device_id != Uuid::from_bytes(*binding.recipient().device_id())
         || row.recovery_request_id != Uuid::from_bytes(*binding.recovery_request_id())

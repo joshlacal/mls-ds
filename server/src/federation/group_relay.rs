@@ -46,9 +46,9 @@ use crate::{
 mod membership;
 pub(crate) use membership::{
     active_device_key, recovery_window_for_home, stage_remote_group_participants,
-    stage_verified_remote_device, try_relay_group_state_page, try_relay_home_group_operation,
-    try_relay_index_only_welcome, try_relay_labyrinth_directory,
-    try_relay_labyrinth_member_devices, try_relay_recovery_entries,
+    stage_verified_remote_device, try_relay_group_ratchet_tree, try_relay_group_roster,
+    try_relay_group_state_page, try_relay_home_group_operation, try_relay_index_only_welcome,
+    try_relay_labyrinth_directory, try_relay_labyrinth_member_devices, try_relay_recovery_entries,
 };
 
 #[path = "remote_group_index.rs"]
@@ -3885,6 +3885,27 @@ async fn handle_deliver_group_entry(
                 .bind(request_id)
                 .execute(&mut *tx)
                 .await?;
+            }
+        } else if body_type == Some("blue.catbird.chat.defs#batchMembershipFulfillmentBody") {
+            if let Some(ids) = req
+                .entry
+                .pointer("/signedRequest/body/recoveryRequestIds")
+                .and_then(Value::as_array)
+            {
+                let request_ids: Vec<Uuid> = ids
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(|value| Uuid::parse_str(value).ok())
+                    .collect();
+                if !request_ids.is_empty() {
+                    sqlx::query(
+                        "DELETE FROM chat.remote_lifecycle_recovery_bindings \
+                         WHERE recovery_request_id = ANY($1::uuid[])",
+                    )
+                    .bind(&request_ids)
+                    .execute(&mut *tx)
+                    .await?;
+                }
             }
         }
         tx.commit().await

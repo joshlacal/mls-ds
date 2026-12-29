@@ -1180,10 +1180,12 @@ async fn challenge_4_all_endpoints_cutover_disabled_rejection() {
             .oneshot(request)
             .await
             .expect("route response");
-        // The public invite preview has no CutoverRequired in its published
-        // error set; it reports the service as unavailable instead.
+        // The public invite preview and workspace admission endpoints have no
+        // CutoverRequired in their published error sets; they report service
+        // unavailability instead.
         let is_public_preview = *endpoint == ChatEndpoint::GetInviteLinkPreview;
-        let expected_status = if is_public_preview {
+        let is_workspace_admission = *endpoint == ChatEndpoint::RequestWorkspaceAdmission;
+        let expected_status = if is_public_preview || is_workspace_admission {
             StatusCode::SERVICE_UNAVAILABLE
         } else {
             StatusCode::BAD_REQUEST
@@ -1213,6 +1215,8 @@ async fn challenge_4_all_endpoints_cutover_disabled_rejection() {
             "InvalidRequest"
         } else if is_public_preview {
             "FederationRelayUnavailable"
+        } else if is_workspace_admission {
+            "AdmissionUnavailable"
         } else {
             "CutoverRequired"
         };

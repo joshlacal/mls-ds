@@ -96,6 +96,8 @@ pub mod repository {
     pub mod acceptance;
     #[path = "../../../server/src/chat_protocol/repository/auth.rs"]
     pub mod auth;
+    #[path = "../../../server/src/chat_protocol/repository/batch_fulfillment.rs"]
+    pub mod batch_fulfillment;
     #[path = "../../../server/src/chat_protocol/repository/close_terminal.rs"]
     pub mod close_terminal;
     #[path = "../../../server/src/chat_protocol/repository/conversation.rs"]
@@ -144,10 +146,14 @@ pub mod repository {
     pub mod message_event;
     #[path = "../../../server/src/chat_protocol/repository/prelude.rs"]
     pub mod prelude;
+    #[path = "../../../server/src/chat_protocol/repository/ratchet_tree.rs"]
+    pub mod ratchet_tree;
     #[path = "../../../server/src/chat_protocol/repository/recovery.rs"]
     pub mod recovery;
     #[path = "../../../server/src/chat_protocol/repository/relationship.rs"]
     pub mod relationship;
+    #[path = "../../../server/src/chat_protocol/repository/roster.rs"]
+    pub mod roster;
     pub mod remote_prefix {
         use sha2::{Digest, Sha256};
         use uuid::Uuid;

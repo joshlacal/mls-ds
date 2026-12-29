@@ -260,6 +260,7 @@ mod recovery_plan_fingerprint_tests {
                     locked_at: received_at,
                     locked_head_digest: [0x49; 32],
                 }),
+                exported_ratchet_tree: None,
             },
         }
     }

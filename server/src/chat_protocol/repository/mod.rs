@@ -11,6 +11,11 @@ pub(crate) mod auth;
 pub mod auth;
 
 #[cfg(not(any(test, feature = "test-support")))]
+pub(crate) mod batch_fulfillment;
+#[cfg(any(test, feature = "test-support"))]
+pub mod batch_fulfillment;
+
+#[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod conversation;
 #[cfg(any(test, feature = "test-support"))]
 pub mod conversation;
@@ -117,6 +122,16 @@ pub(crate) mod message_event;
 pub(crate) mod prelude;
 #[cfg(any(test, feature = "test-support"))]
 pub mod prelude;
+
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) mod ratchet_tree;
+#[cfg(any(test, feature = "test-support"))]
+pub mod ratchet_tree;
+
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) mod roster;
+#[cfg(any(test, feature = "test-support"))]
+pub mod roster;
 
 #[allow(dead_code)]
 #[cfg(not(any(test, feature = "test-support")))]

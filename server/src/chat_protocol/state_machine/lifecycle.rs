@@ -560,6 +560,18 @@ pub(in crate::chat_protocol::state_machine) fn historical_transition_evidence(
                 metadata: parse_metadata_snapshot(&value.metadata_snapshot())?,
             },
         ),
+        VerifiedMutationProjection::BatchMembershipFulfillment(value) => (
+            *value.transition_id().as_bytes(),
+            TransitionBodyBinding::BatchMembershipFulfillment {
+                prior: closed_coordinate(&value.prior())?,
+                next: closed_coordinate(&value.next())?,
+                aad_digest: commit_aad_sha256(&value.aad()),
+                manifest: parse_batch_membership_fulfillment_manifest(&value.manifest())?,
+                commit_sha256: checked_artifact_sha256(&value.commit())?,
+                metadata: parse_metadata_snapshot(&value.metadata_snapshot())?,
+                era_roll: value.era_roll(),
+            },
+        ),
         VerifiedMutationProjection::ConversationClose(value) => (
             *value.transition_id().as_bytes(),
             TransitionBodyBinding::ConversationClose {

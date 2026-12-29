@@ -217,6 +217,19 @@ pub async fn run_chat_expiry_sweeper(pool: DbPool, runtime: Arc<ChatRuntime>) {
             Ok(_) => {}
             Err(error) => tracing::warn!(%error, "application payload ceiling pruning failed"),
         }
+        match crate::chat_protocol::repository::expiry_sweep::prune_expired_epoch_ratchet_trees(
+            &pool,
+            now,
+            config.batch,
+        )
+        .await
+        {
+            Ok(pruned) if pruned > 0 => {
+                tracing::info!(pruned, "pruned expired epoch ratchet trees")
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "epoch ratchet tree pruning failed"),
+        }
         let _ = runtime.sse_state().prune_idle_channels().await;
         if counts.had_errors() {
             tracing::warn!(

@@ -26,10 +26,12 @@ mod direct_requests;
 mod enroll_device;
 mod errors;
 pub(crate) mod expiry_worker;
+mod get_conversation_roster;
 mod get_device_key;
 mod get_devices;
 mod get_entries;
 mod get_own_devices;
+mod get_ratchet_tree;
 mod inventory;
 mod invite_links;
 mod leave;
@@ -60,9 +62,11 @@ pub(crate) use accept_conversation::execute_admitted as execute_federated_group_
 #[cfg(test)]
 pub(crate) use acknowledge_entries::execute_for_principal as acknowledge_entries_for_principal;
 pub(crate) use conversation_state::execute_federated_read as execute_federated_conversation_state_read;
+pub(crate) use get_conversation_roster::execute_federated_read as execute_federated_conversation_roster_read;
 pub(crate) use get_entries::{
     facade_failure as entries_read_failure, federated_recovery_read_window,
 };
+pub(crate) use get_ratchet_tree::execute_federated_read as execute_federated_ratchet_tree_read;
 pub(crate) use invite_links::{
     execute_federated_invite_link, execute_federated_list_invite_links,
     execute_federated_list_join_requests,
@@ -291,6 +295,8 @@ fn is_implemented(endpoint: ChatEndpoint) -> bool {
             | ChatEndpoint::GetSubscriptionTicket
             | ChatEndpoint::SubscribeEvents
             | ChatEndpoint::GetConversationState
+            | ChatEndpoint::GetConversationRoster
+            | ChatEndpoint::GetRatchetTree
             | ChatEndpoint::RequestReset
             | ChatEndpoint::ActivateReset
             | ChatEndpoint::ApproveDevice
@@ -389,6 +395,14 @@ where
         .route(
             &xrpc_path(ChatEndpoint::GetConversationState),
             sget(conversation_state::handle),
+        )
+        .route(
+            &xrpc_path(ChatEndpoint::GetConversationRoster),
+            sget(get_conversation_roster::handle),
+        )
+        .route(
+            &xrpc_path(ChatEndpoint::GetRatchetTree),
+            sget(get_ratchet_tree::handle),
         )
         .route(
             &xrpc_path(ChatEndpoint::RequestReset),
@@ -584,6 +598,14 @@ fn uses_http_get(endpoint: ChatEndpoint) -> bool {
 }
 
 fn not_implemented(endpoint: ChatEndpoint, runtime: &ChatRuntime) -> Response {
+    if endpoint == ChatEndpoint::RequestWorkspaceAdmission && !runtime.cutover_enabled() {
+        return ChatFailure::protocol(
+            endpoint,
+            crate::chat_protocol::error::ChatProtocolErrorCode::AdmissionUnavailable,
+        )
+        .with_status(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+        .into_response();
+    }
     match context::require_cutover(runtime, endpoint) {
         Err(failure) => failure.into_response(),
         Ok(()) => ChatFailure::invariant(endpoint).into_response(),

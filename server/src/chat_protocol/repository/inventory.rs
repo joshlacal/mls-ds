@@ -5955,23 +5955,80 @@ pub(crate) async fn load_conversation_state_source(
     )
     .map_err(InventoryRepositoryError::Projection)?;
 
-    let participant_rows: Vec<ConversationParticipantRow> = sqlx::query_as(
-        r#"
-        SELECT participant.user_did, participant.status, participant.role,
-               (SELECT count(*) FROM chat.member_devices leaf
-                 WHERE leaf.participant_period_id = participant.participant_period_id
-                   AND leaf.active) AS leaf_count,
-               participant.invitation_transition_id,
-               participant.created_by_did, participant.created_by_device_id
-          FROM chat.participants AS participant
-         WHERE participant.conversation_id = $1
-           AND participant.current_membership
-         ORDER BY participant.user_did
-        "#,
-    )
-    .bind(conversation_id)
-    .fetch_all(&mut **transaction)
-    .await?;
+    let is_channel = state.kind == "channel";
+    let (total_member_count, total_leaf_count, roster_version, truncate_roster) = if is_channel {
+        let member_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM chat.participants \
+              WHERE conversation_id = $1 AND current_membership",
+        )
+        .bind(conversation_id)
+        .fetch_one(&mut **transaction)
+        .await?;
+        let leaf_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM chat.member_devices \
+              WHERE conversation_id = $1 AND active",
+        )
+        .bind(conversation_id)
+        .fetch_one(&mut **transaction)
+        .await?;
+        let roster_version: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(\
+                (SELECT roster_version FROM chat.conversation_roster_versions \
+                  WHERE conversation_id = $1), 0::bigint)",
+        )
+        .bind(conversation_id)
+        .fetch_one(&mut **transaction)
+        .await?;
+        let truncate = member_count > 100 || leaf_count > 100;
+        (
+            Some(member_count),
+            Some(leaf_count),
+            Some(roster_version),
+            truncate,
+        )
+    } else {
+        (None, None, None, false)
+    };
+
+    let participant_rows: Vec<ConversationParticipantRow> = if truncate_roster {
+        sqlx::query_as(
+            r#"
+            SELECT participant.user_did, participant.status, participant.role,
+                   (SELECT count(*) FROM chat.member_devices leaf
+                     WHERE leaf.participant_period_id = participant.participant_period_id
+                       AND leaf.active) AS leaf_count,
+                   participant.invitation_transition_id,
+                   participant.created_by_did, participant.created_by_device_id
+              FROM chat.participants AS participant
+             WHERE participant.conversation_id = $1
+               AND participant.current_membership
+               AND participant.user_did = $2
+             ORDER BY participant.user_did
+            "#,
+        )
+        .bind(conversation_id)
+        .bind(requester_did)
+        .fetch_all(&mut **transaction)
+        .await?
+    } else {
+        sqlx::query_as(
+            r#"
+            SELECT participant.user_did, participant.status, participant.role,
+                   (SELECT count(*) FROM chat.member_devices leaf
+                     WHERE leaf.participant_period_id = participant.participant_period_id
+                       AND leaf.active) AS leaf_count,
+                   participant.invitation_transition_id,
+                   participant.created_by_did, participant.created_by_device_id
+              FROM chat.participants AS participant
+             WHERE participant.conversation_id = $1
+               AND participant.current_membership
+             ORDER BY participant.user_did
+            "#,
+        )
+        .bind(conversation_id)
+        .fetch_all(&mut **transaction)
+        .await?
+    };
     let mut participants = Vec::with_capacity(participant_rows.len());
     for row in participant_rows {
         let invitation_provenance = match row.invitation_transition_id {
@@ -6007,22 +6064,43 @@ pub(crate) async fn load_conversation_state_source(
         );
     }
 
-    let leaf_rows: Vec<ConversationLeafRow> = sqlx::query_as(
-        r#"
-        SELECT leaf.user_did, leaf.device_id, leaf.origin, leaf.leaf_key_id,
-               device.status AS device_status, leaf.join_key_package_ref
-          FROM chat.member_devices AS leaf
-          JOIN chat.devices AS device
-            ON device.user_did = leaf.user_did
-           AND device.device_id = leaf.device_id
-         WHERE leaf.conversation_id = $1
-           AND leaf.active
-         ORDER BY leaf.user_did, leaf.device_id
-        "#,
-    )
-    .bind(conversation_id)
-    .fetch_all(&mut **transaction)
-    .await?;
+    let leaf_rows: Vec<ConversationLeafRow> = if truncate_roster {
+        sqlx::query_as(
+            r#"
+            SELECT leaf.user_did, leaf.device_id, leaf.origin, leaf.leaf_key_id,
+                   device.status AS device_status, leaf.join_key_package_ref
+              FROM chat.member_devices AS leaf
+              JOIN chat.devices AS device
+                ON device.user_did = leaf.user_did
+               AND device.device_id = leaf.device_id
+             WHERE leaf.conversation_id = $1
+               AND leaf.active
+               AND leaf.user_did = $2
+             ORDER BY leaf.user_did, leaf.device_id
+            "#,
+        )
+        .bind(conversation_id)
+        .bind(requester_did)
+        .fetch_all(&mut **transaction)
+        .await?
+    } else {
+        sqlx::query_as(
+            r#"
+            SELECT leaf.user_did, leaf.device_id, leaf.origin, leaf.leaf_key_id,
+                   device.status AS device_status, leaf.join_key_package_ref
+              FROM chat.member_devices AS leaf
+              JOIN chat.devices AS device
+                ON device.user_did = leaf.user_did
+               AND device.device_id = leaf.device_id
+             WHERE leaf.conversation_id = $1
+               AND leaf.active
+             ORDER BY leaf.user_did, leaf.device_id
+            "#,
+        )
+        .bind(conversation_id)
+        .fetch_all(&mut **transaction)
+        .await?
+    };
     let mut leaves = Vec::with_capacity(leaf_rows.len());
     for row in leaf_rows {
         leaves.push(
@@ -6113,7 +6191,7 @@ pub(crate) async fn load_conversation_state_source(
     if state.is_remote && state.sequencer_ds.is_none() {
         return Err(InventoryRepositoryError::DurableRowInvalid);
     }
-    let source = ConversationProjectionSource::state(
+    let mut source = ConversationProjectionSource::state(
         INVENTORY_CIPHER_SUITE_V1,
         &state.kind,
         coordinates,
@@ -6125,6 +6203,13 @@ pub(crate) async fn load_conversation_state_source(
         state.snapshot_seq,
     )
     .map_err(InventoryRepositoryError::Projection)?;
+    if let (Some(member_count), Some(leaf_count), Some(roster_version)) =
+        (total_member_count, total_leaf_count, roster_version)
+    {
+        source = source
+            .with_roster_metadata(member_count, leaf_count, roster_version, truncate_roster)
+            .map_err(InventoryRepositoryError::Projection)?;
+    }
     match request {
         Some((_, request)) => source
             .with_direct_request(request)
@@ -6686,10 +6771,17 @@ async fn retained_welcome_sources(
                wb.state_version, wb.group_id, wb.epoch, wb.group_context_hash,
                wb.confirmation_tag, conversation.lifecycle, wd.status,
                wb.wrapper_bytes, wb.wrapper_sha256,
+               wb.encrypted_group_secrets_bytes,
+               wb.encrypted_group_secrets_sha256,
+               wb.shared_encrypted_group_info_sha256,
+               sgi.ciphersuite::INTEGER AS shared_ciphersuite,
+               sgi.encrypted_group_info_bytes AS shared_encrypted_group_info_bytes,
                wd.recipient_did, wd.recipient_device_id,
                wd.recovery_request_id, wd.key_package_ref, wd.expires_at
           FROM chat.welcome_deliveries AS wd
           JOIN chat.welcome_bundles AS wb ON wb.welcome_id = wd.welcome_id
+          LEFT JOIN chat.welcome_shared_group_info AS sgi
+            ON sgi.bundle_welcome_id = wb.shared_group_info_id
           JOIN chat.conversations AS conversation
             ON conversation.conversation_id = wb.conversation_id
          WHERE wd.recipient_did = $1
@@ -6706,6 +6798,12 @@ async fn retained_welcome_sources(
     .await?;
     let mut sources = Vec::with_capacity(rows.len());
     for row in rows {
+        let wrapper_bytes = resolve_welcome_wrapper_bytes(
+            row.wrapper_bytes,
+            row.shared_ciphersuite,
+            row.encrypted_group_secrets_bytes.as_deref(),
+            row.shared_encrypted_group_info_bytes.as_deref(),
+        )?;
         let coordinates = CheckedConversationCoordinates::new(
             &row.conversation_id.to_string(),
             row.generation,
@@ -6722,13 +6820,13 @@ async fn retained_welcome_sources(
             &row.key_package_ref,
         )
         .map_err(InventoryRepositoryError::Projection)?;
-        let source = RetainedWelcomeProjectionSource::new(
+        let mut source = RetainedWelcomeProjectionSource::new(
             &row.welcome_id.to_string(),
             &row.conversation_id.to_string(),
             row.entry_seq,
             coordinates,
             &row.status,
-            &row.wrapper_bytes,
+            &wrapper_bytes,
             &row.wrapper_sha256,
             &row.recipient_did,
             &row.recipient_device_id.to_string(),
@@ -6736,9 +6834,38 @@ async fn retained_welcome_sources(
             &canonical_datetime(row.expires_at),
         )
         .map_err(InventoryRepositoryError::Projection)?;
+        if let (Some(shared_hash), Some(egs_hash)) = (
+            row.shared_encrypted_group_info_sha256.as_deref(),
+            row.encrypted_group_secrets_sha256.as_deref(),
+        ) {
+            source = source
+                .with_batch_hashes(shared_hash, egs_hash)
+                .map_err(InventoryRepositoryError::Projection)?;
+        }
         sources.push((row.welcome_id, source));
     }
     Ok(sources)
+}
+
+pub(crate) fn resolve_welcome_wrapper_bytes(
+    wrapper_bytes: Option<Vec<u8>>,
+    shared_ciphersuite: Option<i32>,
+    encrypted_group_secrets_bytes: Option<&[u8]>,
+    shared_encrypted_group_info_bytes: Option<&[u8]>,
+) -> Result<Vec<u8>, InventoryRepositoryError> {
+    if let Some(bytes) = wrapper_bytes {
+        return Ok(bytes);
+    }
+    let (Some(cs), Some(egs), Some(egi)) = (
+        shared_ciphersuite,
+        encrypted_group_secrets_bytes,
+        shared_encrypted_group_info_bytes,
+    ) else {
+        return Err(InventoryRepositoryError::DurableRowInvalid);
+    };
+    let ciphersuite = u16::try_from(cs).map_err(|_| InventoryRepositoryError::DurableRowInvalid)?;
+    crate::chat_protocol::wire::rebuild_single_recipient_welcome(ciphersuite, egs, egi)
+        .map_err(|_| InventoryRepositoryError::DurableRowInvalid)
 }
 
 /// The exact device's pending Welcome views in one conversation, projected and
@@ -6781,8 +6908,13 @@ struct WelcomeSourceRow {
     confirmation_tag: Vec<u8>,
     lifecycle: String,
     status: String,
-    wrapper_bytes: Vec<u8>,
+    wrapper_bytes: Option<Vec<u8>>,
     wrapper_sha256: Vec<u8>,
+    encrypted_group_secrets_bytes: Option<Vec<u8>>,
+    encrypted_group_secrets_sha256: Option<Vec<u8>>,
+    shared_encrypted_group_info_sha256: Option<Vec<u8>>,
+    shared_ciphersuite: Option<i32>,
+    shared_encrypted_group_info_bytes: Option<Vec<u8>>,
     recipient_did: String,
     recipient_device_id: Uuid,
     recovery_request_id: Uuid,
