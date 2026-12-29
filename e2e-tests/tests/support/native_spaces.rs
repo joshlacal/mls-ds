@@ -2018,6 +2018,113 @@ struct AccountSession {
     pds_token: String,
 }
 
+struct SyncHttpJob {
+    request: PlatformHttpRequest,
+    authorization: Option<String>,
+    reply: std::sync::mpsc::Sender<Result<PlatformHttpResponse, MLSError>>,
+}
+
+/// Dedicated OS worker thread owning a single persistent Tokio runtime and
+/// `reqwest::Client` for synchronous `PlatformTransport::execute_http` calls.
+/// Keeps hyper's connection pool and IO reactor on one shared lifetime while
+/// safely supporting concurrent calls and async `Drop` of `ClientTransport`.
+struct SyncHttpWorker {
+    tx: tokio::sync::mpsc::UnboundedSender<SyncHttpJob>,
+}
+
+impl SyncHttpWorker {
+    fn new() -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SyncHttpJob>();
+        std::thread::Builder::new()
+            .name("client-transport-http".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build ClientTransport Tokio runtime");
+                runtime.block_on(async move {
+                    let http = reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .timeout(Duration::from_secs(15))
+                        .build()
+                        .expect("build ClientTransport reqwest::Client");
+                    while let Some(job) = rx.recv().await {
+                        let http = http.clone();
+                        tokio::spawn(async move {
+                            let result =
+                                execute_reqwest(&http, job.request, job.authorization).await;
+                            let _ = job.reply.send(result);
+                        });
+                    }
+                });
+            })
+            .expect("spawn ClientTransport HTTP worker thread");
+        Self { tx }
+    }
+
+    fn execute(
+        &self,
+        request: PlatformHttpRequest,
+        authorization: Option<String>,
+    ) -> Result<PlatformHttpResponse, MLSError> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.tx
+            .send(SyncHttpJob {
+                request,
+                authorization,
+                reply: reply_tx,
+            })
+            .map_err(|_| MLSError::Internal("transport worker stopped".into()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| MLSError::Internal("transport worker dropped reply".into()))?
+    }
+}
+
+async fn execute_reqwest(
+    http: &reqwest::Client,
+    request: PlatformHttpRequest,
+    authorization: Option<String>,
+) -> Result<PlatformHttpResponse, MLSError> {
+    let method = reqwest::Method::from_bytes(request.method.as_bytes())
+        .map_err(|e| MLSError::invalid_input(e.to_string()))?;
+    let mut builder = http.request(method, &request.url);
+    for h in &request.headers {
+        builder = builder.header(&h.name, &h.value);
+    }
+    if let Some(authorization) = authorization {
+        builder = builder.header("authorization", authorization);
+    }
+    if let Some(body) = request.body {
+        builder = builder.body(body);
+    }
+    let response = builder
+        .send()
+        .await
+        .map_err(|e| MLSError::Internal(e.to_string()))?;
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .filter_map(|(k, v)| {
+            v.to_str().ok().map(|value| PlatformHttpHeader {
+                name: k.as_str().to_string(),
+                value: value.to_string(),
+            })
+        })
+        .collect();
+    let body = response
+        .bytes()
+        .await
+        .map_err(|e| MLSError::Internal(e.to_string()))?
+        .to_vec();
+    Ok(PlatformHttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
 /// The platform transport a native app supplies: its account's PDS OAuth
 /// session on PDS requests, scoped service auth (`lxm` = NSID, `aud` = the home
 /// DS's `#atproto_mls`) on `blue.catbird.*` requests, and nothing on requests
@@ -2028,6 +2135,7 @@ pub struct ClientTransport {
     allowed_origins: Vec<String>,
     origin_rewrites: Vec<(String, String)>,
     http: reqwest::Client,
+    sync_http: SyncHttpWorker,
     pub blocked_attempts: AtomicUsize,
     chat_bearer_token: Mutex<Option<String>>,
     account: Mutex<Option<AccountSession>>,
@@ -2064,6 +2172,7 @@ impl ClientTransport {
                 .timeout(Duration::from_secs(15))
                 .build()
                 .unwrap(),
+            sync_http: SyncHttpWorker::new(),
             blocked_attempts: AtomicUsize::new(0),
             chat_bearer_token: Mutex::new(None),
             account: Mutex::new(None),
@@ -2231,55 +2340,8 @@ impl PlatformTransport for ClientTransport {
             .any(|h| h.name.eq_ignore_ascii_case("authorization")))
         .then(|| self.authorization(&request.url))
         .flatten();
-        let http = self.http.clone();
         let (method, url) = (request.method.clone(), request.url.clone());
-        let response = std::thread::spawn(move || -> Result<PlatformHttpResponse, MLSError> {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| MLSError::Internal(e.to_string()))?;
-            runtime.block_on(async move {
-                let method = reqwest::Method::from_bytes(request.method.as_bytes())
-                    .map_err(|e| MLSError::invalid_input(e.to_string()))?;
-                let mut builder = http.request(method, &request.url);
-                for h in &request.headers {
-                    builder = builder.header(&h.name, &h.value);
-                }
-                if let Some(authorization) = authorization {
-                    builder = builder.header("authorization", authorization);
-                }
-                if let Some(body) = request.body {
-                    builder = builder.body(body);
-                }
-                let response = builder
-                    .send()
-                    .await
-                    .map_err(|e| MLSError::Internal(e.to_string()))?;
-                let status = response.status().as_u16();
-                let headers = response
-                    .headers()
-                    .iter()
-                    .filter_map(|(k, v)| {
-                        v.to_str().ok().map(|value| PlatformHttpHeader {
-                            name: k.as_str().to_string(),
-                            value: value.to_string(),
-                        })
-                    })
-                    .collect();
-                let body = response
-                    .bytes()
-                    .await
-                    .map_err(|e| MLSError::Internal(e.to_string()))?
-                    .to_vec();
-                Ok(PlatformHttpResponse {
-                    status,
-                    headers,
-                    body,
-                })
-            })
-        })
-        .join()
-        .map_err(|_| MLSError::Internal("transport panic".into()))?;
+        let response = self.sync_http.execute(request, authorization);
         let (status, error, message) = match &response {
             Ok(response) if !(200..300).contains(&response.status) => {
                 let body = serde_json::from_slice::<Value>(&response.body).unwrap_or_default();
