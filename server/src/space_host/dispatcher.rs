@@ -70,6 +70,9 @@ struct DispatcherState {
     active_workers: usize,
 }
 
+#[cfg(test)]
+type WorkerRetiringHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Bounded in-memory webhook dispatcher with configurable queue capacity and
 /// outbound HTTP concurrency cap.
 pub(crate) struct SpaceWebhookDispatcher {
@@ -79,6 +82,10 @@ pub(crate) struct SpaceWebhookDispatcher {
     state: Mutex<DispatcherState>,
     idle_notify: Arc<Notify>,
     dropped_jobs: AtomicU64,
+    #[cfg(test)]
+    executed_jobs: AtomicU64,
+    #[cfg(test)]
+    on_worker_retiring: Mutex<Option<WorkerRetiringHook>>,
 }
 
 struct InFlightGuard {
@@ -101,19 +108,53 @@ impl Drop for InFlightGuard {
 
 struct WorkerGuard {
     dispatcher: Arc<SpaceWebhookDispatcher>,
+    retired: bool,
+}
+
+impl WorkerGuard {
+    fn new(dispatcher: Arc<SpaceWebhookDispatcher>) -> Self {
+        Self {
+            dispatcher,
+            retired: false,
+        }
+    }
+
+    /// Retire this worker while already holding `dispatcher.state`.
+    ///
+    /// Performing retirement under the same lock that observes an empty queue
+    /// prevents a concurrent `enqueue` from seeing a retiring worker as active
+    /// and skipping a spawn, while `self.retired` prevents `Drop` from
+    /// decrementing `active_workers` twice.
+    fn retire_locked(&mut self, state: &mut DispatcherState) {
+        Self::retire_fields(&mut self.retired, &self.dispatcher, state);
+    }
+
+    fn retire_fields(
+        retired: &mut bool,
+        dispatcher: &SpaceWebhookDispatcher,
+        state: &mut DispatcherState,
+    ) {
+        if !*retired {
+            *retired = true;
+            state.active_workers = state.active_workers.saturating_sub(1);
+            if state.queue.is_empty() && state.in_flight_jobs == 0 {
+                dispatcher.idle_notify.notify_waiters();
+            }
+        }
+    }
 }
 
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
+        if self.retired {
+            return;
+        }
         let mut guard = self
             .dispatcher
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.active_workers = guard.active_workers.saturating_sub(1);
-        if guard.queue.is_empty() && guard.in_flight_jobs == 0 {
-            self.dispatcher.idle_notify.notify_waiters();
-        }
+        Self::retire_fields(&mut self.retired, &self.dispatcher, &mut guard);
     }
 }
 
@@ -131,6 +172,10 @@ impl SpaceWebhookDispatcher {
             }),
             idle_notify: Arc::new(Notify::new()),
             dropped_jobs: AtomicU64::new(0),
+            #[cfg(test)]
+            executed_jobs: AtomicU64::new(0),
+            #[cfg(test)]
+            on_worker_retiring: Mutex::new(None),
         }
     }
 
@@ -140,6 +185,36 @@ impl SpaceWebhookDispatcher {
 
     pub(crate) fn dropped_jobs(&self) -> u64 {
         self.dropped_jobs.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_workers(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_workers
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queue
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn executed_jobs(&self) -> u64 {
+        self.executed_jobs.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_on_worker_retiring(&self, hook: Option<WorkerRetiringHook>) {
+        *self
+            .on_worker_retiring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
     /// Enqueue a best-effort webhook fan-out job without blocking.
@@ -202,12 +277,13 @@ impl SpaceWebhookDispatcher {
         if should_spawn {
             let dispatcher = Arc::clone(self);
             let runtime = Arc::clone(runtime);
+            // Construct the guard before `async move` so it is owned by the
+            // future from creation and releases `active_workers` even if the
+            // spawned task is dropped/cancelled before its first poll.
+            let mut worker_guard = WorkerGuard::new(Arc::clone(self));
             spawner.spawn_box(
                 "space_host.webhook_worker",
                 Box::pin(async move {
-                    let _worker_guard = WorkerGuard {
-                        dispatcher: Arc::clone(&dispatcher),
-                    };
                     loop {
                         let next_item = {
                             let mut guard =
@@ -215,18 +291,36 @@ impl SpaceWebhookDispatcher {
                             match guard.queue.pop_front() {
                                 Some(item) => {
                                     guard.in_flight_jobs += 1;
-                                    Some(item)
+                                    Some((
+                                        item,
+                                        InFlightGuard {
+                                            dispatcher: Arc::clone(&dispatcher),
+                                        },
+                                    ))
                                 }
-                                None => None,
+                                None => {
+                                    worker_guard.retire_locked(&mut guard);
+                                    None
+                                }
                             }
                         };
-                        let Some(item) = next_item else {
+                        let Some((item, _in_flight_guard)) = next_item else {
+                            #[cfg(test)]
+                            {
+                                let hook = dispatcher
+                                    .on_worker_retiring
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
+                                if let Some(hook) = hook {
+                                    hook();
+                                }
+                            }
                             break;
                         };
-                        let _in_flight_guard = InFlightGuard {
-                            dispatcher: Arc::clone(&dispatcher),
-                        };
                         execute_queued_job(&runtime, item).await;
+                        #[cfg(test)]
+                        dispatcher.executed_jobs.fetch_add(1, Ordering::SeqCst);
                     }
                 }),
             );
@@ -354,27 +448,49 @@ mod tests {
     use crate::space_host::{SpaceHostConfig, SpaceHostLimits};
     use p256::ecdsa::SigningKey as P256SigningKey;
     use sqlx::postgres::PgPoolOptions;
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
 
-    #[tokio::test]
-    async fn webhook_dispatcher_sheds_when_queue_full_without_blocking() {
+    fn make_test_runtime(
+        limits: SpaceHostLimits,
+        spawner: Option<Arc<dyn crate::sim_hooks::TaskSpawner>>,
+    ) -> Arc<SpaceHostRuntime> {
         let pool = PgPoolOptions::new()
             .connect_lazy("postgres://postgres@127.0.0.1:1/unused")
             .expect("lazy pool");
         let signing_key = P256SigningKey::from_bytes((&[0x11u8; 32]).into()).unwrap();
+        let runtime = SpaceHostRuntime::new(
+            pool,
+            SpaceHostConfig::new("did:web:test-shed.example".to_string(), signing_key)
+                .with_limits(limits),
+        );
+        let runtime = match spawner {
+            Some(spawner) => runtime.with_spawner(spawner),
+            None => runtime,
+        };
+        Arc::new(runtime)
+    }
+
+    fn make_noop_job() -> SpaceWebhookJob {
+        // Empty `target_dids` returns `Ok(0)` immediately without touching PostgreSQL.
+        SpaceWebhookJob::NotifyWithdrawnCredentials {
+            conversation_id: Uuid::nil(),
+            generation: 0,
+            target_dids: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn webhook_dispatcher_sheds_when_queue_full_without_blocking() {
         let limits = SpaceHostLimits {
             webhook_queue_capacity: 2,
             webhook_max_concurrency: 2,
             ..SpaceHostLimits::default()
         };
         let spawner = Arc::new(crate::sim_hooks::QueuedTaskSpawner::new());
-        let runtime = Arc::new(
-            SpaceHostRuntime::new(
-                pool,
-                SpaceHostConfig::new("did:web:test-shed.example".to_string(), signing_key)
-                    .with_limits(limits),
-            )
-            .with_spawner(spawner),
-        );
+        let runtime = make_test_runtime(limits, Some(spawner));
 
         let make_job = |rev: &str| SpaceWebhookJob::RepoRemoved {
             space_uri: "at:space/did:web:test-shed.example/blue.catbird.partridge.conversation/1-0"
@@ -391,5 +507,177 @@ mod tests {
             "third job must be shed when queue_capacity=2"
         );
         assert_eq!(runtime.webhook_dropped_jobs(), 1);
+    }
+
+    #[tokio::test]
+    async fn single_worker_handoff_drains_accepted_job_without_second_enqueue_queued() {
+        let limits = SpaceHostLimits {
+            webhook_queue_capacity: 4,
+            webhook_max_concurrency: 1,
+            ..SpaceHostLimits::default()
+        };
+        let spawner = Arc::new(crate::sim_hooks::QueuedTaskSpawner::new());
+        let runtime = make_test_runtime(limits, Some(spawner.clone()));
+        let dispatcher = Arc::clone(&runtime.webhook_dispatcher);
+
+        // Enqueue job 1, spawning the sole worker at concurrency 1.
+        assert!(runtime.enqueue_webhook_job(make_noop_job()));
+        assert_eq!(dispatcher.active_workers(), 1);
+        assert_eq!(dispatcher.queued_len(), 1);
+        assert_eq!(spawner.pending_len(), 1);
+
+        // Deterministically inject a new enqueue right after worker 1 observes
+        // an empty queue and releases `state`, before `WorkerGuard::drop` runs.
+        // No subsequent enqueue will ever arrive after this single handoff job.
+        let injected = Arc::new(AtomicBool::new(false));
+        {
+            let injected = Arc::clone(&injected);
+            let runtime_for_hook = Arc::clone(&runtime);
+            let dispatcher_for_hook = Arc::clone(&dispatcher);
+            let spawner_for_hook = Arc::clone(&spawner);
+            dispatcher.set_on_worker_retiring(Some(Arc::new(move || {
+                if !injected.swap(true, Ordering::SeqCst) {
+                    assert_eq!(
+                        dispatcher_for_hook.active_workers(),
+                        0,
+                        "worker must retire atomically under the state lock before releasing it"
+                    );
+                    assert!(
+                        runtime_for_hook.enqueue_webhook_job(make_noop_job()),
+                        "handoff job must be accepted"
+                    );
+                    assert_eq!(
+                        dispatcher_for_hook.active_workers(),
+                        1,
+                        "handoff enqueue must spawn a replacement worker"
+                    );
+                    assert_eq!(
+                        spawner_for_hook.pending_len(),
+                        1,
+                        "replacement worker must be queued on the spawner"
+                    );
+                }
+            })));
+        }
+
+        // Drive worker 1 to completion, including `WorkerGuard::drop`.
+        assert!(spawner.drain_next().await);
+        assert!(injected.load(Ordering::SeqCst));
+        assert_eq!(dispatcher.executed_jobs(), 1);
+        assert_eq!(dispatcher.queued_len(), 1);
+        assert_eq!(spawner.pending_len(), 1);
+        assert_eq!(
+            dispatcher.active_workers(),
+            1,
+            "retiring worker's Drop must not double-decrement the replacement worker"
+        );
+
+        // Drive the replacement worker without any second enqueue and confirm drain completes.
+        assert!(spawner.drain_next().await);
+        tokio::time::timeout(Duration::from_secs(2), runtime.drain_webhooks())
+            .await
+            .expect(
+                "drain_webhooks must complete for accepted handoff job without a second enqueue",
+            );
+
+        assert_eq!(dispatcher.executed_jobs(), 2);
+        assert_eq!(dispatcher.queued_len(), 0);
+        assert_eq!(dispatcher.active_workers(), 0);
+        assert_eq!(spawner.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn single_worker_handoff_drains_accepted_job_without_second_enqueue_tokio() {
+        let limits = SpaceHostLimits {
+            webhook_queue_capacity: 4,
+            webhook_max_concurrency: 1,
+            ..SpaceHostLimits::default()
+        };
+        let runtime = make_test_runtime(limits, None);
+        let dispatcher = Arc::clone(&runtime.webhook_dispatcher);
+
+        let injected = Arc::new(AtomicBool::new(false));
+        let handoff_enqueued = Arc::new(Notify::new());
+        {
+            let injected = Arc::clone(&injected);
+            let handoff_enqueued = Arc::clone(&handoff_enqueued);
+            let runtime_for_hook = Arc::clone(&runtime);
+            let dispatcher_for_hook = Arc::clone(&dispatcher);
+            dispatcher.set_on_worker_retiring(Some(Arc::new(move || {
+                if !injected.swap(true, Ordering::SeqCst) {
+                    assert_eq!(
+                        dispatcher_for_hook.active_workers(),
+                        0,
+                        "worker must retire atomically under the state lock"
+                    );
+                    assert!(
+                        runtime_for_hook.enqueue_webhook_job(make_noop_job()),
+                        "handoff job must be accepted"
+                    );
+                    handoff_enqueued.notify_one();
+                }
+            })));
+        }
+
+        // Register waiter before enqueue so the handoff notification cannot be missed.
+        let handoff_notified = handoff_enqueued.notified();
+        tokio::pin!(handoff_notified);
+        handoff_notified.as_mut().enable();
+
+        assert!(runtime.enqueue_webhook_job(make_noop_job()));
+
+        tokio::time::timeout(Duration::from_secs(2), handoff_notified)
+            .await
+            .expect("worker 1 must reach retirement and inject the handoff job");
+
+        // No second enqueue arrives; drain must complete promptly via the replacement worker.
+        tokio::time::timeout(Duration::from_secs(2), runtime.drain_webhooks())
+            .await
+            .expect("drain_webhooks must not hang after single-worker handoff");
+
+        assert_eq!(dispatcher.executed_jobs(), 2);
+        assert_eq!(dispatcher.queued_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn worker_cancellation_before_first_poll_releases_active_worker() {
+        let limits = SpaceHostLimits {
+            webhook_queue_capacity: 4,
+            webhook_max_concurrency: 1,
+            ..SpaceHostLimits::default()
+        };
+        let spawner = Arc::new(crate::sim_hooks::QueuedTaskSpawner::new());
+        let runtime = make_test_runtime(limits, Some(spawner.clone()));
+        let dispatcher = Arc::clone(&runtime.webhook_dispatcher);
+
+        assert!(runtime.enqueue_webhook_job(make_noop_job()));
+        assert_eq!(dispatcher.active_workers(), 1);
+        assert_eq!(dispatcher.queued_len(), 1);
+        assert_eq!(spawner.pending_len(), 1);
+
+        // Drop the spawned worker future before it is ever polled.
+        spawner.clear();
+        assert_eq!(spawner.pending_len(), 0);
+        assert_eq!(
+            dispatcher.active_workers(),
+            0,
+            "dropping an unpolled worker future must release active_workers"
+        );
+        assert_eq!(dispatcher.queued_len(), 1);
+
+        // A subsequent enqueue must see active_workers == 0 and spawn a worker
+        // that drains both the previously queued job and the new job.
+        assert!(runtime.enqueue_webhook_job(make_noop_job()));
+        assert_eq!(dispatcher.active_workers(), 1);
+        assert_eq!(spawner.pending_len(), 1);
+
+        assert_eq!(spawner.drain_all().await, 1);
+        tokio::time::timeout(Duration::from_secs(2), runtime.drain_webhooks())
+            .await
+            .expect("drain_webhooks must complete after replacement worker runs");
+
+        assert_eq!(dispatcher.executed_jobs(), 2);
+        assert_eq!(dispatcher.queued_len(), 0);
+        assert_eq!(dispatcher.active_workers(), 0);
     }
 }
