@@ -3206,7 +3206,7 @@ class BuildAndHealthCheckParityTests(unittest.TestCase):
             )
 
         makefile = (SERVER / "Makefile").read_text()
-        self.assertRegex(makefile, r"(?m)^health-check:\n\t\./scripts/health-check\.sh \$\(URL\)$")
+        self.assertRegex(makefile, r'(?m)^health-check:\n\t\./scripts/health-check\.sh "\$\(URL\)"$')
         self.assertNotIn("localhost:3000", makefile)
 
         stub_curl = """#!/bin/sh
@@ -3244,6 +3244,7 @@ exit 0
         for script in (self.HEALTH_CHECK, self.SMOKE_TEST):
             for label, extra_env, args, expected_prefix in (
                 ("default", {}, [], f"http://localhost:{expected_port}"),
+                ("empty-arg", {}, [""], f"http://localhost:{expected_port}"),
                 ("env-override", {"SERVER_PORT": "4123"}, [], "http://localhost:4123"),
                 ("arg-override", {"SERVER_PORT": "4123"}, ["http://127.0.0.1:4567"], "http://127.0.0.1:4567"),
             ):
@@ -3333,6 +3334,41 @@ exit 0
                     )
                     self.assertEqual(result.returncode, expected_rc, result.stdout + result.stderr)
                     self.assertEqual(count_file.read_text().strip(), "2")
+
+    def test_health_check_rejects_malformed_retry_count(self):
+        stub_curl = """#!/bin/sh
+printf 'curl %s\\n' "$*" >> "$STUB_LOG"
+exit 0
+"""
+        for bad_count in ("0", "-1", "abc", "2 3", "01"):
+            with self.subTest(max_retries=bad_count):
+                with tempfile.TemporaryDirectory(prefix="mls-health-bad-count-") as tmp:
+                    stubs = Path(tmp)
+                    curl_bin = stubs / "curl"
+                    curl_bin.write_text(stub_curl)
+                    curl_bin.chmod(0o755)
+                    log = stubs / "calls.log"
+                    log.touch()
+                    env = {
+                        "PATH": f"{stubs}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                        "STUB_LOG": str(log),
+                        "HEALTH_CHECK_MAX_RETRIES": bad_count,
+                        "HEALTH_CHECK_RETRY_DELAY": "0",
+                    }
+                    result = subprocess.run(
+                        ["bash", str(self.HEALTH_CHECK)],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn("HEALTH_CHECK_MAX_RETRIES", result.stderr)
+                    self.assertEqual(
+                        log.read_text(),
+                        "",
+                        "curl must not be called when HEALTH_CHECK_MAX_RETRIES is invalid",
+                    )
 
 
 if __name__ == "__main__":
