@@ -2490,103 +2490,12 @@ async fn check_access(
         .into_response()
 }
 
-fn write_dagcbor_head(out: &mut Vec<u8>, major: u8, val: u64) {
-    let tag = major << 5;
-    if val < 24 {
-        out.push(tag | (val as u8));
-    } else if val <= u8::MAX as u64 {
-        out.push(tag | 24);
-        out.push(val as u8);
-    } else if val <= u16::MAX as u64 {
-        out.push(tag | 25);
-        out.extend_from_slice(&(val as u16).to_be_bytes());
-    } else if val <= u32::MAX as u64 {
-        out.push(tag | 26);
-        out.extend_from_slice(&(val as u32).to_be_bytes());
-    } else {
-        out.push(tag | 27);
-        out.extend_from_slice(&val.to_be_bytes());
-    }
-}
-
-fn encode_atproto_json_item(value: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), String> {
-    if depth > 64 {
-        return Err("record nesting depth exceeds 64".into());
-    }
-    match value {
-        Value::Null => out.push(0xf6),
-        Value::Bool(false) => out.push(0xf4),
-        Value::Bool(true) => out.push(0xf5),
-        Value::Number(n) => {
-            if let Some(u) = n.as_u64() {
-                write_dagcbor_head(out, 0, u);
-            } else if let Some(i) = n.as_i64() {
-                let mag = (-1i128 - (i as i128)) as u64;
-                write_dagcbor_head(out, 1, mag);
-            } else {
-                return Err("floating-point values are forbidden in ATProto DAG-CBOR".into());
-            }
-        }
-        Value::String(s) => {
-            write_dagcbor_head(out, 3, s.len() as u64);
-            out.extend_from_slice(s.as_bytes());
-        }
-        Value::Array(arr) => {
-            write_dagcbor_head(out, 4, arr.len() as u64);
-            for item in arr {
-                encode_atproto_json_item(item, out, depth + 1)?;
-            }
-        }
-        Value::Object(map) => {
-            if map.len() == 1 {
-                if let Some(b64_val) = map.get("$bytes") {
-                    let Some(b64) = b64_val.as_str() else {
-                        return Err("$bytes value must be a base64 string".into());
-                    };
-                    let raw = crate::atproto_bytes::decode_base64(b64)
-                        .map_err(|e| format!("invalid $bytes base64: {e}"))?;
-                    write_dagcbor_head(out, 2, raw.len() as u64);
-                    out.extend_from_slice(&raw);
-                    return Ok(());
-                }
-                if let Some(link_val) = map.get("$link") {
-                    let Some(cid_str) = link_val.as_str() else {
-                        return Err("$link value must be a CID string".into());
-                    };
-                    let parsed: cid::Cid = cid_str
-                        .parse()
-                        .map_err(|e| format!("invalid $link CID: {e}"))?;
-                    write_dagcbor_head(out, 6, 42);
-                    let raw = parsed.to_bytes();
-                    write_dagcbor_head(out, 2, (raw.len() + 1) as u64);
-                    out.push(0x00);
-                    out.extend_from_slice(&raw);
-                    return Ok(());
-                }
-            }
-            let mut entries: Vec<(&str, &Value)> =
-                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            entries.sort_by(|(a, _), (b, _)| (a.len(), a.as_bytes()).cmp(&(b.len(), b.as_bytes())));
-            write_dagcbor_head(out, 5, entries.len() as u64);
-            for (k, v) in entries {
-                write_dagcbor_head(out, 3, k.len() as u64);
-                out.extend_from_slice(k.as_bytes());
-                encode_atproto_json_item(v, out, depth + 1)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 fn atproto_json_to_canonical_dagcbor(record: &Value) -> Result<Vec<u8>, String> {
-    if !record.is_object() {
-        return Err("record must be a JSON object".into());
-    }
-    let mut out = Vec::new();
-    encode_atproto_json_item(record, &mut out, 0)?;
-    if out.is_empty() || out.len() > MAX_RECORD_BYTES {
-        return Err(format!("encoded record exceeds {MAX_RECORD_BYTES} bytes"));
-    }
+    let out = labyrinth_protocol::atproto_repo::atproto_json_record_to_canonical_dagcbor(
+        record,
+        Some(MAX_RECORD_BYTES),
+    )
+    .map_err(|e| e.to_string())?;
     decode_record(&out)?;
     Ok(out)
 }
@@ -3504,16 +3413,14 @@ mod tests {
         let padded = STANDARD.encode(raw);
         assert_ne!(unpadded, padded, "the fixture must exercise padding");
 
-        let mut from_unpadded = Vec::new();
-        encode_atproto_json_item(
+        let from_unpadded = labyrinth_protocol::atproto_repo::atproto_json_to_canonical_dagcbor(
             &json!({ "ct": { "$bytes": unpadded } }),
-            &mut from_unpadded,
-            0,
         )
         .expect("unpadded $bytes is valid");
-        let mut from_padded = Vec::new();
-        encode_atproto_json_item(&json!({ "ct": { "$bytes": padded } }), &mut from_padded, 0)
-            .expect("padded $bytes is valid");
+        let from_padded = labyrinth_protocol::atproto_repo::atproto_json_to_canonical_dagcbor(
+            &json!({ "ct": { "$bytes": padded } }),
+        )
+        .expect("padded $bytes is valid");
 
         assert_eq!(from_unpadded, from_padded);
     }

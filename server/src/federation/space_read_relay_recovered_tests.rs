@@ -42,9 +42,12 @@ fn recovered_read_requires_exact_enrollment_and_revocation_absence_at_current_he
     ];
     let live = build_signed_repo_car(did, "3l2aaaaaaaaaa", &repository, &live_records).0;
     let head = |car: &[u8]| {
-        parse_verified_car_v1(car, CHAT_DEVICE_KEY_PROOF_MAX_BYTES)
-            .unwrap()
-            .0
+        labyrinth_protocol::atproto_repo::parse_verified_car_v1(
+            car,
+            labyrinth_protocol::atproto_repo::CarLimits::server(CHAT_DEVICE_KEY_PROOF_MAX_BYTES),
+        )
+        .unwrap()
+        .0
     };
     let current = head(&live);
     let verify = |enrolled: &[u8], revoked: &[u8], observed| {

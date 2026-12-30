@@ -16,16 +16,14 @@
 //!   non-inclusion before accepting any record or `404 RecordNotFound`.
 
 #[cfg(any(test, feature = "test-support"))]
-use std::{collections::BTreeMap, sync::RwLock};
 use std::{
-    collections::{HashMap, HashSet},
-    io::Cursor,
-    net::SocketAddr,
-    time::Duration,
+    collections::{BTreeMap, HashMap},
+    sync::RwLock,
 };
+use std::{net::SocketAddr, time::Duration};
 
 use crate::blue_catbird::partridge::mailbox_keys::MailboxKeys;
-use crate::space_primitives::tokens::{verify_compact, ParsedToken, SpaceTokenKind};
+use crate::space_primitives::tokens::{ParsedToken, SpaceTokenKind};
 use petrel_crypto::ATProtoJWTVerificationKey as SpaceVerifyingKey;
 use petrel_spaces::decode_p256_did_key;
 use serde::{Deserialize, Serialize};
@@ -72,11 +70,6 @@ const MAILBOX_KEYS_RECORD_MAX_BYTES: usize = 1024 * 1024;
 const CHAT_DEVICE_KEY_PROOF_MAX_BYTES: usize = 16 * 1024;
 const CHAT_DEVICE_REVOCATION_PROOF_MAX_BYTES: usize = 16 * 1024;
 const PDS_DEVICE_REVOCATION_DOMAIN: &[u8] = b"CATBIRD-CHAT-PDS-DEVICE-REVOCATION-V1\0";
-const CAR_HEADER_MAX_BYTES: usize = 64 * 1024;
-const CAR_MAX_BLOCKS: usize = 512;
-const MST_MAX_DEPTH: usize = 64;
-const DAGCBOR_MAX_DEPTH: usize = 32;
-const DAG_CBOR_CODEC: u64 = 0x71;
 const MAX_MAILBOX_EPOCH_NUMBER: i64 = 999_999_999_999;
 
 fn space_read_response_max_bytes(nsid: &str, status: reqwest::StatusCode) -> usize {
@@ -682,393 +675,21 @@ fn valid_record_key(rkey: &str) -> bool {
         })
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CarHeader {
-    roots: Vec<cid::Cid>,
-    version: u64,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct UnsignedAtprotoCommitV3 {
-    did: String,
-    rev: String,
-    data: cid::Cid,
-    prev: Option<cid::Cid>,
-    version: u64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SignedAtprotoCommitV3 {
-    did: String,
-    rev: String,
-    #[serde(with = "serde_bytes")]
-    sig: Vec<u8>,
-    data: cid::Cid,
-    prev: Option<cid::Cid>,
-    version: u64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MstTreeEntry {
-    #[serde(with = "serde_bytes")]
-    k: Vec<u8>,
-    p: usize,
-    t: Option<cid::Cid>,
-    v: cid::Cid,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MstNodeData {
-    e: Vec<MstTreeEntry>,
-    l: Option<cid::Cid>,
-}
-
-fn read_uvarint(bytes: &[u8], pos: &mut usize) -> Result<u64, SpaceRelayError> {
-    let mut value = 0u64;
-    let mut shift = 0u32;
-    for _ in 0..9 {
-        let byte = *bytes
-            .get(*pos)
-            .ok_or_else(|| SpaceRelayError::UpstreamError("truncated CAR varint".into()))?;
-        *pos += 1;
-        if byte < 0x80 {
-            if shift > 0 && byte == 0 {
-                return Err(SpaceRelayError::UpstreamError(
-                    "non-minimal CAR varint".into(),
-                ));
-            }
-            return Ok(value | ((byte as u64) << shift));
-        }
-        value |= ((byte & 0x7f) as u64) << shift;
-        shift += 7;
-    }
-    Err(SpaceRelayError::UpstreamError("CAR varint overflow".into()))
-}
-
-fn read_cbor_uint(bytes: &[u8], pos: &mut usize, info: u8) -> Result<u64, SpaceRelayError> {
-    match info {
-        0..=23 => Ok(info as u64),
-        24 => {
-            let v = *bytes
-                .get(*pos)
-                .ok_or_else(|| SpaceRelayError::UpstreamError("truncated CBOR uint8".into()))?;
-            *pos += 1;
-            if v < 24 {
-                return Err(SpaceRelayError::UpstreamError(
-                    "non-canonical CBOR uint8".into(),
-                ));
-            }
-            Ok(v as u64)
-        }
-        25 => {
-            let slice = bytes
-                .get(*pos..pos.saturating_add(2))
-                .filter(|s| s.len() == 2)
-                .ok_or_else(|| SpaceRelayError::UpstreamError("truncated CBOR uint16".into()))?;
-            *pos += 2;
-            let v = u16::from_be_bytes([slice[0], slice[1]]);
-            if v <= u8::MAX as u16 {
-                return Err(SpaceRelayError::UpstreamError(
-                    "non-canonical CBOR uint16".into(),
-                ));
-            }
-            Ok(v as u64)
-        }
-        26 => {
-            let slice = bytes
-                .get(*pos..pos.saturating_add(4))
-                .filter(|s| s.len() == 4)
-                .ok_or_else(|| SpaceRelayError::UpstreamError("truncated CBOR uint32".into()))?;
-            *pos += 4;
-            let v = u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]);
-            if v <= u16::MAX as u32 {
-                return Err(SpaceRelayError::UpstreamError(
-                    "non-canonical CBOR uint32".into(),
-                ));
-            }
-            Ok(v as u64)
-        }
-        27 => {
-            let slice = bytes
-                .get(*pos..pos.saturating_add(8))
-                .filter(|s| s.len() == 8)
-                .ok_or_else(|| SpaceRelayError::UpstreamError("truncated CBOR uint64".into()))?;
-            *pos += 8;
-            let v = u64::from_be_bytes([
-                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-            ]);
-            if v <= u32::MAX as u64 {
-                return Err(SpaceRelayError::UpstreamError(
-                    "non-canonical CBOR uint64".into(),
-                ));
-            }
-            Ok(v)
-        }
-        _ => Err(SpaceRelayError::UpstreamError(
-            "indefinite or reserved CBOR additional info".into(),
-        )),
-    }
-}
-
-fn verify_canonical_dagcbor_item(
-    bytes: &[u8],
-    pos: &mut usize,
-    depth: usize,
-) -> Result<(), SpaceRelayError> {
-    if depth > DAGCBOR_MAX_DEPTH {
-        return Err(SpaceRelayError::UpstreamError(
-            "DAG-CBOR nesting depth exceeded".into(),
-        ));
-    }
-    let head = *bytes
-        .get(*pos)
-        .ok_or_else(|| SpaceRelayError::UpstreamError("truncated DAG-CBOR item".into()))?;
-    *pos += 1;
-    let major = head >> 5;
-    let info = head & 0x1f;
-    match major {
-        0 | 1 => {
-            read_cbor_uint(bytes, pos, info)?;
-            Ok(())
-        }
-        2 => {
-            let len = usize::try_from(read_cbor_uint(bytes, pos, info)?)
-                .map_err(|_| SpaceRelayError::UpstreamError("CBOR bytes length overflow".into()))?;
-            let end = pos
-                .checked_add(len)
-                .filter(|&end| end <= bytes.len())
-                .ok_or_else(|| SpaceRelayError::UpstreamError("truncated CBOR bytes".into()))?;
-            *pos = end;
-            Ok(())
-        }
-        3 => {
-            let len = usize::try_from(read_cbor_uint(bytes, pos, info)?)
-                .map_err(|_| SpaceRelayError::UpstreamError("CBOR text length overflow".into()))?;
-            let end = pos
-                .checked_add(len)
-                .filter(|&end| end <= bytes.len())
-                .ok_or_else(|| SpaceRelayError::UpstreamError("truncated CBOR text".into()))?;
-            std::str::from_utf8(&bytes[*pos..end])
-                .map_err(|_| SpaceRelayError::UpstreamError("invalid UTF-8 in CBOR text".into()))?;
-            *pos = end;
-            Ok(())
-        }
-        4 => {
-            let count = usize::try_from(read_cbor_uint(bytes, pos, info)?)
-                .map_err(|_| SpaceRelayError::UpstreamError("CBOR array length overflow".into()))?;
-            for _ in 0..count {
-                verify_canonical_dagcbor_item(bytes, pos, depth + 1)?;
-            }
-            Ok(())
-        }
-        5 => {
-            let count = usize::try_from(read_cbor_uint(bytes, pos, info)?)
-                .map_err(|_| SpaceRelayError::UpstreamError("CBOR map length overflow".into()))?;
-            let mut prev_key: Option<&[u8]> = None;
-            for _ in 0..count {
-                let key_head = *bytes.get(*pos).ok_or_else(|| {
-                    SpaceRelayError::UpstreamError("truncated CBOR map key".into())
-                })?;
-                if (key_head >> 5) != 3 {
-                    return Err(SpaceRelayError::UpstreamError(
-                        "DAG-CBOR map key must be a UTF-8 string".into(),
-                    ));
-                }
-                *pos += 1;
-                let key_len = usize::try_from(read_cbor_uint(bytes, pos, key_head & 0x1f)?)
-                    .map_err(|_| {
-                        SpaceRelayError::UpstreamError("CBOR map key length overflow".into())
-                    })?;
-                let key_end = pos
-                    .checked_add(key_len)
-                    .filter(|&end| end <= bytes.len())
-                    .ok_or_else(|| {
-                        SpaceRelayError::UpstreamError("truncated CBOR map key".into())
-                    })?;
-                let key_slice = &bytes[*pos..key_end];
-                std::str::from_utf8(key_slice).map_err(|_| {
-                    SpaceRelayError::UpstreamError("invalid UTF-8 in CBOR map key".into())
-                })?;
-                if let Some(prev) = prev_key {
-                    if (prev.len(), prev) >= (key_slice.len(), key_slice) {
-                        return Err(SpaceRelayError::UpstreamError(
-                            "non-canonical or duplicate DAG-CBOR map key order".into(),
-                        ));
-                    }
-                }
-                prev_key = Some(key_slice);
-                *pos = key_end;
-                verify_canonical_dagcbor_item(bytes, pos, depth + 1)?;
-            }
-            Ok(())
-        }
-        6 => {
-            let tag = read_cbor_uint(bytes, pos, info)?;
-            if tag != 42 {
-                return Err(SpaceRelayError::UpstreamError(
-                    "unsupported CBOR tag in DAG-CBOR".into(),
-                ));
-            }
-            let payload_head = *bytes
-                .get(*pos)
-                .ok_or_else(|| SpaceRelayError::UpstreamError("truncated CBOR CID tag".into()))?;
-            if (payload_head >> 5) != 2 {
-                return Err(SpaceRelayError::UpstreamError(
-                    "DAG-CBOR tag 42 payload must be byte string".into(),
-                ));
-            }
-            *pos += 1;
-            let len = usize::try_from(read_cbor_uint(bytes, pos, payload_head & 0x1f)?).map_err(
-                |_| SpaceRelayError::UpstreamError("CBOR CID tag length overflow".into()),
-            )?;
-            let end = pos
-                .checked_add(len)
-                .filter(|&end| end <= bytes.len())
-                .ok_or_else(|| SpaceRelayError::UpstreamError("truncated CBOR CID bytes".into()))?;
-            let cid_bytes = &bytes[*pos..end];
-            if cid_bytes.first() != Some(&0x00) {
-                return Err(SpaceRelayError::UpstreamError(
-                    "DAG-CBOR tag 42 CID missing identity multibase prefix".into(),
-                ));
-            }
-            let parsed = cid::Cid::try_from(&cid_bytes[1..])
-                .map_err(|_| SpaceRelayError::UpstreamError("invalid CID inside tag 42".into()))?;
-            if parsed.to_bytes().as_slice() != &cid_bytes[1..] {
-                return Err(SpaceRelayError::UpstreamError(
-                    "non-canonical CID bytes inside tag 42".into(),
-                ));
-            }
-            *pos = end;
-            Ok(())
-        }
-        7 => match info {
-            20..=22 => Ok(()),
-            _ => Err(SpaceRelayError::UpstreamError(
-                "floats and undefined are forbidden in ATProto DAG-CBOR".into(),
-            )),
-        },
-        _ => Err(SpaceRelayError::UpstreamError("invalid CBOR major".into())),
-    }
-}
-
-fn verify_canonical_dagcbor(bytes: &[u8]) -> Result<(), SpaceRelayError> {
-    let mut pos = 0usize;
-    verify_canonical_dagcbor_item(bytes, &mut pos, 0)?;
-    if pos != bytes.len() {
-        return Err(SpaceRelayError::UpstreamError(
-            "trailing bytes after DAG-CBOR block".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn parse_verified_car_v1(
-    car_bytes: &[u8],
-    max_bytes: usize,
-) -> Result<(cid::Cid, HashMap<cid::Cid, Vec<u8>>), SpaceRelayError> {
-    if car_bytes.is_empty() || car_bytes.len() > max_bytes {
-        return Err(SpaceRelayError::UpstreamError(
-            "CARv1 response empty or exceeds size ceiling".into(),
-        ));
-    }
-    let mut pos = 0usize;
-    let header_len = usize::try_from(read_uvarint(car_bytes, &mut pos)?)
-        .map_err(|_| SpaceRelayError::UpstreamError("CAR header length overflow".into()))?;
-    if !(1..=CAR_HEADER_MAX_BYTES).contains(&header_len) {
-        return Err(SpaceRelayError::UpstreamError(
-            "CAR header length outside [1, 65536]".into(),
-        ));
-    }
-    let header_end = pos
-        .checked_add(header_len)
-        .filter(|&end| end <= car_bytes.len())
-        .ok_or_else(|| SpaceRelayError::UpstreamError("truncated CAR header".into()))?;
-    let header_bytes = &car_bytes[pos..header_end];
-    pos = header_end;
-    verify_canonical_dagcbor(header_bytes)?;
-    let header: CarHeader = serde_ipld_dagcbor::from_slice(header_bytes)
-        .map_err(|_| SpaceRelayError::UpstreamError("malformed CARv1 header".into()))?;
-    if header.version != 1 || header.roots.len() != 1 {
-        return Err(SpaceRelayError::UpstreamError(
-            "CARv1 header must have version 1 and exactly 1 root CID".into(),
-        ));
-    }
-    let root_cid = header.roots[0];
-
-    let mut blocks = HashMap::new();
-    while pos < car_bytes.len() {
-        if blocks.len() >= CAR_MAX_BLOCKS {
-            return Err(SpaceRelayError::UpstreamError(
-                "CARv1 block count exceeds 512".into(),
-            ));
-        }
-        let section_len = usize::try_from(read_uvarint(car_bytes, &mut pos)?)
-            .map_err(|_| SpaceRelayError::UpstreamError("CAR section length overflow".into()))?;
-        if section_len == 0 {
-            return Err(SpaceRelayError::UpstreamError(
-                "empty CAR block section".into(),
-            ));
-        }
-        let section_end = pos
-            .checked_add(section_len)
-            .filter(|&end| end <= car_bytes.len())
-            .ok_or_else(|| SpaceRelayError::UpstreamError("truncated CAR block section".into()))?;
-        let section = &car_bytes[pos..section_end];
-        pos = section_end;
-
-        let mut reader = Cursor::new(section);
-        let block_cid = cid::Cid::read_bytes(&mut reader)
-            .map_err(|_| SpaceRelayError::UpstreamError("malformed CID in CAR section".into()))?;
-        let cid_len = usize::try_from(reader.position())
-            .map_err(|_| SpaceRelayError::UpstreamError("CAR CID length overflow".into()))?;
-        let _data_len = section_len
-            .checked_sub(cid_len)
-            .ok_or_else(|| SpaceRelayError::UpstreamError("CAR section shorter than CID".into()))?;
-        if block_cid.to_bytes().as_slice() != &section[..cid_len] {
-            return Err(SpaceRelayError::UpstreamError(
-                "non-canonical CID encoding in CAR block".into(),
-            ));
-        }
-        if block_cid.version() != cid::Version::V1 || block_cid.codec() != DAG_CBOR_CODEC {
-            return Err(SpaceRelayError::UpstreamError(
-                "CAR block must use CIDv1 dag-cbor (0x71)".into(),
-            ));
-        }
-        let block_data = &section[cid_len..];
-        verify_canonical_dagcbor(block_data)?;
-        if petrel_core::Cid::for_dag_cbor(block_data).as_bytes() != block_cid.to_bytes() {
-            return Err(SpaceRelayError::UpstreamError(
-                "CAR block CID digest mismatch".into(),
-            ));
-        }
-        if blocks.insert(block_cid, block_data.to_vec()).is_some() {
-            return Err(SpaceRelayError::UpstreamError(
-                "duplicate CID block in CAR proof".into(),
-            ));
-        }
-    }
-
-    if !blocks.contains_key(&root_cid) {
-        return Err(SpaceRelayError::UpstreamError(
-            "CARv1 proof missing root commit block".into(),
-        ));
-    }
-    Ok((root_cid, blocks))
-}
-
-fn verify_atproto_v3_commit(
-    commit_bytes: &[u8],
-    expected_did: &str,
+fn space_verifying_key_to_multikey(
     atproto_key: &SpaceVerifyingKey,
-) -> Result<cid::Cid, SpaceRelayError> {
-    let (root, authenticated) = atproto_commit_signature(commit_bytes, expected_did, atproto_key)?;
-    require_current_signature(authenticated)?;
-    Ok(root)
+) -> Result<labyrinth_protocol::DecodedMultikey, SpaceRelayError> {
+    let pk = atproto_key
+        .public_key()
+        .map_err(|_| SpaceRelayError::UpstreamError("invalid target #atproto public key".into()))?;
+    let bytes: [u8; 33] = *pk.compressed_representation();
+    match pk.curve() {
+        petrel_crypto::curve::ATProtoKeyCurve::P256 => {
+            Ok(labyrinth_protocol::DecodedMultikey::P256(bytes))
+        }
+        petrel_crypto::curve::ATProtoKeyCurve::Secp256k1 => {
+            Ok(labyrinth_protocol::DecodedMultikey::Secp256k1(bytes))
+        }
+    }
 }
 
 fn require_current_signature(authenticated: bool) -> Result<(), SpaceRelayError> {
@@ -1078,197 +699,6 @@ fn require_current_signature(authenticated: bool) -> Result<(), SpaceRelayError>
         Err(SpaceRelayError::UpstreamError(
             "ATProto commit signature failed verification under target #atproto key".into(),
         ))
-    }
-}
-
-fn atproto_commit_signature(
-    commit_bytes: &[u8],
-    expected_did: &str,
-    atproto_key: &SpaceVerifyingKey,
-) -> Result<(cid::Cid, bool), SpaceRelayError> {
-    let commit: SignedAtprotoCommitV3 = serde_ipld_dagcbor::from_slice(commit_bytes)
-        .map_err(|_| SpaceRelayError::UpstreamError("malformed ATProto v3 commit".into()))?;
-    if commit.version != 3 {
-        return Err(SpaceRelayError::UpstreamError(
-            "ATProto commit version must be 3".into(),
-        ));
-    }
-    if commit.did != expected_did {
-        return Err(SpaceRelayError::UpstreamError(
-            "ATProto commit DID does not match target DID".into(),
-        ));
-    }
-    if crate::space_primitives::decode_tid_micros(&commit.rev).is_none() {
-        return Err(SpaceRelayError::UpstreamError(
-            "ATProto commit rev is not a valid TID".into(),
-        ));
-    }
-    if commit.sig.len() != 64 {
-        return Err(SpaceRelayError::UpstreamError(
-            "ATProto commit signature must be 64 bytes".into(),
-        ));
-    }
-    let unsigned = UnsignedAtprotoCommitV3 {
-        did: commit.did,
-        rev: commit.rev,
-        data: commit.data,
-        prev: commit.prev,
-        version: commit.version,
-    };
-    let unsigned_bytes = serde_ipld_dagcbor::to_vec(&unsigned).map_err(|_| {
-        SpaceRelayError::UpstreamError("failed to encode unsigned ATProto commit".into())
-    })?;
-    Ok((
-        commit.data,
-        verify_compact(
-            atproto_key,
-            match atproto_key {
-                SpaceVerifyingKey::P256(_) => "ES256",
-                SpaceVerifyingKey::Secp256k1(_) => "ES256K",
-            },
-            &unsigned_bytes,
-            &commit.sig,
-        ),
-    ))
-}
-
-fn walk_mst_proof(
-    blocks: &HashMap<cid::Cid, Vec<u8>>,
-    node_cid: cid::Cid,
-    target_key: &[u8],
-    lower_bound: Option<&[u8]>,
-    upper_bound: Option<&[u8]>,
-    visited: &mut HashSet<cid::Cid>,
-    depth: usize,
-) -> Result<Option<cid::Cid>, SpaceRelayError> {
-    if depth > MST_MAX_DEPTH {
-        return Err(SpaceRelayError::UpstreamError(
-            "MST proof exceeded maximum depth".into(),
-        ));
-    }
-    if !visited.insert(node_cid) {
-        return Err(SpaceRelayError::UpstreamError(
-            "cycle detected in MST proof".into(),
-        ));
-    }
-    let node_bytes = blocks.get(&node_cid).ok_or_else(|| {
-        SpaceRelayError::UpstreamError("missing MST node block in CAR proof".into())
-    })?;
-    let node: MstNodeData = serde_ipld_dagcbor::from_slice(node_bytes)
-        .map_err(|_| SpaceRelayError::UpstreamError("malformed MST node block".into()))?;
-    // A node may have no entries of its own and only a left subtree: the reference PDS
-    // writes one wherever a key sits more than one layer below its parent. Only a node
-    // below the root with neither entries nor a subtree is malformed. Bounds, depth and
-    // cycle checks apply to the subtree exactly as they do below an entry.
-    if depth > 0 && node.e.is_empty() && node.l.is_none() {
-        return Err(SpaceRelayError::UpstreamError(
-            "non-root MST node cannot be empty".into(),
-        ));
-    }
-
-    let mut keys: Vec<Vec<u8>> = Vec::with_capacity(node.e.len());
-    for (idx, entry) in node.e.iter().enumerate() {
-        if entry.k.is_empty() {
-            return Err(SpaceRelayError::UpstreamError(
-                "MST entry key suffix cannot be empty".into(),
-            ));
-        }
-        let full_key = if idx == 0 {
-            if entry.p != 0 {
-                return Err(SpaceRelayError::UpstreamError(
-                    "first MST entry must have zero prefix length".into(),
-                ));
-            }
-            entry.k.clone()
-        } else {
-            let prev = &keys[idx - 1];
-            if entry.p > prev.len() {
-                return Err(SpaceRelayError::UpstreamError(
-                    "MST entry prefix length exceeds previous key".into(),
-                ));
-            }
-            if entry.p < prev.len() && prev[entry.p] == entry.k[0] {
-                return Err(SpaceRelayError::UpstreamError(
-                    "non-canonical MST entry prefix length".into(),
-                ));
-            }
-            let mut full = Vec::with_capacity(entry.p + entry.k.len());
-            full.extend_from_slice(&prev[..entry.p]);
-            full.extend_from_slice(&entry.k);
-            if prev.as_slice() >= full.as_slice() {
-                return Err(SpaceRelayError::UpstreamError(
-                    "MST entries are not in strict lexicographic order".into(),
-                ));
-            }
-            full
-        };
-        if std::str::from_utf8(&full_key).is_err() {
-            return Err(SpaceRelayError::UpstreamError(
-                "MST entry key is not valid UTF-8".into(),
-            ));
-        }
-        if let Some(lo) = lower_bound {
-            if full_key.as_slice() <= lo {
-                return Err(SpaceRelayError::UpstreamError(
-                    "MST entry key violates parent lower bound".into(),
-                ));
-            }
-        }
-        if let Some(hi) = upper_bound {
-            if full_key.as_slice() >= hi {
-                return Err(SpaceRelayError::UpstreamError(
-                    "MST entry key violates parent upper bound".into(),
-                ));
-            }
-        }
-        keys.push(full_key);
-    }
-
-    if keys.is_empty() {
-        return match node.l {
-            Some(left_cid) => walk_mst_proof(
-                blocks,
-                left_cid,
-                target_key,
-                lower_bound,
-                upper_bound,
-                visited,
-                depth + 1,
-            ),
-            None => Ok(None),
-        };
-    }
-
-    match keys.binary_search_by(|candidate| candidate.as_slice().cmp(target_key)) {
-        Ok(idx) => Ok(Some(node.e[idx].v)),
-        Err(0) => match node.l {
-            Some(left_cid) => walk_mst_proof(
-                blocks,
-                left_cid,
-                target_key,
-                lower_bound,
-                Some(keys[0].as_slice()),
-                visited,
-                depth + 1,
-            ),
-            None => Ok(None),
-        },
-        Err(insert_pos) => {
-            let idx = insert_pos - 1;
-            let next_upper = keys.get(insert_pos).map(Vec::as_slice).or(upper_bound);
-            match node.e[idx].t {
-                Some(sub_cid) => walk_mst_proof(
-                    blocks,
-                    sub_cid,
-                    target_key,
-                    Some(keys[idx].as_slice()),
-                    next_upper,
-                    visited,
-                    depth + 1,
-                ),
-                None => Ok(None),
-            }
-        }
     }
 }
 
@@ -1362,22 +792,25 @@ fn verify_mailbox_keys_car_proof(
     rkey: &str,
     atproto_key: &SpaceVerifyingKey,
 ) -> Result<Option<bytes::Bytes>, SpaceRelayError> {
-    let (root_cid, blocks) = parse_verified_car_v1(car_bytes, MAILBOX_KEYS_RECORD_MAX_BYTES)?;
+    let (root_cid, blocks) = labyrinth_protocol::atproto_repo::parse_verified_car_v1(
+        car_bytes,
+        labyrinth_protocol::atproto_repo::CarLimits::server(MAILBOX_KEYS_RECORD_MAX_BYTES),
+    )
+    .map_err(|e| SpaceRelayError::UpstreamError(e.to_string()))?;
     let commit_bytes = blocks
         .get(&root_cid)
         .ok_or_else(|| SpaceRelayError::UpstreamError("missing root commit block".into()))?;
-    let mst_root_cid = verify_atproto_v3_commit(commit_bytes, target_did, atproto_key)?;
+    let multikey = space_verifying_key_to_multikey(atproto_key)?;
+    let mst_root_cid = labyrinth_protocol::atproto_repo::verify_atproto_v3_commit(
+        commit_bytes,
+        target_did,
+        &multikey,
+    )
+    .map_err(|e| SpaceRelayError::UpstreamError(e.to_string()))?;
     let mst_key = format!("blue.catbird.partridge.mailboxKeys/{rkey}");
-    let mut visited = HashSet::new();
-    let Some(record_cid) = walk_mst_proof(
-        &blocks,
-        mst_root_cid,
-        mst_key.as_bytes(),
-        None,
-        None,
-        &mut visited,
-        0,
-    )?
+    let Some(record_cid) =
+        labyrinth_protocol::atproto_repo::walk_mst_proof(&blocks, mst_root_cid, mst_key.as_bytes())
+            .map_err(|e| SpaceRelayError::UpstreamError(e.to_string()))?
     else {
         return Ok(None);
     };
@@ -1503,7 +936,11 @@ fn device_record_at_head(
     observed_head: Option<cid::Cid>,
 ) -> Result<(Option<Vec<u8>>, bool), SpaceRelayError> {
     check_canonical_device_id(device_id)?;
-    let (root_cid, mut blocks) = parse_verified_car_v1(car_bytes, max_bytes)?;
+    let (root_cid, mut blocks) = labyrinth_protocol::atproto_repo::parse_verified_car_v1(
+        car_bytes,
+        labyrinth_protocol::atproto_repo::CarLimits::server(max_bytes),
+    )
+    .map_err(|e| SpaceRelayError::UpstreamError(e.to_string()))?;
     if observed_head.is_some_and(|head| head != root_cid) {
         return Err(SpaceRelayError::UpstreamUnavailable(
             "the actor's repository head changed during the device authority read".into(),
@@ -1512,17 +949,14 @@ fn device_record_at_head(
     let commit = blocks
         .get(&root_cid)
         .ok_or_else(|| SpaceRelayError::UpstreamError("missing root commit block".into()))?;
-    let (tree, signed) = atproto_commit_signature(commit, did, atproto_key)?;
+    let multikey = space_verifying_key_to_multikey(atproto_key)?;
+    let inspected =
+        labyrinth_protocol::atproto_repo::inspect_atproto_v3_commit(commit, did, &multikey)
+            .map_err(|e| SpaceRelayError::UpstreamError(e.to_string()))?;
     let path = format!("{collection}/{device_id}");
-    let record = walk_mst_proof(
-        &blocks,
-        tree,
-        path.as_bytes(),
-        None,
-        None,
-        &mut HashSet::new(),
-        0,
-    )?;
+    let record =
+        labyrinth_protocol::atproto_repo::walk_mst_proof(&blocks, inspected.data, path.as_bytes())
+            .map_err(|e| SpaceRelayError::UpstreamError(e.to_string()))?;
     let bytes = record
         .map(|cid| {
             blocks.remove(&cid).ok_or_else(|| {
@@ -1532,7 +966,7 @@ fn device_record_at_head(
             })
         })
         .transpose()?;
-    Ok((bytes, signed))
+    Ok((bytes, inspected.signature_valid))
 }
 
 /// When the original commit no longer verifies under the account's current key, require
@@ -2545,102 +1979,15 @@ pub mod test_car_builder {
         .await;
     }
 
-    fn write_cbor_head(out: &mut Vec<u8>, major: u8, val: u64) {
-        let prefix = major << 5;
-        if val < 24 {
-            out.push(prefix | (val as u8));
-        } else if val <= u8::MAX as u64 {
-            out.push(prefix | 24);
-            out.push(val as u8);
-        } else if val <= u16::MAX as u64 {
-            out.push(prefix | 25);
-            out.extend_from_slice(&(val as u16).to_be_bytes());
-        } else if val <= u32::MAX as u64 {
-            out.push(prefix | 26);
-            out.extend_from_slice(&(val as u32).to_be_bytes());
-        } else {
-            out.push(prefix | 27);
-            out.extend_from_slice(&val.to_be_bytes());
-        }
-    }
-
-    pub fn encode_uvarint(mut val: u64, out: &mut Vec<u8>) {
-        while val >= 0x80 {
-            out.push(((val as u8) & 0x7f) | 0x80);
-            val >>= 7;
-        }
-        out.push(val as u8);
-    }
-
-    pub fn encode_cid_link(cid: &cid::Cid, out: &mut Vec<u8>) {
-        write_cbor_head(out, 6, 42);
-        let raw = cid.to_bytes();
-        write_cbor_head(out, 2, (raw.len() + 1) as u64);
-        out.push(0x00);
-        out.extend_from_slice(&raw);
+    pub fn encode_uvarint(val: u64, out: &mut Vec<u8>) {
+        labyrinth_protocol::atproto_repo::write_uvarint(out, val);
     }
 
     /// Encode an ATProto JSON value (`{"$bytes": ...}`, `{"$link": ...}`, primitives, arrays,
     /// objects) as canonical IPLD DAG-CBOR with `(key.len(), key)` sorted map keys.
     pub fn json_to_canonical_dagcbor(value: &Value) -> Vec<u8> {
-        let mut out = Vec::new();
-        encode_json_item(value, &mut out);
-        out
-    }
-
-    fn encode_json_item(value: &Value, out: &mut Vec<u8>) {
-        match value {
-            Value::Null => out.push(0xf6),
-            Value::Bool(false) => out.push(0xf4),
-            Value::Bool(true) => out.push(0xf5),
-            Value::Number(n) => {
-                if let Some(u) = n.as_u64() {
-                    write_cbor_head(out, 0, u);
-                } else if let Some(i) = n.as_i64() {
-                    assert!(i < 0);
-                    let mag = (-1i128 - (i as i128)) as u64;
-                    write_cbor_head(out, 1, mag);
-                } else {
-                    panic!("floats not allowed in ATProto DAG-CBOR");
-                }
-            }
-            Value::String(s) => {
-                write_cbor_head(out, 3, s.len() as u64);
-                out.extend_from_slice(s.as_bytes());
-            }
-            Value::Array(arr) => {
-                write_cbor_head(out, 4, arr.len() as u64);
-                for item in arr {
-                    encode_json_item(item, out);
-                }
-            }
-            Value::Object(map) => {
-                if map.len() == 1 {
-                    if let Some(Value::String(b64)) = map.get("$bytes") {
-                        let raw = STANDARD.decode(b64).expect("valid $bytes base64");
-                        write_cbor_head(out, 2, raw.len() as u64);
-                        out.extend_from_slice(&raw);
-                        return;
-                    }
-                    if let Some(Value::String(cid_str)) = map.get("$link") {
-                        let parsed: cid::Cid = cid_str.parse().expect("valid $link CID");
-                        encode_cid_link(&parsed, out);
-                        return;
-                    }
-                }
-                let mut entries: Vec<(&str, &Value)> =
-                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                entries.sort_by(|(a, _), (b, _)| {
-                    (a.len(), a.as_bytes()).cmp(&(b.len(), b.as_bytes()))
-                });
-                write_cbor_head(out, 5, entries.len() as u64);
-                for (k, v) in entries {
-                    write_cbor_head(out, 3, k.len() as u64);
-                    out.extend_from_slice(k.as_bytes());
-                    encode_json_item(v, out);
-                }
-            }
-        }
+        labyrinth_protocol::atproto_repo::atproto_json_to_canonical_dagcbor(value)
+            .expect("valid ATProto JSON for canonical DAG-CBOR")
     }
 
     /// Build a signed CARv1 proof over a flat MST leaf containing `records` (sorted automatically
