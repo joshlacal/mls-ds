@@ -25,7 +25,7 @@ use std::{
 };
 
 use crate::blue_catbird::partridge::mailbox_keys::MailboxKeys;
-use crate::space_host::tokens::{verify_compact, ParsedToken, SpaceTokenKind};
+use crate::space_primitives::tokens::{verify_compact, ParsedToken, SpaceTokenKind};
 use petrel_crypto::ATProtoJWTVerificationKey as SpaceVerifyingKey;
 use petrel_spaces::decode_p256_did_key;
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,12 @@ pub const ALLOWED_SPACE_READ_NSIDS: &[&str] = &[
     "com.atproto.space.getBlob",
 ];
 
+/// Record reads cover 1 MiB `MAX_RECORD_BYTES` payloads plus JSON envelope
+/// fields and base64 expansion for binary values.
+const SPACE_RECORD_RESPONSE_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// List reads (`listRecords`, `listRepoOps`) cover `atproto-spacesd`'s 4 MiB
+/// `MAX_LIST_RECORDS_RESPONSE_BYTES` page budget plus JSON framing overhead.
+const SPACE_LIST_RESPONSE_MAX_BYTES: usize = 5 * 1024 * 1024;
 /// Blob reads cover the client's 10 MiB encrypted-attachment ceiling plus
 /// framing overhead. Repository exports are larger but still explicitly
 /// bounded because this relay currently returns one in-memory HTTP body.
@@ -78,8 +84,15 @@ fn space_read_response_max_bytes(nsid: &str, status: reqwest::StatusCode) -> usi
         return ERROR_RESPONSE_MAX_BYTES;
     }
     match nsid {
+        "com.atproto.space.getRecord" => SPACE_RECORD_RESPONSE_MAX_BYTES,
+        "com.atproto.space.listRecords" | "com.atproto.space.listRepoOps" => {
+            SPACE_LIST_RESPONSE_MAX_BYTES
+        }
         "com.atproto.space.getBlob" => SPACE_BLOB_RESPONSE_MAX_BYTES,
         "com.atproto.space.getRepo" => SPACE_REPO_RESPONSE_MAX_BYTES,
+        "com.atproto.space.listWriters"
+        | "com.atproto.space.getSpace"
+        | "com.atproto.space.getLatestCommit" => ORDINARY_DS_CONTROL_MAX_BYTES,
         _ => ORDINARY_DS_CONTROL_MAX_BYTES,
     }
 }
@@ -520,7 +533,7 @@ pub async fn relay_space_credential_with_options(
     let authority_did = crate::identity::canonical_did(authority_did);
     // Strict: exactly `at:space/{authorityDid}/{spaceType}/{skey}`, the string the
     // authority's credential `sub` must then equal.
-    let space = crate::space_host::parse_strict_space_ref(space_uri).ok_or_else(|| {
+    let space = crate::space_primitives::parse_strict_space_ref(space_uri).ok_or_else(|| {
         SpaceRelayError::InvalidRequest(
             "space must be an at:space/{did}/{spaceType}/{skey} Space ref".into(),
         )
@@ -533,7 +546,7 @@ pub async fn relay_space_credential_with_options(
     decode_p256_did_key(credential_key)
         .map_err(|e| SpaceRelayError::InvalidRequest(e.to_string()))?;
     if let Some(rev) = options.space_rev {
-        if crate::space_host::decode_tid_micros(rev).is_none() {
+        if crate::space_primitives::decode_tid_micros(rev).is_none() {
             return Err(SpaceRelayError::InvalidRequest(
                 "spaceRev must be a canonical 13-character TID".into(),
             ));
@@ -609,7 +622,7 @@ pub async fn relay_space_credential_with_options(
     let upstream: UpstreamCredentialOutput = serde_json::from_slice(&bytes)
         .map_err(|e| SpaceRelayError::UpstreamError(e.to_string()))?;
     if let Some(ref rev) = upstream.space_rev {
-        if crate::space_host::decode_tid_micros(rev).is_none() {
+        if crate::space_primitives::decode_tid_micros(rev).is_none() {
             return Err(SpaceRelayError::UpstreamError(
                 "upstream authorizeSpaceSync returned malformed spaceRev".into(),
             ));
@@ -1077,7 +1090,7 @@ fn atproto_commit_signature(
             "ATProto commit DID does not match target DID".into(),
         ));
     }
-    if crate::space_host::decode_tid_micros(&commit.rev).is_none() {
+    if crate::space_primitives::decode_tid_micros(&commit.rev).is_none() {
         return Err(SpaceRelayError::UpstreamError(
             "ATProto commit rev is not a valid TID".into(),
         ));
@@ -1568,7 +1581,7 @@ pub(super) async fn verify_peer_deletion_evidence(
     evidence
         .check_shape()
         .map_err(SpaceRelayError::InvalidRequest)?;
-    let write: crate::labyrinth::auth::WriteBodyWire =
+    let write: crate::account_erasure::WriteBodyWire =
         serde_json::from_slice(&evidence.actor_write.write_body)
             .map_err(|_| SpaceRelayError::InvalidRequest("malformed actorWrite".into()))?;
     let mut authenticated = evidence.clone();
@@ -1692,7 +1705,7 @@ pub(crate) fn verify_account_deletion_evidence(
             "missing signed deletion payload".into(),
         ));
     }
-    let write: crate::labyrinth::auth::WriteBodyWire =
+    let write: crate::account_erasure::WriteBodyWire =
         serde_json::from_slice(&evidence.actor_write.write_body)
             .map_err(|_| SpaceRelayError::InvalidRequest("malformed actorWrite".into()))?;
     let key_car = evidence
@@ -1721,7 +1734,7 @@ pub(crate) fn verify_account_deletion_evidence(
     let signature = ed25519_dalek::Signature::from_slice(&evidence.actor_write.signature)
         .map_err(|_| SpaceRelayError::InvalidRequest("invalid deletion signature length".into()))?;
     let bytes = [
-        crate::labyrinth::auth::WRITE_DOMAIN,
+        crate::account_erasure::WRITE_DOMAIN,
         evidence.actor_write.write_body.as_slice(),
     ]
     .concat();
@@ -2349,6 +2362,33 @@ pub async fn relay_space_read_with_headers(
     let body = collect_bounded(resp, ResponseBodyBudget::new(max_bytes, deadline))
         .await
         .map_err(|error| {
+            match &error {
+                OutboundBodyError::DeclaredTooLarge {
+                    declared_bytes,
+                    max_bytes: budget_max_bytes,
+                } => {
+                    tracing::warn!(
+                        nsid,
+                        status = status.as_u16(),
+                        declared_bytes = *declared_bytes,
+                        max_bytes = *budget_max_bytes,
+                        "upstream Space read response declared body exceeded relay budget"
+                    );
+                }
+                OutboundBodyError::StreamedTooLarge {
+                    observed_at_least_bytes,
+                    max_bytes: budget_max_bytes,
+                } => {
+                    tracing::warn!(
+                        nsid,
+                        status = status.as_u16(),
+                        observed_at_least_bytes = *observed_at_least_bytes,
+                        max_bytes = *budget_max_bytes,
+                        "upstream Space read response streamed body exceeded relay budget"
+                    );
+                }
+                _ => {}
+            }
             if retryable_status(status) || body_read_was_transient(&error) {
                 SpaceRelayError::UpstreamUnavailable(error.to_string())
             } else {
@@ -2707,7 +2747,7 @@ mod tests {
     };
     use super::*;
     use crate::federation::resolver::ValidatedRemoteDestination;
-    use crate::space_host::{p256_verification_key, tokens::SpaceTokenClaims};
+    use crate::space_primitives::{p256_verification_key, tokens::SpaceTokenClaims};
     use petrel_spaces::{CnfClaim, SigningKeyPair};
 
     fn encode_p256_did_key(key: &p256::PublicKey) -> String {
@@ -2793,9 +2833,30 @@ mod tests {
     #[test]
     fn read_body_budgets_are_explicit_per_response_class() {
         assert_eq!(
-            space_read_response_max_bytes("com.atproto.space.listRecords", reqwest::StatusCode::OK),
-            ORDINARY_DS_CONTROL_MAX_BYTES
+            space_read_response_max_bytes("com.atproto.space.getRecord", reqwest::StatusCode::OK),
+            SPACE_RECORD_RESPONSE_MAX_BYTES
         );
+        assert_eq!(SPACE_RECORD_RESPONSE_MAX_BYTES, 2 * 1024 * 1024);
+        assert_eq!(
+            space_read_response_max_bytes("com.atproto.space.listRecords", reqwest::StatusCode::OK),
+            SPACE_LIST_RESPONSE_MAX_BYTES
+        );
+        assert_eq!(
+            space_read_response_max_bytes("com.atproto.space.listRepoOps", reqwest::StatusCode::OK),
+            SPACE_LIST_RESPONSE_MAX_BYTES
+        );
+        assert_eq!(SPACE_LIST_RESPONSE_MAX_BYTES, 5 * 1024 * 1024);
+        for control_nsid in [
+            "com.atproto.space.listWriters",
+            "com.atproto.space.getSpace",
+            "com.atproto.space.getLatestCommit",
+        ] {
+            assert_eq!(
+                space_read_response_max_bytes(control_nsid, reqwest::StatusCode::OK),
+                ORDINARY_DS_CONTROL_MAX_BYTES,
+                "control NSID {control_nsid} must stay at 1 MiB"
+            );
+        }
         assert_eq!(
             space_read_response_max_bytes("com.atproto.space.getBlob", reqwest::StatusCode::OK),
             SPACE_BLOB_RESPONSE_MAX_BYTES
@@ -2804,13 +2865,26 @@ mod tests {
             space_read_response_max_bytes("com.atproto.space.getRepo", reqwest::StatusCode::OK),
             SPACE_REPO_RESPONSE_MAX_BYTES
         );
-        assert_eq!(
-            space_read_response_max_bytes(
-                "com.atproto.space.getRepo",
-                reqwest::StatusCode::BAD_GATEWAY
+        for (nsid, status) in [
+            (
+                "com.atproto.space.getRecord",
+                reqwest::StatusCode::NOT_FOUND,
             ),
-            ERROR_RESPONSE_MAX_BYTES
-        );
+            (
+                "com.atproto.space.listRecords",
+                reqwest::StatusCode::BAD_REQUEST,
+            ),
+            (
+                "com.atproto.space.getRepo",
+                reqwest::StatusCode::BAD_GATEWAY,
+            ),
+        ] {
+            assert_eq!(
+                space_read_response_max_bytes(nsid, status),
+                ERROR_RESPONSE_MAX_BYTES,
+                "non-2xx {nsid} ({status}) must stay at ERROR_RESPONSE_MAX_BYTES"
+            );
+        }
     }
 
     /// The reference PDS's tree has nodes with a left subtree and no entries. Production
@@ -3306,6 +3380,235 @@ mod tests {
         .err()
         .expect("declared oversized response must be refused");
         assert!(matches!(error, SpaceRelayError::UpstreamError(_)));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn read_relay_forwards_large_get_record_and_list_records_and_rejects_oversize_with_log() {
+        use std::io::Write;
+        use tracing::instrument::WithSubscriber as _;
+
+        #[derive(Clone, Default)]
+        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let target = "did:web:space-read-aligned-budgets.example";
+        let get_record_payload = {
+            let prefix = br#"{"uri":"at:space/did:web:space-read-aligned-budgets.example/blue.catbird.partridge.mailbox/self/did:plc:writer/blue.catbird.partridge.entry/3l2aaaaaaaaaa","cid":"bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku","value":{"$type":"blue.catbird.partridge.entry","ciphertext":""#;
+            let suffix = br#""}}"#;
+            let target_len = 1_153_434; // ~1.1 MiB wrapped getRecord response
+            let mut body = Vec::with_capacity(target_len);
+            body.extend_from_slice(prefix);
+            body.resize(target_len - suffix.len(), b'a');
+            body.extend_from_slice(suffix);
+            bytes::Bytes::from(body)
+        };
+        let list_records_4mib_payload = {
+            let prefix = br#"{"records":[{"uri":"at:space/did:web:space-read-aligned-budgets.example/blue.catbird.partridge.mailbox/self/did:plc:writer/blue.catbird.partridge.entry/3l2aaaaaaaaaa","cid":"bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku","value":{"$type":"blue.catbird.partridge.entry","ciphertext":""#;
+            let suffix = br#""}}],"cursor":"3l2aaaaaaaaaa"}"#;
+            let target_len = 4 * 1024 * 1024; // 4 MiB listRecords page
+            let mut body = Vec::with_capacity(target_len);
+            body.extend_from_slice(prefix);
+            body.resize(target_len - suffix.len(), b'b');
+            body.extend_from_slice(suffix);
+            bytes::Bytes::from(body)
+        };
+        let oversize_list_len = 5 * 1024 * 1024 + 102_400; // ~5.1 MiB > 5 MiB ceiling
+
+        let get_record_body = get_record_payload.clone();
+        let list_records_body = list_records_4mib_payload.clone();
+        let router = Router::new()
+            .route(
+                "/xrpc/com.atproto.space.getRecord",
+                get({
+                    let body = get_record_body.clone();
+                    move || {
+                        let body = body.clone();
+                        async move {
+                            http::Response::builder()
+                                .status(200)
+                                .header(http::header::CONTENT_TYPE, "application/json")
+                                .header("atproto-space-commit", "bafycommit123")
+                                .header("atproto-space-record", "bafyrecord456")
+                                .header(
+                                    "signature-input",
+                                    "sig1=(\"@status\" \"atproto-space-record\")",
+                                )
+                                .header("signature", "sig1=:BB==:")
+                                .header("vary", "Accept-Signature")
+                                .body(axum::body::Body::from(body))
+                                .unwrap()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/xrpc/com.atproto.space.listRecords",
+                get({
+                    let body = list_records_body.clone();
+                    move |OriginalUri(uri): OriginalUri| {
+                        let body = body.clone();
+                        async move {
+                            match uri.query() {
+                                Some("mode=oversize-declared") => http::Response::builder()
+                                    .status(200)
+                                    .header(http::header::CONTENT_TYPE, "application/json")
+                                    .header(
+                                        http::header::CONTENT_LENGTH,
+                                        oversize_list_len.to_string(),
+                                    )
+                                    .body(axum::body::Body::from(vec![b'x'; oversize_list_len]))
+                                    .unwrap(),
+                                Some("mode=oversize-streamed") => {
+                                    let chunk = bytes::Bytes::from(vec![b'y'; 256 * 1024]);
+                                    let chunk_count = (oversize_list_len / chunk.len()) + 1;
+                                    let stream = futures::stream::iter(
+                                        (0..chunk_count)
+                                            .map(move |_| Ok::<_, std::io::Error>(chunk.clone())),
+                                    );
+                                    http::Response::builder()
+                                        .status(200)
+                                        .header(http::header::CONTENT_TYPE, "application/json")
+                                        .body(axum::body::Body::from_stream(stream))
+                                        .unwrap()
+                                }
+                                _ => http::Response::builder()
+                                    .status(200)
+                                    .header(http::header::CONTENT_TYPE, "application/json")
+                                    .header("atproto-space-commit", "bafylistcommit")
+                                    .header(
+                                        "signature-input",
+                                        "sig1=(\"@status\" \"atproto-space-commit\")",
+                                    )
+                                    .header("signature", "sig1=:CC==:")
+                                    .header("vary", "Accept-Signature")
+                                    .body(axum::body::Body::from(body))
+                                    .unwrap(),
+                            }
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        register_test_space_relay_target(
+            target,
+            &format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let record_resp = relay_space_read_with_headers(
+            target,
+            "com.atproto.space.getRecord",
+            None,
+            "credential",
+            "space",
+            Some("sig1=(\"@status\")"),
+            "sig1=(\"@method\")",
+            "sig1=:AA==:",
+        )
+        .await
+        .expect("1.1 MiB wrapped getRecord response must succeed");
+        assert_eq!(record_resp.status, 200);
+        assert_eq!(record_resp.body, get_record_payload);
+        assert_eq!(record_resp.space_commit.as_deref(), Some("bafycommit123"));
+        assert_eq!(record_resp.space_record.as_deref(), Some("bafyrecord456"));
+        assert_eq!(
+            record_resp.signature_input.as_deref(),
+            Some("sig1=(\"@status\" \"atproto-space-record\")")
+        );
+        assert_eq!(record_resp.signature.as_deref(), Some("sig1=:BB==:"));
+        assert_eq!(record_resp.vary.as_deref(), Some("Accept-Signature"));
+
+        let list_resp = relay_space_read_with_headers(
+            target,
+            "com.atproto.space.listRecords",
+            None,
+            "credential",
+            "space",
+            Some("sig1=(\"@status\")"),
+            "sig1=(\"@method\")",
+            "sig1=:AA==:",
+        )
+        .await
+        .expect("4 MiB listRecords page must succeed");
+        assert_eq!(list_resp.status, 200);
+        assert_eq!(list_resp.body, list_records_4mib_payload);
+        assert_eq!(list_resp.space_commit.as_deref(), Some("bafylistcommit"));
+        assert_eq!(list_resp.signature.as_deref(), Some("sig1=:CC==:"));
+
+        let captured = CaptureWriter::default();
+        let make_writer = {
+            let captured = captured.clone();
+            move || captured.clone()
+        };
+        let subscriber = Arc::new(
+            tracing_subscriber::fmt::Subscriber::builder()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(make_writer)
+                .finish(),
+        );
+
+        let declared_err = relay_space_read_stateless(
+            target,
+            "com.atproto.space.listRecords",
+            Some("mode=oversize-declared"),
+            "credential",
+            "space",
+            "sig1=(\"@method\")",
+            "sig1=:AA==:",
+        )
+        .with_subscriber(Arc::clone(&subscriber))
+        .await
+        .err()
+        .expect("5.1 MiB declared listRecords response must be rejected");
+        assert!(matches!(declared_err, SpaceRelayError::UpstreamError(_)));
+
+        let streamed_err = relay_space_read_stateless(
+            target,
+            "com.atproto.space.listRecords",
+            Some("mode=oversize-streamed"),
+            "credential",
+            "space",
+            "sig1=(\"@method\")",
+            "sig1=:AA==:",
+        )
+        .with_subscriber(subscriber)
+        .await
+        .err()
+        .expect("5.1 MiB streamed listRecords response must be rejected");
+        assert!(matches!(streamed_err, SpaceRelayError::UpstreamError(_)));
+
+        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("com.atproto.space.listRecords"),
+            "warning log must include NSID; got: {logs}"
+        );
+        assert!(
+            logs.contains(&SPACE_LIST_RESPONSE_MAX_BYTES.to_string()),
+            "warning log must include active budget ceiling {}; got: {logs}",
+            SPACE_LIST_RESPONSE_MAX_BYTES
+        );
+        assert!(
+            logs.contains("declared_bytes="),
+            "warning log must record DeclaredTooLarge; got: {logs}"
+        );
+        assert!(
+            logs.contains("observed_at_least_bytes="),
+            "warning log must record StreamedTooLarge; got: {logs}"
+        );
+
         server.abort();
     }
 

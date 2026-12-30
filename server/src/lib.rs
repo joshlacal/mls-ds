@@ -18,7 +18,8 @@ extern crate self as catbird_server;
 #[path = "common_tests.rs"]
 pub mod common;
 
-pub mod atproto_bytes;
+pub mod account_erasure;
+pub use labyrinth_protocol::atproto_bytes;
 pub mod auth;
 pub mod chat_protocol;
 pub mod config;
@@ -29,6 +30,7 @@ pub mod federation;
 pub mod handlers;
 pub mod health;
 pub mod identity;
+#[cfg(feature = "compat-servers")]
 pub mod labyrinth;
 pub mod metrics;
 pub mod middleware;
@@ -38,7 +40,9 @@ pub mod push_gateway;
 pub mod realtime;
 pub mod rendezvous;
 pub mod sim_hooks;
+#[cfg(feature = "compat-servers")]
 pub mod space_host;
+pub mod space_primitives;
 pub mod storage;
 pub mod util;
 pub mod workers;

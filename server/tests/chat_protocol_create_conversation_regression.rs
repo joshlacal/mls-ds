@@ -8,7 +8,6 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use catbird_server::chat_protocol::wire::{
     validate_group_info, GroupInfoValidationPolicy, WireValidationError,
-    MAX_KEY_PACKAGE_LIFETIME_SECONDS,
 };
 use serde_json::Value;
 

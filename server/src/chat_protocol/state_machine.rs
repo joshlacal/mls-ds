@@ -480,6 +480,7 @@ pub(crate) struct DeviceRevocationBatchPersistencePlan {
 }
 
 impl HydrationAuthority {
+    #[allow(private_interfaces)]
     pub(crate) fn plan_recovery_fulfillment_input<T: PublicTransport>(
         input: RecoveryFulfillmentPlanInput,
         relationship_authority: &RelationshipAuthority<T>,
