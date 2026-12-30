@@ -669,39 +669,21 @@ class SiblingBuildInputTests(unittest.TestCase):
         requested = set(shlex.split(match.group(1)))
         self.assertEqual(requested, set(self.pins.keys()))
 
-    def test_sibling_repin_workflow_isolates_write_permissions(self):
+    def test_sibling_repin_workflow_is_read_only(self):
         repin_wf = SIBLING_REPIN_WORKFLOW.read_text(encoding="utf-8")
-        check_job, pr_job = repin_wf.split("\n  open-repin-pr:\n", 1)
-
-        # Validation job remains strictly read-only and owns Swatinem/rust-cache.
-        self.assertIn("contents: read", check_job)
-        self.assertIn("packages: read", check_job)
-        self.assertNotIn("contents: write", check_job)
-        self.assertNotIn("packages: write", check_job)
-        self.assertNotIn("pull-requests: write", check_job)
-        self.assertIn("Swatinem/rust-cache@", check_job)
-        self.assertIn(
-            "save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}",
-            check_job,
-        )
-
-        # PR-creation job is gated on validation success + drift, has no rust-cache,
-        # and uses SHA-pinned GitHub App token + create-pull-request without force-push.
-        self.assertIn("needs: check", pr_job)
-        self.assertIn("needs.check.outputs.drift == 'true'", pr_job)
-        self.assertIn("contents: write", pr_job)
-        self.assertIn("pull-requests: write", pr_job)
-        self.assertNotIn("packages: write", pr_job)
-        self.assertNotIn("Swatinem/rust-cache", pr_job)
-        self.assertIn("actions/create-github-app-token@", pr_job)
-        self.assertIn("peter-evans/create-pull-request@", pr_job)
-
-        # Workflow-wide guardrails remain enforced.
+        self.assertIn("contents: read", repin_wf)
+        self.assertIn("packages: read", repin_wf)
+        self.assertNotIn("contents: write", repin_wf)
+        self.assertNotIn("packages: write", repin_wf)
+        self.assertNotIn("pull-requests: write", repin_wf)
         self.assertNotIn("push --force", repin_wf)
         self.assertNotIn("gh pr create", repin_wf)
         self.assertNotIn("type=gha", repin_wf)
         self.assertNotIn("cache-to:", repin_wf)
-
+        self.assertIn(
+            "save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}",
+            repin_wf,
+        )
         heads_wf = SIBLING_HEADS_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("save-if: false", heads_wf)
         self.assertNotIn("type=gha", heads_wf)
