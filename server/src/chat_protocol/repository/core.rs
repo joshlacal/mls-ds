@@ -3052,11 +3052,11 @@ impl LockedConversationStateGuard {
         self.locked_snapshot_digest.as_ref()
     }
 
-    #[cfg(test)]
     #[cfg_attr(
         all(test, not(feature = "test-support")),
         expect(dead_code, reason = "core staged protocol or integration-harness API")
     )]
+    #[cfg(test)]
     pub(crate) fn for_test(
         state: ConversationState,
         head: LockedConversationHeadGuard,

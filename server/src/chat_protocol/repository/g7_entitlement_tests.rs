@@ -4523,10 +4523,13 @@ fn b_auth_read_authority_privacy_and_call_graph_guards() {
 /// `DeviceView`, and `AddressableDevice`. ec6aaa1f4 (2026-12-23) made the four
 /// package counts in `lock_active_revocation_device_view` skip packages past
 /// their lifetime at `locked_at`; row locks, joins and columns are unchanged.
+/// The stale `#[allow(dead_code)]` attribute on `DeviceDirectoryView::wire_status`
+/// was then removed for the `chat_protocol` dead-code policy with no runtime,
+/// lock, join, or column change.
 /// Both complete files remain byte-pinned, so any further change still
 /// requires review.
 const B_AUTH_DEVICE_DIRECTORY_SHA256: &str =
-    "ee88a8e6c9bfcec44c0077dae352c7f5b7531d03a934a3c0b1fcda1d12d08b6c";
+    "32db45a4796771addcd3ed8b0719008b64c81af62fa9210aa3c4415ff3451bb2";
 const B_AUTH_DEVICE_VIEWS_SHA256: &str =
     "aa8fea23e50a248f99043e9f4585cf85bf5cd354607aaeca2a6597b6bb40cfea";
 
