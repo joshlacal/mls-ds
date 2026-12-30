@@ -1,0 +1,126 @@
+name: Cargo Dependency Updates
+
+# Read-only weekly and manual Cargo.lock update check for manifests whose
+# sibling checkouts are pinned in `.github/sibling-pins.json` (`/` and
+# `/e2e-tests`).
+#
+# Note on `e2e-birdaemon/Cargo.lock`:
+# `e2e-birdaemon/Cargo.toml` depends on `../../BIRDaemon`, which is not pinned in
+# `.github/sibling-pins.json` and is not checked out in CI. Its lockfile therefore
+# stays excluded from this workflow and remains covered by the `osv-scanner`
+# advisory scan job in `.github/workflows/security-audit.yml`.
+
+on:
+  schedule:
+    - cron: '30 8 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: cargo-dependency-updates-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_NET_RETRY: "10"
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
+
+jobs:
+  check:
+    name: Check and validate Cargo.lock updates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      OSV_SCANNER_VERSION: "v2.8.1"
+      OSV_SCANNER_SHA256: "57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare fresh temporary workspace and check out pinned siblings
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/mls-ds-deps.XXXXXX")"
+          cp -a . "${ws}/mls-ds"
+          ./.github/scripts/checkout-siblings.sh --dest "${ws}" Petrel PetrelCatbird catbird-atproto catbird-mls labyrinth
+          echo "CI_REPO=${ws}/mls-ds" >> "${GITHUB_ENV}"
+
+      - name: Install Rust toolchain
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
+
+      - name: Verify locked manifests against pinned siblings
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --format-version 1 > /dev/null
+          cargo metadata --manifest-path e2e-tests/Cargo.toml --locked --format-version 1 > /dev/null
+
+      - name: Update Cargo.lock files
+        working-directory: ${{ env.CI_REPO }}
+        run: |
+          set -euo pipefail
+          cargo update
+          cargo update --manifest-path e2e-tests/Cargo.toml
+
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: cargo-deny
+
+      - name: Run cargo-deny policy check (root workspace)
+        working-directory: ${{ env.CI_REPO }}
+        run: cargo-deny check
+
+      - name: Install verified osv-scanner
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 -o "${RUNNER_TEMP}/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  ${RUNNER_TEMP}/osv-scanner" | sha256sum -c -
+          chmod +x "${RUNNER_TEMP}/osv-scanner"
+          "${RUNNER_TEMP}/osv-scanner" --version
+          echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
+
+      - name: Run OSV-Scanner on root Cargo.lock
+        working-directory: ${{ env.CI_REPO }}
+        run: osv-scanner scan source --lockfile=Cargo.lock --config=osv-scanner.toml
+
+      - name: Advisory scan of e2e-tests/Cargo.lock
+        # Matches security-audit.yml: e2e-tests transitively pulls catbird-mls crates
+        # whose unmaintained advisories are tracked in catbird-mls/osv-scanner.toml.
+        working-directory: ${{ env.CI_REPO }}
+        continue-on-error: true
+        run: osv-scanner scan source --lockfile=e2e-tests/Cargo.lock --config=osv-scanner.toml
+
+      - name: Sync updated Cargo.lock files and prepare review artifacts
+        id: lockfile-diff
+        run: |
+          set -euo pipefail
+          cp "${CI_REPO}/Cargo.lock" ./Cargo.lock
+          cp "${CI_REPO}/e2e-tests/Cargo.lock" ./e2e-tests/Cargo.lock
+
+          python3 .github/scripts/cargo-lock-review-artifacts.py \
+            --output-dir "${RUNNER_TEMP}/cargo-dependency-updates" \
+            --github-output "${GITHUB_OUTPUT}" \
+            --github-step-summary "${GITHUB_STEP_SUMMARY}" \
+            Cargo.lock \
+            e2e-tests/Cargo.lock
+
+      - name: Upload lockfile patch and crate change report
+        if: ${{ steps.lockfile-diff.outputs.changed == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-dependency-updates
+          path: |
+            ${{ runner.temp }}/cargo-dependency-updates/cargo-lockfiles.patch
+            ${{ runner.temp }}/cargo-dependency-updates/crate-change-report.md
+          if-no-files-found: error
+          retention-days: 30
