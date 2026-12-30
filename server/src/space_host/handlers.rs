@@ -2230,17 +2230,15 @@ async fn notify_repo_update(
         return space_storage_error(e);
     }
 
-    // Post-commit best-effort fan-out to confirmed subscribers (never inside open SQL tx, M-F04)
-    let _ = super::revocation_fanout::fan_out_repo_write_to_subscribers(
-        &runtime,
-        space_uri,
-        &caller_did,
-        &input.repo_rev,
-        &space_rev,
-        prev_space_rev.as_deref(),
-        &data_cid,
-    )
-    .await;
+    // Post-commit best-effort fan-out to confirmed subscribers off the HTTP path (never inside open SQL tx, M-F04)
+    runtime.enqueue_webhook_job(super::dispatcher::SpaceWebhookJob::RepoWrite {
+        space_uri: space_uri.to_string(),
+        writer_did: caller_did,
+        repo_rev: input.repo_rev,
+        space_rev: space_rev.clone(),
+        prev_space_rev,
+        data_cid,
+    });
 
     (
         StatusCode::OK,
@@ -2457,27 +2455,44 @@ async fn remove_writer(
         }
     }
 
+    let mut revoked_jtis: Vec<String> = match sqlx::query_scalar(
+        "UPDATE chat.space_credential_jtis \
+            SET revoked_at = $3 \
+          WHERE space_uri = $1 \
+            AND writer_did = $2 \
+            AND revoked_at IS NULL \
+            AND expires_at > $3 \
+      RETURNING jti",
+    )
+    .bind(space_uri)
+    .bind(&writer_did)
+    .bind(now)
+    .fetch_all(&mut *tx)
+    .await
+    {
+        Ok(jtis) => jtis,
+        Err(e) => return space_storage_error(e),
+    };
+    revoked_jtis.sort_unstable();
+
     if let Err(e) = tx.commit().await {
         return space_storage_error(e);
     }
 
-    let _ = super::revocation_fanout::revoke_member_space_credentials_and_fan_out(
-        &runtime,
-        locked.conversation_id,
-        locked.generation,
-        &writer_did,
-    )
-    .await;
+    if !revoked_jtis.is_empty() {
+        runtime.enqueue_webhook_job(super::dispatcher::SpaceWebhookJob::RevokedJtis {
+            space_uri: space_uri.to_string(),
+            revoked_jtis,
+        });
+    }
 
     if updated > 0 {
-        let _ = super::revocation_fanout::fan_out_repo_removed_to_subscribers(
-            &runtime,
-            space_uri,
-            &writer_did,
-            &new_space_rev,
-            prev_space_rev.as_deref(),
-        )
-        .await;
+        runtime.enqueue_webhook_job(super::dispatcher::SpaceWebhookJob::RepoRemoved {
+            space_uri: space_uri.to_string(),
+            writer_did,
+            space_rev: new_space_rev,
+            prev_space_rev,
+        });
     }
 
     StatusCode::OK.into_response()
@@ -2596,16 +2611,18 @@ async fn put_members(
         return space_storage_error(e);
     }
 
-    for (did, can_read, _) in &normalized {
-        if !*can_read {
-            let _ = super::revocation_fanout::notify_withdrawn_space_credentials(
-                &runtime,
-                status.conversation_id,
-                status.generation,
-                did,
-            )
-            .await;
-        }
+    let revoked_dids: Vec<String> = normalized
+        .into_iter()
+        .filter_map(|(did, can_read, _)| (!can_read).then_some(did))
+        .collect();
+    if !revoked_dids.is_empty() {
+        runtime.enqueue_webhook_job(
+            super::dispatcher::SpaceWebhookJob::NotifyWithdrawnCredentials {
+                conversation_id: status.conversation_id,
+                generation: status.generation,
+                target_dids: revoked_dids,
+            },
+        );
     }
 
     StatusCode::OK.into_response()
@@ -2705,14 +2722,14 @@ async fn remove_members(
         }
     }
 
-    for did in &bare_dids {
-        let _ = super::revocation_fanout::notify_withdrawn_space_credentials(
-            &runtime,
-            status.conversation_id,
-            status.generation,
-            did,
-        )
-        .await;
+    if !bare_dids.is_empty() {
+        runtime.enqueue_webhook_job(
+            super::dispatcher::SpaceWebhookJob::NotifyWithdrawnCredentials {
+                conversation_id: status.conversation_id,
+                generation: status.generation,
+                target_dids: bare_dids,
+            },
+        );
     }
 
     StatusCode::OK.into_response()
@@ -3577,16 +3594,14 @@ async fn put_record(
         return space_storage_error(e);
     }
 
-    let _ = super::revocation_fanout::fan_out_repo_write_to_subscribers(
-        &runtime,
-        space_uri,
-        &caller_did,
-        &repo_rev,
-        &space_rev,
-        prev_space_rev.as_deref(),
-        &data_cid,
-    )
-    .await;
+    runtime.enqueue_webhook_job(super::dispatcher::SpaceWebhookJob::RepoWrite {
+        space_uri: space_uri.to_string(),
+        writer_did: caller_did,
+        repo_rev,
+        space_rev,
+        prev_space_rev,
+        data_cid,
+    });
 
     (
         StatusCode::OK,
