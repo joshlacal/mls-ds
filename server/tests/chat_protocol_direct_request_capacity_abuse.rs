@@ -1,4 +1,5 @@
 //! Regression tests for capacity abuse, quota separation, and replay fencing.
+#![allow(clippy::needless_range_loop)]
 //!
 //! Target: docs/design-docs/2026-09-23-request-capacity-abuse-fix.md
 //! All tests run on dedicated databases (catbird_direct_requests_fault_<16hex>)

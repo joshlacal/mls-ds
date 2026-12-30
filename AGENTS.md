@@ -33,6 +33,17 @@
 
 ## Build, Lint & Test
 
+### Pre-commit Hooks
+
+Install [`lefthook`](https://github.com/evilmartians/lefthook) and activate the repo hooks (`lefthook.yml`) to run merge-conflict, full-repo `cargo fmt`, and `cargo clippy --locked --manifest-path server/Cargo.toml --all-targets --features namespace-bluecatbird,server-bin -- -D warnings` checks locally on staged `.rs` changes:
+
+```bash
+brew install lefthook
+# or: go install github.com/evilmartians/lefthook@latest
+
+make setup-hooks   # or: lefthook install
+```
+
 Check out pinned sibling repositories (`Petrel`, `PetrelCatbird`, and—while the server depends on `labyrinth-protocol` from `server/Cargo.toml`—`labyrinth`; plus `catbird-mls` and `catbird-atproto` for `e2e-tests/`) at the commits listed in `.github/workflows/mls-deploy.yml`:
 
 ```bash

@@ -3,7 +3,8 @@
 mod common;
 
 pub use catbird_server::{
-    atproto_bytes, atproto_conv, auth, config, crypto, handlers, identity, sim_hooks, util,
+    account_erasure, atproto_bytes, atproto_conv, auth, config, crypto, handlers, identity,
+    sim_hooks, util,
 };
 
 #[path = "common/chat_protocol_federation.rs"]
@@ -15,11 +16,12 @@ pub mod labyrinth;
 #[path = "common/chat_protocol_harness.rs"]
 mod chat_protocol;
 
+#[allow(unused_imports)]
 mod repository {
     pub(crate) use crate::chat_protocol::repository::*;
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 mod snapshot {
     pub use catbird_server::chat_protocol::snapshot::*;
 }
@@ -78,7 +80,7 @@ use catbird_server::federation::{
 use catbird_server::handlers::ds::get_convo_digest::CleanConvoDigestHasher;
 use executor_seed::genuine_terminal_fixture::{
     coordinate_json, AcceptanceInvitee, GenuinePolicyChange, GenuinePolicyControl,
-    RealAcceptanceEntry, RealLeafRecoveryFulfillmentEntry,
+    RealAcceptanceEntry,
 };
 
 const BOOTSTRAP_DB_PREFIX: &str = "chat_remoteprefix_";
@@ -4320,7 +4322,7 @@ async fn historical_bootstrap_ignores_exhausted_live_invitation_quota_and_mutate
     let policy_time = corpus_evaluation_instant(2_000);
 
     let actor_created_at = corpus_evaluation_instant(0) - chrono::Duration::hours(1);
-    let (entry, creation_event) = genuine_creation_event(convo_id, sequencer_did, creation_time);
+    let (entry, _creation_event) = genuine_creation_event(convo_id, sequencer_did, creation_time);
     seed_protocol_instance(&pool).await;
     seed_actor_at(
         &pool,
@@ -7817,7 +7819,7 @@ async fn test_hostile_reducer_authority_single_field_mutations() {
             }
             "invitation_transition_id_mismatch" => {
                 // In event 3 (acceptance), rebuild with a random invitation transition ID
-                let policy_coord = PublicGroupSnapshotCoordinate::new(
+                let _policy_coord = PublicGroupSnapshotCoordinate::new(
                     *fixture.convo_id.as_bytes(),
                     0,
                     1,

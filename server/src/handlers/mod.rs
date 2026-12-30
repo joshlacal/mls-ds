@@ -3,6 +3,7 @@ pub mod chat;
 pub mod ds;
 mod federation_mode_admin;
 mod federation_peers_admin;
+#[cfg(feature = "compat-servers")]
 pub mod labyrinth;
 pub mod resolve_delivery_service;
 
