@@ -3213,20 +3213,13 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
         return None
 
     @classmethod
-    def _eval_sibling_heads_job(cls, event_name, action=None, added_label=None, pr_labels=()):
-        if event_name == "pull_request":
-            pr = cls._parse_pr_trigger(SIBLING_HEADS_WORKFLOW)
-            if pr is None:
-                return False
-            types = pr.get("types")
-            if types is not None and action not in types:
-                return False
-        expr = cls._extract_job_if_expr(SIBLING_HEADS_WORKFLOW, "heads")
-        if expr is None:
-            return True
-
+    def _eval_gha_expr(cls, expr, *, event_name, action=None, added_label=None, pr_labels=(), detect_should_run="", failed=False, cancelled=False):
         label_set = set(pr_labels)
         replacements = [
+            (
+                "!contains(github.event.pull_request.labels.*.name, 'run-sibling-heads')",
+                str("run-sibling-heads" not in label_set),
+            ),
             (
                 "contains(github.event.pull_request.labels.*.name, 'run-sibling-heads')",
                 str("run-sibling-heads" in label_set),
@@ -3244,8 +3237,24 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
                 str(action != "labeled"),
             ),
             (
+                "github.event_name == 'pull_request'",
+                str(event_name == "pull_request"),
+            ),
+            (
                 "github.event_name != 'pull_request'",
                 str(event_name != "pull_request"),
+            ),
+            (
+                "needs.detect.outputs.should_run == 'true'",
+                str(detect_should_run == "true"),
+            ),
+            (
+                "!failure()",
+                str(not failed),
+            ),
+            (
+                "!cancelled()",
+                str(not cancelled),
             ),
         ]
         py_expr = expr
@@ -3253,9 +3262,77 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
             py_expr = py_expr.replace(token, val)
         py_expr = py_expr.replace("&&", " and ").replace("||", " or ")
         # Ensure every expression atom was substituted before evaluating.
-        if re.search(r"github\.", py_expr):
+        if re.search(r"github\.|needs\.|failure\(|cancelled\(", py_expr):
             raise AssertionError(f"Unsubstituted GitHub expression in sibling-heads.yml: {py_expr}")
         return bool(eval(py_expr, {"__builtins__": {}}, {}))
+
+    @classmethod
+    def _eval_sibling_heads_detect_paths(cls, changed_files):
+        text = SIBLING_HEADS_WORKFLOW.read_text(encoding="utf-8")
+        match = re.search(r'case "\$path" in\s*\n\s*([^\n]+)\)', text)
+        if not match:
+            raise AssertionError("Could not find path case matcher in sibling-heads.yml")
+        case_pattern = match.group(1).strip()
+        script = (
+            "should_run=false\n"
+            "while IFS= read -r path; do\n"
+            '  case "$path" in\n'
+            f"    {case_pattern})\n"
+            "      should_run=true\n"
+            "      break\n"
+            "      ;;\n"
+            "  esac\n"
+            "done\n"
+            'printf "%s" "$should_run"\n'
+        )
+        res = subprocess.run(
+            ["bash", "-c", script],
+            input="\n".join(changed_files) + ("\n" if changed_files else ""),
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        return res.stdout.strip()
+
+    @classmethod
+    def _eval_sibling_heads_job(
+        cls,
+        event_name,
+        action=None,
+        added_label=None,
+        pr_labels=(),
+        changed_files=(),
+    ):
+        if event_name == "pull_request":
+            pr = cls._parse_pr_trigger(SIBLING_HEADS_WORKFLOW)
+            if pr is None:
+                return False
+            types = pr.get("types")
+            if types is not None and action not in types:
+                return False
+
+        detect_expr = cls._extract_job_if_expr(SIBLING_HEADS_WORKFLOW, "detect")
+        detect_runs = True if detect_expr is None else cls._eval_gha_expr(
+            detect_expr,
+            event_name=event_name,
+            action=action,
+            added_label=added_label,
+            pr_labels=pr_labels,
+        )
+        detect_should_run = cls._eval_sibling_heads_detect_paths(changed_files) if detect_runs else ""
+
+        heads_expr = cls._extract_job_if_expr(SIBLING_HEADS_WORKFLOW, "heads")
+        if heads_expr is None:
+            return True
+        return cls._eval_gha_expr(
+            heads_expr,
+            event_name=event_name,
+            action=action,
+            added_label=added_label,
+            pr_labels=pr_labels,
+            detect_should_run=detect_should_run,
+        )
 
     def test_pr_trigger_filters_preserve_security_audit_required_checks_sqlx_and_bot_filter(self):
         # Required branch-protection check names stay intact in mls-deploy.yml.
@@ -3296,40 +3373,69 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
             claude_text,
         )
 
-        # sibling-heads.yml is opt-in via the run-sibling-heads label on pull requests:
-        # it triggers on label creation AND honors an already attached label on subsequent
-        # synchronized commits, reopened PRs, and manual dispatch without running on unlabeled PRs.
+        # sibling-heads.yml keeps read-only permissions, depends on detect, runs automatically
+        # for pin/manifest/lockfile changes, supports manual dispatch, and allows opt-in via
+        # the run-sibling-heads label for unrelated changes (including subsequent sync commits).
+        heads_text = SIBLING_HEADS_WORKFLOW.read_text(encoding="utf-8")
+        heads_perms = self._extract_top_level_block(heads_text, "permissions")
+        self.assertEqual(
+            [line.strip() for line in heads_perms.splitlines() if line.strip()],
+            ["contents: read", "packages: read"],
+        )
+        self.assertIn("needs: detect", heads_text)
         heads_pr = self._parse_pr_trigger(SIBLING_HEADS_WORKFLOW)
         self.assertIsNotNone(heads_pr)
         for required_type in ("opened", "synchronize", "reopened", "labeled"):
             self.assertIn(required_type, heads_pr.get("types", []))
 
+        # Daily repin workflow keeps its schedule and workflow_dispatch triggers.
+        repin_on = self._extract_top_level_block(SIBLING_REPIN_WORKFLOW.read_text(encoding="utf-8"), "on")
+        self.assertRegex(repin_on, r"(?m)^  schedule:$")
+        self.assertRegex(repin_on, r"(?m)^  workflow_dispatch:$")
+
         sibling_heads_cases = [
             # Manual dispatch always runs.
-            ("workflow_dispatch", None, None, (), True),
-            # Attaching the opt-in label runs the job.
-            ("pull_request", "labeled", "run-sibling-heads", ("run-sibling-heads",), True),
-            # Attaching an unrelated label does not run the job (even if opt-in label was already attached).
-            ("pull_request", "labeled", "documentation", ("documentation",), False),
-            ("pull_request", "labeled", "documentation", ("run-sibling-heads", "documentation"), False),
-            # Subsequent synchronized commits honor an already attached opt-in label.
-            ("pull_request", "synchronize", None, ("run-sibling-heads",), True),
-            ("pull_request", "synchronize", None, ("run-sibling-heads", "bug"), True),
-            ("pull_request", "synchronize", None, (), False),
-            ("pull_request", "synchronize", None, ("bug",), False),
-            # Opened and reopened PRs honor an already attached opt-in label and skip unlabeled PRs.
-            ("pull_request", "opened", None, (), False),
-            ("pull_request", "opened", None, ("run-sibling-heads",), True),
-            ("pull_request", "reopened", None, (), False),
-            ("pull_request", "reopened", None, ("run-sibling-heads",), True),
+            ("workflow_dispatch", None, None, (), (), True),
+            # Unlabeled pin, dependency manifest, and lockfile updates automatically run heads.
+            ("pull_request", "opened", None, (), (".github/sibling-pins.json",), True),
+            ("pull_request", "synchronize", None, (), (".github/sibling-pins.json",), True),
+            ("pull_request", "reopened", None, (), (".github/sibling-pins.json",), True),
+            ("pull_request", "synchronize", None, (), ("Cargo.toml",), True),
+            ("pull_request", "synchronize", None, (), ("server/Cargo.toml",), True),
+            ("pull_request", "synchronize", None, (), ("e2e-tests/Cargo.toml",), True),
+            ("pull_request", "opened", None, (), ("Cargo.lock",), True),
+            ("pull_request", "synchronize", None, (), ("Cargo.lock",), True),
+            ("pull_request", "synchronize", None, (), ("e2e-tests/Cargo.lock",), True),
+            ("pull_request", "synchronize", None, (), ("e2e-birdaemon/Cargo.lock",), True),
+            ("pull_request", "synchronize", None, (), ("README.md", ".github/sibling-pins.json"), True),
+            # Attaching the opt-in label runs the job for unrelated changes.
+            ("pull_request", "labeled", "run-sibling-heads", ("run-sibling-heads",), ("server/src/main.rs",), True),
+            ("pull_request", "labeled", "run-sibling-heads", ("run-sibling-heads",), ("README.md",), True),
+            # Attaching an unrelated label does not run the job (even if opt-in label or pin change is present).
+            ("pull_request", "labeled", "documentation", ("documentation",), ("README.md",), False),
+            ("pull_request", "labeled", "documentation", ("run-sibling-heads", "documentation"), ("README.md",), False),
+            ("pull_request", "labeled", "documentation", ("documentation",), (".github/sibling-pins.json",), False),
+            # Subsequent synchronized commits honor an already attached opt-in label for unrelated changes.
+            ("pull_request", "synchronize", None, ("run-sibling-heads",), ("server/src/main.rs",), True),
+            ("pull_request", "synchronize", None, ("run-sibling-heads", "bug"), ("docs/guide.md",), True),
+            ("pull_request", "opened", None, ("run-sibling-heads",), ("server/src/main.rs",), True),
+            ("pull_request", "reopened", None, ("run-sibling-heads",), ("server/src/main.rs",), True),
+            # Negative cases: unlabeled unrelated docs and non-manifest files skip heads.
+            ("pull_request", "opened", None, (), ("README.md",), False),
+            ("pull_request", "synchronize", None, (), ("docs/self-hosted-runner.md",), False),
+            ("pull_request", "reopened", None, (), ("docs/guide.md", "README.md"), False),
+            ("pull_request", "synchronize", None, (), ("docs/Cargo.toml.md",), False),
+            ("pull_request", "synchronize", None, (), ("server/src/main.rs",), False),
+            ("pull_request", "synchronize", None, ("bug",), ("server/src/main.rs",), False),
         ]
-        for event_name, action, added_label, pr_labels, expected in sibling_heads_cases:
+        for event_name, action, added_label, pr_labels, changed_files, expected in sibling_heads_cases:
             with self.subTest(
                 case="sibling-heads-opt-in",
                 event_name=event_name,
                 action=action,
                 added_label=added_label,
                 pr_labels=pr_labels,
+                changed_files=changed_files,
             ):
                 self.assertEqual(
                     self._eval_sibling_heads_job(
@@ -3337,6 +3443,7 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
                         action=action,
                         added_label=added_label,
                         pr_labels=pr_labels,
+                        changed_files=changed_files,
                     ),
                     expected,
                 )
@@ -3376,7 +3483,7 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
                 )
 
         # Docs-only PRs skip filtered PR workflows while keeping security-audit.yml active
-        # and keeping sibling-heads.yml gated on the opt-in label.
+        # and skipping sibling-heads.yml when unlabeled.
         workflow_lint = self.workflows_dir / "workflow-lint.yml"
         for docs_files in (["README.md"], ["docs/self-hosted-runner.md"], ["docs/guide.md", "README.md"]):
             for wf_path in (WORKFLOW, claude_review, workflow_lint):
@@ -3392,7 +3499,12 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
                 )
             with self.subTest(case="docs-only", files=docs_files, workflow="sibling-heads.yml"):
                 self.assertFalse(
-                    self._eval_sibling_heads_job("pull_request", action="synchronize", pr_labels=()),
+                    self._eval_sibling_heads_job(
+                        "pull_request",
+                        action="synchronize",
+                        pr_labels=(),
+                        changed_files=docs_files,
+                    ),
                     "sibling-heads.yml job must not run on unlabeled docs-only PR",
                 )
 
