@@ -1674,4 +1674,131 @@ mod tests {
         })
         .await;
     }
+
+    #[cfg(feature = "sim")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn space_host_singleflight_recovers_when_leader_is_cancelled() {
+        use crate::sim_hooks::{scope_sim_ds, SimDsHooks};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let did_host = "space-singleflight-cancel.example";
+        let did = format!("did:web:{did_host}");
+        let signing_key = P256SigningKey::from_slice(&[29; 32]).unwrap();
+        let multikey = crate::identity::did_doc::encode_p256_multikey(signing_key.verifying_key());
+        let did_doc = serde_json::json!({
+            "id": did,
+            "verificationMethod": [{
+                "id": format!("{did}#atproto"),
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": multikey,
+            }],
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": format!("https://{did_host}"),
+            }]
+        });
+        let did_doc_bytes = serde_json::to_vec(&did_doc).expect("serialize DID doc");
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let first_entered = Arc::new(Notify::new());
+        let first_release = Arc::new(Notify::new());
+
+        let hooks = Arc::new(SimDsHooks {
+            service_did: "did:web:space-cancel-host.example".into(),
+            self_endpoint: "https://space-cancel-host.example".into(),
+            signing_key_pem: None,
+            group_relay_hmac_secret: None,
+            http_transport: {
+                let calls = Arc::clone(&calls);
+                let first_entered = Arc::clone(&first_entered);
+                let first_release = Arc::clone(&first_release);
+                let did_doc_bytes = did_doc_bytes.clone();
+                Arc::new(move |_| {
+                    let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                    let first_entered = Arc::clone(&first_entered);
+                    let first_release = Arc::clone(&first_release);
+                    let did_doc_bytes = did_doc_bytes.clone();
+                    Box::pin(async move {
+                        if attempt == 0 {
+                            first_entered.notify_one();
+                            first_release.notified().await;
+                        }
+                        http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(did_doc_bytes)
+                            .map_err(|e| e.to_string())
+                    })
+                })
+            },
+            dns_resolver: Arc::new(|_| Ok(vec!["93.184.216.92".parse().unwrap()])),
+            retain_application_ciphertext: false,
+        });
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1/unused_space_singleflight_cancel_test")
+            .unwrap();
+        let runtime = Arc::new(SpaceHostRuntime::new(
+            pool,
+            SpaceHostConfig::new(
+                "did:web:space-cancel-host.example".to_string(),
+                P256SigningKey::from_slice(&[31; 32]).unwrap(),
+            ),
+        ));
+
+        let leader = {
+            let rt = Arc::clone(&runtime);
+            let did = did.clone();
+            let hooks = Arc::clone(&hooks);
+            tokio::spawn(async move {
+                scope_sim_ds(
+                    hooks,
+                    async move { rt.resolve_did_entry(&did, false).await },
+                )
+                .await
+            })
+        };
+        first_entered.notified().await;
+
+        let follower = {
+            let rt = Arc::clone(&runtime);
+            let did = did.clone();
+            let hooks = Arc::clone(&hooks);
+            tokio::spawn(async move {
+                scope_sim_ds(
+                    hooks,
+                    async move { rt.resolve_did_entry(&did, false).await },
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        leader.abort();
+        let _ = leader.await;
+
+        let (_, endpoint, is_self) = tokio::time::timeout(Duration::from_secs(5), follower)
+            .await
+            .expect("follower must not hang after leader cancellation")
+            .expect("follower join")
+            .expect("follower must recover and resolve DID entry");
+        assert!(!is_self);
+        assert_eq!(endpoint, format!("https://{did_host}"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Subsequent lookup hits cache without another upstream fetch.
+        scope_sim_ds(hooks, async {
+            let (_, cached_ep, _) = runtime
+                .resolve_did_entry(&did, false)
+                .await
+                .expect("cached DID entry after recovery");
+            assert_eq!(cached_ep, format!("https://{did_host}"));
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
 }

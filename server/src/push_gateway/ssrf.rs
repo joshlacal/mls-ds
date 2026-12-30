@@ -32,6 +32,12 @@ pub const DEFAULT_PINNED_HTTP_CLIENT_POOL_MAX_CAPACITY: u64 = 512;
 /// Default time-to-live for entries in the shared pinned `reqwest::Client` pool.
 pub const DEFAULT_PINNED_HTTP_CLIENT_POOL_TTL: Duration = Duration::from_secs(300);
 
+/// Default maximum idle keep-alive connections retained per destination inside each pooled client.
+pub const DEFAULT_PINNED_HTTP_CLIENT_POOL_MAX_IDLE_PER_HOST: usize = 16;
+
+/// Default idle timeout for keep-alive connections inside each pooled client.
+pub const DEFAULT_PINNED_HTTP_CLIENT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedGatewayTarget {
     pub url: Url,
@@ -252,7 +258,11 @@ fn build_pooled_pinned_client(
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(&key.host, &key.addrs);
+        .pool_max_idle_per_host(DEFAULT_PINNED_HTTP_CLIENT_POOL_MAX_IDLE_PER_HOST)
+        .pool_idle_timeout(DEFAULT_PINNED_HTTP_CLIENT_POOL_IDLE_TIMEOUT);
+    if key.host.trim_matches(['[', ']']).parse::<IpAddr>().is_err() && !key.addrs.is_empty() {
+        builder = builder.resolve_to_addrs(&key.host, &key.addrs);
+    }
     if let Some(timeout) = key.timeout {
         builder = builder.timeout(timeout);
     }

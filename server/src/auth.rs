@@ -5115,6 +5115,139 @@ pub(crate) mod federation_fixture_tests {
         .await;
     }
 
+    #[cfg(feature = "sim")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auth_middleware_singleflight_recovers_when_leader_or_follower_is_cancelled() {
+        use crate::sim_hooks::{scope_sim_ds, SimDsHooks};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let host = "auth-singleflight-cancel-test.example";
+        let did = format!("did:web:{host}");
+        let doc = DidDocument {
+            id: did.clone(),
+            verification_method: Vec::new(),
+            service: None,
+        };
+        let body = serde_json::to_vec(&doc).expect("serialize DID document");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let first_entered = Arc::new(Notify::new());
+        let first_release = Arc::new(Notify::new());
+
+        let hooks = Arc::new(SimDsHooks {
+            service_did: "did:web:sim-auth-cancel.test".into(),
+            self_endpoint: "https://sim-auth-cancel.test".into(),
+            signing_key_pem: None,
+            group_relay_hmac_secret: None,
+            http_transport: {
+                let calls = Arc::clone(&calls);
+                let first_entered = Arc::clone(&first_entered);
+                let first_release = Arc::clone(&first_release);
+                let body = body.clone();
+                Arc::new(move |_| {
+                    let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                    let first_entered = Arc::clone(&first_entered);
+                    let first_release = Arc::clone(&first_release);
+                    let body = body.clone();
+                    Box::pin(async move {
+                        if attempt == 0 {
+                            first_entered.notify_one();
+                            first_release.notified().await;
+                        }
+                        http::Response::builder()
+                            .status(StatusCode::OK)
+                            .body(body)
+                            .map_err(|e| e.to_string())
+                    })
+                })
+            },
+            dns_resolver: Arc::new(|_| Ok(vec!["93.184.216.63".parse().unwrap()])),
+            retain_application_ciphertext: false,
+        });
+
+        let middleware = Arc::new(AuthMiddleware::with_config(60, 100, 60));
+
+        // 1. Leader cancelled mid-flight: coalesced follower must take over and populate cache.
+        let leader = {
+            let mw = Arc::clone(&middleware);
+            let did = did.clone();
+            let hooks = Arc::clone(&hooks);
+            tokio::spawn(async move {
+                scope_sim_ds(hooks, async move { mw.resolve_did(&did).await }).await
+            })
+        };
+        first_entered.notified().await;
+
+        let follower = {
+            let mw = Arc::clone(&middleware);
+            let did = did.clone();
+            let hooks = Arc::clone(&hooks);
+            tokio::spawn(async move {
+                scope_sim_ds(hooks, async move { mw.resolve_did(&did).await }).await
+            })
+        };
+        // Yield briefly so follower enters try_get_with waiter queue behind leader.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        leader.abort();
+        let _ = leader.await;
+
+        let resolved = tokio::time::timeout(Duration::from_secs(5), follower)
+            .await
+            .expect("follower must not hang after leader cancellation")
+            .expect("follower join")
+            .expect("follower must recover and resolve DID");
+        assert_eq!(resolved.id, did);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Subsequent call hits cache without another upstream fetch.
+        scope_sim_ds(hooks.clone(), async {
+            let cached = middleware
+                .resolve_did(&did)
+                .await
+                .expect("cached DID after recovery");
+            assert_eq!(cached.id, did);
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 2. Follower cancelled mid-flight: leader must still complete and populate cache.
+        middleware.did_cache.invalidate(&did).await;
+        calls.store(0, Ordering::SeqCst);
+
+        let leader2 = {
+            let mw = Arc::clone(&middleware);
+            let did = did.clone();
+            let hooks = Arc::clone(&hooks);
+            tokio::spawn(async move {
+                scope_sim_ds(hooks, async move { mw.resolve_did(&did).await }).await
+            })
+        };
+        first_entered.notified().await;
+
+        let follower2 = {
+            let mw = Arc::clone(&middleware);
+            let did = did.clone();
+            let hooks = Arc::clone(&hooks);
+            tokio::spawn(async move {
+                scope_sim_ds(hooks, async move { mw.resolve_did(&did).await }).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        follower2.abort();
+        let _ = follower2.await;
+
+        first_release.notify_one();
+        let resolved2 = tokio::time::timeout(Duration::from_secs(5), leader2)
+            .await
+            .expect("leader must complete after follower cancellation")
+            .expect("leader join")
+            .expect("leader must resolve DID");
+        assert_eq!(resolved2.id, did);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn expired_and_overlong_service_auth_tokens_fail_closed_before_replay_store_claim() {
         use k256::ecdsa::{signature::Signer, Signature};
