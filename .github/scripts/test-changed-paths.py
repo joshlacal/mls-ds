@@ -275,6 +275,55 @@ class PathFilterUnitTests(unittest.TestCase):
             self.assertTrue(changed)
             self.assertEqual(triggers, ["server/src/moved.rs"])
 
+    def test_git_unicode_source_paths_trigger_code_ci_and_preserve_filenames(self) -> None:
+        for rel_path in ("server/src/café.rs", "server/src/échantillon.rs"):
+            with self.subTest(path=rel_path):
+                with tempfile.TemporaryDirectory(prefix="mls-git-unicode-") as tmp:
+                    repo = Path(tmp)
+                    env = _git_env()
+                    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+                    subprocess.run(
+                        ["git", "-C", str(repo), "config", "core.quotePath", "true"],
+                        check=True,
+                    )
+                    (repo / "README.md").write_text("hello\n", encoding="utf-8")
+                    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+                    subprocess.run(
+                        ["git", "-C", str(repo), "commit", "-q", "-m", "init"],
+                        env=env,
+                        check=True,
+                    )
+
+                    subprocess.run(
+                        ["git", "-C", str(repo), "checkout", "-q", "-b", "unicode-src"],
+                        check=True,
+                    )
+                    src_file = repo / rel_path
+                    src_file.parent.mkdir(parents=True, exist_ok=True)
+                    src_file.write_text("pub fn unicode_ok() {}\n", encoding="utf-8")
+                    subprocess.run(["git", "-C", str(repo), "add", rel_path], check=True)
+                    subprocess.run(
+                        ["git", "-C", str(repo), "commit", "-q", "-m", f"add {rel_path}"],
+                        env=env,
+                        check=True,
+                    )
+
+                    files = check_paths.git_changed_files("main", "HEAD", repo=repo)
+                    self.assertEqual(files, [rel_path])
+                    changed, triggers = check_paths.evaluate_changed_files(
+                        files, include=self.include_patterns
+                    )
+                    self.assertTrue(changed)
+                    self.assertEqual(triggers, [rel_path])
+
+    def test_evaluate_preserves_filenames_with_whitespace_through_matching(self) -> None:
+        spaced = "server/src/spaced file.rs "
+        changed, triggers = check_paths.evaluate_changed_files(
+            [spaced], include=self.include_patterns
+        )
+        self.assertTrue(changed)
+        self.assertEqual(triggers, [spaced])
+
 
 class WorkflowRequiredJobsFixtureTests(unittest.TestCase):
     def setUp(self) -> None:
