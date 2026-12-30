@@ -41,10 +41,9 @@ use super::{context, errors::ChatFailure, runtime::ChatRuntime};
 const ENDPOINT: ChatEndpoint = ChatEndpoint::SubscribeEvents;
 const BATCH_SIZE: i64 = 128;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
-// Coarse fallback interval when DeviceDispatchHub is active; jittered per
-// connection to avoid synchronized database reconciliation bursts.
-const DEFAULT_SAFETY_RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
-const DEFAULT_SAFETY_RECONCILE_JITTER_MS: u64 = 60_000;
+// Staggered slightly past HEARTBEAT_INTERVAL so safety reconciliation does not
+// fire on the exact same tick as transport Ping frames.
+const DEFAULT_SAFETY_RECONCILE_INTERVAL: Duration = Duration::from_millis(30_500);
 const MAX_INBOUND_FRAMES_PER_SECOND: u32 = 32;
 const WS_SLOT_RETRY_AFTER_SECS: NonZeroU64 = match NonZeroU64::new(5) {
     Some(secs) => secs,
@@ -85,20 +84,17 @@ fn ticket_error_close_code_and_reason(error: &TicketRepositoryError) -> (u16, &'
     }
 }
 
-fn resolve_safety_reconcile_interval(env_override: Option<&str>, jitter_ms: u64) -> Duration {
+fn resolve_safety_reconcile_interval(env_override: Option<&str>) -> Duration {
     env_override
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|&ms| ms > 0)
         .map(Duration::from_millis)
-        .unwrap_or_else(|| {
-            DEFAULT_SAFETY_RECONCILE_INTERVAL
-                + Duration::from_millis(jitter_ms % (DEFAULT_SAFETY_RECONCILE_JITTER_MS + 1))
-        })
+        .unwrap_or(DEFAULT_SAFETY_RECONCILE_INTERVAL)
 }
 
 fn safety_reconcile_interval() -> Duration {
     let env_override = std::env::var("CHAT_WS_SAFETY_RECONCILE_MS").ok();
-    resolve_safety_reconcile_interval(env_override.as_deref(), rand::random::<u64>())
+    resolve_safety_reconcile_interval(env_override.as_deref())
 }
 
 /// ATProto subscriptions carry two consecutive DAG-CBOR maps in one binary
@@ -494,66 +490,63 @@ async fn stream(
             _ = safety_reconcile.tick() => {
                 // Coarse safety-net reconciliation: verify device, ticket, and
                 // protocol/retention fence directly against PostgreSQL and drain
-                // any durable events. Typing membership refreshes are driven by
-                // `typing_version` updates from `DeviceDispatchHub::notify_device_event`.
-                let mut transaction = match pool.begin().await {
-                    Ok(transaction) => transaction,
-                    Err(_) => {
-                        send_close_frame(&mut socket, close_code::ERROR, "StorageError").await;
-                        return;
-                    }
-                };
-                let through = match device_replay_high_water(
-                    &mut transaction,
-                    &ticket,
+                // any durable events or typing membership changes independently
+                // of `typing_version` wakeups.
+                let reconcile_result = run_safety_reconcile_pass(
                     scan_position,
-                    None,
-                )
-                .await
-                {
-                    Ok(value) => value,
-                    Err(error) => {
-                        let (code, reason) = ticket_error_close_code_and_reason(&error);
-                        send_close_frame(&mut socket, code, reason).await;
-                        return;
-                    }
-                };
-                if transaction.commit().await.is_err() {
-                    send_close_frame(&mut socket, close_code::ERROR, "StorageError").await;
-                    return;
-                }
-                if through > scan_position {
-                    if let Err(err) = send_through(
-                        &mut socket,
-                        &pool,
-                        &runtime,
-                        &ticket,
-                        sealer,
-                        &ws_guard,
-                        &mut scan_position,
-                        &mut previous_cursor,
-                        &mut previous_hash,
-                        through,
-                        false,
-                    )
-                    .await
-                    {
-                        if let StreamCloseError::CloseFrame(code, reason) = err {
-                            send_close_frame(&mut socket, code, reason).await;
+                    |current_scan_position| {
+                        let pool = &pool;
+                        let ticket = &ticket;
+                        async move {
+                            let mut transaction = pool.begin().await.map_err(|_| {
+                                StreamCloseError::CloseFrame(close_code::ERROR, "StorageError")
+                            })?;
+                            let through = device_replay_high_water(
+                                &mut transaction,
+                                ticket,
+                                current_scan_position,
+                                None,
+                            )
+                            .await
+                            .map_err(|error| {
+                                let (code, reason) = ticket_error_close_code_and_reason(&error);
+                                StreamCloseError::CloseFrame(code, reason)
+                            })?;
+                            transaction.commit().await.map_err(|_| {
+                                StreamCloseError::CloseFrame(close_code::ERROR, "StorageError")
+                            })?;
+                            Ok(through)
                         }
-                        return;
+                    },
+                    |through| {
+                        send_through(
+                            &mut socket,
+                            &pool,
+                            &runtime,
+                            &ticket,
+                            sealer,
+                            &ws_guard,
+                            &mut scan_position,
+                            &mut previous_cursor,
+                            &mut previous_hash,
+                            through,
+                            false,
+                        )
+                    },
+                    || async {
+                        refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_streams)
+                            .await
+                            .map_err(|_| {
+                                StreamCloseError::CloseFrame(close_code::ERROR, "StorageError")
+                            })
+                    },
+                )
+                .await;
+                if let Err(err) = reconcile_result {
+                    if let StreamCloseError::CloseFrame(code, reason) = err {
+                        send_close_frame(&mut socket, code, reason).await;
                     }
-                }
-                let current_typing_version = ws_guard.current_wake_state().typing_version;
-                if current_typing_version != last_typing_version {
-                    last_typing_version = current_typing_version;
-                    if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_streams)
-                        .await
-                        .is_err()
-                    {
-                        send_close_frame(&mut socket, close_code::ERROR, "StorageError").await;
-                        return;
-                    }
+                    return;
                 }
             }
             Some((conversation_id, item)) = typing_streams.next(), if !typing_streams.is_empty() => {
@@ -628,6 +621,59 @@ fn admit_inbound_frame(
     true
 }
 
+async fn run_safety_reconcile_pass<
+    E,
+    HighWaterF,
+    HighWaterFut,
+    DrainF,
+    DrainFut,
+    RefreshF,
+    RefreshFut,
+>(
+    scan_position: i64,
+    fetch_high_water: HighWaterF,
+    drain_through: DrainF,
+    refresh_membership: RefreshF,
+) -> Result<(), E>
+where
+    HighWaterF: FnOnce(i64) -> HighWaterFut,
+    HighWaterFut: std::future::Future<Output = Result<i64, E>>,
+    DrainF: FnOnce(i64) -> DrainFut,
+    DrainFut: std::future::Future<Output = Result<(), E>>,
+    RefreshF: FnOnce() -> RefreshFut,
+    RefreshFut: std::future::Future<Output = Result<(), E>>,
+{
+    let through = fetch_high_water(scan_position).await?;
+    if through > scan_position {
+        drain_through(through).await?;
+    }
+    refresh_membership().await
+}
+
+async fn sync_typing_stream_map<F, Fut>(
+    typing_streams: &mut StreamMap<String, BroadcastStream<StreamEvent>>,
+    entitled: &std::collections::HashSet<String>,
+    mut subscribe: F,
+) where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = tokio::sync::broadcast::Receiver<StreamEvent>>,
+{
+    let stale: Vec<String> = typing_streams
+        .keys()
+        .filter(|conversation_id| !entitled.contains(*conversation_id))
+        .cloned()
+        .collect();
+    for conversation_id in stale {
+        typing_streams.remove(&conversation_id);
+    }
+    for conversation_id in entitled {
+        if !typing_streams.contains_key(conversation_id) {
+            let rx = subscribe(conversation_id.clone()).await;
+            typing_streams.insert(conversation_id.clone(), BroadcastStream::new(rx));
+        }
+    }
+}
+
 async fn refresh_typing_receivers(
     pool: &DbPool,
     runtime: &ChatRuntime,
@@ -647,20 +693,10 @@ async fn refresh_typing_receivers(
     .await?;
     let entitled: std::collections::HashSet<String> =
         conversations.into_iter().map(|id| id.to_string()).collect();
-    let stale: Vec<String> = typing_streams
-        .keys()
-        .filter(|conversation_id| !entitled.contains(*conversation_id))
-        .cloned()
-        .collect();
-    for conversation_id in stale {
-        typing_streams.remove(&conversation_id);
-    }
-    for conversation_id in entitled {
-        if !typing_streams.contains_key(&conversation_id) {
-            let rx = runtime.subscribe_typing(&conversation_id).await;
-            typing_streams.insert(conversation_id, BroadcastStream::new(rx));
-        }
-    }
+    sync_typing_stream_map(typing_streams, &entitled, |conversation_id| async move {
+        runtime.subscribe_typing(&conversation_id).await
+    })
+    .await;
     Ok(())
 }
 
@@ -845,24 +881,141 @@ mod frame_tests {
     }
 
     #[test]
-    fn safety_reconcile_interval_widens_with_jitter_and_honors_env_override() {
+    fn safety_reconcile_interval_preserves_default_and_honors_env_override() {
         assert_eq!(
-            resolve_safety_reconcile_interval(Some("15000"), 12345),
+            resolve_safety_reconcile_interval(Some("15000")),
             Duration::from_millis(15_000)
         );
         assert_eq!(
-            resolve_safety_reconcile_interval(Some(" 0 "), 0),
-            DEFAULT_SAFETY_RECONCILE_INTERVAL
+            resolve_safety_reconcile_interval(Some(" 0 ")),
+            Duration::from_millis(30_500)
         );
-        let min = resolve_safety_reconcile_interval(None, 0);
-        let max = resolve_safety_reconcile_interval(None, DEFAULT_SAFETY_RECONCILE_JITTER_MS);
-        assert_eq!(min, DEFAULT_SAFETY_RECONCILE_INTERVAL);
         assert_eq!(
-            max,
-            DEFAULT_SAFETY_RECONCILE_INTERVAL
-                + Duration::from_millis(DEFAULT_SAFETY_RECONCILE_JITTER_MS)
+            resolve_safety_reconcile_interval(None),
+            Duration::from_millis(30_500)
         );
-        assert!(min >= Duration::from_secs(60));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn safety_reconcile_converges_membership_and_queued_events_after_lost_notification_without_wake(
+    ) {
+        let hub = Arc::new(super::super::dispatch::DeviceDispatchHub::new());
+        let device_id = uuid::Uuid::new_v4();
+        let mut ws_guard = hub
+            .acquire_ws_slot("did:plc:alice", device_id)
+            .expect("slot should be available");
+        let mut scan_position = 10_i64;
+        ws_guard.bind_stream(scan_position, uuid::Uuid::new_v4(), "key-1".to_owned());
+        let last_typing_version = ws_guard.current_wake_state().typing_version;
+
+        let sse = Arc::new(crate::realtime::SseState::new(16));
+        let mut typing_streams: StreamMap<String, BroadcastStream<StreamEvent>> = StreamMap::new();
+        let initial_entitled = std::collections::HashSet::from(["convo-old".to_owned()]);
+        sync_typing_stream_map(&mut typing_streams, &initial_entitled, |conversation_id| {
+            let sse = Arc::clone(&sse);
+            async move { sse.get_channel(&conversation_id).await.subscribe() }
+        })
+        .await;
+        assert!(typing_streams.contains_key("convo-old"));
+
+        let safety_interval = resolve_safety_reconcile_interval(None);
+        assert_eq!(safety_interval, Duration::from_millis(30_500));
+        let mut safety_reconcile = tokio::time::interval_at(
+            tokio::time::Instant::now() + safety_interval,
+            safety_interval,
+        );
+        safety_reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        // Simulate a lost notification: durable events are queued and typing membership
+        // changes, but `DeviceDispatchHub::notify_device_event` is never called so
+        // `target_position` and `typing_version` remain unchanged.
+        let durable_events = [11_i64, 12_i64];
+        let updated_entitled = std::collections::HashSet::from(["convo-new".to_owned()]);
+
+        // Just before the 30.5s safety interval, neither a wake nor a safety tick has fired.
+        tokio::time::advance(Duration::from_millis(30_499)).await;
+        tokio::select! {
+            biased;
+            signal = ws_guard.next_signal() => panic!("unexpected wakeup signal: {signal:?}"),
+            _ = safety_reconcile.tick() => panic!("safety_reconcile fired before 30.5s"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        // At 30.5s, safety_reconcile fires without any new wake signal.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let safety_tick_fired = tokio::select! {
+            biased;
+            signal = ws_guard.next_signal() => panic!("unexpected wakeup signal: {signal:?}"),
+            _ = safety_reconcile.tick() => true,
+        };
+        assert!(safety_tick_fired);
+        assert_eq!(
+            ws_guard.current_wake_state().typing_version,
+            last_typing_version,
+            "typing_version must remain unchanged when notification was lost"
+        );
+        assert_eq!(ws_guard.current_wake_state().target_position, 0);
+
+        let mut drained = Vec::new();
+        run_safety_reconcile_pass::<(), _, _, _, _, _, _>(
+            scan_position,
+            |current_scan| async move { Ok(*durable_events.last().unwrap_or(&current_scan)) },
+            |through| {
+                let pending: Vec<i64> = durable_events
+                    .iter()
+                    .copied()
+                    .filter(|&pos| pos > scan_position && pos <= through)
+                    .collect();
+                drained.extend(pending);
+                scan_position = through;
+                ws_guard.set_scan_position(scan_position);
+                async { Ok(()) }
+            },
+            || async {
+                sync_typing_stream_map(&mut typing_streams, &updated_entitled, |conversation_id| {
+                    let sse = Arc::clone(&sse);
+                    async move { sse.get_channel(&conversation_id).await.subscribe() }
+                })
+                .await;
+                Ok(())
+            },
+        )
+        .await
+        .expect("safety reconcile pass should succeed");
+
+        assert_eq!(drained, vec![11, 12]);
+        assert_eq!(scan_position, 12);
+        assert!(!typing_streams.contains_key("convo-old"));
+        assert!(typing_streams.contains_key("convo-new"));
+
+        let make_typing = |conversation_id: &str, typing_id: &str| -> StreamEvent {
+            serde_json::from_value(serde_json::json!({
+                "$type": "blue.catbird.chat.defs#typingEvent",
+                "actorDeviceId": "device-a",
+                "actorDid": "did:plc:bob",
+                "conversationId": conversation_id,
+                "expiresAt": "2026-08-16T12:00:08.000Z",
+                "isTyping": true,
+                "typingId": typing_id,
+            }))
+            .expect("valid test typing event")
+        };
+
+        sse.emit("convo-old", make_typing("convo-old", "typing-old"))
+            .await
+            .expect("emit on old convo should succeed");
+        sse.emit("convo-new", make_typing("convo-new", "typing-new"))
+            .await
+            .expect("emit on new convo should succeed");
+
+        let (convo_id, item) = typing_streams
+            .next()
+            .await
+            .expect("new conversation typing event should be delivered");
+        assert_eq!(convo_id, "convo-new");
+        let StreamEvent::CleanTypingEvent { typing_id, .. } =
+            item.expect("broadcast item should succeed");
+        assert_eq!(typing_id.as_str(), "typing-new");
     }
 
     #[tokio::test]
