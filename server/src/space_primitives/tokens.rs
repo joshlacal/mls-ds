@@ -8,8 +8,10 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SpaceTokenKind {
+    #[cfg(any(test, feature = "compat-servers"))]
     Delegation,
     Credential,
+    #[cfg(feature = "compat-servers")]
     ClientAttestation,
 }
 
@@ -75,7 +77,9 @@ impl<'a> ParsedToken<'a> {
         }
         let (typ, ttl, lead, skew) = match kind {
             SpaceTokenKind::Credential => (petrel_spaces::CREDENTIAL_JWT_TYP, 3600, 5, 60),
+            #[cfg(any(test, feature = "compat-servers"))]
             SpaceTokenKind::Delegation => (petrel_spaces::DELEGATION_JWT_TYP, 60, 5, 5),
+            #[cfg(feature = "compat-servers")]
             SpaceTokenKind::ClientAttestation => {
                 (petrel_spaces::CLIENT_ATTESTATION_JWT_TYP, 600, 60, 60)
             }
@@ -89,6 +93,7 @@ impl<'a> ParsedToken<'a> {
             return Err(invalid());
         }
         let kid = header.kid.as_deref().ok_or_else(invalid)?;
+        #[cfg(feature = "compat-servers")]
         if kind == SpaceTokenKind::ClientAttestation {
             let url = url::Url::parse(&claims.iss).map_err(|_| invalid())?;
             let aud = claims
@@ -107,24 +112,29 @@ impl<'a> ParsedToken<'a> {
             {
                 return Err(invalid());
             }
-        } else {
-            let space = SpaceRef::parse(&claims.sub).map_err(|_| invalid())?;
-            if !matches!(header.alg.as_str(), "ES256" | "ES256K")
-                || (kid != "#atproto" && kid != format!("{}#atproto", claims.iss))
-                || Did::parse(&claims.iss).is_err()
-            {
+            return Ok(Self {
+                claims,
+                header,
+                signing_input: signing_input.as_bytes(),
+                signature,
+            });
+        }
+        let space = SpaceRef::parse(&claims.sub).map_err(|_| invalid())?;
+        if !matches!(header.alg.as_str(), "ES256" | "ES256K")
+            || (kid != "#atproto" && kid != format!("{}#atproto", claims.iss))
+            || Did::parse(&claims.iss).is_err()
+        {
+            return Err(invalid());
+        }
+        if kind == SpaceTokenKind::Credential {
+            if space.space_did().as_str() != claims.iss || claims.aud.is_some() {
                 return Err(invalid());
             }
-            if kind == SpaceTokenKind::Credential {
-                if space.space_did().as_str() != claims.iss || claims.aud.is_some() {
-                    return Err(invalid());
-                }
-                petrel_spaces::decode_p256_did_key(claims.cnf_kid().ok_or_else(invalid)?)?;
-            } else if claims.aud != Some(format!("{}#atproto_pds", space.space_did()))
-                || claims.cnf.is_some()
-            {
-                return Err(invalid());
-            }
+            petrel_spaces::decode_p256_did_key(claims.cnf_kid().ok_or_else(invalid)?)?;
+        } else if claims.aud != Some(format!("{}#atproto_pds", space.space_did()))
+            || claims.cnf.is_some()
+        {
+            return Err(invalid());
         }
         Ok(Self {
             claims,
@@ -179,12 +189,6 @@ mod tests {
         )
     }
 
-    /// Pins the accepted delegation and credential `kid` forms. Every deployed
-    /// producer (Swan's `PermissionedDataJWT.delegationKeyID` and
-    /// `spaceCredentialKeyID`, catbird-mls, nest, this server) signs with the
-    /// bare `#atproto`; the issuer-qualified form names the same key. A
-    /// fragment naming another DID's key, which the pre-migration
-    /// `ends_with("#atproto")` check let through, is refused.
     #[test]
     fn space_token_kid_must_be_issuer_atproto_key() {
         let now = 1_800_000_000;
