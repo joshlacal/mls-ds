@@ -596,7 +596,6 @@ dependencies = [
  "reqwest 0.13.5",
  "rusqlite",
  "rustix",
- "scopeguard",
  "serde",
  "serde_ipld_dagcbor",
  "serde_json",
