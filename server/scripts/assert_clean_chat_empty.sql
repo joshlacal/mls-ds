@@ -377,7 +377,7 @@ DECLARE
     ];
 
     -- BEGIN GENERATED CLEAN-SLATE SEAL
-    -- 87 migrations after 20260828000005 (171 total, max 20261229000001); chat tables: 107; chat views: 2.
+    -- 87 migrations after 20260828000005 (171 total, max 20261230000001); chat tables: 107; chat views: 2.
     v_clean_slate_versions BIGINT[] := ARRAY[
         20260905000001::BIGINT,
         20260907000001::BIGINT,
@@ -465,7 +465,7 @@ DECLARE
         20261215000002::BIGINT,
         20261224000001::BIGINT,
         20261225000001::BIGINT,
-        20261229000001::BIGINT
+        20261230000001::BIGINT
     ];
     v_clean_slate_descriptions TEXT[] := ARRAY[
         'chat historical recovery package mapping',

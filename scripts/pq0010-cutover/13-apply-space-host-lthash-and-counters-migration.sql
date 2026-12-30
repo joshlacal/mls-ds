@@ -1,9 +1,9 @@
 -- =============================================================================
--- 12-apply-space-host-lthash-and-counters-migration.sql
+-- 13-apply-space-host-lthash-and-counters-migration.sql
 --
 -- Applies the SpaceHost persisted quota counters, incremental LtHash state,
 -- and archived_seqs GIN index migration:
---   server/migrations/20261229000001_space_host_lthash_and_counters.sql
+--   server/migrations/20261230000001_space_host_lthash_and_counters.sql
 -- and records its exact sqlx SHA-384 checksum in public._sqlx_migrations.
 --
 -- Why this exists: production mls-ds runs with SKIP_MIGRATIONS=1 and netcup
@@ -11,7 +11,7 @@
 -- catbird-deploy's migration_gate refuses an image whose newest migration is
 -- ahead of the database. After step 11b the database is at 170 migrations
 -- (20261225000001); an image with persisted SpaceHost counters and LtHash
--- state needs 171 (20261229000001).
+-- state needs 171 (20261230000001).
 --
 -- ORDER: run this only AFTER 11b-apply-account-deletion-records-migration.sql
 -- has committed and BEFORE `catbird-deploy mls-ds` of an image that contains
@@ -28,8 +28,8 @@
 --
 -- SAFETY DEFAULT: Defaults to pq0010_commit=0 (READ ONLY preflight
 -- check + ROLLBACK; never acquires DDL locks on live production). Invoke via psql -f:
---   Dry-run (default): psql -X -v ON_ERROR_STOP=1 -d catbird_mls -f 12-apply-space-host-lthash-and-counters-migration.sql
---   Commit:            psql -X -v ON_ERROR_STOP=1 -v pq0010_commit=1 -d catbird_mls -f 12-apply-space-host-lthash-and-counters-migration.sql
+--   Dry-run (default): psql -X -v ON_ERROR_STOP=1 -d catbird_mls -f 13-apply-space-host-lthash-and-counters-migration.sql
+--   Commit:            psql -X -v ON_ERROR_STOP=1 -v pq0010_commit=1 -d catbird_mls -f 13-apply-space-host-lthash-and-counters-migration.sql
 -- =============================================================================
 \set ON_ERROR_STOP on
 \if :{?pq0010_commit}
@@ -64,7 +64,7 @@ DECLARE
   v_has_lthash_objects BOOLEAN;
 BEGIN
   ASSERT current_database() = v_expected_db,
-    format('Refusing to run 12-apply-space-host-lthash-and-counters-migration.sql on database %I (expected %I)', current_database(), v_expected_db);
+    format('Refusing to run 13-apply-space-host-lthash-and-counters-migration.sql on database %I (expected %I)', current_database(), v_expected_db);
   ASSERT to_regnamespace('chat') IS NOT NULL,
     'Expected chat schema in catbird_mls database';
   ASSERT to_regclass('public._sqlx_migrations') IS NOT NULL,
@@ -110,19 +110,19 @@ BEGIN
     )
     OR to_regclass('chat.conversation_space_records_archived_seqs_gin_idx') IS NOT NULL;
 
-  IF v_mig_count = 171 AND v_max_version = 20261229000001 THEN
+  IF v_mig_count = 171 AND v_max_version = 20261230000001 THEN
     SELECT checksum INTO STRICT v_checksum
       FROM public._sqlx_migrations
-     WHERE version = 20261229000001;
+     WHERE version = 20261230000001;
     ASSERT v_checksum = decode(v_lthash_mig_sha384, 'hex'),
-      format('Existing migration 20261229000001 checksum mismatch: got %s, expected %s',
+      format('Existing migration 20261230000001 checksum mismatch: got %s, expected %s',
              encode(v_checksum, 'hex'), v_lthash_mig_sha384);
   ELSIF v_mig_count = 170 AND v_max_version = 20261225000001 THEN
     ASSERT NOT v_has_lthash_objects,
-      'SpaceHost LtHash/counter columns or GIN index are already present although migration 20261229000001 is not recorded';
+      'SpaceHost LtHash/counter columns or GIN index are already present although migration 20261230000001 is not recorded';
   ELSE
     RAISE EXCEPTION
-      'Unexpected _sqlx_migrations state before the SpaceHost LtHash/counters migration: count=%, max_version=% (expected 170/20261225000001 or 171/20261229000001)',
+      'Unexpected _sqlx_migrations state before the SpaceHost LtHash/counters migration: count=%, max_version=% (expected 170/20261225000001 or 171/20261230000001)',
       v_mig_count, v_max_version;
   END IF;
 END
@@ -130,10 +130,10 @@ $space_host_lthash_mig_pre$;
 
 \if :pq0010_commit
 SELECT NOT EXISTS (
-  SELECT 1 FROM public._sqlx_migrations WHERE version = 20261229000001
+  SELECT 1 FROM public._sqlx_migrations WHERE version = 20261230000001
 ) AS space_host_lthash_migration_pending \gset
 \if :space_host_lthash_migration_pending
-\ir ../../server/migrations/20261229000001_space_host_lthash_and_counters.sql
+\ir ../../server/migrations/20261230000001_space_host_lthash_and_counters.sql
 \endif
 
 DO $space_host_lthash_mig_post$
@@ -155,7 +155,7 @@ BEGIN
   )
   VALUES
     (
-      20261229000001,
+      20261230000001,
       'space host lthash and counters',
       clock_timestamp(),
       TRUE,
@@ -168,15 +168,15 @@ BEGIN
     INTO v_mig_count, v_max_version
     FROM public._sqlx_migrations
    WHERE success = TRUE;
-  ASSERT v_mig_count = 171 AND v_max_version = 20261229000001,
-    format('Expected 171 successful migrations at max 20261229000001, found count=%s max=%s',
+  ASSERT v_mig_count = 171 AND v_max_version = 20261230000001,
+    format('Expected 171 successful migrations at max 20261230000001, found count=%s max=%s',
            v_mig_count, v_max_version);
 
   SELECT checksum INTO STRICT v_checksum
     FROM public._sqlx_migrations
-   WHERE version = 20261229000001;
+   WHERE version = 20261230000001;
   ASSERT v_checksum = decode(v_lthash_mig_sha384, 'hex'),
-    'Recorded checksum for 20261229000001 does not match expected sqlx SHA-384';
+    'Recorded checksum for 20261230000001 does not match expected sqlx SHA-384';
 
   SELECT count(*) INTO v_disabled_triggers
     FROM pg_catalog.pg_trigger t

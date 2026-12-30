@@ -3287,7 +3287,7 @@ async fn incremental_lthash_counters_watermark_and_sql_snapshot_pagination() {
 }
 
 #[tokio::test]
-async fn migration_20261229000001_backfills_counters_and_creates_gin_index() {
+async fn migration_20261230000001_backfills_counters_and_creates_gin_index() {
     let _env = SPACE_HOST_ENV.lock().await;
     let authority = "did:web:ds-backfill.example.com";
     std::env::set_var("SERVICE_DID", authority);
@@ -3301,11 +3301,11 @@ async fn migration_20261229000001_backfills_counters_and_creates_gin_index() {
         .await
         .unwrap();
 
-    // Apply all migrations strictly BEFORE 20261229000001.
+    // Apply all migrations strictly BEFORE 20261230000001.
     let prior_entries: Vec<sqlx::migrate::Migration> = sqlx::migrate!("./migrations")
         .migrations
         .iter()
-        .filter(|m| m.version < 20261229000001)
+        .filter(|m| m.version < 20261230000001)
         .cloned()
         .collect();
     #[derive(Debug)]
