@@ -93,8 +93,10 @@ async fn build_creation(pool: &PgPool, kind: ConversationKind) -> CreationApply 
 
 /// Pre-clean any leftover ACTIVE direct conversation for the fixed corpus pair
 /// so the `conversations_active_direct_pair_uq` does not collide across runs.
-// Retained for test-support / integration test harnesses.
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "shared executor_tests fixture helper used by a subset of test or proof suites"
+)]
 async fn preclean_direct_pair(pool: &PgPool, did_a: &str, did_b: &str) {
     let (low, high) = if did_a <= did_b {
         (did_a, did_b)
@@ -114,8 +116,10 @@ async fn preclean_direct_pair(pool: &PgPool, did_a: &str, did_b: &str) {
     }
 }
 
-// Retained for test-support / integration test harnesses.
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "shared executor_tests fixture helper used by a subset of test or proof suites"
+)]
 fn rand_byte() -> u8 {
     use std::cell::Cell;
     thread_local!(static SEED: Cell<u64> = const { Cell::new(0x9E37_79B9_7F4A_7C15) });
@@ -13459,8 +13463,10 @@ async fn assert_pre_v4_welcome_terminalization(
     assert_eq!(row.6, terminalization.terminal_at);
 }
 
-// Retained for test-support / integration test harnesses.
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "shared executor_tests fixture helper used by a subset of test or proof suites"
+)]
 async fn welcome_disposition_triggers_are_initially_deferred(pool: &PgPool) -> bool {
     let states: Vec<bool> = sqlx::query_scalar(
         "SELECT tginitdeferred FROM pg_trigger \

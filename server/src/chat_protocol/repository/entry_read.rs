@@ -151,8 +151,13 @@ impl CanonicalEntriesResponse {
     }
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "entry_read helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) async fn get_entries_for_admission(
     pool: &sqlx::PgPool,
     admission: VerifiedReadAdmission,
@@ -870,32 +875,6 @@ pub async fn entry_json_for_test(
     .await
     .map_err(|error| error.to_string())?;
     entry_json(&row).map_err(|error| format!("{error:?}"))
-}
-
-/// A just-applied control entry exactly as delivery serves it, including its
-/// sequencer receipt. Used before commit to prepare remote-home fan-out.
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
-pub(crate) async fn entry_for_fanout(
-    transaction: &mut Transaction<'_, Postgres>,
-    conversation_id: Uuid,
-    entry_id: Uuid,
-) -> Result<Option<Value>, String> {
-    let row: Option<DeliveredEntryRow> = sqlx::query_as(
-        "SELECT conversation_id, seq, entry_id, entry_kind, accepted_payload_bytes, \
-                signed_request_bytes, request_digest, signature, server_fields_bytes, \
-                outer_entry_fingerprint, payload_pruned_at, sequencer_receipt_bytes, received_at \
-           FROM chat.entries WHERE conversation_id=$1 AND entry_id=$2",
-    )
-    .bind(conversation_id)
-    .bind(entry_id)
-    .fetch_optional(&mut **transaction)
-    .await
-    .map_err(|error| error.to_string())?;
-    row.as_ref()
-        .map(entry_json)
-        .transpose()
-        .map_err(|error| format!("{error:?}"))
 }
 
 /// `sendMessage`'s accepted outcome for its served `entry`: `{entry,

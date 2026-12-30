@@ -1,6 +1,13 @@
 #![allow(unused_imports)]
 use super::*;
 
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "registration helper exercised by unit or test-support suites"
+    )
+)]
 impl TransitionEffects {
     pub(in crate::chat_protocol::state_machine) fn new(kind: PlanKind) -> Self {
         Self {
@@ -38,8 +45,6 @@ impl TransitionEffects {
         self.kind
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn is_complete(&self) -> bool {
         self.complete
     }
@@ -60,14 +65,10 @@ impl TransitionEffects {
         &self.terminal_proof_recipients
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn before_counts(&self) -> &StateCounts {
         &self.before_counts
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn after_counts(&self) -> &StateCounts {
         &self.after_counts
     }
@@ -505,8 +506,13 @@ impl DeviceRevocationBatchPersistencePlan {
     pub(crate) fn conversations(&self) -> &[ConversationPersistencePlan] {
         &self.conversations
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "registration helper exercised by unit or test-support suites"
+        )
+    )]
     pub(crate) fn into_parts(
         self,
     ) -> (

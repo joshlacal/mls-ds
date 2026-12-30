@@ -26,7 +26,7 @@
 //
 // No production handler consumes this read/claim surface yet (the worker and the
 // `getLeafRecoveryInbox` handler land in a later slice), so the module is marked
-// `#[allow(dead_code)]` at its `mod` declaration (`repository/mod.rs`), mirroring
+// `` at its `mod` declaration (`repository/mod.rs`), mirroring
 // the sibling `delivery` read path's narrow local allow rather than a crate-wide
 // one.
 
@@ -42,6 +42,10 @@ use super::delivery::RecoveryWorkSourceKind;
 /// caller (and a test) can distinguish "the database said no" from "the stored
 /// row shape is not a legal closed-union member".
 #[derive(Debug)]
+#[expect(
+    dead_code,
+    reason = "welcome protocol error or state variant preserved for exhaustive mapping"
+)]
 pub(crate) enum WelcomeRepositoryError {
     /// A database error escaped the transaction/query.
     Database(sqlx::Error),
@@ -86,6 +90,10 @@ impl From<sqlx::Error> for WelcomeRepositoryError {
 /// `terminalize_welcome_delivery` after the worker's CAS finds the row no longer
 /// `pending` and loses.
 #[derive(Clone, Debug)]
+#[expect(
+    dead_code,
+    reason = "welcome delivery expiry fields preserved for schema completeness"
+)]
 pub(crate) struct DueWelcomeDelivery {
     pub(crate) welcome_id: Uuid,
     pub(crate) conversation_id: Uuid,
@@ -200,6 +208,10 @@ impl TryFrom<DueWelcomeDeliveryRow> for DueWelcomeDelivery {
 /// carried verbatim; hydrating the full public coordinate (group id, epoch,
 /// context hash) is a later adapter concern, not this device-advisory read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[expect(
+    dead_code,
+    reason = "welcome staged protocol or integration-harness API"
+)]
 pub(crate) struct RecoveryWorkCoordinate {
     pub(crate) conversation_id: Uuid,
     pub(crate) generation: i64,
@@ -211,6 +223,10 @@ pub(crate) struct RecoveryWorkCoordinate {
 /// sourceKind, sourceId, sourceCoordinate, status, createdAt`). `status` is not
 /// carried here because it is the closed discriminant of the enum below.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[expect(
+    dead_code,
+    reason = "welcome staged protocol or integration-harness API"
+)]
 pub(crate) struct RecoveryWorkCommon {
     pub(crate) recovery_work_id: Uuid,
     pub(crate) conversation_id: Uuid,
@@ -229,6 +245,10 @@ pub(crate) struct RecoveryWorkCommon {
 /// carries `terminalRevocationId + terminalAt`. Any other combination is not a
 /// member of this union and cannot be constructed (see `map_row`).
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[expect(
+    dead_code,
+    reason = "welcome staged protocol or integration-harness API"
+)]
 pub(crate) enum RecoveryWorkView {
     Pending {
         common: RecoveryWorkCommon,
@@ -250,6 +270,10 @@ pub(crate) enum RecoveryWorkView {
     },
 }
 
+#[expect(
+    dead_code,
+    reason = "welcome staged protocol or integration-harness API"
+)]
 impl RecoveryWorkView {
     /// The closed-union `$type`-equivalent variant name, for structural tests
     /// and later wire adaptation.
@@ -276,6 +300,10 @@ impl RecoveryWorkView {
 /// nullable because their presence is exactly what selects the variant; the
 /// checked `map_row` mapping — not this struct — is the union authority.
 #[derive(Clone, Debug, sqlx::FromRow)]
+#[expect(
+    dead_code,
+    reason = "welcome staged protocol or integration-harness API"
+)]
 pub(crate) struct RecoveryWorkRow {
     pub(crate) recovery_work_id: Uuid,
     pub(crate) conversation_id: Uuid,
@@ -292,6 +320,10 @@ pub(crate) struct RecoveryWorkRow {
     pub(crate) created_at: DateTime<Utc>,
 }
 
+#[expect(
+    dead_code,
+    reason = "welcome staged protocol or integration-harness API"
+)]
 fn parse_source_kind(value: &str) -> Result<RecoveryWorkSourceKind, WelcomeRepositoryError> {
     match value {
         "welcomeExpired" => Ok(RecoveryWorkSourceKind::WelcomeExpired),
@@ -308,6 +340,10 @@ fn parse_source_kind(value: &str) -> Result<RecoveryWorkSourceKind, WelcomeRepos
 /// illegal shapes at write time, but this mapping is the read-side authority so
 /// a caller (and the accept/reject test matrix) can rely on the projection being
 /// closed independently of trusting the row's provenance.
+#[expect(
+    dead_code,
+    reason = "welcome staged protocol or integration-harness API"
+)]
 pub(crate) fn map_row(row: &RecoveryWorkRow) -> Result<RecoveryWorkView, WelcomeRepositoryError> {
     if row.generation < 0 || row.state_version < 0 {
         return Err(WelcomeRepositoryError::SafeIntegerOverflow);
@@ -376,6 +412,10 @@ pub(crate) fn map_row(row: &RecoveryWorkRow) -> Result<RecoveryWorkView, Welcome
 /// `(recipient_did, recipient_device_id)`. The write-time foreign key already
 /// enforces this exact binding, so the guard is a defensive read-side assertion
 /// that a superseded-by-revocation item can never surface a sibling's revocation.
+#[expect(
+    dead_code,
+    reason = "welcome staged protocol or integration-harness API"
+)]
 pub(crate) async fn read_recovery_work_view(
     transaction: &mut Transaction<'_, Postgres>,
     recipient_did: &str,
@@ -430,6 +470,10 @@ pub(crate) async fn read_recovery_work_view(
 /// unchanged (it is *not* redefined here), so the inbox never introduces a
 /// second nested union.
 #[derive(Clone, Debug)]
+#[expect(
+    dead_code,
+    reason = "welcome staged protocol or integration-harness API"
+)]
 pub(crate) struct LeafRecoveryView {
     pub(crate) recovery_request_id: Uuid,
     pub(crate) conversation_id: Uuid,
@@ -456,6 +500,10 @@ pub(crate) struct LeafRecoveryView {
 }
 
 #[derive(Clone, Debug, sqlx::FromRow)]
+#[expect(
+    dead_code,
+    reason = "welcome staged protocol or integration-harness API"
+)]
 struct LeafRecoveryViewRow {
     recovery_request_id: Uuid,
     conversation_id: Uuid,
@@ -486,12 +534,20 @@ struct LeafRecoveryViewRow {
 /// `recoveryWorkView` union value.
 #[derive(Clone, Debug)]
 #[allow(clippy::large_enum_variant)]
+#[expect(
+    dead_code,
+    reason = "welcome staged protocol or integration-harness API"
+)]
 pub(crate) enum LeafRecoveryInboxItem {
     LeafRecovery(LeafRecoveryView),
     RecoveryWork(RecoveryWorkView),
 }
 
 impl LeafRecoveryInboxItem {
+    #[expect(
+        dead_code,
+        reason = "welcome staged protocol or integration-harness API"
+    )]
     pub(crate) fn variant_name(&self) -> &'static str {
         match self {
             Self::LeafRecovery(_) => "leafRecoveryView",
@@ -506,6 +562,10 @@ impl LeafRecoveryInboxItem {
 /// device. Both halves are scoped to the exact `(did, device_id)`, so a sibling
 /// enumerates nothing. The recovery-work half reuses the same closed-union
 /// mapping and revocation-target guard as `read_recovery_work_view`.
+#[expect(
+    dead_code,
+    reason = "welcome staged protocol or integration-harness API"
+)]
 pub(crate) async fn read_leaf_recovery_inbox(
     transaction: &mut Transaction<'_, Postgres>,
     device_did: &str,

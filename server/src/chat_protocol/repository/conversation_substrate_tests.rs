@@ -4525,8 +4525,6 @@ mod historical_control_loader {
         .creation_transition_id
     }
 
-    // Retained for test-support / integration test harnesses.
-    #[allow(dead_code)]
     async fn commit_legacy_terminal_fixture(pool: &PgPool) -> Uuid {
         use base64::{engine::general_purpose::STANDARD, Engine};
 

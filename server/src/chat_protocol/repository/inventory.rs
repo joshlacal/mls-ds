@@ -10,12 +10,12 @@ use sqlx::{FromRow, Postgres, QueryBuilder, Transaction};
 use thiserror::Error;
 use uuid::{Uuid, Variant, Version};
 
+use super::super::cursor::{CursorCodecError, InventoryPageDomain, SealerError, SecureRandomError};
+#[cfg(feature = "test-support")]
+use super::super::cursor::{EventCursor, InventorySessionBinding, InventorySessionToken};
+#[cfg(test)]
 use super::super::{
-    cursor::{
-        inventory_item_key_hash, CursorCodec, CursorCodecError, EventCursor, InventoryPageBinding,
-        InventoryPageDomain, InventoryPageLocator, InventorySessionBinding, InventorySessionToken,
-        SealerError, SecureRandomError,
-    },
+    cursor::CursorCodec,
     validation::{ed25519_key_id, BareDid, KeyThumbprint},
 };
 
@@ -34,12 +34,13 @@ const MAX_PROTOCOL_INTEGER: u64 = 9_007_199_254_740_991;
 /// Purpose-staged: used by the (still handler-less) D-2 page paths and by the
 /// byte-identical `read_inventory_page` legacy surface, so the dead-code lint
 /// is documented rather than papered over.
-#[allow(dead_code)]
 pub(crate) const MAX_INVENTORY_PAGE_ITEMS: u64 = 100;
 
 #[derive(Debug, Error)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "inventory protocol error or state variant preserved for exhaustive mapping"
+)]
 pub(crate) enum InventoryRepositoryError {
     #[error("inventory session was not found")]
     SessionNotFound,
@@ -141,18 +142,23 @@ impl PartialEq for InventoryRepositoryError {
 
 impl Eq for InventoryRepositoryError {}
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
 pub(crate) struct InventoryCompletionEvidence {
     complete: bool,
     item_count: Option<u64>,
     items_sha256: Option<[u8; 32]>,
 }
 
+#[cfg(test)]
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "inventory staged protocol or integration-harness API"
+    )
+)]
 impl InventoryCompletionEvidence {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) const fn incomplete() -> Self {
         Self {
             complete: false,
@@ -161,8 +167,6 @@ impl InventoryCompletionEvidence {
         }
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn complete(
         item_count: u64,
         items_sha256: [u8; 32],
@@ -216,14 +220,20 @@ impl InventoryCompletionEvidence {
     }
 }
 
+#[cfg(test)]
 /// Exact retained inventory-session row and all current lock witnesses.
 ///
 /// The value is deliberately non-Clone. It is created only after the token
 /// hash row, current active device/key, protocol singleton, retention floor,
 /// and current event head have all been locked in one PostgreSQL transaction.
 #[derive(Debug)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "inventory staged protocol or integration-harness API"
+    )
+)]
 pub(crate) struct LockedInventorySessionGuard {
     transaction_id: String,
     inventory_session_id: Uuid,
@@ -255,12 +265,13 @@ pub(crate) struct LockedInventorySessionGuard {
     durable_row_digest: [u8; 32],
 }
 
+#[cfg(feature = "test-support")]
 /// Opaque cursor material reconstructed from one locked durable row.
 ///
 /// Its constructor is private to this repository module. The cursor codec can
 /// consume it, but routes cannot assemble it from request fields.
 #[derive(Debug)]
-pub(crate) struct LockedInventoryCursorEvidence {
+pub struct LockedInventoryCursorEvidence {
     session_binding: InventorySessionBinding,
     inventory_session: InventorySessionToken,
     snapshot_event_cursor: EventCursor,
@@ -271,12 +282,12 @@ pub(crate) struct LockedInventoryCursorEvidence {
     maximum_event_position: u64,
 }
 
+#[cfg(feature = "test-support")]
 impl LockedInventoryCursorEvidence {
     /// Purpose-staged: consumed by the D-1 `CursorCodec` surface in cursor.rs
     /// (`verify_located_inventory_page_cursor`), which the D-2 rewiring left
     /// without production callers; the F-lane retires the codec surface and
     /// this helper together.
-    #[allow(dead_code)]
     #[allow(clippy::type_complexity)]
     pub(crate) fn into_cursor_parts(
         self,
@@ -303,9 +314,8 @@ impl LockedInventoryCursorEvidence {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
 struct InventorySessionLockMaterial {
     transaction_id: String,
     inventory_session_id: Uuid,
@@ -341,9 +351,8 @@ struct InventorySessionLockMaterial {
     locked_at: DateTime<Utc>,
 }
 
+#[cfg(test)]
 impl LockedInventorySessionGuard {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     fn from_locked_material(
         codec: &CursorCodec,
         material: InventorySessionLockMaterial,
@@ -506,6 +515,13 @@ impl LockedInventorySessionGuard {
         })
     }
 
+    #[cfg_attr(
+        all(test, not(feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "inventory staged protocol or integration-harness API"
+        )
+    )]
     fn completion(&self, domain: InventoryPageDomain) -> InventoryCompletionEvidence {
         match domain {
             InventoryPageDomain::Conversations => self.conversations,
@@ -515,160 +531,11 @@ impl LockedInventorySessionGuard {
     }
 }
 
-#[derive(Debug)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
-pub(crate) struct InventoryPageReadAuthority {
-    session: LockedInventorySessionGuard,
-    domain: InventoryPageDomain,
-    verified_cursor_hash: [u8; 32],
-    last_ordinal: u64,
-    item_key_hash: [u8; 32],
-    page_binding: InventoryPageBinding,
-}
-
-// Retained for test-support / integration test harnesses.
-#[allow(dead_code)]
-impl InventoryPageReadAuthority {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
-    pub(crate) fn inventory_session_id(&self) -> Uuid {
-        self.session.inventory_session_id
-    }
-
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
-    pub(crate) fn domain(&self) -> InventoryPageDomain {
-        self.domain
-    }
-
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
-    pub(crate) fn last_ordinal(&self) -> u64 {
-        self.last_ordinal
-    }
-
-    fn validate_boundary_item(
-        &self,
-        transaction_id: &str,
-        ordinal: u64,
-        item_key: &[u8],
-    ) -> Result<(), InventoryRepositoryError> {
-        if transaction_id != self.session.transaction_id {
-            return Err(InventoryRepositoryError::TransactionMismatch);
-        }
-        if ordinal != self.last_ordinal
-            || !inventory_item_key_hash(self.domain, item_key)
-                .is_ok_and(|digest| digest == self.item_key_hash)
-        {
-            return Err(InventoryRepositoryError::BoundaryItemMismatch);
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn validate_boundary_item_for_test(
-        &self,
-        transaction_id: &str,
-        ordinal: u64,
-        item_key: &[u8],
-    ) -> Result<(), InventoryRepositoryError> {
-        self.validate_boundary_item(transaction_id, ordinal, item_key)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn seal_final_page_completion_for_test(
-        self,
-        transaction_id: &str,
-        item_count: u64,
-        items_sha256: [u8; 32],
-    ) -> Result<InventoryPageCompletionAuthority, InventoryRepositoryError> {
-        InventoryPageCompletionAuthority::new(self, transaction_id, item_count, items_sha256)
-    }
-}
-
-#[derive(Debug)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
-pub(crate) struct InventoryPageCompletionAuthority {
-    session: LockedInventorySessionGuard,
-    domain: InventoryPageDomain,
-    verified_cursor_hash: [u8; 32],
-    item_count: u64,
-    items_sha256: [u8; 32],
-}
-
-impl InventoryPageCompletionAuthority {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
-    fn new(
-        page: InventoryPageReadAuthority,
-        transaction_id: &str,
-        item_count: u64,
-        items_sha256: [u8; 32],
-    ) -> Result<Self, InventoryRepositoryError> {
-        if transaction_id != page.session.transaction_id {
-            return Err(InventoryRepositoryError::TransactionMismatch);
-        }
-        if item_count > MAX_PROTOCOL_INTEGER || items_sha256 == [0; 32] {
-            return Err(InventoryRepositoryError::InvalidMaterialization);
-        }
-        if page.session.completion(page.domain).is_complete() {
-            return Err(InventoryRepositoryError::DomainAlreadyComplete);
-        }
-        Ok(Self {
-            session: page.session,
-            domain: page.domain,
-            verified_cursor_hash: page.verified_cursor_hash,
-            item_count,
-            items_sha256,
-        })
-    }
-
-    #[cfg(test)]
-    // Retained for test-support / integration test harnesses.
-    #[allow(dead_code)]
-    pub(crate) fn validate_transaction_for_test(
-        &self,
-        transaction_id: &str,
-    ) -> Result<(), InventoryRepositoryError> {
-        if transaction_id == self.session.transaction_id {
-            Ok(())
-        } else {
-            Err(InventoryRepositoryError::TransactionMismatch)
-        }
-    }
-}
-
 #[derive(Debug, FromRow)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
-struct InventorySessionRow {
-    inventory_session_id: Uuid,
-    token_hash: Vec<u8>,
-    user_did: String,
-    device_id: Uuid,
-    jkt: Option<String>,
-    auth_generation: i64,
-    snapshot_event_position: i64,
-    snapshot_event_cursor_bytes: Vec<u8>,
-    snapshot_event_cursor_sha256: Vec<u8>,
-    created_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
-    conversations_complete: bool,
-    welcomes_complete: bool,
-    recovery_complete: bool,
-    conversation_item_count: Option<i64>,
-    conversation_items_sha256: Option<Vec<u8>>,
-    welcome_item_count: Option<i64>,
-    welcome_items_sha256: Option<Vec<u8>>,
-    recovery_item_count: Option<i64>,
-    recovery_items_sha256: Option<Vec<u8>>,
-}
-
-#[derive(Debug, FromRow)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "inventory schema or domain field preserved for deserialization and protocol invariants"
+)]
 struct ActiveDeviceKeyRow {
     device_status: String,
     current_dpop_jkt: Option<String>,
@@ -689,203 +556,23 @@ struct ProtocolInstanceRow {
 #[derive(Debug, FromRow)]
 struct EventRetentionRow {
     retained_floor: i64,
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "inventory schema or domain field preserved for deserialization and protocol invariants"
+    )]
     retention_updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, FromRow)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "inventory schema or domain field preserved for deserialization and protocol invariants"
+)]
 struct HeadEventRow {
     head_event_position: i64,
     head_event_id: Uuid,
     head_payload_sha256: Vec<u8>,
     head_created_at: DateTime<Utc>,
-}
-
-/// Selects and locks the exact session identified by the authenticated locator,
-/// then locks every current authority/fence row needed for phase-two checking.
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
-pub(crate) async fn lock_inventory_session(
-    transaction: &mut Transaction<'_, Postgres>,
-    locator: &InventoryPageLocator,
-    codec: &CursorCodec,
-) -> Result<LockedInventorySessionGuard, InventoryRepositoryError> {
-    let session: InventorySessionRow = sqlx::query_as(
-        r#"
-        SELECT inventory_session_id, token_hash, user_did, device_id, jkt,
-               auth_generation, snapshot_event_position,
-               snapshot_event_cursor_bytes, snapshot_event_cursor_sha256,
-               created_at, expires_at, conversations_complete,
-               welcomes_complete, recovery_complete, conversation_item_count,
-               conversation_items_sha256, welcome_item_count,
-               welcome_items_sha256, recovery_item_count,
-               recovery_items_sha256
-          FROM chat.inventory_sessions
-         WHERE token_hash = $1
-         FOR UPDATE
-        "#,
-    )
-    .bind(locator.session_token_hash().as_slice())
-    .fetch_optional(&mut **transaction)
-    .await?
-    .ok_or(InventoryRepositoryError::SessionNotFound)?;
-
-    let transaction_id = super::super::read_authority::current_read_transaction_id(transaction)
-        .await?
-        .to_string();
-    let locked_at = crate::sim_hooks::current_utc();
-
-    let protocol: ProtocolInstanceRow = sqlx::query_as(
-        r#"
-        SELECT protocol_instance_id, cursor_key_id
-          FROM chat.protocol_instances
-         WHERE singleton = TRUE
-         FOR SHARE
-        "#,
-    )
-    .fetch_optional(&mut **transaction)
-    .await?
-    .ok_or(InventoryRepositoryError::ProtocolFenceMismatch)?;
-
-    let retention: EventRetentionRow = sqlx::query_as(
-        r#"
-        SELECT retained_floor, updated_at AS retention_updated_at
-          FROM chat.event_retention
-         WHERE protocol_instance_id = $1
-         FOR SHARE
-        "#,
-    )
-    .bind(protocol.protocol_instance_id)
-    .fetch_optional(&mut **transaction)
-    .await?
-    .ok_or(InventoryRepositoryError::ProtocolFenceMismatch)?;
-
-    let head: Option<HeadEventRow> = sqlx::query_as(
-        r#"
-        SELECT event_position AS head_event_position,
-               event_id AS head_event_id,
-               payload_sha256 AS head_payload_sha256,
-               created_at AS head_created_at
-          FROM chat.events
-         WHERE protocol_instance_id = $1
-         ORDER BY event_position DESC
-         LIMIT 1
-         FOR SHARE
-        "#,
-    )
-    .bind(protocol.protocol_instance_id)
-    .fetch_optional(&mut **transaction)
-    .await?;
-
-    let device: ActiveDeviceKeyRow = sqlx::query_as(
-        r#"
-        SELECT device.status AS device_status,
-               device.dpop_jkt AS current_dpop_jkt,
-               device.auth_generation AS current_auth_generation,
-               device.revoked_at AS device_revoked_at,
-               device_key.key_id,
-               device_key.signing_public_key,
-               device_key.enrollment_auth_generation AS key_enrollment_auth_generation,
-               device_key.revoked_at AS key_revoked_at
-          FROM chat.devices AS device
-          JOIN chat.device_keys AS device_key
-            ON device_key.user_did = device.user_did
-           AND device_key.device_id = device.device_id
-           AND device_key.enrollment_auth_generation<=device.auth_generation
-           AND NOT EXISTS(SELECT 1 FROM chat.device_keys newer
-                WHERE newer.user_did=device_key.user_did AND newer.device_id=device_key.device_id
-                  AND newer.enrollment_auth_generation>device_key.enrollment_auth_generation
-                  AND newer.enrollment_auth_generation<=device.auth_generation)
-         WHERE device.user_did = $1
-           AND device.device_id = $2
-         FOR SHARE OF device, device_key
-        "#,
-    )
-    .bind(&session.user_did)
-    .bind(session.device_id)
-    .fetch_optional(&mut **transaction)
-    .await?
-    .ok_or(InventoryRepositoryError::DeviceAuthorityMismatch)?;
-
-    let (head_event_position, head_event_id, head_payload_sha256, head_created_at) = match head {
-        Some(head) => (
-            database_protocol_integer(head.head_event_position)
-                .map_err(|_| InventoryRepositoryError::ProtocolFenceMismatch)?,
-            Some(head.head_event_id),
-            Some(
-                fixed_hash(head.head_payload_sha256)
-                    .map_err(|_| InventoryRepositoryError::ProtocolFenceMismatch)?,
-            ),
-            Some(head.head_created_at),
-        ),
-        None => (0, None, None, None),
-    };
-    let material = InventorySessionLockMaterial {
-        transaction_id,
-        inventory_session_id: session.inventory_session_id,
-        token_hash: fixed_hash(session.token_hash)
-            .map_err(|_| InventoryRepositoryError::DurableRowInvalid)?,
-        user_did: session.user_did,
-        device_id: session.device_id,
-        jkt: session.jkt,
-        auth_generation: database_protocol_integer(session.auth_generation)
-            .map_err(|_| InventoryRepositoryError::DurableRowInvalid)?,
-        snapshot_event_position: database_protocol_integer(session.snapshot_event_position)
-            .map_err(|_| InventoryRepositoryError::DurableRowInvalid)?,
-        snapshot_event_cursor_bytes: session.snapshot_event_cursor_bytes,
-        snapshot_event_cursor_sha256: fixed_hash(session.snapshot_event_cursor_sha256)
-            .map_err(|_| InventoryRepositoryError::DurableRowInvalid)?,
-        created_at: session.created_at,
-        expires_at: session.expires_at,
-        conversations: InventoryCompletionEvidence::from_database(
-            session.conversations_complete,
-            session.conversation_item_count,
-            session.conversation_items_sha256,
-        )?,
-        welcomes: InventoryCompletionEvidence::from_database(
-            session.welcomes_complete,
-            session.welcome_item_count,
-            session.welcome_items_sha256,
-        )?,
-        recovery: InventoryCompletionEvidence::from_database(
-            session.recovery_complete,
-            session.recovery_item_count,
-            session.recovery_items_sha256,
-        )?,
-        device_status: device.device_status,
-        current_dpop_jkt: device.current_dpop_jkt,
-        current_auth_generation: database_protocol_integer(device.current_auth_generation)
-            .map_err(|_| InventoryRepositoryError::DeviceAuthorityMismatch)?,
-        device_revoked_at: device.device_revoked_at,
-        key_id: device.key_id,
-        signing_public_key: device
-            .signing_public_key
-            .try_into()
-            .map_err(|_| InventoryRepositoryError::DeviceAuthorityMismatch)?,
-        key_enrollment_auth_generation: database_protocol_integer(
-            device.key_enrollment_auth_generation,
-        )
-        .map_err(|_| InventoryRepositoryError::DeviceAuthorityMismatch)?,
-        key_revoked_at: device.key_revoked_at,
-        protocol_instance_id: protocol.protocol_instance_id,
-        cursor_key_id: protocol.cursor_key_id,
-        retained_floor: database_protocol_integer(retention.retained_floor)
-            .map_err(|_| InventoryRepositoryError::ProtocolFenceMismatch)?,
-        retention_updated_at: retention.retention_updated_at,
-        head_event_position,
-        head_event_id,
-        head_payload_sha256,
-        head_created_at,
-        locked_at,
-    };
-    LockedInventorySessionGuard::from_locked_material(
-        codec,
-        material,
-        Some(locator.session_token_hash()),
-    )
 }
 
 #[derive(Debug, FromRow)]
@@ -905,8 +592,10 @@ struct InventoryMaterializationDigestRow {
 }
 
 #[derive(Debug)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "inventory schema or domain field preserved for deserialization and protocol invariants"
+)]
 pub(crate) struct InventoryPageItem {
     ordinal: u64,
     item_key_bytes: Vec<u8>,
@@ -914,27 +603,23 @@ pub(crate) struct InventoryPageItem {
     payload_sha256: [u8; 32],
 }
 
+#[expect(
+    dead_code,
+    reason = "inventory staged protocol or integration-harness API"
+)]
 impl InventoryPageItem {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn ordinal(&self) -> u64 {
         self.ordinal
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn item_key_bytes(&self) -> &[u8] {
         &self.item_key_bytes
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn payload_bytes(&self) -> &[u8] {
         &self.payload_bytes
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn payload_sha256(&self) -> &[u8; 32] {
         &self.payload_sha256
     }
@@ -963,278 +648,6 @@ impl InventoryPageItem {
             payload_sha256,
         })
     }
-}
-
-#[derive(Debug)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
-pub(crate) struct InventoryPageContinuationAuthority {
-    session: LockedInventorySessionGuard,
-    page_binding: InventoryPageBinding,
-    verified_cursor_hash: [u8; 32],
-    last_ordinal: u64,
-    item_key_bytes: Vec<u8>,
-}
-
-#[derive(Debug)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
-pub(crate) struct InventoryPageBatch {
-    items: Vec<InventoryPageItem>,
-    continuation: Option<InventoryPageContinuationAuthority>,
-    completion: Option<InventoryPageCompletionAuthority>,
-}
-
-impl InventoryPageBatch {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
-    pub(crate) fn items(&self) -> &[InventoryPageItem] {
-        &self.items
-    }
-
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
-    pub(crate) fn has_more(&self) -> bool {
-        self.continuation.is_some()
-    }
-
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
-    pub(crate) fn into_authorities(
-        self,
-    ) -> (
-        Vec<InventoryPageItem>,
-        Option<InventoryPageContinuationAuthority>,
-        Option<InventoryPageCompletionAuthority>,
-    ) {
-        (self.items, self.continuation, self.completion)
-    }
-}
-
-/// Consumes page-read authority in the same transaction that locked the
-/// session. The cursor boundary is checked against the exact retained item
-/// before any subsequent item is returned.
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
-pub(crate) async fn read_inventory_page(
-    transaction: &mut Transaction<'_, Postgres>,
-    authority: InventoryPageReadAuthority,
-    page_size: u64,
-) -> Result<InventoryPageBatch, InventoryRepositoryError> {
-    if !(1..=MAX_INVENTORY_PAGE_ITEMS).contains(&page_size) {
-        return Err(InventoryRepositoryError::InvalidMaterialization);
-    }
-    let transaction_id = current_transaction_id(transaction).await?;
-    if transaction_id != authority.session.transaction_id {
-        return Err(InventoryRepositoryError::TransactionMismatch);
-    }
-
-    let boundary = fetch_boundary_item(
-        transaction,
-        authority.domain,
-        authority.session.inventory_session_id,
-        authority.last_ordinal,
-    )
-    .await?
-    .ok_or(InventoryRepositoryError::BoundaryItemMismatch)?;
-    authority.validate_boundary_item(
-        &transaction_id,
-        database_protocol_integer(boundary.ordinal)
-            .map_err(|_| InventoryRepositoryError::BoundaryItemMismatch)?,
-        &boundary.item_key_bytes,
-    )?;
-
-    let mut rows = fetch_inventory_items_after(
-        transaction,
-        authority.domain,
-        authority.session.inventory_session_id,
-        authority.last_ordinal,
-        page_size + 1,
-    )
-    .await?;
-    if rows.is_empty() || rows.len() > (page_size + 1) as usize {
-        return Err(InventoryRepositoryError::InvalidMaterialization);
-    }
-    let expected_first = authority
-        .last_ordinal
-        .checked_add(1)
-        .ok_or(InventoryRepositoryError::InvalidMaterialization)?;
-    let mut items = Vec::with_capacity(rows.len());
-    for (index, row) in rows.drain(..).enumerate() {
-        let item = InventoryPageItem::from_database(row)?;
-        if item.ordinal
-            != expected_first
-                .checked_add(index as u64)
-                .ok_or(InventoryRepositoryError::InvalidMaterialization)?
-        {
-            return Err(InventoryRepositoryError::InvalidMaterialization);
-        }
-        items.push(item);
-    }
-
-    let has_more = items.len() > page_size as usize;
-    if has_more {
-        items.truncate(page_size as usize);
-        let boundary = items
-            .last()
-            .ok_or(InventoryRepositoryError::InvalidMaterialization)?;
-        let continuation = InventoryPageContinuationAuthority {
-            session: authority.session,
-            page_binding: authority.page_binding,
-            verified_cursor_hash: authority.verified_cursor_hash,
-            last_ordinal: boundary.ordinal,
-            item_key_bytes: boundary.item_key_bytes.clone(),
-        };
-        Ok(InventoryPageBatch {
-            items,
-            continuation: Some(continuation),
-            completion: None,
-        })
-    } else {
-        let materialization = read_materialization_digest(
-            transaction,
-            authority.domain,
-            authority.session.inventory_session_id,
-        )
-        .await?;
-        let (item_count, items_sha256) = validate_materialization_digest(materialization)?;
-        let completion = InventoryPageCompletionAuthority::new(
-            authority,
-            &transaction_id,
-            item_count,
-            items_sha256,
-        )?;
-        Ok(InventoryPageBatch {
-            items,
-            continuation: None,
-            completion: Some(completion),
-        })
-    }
-}
-
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
-async fn current_transaction_id(
-    transaction: &mut Transaction<'_, Postgres>,
-) -> Result<String, InventoryRepositoryError> {
-    Ok(
-        super::super::read_authority::current_read_transaction_id(transaction)
-            .await?
-            .to_string(),
-    )
-}
-
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
-async fn fetch_boundary_item(
-    transaction: &mut Transaction<'_, Postgres>,
-    domain: InventoryPageDomain,
-    inventory_session_id: Uuid,
-    ordinal: u64,
-) -> Result<Option<InventoryItemRow>, InventoryRepositoryError> {
-    let ordinal =
-        i64::try_from(ordinal).map_err(|_| InventoryRepositoryError::BoundaryItemMismatch)?;
-    let sql = match domain {
-        InventoryPageDomain::Conversations => {
-            "SELECT ordinal,item_key_bytes,payload_bytes,payload_sha256 FROM chat.inventory_conversation_items WHERE inventory_session_id = $1 AND ordinal = $2"
-        }
-        InventoryPageDomain::PendingWelcomes => {
-            "SELECT ordinal,item_key_bytes,payload_bytes,payload_sha256 FROM chat.inventory_welcome_items WHERE inventory_session_id = $1 AND ordinal = $2"
-        }
-        InventoryPageDomain::LeafRecovery => {
-            "SELECT ordinal,item_key_bytes,payload_bytes,payload_sha256 FROM chat.inventory_recovery_items WHERE inventory_session_id = $1 AND ordinal = $2"
-        }
-    };
-    Ok(sqlx::query_as(sql)
-        .bind(inventory_session_id)
-        .bind(ordinal)
-        .fetch_optional(&mut **transaction)
-        .await?)
-}
-
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
-async fn fetch_inventory_items_after(
-    transaction: &mut Transaction<'_, Postgres>,
-    domain: InventoryPageDomain,
-    inventory_session_id: Uuid,
-    last_ordinal: u64,
-    limit: u64,
-) -> Result<Vec<InventoryItemRow>, InventoryRepositoryError> {
-    let last_ordinal = i64::try_from(last_ordinal)
-        .map_err(|_| InventoryRepositoryError::InvalidMaterialization)?;
-    let limit =
-        i64::try_from(limit).map_err(|_| InventoryRepositoryError::InvalidMaterialization)?;
-    let sql = match domain {
-        InventoryPageDomain::Conversations => {
-            "SELECT ordinal,item_key_bytes,payload_bytes,payload_sha256 FROM chat.inventory_conversation_items WHERE inventory_session_id = $1 AND ordinal > $2 ORDER BY ordinal LIMIT $3"
-        }
-        InventoryPageDomain::PendingWelcomes => {
-            "SELECT ordinal,item_key_bytes,payload_bytes,payload_sha256 FROM chat.inventory_welcome_items WHERE inventory_session_id = $1 AND ordinal > $2 ORDER BY ordinal LIMIT $3"
-        }
-        InventoryPageDomain::LeafRecovery => {
-            "SELECT ordinal,item_key_bytes,payload_bytes,payload_sha256 FROM chat.inventory_recovery_items WHERE inventory_session_id = $1 AND ordinal > $2 ORDER BY ordinal LIMIT $3"
-        }
-    };
-    Ok(sqlx::query_as(sql)
-        .bind(inventory_session_id)
-        .bind(last_ordinal)
-        .bind(limit)
-        .fetch_all(&mut **transaction)
-        .await?)
-}
-
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
-async fn read_materialization_digest(
-    transaction: &mut Transaction<'_, Postgres>,
-    domain: InventoryPageDomain,
-    inventory_session_id: Uuid,
-) -> Result<InventoryMaterializationDigestRow, InventoryRepositoryError> {
-    let sql = match domain {
-        InventoryPageDomain::Conversations => {
-            r#"
-            SELECT count(*) AS item_count, min(ordinal) AS minimum_ordinal,
-                   max(ordinal) AS maximum_ordinal,
-                   digest(COALESCE(string_agg(
-                       int8send(ordinal) || uuid_send(conversation_id)
-                       || item_key_bytes || payload_sha256,
-                       decode('', 'hex') ORDER BY ordinal
-                   ), decode('', 'hex')), 'sha256') AS items_sha256
-              FROM chat.inventory_conversation_items
-             WHERE inventory_session_id = $1
-            "#
-        }
-        InventoryPageDomain::PendingWelcomes => {
-            r#"
-            SELECT count(*) AS item_count, min(ordinal) AS minimum_ordinal,
-                   max(ordinal) AS maximum_ordinal,
-                   digest(COALESCE(string_agg(
-                       int8send(ordinal) || uuid_send(welcome_id)
-                       || item_key_bytes || payload_sha256,
-                       decode('', 'hex') ORDER BY ordinal
-                   ), decode('', 'hex')), 'sha256') AS items_sha256
-              FROM chat.inventory_welcome_items
-             WHERE inventory_session_id = $1
-            "#
-        }
-        InventoryPageDomain::LeafRecovery => {
-            r#"
-            SELECT count(*) AS item_count, min(ordinal) AS minimum_ordinal,
-                   max(ordinal) AS maximum_ordinal,
-                   digest(COALESCE(string_agg(
-                       int8send(ordinal) || item_key_bytes || payload_sha256,
-                       decode('', 'hex') ORDER BY ordinal
-                   ), decode('', 'hex')), 'sha256') AS items_sha256
-              FROM chat.inventory_recovery_items
-             WHERE inventory_session_id = $1
-            "#
-        }
-    };
-    Ok(sqlx::query_as(sql)
-        .bind(inventory_session_id)
-        .fetch_one(&mut **transaction)
-        .await?)
 }
 
 fn validate_materialization_digest(
@@ -1342,9 +755,8 @@ pub(crate) fn lock_inventory_session_for_test(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
 fn locked_inventory_session_digest(
     transaction_id: &str,
     inventory_session_id: Uuid,
@@ -1406,27 +818,23 @@ fn locked_inventory_session_digest(
     digest.finalize().into()
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg(test)]
 fn update_text(digest: &mut Sha256, value: &str) {
     update_bytes(digest, value.as_bytes());
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg(test)]
 fn update_bytes(digest: &mut Sha256, value: &[u8]) {
     digest.update((value.len() as u64).to_be_bytes());
     digest.update(value);
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg(test)]
 fn update_datetime(digest: &mut Sha256, value: DateTime<Utc>) {
     digest.update(value.timestamp_micros().to_be_bytes());
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg(test)]
 fn update_completion(digest: &mut Sha256, evidence: InventoryCompletionEvidence) {
     digest.update([u8::from(evidence.complete)]);
     match evidence.item_count {
@@ -1439,8 +847,7 @@ fn update_completion(digest: &mut Sha256, evidence: InventoryCompletionEvidence)
     update_optional_hash(digest, evidence.items_sha256);
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg(test)]
 fn update_optional_uuid(digest: &mut Sha256, value: Option<Uuid>) {
     match value {
         Some(value) => {
@@ -1451,8 +858,7 @@ fn update_optional_uuid(digest: &mut Sha256, value: Option<Uuid>) {
     }
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg(test)]
 fn update_optional_hash(digest: &mut Sha256, value: Option<[u8; 32]>) {
     match value {
         Some(value) => {
@@ -1463,8 +869,7 @@ fn update_optional_hash(digest: &mut Sha256, value: Option<[u8; 32]>) {
     }
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg(test)]
 fn update_optional_datetime(digest: &mut Sha256, value: Option<DateTime<Utc>>) {
     match value {
         Some(value) => {
@@ -1500,8 +905,7 @@ fn current_trusted_utc() -> DateTime<Utc> {
     now - chrono::Duration::nanoseconds(i64::from(now.timestamp_subsec_nanos() % 1_000))
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg(test)]
 fn canonical_transaction_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 20
@@ -1539,8 +943,10 @@ pub(crate) const MAX_GET_DEVICES_TOTAL: usize = 100;
 /// identity columns; the wire `deviceView` shaping (and any capability
 /// projection) is a later adapter concern.
 #[derive(Clone, Debug, sqlx::FromRow)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "inventory schema or domain field preserved for deserialization and protocol invariants"
+)]
 pub(crate) struct DeviceView {
     pub(crate) user_did: String,
     pub(crate) device_id: Uuid,
@@ -2658,41 +2064,37 @@ pub(crate) async fn create_device_inventory_session(
 // they hold no authority and reference no proof.
 // ===========================================================================
 
+#[cfg(test)]
 /// Tombstone hint: the terminal seq at which a conversation the device is being
 /// woken about was closed. Carries no close proof and no outer fingerprint.
 #[derive(Clone, Debug, Eq, PartialEq)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
 pub(crate) struct TombstoneTerminalHint {
     pub(crate) conversation_id: Uuid,
     pub(crate) terminal_seq: u64,
 }
 
+#[cfg(test)]
 /// Event hint: a navigation pointer to the terminal seq an event references.
 #[derive(Clone, Debug, Eq, PartialEq)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
 pub(crate) struct EventTerminalHint {
     pub(crate) conversation_id: Uuid,
     pub(crate) terminal_seq: u64,
 }
 
+#[cfg(test)]
 /// Inventory-summary hint: the terminal seq for a conversation summarized in an
 /// inventory page. Wake/navigation only — the exact proof stays in the retained
 /// per-device materialization, not this summary.
 #[derive(Clone, Debug, Eq, PartialEq)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
 pub(crate) struct InventorySummaryTerminalHint {
     pub(crate) conversation_id: Uuid,
     pub(crate) terminal_seq: u64,
 }
 
+#[cfg(test)]
 /// Interval-summary hint: the terminal seq that closed (or already-closed) an
 /// application interval a summary refers to. Carries no outer fingerprint.
 #[derive(Clone, Debug, Eq, PartialEq)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
 pub(crate) struct IntervalSummaryTerminalHint {
     pub(crate) conversation_id: Uuid,
     pub(crate) terminal_seq: u64,
@@ -3401,7 +2803,6 @@ async fn materialize_own_device_snapshot(
 /// Purpose-staged: constructed by the G/H handler lanes (and the D-3 tests);
 /// in the library the variants and derived helpers are not yet exercised, so
 /// the dead-code lint is documented rather than papered over.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum InventoryDomain {
     Conversations,
@@ -3411,7 +2812,6 @@ pub(crate) enum InventoryDomain {
 
 /// Purpose-staged (see the enum): the derived helpers are exercised by the
 /// G/H handler lanes and the D-3 tests.
-#[allow(dead_code)]
 impl InventoryDomain {
     /// The receipt `domain` column value for this domain.
     pub(crate) const fn receipt_domain_text(self) -> &'static str {
@@ -3432,6 +2832,10 @@ impl InventoryDomain {
     }
 
     /// The per-session item table for this domain.
+    #[expect(
+        dead_code,
+        reason = "inventory staged protocol or integration-harness API"
+    )]
     pub(crate) const fn item_table(self) -> &'static str {
         match self {
             Self::Conversations => "chat.inventory_conversation_items",
@@ -3474,7 +2878,6 @@ pub(crate) struct InventoryPublicRequestBinding {
 
 /// Purpose-staged: the validating constructor is exercised by the G/H handler
 /// lanes and the D-3 tests; the library only receives already-built bindings.
-#[allow(dead_code)]
 impl InventoryPublicRequestBinding {
     /// Validating constructor: the format version must be exactly 1, the limit
     /// must be within 1..=100, the filter digest must be nonzero, and the
@@ -3573,7 +2976,10 @@ impl std::fmt::Debug for CanonicalInventoryResponse {
 
 /// Purpose-staged: the accessors are exercised by the G/H handler lanes and
 /// the D-3 tests; the library only moves the response out of the facade.
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "inventory staged response accessors preserved for protocol facade"
+)]
 impl CanonicalInventoryResponse {
     /// Validating constructor: the SHA-256 must be the digest of the bytes and
     /// the bytes must respect the 16 MiB + 64 KiB response ceiling.
@@ -4458,8 +3864,10 @@ async fn page_items_digest(
 /// The served page receipt row (all columns), used by the boundary lookups and
 /// the deterministic replay path.
 #[derive(Debug, FromRow)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "inventory schema or domain field preserved for deserialization and protocol invariants"
+)]
 struct ServedPageReceiptRow {
     page_receipt_id: Uuid,
     request_cursor_hash: Option<Vec<u8>>,
@@ -5389,7 +4797,6 @@ async fn remote_group_session_digest(
 /// Purpose-staged: the G/H handler lanes wire this facade to the three
 /// endpoints; until then it has no production caller and the dead-code lint
 /// is documented rather than papered over.
-#[allow(dead_code)]
 pub(crate) async fn create_inventory_snapshot_and_first_page(
     pool: &sqlx::PgPool,
     admission: super::super::dpop::VerifiedReadAdmission,
@@ -5555,7 +4962,13 @@ async fn serve_continuation_page(
 /// suite drives this exact production body through the include harness);
 /// until then it has no production caller and the dead-code lint is
 /// documented rather than papered over.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "inventory helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) async fn issue_next_inventory_page_cursor(
     transaction: &mut Transaction<'_, Postgres>,
     device: PagingDeviceAuthority,
@@ -5599,7 +5012,6 @@ pub(crate) async fn issue_next_inventory_page_cursor(
 /// suite drives this exact production body through the include harness);
 /// until then it has no production caller and the dead-code lint is
 /// documented rather than papered over.
-#[allow(dead_code)]
 pub(crate) async fn complete_inventory_page(
     transaction: &mut Transaction<'_, Postgres>,
     device: PagingDeviceAuthority,
@@ -7186,8 +6598,10 @@ struct ConversationStateSourceRow {
     state_epoch: i64,
     state_group_context_hash: Vec<u8>,
     state_confirmation_tag: Vec<u8>,
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "inventory schema or domain field preserved for deserialization and protocol invariants"
+    )]
     producing_transition_id: Uuid,
     snapshot_seq: i64,
 }
@@ -7670,8 +7084,10 @@ async fn retained_recovery_inbox_entries(
 }
 
 #[derive(Debug, FromRow)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "inventory schema or domain field preserved for deserialization and protocol invariants"
+)]
 struct LeafRecoverySourceRow {
     recovery_request_id: Uuid,
     conversation_id: Uuid,

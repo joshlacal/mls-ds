@@ -116,8 +116,13 @@ impl EventChainCursor {
         &self.initial_binding_digest
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "event_chain helper exercised by unit or test-support suites"
+        )
+    )]
     pub(crate) fn begin_event(
         &mut self,
         event: &PreparedRevocationEvent,
