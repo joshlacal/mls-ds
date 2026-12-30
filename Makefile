@@ -1,4 +1,4 @@
-.PHONY: help build test run clean fmt lint check-codegen-guardrails install-deps
+.PHONY: help build test run clean fmt lint check-codegen-guardrails install-deps setup-hooks
 
 help:
 	@echo "Catbird MLS - Development Commands"
@@ -13,6 +13,7 @@ help:
 	@echo "make lint           - Run linters"
 	@echo "make check-codegen-guardrails - Enforce generated lexicon runtime guardrails"
 	@echo "make install-deps   - Install dependencies"
+	@echo "make setup-hooks    - Install lefthook pre-commit git hooks"
 
 build:
 	@echo "Building server..."
@@ -55,6 +56,15 @@ install-deps:
 	@echo "Installing cargo tools..."
 	cargo install sqlx-cli
 	cargo install cargo-watch
+
+setup-hooks:
+	@if ! command -v lefthook >/dev/null 2>&1; then \
+		echo "lefthook is not installed. Install it with:" >&2; \
+		echo "  brew install lefthook" >&2; \
+		echo "  # or: go install github.com/evilmartians/lefthook@latest" >&2; \
+		exit 1; \
+	fi
+	lefthook install
 
 watch:
 	@echo "Watching for changes..."
