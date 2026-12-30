@@ -1567,7 +1567,8 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
 
     def test_workflow_triggers_on_scripts_directory(self):
         workflow = WORKFLOW.read_text()
-        self.assertGreaterEqual(workflow.count("- 'scripts/**'"), 2)
+        self.assertIn("- 'scripts/**'", workflow)
+        self.assertIn("--include 'scripts/**'", workflow)
 
     def test_sql_scripts_default_to_rollback_and_protect_sessions(self):
         sql_files = sorted(self.cutover_dir.glob("*.sql"))
@@ -3023,7 +3024,16 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
         job_names = set(re.findall(r"^  ([a-zA-Z0-9_-]+):\s*$", jobs_block, re.M))
         self.assertEqual(
             job_names,
-            {"test", "db-integration-tests", "build", "security-scan-pr", "security-scan"},
+            {
+                "changes",
+                "test-run",
+                "test",
+                "db-integration-tests-run",
+                "db-integration-tests",
+                "build",
+                "security-scan-pr",
+                "security-scan",
+            },
         )
         for match in re.finditer(r"^\s*-?\s*uses:\s*(\S+)", self.workflow_text, re.M):
             self.assertRegex(match.group(1), r"@[0-9a-f]{40}$", match.group(1))
@@ -3170,6 +3180,17 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
                 for path in changed_files
             )
         return True
+
+    @classmethod
+    def _mls_deploy_code_jobs_run_on_pr(cls, changed_files):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        patterns = re.findall(r"--include\s+'([^']+)'", text)
+        if not patterns:
+            raise AssertionError("No --include patterns found in mls-deploy.yml changes job")
+        return any(
+            any(cls._compile_gha_glob(pat).match(path) is not None for pat in patterns)
+            for path in changed_files
+        )
 
     @classmethod
     def _extract_job_if_expr(cls, workflow_path, job_name):
@@ -3482,16 +3503,26 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
                     f"security-audit.yml must trigger for {audit_path}",
                 )
 
-        # Docs-only PRs skip filtered PR workflows while keeping security-audit.yml active
-        # and skipping sibling-heads.yml when unlabeled.
+        # Docs-only PRs skip filtered PR workflows (and mls-deploy.yml's code jobs while keeping
+        # its pull_request trigger unfiltered so required status checks always report), while
+        # keeping security-audit.yml active and skipping sibling-heads.yml when unlabeled.
         workflow_lint = self.workflows_dir / "workflow-lint.yml"
         for docs_files in (["README.md"], ["docs/self-hosted-runner.md"], ["docs/guide.md", "README.md"]):
-            for wf_path in (WORKFLOW, claude_review, workflow_lint):
+            for wf_path in (claude_review, workflow_lint):
                 with self.subTest(case="docs-only", files=docs_files, workflow=wf_path.name):
                     self.assertFalse(
                         self._workflow_runs_on_pr(wf_path, docs_files),
                         f"{wf_path.name} should not run on docs-only PR {docs_files}",
                     )
+            with self.subTest(case="docs-only", files=docs_files, workflow="mls-deploy.yml"):
+                self.assertTrue(
+                    self._workflow_runs_on_pr(WORKFLOW, docs_files),
+                    f"mls-deploy.yml should report required checks on docs-only PR {docs_files}",
+                )
+                self.assertFalse(
+                    self._mls_deploy_code_jobs_run_on_pr(docs_files),
+                    f"mls-deploy.yml code jobs should not run on docs-only PR {docs_files}",
+                )
             with self.subTest(case="docs-only", files=docs_files, workflow="security-audit.yml"):
                 self.assertTrue(
                     self._workflow_runs_on_pr(security_audit, docs_files),
@@ -3539,8 +3570,13 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
         for changed_wf, expected in single_workflow_cases.items():
             for wf_name, should_run in expected.items():
                 with self.subTest(case="single-workflow", changed=changed_wf, workflow=wf_name):
+                    actual = (
+                        self._mls_deploy_code_jobs_run_on_pr([changed_wf])
+                        if wf_name == "mls-deploy.yml"
+                        else self._workflow_runs_on_pr(self.workflows_dir / wf_name, [changed_wf])
+                    )
                     self.assertEqual(
-                        self._workflow_runs_on_pr(self.workflows_dir / wf_name, [changed_wf]),
+                        actual,
                         should_run,
                         f"unexpected trigger for {wf_name} when editing only {changed_wf}",
                     )
