@@ -14,6 +14,7 @@
 //!   `jti` ledger (`chat.space_credential_jtis`).
 //! - Post-commit revocation & Space-update/deletion webhook fan-out (`M-F04`: never inside an open SQL transaction).
 
+pub(crate) mod dispatcher;
 pub mod handlers;
 pub mod revocation_fanout;
 pub use crate::space_primitives::conversation_space_ref;
@@ -79,6 +80,8 @@ pub const DEFAULT_MAX_SPACE_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_MAX_EXPORT_CONCURRENCY: usize = 4;
 pub const DEFAULT_MAX_EXPORT_RECORDS: u64 = 4_096;
 pub const DEFAULT_MAX_EXPORT_BYTES: u64 = 32 * 1024 * 1024;
+pub const DEFAULT_WEBHOOK_QUEUE_CAPACITY: usize = 1_024;
+pub const DEFAULT_WEBHOOK_MAX_CONCURRENCY: usize = 32;
 
 fn env_positive_u64(name: &str, default: u64) -> u64 {
     std::env::var(name)
@@ -108,6 +111,8 @@ pub struct SpaceHostLimits {
     pub max_export_concurrency: usize,
     pub max_export_records: u64,
     pub max_export_bytes: u64,
+    pub webhook_queue_capacity: usize,
+    pub webhook_max_concurrency: usize,
 }
 
 impl Default for SpaceHostLimits {
@@ -122,6 +127,8 @@ impl Default for SpaceHostLimits {
             max_export_concurrency: DEFAULT_MAX_EXPORT_CONCURRENCY,
             max_export_records: DEFAULT_MAX_EXPORT_RECORDS,
             max_export_bytes: DEFAULT_MAX_EXPORT_BYTES,
+            webhook_queue_capacity: DEFAULT_WEBHOOK_QUEUE_CAPACITY,
+            webhook_max_concurrency: DEFAULT_WEBHOOK_MAX_CONCURRENCY,
         }
     }
 }
@@ -164,6 +171,14 @@ impl SpaceHostLimits {
             max_export_bytes: env_positive_u64(
                 "SPACE_HOST_MAX_EXPORT_BYTES",
                 DEFAULT_MAX_EXPORT_BYTES,
+            ),
+            webhook_queue_capacity: env_positive_usize(
+                "SPACE_HOST_WEBHOOK_QUEUE_CAPACITY",
+                DEFAULT_WEBHOOK_QUEUE_CAPACITY,
+            ),
+            webhook_max_concurrency: env_positive_usize(
+                "SPACE_HOST_WEBHOOK_MAX_CONCURRENCY",
+                DEFAULT_WEBHOOK_MAX_CONCURRENCY,
             ),
         }
     }
@@ -299,10 +314,14 @@ pub struct SpaceHostRuntime {
     pool: DbPool,
     config: SpaceHostConfig,
     clock: Arc<dyn crate::sim_hooks::DsClock>,
+    spawner: Arc<dyn crate::sim_hooks::TaskSpawner>,
     tid_counter: AtomicU64,
     did_cache: moka::future::Cache<String, CachedDidEntry>,
     client_key_cache: moka::future::Cache<String, SpaceVerifyingKey>,
     export_semaphore: Arc<Semaphore>,
+    webhook_dispatcher: Arc<dispatcher::SpaceWebhookDispatcher>,
+    #[cfg(any(test, feature = "test-support"))]
+    did_cache_hits: AtomicU64,
     #[cfg(any(test, feature = "test-support"))]
     test_did_overrides: RwLock<HashMap<String, TestDidOverride>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -321,14 +340,22 @@ impl SpaceHostRuntime {
             .time_to_live(SPACE_CACHE_TTL)
             .build();
         let export_semaphore = Arc::new(Semaphore::new(limits.max_export_concurrency));
+        let webhook_dispatcher = Arc::new(dispatcher::SpaceWebhookDispatcher::new(
+            limits.webhook_queue_capacity,
+            limits.webhook_max_concurrency,
+        ));
         Self {
             pool,
             config,
             clock: Arc::new(crate::sim_hooks::SystemDsClock),
+            spawner: Arc::new(crate::sim_hooks::TokioTaskSpawner),
             tid_counter: AtomicU64::new(0),
             did_cache,
             client_key_cache,
             export_semaphore,
+            webhook_dispatcher,
+            #[cfg(any(test, feature = "test-support"))]
+            did_cache_hits: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-support"))]
             test_did_overrides: RwLock::new(HashMap::new()),
             #[cfg(any(test, feature = "test-support"))]
@@ -338,6 +365,10 @@ impl SpaceHostRuntime {
 
     pub fn limits(&self) -> SpaceHostLimits {
         self.config.limits
+    }
+
+    pub(crate) fn config(&self) -> &SpaceHostConfig {
+        &self.config
     }
 
     pub fn try_acquire_export_permit(&self) -> Option<OwnedSemaphorePermit> {
@@ -352,6 +383,59 @@ impl SpaceHostRuntime {
 
     pub fn clock(&self) -> &Arc<dyn crate::sim_hooks::DsClock> {
         &self.clock
+    }
+
+    /// Set the task spawner used by the background webhook dispatcher.
+    pub fn with_spawner(mut self, spawner: Arc<dyn crate::sim_hooks::TaskSpawner>) -> Self {
+        self.spawner = spawner;
+        self
+    }
+
+    pub fn spawner(&self) -> &Arc<dyn crate::sim_hooks::TaskSpawner> {
+        &self.spawner
+    }
+
+    pub(crate) fn enqueue_webhook_job(self: &Arc<Self>, job: dispatcher::SpaceWebhookJob) -> bool {
+        self.webhook_dispatcher.enqueue(self, job)
+    }
+
+    pub(crate) fn webhook_outbound_semaphore(&self) -> &Arc<Semaphore> {
+        self.webhook_dispatcher.outbound_semaphore()
+    }
+
+    /// Deterministically wait for all queued and in-flight webhook deliveries on
+    /// this runtime's background dispatcher to complete.
+    pub async fn drain_webhooks(&self) {
+        self.webhook_dispatcher.drain().await;
+    }
+
+    /// Number of best-effort webhook jobs shed because the dispatcher queue was full.
+    pub fn webhook_dropped_jobs(&self) -> u64 {
+        self.webhook_dispatcher.dropped_jobs()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn seed_did_cache_entry(
+        &self,
+        did: &str,
+        verifying_key: &P256VerifyingKey,
+        endpoint_url: &str,
+    ) {
+        let canonical = crate::identity::canonical_did(did).to_string();
+        self.did_cache
+            .insert(
+                canonical,
+                CachedDidEntry {
+                    verifying_key: p256_verification_key(verifying_key),
+                    endpoint_url: endpoint_url.trim_end_matches('/').to_string(),
+                },
+            )
+            .await;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn did_cache_hits(&self) -> u64 {
+        self.did_cache_hits.load(Ordering::SeqCst)
     }
 
     pub fn pool(&self) -> &DbPool {
@@ -676,13 +760,23 @@ impl SpaceHostRuntime {
         if force_refresh {
             self.did_cache.invalidate(&bare_did).await;
         }
+        #[cfg(any(test, feature = "test-support"))]
+        let mut fetched_from_origin = false;
         let entry = self
             .did_cache
             .try_get_with(bare_did.clone(), async {
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    fetched_from_origin = true;
+                }
                 self.fetch_did_entry_uncached(&bare_did, did_or_ref).await
             })
             .await
             .map_err(|err| (*err).clone())?;
+        #[cfg(any(test, feature = "test-support"))]
+        if !fetched_from_origin {
+            self.did_cache_hits.fetch_add(1, Ordering::SeqCst);
+        }
         Ok((entry.verifying_key, entry.endpoint_url, false))
     }
 

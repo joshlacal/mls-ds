@@ -561,6 +561,8 @@ async fn space_host_enforces_active_vs_historical_rosters_replay_revocation_and_
         );
     }
 
+    host_runtime.drain_webhooks().await;
+
     {
         let log = recorded_notices.lock().unwrap();
         assert!(
@@ -2804,4 +2806,716 @@ async fn space_host_storage_errors_are_sanitized() {
             "listMembers 500 body leaked `{forbidden}`: {list_text}"
         );
     }
+}
+
+#[tokio::test]
+async fn space_host_write_handlers_return_immediately_when_webhook_server_stalls() {
+    let _env = SPACE_HOST_ENV.lock().await;
+    let authority_did = "did:web:stall-authority.routing.example.com";
+    std::env::set_var("SERVICE_DID", authority_did);
+    std::env::set_var(
+        "SELF_ENDPOINT",
+        "https://stall-authority.routing.example.com",
+    );
+
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
+    let pool = db.connect(4).await;
+    common::http_acceptance::ensure_fence(&pool).await;
+    let fixture = seed_clean_slate_application_fixture(&pool, false, authority_did, None)
+        .await
+        .expect("seed group conversation");
+    let space_uri: String = sqlx::query_scalar(
+        "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
+    )
+    .bind(fixture.conversation_id)
+    .fetch_one(&pool)
+    .await
+    .expect("conversation_spaces row");
+
+    // Mock server that answers confirmRegistration immediately, but stalls all
+    // notifySpaceUpdate and notifyCredentialsRevoked calls for 15 seconds.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_addr = listener.local_addr().unwrap();
+    let stall_url = format!("http://{stall_addr}");
+    let stall_router = Router::new()
+        .route(
+            "/xrpc/com.atproto.space.confirmRegistration",
+            post(|Json(body): Json<Value>| async move {
+                Json(json!({ "challenge": body["challenge"] }))
+            }),
+        )
+        .route(
+            "/xrpc/com.atproto.space.notifySpaceUpdate",
+            post(|| async {
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                StatusCode::OK
+            }),
+        )
+        .route(
+            "/xrpc/com.atproto.space.notifyCredentialsRevoked",
+            post(|| async {
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                StatusCode::OK
+            }),
+        );
+    let stall_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, stall_router).await;
+    });
+
+    let authority_key = P256SigningKey::from_bytes((&[0x71u8; 32]).into()).unwrap();
+    let sender_key = P256SigningKey::from_bytes((&[0x72u8; 32]).into()).unwrap();
+    let outsider_did = "did:web:stall-outsider.routing.example.com";
+    let outsider_key = P256SigningKey::from_bytes((&[0x73u8; 32]).into()).unwrap();
+
+    let host_runtime = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority_did.to_string(), authority_key.clone()),
+    ));
+    host_runtime.register_test_did_endpoint(
+        &fixture.sender_did,
+        sender_key.verifying_key(),
+        &stall_url,
+    );
+    host_runtime.register_test_did_endpoint(outsider_did, outsider_key.verifying_key(), &stall_url);
+    let app = space_host_router(Arc::clone(&host_runtime));
+    let aud = format!("{authority_did}#atproto_mls");
+
+    // Register a confirmed subscriber pointing at the stalled server.
+    let now_sec = Utc::now().timestamp().max(0) as u64;
+    let sender_pop = P256SigningKey::from_bytes((&[0x74u8; 32]).into()).unwrap();
+    let sender_kid = did_key(&P256PublicKey::from(sender_pop.verifying_key()));
+    let sender_del = mint_delegation(
+        &fixture.sender_did,
+        &sender_key,
+        &space_uri,
+        &sender_kid,
+        "stall-del-sender",
+        now_sec,
+    );
+    let auth_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.authorizeSpaceSync")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space_uri,
+                        "delegationToken": sender_del,
+                        "credentialKey": sender_kid,
+                        "notify": {
+                            "endpoint": stall_url,
+                            "token": "stall-syncer-token",
+                        },
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auth_resp.status(), StatusCode::OK);
+
+    // Grant outsider read+write via putMembers, mint a credential so withdrawals have active JTIs.
+    let put_grant_jwt = mint_service_jwt_es256(
+        authority_did,
+        &authority_key,
+        &aud,
+        "com.atproto.memberspace.putMembers",
+    );
+    let grant_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.memberspace.putMembers")
+                .header("authorization", format!("Bearer {put_grant_jwt}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space_uri,
+                        "members": [{ "did": outsider_did, "read": true, "write": true }],
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grant_resp.status(), StatusCode::OK);
+
+    let outsider_pop = P256SigningKey::from_bytes((&[0x75u8; 32]).into()).unwrap();
+    let outsider_kid = did_key(&P256PublicKey::from(outsider_pop.verifying_key()));
+    let outsider_del = mint_delegation(
+        outsider_did,
+        &outsider_key,
+        &space_uri,
+        &outsider_kid,
+        "stall-del-outsider",
+        now_sec,
+    );
+    let out_auth_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.authorizeSpaceSync")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space_uri,
+                        "delegationToken": outsider_del,
+                        "credentialKey": outsider_kid,
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_auth_resp.status(), StatusCode::OK);
+
+    let max_write_latency = std::time::Duration::from_secs(2);
+
+    // 1. notifyRepoUpdate
+    let t0 = std::time::Instant::now();
+    let jwt = mint_service_jwt_es256(
+        &fixture.sender_did,
+        &sender_key,
+        &aud,
+        "com.atproto.space.notifyRepoUpdate",
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.notifyRepoUpdate")
+                .header("authorization", format!("Bearer {jwt}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space_uri,
+                        "repo": fixture.sender_did,
+                        "repoRev": "3k2staaaaaaaa",
+                        "data": { "$bytes": base64::engine::general_purpose::STANDARD.encode([0x11u8; 32]) },
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        t0.elapsed() < max_write_latency,
+        "notifyRepoUpdate blocked on stalled webhook: {:?}",
+        t0.elapsed()
+    );
+
+    // 2. putRecord
+    let t0 = std::time::Instant::now();
+    let jwt = mint_service_jwt_es256(
+        &fixture.sender_did,
+        &sender_key,
+        &aud,
+        "com.atproto.space.putRecord",
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.putRecord")
+                .header("authorization", format!("Bearer {jwt}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space_uri,
+                        "repo": fixture.sender_did,
+                        "collection": "blue.catbird.partridge.archive",
+                        "rkey": "3k2starecaaaa",
+                        "record": { "$type": "blue.catbird.partridge.archive", "epoch": 1 },
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        t0.elapsed() < max_write_latency,
+        "putRecord blocked on stalled webhook: {:?}",
+        t0.elapsed()
+    );
+
+    // 3. putMembers (withdrawing read grant)
+    let t0 = std::time::Instant::now();
+    let jwt = mint_service_jwt_es256(
+        authority_did,
+        &authority_key,
+        &aud,
+        "com.atproto.memberspace.putMembers",
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.memberspace.putMembers")
+                .header("authorization", format!("Bearer {jwt}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space_uri,
+                        "members": [{ "did": outsider_did, "read": false, "write": false }],
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        t0.elapsed() < max_write_latency,
+        "putMembers blocked on stalled webhook: {:?}",
+        t0.elapsed()
+    );
+
+    // 4. removeMembers
+    let t0 = std::time::Instant::now();
+    let jwt = mint_service_jwt_es256(
+        authority_did,
+        &authority_key,
+        &aud,
+        "com.atproto.memberspace.removeMembers",
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.memberspace.removeMembers")
+                .header("authorization", format!("Bearer {jwt}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space_uri,
+                        "dids": [outsider_did],
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        t0.elapsed() < max_write_latency,
+        "removeMembers blocked on stalled webhook: {:?}",
+        t0.elapsed()
+    );
+
+    // 5. removeWriter
+    let t0 = std::time::Instant::now();
+    let jwt = mint_service_jwt_es256(
+        authority_did,
+        &authority_key,
+        &aud,
+        "com.atproto.space.removeWriter",
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.removeWriter")
+                .header("authorization", format!("Bearer {jwt}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space_uri,
+                        "repo": fixture.sender_did,
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        t0.elapsed() < max_write_latency,
+        "removeWriter blocked on stalled webhook: {:?}",
+        t0.elapsed()
+    );
+
+    stall_server.abort();
+}
+
+#[tokio::test]
+async fn space_host_concurrent_fanout_delivers_to_17_healthy_subscribers_without_waiting_on_3_stalled(
+) {
+    let _env = SPACE_HOST_ENV.lock().await;
+    let authority_did = "did:web:concurrent-authority.routing.example.com";
+    std::env::set_var("SERVICE_DID", authority_did);
+    std::env::set_var(
+        "SELF_ENDPOINT",
+        "https://concurrent-authority.routing.example.com",
+    );
+
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
+    let pool = db.connect(4).await;
+    common::http_acceptance::ensure_fence(&pool).await;
+    let fixture = seed_clean_slate_application_fixture(&pool, false, authority_did, None)
+        .await
+        .expect("seed group conversation");
+    let space_uri: String = sqlx::query_scalar(
+        "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
+    )
+    .bind(fixture.conversation_id)
+    .fetch_one(&pool)
+    .await
+    .expect("conversation_spaces row");
+
+    let healthy_tokens = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let healthy_tokens_clone = Arc::clone(&healthy_tokens);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_url = format!("http://{mock_addr}");
+
+    let mock_router = Router::new()
+        .route(
+            "/xrpc/com.atproto.space.confirmRegistration",
+            post(|Json(body): Json<Value>| async move {
+                Json(json!({ "challenge": body["challenge"] }))
+            }),
+        )
+        .route(
+            "/xrpc/com.atproto.space.notifySpaceUpdate",
+            post(
+                move |State(recorded): State<Arc<Mutex<Vec<(String, String)>>>>,
+                      Json(body): Json<Value>| async move {
+                    let token = body["token"].as_str().unwrap_or_default().to_string();
+                    let update_type = body["update"]["$type"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    if token.starts_with("stalled-") {
+                        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                        return StatusCode::OK;
+                    }
+                    recorded.lock().unwrap().push((token, update_type));
+                    StatusCode::OK
+                },
+            ),
+        )
+        .with_state(healthy_tokens_clone);
+    let mock_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let authority_key = P256SigningKey::from_bytes((&[0x81u8; 32]).into()).unwrap();
+    let sender_key = P256SigningKey::from_bytes((&[0x82u8; 32]).into()).unwrap();
+    let host_runtime = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority_did.to_string(), authority_key),
+    ));
+    host_runtime.register_test_did_endpoint(
+        &fixture.sender_did,
+        sender_key.verifying_key(),
+        &mock_url,
+    );
+    let app = space_host_router(Arc::clone(&host_runtime));
+
+    // Mint one valid credential for sender_did to attach 20 subscribers (3 stalled + 17 healthy),
+    // plus 1 expired subscriber and 1 withdrawn subscriber to exercise the batched auth check.
+    let now_sec = Utc::now().timestamp().max(0) as u64;
+    let sender_pop = P256SigningKey::from_bytes((&[0x83u8; 32]).into()).unwrap();
+    let sender_kid = did_key(&P256PublicKey::from(sender_pop.verifying_key()));
+    let sender_del = mint_delegation(
+        &fixture.sender_did,
+        &sender_key,
+        &space_uri,
+        &sender_kid,
+        "conc-del-sender",
+        now_sec,
+    );
+    let auth_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.authorizeSpaceSync")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space_uri,
+                        "delegationToken": sender_del,
+                        "credentialKey": sender_kid,
+                        "notify": {
+                            "endpoint": mock_url,
+                            "token": "stalled-syncer-token-00",
+                        },
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auth_resp.status(), StatusCode::OK);
+
+    let cred_jti: String = sqlx::query_scalar(
+        "SELECT jti FROM chat.space_credential_jtis WHERE space_uri = $1 AND writer_did = $2 LIMIT 1",
+    )
+    .bind(&space_uri)
+    .bind(&fixture.sender_did)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let now = Utc::now();
+    let future_exp = now + chrono::Duration::minutes(10);
+    let past_exp = now - chrono::Duration::minutes(1);
+
+    // Insert the remaining 2 stalled subscribers (stalled-1, stalled-2) and 17 healthy subscribers.
+    for idx in 1..3 {
+        sqlx::query(
+            "INSERT INTO chat.conversation_space_subscribers \
+                (space_uri, endpoint_url, token, grantee_did, credential_jti, confirmed, expires_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7)",
+        )
+        .bind(&space_uri)
+        .bind(&mock_url)
+        .bind(format!("stalled-syncer-token-{idx:02}"))
+        .bind(&fixture.sender_did)
+        .bind(&cred_jti)
+        .bind(future_exp)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    for idx in 0..17 {
+        sqlx::query(
+            "INSERT INTO chat.conversation_space_subscribers \
+                (space_uri, endpoint_url, token, grantee_did, credential_jti, confirmed, expires_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7)",
+        )
+        .bind(&space_uri)
+        .bind(&mock_url)
+        .bind(format!("healthy-syncer-token-{idx:02}"))
+        .bind(&fixture.sender_did)
+        .bind(&cred_jti)
+        .bind(future_exp)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    // Insert 1 expired subscriber (should receive #registrationExpired).
+    sqlx::query(
+        "INSERT INTO chat.conversation_space_subscribers \
+            (space_uri, endpoint_url, token, grantee_did, credential_jti, confirmed, expires_at, updated_at) \
+         VALUES ($1, $2, 'expired-syncer-token-01', $3, $4, TRUE, $5, $6)",
+    )
+    .bind(&space_uri)
+    .bind(&mock_url)
+    .bind(&fixture.sender_did)
+    .bind(&cred_jti)
+    .bind(past_exp)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Trigger notifyRepoUpdate; all 17 healthy + 1 expired should arrive concurrently in < 2s
+    // while the 3 stalled targets are still hanging on their 15s sleep.
+    let t0 = std::time::Instant::now();
+    let aud = format!("{authority_did}#atproto_mls");
+    let jwt = mint_service_jwt_es256(
+        &fixture.sender_did,
+        &sender_key,
+        &aud,
+        "com.atproto.space.notifyRepoUpdate",
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.notifyRepoUpdate")
+                .header("authorization", format!("Bearer {jwt}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space_uri,
+                        "repo": fixture.sender_did,
+                        "repoRev": "3k2concaaaaaa",
+                        "data": { "$bytes": base64::engine::general_purpose::STANDARD.encode([0x22u8; 32]) },
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(2),
+        "notifyRepoUpdate must return immediately: {:?}",
+        t0.elapsed()
+    );
+
+    // Wait up to 3 seconds for all 17 healthy + 1 expired deliveries to arrive concurrently
+    // (proving we did NOT wait serially on the 3 stalled endpoints which take 10s each).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let count = healthy_tokens.lock().unwrap().len();
+        if count >= 18 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected 17 healthy + 1 expired deliveries concurrently within 3s, got {count}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    {
+        let log = healthy_tokens.lock().unwrap();
+        let healthy_count = log
+            .iter()
+            .filter(|(tok, ty)| {
+                tok.starts_with("healthy-syncer-token-") && ty == "com.atproto.space.defs#repoWrite"
+            })
+            .count();
+        let expired_count = log
+            .iter()
+            .filter(|(tok, ty)| {
+                tok == "expired-syncer-token-01"
+                    && ty == "com.atproto.space.notifySpaceUpdate#registrationExpired"
+            })
+            .count();
+        assert_eq!(
+            healthy_count, 17,
+            "all 17 healthy targets must receive #repoWrite"
+        );
+        assert_eq!(
+            expired_count, 1,
+            "expired subscriber must receive #registrationExpired"
+        );
+    }
+
+    mock_server.abort();
+}
+
+#[tokio::test]
+async fn chat_runtime_post_commit_hooks_reuse_shared_space_host_runtime_did_cache() {
+    let _env = SPACE_HOST_ENV.lock().await;
+    let authority_did = "did:web:shared-rt-authority.routing.example.com";
+    std::env::set_var("SERVICE_DID", authority_did);
+    std::env::set_var(
+        "SELF_ENDPOINT",
+        "https://shared-rt-authority.routing.example.com",
+    );
+
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
+    let pool = db.connect(4).await;
+    common::http_acceptance::ensure_fence(&pool).await;
+    let fixture = seed_clean_slate_application_fixture(&pool, false, authority_did, None)
+        .await
+        .expect("seed group conversation");
+    let space_uri: String = sqlx::query_scalar(
+        "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
+    )
+    .bind(fixture.conversation_id)
+    .fetch_one(&pool)
+    .await
+    .expect("conversation_spaces row");
+
+    let (mock_url, recorded_notices) = start_mock_pds_and_syncer().await;
+    let authority_key = P256SigningKey::from_bytes((&[0x91u8; 32]).into()).unwrap();
+    let sender_key = P256SigningKey::from_bytes((&[0x92u8; 32]).into()).unwrap();
+
+    let shared_space_runtime = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority_did.to_string(), authority_key),
+    ));
+    // Seed directly into `did_cache` (NOT test_did_overrides) so repeated revocations prove
+    // warm `did_cache` hits on the shared `SpaceHostRuntime`.
+    shared_space_runtime
+        .seed_did_cache_entry(&fixture.sender_did, sender_key.verifying_key(), &mock_url)
+        .await;
+
+    let spawner = Arc::new(catbird_server::sim_hooks::QueuedTaskSpawner::new());
+    let sse_state = Arc::new(catbird_server::realtime::SseState::new(16));
+    let chat_runtime = catbird_server::handlers::chat::ChatRuntime::from_env(sse_state)
+        .expect("build ChatRuntime from env")
+        .with_spawner(Arc::clone(&spawner) as _)
+        .with_space_host_runtime(Arc::clone(&shared_space_runtime));
+
+    assert!(
+        Arc::ptr_eq(
+            chat_runtime
+                .space_host_runtime()
+                .expect("shared space host runtime attached"),
+            &shared_space_runtime
+        ),
+        "ChatRuntime must hold the exact shared Arc<SpaceHostRuntime>"
+    );
+
+    // Seed sender as a writer in the Space.
+    let now = Utc::now();
+    sqlx::query(
+        "INSERT INTO chat.conversation_space_writers (space_uri, writer_did, repo_rev, space_rev, data_cid, updated_at) \
+         VALUES ($1, $2, '3k2shared0001', '3k2shared0001', $3, $4) \
+         ON CONFLICT (space_uri, writer_did) DO NOTHING",
+    )
+    .bind(&space_uri)
+    .bind(&fixture.sender_did)
+    .bind(&[0x33u8; 32][..])
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Run two post-commit device revocation hooks with fresh active JTIs each time.
+    for round in 1..=2 {
+        sqlx::query(
+            "INSERT INTO chat.space_credential_jtis (jti, space_uri, writer_did, expires_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(format!("shared-cache-jti-{round}"))
+        .bind(&space_uri)
+        .bind(&fixture.sender_did)
+        .bind(now + chrono::Duration::minutes(10))
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        chat_runtime.spawn_post_commit_device_revoked(&pool, &fixture.sender_did);
+        spawner.drain_all().await;
+    }
+
+    assert!(
+        shared_space_runtime.did_cache_hits() >= 2,
+        "post-commit hooks must reuse shared SpaceHostRuntime and hit did_cache on repeated revocations, got {}",
+        shared_space_runtime.did_cache_hits()
+    );
+    let rev_count = recorded_notices
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|n| n.path == "/xrpc/com.atproto.space.notifyCredentialsRevoked")
+        .count();
+    assert_eq!(
+        rev_count, 2,
+        "both post-commit revocations must deliver notifyCredentialsRevoked"
+    );
 }
