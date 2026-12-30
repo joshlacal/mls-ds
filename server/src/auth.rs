@@ -1466,19 +1466,24 @@ impl AuthMiddleware {
         cached
     }
 
-    fn build_pinned_did_http_client(
+    async fn build_pinned_did_http_client(
         &self,
         host: &str,
         resolved_addrs: &[std::net::SocketAddr],
     ) -> Result<reqwest::Client, AuthError> {
-        crate::net::ssrf::build_pinned_http_client(
-            host,
-            resolved_addrs,
-            self.did_resolution_timeout,
-        )
-        .map_err(|e| {
-            AuthError::DidResolutionUnavailable(format!("failed to build pinned HTTP client: {e}"))
-        })
+        crate::net::ssrf::shared_pinned_http_client_pool()
+            .get_or_build(
+                host,
+                resolved_addrs,
+                Some(self.did_resolution_timeout),
+                None,
+            )
+            .await
+            .map_err(|e| {
+                AuthError::DidResolutionUnavailable(format!(
+                    "failed to build pinned HTTP client: {e}"
+                ))
+            })
     }
 
     /// Resolve did:plc DID via PLC directory
@@ -1515,7 +1520,8 @@ impl AuthMiddleware {
             self.http_client.clone()
         } else {
             let resolved_addrs = validate_resolved_host_is_public(plc_host, 443).await?;
-            self.build_pinned_did_http_client(plc_host, &resolved_addrs)?
+            self.build_pinned_did_http_client(plc_host, &resolved_addrs)
+                .await?
         };
         let url = format!("https://plc.directory/did:plc:{plc_id}");
 
@@ -1599,7 +1605,8 @@ impl AuthMiddleware {
             self.http_client.clone()
         } else {
             let resolved_addrs = validate_resolved_host_is_public(host, port).await?;
-            self.build_pinned_did_http_client(host, &resolved_addrs)?
+            self.build_pinned_did_http_client(host, &resolved_addrs)
+                .await?
         };
 
         self.send_and_decode_did_document(client.get(parsed.as_str()), |status| {

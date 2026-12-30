@@ -6,7 +6,9 @@
 //! the complete, exact projection is fenced again under that transaction.
 
 use crate::util::outbound_body;
-use catbird_server::net::ssrf::{is_publicly_routable_ip, PinnedClientPool};
+use catbird_server::net::ssrf::{
+    is_publicly_routable_ip, shared_pinned_http_client_pool, PinnedHttpClientPool,
+};
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -54,7 +56,7 @@ const MAX_PERSISTED_AGGREGATE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PERSISTED_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const CANONICAL_DID_SET_MAGIC: &[u8; 8] = b"CBDID001";
 const CANONICAL_RELATIONSHIP_EVIDENCE_MAGIC: &[u8; 8] = b"CBREL001";
-const MAX_PINNED_CLIENT_POOL_ENTRIES: usize = MAX_ROSTER_SIZE * 2 + 2;
+const RELATIONSHIP_TRANSPORT_USER_AGENT: &str = "catbird-chat-authority/1";
 pub(crate) const HARDENED_SOURCE_PROFILE_V1: &[u8] =
     b"reqwest-pinned-system-dns/no-proxy/no-redirect/public-only/credential-free/v1";
 #[cfg(feature = "test-support")]
@@ -948,19 +950,46 @@ impl PinnedDestination {
 pub struct ReqwestPinnedTransport<R: DnsResolver> {
     resolver: R,
     max_dns_answers: usize,
-    clients: PinnedClientPool,
+    clients: PinnedHttpClientPool,
 }
 
 impl<R: DnsResolver> ReqwestPinnedTransport<R> {
     pub fn new(resolver: R, max_dns_answers: usize) -> Result<Self, TransportError> {
+        Self::with_client_pool(
+            resolver,
+            max_dns_answers,
+            shared_pinned_http_client_pool().clone(),
+        )
+    }
+
+    pub(crate) fn with_client_pool(
+        resolver: R,
+        max_dns_answers: usize,
+        clients: PinnedHttpClientPool,
+    ) -> Result<Self, TransportError> {
         if max_dns_answers == 0 || max_dns_answers > HARD_MAX_DNS_ANSWERS {
             return Err(TransportError::DnsCapacity);
         }
         Ok(Self {
             resolver,
             max_dns_answers,
-            clients: PinnedClientPool::new(MAX_PINNED_CLIENT_POOL_ENTRIES as u64),
+            clients,
         })
+    }
+
+    pub(crate) async fn client_for_destination(
+        &self,
+        destination: &PinnedDestination,
+    ) -> Result<reqwest::Client, TransportError> {
+        self.clients
+            .get_or_build(
+                &destination.host,
+                &destination.addresses,
+                None,
+                Some(RELATIONSHIP_TRANSPORT_USER_AGENT),
+            )
+            .await
+            .map_err(|_| TransportError::Network)
     }
 
     pub fn security_profile() -> TransportSecurityProfile {
@@ -1032,12 +1061,7 @@ impl<R: DnsResolver> PublicTransport for ReqwestPinnedTransport<R> {
             return Err(TransportError::InvalidRequest);
         }
         let destination = self.pin_destination(&request).await?;
-        let client = self
-            .clients
-            .get_or_try_build(&destination.host, &destination.addresses, (), |builder| {
-                builder.user_agent("catbird-chat-authority/1").build()
-            })
-            .map_err(|_| TransportError::Network)?;
+        let client = self.client_for_destination(&destination).await?;
         let response =
             tokio::time::timeout_at(request.deadline, client.get(destination.url).send())
                 .await

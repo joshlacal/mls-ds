@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::SpaceHostRuntime;
-use crate::net::ssrf::{build_pinned_http_client, outbound_http_client_builder};
+use crate::net::ssrf::{outbound_http_client_builder, shared_pinned_http_client_pool};
 use crate::push_gateway::ssrf::{validate_https_url_async, ValidatedGatewayTarget};
 
 pub(crate) fn allow_loopback_space_endpoint(url: &str) -> bool {
@@ -19,15 +19,13 @@ pub(crate) fn allow_loopback_space_endpoint(url: &str) -> bool {
         && (url.starts_with("http://127.0.0.1:") || url.starts_with("http://[::1]:"))
 }
 
-fn build_pinned_space_webhook_client(
+async fn build_pinned_space_webhook_client(
     validated: &ValidatedGatewayTarget,
 ) -> Result<reqwest::Client, String> {
-    build_pinned_http_client(
-        &validated.host,
-        &validated.pinned_addrs,
-        Duration::from_secs(10),
-    )
-    .map_err(|e| e.to_string())
+    shared_pinned_http_client_pool()
+        .get_or_build_for_target(validated, Some(Duration::from_secs(10)), None)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) async fn build_space_webhook_client(
@@ -50,7 +48,7 @@ pub(crate) async fn build_space_webhook_client(
     let validated = validate_https_url_async(full_url, None, false)
         .await
         .map_err(|e| format!("Space notice SSRF check failed: {e}"))?;
-    let client = build_pinned_space_webhook_client(&validated)?;
+    let client = build_pinned_space_webhook_client(&validated).await?;
     Ok((validated.effective_url, client))
 }
 
@@ -578,9 +576,9 @@ mod tests {
     #[tokio::test]
     async fn pinned_space_webhook_client_ignores_env_proxies() {
         let host = "space-webhook-proxy-test.example";
-        crate::push_gateway::ssrf::test_support::assert_pinned_client_ignores_env_proxies(
+        crate::push_gateway::ssrf::test_support::assert_pinned_client_ignores_env_proxies_async(
             host,
-            |target_addr| {
+            |target_addr| async move {
                 let effective_url =
                     format!("https://{host}/xrpc/com.atproto.space.notifySpaceUpdate");
                 let validated = ValidatedGatewayTarget {
@@ -591,6 +589,7 @@ mod tests {
                     is_test_override: false,
                 };
                 build_pinned_space_webhook_client(&validated)
+                    .await
                     .expect("build pinned space webhook client")
             },
         )

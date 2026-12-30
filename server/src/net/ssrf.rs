@@ -23,17 +23,24 @@
 //!
 //! ## Outbound HTTP Client Construction
 //! Every builder and pooled client constructed through this module enforces `.no_proxy()`
-//! and `reqwest::redirect::Policy::none()` by construction, and [`PinnedClientPool`]
-//! canonicalizes sorted, deduplicated `SocketAddr` cache keys with bounded LRU eviction.
+//! and `reqwest::redirect::Policy::none()` by construction, and [`PinnedHttpClientPool`]
+//! canonicalizes lowercased hostnames and sorted, deduplicated `SocketAddr` cache keys
+//! with bounded eviction and async `try_get_with` singleflight coalescing.
 
 use std::fmt;
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use moka::future::Cache;
 use moka::policy::EvictionPolicy;
-use moka::sync::Cache;
+
+/// Default maximum number of pinned `reqwest::Client` instances held by the shared pool.
+pub const DEFAULT_PINNED_HTTP_CLIENT_POOL_MAX_CAPACITY: u64 = 512;
+
+/// Default time-to-live for entries in the shared pinned `reqwest::Client` pool.
+pub const DEFAULT_PINNED_HTTP_CLIENT_POOL_TTL: Duration = Duration::from_secs(300);
 
 /// Returns `true` iff `ip` is a publicly routable global unicast address safe for outbound
 /// server HTTP requests.
@@ -210,26 +217,73 @@ pub fn build_pinned_http_client(
     pinned_http_client_builder(host, pinned_addrs, timeout).build()
 }
 
-type PoolKey<K> = (String, Vec<SocketAddr>, K);
+/// Canonical cache key for [`PinnedHttpClientPool`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PinnedHttpClientKey<K = ()> {
+    host: String,
+    addrs: Vec<SocketAddr>,
+    timeout: Option<Duration>,
+    user_agent: Option<String>,
+    extra: K,
+}
 
-/// Bounded LRU pool of DNS-pinned `reqwest::Client` instances keyed by
-/// `(host, canonical_sorted_deduped_addrs, extra_key)`.
+impl PinnedHttpClientKey<()> {
+    /// Construct a canonical key by lowercasing `host` and sorting/deduplicating `addrs`.
+    pub fn new(
+        host: &str,
+        addrs: &[SocketAddr],
+        timeout: Option<Duration>,
+        user_agent: Option<&str>,
+    ) -> Self {
+        Self::with_extra(host, addrs, timeout, user_agent, ())
+    }
+}
+
+impl<K> PinnedHttpClientKey<K> {
+    /// Construct a canonical key with an additional caller-specific key discriminator.
+    pub fn with_extra(
+        host: &str,
+        addrs: &[SocketAddr],
+        timeout: Option<Duration>,
+        user_agent: Option<&str>,
+        extra: K,
+    ) -> Self {
+        Self {
+            host: host.to_ascii_lowercase(),
+            addrs: canonical_pinned_addrs(addrs),
+            timeout,
+            user_agent: user_agent.map(str::to_string),
+            extra,
+        }
+    }
+
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn addrs(&self) -> &[SocketAddr] {
+        &self.addrs
+    }
+}
+
+/// Bounded async pool of DNS-pinned `reqwest::Client` instances with `moka::future::Cache`
+/// `try_get_with` singleflight coalescing and no outer async mutex.
 ///
 /// Every entry is constructed from [`pinned_http_client_builder_without_timeout`],
 /// guaranteeing `.no_proxy()`, `reqwest::redirect::Policy::none()`, and DNS pinning
 /// across all callers.
-pub struct PinnedClientPool<K = ()>
+pub struct PinnedHttpClientPool<K = ()>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
 {
-    cache: Cache<PoolKey<K>, Arc<reqwest::Client>>,
+    cache: Cache<PinnedHttpClientKey<K>, Arc<reqwest::Client>>,
     #[cfg(any(test, feature = "test-support"))]
     build_count: Arc<std::sync::atomic::AtomicU64>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     builds_by_host: Arc<dashmap::DashMap<String, u64>>,
 }
 
-impl<K> Clone for PinnedClientPool<K>
+impl<K> Clone for PinnedHttpClientPool<K>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
 {
@@ -238,39 +292,29 @@ where
             cache: self.cache.clone(),
             #[cfg(any(test, feature = "test-support"))]
             build_count: Arc::clone(&self.build_count),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             builds_by_host: Arc::clone(&self.builds_by_host),
         }
     }
 }
 
-impl<K> fmt::Debug for PinnedClientPool<K>
+impl<K> fmt::Debug for PinnedHttpClientPool<K>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PinnedClientPool")
+        f.debug_struct("PinnedHttpClientPool")
             .field("entry_count", &self.cache.entry_count())
             .finish()
     }
 }
 
-impl<K> PinnedClientPool<K>
+impl<K> PinnedHttpClientPool<K>
 where
     K: Eq + Hash + Clone + Send + Sync + 'static,
 {
-    /// Create a bounded LRU pinned client pool with `max_capacity` entries.
-    pub fn new(max_capacity: u64) -> Self {
-        Self::from_cache(
-            Cache::builder()
-                .eviction_policy(EvictionPolicy::lru())
-                .max_capacity(max_capacity)
-                .build(),
-        )
-    }
-
-    /// Create a bounded LRU pinned client pool with a fixed time-to-live (`ttl`).
-    pub fn new_with_ttl(max_capacity: u64, ttl: Duration) -> Self {
+    /// Create a bounded pinned HTTP client pool with LRU eviction and TTL expiry.
+    pub fn new(max_capacity: u64, ttl: Duration) -> Self {
         Self::from_cache(
             Cache::builder()
                 .eviction_policy(EvictionPolicy::lru())
@@ -280,7 +324,7 @@ where
         )
     }
 
-    /// Create a bounded W-TinyLFU pinned client pool with an idle expiration (`idle_ttl`).
+    /// Create a bounded W-TinyLFU pinned HTTP client pool with idle expiration (`idle_ttl`).
     pub fn new_with_idle_ttl(max_capacity: u64, idle_ttl: Duration) -> Self {
         Self::from_cache(
             Cache::builder()
@@ -291,95 +335,151 @@ where
         )
     }
 
-    fn from_cache(cache: Cache<PoolKey<K>, Arc<reqwest::Client>>) -> Self {
+    fn from_cache(cache: Cache<PinnedHttpClientKey<K>, Arc<reqwest::Client>>) -> Self {
         Self {
             cache,
             #[cfg(any(test, feature = "test-support"))]
             build_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             builds_by_host: Arc::new(dashmap::DashMap::new()),
         }
     }
 
-    /// Look up or build a DNS-pinned `reqwest::Client` for `(host, addrs, extra_key)`.
+    /// Look up or build a DNS-pinned `reqwest::Client` for `(host, addrs, timeout, user_agent, extra)`,
+    /// coalescing concurrent misses via `moka::future::Cache::try_get_with`.
     ///
-    /// `addrs` is canonicalized (sorted and deduplicated) before key lookup and pinning.
+    /// `host` is lowercased and `addrs` is sorted and deduplicated before key lookup and pinning.
     /// The `customize` closure receives a [`reqwest::ClientBuilder`] that already has
-    /// `.no_proxy()`, `Policy::none()`, and `.resolve_to_addrs(...)` applied.
-    pub fn get_or_try_build<F, E>(
+    /// `.no_proxy()`, `Policy::none()`, `.resolve_to_addrs(...)`, and any requested `timeout`
+    /// and `user_agent` applied.
+    pub async fn get_or_try_build<F, E>(
         &self,
         host: &str,
         addrs: &[SocketAddr],
-        extra_key: K,
+        timeout: Option<Duration>,
+        user_agent: Option<&str>,
+        extra: K,
         customize: F,
     ) -> Result<Arc<reqwest::Client>, Arc<E>>
     where
         F: FnOnce(reqwest::ClientBuilder) -> Result<reqwest::Client, E>,
         E: Send + Sync + 'static,
     {
-        let canonical = canonical_pinned_addrs(addrs);
-        let key = (host.to_owned(), canonical.clone(), extra_key);
-        self.cache.try_get_with(key, || {
-            #[cfg(any(test, feature = "test-support"))]
-            self.build_count
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            #[cfg(test)]
-            {
-                *self.builds_by_host.entry(host.to_owned()).or_default() += 1;
-            }
-            let builder = pinned_http_client_builder_without_timeout(host, &canonical);
-            customize(builder).map(Arc::new)
-        })
+        let key = PinnedHttpClientKey::with_extra(host, addrs, timeout, user_agent, extra);
+        let build_key = key.clone();
+        self.cache
+            .try_get_with(key, async move {
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    self.build_count
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    *self
+                        .builds_by_host
+                        .entry(build_key.host.clone())
+                        .or_default() += 1;
+                }
+                let mut builder =
+                    pinned_http_client_builder_without_timeout(&build_key.host, &build_key.addrs);
+                if let Some(timeout) = build_key.timeout {
+                    builder = builder.timeout(timeout);
+                }
+                if let Some(user_agent) = &build_key.user_agent {
+                    builder = builder.user_agent(user_agent);
+                }
+                customize(builder).map(Arc::new)
+            })
+            .await
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn build_count(&self) -> u64 {
+    #[allow(dead_code)]
+    pub fn build_count(&self) -> u64 {
         self.build_count.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    #[cfg(test)]
-    pub(crate) fn builds_for_host(&self, host: &str) -> u64 {
-        self.builds_by_host.get(host).map_or(0, |count| *count)
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
+    pub fn build_count_for_host(&self, host: &str) -> u64 {
+        self.builds_by_host
+            .get(&host.to_ascii_lowercase())
+            .map_or(0, |count| *count)
     }
 
     #[cfg(test)]
-    pub(crate) fn get_cached(
+    pub(crate) async fn get_cached(
         &self,
-        host: &str,
-        addrs: &[SocketAddr],
-        extra_key: K,
+        key: &PinnedHttpClientKey<K>,
     ) -> Option<Arc<reqwest::Client>> {
-        let key = (host.to_owned(), canonical_pinned_addrs(addrs), extra_key);
-        self.cache.get(&key)
+        self.cache.get(key).await
     }
 
     #[cfg(test)]
-    pub(crate) fn insert_for_test(
+    pub(crate) async fn insert_for_test(
         &self,
-        host: &str,
-        addrs: &[SocketAddr],
-        extra_key: K,
+        key: PinnedHttpClientKey<K>,
         client: Arc<reqwest::Client>,
     ) {
-        let key = (host.to_owned(), canonical_pinned_addrs(addrs), extra_key);
-        self.cache.insert(key, client);
+        self.cache.insert(key, client).await;
     }
 
-    #[cfg(test)]
-    pub(crate) fn entry_count(&self) -> u64 {
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
+    pub fn entry_count(&self) -> u64 {
         self.cache.entry_count()
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn run_pending_tasks(&self) {
-        self.cache.run_pending_tasks();
+    #[allow(dead_code)]
+    pub async fn run_pending_tasks(&self) {
+        self.cache.run_pending_tasks().await;
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    #[allow(dead_code)] // Used by test-support pool reset helpers.
-    pub(crate) fn invalidate_all(&self) {
+    #[allow(dead_code)]
+    pub fn invalidate_all(&self) {
         self.cache.invalidate_all();
     }
+}
+
+impl PinnedHttpClientPool<()> {
+    /// Return a pooled DNS-pinned `reqwest::Client` for `(host, addrs, timeout, user_agent)`,
+    /// coalescing concurrent misses via `moka::future::Cache::try_get_with`.
+    pub async fn get_or_build(
+        &self,
+        host: &str,
+        addrs: &[SocketAddr],
+        timeout: Option<Duration>,
+        user_agent: Option<&str>,
+    ) -> Result<reqwest::Client, Arc<reqwest::Error>> {
+        self.get_or_try_build(host, addrs, timeout, user_agent, (), |builder| {
+            builder.build()
+        })
+        .await
+        .map(|client| client.as_ref().clone())
+    }
+
+    /// Return a pooled DNS-pinned `reqwest::Client` for a
+    /// [`crate::push_gateway::ssrf::ValidatedGatewayTarget`].
+    pub async fn get_or_build_for_target(
+        &self,
+        target: &crate::push_gateway::ssrf::ValidatedGatewayTarget,
+        timeout: Option<Duration>,
+        user_agent: Option<&str>,
+    ) -> Result<reqwest::Client, Arc<reqwest::Error>> {
+        self.get_or_build(&target.host, &target.pinned_addrs, timeout, user_agent)
+            .await
+    }
+}
+
+/// Process-wide shared bounded pinned HTTP client pool.
+pub fn shared_pinned_http_client_pool() -> &'static PinnedHttpClientPool {
+    static SHARED_POOL: LazyLock<PinnedHttpClientPool> = LazyLock::new(|| {
+        PinnedHttpClientPool::new(
+            DEFAULT_PINNED_HTTP_CLIENT_POOL_MAX_CAPACITY,
+            DEFAULT_PINNED_HTTP_CLIENT_POOL_TTL,
+        )
+    });
+    &SHARED_POOL
 }
 
 #[cfg(test)]
@@ -409,6 +509,20 @@ pub(crate) mod test_support {
     pub(crate) async fn assert_pinned_client_ignores_env_proxies<F>(host: &str, build_client: F)
     where
         F: FnOnce(SocketAddr) -> reqwest::Client,
+    {
+        assert_pinned_client_ignores_env_proxies_async(host, |target_addr| async move {
+            build_client(target_addr)
+        })
+        .await;
+    }
+
+    /// Async variant of [`assert_pinned_client_ignores_env_proxies`] for pooled pinned clients.
+    pub(crate) async fn assert_pinned_client_ignores_env_proxies_async<F, Fut>(
+        host: &str,
+        build_client: F,
+    ) where
+        F: FnOnce(SocketAddr) -> Fut,
+        Fut: std::future::Future<Output = reqwest::Client>,
     {
         let _env_guard = crate::auth::federation_fixture_tests::TEST_ENV_LOCK
             .lock()
@@ -450,7 +564,7 @@ pub(crate) mod test_support {
         std::env::set_var("HTTPS_PROXY", &proxy_url);
         std::env::set_var("ALL_PROXY", &proxy_url);
 
-        let client = build_client(target_addr);
+        let client = build_client(target_addr).await;
         let _ = client.get(format!("https://{host}/probe")).send().await;
 
         proxy_task.abort();
@@ -624,70 +738,126 @@ mod tests {
         }
     }
 
-    #[test]
-    fn pinned_client_pool_canonicalizes_addrs_and_enforces_lru_and_ttl() {
-        let addr_a: SocketAddr = "198.51.100.1:443".parse().unwrap();
-        let addr_b: SocketAddr = "198.51.100.2:443".parse().unwrap();
-        let addr_c: SocketAddr = "198.51.100.3:443".parse().unwrap();
+    #[tokio::test]
+    async fn pinned_http_client_pool_canonicalizes_keys_and_coalesces_concurrent_builds() {
+        let pool = PinnedHttpClientPool::new(16, Duration::from_secs(60));
+        let addr_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
+        let addr_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35)), 443);
 
-        let pool = PinnedClientPool::new(2);
-        let c1 = pool
-            .get_or_try_build("peer-a.example", &[addr_a, addr_b, addr_a], (), |b| {
-                b.timeout(Duration::from_secs(5)).build()
-            })
-            .unwrap();
-        let c2 = pool
-            .get_or_try_build("peer-a.example", &[addr_b, addr_a], (), |b| {
-                b.timeout(Duration::from_secs(5)).build()
-            })
-            .unwrap();
-        assert!(
-            Arc::ptr_eq(&c1, &c2),
-            "canonicalized sorted/deduped addrs must share one pooled client"
+        // Concurrent misses with unsorted/duplicated addresses and mixed host casing
+        // must canonicalize to the same key and coalesce into a single client build.
+        let mut tasks = Vec::new();
+        for idx in 0..8 {
+            let pool = pool.clone();
+            let (host, addrs) = if idx % 2 == 0 {
+                ("PLC.DIRECTORY", vec![addr_b, addr_a, addr_b])
+            } else {
+                ("plc.directory", vec![addr_a, addr_b])
+            };
+            tasks.push(tokio::spawn(async move {
+                pool.get_or_build(host, &addrs, Some(Duration::from_secs(10)), None)
+                    .await
+                    .expect("pooled pinned client")
+            }));
+        }
+        for task in tasks {
+            task.await.expect("task completed");
+        }
+        assert_eq!(
+            pool.build_count(),
+            1,
+            "canonicalized concurrent misses must coalesce into one build"
         );
-        assert_eq!(pool.build_count(), 1);
-        assert_eq!(pool.builds_for_host("peer-a.example"), 1);
+        assert_eq!(pool.build_count_for_host("plc.directory"), 1);
 
-        // Exceed capacity (2) and verify eviction + subsequent cache hit.
-        let _b = pool
-            .get_or_try_build("peer-b.example", &[addr_b], (), |b| b.build())
-            .unwrap();
-        let _c = pool
-            .get_or_try_build("peer-c.example", &[addr_c], (), |b| b.build())
-            .unwrap();
-        pool.run_pending_tasks();
+        // Distinct timeout or user-agent profiles produce distinct pool entries.
+        pool.get_or_build(
+            "plc.directory",
+            &[addr_a, addr_b],
+            Some(Duration::from_secs(15)),
+            None,
+        )
+        .await
+        .expect("distinct timeout client");
+        pool.get_or_build(
+            "plc.directory",
+            &[addr_a, addr_b],
+            None,
+            Some("catbird-chat-authority/1"),
+        )
+        .await
+        .expect("distinct user-agent client");
         assert_eq!(pool.build_count(), 3);
-
-        let _c_hit = pool
-            .get_or_try_build("peer-c.example", &[addr_c], (), |b| b.build())
-            .unwrap();
-        assert_eq!(pool.build_count(), 3);
-
-        // Short TTL expires and rebuilds cleanly.
-        let ttl_pool = PinnedClientPool::new_with_ttl(4, Duration::from_millis(40));
-        let _t1 = ttl_pool
-            .get_or_try_build("ttl.example", &[addr_a], (), |b| b.build())
-            .unwrap();
-        assert_eq!(ttl_pool.build_count(), 1);
-        std::thread::sleep(Duration::from_millis(80));
-        let _t2 = ttl_pool
-            .get_or_try_build("ttl.example", &[addr_a], (), |b| b.build())
-            .unwrap();
-        assert_eq!(ttl_pool.build_count(), 2);
     }
 
     #[tokio::test]
-    async fn shared_pinned_client_pool_ignores_env_proxies() {
+    async fn pinned_http_client_pool_evicts_by_lru_and_ttl() {
+        let pool = PinnedHttpClientPool::new(2, Duration::from_secs(60));
+        let a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 1)), 443);
+        let b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 2)), 443);
+        let c = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 3)), 443);
+
+        pool.get_or_build("a.example", &[a], Some(Duration::from_secs(5)), None)
+            .await
+            .unwrap();
+        pool.get_or_build("b.example", &[b], Some(Duration::from_secs(5)), None)
+            .await
+            .unwrap();
+        pool.run_pending_tasks().await;
+        // Touch a.example so b.example becomes the least-recently used entry.
+        pool.get_or_build("a.example", &[a], Some(Duration::from_secs(5)), None)
+            .await
+            .unwrap();
+        pool.run_pending_tasks().await;
+        assert_eq!(pool.build_count(), 2);
+
+        // Inserting c.example exceeds capacity=2 and evicts b.example.
+        pool.get_or_build("c.example", &[c], Some(Duration::from_secs(5)), None)
+            .await
+            .unwrap();
+        pool.run_pending_tasks().await;
+        assert!(pool.entry_count() <= 2);
+
+        // a.example is still warm, while b.example must rebuild.
+        let builds_before_a = pool.build_count();
+        pool.get_or_build("a.example", &[a], Some(Duration::from_secs(5)), None)
+            .await
+            .unwrap();
+        assert_eq!(pool.build_count(), builds_before_a);
+
+        pool.get_or_build("b.example", &[b], Some(Duration::from_secs(5)), None)
+            .await
+            .unwrap();
+        assert_eq!(pool.build_count(), builds_before_a + 1);
+
+        // TTL expiration triggers a fresh build after the TTL elapses.
+        let short_ttl_pool = PinnedHttpClientPool::new(8, Duration::from_millis(40));
+        short_ttl_pool
+            .get_or_build("ttl.example", &[a], None, Some("catbird-chat-authority/1"))
+            .await
+            .unwrap();
+        assert_eq!(short_ttl_pool.build_count(), 1);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        short_ttl_pool.run_pending_tasks().await;
+        short_ttl_pool
+            .get_or_build("ttl.example", &[a], None, Some("catbird-chat-authority/1"))
+            .await
+            .unwrap();
+        assert_eq!(short_ttl_pool.build_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn pooled_pinned_http_client_ignores_env_proxies() {
         let host = "net-ssrf-pool-proxy-test.example";
-        let pool = PinnedClientPool::new(4);
-        test_support::assert_pinned_client_ignores_env_proxies(host, |target_addr| {
-            pool.get_or_try_build(host, &[target_addr], (), |b| {
-                b.timeout(Duration::from_secs(5)).build()
-            })
-            .expect("build pooled pinned client")
-            .as_ref()
-            .clone()
-        })
+        let pool = PinnedHttpClientPool::new(8, Duration::from_secs(60));
+        test_support::assert_pinned_client_ignores_env_proxies_async(
+            host,
+            |target_addr| async move {
+                pool.get_or_build(host, &[target_addr], Some(Duration::from_secs(5)), None)
+                    .await
+                    .expect("build pooled pinned client")
+            },
+        )
         .await;
     }
 }

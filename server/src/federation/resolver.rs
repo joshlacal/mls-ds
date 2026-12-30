@@ -2808,24 +2808,26 @@ pub(crate) async fn send_hardened_resolution_request(
                 )),
             })?
         } else {
-            static RESOLUTION_PINNED_POOL: LazyLock<crate::net::ssrf::PinnedClientPool> =
+            static RESOLUTION_PINNED_POOL: LazyLock<crate::net::ssrf::PinnedHttpClientPool> =
                 LazyLock::new(|| {
-                    crate::net::ssrf::PinnedClientPool::new_with_ttl(
+                    crate::net::ssrf::PinnedHttpClientPool::new(
                         pinned_client_cache_max_capacity(),
                         pinned_client_cache_ttl(),
                     )
                 });
             RESOLUTION_PINNED_POOL
-                .get_or_try_build(&destination.host, &destination.addrs, (), |builder| {
-                    builder
-                        .user_agent("catbird-mls-ds/1.0")
-                        .build()
-                        .map_err(|e| format!("{context}: client build failed: {e}"))
-                })
-                .map(|client| client.as_ref().clone())
-                .map_err(|msg| FederationError::ResolutionFailed {
+                .get_or_build(
+                    &destination.host,
+                    &destination.addrs,
+                    None,
+                    Some("catbird-mls-ds/1.0"),
+                )
+                .await
+                .map_err(|e| FederationError::ResolutionFailed {
                     did: did.to_string(),
-                    kind: ResolutionFailureKind::InvalidConfiguration(msg.to_string()),
+                    kind: ResolutionFailureKind::InvalidConfiguration(format!(
+                        "{context}: client build failed: {e}"
+                    )),
                 })?
         };
 
@@ -2866,13 +2868,13 @@ fn configure_federation_pinned_client_builder(
 }
 
 pub(crate) struct PinnedClientCache {
-    pool: crate::net::ssrf::PinnedClientPool<(Duration, Duration)>,
+    pool: crate::net::ssrf::PinnedHttpClientPool<(Duration, Duration)>,
 }
 
 impl PinnedClientCache {
     pub(crate) fn new(max_capacity: u64, ttl: Duration) -> Self {
         Self {
-            pool: crate::net::ssrf::PinnedClientPool::new_with_ttl(max_capacity, ttl),
+            pool: crate::net::ssrf::PinnedHttpClientPool::new(max_capacity, ttl),
         }
     }
 
@@ -2884,15 +2886,23 @@ impl PinnedClientCache {
         request_timeout: Duration,
     ) -> Result<reqwest::Client, FederationError> {
         self.pool
-            .get_or_try_build(host, addrs, (connect_timeout, request_timeout), |builder| {
-                configure_federation_pinned_client_builder(
-                    builder,
-                    connect_timeout,
-                    request_timeout,
-                )
-                .build()
-                .map_err(|e| format!("Failed to build pinned HTTP client for {host}: {e}"))
-            })
+            .get_or_try_build(
+                host,
+                addrs,
+                Some(request_timeout),
+                Some("catbird-mls-ds/1.0"),
+                (connect_timeout, request_timeout),
+                |builder| {
+                    configure_federation_pinned_client_builder(
+                        builder,
+                        connect_timeout,
+                        request_timeout,
+                    )
+                    .build()
+                    .map_err(|e| format!("Failed to build pinned HTTP client for {host}: {e}"))
+                },
+            )
+            .await
             .map(|client| client.as_ref().clone())
             .map_err(|msg| FederationError::ResolutionFailed {
                 did: String::new(),
@@ -2907,7 +2917,7 @@ impl PinnedClientCache {
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) async fn run_pending_tasks(&self) {
-        self.pool.run_pending_tasks();
+        self.pool.run_pending_tasks().await;
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2928,7 +2938,7 @@ static PINNED_CLIENT_POOL: LazyLock<PinnedClientCache> = LazyLock::new(|| {
 // host assigned to each request fixture.
 #[cfg(test)]
 pub(crate) fn pinned_client_pool_build_count(host: &str) -> u64 {
-    PINNED_CLIENT_POOL.pool.builds_for_host(host)
+    PINNED_CLIENT_POOL.pool.build_count_for_host(host)
 }
 
 #[cfg(any(test, feature = "test-support"))]
