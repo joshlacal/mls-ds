@@ -787,3 +787,209 @@ async fn cross_instance_revocation_and_retention_floor_evict_affected_sockets_pr
 
     server.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn out_of_order_commits_across_devices_do_not_skip_earlier_event() {
+    std::env::set_var("CHAT_WS_SAFETY_RECONCILE_MS", "60000");
+    let (pool, _db) = owned_db("clean_slate_").await;
+    let device_a = http::seed_read_device(&pool).await;
+    let device_b = http::seed_read_device(&pool).await;
+
+    let server = RunningServer::start(pool.clone()).await;
+    let session_a = server.bootstrap_session(&device_a).await;
+    let session_b = server.bootstrap_session(&device_b).await;
+
+    let mut socket_a = server
+        .connect_ws(&device_a, &session_a, &session_a.initial_cursor)
+        .await;
+    let mut socket_b = server
+        .connect_ws(&device_b, &session_b, &session_b.initial_cursor)
+        .await;
+    sleep(StdDuration::from_millis(300)).await;
+
+    let protocol_instance_id: Uuid = sqlx::query_scalar(
+        "SELECT protocol_instance_id FROM chat.protocol_instances WHERE singleton = TRUE",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("protocol_instance_id");
+
+    // Start transaction A (allocates position N) and hold it uncommitted.
+    let issued_a = "2026-09-27T08:40:00.000001Z";
+    let payload_a = serde_json::to_vec(&json!({
+        "$type": "blue.catbird.chat.defs#watermarkEvent",
+        "issuedAt": issued_a,
+    }))
+    .unwrap();
+    let payload_a_sha256 = Sha256::digest(&payload_a).to_vec();
+    let mut tx_a = pool.begin().await.expect("begin tx_a");
+    let pos_a: i64 = sqlx::query_scalar(
+        r#"INSERT INTO chat.events(event_id, event_kind, payload_bytes, payload_sha256, created_at, protocol_instance_id)
+           VALUES ($1, 'watermark', $2, $3, clock_timestamp(), $4)
+           RETURNING event_position"#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(&payload_a)
+    .bind(&payload_a_sha256)
+    .bind(protocol_instance_id)
+    .fetch_one(&mut *tx_a)
+    .await
+    .expect("insert event A");
+    let pred_a: Option<i64> = sqlx::query_scalar(
+        "SELECT max(event_position) FROM chat.event_recipients WHERE user_did = $1 AND device_id = $2",
+    )
+    .bind(&device_a.account.did)
+    .bind(device_a.account.device_id)
+    .fetch_one(&mut *tx_a)
+    .await
+    .expect("predecessor A");
+    sqlx::query(
+        r#"INSERT INTO chat.event_recipients(
+               event_position, user_did, device_id, entitlement_kind, audience_predecessor_position
+           ) VALUES ($1, $2, $3, 'participant', $4)"#,
+    )
+    .bind(pos_a)
+    .bind(&device_a.account.did)
+    .bind(device_a.account.device_id)
+    .bind(pred_a)
+    .execute(&mut *tx_a)
+    .await
+    .expect("insert recipient A");
+
+    // Start transaction B (allocates position N+1 > N) and commit it BEFORE tx_a commits.
+    let (pos_b, issued_b) =
+        insert_direct_event_for_device(&pool, &device_b.account, "2026-09-27T08:40:00.000002Z")
+            .await;
+    assert!(
+        pos_b > pos_a,
+        "transaction B must allocate a higher event_position than uncommitted transaction A"
+    );
+
+    // Wait for device B to receive event N+1 so the coordinator has definitely processed N+1.
+    let frame_b = recv_event_frame(&mut socket_b, StdDuration::from_secs(3)).await;
+    assert_eq!(
+        frame_b["payload"]["issuedAt"].as_str(),
+        Some(issued_b.as_str()),
+        "device B must receive event N+1 promptly: {frame_b}"
+    );
+
+    // Now commit transaction A (position N < N+1).
+    tx_a.commit().await.expect("commit tx_a");
+
+    // Device A must receive event N promptly without waiting for the 60s safety_reconcile fallback.
+    let frame_a = recv_event_frame(&mut socket_a, StdDuration::from_secs(3)).await;
+    assert_eq!(
+        frame_a["payload"]["issuedAt"].as_str(),
+        Some(issued_a),
+        "device A must receive out-of-order committed event N promptly: {frame_a}"
+    );
+
+    let _ = socket_a.close(None).await;
+    let _ = socket_b.close(None).await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multiple_sockets_for_same_device_deliver_all_events_without_drops() {
+    std::env::set_var("CHAT_WS_SAFETY_RECONCILE_MS", "60000");
+    let (pool, _db) = owned_db("clean_slate_").await;
+    let device = http::seed_read_device(&pool).await;
+
+    let server = RunningServer::start(pool.clone()).await;
+    let session = server.bootstrap_session(&device).await;
+
+    let mut socket_1 = server
+        .connect_ws(&device, &session, &session.initial_cursor)
+        .await;
+    sleep(StdDuration::from_millis(200)).await;
+
+    // Advance socket_1 ahead with a first event before socket_2 connects from the earlier cursor.
+    let (_pos_1, issued_1) =
+        insert_direct_event_for_device(&pool, &device.account, "2026-09-27T08:41:00.000001Z").await;
+    let frame_1 = recv_event_frame(&mut socket_1, StdDuration::from_secs(3)).await;
+    assert_eq!(
+        frame_1["payload"]["issuedAt"].as_str(),
+        Some(issued_1.as_str())
+    );
+
+    // Connect a second socket for the same device starting from the earlier initial cursor.
+    let mut socket_2 = server
+        .connect_ws(&device, &session, &session.initial_cursor)
+        .await;
+    let frame_2_replay = recv_event_frame(&mut socket_2, StdDuration::from_secs(3)).await;
+    assert_eq!(
+        frame_2_replay["payload"]["issuedAt"].as_str(),
+        Some(issued_1.as_str())
+    );
+
+    // Emit a new live event and verify BOTH sockets receive it promptly.
+    let (_pos_2, issued_2) =
+        insert_direct_event_for_device(&pool, &device.account, "2026-09-27T08:41:00.000002Z").await;
+    let frame_1_live = recv_event_frame(&mut socket_1, StdDuration::from_secs(3)).await;
+    let frame_2_live = recv_event_frame(&mut socket_2, StdDuration::from_secs(3)).await;
+    assert_eq!(
+        frame_1_live["payload"]["issuedAt"].as_str(),
+        Some(issued_2.as_str())
+    );
+    assert_eq!(
+        frame_2_live["payload"]["issuedAt"].as_str(),
+        Some(issued_2.as_str())
+    );
+
+    let _ = socket_1.close(None).await;
+    let _ = socket_2.close(None).await;
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_after_idle_background_writes_delivers_only_new_events() {
+    std::env::set_var("CHAT_WS_SAFETY_RECONCILE_MS", "60000");
+    let (pool, _db) = owned_db("clean_slate_").await;
+    let device_a = http::seed_read_device(&pool).await;
+    let device_b = http::seed_read_device(&pool).await;
+
+    let server = RunningServer::start(pool.clone()).await;
+    let session_a1 = server.bootstrap_session(&device_a).await;
+
+    // Connect once to start the shared coordinator, then disconnect all sockets.
+    let mut socket_a1 = server
+        .connect_ws(&device_a, &session_a1, &session_a1.initial_cursor)
+        .await;
+    sleep(StdDuration::from_millis(200)).await;
+    let _ = socket_a1.close(None).await;
+    sleep(StdDuration::from_millis(200)).await;
+
+    // Commit background events while zero sockets are connected.
+    for idx in 0..10_u32 {
+        let ts = format!("2026-09-27T08:42:00.{idx:06}Z");
+        insert_direct_event_for_device(&pool, &device_b.account, &ts).await;
+    }
+    insert_direct_event_for_device(&pool, &device_a.account, "2026-09-27T08:42:01.000000Z").await;
+
+    // Reconnect device A from a fresh session snapshot after the idle period.
+    let session_a2 = server.bootstrap_session(&device_a).await;
+    let mut socket_a2 = server
+        .connect_ws(&device_a, &session_a2, &session_a2.initial_cursor)
+        .await;
+
+    // No historical events should be delivered on the fresh snapshot cursor.
+    let unexpected = timeout(StdDuration::from_millis(600), socket_a2.next()).await;
+    assert!(
+        unexpected.is_err(),
+        "reconnected socket must not receive historical background events"
+    );
+
+    // Subsequent events above the bound scan_position must arrive promptly.
+    let (_pos_new, issued_new) =
+        insert_direct_event_for_device(&pool, &device_a.account, "2026-09-27T08:42:02.000000Z")
+            .await;
+    let frame = recv_event_frame(&mut socket_a2, StdDuration::from_secs(3)).await;
+    assert_eq!(
+        frame["payload"]["issuedAt"].as_str(),
+        Some(issued_new.as_str()),
+        "new event after idle reconnect must arrive promptly: {frame}"
+    );
+
+    let _ = socket_a2.close(None).await;
+    server.stop().await;
+}
