@@ -148,51 +148,6 @@ path = "tests/chat_protocol_production_cfg.rs"
 required-features = ["chat-protocol-production-proof"]
 
 [[test]]
-name = "chat_protocol_auth"
-path = "tests/chat_protocol_auth.rs"
-required-features = ["test-support"]
-
-[[test]]
-name = "chat_protocol_cursor"
-path = "tests/chat_protocol_cursor.rs"
-required-features = ["test-support"]
-
-[[test]]
-name = "chat_protocol_delivery"
-path = "tests/chat_protocol_delivery.rs"
-required-features = ["test-support"]
-
-[[test]]
-name = "chat_protocol_device_directory"
-path = "tests/chat_protocol_device_directory.rs"
-required-features = ["test-support"]
-
-[[test]]
-name = "chat_protocol_direct_request_permissions"
-path = "tests/chat_protocol_direct_request_permissions.rs"
-required-features = ["test-support"]
-
-[[test]]
-name = "chat_protocol_recovery_terminal_triple"
-path = "tests/chat_protocol_recovery_terminal_triple.rs"
-required-features = ["test-support"]
-
-[[test]]
-name = "chat_protocol_signing_domain_vectors"
-path = "tests/chat_protocol_signing_domain_vectors.rs"
-required-features = ["test-support"]
-
-[[test]]
-name = "chat_protocol_transcript_products"
-path = "tests/chat_protocol_transcript_products.rs"
-required-features = ["test-support"]
-
-[[test]]
-name = "chat_protocol_welcome"
-path = "tests/chat_protocol_welcome.rs"
-required-features = ["test-support"]
-
-[[test]]
 name = "chat_protocol_create_conversation_regression"
 path = "tests/chat_protocol_create_conversation_regression.rs"
 required-features = ["test-support"]

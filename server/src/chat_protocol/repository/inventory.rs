@@ -11,7 +11,7 @@ use thiserror::Error;
 use uuid::{Uuid, Variant, Version};
 
 use super::super::cursor::{CursorCodecError, InventoryPageDomain, SealerError, SecureRandomError};
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 use super::super::cursor::{EventCursor, InventorySessionBinding, InventorySessionToken};
 #[cfg(test)]
 use super::super::{
@@ -265,54 +265,64 @@ pub(crate) struct LockedInventorySessionGuard {
     durable_row_digest: [u8; 32],
 }
 
-#[cfg(feature = "test-support")]
-/// Opaque cursor material reconstructed from one locked durable row.
-///
-/// Its constructor is private to this repository module. The cursor codec can
-/// consume it, but routes cannot assemble it from request fields.
-#[derive(Debug)]
-pub struct LockedInventoryCursorEvidence {
-    session_binding: InventorySessionBinding,
-    inventory_session: InventorySessionToken,
-    snapshot_event_cursor: EventCursor,
-    domain: InventoryPageDomain,
-    canonical_filter: Vec<u8>,
-    now: u64,
-    retained_floor: u64,
-    maximum_event_position: u64,
-}
+#[cfg(any(test, feature = "test-support"))]
+#[expect(
+    dead_code,
+    reason = "consumed by legacy CursorCodec in chat_protocol_cursor via #[path] mount"
+)]
+mod locked_inventory_cursor_evidence {
+    use super::*;
 
-#[cfg(feature = "test-support")]
-impl LockedInventoryCursorEvidence {
-    /// Purpose-staged: consumed by the D-1 `CursorCodec` surface in cursor.rs
-    /// (`verify_located_inventory_page_cursor`), which the D-2 rewiring left
-    /// without production callers; the F-lane retires the codec surface and
-    /// this helper together.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn into_cursor_parts(
-        self,
-    ) -> (
-        InventorySessionBinding,
-        InventorySessionToken,
-        EventCursor,
-        InventoryPageDomain,
-        Vec<u8>,
-        u64,
-        u64,
-        u64,
-    ) {
-        (
-            self.session_binding,
-            self.inventory_session,
-            self.snapshot_event_cursor,
-            self.domain,
-            self.canonical_filter,
-            self.now,
-            self.retained_floor,
-            self.maximum_event_position,
-        )
+    /// Opaque cursor material reconstructed from one locked durable row.
+    ///
+    /// Its constructor is private to this repository module. The cursor codec can
+    /// consume it, but routes cannot assemble it from request fields.
+    #[derive(Debug)]
+    pub struct LockedInventoryCursorEvidence {
+        session_binding: InventorySessionBinding,
+        inventory_session: InventorySessionToken,
+        snapshot_event_cursor: EventCursor,
+        domain: InventoryPageDomain,
+        canonical_filter: Vec<u8>,
+        now: u64,
+        retained_floor: u64,
+        maximum_event_position: u64,
+    }
+
+    impl LockedInventoryCursorEvidence {
+        /// Purpose-staged: consumed by the D-1 `CursorCodec` surface in cursor.rs
+        /// (`verify_located_inventory_page_cursor`), which the D-2 rewiring left
+        /// without production callers; the F-lane retires the codec surface and
+        /// this helper together.
+        #[allow(clippy::type_complexity)]
+        pub(crate) fn into_cursor_parts(
+            self,
+        ) -> (
+            InventorySessionBinding,
+            InventorySessionToken,
+            EventCursor,
+            InventoryPageDomain,
+            Vec<u8>,
+            u64,
+            u64,
+            u64,
+        ) {
+            (
+                self.session_binding,
+                self.inventory_session,
+                self.snapshot_event_cursor,
+                self.domain,
+                self.canonical_filter,
+                self.now,
+                self.retained_floor,
+                self.maximum_event_position,
+            )
+        }
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+pub use locked_inventory_cursor_evidence::LockedInventoryCursorEvidence;
 
 #[cfg(test)]
 #[derive(Debug)]
