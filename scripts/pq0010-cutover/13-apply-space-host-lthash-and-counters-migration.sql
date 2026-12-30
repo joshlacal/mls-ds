@@ -9,21 +9,21 @@
 -- Why this exists: production mls-ds runs with SKIP_MIGRATIONS=1 and netcup
 -- has no sqlx-cli, so nothing applies migrations there automatically, and
 -- catbird-deploy's migration_gate refuses an image whose newest migration is
--- ahead of the database. After step 11b the database is at 170 migrations
--- (20261225000001); an image with persisted SpaceHost counters and LtHash
--- state needs 171 (20261230000001).
+-- ahead of the database. After step 12 (#195) the database is at 171 migrations
+-- (20261229000001); an image with persisted SpaceHost counters and LtHash
+-- state needs 172 (20261230000001).
 --
--- ORDER: run this only AFTER 11b-apply-account-deletion-records-migration.sql
--- has committed and BEFORE `catbird-deploy mls-ds` of an image that contains
--- this migration. It is deliberately not part of the runner, for the same
--- reason as steps 05..11b: 04-assert-pq0010-post-cutover.sql pins exactly 159
--- migrations. An older image keeps working after this step, because it never
--- reads the new columns.
+-- ORDER: run this only AFTER 12-apply-space-write-grant-locks-migration.sql
+-- (PR #195, migration 20261229000001) has committed and BEFORE
+-- `catbird-deploy mls-ds` of an image that contains this migration. It is
+-- deliberately not part of the runner, for the same reason as steps 05..12:
+-- 04-assert-pq0010-post-cutover.sql pins exactly 159 migrations. An older
+-- image keeps working after this step, because it never reads the new columns.
 --
 -- The migration adds additive columns to chat.conversation_spaces and
 -- chat.conversation_space_writers, backfills record_count and total_bytes from
 -- chat.conversation_space_records, and creates a GIN index on archived_seqs.
--- It runs in one transaction, so the database ends at either 170 or 171
+-- It runs in one transaction, so the database ends at either 171 or 172
 -- migrations, never in between.
 --
 -- SAFETY DEFAULT: Defaults to pq0010_commit=0 (READ ONLY preflight
@@ -55,7 +55,7 @@ SELECT set_config('pq0010.expected_db', :'expected_db', true);
 DO $space_host_lthash_mig_pre$
 DECLARE
   v_expected_db TEXT := current_setting('pq0010.expected_db');
-  v_prev_sha384 CONSTANT TEXT := '218375d326eac1fb2b356a53af80b6037cce607bbfec67e2250b7ae92b05010ca758ad7fe344415905bf867c80e7704e';
+  v_prev_sha384 CONSTANT TEXT := '75562e1cad8d31b0d409bf2e4a35c1ef53d082739907f4bf57b98756ad194d195c231a46e55c33487d103a4c2d4b04ad';
   v_lthash_mig_sha384 CONSTANT TEXT := 'c50c54b3dfda5df340eb86ff0624bc6997404d1288e1fd58774ff5f363b823f52850a8c7a48b7ef53fc7aecd6e658f44';
   v_dirty_count BIGINT;
   v_mig_count BIGINT;
@@ -80,14 +80,14 @@ BEGIN
   ASSERT v_dirty_count = 0,
     format('public._sqlx_migrations contains %s dirty/failed row(s)', v_dirty_count);
 
-  -- Step 11b must already be committed with the verified checksum.
+  -- Step 12 (PR #195) must already be committed with the verified checksum.
   SELECT checksum INTO v_checksum
     FROM public._sqlx_migrations
-   WHERE version = 20261225000001;
+   WHERE version = 20261229000001;
   ASSERT v_checksum IS NOT NULL,
-    'Migration 20261225000001 is not recorded; run 11b-apply-account-deletion-records-migration.sql before this step';
+    'Migration 20261229000001 is not recorded; run 12-apply-space-write-grant-locks-migration.sql before this step';
   ASSERT v_checksum = decode(v_prev_sha384, 'hex'),
-    'Recorded checksum for 20261225000001 does not match expected sqlx SHA-384';
+    'Recorded checksum for 20261229000001 does not match expected sqlx SHA-384';
 
   SELECT count(*), max(version)
     INTO v_mig_count, v_max_version
@@ -110,19 +110,19 @@ BEGIN
     )
     OR to_regclass('chat.conversation_space_records_archived_seqs_gin_idx') IS NOT NULL;
 
-  IF v_mig_count = 171 AND v_max_version = 20261230000001 THEN
+  IF v_mig_count = 172 AND v_max_version = 20261230000001 THEN
     SELECT checksum INTO STRICT v_checksum
       FROM public._sqlx_migrations
      WHERE version = 20261230000001;
     ASSERT v_checksum = decode(v_lthash_mig_sha384, 'hex'),
       format('Existing migration 20261230000001 checksum mismatch: got %s, expected %s',
              encode(v_checksum, 'hex'), v_lthash_mig_sha384);
-  ELSIF v_mig_count = 170 AND v_max_version = 20261225000001 THEN
+  ELSIF v_mig_count = 171 AND v_max_version = 20261229000001 THEN
     ASSERT NOT v_has_lthash_objects,
       'SpaceHost LtHash/counter columns or GIN index are already present although migration 20261230000001 is not recorded';
   ELSE
     RAISE EXCEPTION
-      'Unexpected _sqlx_migrations state before the SpaceHost LtHash/counters migration: count=%, max_version=% (expected 170/20261225000001 or 171/20261230000001)',
+      'Unexpected _sqlx_migrations state before the SpaceHost LtHash/counters migration: count=%, max_version=% (expected 171/20261229000001 or 172/20261230000001)',
       v_mig_count, v_max_version;
   END IF;
 END
@@ -168,8 +168,8 @@ BEGIN
     INTO v_mig_count, v_max_version
     FROM public._sqlx_migrations
    WHERE success = TRUE;
-  ASSERT v_mig_count = 171 AND v_max_version = 20261230000001,
-    format('Expected 171 successful migrations at max 20261230000001, found count=%s max=%s',
+  ASSERT v_mig_count = 172 AND v_max_version = 20261230000001,
+    format('Expected 172 successful migrations at max 20261230000001, found count=%s max=%s',
            v_mig_count, v_max_version);
 
   SELECT checksum INTO STRICT v_checksum

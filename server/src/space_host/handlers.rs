@@ -290,13 +290,79 @@ fn space_storage_error(error: sqlx::Error) -> Response {
     )
 }
 
+#[derive(Debug, FromRow)]
+struct LockedActiveSpace {
+    conversation_id: Uuid,
+    generation: i64,
+    latest_space_rev: Option<String>,
+    deleted_at: Option<DateTime<Utc>>,
+    record_count: i64,
+    total_bytes: i64,
+    inventory_lthash_state: Option<Vec<u8>>,
+    conv_lifecycle: String,
+    gen_lifecycle: String,
+}
+
+/// Acquires row locks in the canonical SpaceHost lock hierarchy:
+/// `chat.conversations` (`FOR SHARE`), `chat.generations` (`FOR SHARE`),
+/// and `chat.conversation_spaces` (`FOR UPDATE`), verifying the Space is
+/// not deleted and both conversation and generation lifecycles remain active.
 #[allow(clippy::result_large_err)]
-async fn has_space_write_access(
-    pool: &DbPool,
+async fn lock_active_space_for_write(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    space_uri: &str,
+) -> Result<LockedActiveSpace, Response> {
+    let row: Option<LockedActiveSpace> = sqlx::query_as(
+        "SELECT s.conversation_id, \
+                s.generation, \
+                s.latest_space_rev, \
+                s.deleted_at, \
+                s.record_count, \
+                s.total_bytes, \
+                s.inventory_lthash_state, \
+                c.lifecycle AS conv_lifecycle, \
+                g.lifecycle AS gen_lifecycle \
+           FROM chat.conversations c \
+           JOIN chat.generations g USING (conversation_id) \
+           JOIN chat.conversation_spaces s USING (conversation_id, generation) \
+          WHERE s.space_uri = $1 \
+            FOR SHARE OF c, g \
+            FOR UPDATE OF s",
+    )
+    .bind(space_uri)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(space_storage_error)?;
+
+    let Some(row) = row else {
+        return Err(xrpc_err(
+            StatusCode::NOT_FOUND,
+            "SpaceNotFound",
+            format!("space not found: {space_uri}"),
+        ));
+    };
+
+    if row.deleted_at.is_some() || row.conv_lifecycle != "active" || row.gen_lifecycle != "active" {
+        return Err(xrpc_err(
+            StatusCode::GONE,
+            "SpaceDeleted",
+            format!("space has been closed/deleted: {space_uri}"),
+        ));
+    }
+
+    Ok(row)
+}
+
+#[allow(clippy::result_large_err)]
+async fn has_space_write_access<'e, E>(
+    executor: E,
     conversation_id: Uuid,
     space_uri: &str,
     user_did: &str,
-) -> Result<bool, Response> {
+) -> Result<bool, Response>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     let allowed: bool = sqlx::query_scalar(
         "SELECT EXISTS( \
              SELECT 1 FROM chat.participants p \
@@ -314,10 +380,37 @@ async fn has_space_write_access(
     .bind(conversation_id)
     .bind(user_did)
     .bind(space_uri)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await
     .map_err(space_storage_error)?;
     Ok(allowed)
+}
+
+/// Acquires the conversation's shared advisory grant lock and re-verifies write
+/// access inside the active transaction so concurrent participant or managed-member
+/// write revocations serialize cleanly with SpaceHost writes.
+#[allow(clippy::result_large_err)]
+async fn lock_space_write_grant_and_verify(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    conversation_id: Uuid,
+    space_uri: &str,
+    user_did: &str,
+) -> Result<(), Response> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(chat.space_grant_lock_key($1))")
+        .bind(conversation_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(space_storage_error)?;
+
+    if !has_space_write_access(&mut **tx, conversation_id, space_uri, user_did).await? {
+        return Err(xrpc_err(
+            StatusCode::FORBIDDEN,
+            "NotAuthorized",
+            "writer does not have write access to this Space",
+        ));
+    }
+
+    Ok(())
 }
 
 #[allow(clippy::result_large_err)]
@@ -1605,13 +1698,6 @@ fn writer_row_to_json(row: &WriterRow) -> Result<Value, StatusCode> {
 }
 
 type SpaceRevStateRow = (Option<String>, Option<DateTime<Utc>>, Option<Vec<u8>>);
-type SpaceCounterStatusRow = (
-    Option<String>,
-    Option<DateTime<Utc>>,
-    i64,
-    i64,
-    Option<Vec<u8>>,
-);
 type WriterInventoryRow = (
     Option<String>,
     String,
@@ -2029,35 +2115,20 @@ async fn notify_repo_update(
         Err(e) => return space_storage_error(e),
     };
 
-    // Acquire parent Space lock before child writer lock (same order as `put_record`)
-    // so concurrent writers and first-time writer inserts serialize cleanly without deadlocks.
-    let space_row: Option<SpaceRevStateRow> = match sqlx::query_as(
-        "SELECT latest_space_rev, deleted_at, inventory_lthash_state \
-               FROM chat.conversation_spaces \
-              WHERE space_uri = $1 \
-              FOR UPDATE",
-    )
-    .bind(space_uri)
-    .fetch_optional(&mut *tx)
-    .await
-    {
+    // Acquire parent conversation/generation/Space locks and shared grant lock
+    // in canonical order before locking writer rows or mutating state.
+    let locked = match lock_active_space_for_write(&mut tx, space_uri).await {
         Ok(v) => v,
-        Err(e) => return space_storage_error(e),
+        Err(resp) => return resp,
     };
-    let Some((prev_space_rev, deleted_at, current_inventory_state)) = space_row else {
-        return xrpc_err(
-            StatusCode::NOT_FOUND,
-            "SpaceNotFound",
-            format!("space not found: {space_uri}"),
-        );
-    };
-    if deleted_at.is_some() {
-        return xrpc_err(
-            StatusCode::GONE,
-            "SpaceDeleted",
-            format!("space has been closed/deleted: {space_uri}"),
-        );
+    if let Err(resp) =
+        lock_space_write_grant_and_verify(&mut tx, locked.conversation_id, space_uri, &caller_did)
+            .await
+    {
+        return resp;
     }
+    let prev_space_rev = locked.latest_space_rev;
+    let current_inventory_state = locked.inventory_lthash_state;
 
     let existing_writer: Option<WriterInventoryRow> = match sqlx::query_as(
         "SELECT repo_rev, space_rev, data_cid, removed_at \
@@ -2228,46 +2299,24 @@ async fn remove_writer(
         );
     }
 
-    let now = crate::sim_hooks::current_utc();
-    let now_sec = now.timestamp().max(0) as u64;
-
     let mut tx = match runtime.pool().begin().await {
         Ok(tx) => tx,
         Err(e) => return space_storage_error(e),
     };
 
-    // Acquire parent Space lock before child writer lock to match `put_record` and
-    // `notify_repo_update` and prevent deadlocks.
-    let space_row: Option<SpaceCounterStatusRow> = match sqlx::query_as(
-        "SELECT latest_space_rev, deleted_at, record_count, total_bytes, inventory_lthash_state \
-           FROM chat.conversation_spaces \
-          WHERE space_uri = $1 \
-          FOR UPDATE",
-    )
-    .bind(space_uri)
-    .fetch_optional(&mut *tx)
-    .await
-    {
+    // Acquire parent conversation/generation/Space locks in canonical order before
+    // computing `new_space_rev` or locking writer/record rows.
+    let locked = match lock_active_space_for_write(&mut tx, space_uri).await {
         Ok(v) => v,
-        Err(e) => return space_storage_error(e),
+        Err(resp) => return resp,
     };
-    let Some((prev_space_rev, deleted_at, space_records, space_bytes, mut inventory_state_bytes)) =
-        space_row
-    else {
-        return xrpc_err(
-            StatusCode::NOT_FOUND,
-            "SpaceNotFound",
-            format!("space not found: {space_uri}"),
-        );
-    };
-    if deleted_at.is_some() {
-        return xrpc_err(
-            StatusCode::GONE,
-            "SpaceDeleted",
-            format!("space has been closed/deleted: {space_uri}"),
-        );
-    }
 
+    let now = crate::sim_hooks::current_utc();
+    let now_sec = now.timestamp().max(0) as u64;
+    let prev_space_rev = locked.latest_space_rev;
+    let space_records = locked.record_count;
+    let space_bytes = locked.total_bytes;
+    let mut inventory_state_bytes = locked.inventory_lthash_state;
     let new_space_rev = runtime.next_monotonic_tid(now_sec, prev_space_rev.as_deref());
 
     let existing_writer: Option<WriterInventoryRow> = match sqlx::query_as(
@@ -2284,7 +2333,6 @@ async fn remove_writer(
         Ok(v) => v,
         Err(e) => return space_storage_error(e),
     };
-
     let updated = match sqlx::query(
         "UPDATE chat.conversation_space_writers \
             SET repo_rev = NULL, \
@@ -2334,8 +2382,8 @@ async fn remove_writer(
         if let Err(e) = recompute_space_archived_through_seq(
             &mut tx,
             space_uri,
-            status.conversation_id,
-            status.generation,
+            locked.conversation_id,
+            locked.generation,
         )
         .await
         {
@@ -2415,8 +2463,8 @@ async fn remove_writer(
 
     let _ = super::revocation_fanout::revoke_member_space_credentials_and_fan_out(
         &runtime,
-        status.conversation_id,
-        status.generation,
+        locked.conversation_id,
+        locked.generation,
         &writer_did,
     )
     .await;
@@ -3188,37 +3236,22 @@ async fn put_record(
         Err(e) => return space_storage_error(e),
     };
 
-    // Acquire parent Space lock before child writer lock (same order as `notify_repo_update`)
-    // to prevent deadlocks between concurrent `put_record` and `notify_repo_update` transactions.
-    let space_row: Option<SpaceCounterStatusRow> = match sqlx::query_as(
-        "SELECT latest_space_rev, deleted_at, record_count, total_bytes, inventory_lthash_state \
-           FROM chat.conversation_spaces \
-          WHERE space_uri = $1 \
-          FOR UPDATE",
-    )
-    .bind(space_uri)
-    .fetch_optional(&mut *tx)
-    .await
-    {
+    // Acquire parent conversation/generation/Space locks and shared grant lock
+    // in canonical order before locking writer/record rows or mutating state.
+    let locked = match lock_active_space_for_write(&mut tx, space_uri).await {
         Ok(v) => v,
-        Err(e) => return space_storage_error(e),
+        Err(resp) => return resp,
     };
-    let Some((prev_space_rev, deleted_at, space_records, space_bytes, current_inventory_state)) =
-        space_row
-    else {
-        return xrpc_err(
-            StatusCode::NOT_FOUND,
-            "SpaceNotFound",
-            format!("space not found: {space_uri}"),
-        );
-    };
-    if deleted_at.is_some() {
-        return xrpc_err(
-            StatusCode::GONE,
-            "SpaceDeleted",
-            format!("space has been closed/deleted: {space_uri}"),
-        );
+    if let Err(resp) =
+        lock_space_write_grant_and_verify(&mut tx, locked.conversation_id, space_uri, &caller_did)
+            .await
+    {
+        return resp;
     }
+    let prev_space_rev = locked.latest_space_rev;
+    let space_records = locked.record_count;
+    let space_bytes = locked.total_bytes;
+    let current_inventory_state = locked.inventory_lthash_state;
 
     #[derive(FromRow)]
     struct WriterLockRow {
@@ -3389,8 +3422,8 @@ async fn put_record(
     if let Err(e) = recompute_space_archived_through_seq(
         &mut tx,
         space_uri,
-        status.conversation_id,
-        status.generation,
+        locked.conversation_id,
+        locked.generation,
     )
     .await
     {

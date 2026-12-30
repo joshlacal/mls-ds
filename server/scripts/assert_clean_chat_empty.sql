@@ -377,7 +377,7 @@ DECLARE
     ];
 
     -- BEGIN GENERATED CLEAN-SLATE SEAL
-    -- 87 migrations after 20260828000005 (171 total, max 20261230000001); chat tables: 107; chat views: 2.
+    -- 88 migrations after 20260828000005 (172 total, max 20261230000001); chat tables: 107; chat views: 2.
     v_clean_slate_versions BIGINT[] := ARRAY[
         20260905000001::BIGINT,
         20260907000001::BIGINT,
@@ -465,6 +465,7 @@ DECLARE
         20261215000002::BIGINT,
         20261224000001::BIGINT,
         20261225000001::BIGINT,
+        20261229000001::BIGINT,
         20261230000001::BIGINT
     ];
     v_clean_slate_descriptions TEXT[] := ARRAY[
@@ -554,6 +555,7 @@ DECLARE
         'reset request sequencer migration',
         'restore historical bootstrap invitation quota',
         'chat account deletion records',
+        'space write grant locks',
         'space host lthash and counters'
     ];
     v_clean_slate_checksums TEXT[] := ARRAY[
@@ -643,6 +645,7 @@ DECLARE
         'cdd829f6c5b7e6c60a25cab72a1c253b5360361bc67dc42f55094524ffc6db957b0c115296b4254621659382e0e00302',
         'a512e32e58d75c467cbbcf1d2e87db18fc3ffe7e341d38ee4fe7ab16f14f9c24a20e04056fcf98b131a3b8bc7dcab9c2',
         '218375d326eac1fb2b356a53af80b6037cce607bbfec67e2250b7ae92b05010ca758ad7fe344415905bf867c80e7704e',
+        '75562e1cad8d31b0d409bf2e4a35c1ef53d082739907f4bf57b98756ad194d195c231a46e55c33487d103a4c2d4b04ad',
         'c50c54b3dfda5df340eb86ff0624bc6997404d1288e1fd58774ff5f363b823f52850a8c7a48b7ef53fc7aecd6e658f44'
     ];
     v_clean_slate_tables TEXT[] := ARRAY[

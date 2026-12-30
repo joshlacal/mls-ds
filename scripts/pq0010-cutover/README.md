@@ -172,9 +172,20 @@ sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -v pq0010_commi
   -f ./scripts/pq0010-cutover/11b-apply-account-deletion-records-migration.sql
 ```
 
-### 12. Step 13: SpaceHost incremental counters, LtHash state, and archive index
+### 12. Step 12: Space write-grant advisory lock triggers (`can_write`)
 
-`13-apply-space-host-lthash-and-counters-migration.sql` follows the same rules as steps 06..11b. Run it only when an image with persisted SpaceHost quota counters and incremental `LtHash` state is about to be deployed, after step 11b has committed. It applies `20261230000001_space_host_lthash_and_counters.sql` in one transaction and records its sqlx SHA-384 checksum, taking the database from 170 to 171 migrations. It accepts only those two states. The image that is already running keeps working, because it never reads the new columns. Preflight first, then commit:
+`12-apply-space-write-grant-locks-migration.sql` follows the same rules as steps 06..11b. Run it only when an image that serializes SpaceHost writes with write-grant advisory locks is about to be deployed, after step 11b has committed. It applies `20261229000001_space_write_grant_locks.sql` in one transaction and records its sqlx SHA-384 checksum, taking the database from 170 to 171 migrations. It accepts only those two states. Preflight first, then commit:
+
+```bash
+sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -d catbird_mls \
+  -f ./scripts/pq0010-cutover/12-apply-space-write-grant-locks-migration.sql
+sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -v pq0010_commit=1 -d catbird_mls \
+  -f ./scripts/pq0010-cutover/12-apply-space-write-grant-locks-migration.sql
+```
+
+### 13. Step 13: SpaceHost incremental counters, LtHash state, and archive index
+
+`13-apply-space-host-lthash-and-counters-migration.sql` follows the same rules as steps 06..12 and explicitly depends on step 12 (`20261229000001_space_write_grant_locks.sql`, PR #195). Run it only when an image with persisted SpaceHost quota counters and incremental `LtHash` state is about to be deployed, after step 12 has committed. It applies `20261230000001_space_host_lthash_and_counters.sql` in one transaction and records its sqlx SHA-384 checksum, taking the database from 171 to 172 migrations. It accepts only those two states (`171/20261229000001` or `172/20261230000001`). The image that is already running keeps working, because it never reads the new columns. Preflight first, then commit:
 
 ```bash
 sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -d catbird_mls \
