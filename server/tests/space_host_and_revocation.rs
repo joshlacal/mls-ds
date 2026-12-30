@@ -2809,78 +2809,133 @@ async fn space_host_storage_errors_are_sanitized() {
 }
 
 #[tokio::test]
-async fn incremental_lthash_counters_watermark_and_sql_snapshot_pagination() {
+async fn space_host_write_handlers_return_immediately_when_webhook_server_stalls() {
     let _env = SPACE_HOST_ENV.lock().await;
-    let authority = "did:web:ds-incremental.example.com";
-    std::env::set_var("SERVICE_DID", authority);
-    std::env::set_var("SELF_ENDPOINT", "https://ds-incremental.example.com");
+    let authority_did = "did:web:stall-authority.routing.example.com";
+    std::env::set_var("SERVICE_DID", authority_did);
+    std::env::set_var(
+        "SELF_ENDPOINT",
+        "https://stall-authority.routing.example.com",
+    );
 
     let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
     let pool = db.connect(4).await;
     common::http_acceptance::ensure_fence(&pool).await;
-    let fixture = seed_clean_slate_application_fixture(&pool, false, authority, None)
+    let fixture = seed_clean_slate_application_fixture(&pool, false, authority_did, None)
         .await
-        .unwrap();
-    let space: String = sqlx::query_scalar(
+        .expect("seed group conversation");
+    let space_uri: String = sqlx::query_scalar(
         "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
     )
     .bind(fixture.conversation_id)
     .fetch_one(&pool)
     .await
-    .unwrap();
+    .expect("conversation_spaces row");
 
-    // Verify GIN index on chat.conversation_space_records (archived_seqs).
-    let gin_index_am: Option<String> = sqlx::query_scalar(
-        "SELECT am.amname \
-           FROM pg_index i \
-           JOIN pg_class idx ON idx.oid = i.indexrelid \
-           JOIN pg_namespace ns ON ns.oid = idx.relnamespace \
-           JOIN pg_am am ON am.oid = idx.relam \
-          WHERE ns.nspname = 'chat' \
-            AND idx.relname = 'conversation_space_records_archived_seqs_gin_idx'",
-    )
-    .fetch_optional(&pool)
-    .await
-    .unwrap();
-    assert_eq!(gin_index_am.as_deref(), Some("gin"));
+    // Mock server that answers confirmRegistration immediately, but stalls all
+    // notifySpaceUpdate and notifyCredentialsRevoked calls for 15 seconds.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_addr = listener.local_addr().unwrap();
+    let stall_url = format!("http://{stall_addr}");
+    let stall_router = Router::new()
+        .route(
+            "/xrpc/com.atproto.space.confirmRegistration",
+            post(|Json(body): Json<Value>| async move {
+                Json(json!({ "challenge": body["challenge"] }))
+            }),
+        )
+        .route(
+            "/xrpc/com.atproto.space.notifySpaceUpdate",
+            post(|| async {
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                StatusCode::OK
+            }),
+        )
+        .route(
+            "/xrpc/com.atproto.space.notifyCredentialsRevoked",
+            post(|| async {
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                StatusCode::OK
+            }),
+        );
+    let stall_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, stall_router).await;
+    });
 
-    let (endpoint, _notices) = start_mock_pds_and_syncer().await;
-    let authority_key = P256SigningKey::random(&mut OsRng);
-    let sender_key = P256SigningKey::random(&mut OsRng);
-    let peer_key = P256SigningKey::random(&mut OsRng);
-    let third_did = "did:web:writer003.incremental.example.com";
-    let third_key = P256SigningKey::random(&mut OsRng);
-    let pop_key = P256SigningKey::random(&mut OsRng);
+    let authority_key = P256SigningKey::from_bytes((&[0x71u8; 32]).into()).unwrap();
+    let sender_key = P256SigningKey::from_bytes((&[0x72u8; 32]).into()).unwrap();
+    let outsider_did = "did:web:stall-outsider.routing.example.com";
+    let outsider_key = P256SigningKey::from_bytes((&[0x73u8; 32]).into()).unwrap();
 
-    let host = Arc::new(SpaceHostRuntime::new(
+    let host_runtime = Arc::new(SpaceHostRuntime::new(
         pool.clone(),
-        SpaceHostConfig::for_test(authority.to_owned(), authority_key.clone()),
+        SpaceHostConfig::for_test(authority_did.to_string(), authority_key.clone()),
     ));
-    host.register_test_did_endpoint(&fixture.sender_did, sender_key.verifying_key(), &endpoint);
-    host.register_test_did_endpoint(&fixture.recipient_did, peer_key.verifying_key(), &endpoint);
-    host.register_test_did_endpoint(third_did, third_key.verifying_key(), &endpoint);
-    let app = space_host_router(host.clone());
+    host_runtime.register_test_did_endpoint(
+        &fixture.sender_did,
+        sender_key.verifying_key(),
+        &stall_url,
+    );
+    host_runtime.register_test_did_endpoint(outsider_did, outsider_key.verifying_key(), &stall_url);
+    let app = space_host_router(Arc::clone(&host_runtime));
+    let aud = format!("{authority_did}#atproto_mls");
 
-    // Grant managed write access to third_did via putMembers.
-    let aud = format!("{authority}#atproto_mls");
-    let put_members_jwt = mint_service_jwt_es256(
-        authority,
+    // Register a confirmed subscriber pointing at the stalled server.
+    let now_sec = Utc::now().timestamp().max(0) as u64;
+    let sender_pop = P256SigningKey::from_bytes((&[0x74u8; 32]).into()).unwrap();
+    let sender_kid = did_key(&P256PublicKey::from(sender_pop.verifying_key()));
+    let sender_del = mint_delegation(
+        &fixture.sender_did,
+        &sender_key,
+        &space_uri,
+        &sender_kid,
+        "stall-del-sender",
+        now_sec,
+    );
+    let auth_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.authorizeSpaceSync")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space_uri,
+                        "delegationToken": sender_del,
+                        "credentialKey": sender_kid,
+                        "notify": {
+                            "endpoint": stall_url,
+                            "token": "stall-syncer-token",
+                        },
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auth_resp.status(), StatusCode::OK);
+
+    // Grant outsider read+write via putMembers, mint a credential so withdrawals have active JTIs.
+    let put_grant_jwt = mint_service_jwt_es256(
+        authority_did,
         &authority_key,
         &aud,
         "com.atproto.memberspace.putMembers",
     );
-    let pm_resp = app
+    let grant_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/xrpc/com.atproto.memberspace.putMembers")
+                .header("authorization", format!("Bearer {put_grant_jwt}"))
                 .header("content-type", "application/json")
-                .header("authorization", format!("Bearer {put_members_jwt}"))
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "space": space,
-                        "members": [{ "did": third_did, "read": true, "write": true }],
+                        "space": space_uri,
+                        "members": [{ "did": outsider_did, "read": true, "write": true }],
                     }))
                     .unwrap(),
                 ))
@@ -2888,365 +2943,202 @@ async fn incremental_lthash_counters_watermark_and_sql_snapshot_pagination() {
         )
         .await
         .unwrap();
-    assert_eq!(pm_resp.status(), StatusCode::OK);
+    assert_eq!(grant_resp.status(), StatusCode::OK);
 
-    let put_rec = |writer_did: &str, writer_key: &P256SigningKey, rkey: &str, payload: &str| {
-        let app = app.clone();
-        let space = space.clone();
-        let writer_did = writer_did.to_owned();
-        let rkey = rkey.to_owned();
-        let payload = payload.to_owned();
-        let jwt =
-            mint_service_jwt_es256(&writer_did, writer_key, &aud, "com.atproto.space.putRecord");
-        async move {
-            let req = Request::builder()
+    let outsider_pop = P256SigningKey::from_bytes((&[0x75u8; 32]).into()).unwrap();
+    let outsider_kid = did_key(&P256PublicKey::from(outsider_pop.verifying_key()));
+    let outsider_del = mint_delegation(
+        outsider_did,
+        &outsider_key,
+        &space_uri,
+        &outsider_kid,
+        "stall-del-outsider",
+        now_sec,
+    );
+    let out_auth_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
                 .method("POST")
-                .uri("/xrpc/com.atproto.space.putRecord")
+                .uri("/xrpc/com.atproto.space.authorizeSpaceSync")
                 .header("content-type", "application/json")
-                .header("authorization", format!("Bearer {jwt}"))
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "space": space,
-                        "repo": writer_did,
-                        "collection": "blue.catbird.partridge.test",
-                        "rkey": rkey,
-                        "record": {
-                            "$type": "blue.catbird.partridge.test",
-                            "payload": payload,
-                        },
+                        "space": space_uri,
+                        "delegationToken": outsider_del,
+                        "credentialKey": outsider_kid,
                     }))
                     .unwrap(),
                 ))
-                .unwrap();
-            app.oneshot(req).await.unwrap()
-        }
-    };
-
-    // Helper: assert stored counters, writer LtHash, and Space inventory_lthash_state
-    // exactly match full recomputation from PostgreSQL rows.
-    let assert_all_invariants = |pool: &sqlx::PgPool, space: &str| {
-        let pool = pool.clone();
-        let space = space.to_owned();
-        async move {
-            let (stored_space_recs, stored_space_bytes, stored_inv_state): (
-                i64,
-                i64,
-                Option<Vec<u8>>,
-            ) = sqlx::query_as(
-                "SELECT record_count, total_bytes, inventory_lthash_state \
-                   FROM chat.conversation_spaces \
-                  WHERE space_uri = $1",
-            )
-            .bind(&space)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-
-            let (actual_space_recs, actual_space_bytes): (i64, i64) = sqlx::query_as(
-                "SELECT COUNT(*)::BIGINT, COALESCE(SUM(octet_length(record_cbor)), 0)::BIGINT \
-                   FROM chat.conversation_space_records \
-                  WHERE space_uri = $1",
-            )
-            .bind(&space)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            assert_eq!(stored_space_recs, actual_space_recs);
-            assert_eq!(stored_space_bytes, actual_space_bytes);
-
-            let writers: Vec<(
-                String,
-                Option<String>,
-                String,
-                Option<Vec<u8>>,
-                Option<DateTime<Utc>>,
-                i64,
-                i64,
-                Option<Vec<u8>>,
-            )> = sqlx::query_as(
-                "SELECT writer_did, repo_rev, space_rev, data_cid, removed_at, \
-                        record_count, total_bytes, lt_hash_state \
-                   FROM chat.conversation_space_writers \
-                  WHERE space_uri = $1 \
-                  ORDER BY writer_did ASC",
-            )
-            .bind(&space)
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-
-            let mut recomputed_inv = [0u8; 2048];
-            for (did, repo_rev, space_rev, data_cid, removed_at, w_recs, w_bytes, lt_state) in
-                &writers
-            {
-                let records: Vec<(String, String, String, i64)> = sqlx::query_as(
-                    "SELECT collection, rkey, cid, octet_length(record_cbor)::BIGINT \
-                       FROM chat.conversation_space_records \
-                      WHERE space_uri = $1 AND writer_did = $2 \
-                      ORDER BY collection ASC, rkey ASC",
-                )
-                .bind(&space)
-                .bind(did)
-                .fetch_all(&pool)
-                .await
-                .unwrap();
-
-                let actual_w_recs = records.len() as i64;
-                let actual_w_bytes: i64 = records.iter().map(|(_, _, _, b)| *b).sum();
-                assert_eq!(*w_recs, actual_w_recs);
-                assert_eq!(*w_bytes, actual_w_bytes);
-
-                if removed_at.is_none() {
-                    let mut lt = petrel_spaces::LtHash::new();
-                    for (col, rk, cid_s, _) in &records {
-                        let parsed: cid::Cid = cid_s.parse().unwrap();
-                        lt.add_entry(&format!("{col}/{rk}"), &parsed.to_string());
-                    }
-                    assert_eq!(data_cid.as_deref(), Some(lt.digest().as_slice()));
-                    assert_eq!(lt_state.as_deref(), Some(lt.state().as_slice()));
-
-                    let data_32: [u8; 32] = data_cid.as_deref().unwrap().try_into().unwrap();
-                    catbird_server::space_host::add_inventory_entry(
-                        &mut recomputed_inv,
-                        did,
-                        repo_rev.as_deref().unwrap(),
-                        space_rev,
-                        &data_32,
-                    )
-                    .unwrap();
-                } else {
-                    assert!(lt_state.is_none());
-                    assert_eq!(*w_recs, 0);
-                    assert_eq!(*w_bytes, 0);
-                }
-            }
-
-            let inv_state = stored_inv_state.expect("inventory_lthash_state should be populated");
-            assert_eq!(inv_state.as_slice(), recomputed_inv.as_slice());
-        }
-    };
-
-    // 1. Inserts across 3 writers.
-    assert_eq!(
-        put_rec(&fixture.sender_did, &sender_key, "3k2inc000001", "hello-1")
-            .await
-            .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        put_rec(
-            &fixture.sender_did,
-            &sender_key,
-            "3k2inc000002",
-            "hello-2222"
+                .unwrap(),
         )
         .await
-        .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        put_rec(
-            &fixture.recipient_did,
-            &peer_key,
-            "3k2inc000001",
-            "peer-payload"
-        )
-        .await
-        .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        put_rec(third_did, &third_key, "3k2inc000001", "third-payload")
-            .await
-            .status(),
-        StatusCode::OK
-    );
-    assert_all_invariants(&pool, &space).await;
+        .unwrap();
+    assert_eq!(out_auth_resp.status(), StatusCode::OK);
 
-    // 2. Overwrite (both growing and shrinking) updates counters, LtHash, and inventory_lthash_state.
-    assert_eq!(
-        put_rec(
-            &fixture.sender_did,
-            &sender_key,
-            "3k2inc000001",
-            &"x".repeat(256)
-        )
-        .await
-        .status(),
-        StatusCode::OK
-    );
-    assert_all_invariants(&pool, &space).await;
-    assert_eq!(
-        put_rec(&fixture.sender_did, &sender_key, "3k2inc000001", "tiny")
-            .await
-            .status(),
-        StatusCode::OK
-    );
-    assert_all_invariants(&pool, &space).await;
+    let max_write_latency = std::time::Duration::from_secs(2);
 
-    // 3. Simulate a pre-migration writer whose lt_hash_state is NULL -> automatic one-time rebuild.
-    sqlx::query(
-        "UPDATE chat.conversation_space_writers \
-            SET lt_hash_state = NULL \
-          WHERE space_uri = $1 AND writer_did = $2",
-    )
-    .bind(&space)
-    .bind(&fixture.sender_did)
-    .execute(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        put_rec(&fixture.sender_did, &sender_key, "3k2inc000003", "rebuilt")
-            .await
-            .status(),
-        StatusCode::OK
-    );
-    assert_all_invariants(&pool, &space).await;
-
-    // 4. Watermark recomputation when another record has trusted archived_seqs vs overwrite clearing it.
-    sqlx::query(
-        "UPDATE chat.conversation_space_records \
-            SET archived_seqs = ARRAY[1::BIGINT] \
-          WHERE space_uri = $1 AND writer_did = $2 AND rkey = '3k2inc000003'",
-    )
-    .bind(&space)
-    .bind(&fixture.sender_did)
-    .execute(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        put_rec(
-            &fixture.sender_did,
-            &sender_key,
-            "3k2inc000004",
-            "no-archive"
-        )
-        .await
-        .status(),
-        StatusCode::OK
-    );
-    let watermark_after_other_record_write: i64 = sqlx::query_scalar(
-        "SELECT archived_through_seq FROM chat.conversation_spaces WHERE space_uri = $1",
-    )
-    .bind(&space)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        watermark_after_other_record_write, 1,
-        "putRecord on another record must recompute space-wide archived_through_seq"
-    );
-
-    assert_eq!(
-        put_rec(
-            &fixture.sender_did,
-            &sender_key,
-            "3k2inc000003",
-            "overwrite-archived"
-        )
-        .await
-        .status(),
-        StatusCode::OK
-    );
-    let watermark_after_overwrite: i64 = sqlx::query_scalar(
-        "SELECT archived_through_seq FROM chat.conversation_spaces WHERE space_uri = $1",
-    )
-    .bind(&space)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        watermark_after_overwrite, 0,
-        "overwriting a record that had archived_seqs must recompute archived_through_seq"
-    );
-
-    // 5. Multi-page SQL snapshot pagination using persisted inventory_lthash_state + SnapshotChanged.
-    let auth_resp = reader_subscription(
-        app.clone(),
-        &space,
+    // 1. notifyRepoUpdate
+    let t0 = std::time::Instant::now();
+    let jwt = mint_service_jwt_es256(
         &fixture.sender_did,
         &sender_key,
-        &pop_key,
-        &endpoint,
-        "inc-snapshot-token",
-    )
-    .await;
-    assert_eq!(auth_resp.status(), StatusCode::OK);
-    let auth_body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(auth_resp.into_body(), 65_536)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let credential = auth_body["credential"].as_str().unwrap().to_owned();
-    let now_sec = Utc::now().timestamp() as u64;
+        &aud,
+        "com.atproto.space.notifyRepoUpdate",
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.notifyRepoUpdate")
+                .header("authorization", format!("Bearer {jwt}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space_uri,
+                        "repo": fixture.sender_did,
+                        "repoRev": "3k2staaaaaaaa",
+                        "data": { "$bytes": base64::engine::general_purpose::STANDARD.encode([0x11u8; 32]) },
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        t0.elapsed() < max_write_latency,
+        "notifyRepoUpdate blocked on stalled webhook: {:?}",
+        t0.elapsed()
+    );
 
-    let (page1_resp, _, _) = inventory_page(
-        &app,
-        &pop_key,
-        &credential,
-        authority,
+    // 2. putRecord
+    let t0 = std::time::Instant::now();
+    let jwt = mint_service_jwt_es256(
+        &fixture.sender_did,
+        &sender_key,
+        &aud,
+        "com.atproto.space.putRecord",
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.putRecord")
+                .header("authorization", format!("Bearer {jwt}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space_uri,
+                        "repo": fixture.sender_did,
+                        "collection": "blue.catbird.partridge.archive",
+                        "rkey": "3k2starecaaaa",
+                        "record": { "$type": "blue.catbird.partridge.archive", "epoch": 1 },
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        t0.elapsed() < max_write_latency,
+        "putRecord blocked on stalled webhook: {:?}",
+        t0.elapsed()
+    );
+
+    // 3. putMembers (withdrawing read grant)
+    let t0 = std::time::Instant::now();
+    let jwt = mint_service_jwt_es256(
+        authority_did,
         &authority_key,
-        now_sec,
-        &space,
-        None,
-        2,
-    )
-    .await;
-    assert_eq!(page1_resp.status(), StatusCode::OK);
-    let page1: Value = serde_json::from_slice(
-        &axum::body::to_bytes(page1_resp.into_body(), 65_536)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(page1["repos"].as_array().unwrap().len(), 2);
-    assert_eq!(page1["complete"], false);
-    let cursor1 = page1["cursor"].as_str().unwrap().to_owned();
+        &aud,
+        "com.atproto.memberspace.putMembers",
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.memberspace.putMembers")
+                .header("authorization", format!("Bearer {jwt}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space_uri,
+                        "members": [{ "did": outsider_did, "read": false, "write": false }],
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        t0.elapsed() < max_write_latency,
+        "putMembers blocked on stalled webhook: {:?}",
+        t0.elapsed()
+    );
 
-    let (page2_resp, _, _) = inventory_page(
-        &app,
-        &pop_key,
-        &credential,
-        authority,
+    // 4. removeMembers
+    let t0 = std::time::Instant::now();
+    let jwt = mint_service_jwt_es256(
+        authority_did,
         &authority_key,
-        now_sec,
-        &space,
-        Some(&cursor1),
-        2,
-    )
-    .await;
-    assert_eq!(page2_resp.status(), StatusCode::OK);
-    let page2: Value = serde_json::from_slice(
-        &axum::body::to_bytes(page2_resp.into_body(), 65_536)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(page2["repos"].as_array().unwrap().len(), 1);
-    assert_eq!(page2["complete"], true);
-    assert_eq!(page2["commit"], page1["commit"]);
+        &aud,
+        "com.atproto.memberspace.removeMembers",
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.memberspace.removeMembers")
+                .header("authorization", format!("Bearer {jwt}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space_uri,
+                        "dids": [outsider_did],
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        t0.elapsed() < max_write_latency,
+        "removeMembers blocked on stalled webhook: {:?}",
+        t0.elapsed()
+    );
 
-    // Mutate Space via removeWriter -> counters & inventory_lthash_state stay exact,
-    // and old cursor returns 409 SnapshotChanged.
-    let remove_jwt = mint_service_jwt_es256(
-        authority,
+    // 5. removeWriter
+    let t0 = std::time::Instant::now();
+    let jwt = mint_service_jwt_es256(
+        authority_did,
         &authority_key,
         &aud,
         "com.atproto.space.removeWriter",
     );
-    let remove_resp = app
+    let resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/xrpc/com.atproto.space.removeWriter")
+                .header("authorization", format!("Bearer {jwt}"))
                 .header("content-type", "application/json")
-                .header("authorization", format!("Bearer {remove_jwt}"))
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "space": space,
-                        "repo": third_did,
+                        "space": space_uri,
+                        "repo": fixture.sender_did,
                     }))
                     .unwrap(),
                 ))
@@ -3254,188 +3146,380 @@ async fn incremental_lthash_counters_watermark_and_sql_snapshot_pagination() {
         )
         .await
         .unwrap();
-    assert_eq!(remove_resp.status(), StatusCode::OK);
-    assert_all_invariants(&pool, &space).await;
-
-    let (stale_resp, _, _) = inventory_page(
-        &app,
-        &pop_key,
-        &credential,
-        authority,
-        &authority_key,
-        now_sec,
-        &space,
-        Some(&cursor1),
-        2,
-    )
-    .await;
-    assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
-    let stale_body: Value = serde_json::from_slice(
-        &axum::body::to_bytes(stale_resp.into_body(), 65_536)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(stale_body["error"], "SnapshotChanged");
-
-    // Re-inserting a record for the previously removed writer restores exact state.
-    assert_eq!(
-        put_rec(third_did, &third_key, "3k2inc000099", "reborn")
-            .await
-            .status(),
-        StatusCode::OK
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        t0.elapsed() < max_write_latency,
+        "removeWriter blocked on stalled webhook: {:?}",
+        t0.elapsed()
     );
-    assert_all_invariants(&pool, &space).await;
+
+    stall_server.abort();
 }
 
 #[tokio::test]
-async fn migration_20261230000001_backfills_counters_and_creates_gin_index() {
+async fn space_host_concurrent_fanout_delivers_to_17_healthy_subscribers_without_waiting_on_3_stalled(
+) {
     let _env = SPACE_HOST_ENV.lock().await;
-    let authority = "did:web:ds-backfill.example.com";
-    std::env::set_var("SERVICE_DID", authority);
+    let authority_did = "did:web:concurrent-authority.routing.example.com";
+    std::env::set_var("SERVICE_DID", authority_did);
+    std::env::set_var(
+        "SELF_ENDPOINT",
+        "https://concurrent-authority.routing.example.com",
+    );
 
-    let _migration_guard = common::fresh_db::acquire_migration_lock().await;
-    let db = common::fresh_db::DisposableDatabase::mint("chat_space_host_").await;
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
     let pool = db.connect(4).await;
-    let mut conn = pool.acquire().await.unwrap();
-    sqlx::query("SET chat.operation_claim_activation_approved = 'handlers-and-legacy-apis-sealed'")
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-
-    // Apply all migrations strictly BEFORE 20261230000001.
-    let prior_entries: Vec<sqlx::migrate::Migration> = sqlx::migrate!("./migrations")
-        .migrations
-        .iter()
-        .filter(|m| m.version < 20261230000001)
-        .cloned()
-        .collect();
-    #[derive(Debug)]
-    struct SliceSource(Vec<sqlx::migrate::Migration>);
-    impl<'s> sqlx::migrate::MigrationSource<'s> for SliceSource {
-        fn resolve(
-            self,
-        ) -> futures::future::BoxFuture<
-            's,
-            Result<Vec<sqlx::migrate::Migration>, sqlx::error::BoxDynError>,
-        > {
-            Box::pin(async move { Ok(self.0) })
-        }
-    }
-    let prior_migrator = sqlx::migrate::Migrator::new(SliceSource(prior_entries))
-        .await
-        .unwrap();
-    prior_migrator.run_direct(&mut *conn).await.unwrap();
-    sqlx::query("RESET chat.operation_claim_activation_approved")
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    drop(conn);
-
     common::http_acceptance::ensure_fence(&pool).await;
-    let fixture = seed_clean_slate_application_fixture(&pool, false, authority, None)
+    let fixture = seed_clean_slate_application_fixture(&pool, false, authority_did, None)
         .await
-        .unwrap();
-    let space: String = sqlx::query_scalar(
+        .expect("seed group conversation");
+    let space_uri: String = sqlx::query_scalar(
         "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
     )
     .bind(fixture.conversation_id)
     .fetch_one(&pool)
     .await
-    .unwrap();
+    .expect("conversation_spaces row");
 
-    // Seed pre-migration writers and records.
-    let now = Utc::now();
-    for (writer, recs) in [
-        (
-            &fixture.sender_did,
-            vec![("r1", vec![1u8; 10]), ("r2", vec![2u8; 25])],
-        ),
-        (&fixture.recipient_did, vec![("r3", vec![3u8; 40])]),
-    ] {
-        sqlx::query(
-            "INSERT INTO chat.conversation_space_writers \
-                 (space_uri, writer_did, repo_rev, space_rev, data_cid, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+    let healthy_tokens = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let healthy_tokens_clone = Arc::clone(&healthy_tokens);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_url = format!("http://{mock_addr}");
+
+    let mock_router = Router::new()
+        .route(
+            "/xrpc/com.atproto.space.confirmRegistration",
+            post(|Json(body): Json<Value>| async move {
+                Json(json!({ "challenge": body["challenge"] }))
+            }),
         )
-        .bind(&space)
-        .bind(writer)
-        .bind("3k2bf00000001")
-        .bind(if writer == &fixture.sender_did {
-            "3k2bf00000001"
-        } else {
-            "3k2bf00000002"
-        })
-        .bind(vec![0xabu8; 32])
-        .bind(now)
-        .execute(&pool)
+        .route(
+            "/xrpc/com.atproto.space.notifySpaceUpdate",
+            post(
+                move |State(recorded): State<Arc<Mutex<Vec<(String, String)>>>>,
+                      Json(body): Json<Value>| async move {
+                    let token = body["token"].as_str().unwrap_or_default().to_string();
+                    let update_type = body["update"]["$type"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    if token.starts_with("stalled-") {
+                        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                        return StatusCode::OK;
+                    }
+                    recorded.lock().unwrap().push((token, update_type));
+                    StatusCode::OK
+                },
+            ),
+        )
+        .with_state(healthy_tokens_clone);
+    let mock_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let authority_key = P256SigningKey::from_bytes((&[0x81u8; 32]).into()).unwrap();
+    let sender_key = P256SigningKey::from_bytes((&[0x82u8; 32]).into()).unwrap();
+    let host_runtime = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority_did.to_string(), authority_key),
+    ));
+    host_runtime.register_test_did_endpoint(
+        &fixture.sender_did,
+        sender_key.verifying_key(),
+        &mock_url,
+    );
+    let app = space_host_router(Arc::clone(&host_runtime));
+
+    // Mint one valid credential for sender_did to attach 20 subscribers (3 stalled + 17 healthy),
+    // plus 1 expired subscriber and 1 withdrawn subscriber to exercise the batched auth check.
+    let now_sec = Utc::now().timestamp().max(0) as u64;
+    let sender_pop = P256SigningKey::from_bytes((&[0x83u8; 32]).into()).unwrap();
+    let sender_kid = did_key(&P256PublicKey::from(sender_pop.verifying_key()));
+    let sender_del = mint_delegation(
+        &fixture.sender_did,
+        &sender_key,
+        &space_uri,
+        &sender_kid,
+        "conc-del-sender",
+        now_sec,
+    );
+    let auth_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.authorizeSpaceSync")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space_uri,
+                        "delegationToken": sender_del,
+                        "credentialKey": sender_kid,
+                        "notify": {
+                            "endpoint": mock_url,
+                            "token": "stalled-syncer-token-00",
+                        },
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
         .await
         .unwrap();
-        for (rkey, bytes) in recs {
-            sqlx::query(
-                "INSERT INTO chat.conversation_space_records \
-                     (space_uri, writer_did, collection, rkey, cid, record_cbor, repo_rev, updated_at) \
-                 VALUES ($1, $2, 'blue.catbird.partridge.test', $3, 'bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', $4, '3k2bf00000001', $5)",
-            )
-            .bind(&space)
-            .bind(writer)
-            .bind(rkey)
-            .bind(bytes)
-            .bind(now)
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
-    }
+    assert_eq!(auth_resp.status(), StatusCode::OK);
 
-    // Apply the forward migration on top of the populated database.
-    let mut conn = pool.acquire().await.unwrap();
-    sqlx::migrate!("./migrations")
-        .run_direct(&mut *conn)
-        .await
-        .unwrap();
-    drop(conn);
-
-    let (space_recs, space_bytes, inv_state): (i64, i64, Option<Vec<u8>>) = sqlx::query_as(
-        "SELECT record_count, total_bytes, inventory_lthash_state \
-           FROM chat.conversation_spaces \
-          WHERE space_uri = $1",
+    let cred_jti: String = sqlx::query_scalar(
+        "SELECT jti FROM chat.space_credential_jtis WHERE space_uri = $1 AND writer_did = $2 LIMIT 1",
     )
-    .bind(&space)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(space_recs, 3);
-    assert_eq!(space_bytes, 75);
-    assert!(inv_state.is_none());
-
-    let (sender_recs, sender_bytes, sender_lt): (i64, i64, Option<Vec<u8>>) = sqlx::query_as(
-        "SELECT record_count, total_bytes, lt_hash_state \
-           FROM chat.conversation_space_writers \
-          WHERE space_uri = $1 AND writer_did = $2",
-    )
-    .bind(&space)
+    .bind(&space_uri)
     .bind(&fixture.sender_did)
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(sender_recs, 2);
-    assert_eq!(sender_bytes, 35);
-    assert!(sender_lt.is_none());
 
-    let (peer_recs, peer_bytes, peer_lt): (i64, i64, Option<Vec<u8>>) = sqlx::query_as(
-        "SELECT record_count, total_bytes, lt_hash_state \
-           FROM chat.conversation_space_writers \
-          WHERE space_uri = $1 AND writer_did = $2",
+    let now = Utc::now();
+    let future_exp = now + chrono::Duration::minutes(10);
+    let past_exp = now - chrono::Duration::minutes(1);
+
+    // Insert the remaining 2 stalled subscribers (stalled-1, stalled-2) and 17 healthy subscribers.
+    for idx in 1..3 {
+        sqlx::query(
+            "INSERT INTO chat.conversation_space_subscribers \
+                (space_uri, endpoint_url, token, grantee_did, credential_jti, confirmed, expires_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7)",
+        )
+        .bind(&space_uri)
+        .bind(&mock_url)
+        .bind(format!("stalled-syncer-token-{idx:02}"))
+        .bind(&fixture.sender_did)
+        .bind(&cred_jti)
+        .bind(future_exp)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    for idx in 0..17 {
+        sqlx::query(
+            "INSERT INTO chat.conversation_space_subscribers \
+                (space_uri, endpoint_url, token, grantee_did, credential_jti, confirmed, expires_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7)",
+        )
+        .bind(&space_uri)
+        .bind(&mock_url)
+        .bind(format!("healthy-syncer-token-{idx:02}"))
+        .bind(&fixture.sender_did)
+        .bind(&cred_jti)
+        .bind(future_exp)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    // Insert 1 expired subscriber (should receive #registrationExpired).
+    sqlx::query(
+        "INSERT INTO chat.conversation_space_subscribers \
+            (space_uri, endpoint_url, token, grantee_did, credential_jti, confirmed, expires_at, updated_at) \
+         VALUES ($1, $2, 'expired-syncer-token-01', $3, $4, TRUE, $5, $6)",
     )
-    .bind(&space)
-    .bind(&fixture.recipient_did)
-    .fetch_one(&pool)
+    .bind(&space_uri)
+    .bind(&mock_url)
+    .bind(&fixture.sender_did)
+    .bind(&cred_jti)
+    .bind(past_exp)
+    .bind(now)
+    .execute(&pool)
     .await
     .unwrap();
-    assert_eq!(peer_recs, 1);
-    assert_eq!(peer_bytes, 40);
-    assert!(peer_lt.is_none());
+
+    // Trigger notifyRepoUpdate; all 17 healthy + 1 expired should arrive concurrently in < 2s
+    // while the 3 stalled targets are still hanging on their 15s sleep.
+    let t0 = std::time::Instant::now();
+    let aud = format!("{authority_did}#atproto_mls");
+    let jwt = mint_service_jwt_es256(
+        &fixture.sender_did,
+        &sender_key,
+        &aud,
+        "com.atproto.space.notifyRepoUpdate",
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.notifyRepoUpdate")
+                .header("authorization", format!("Bearer {jwt}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space_uri,
+                        "repo": fixture.sender_did,
+                        "repoRev": "3k2concaaaaaa",
+                        "data": { "$bytes": base64::engine::general_purpose::STANDARD.encode([0x22u8; 32]) },
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(2),
+        "notifyRepoUpdate must return immediately: {:?}",
+        t0.elapsed()
+    );
+
+    // Wait up to 3 seconds for all 17 healthy + 1 expired deliveries to arrive concurrently
+    // (proving we did NOT wait serially on the 3 stalled endpoints which take 10s each).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let count = healthy_tokens.lock().unwrap().len();
+        if count >= 18 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected 17 healthy + 1 expired deliveries concurrently within 3s, got {count}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    {
+        let log = healthy_tokens.lock().unwrap();
+        let healthy_count = log
+            .iter()
+            .filter(|(tok, ty)| {
+                tok.starts_with("healthy-syncer-token-") && ty == "com.atproto.space.defs#repoWrite"
+            })
+            .count();
+        let expired_count = log
+            .iter()
+            .filter(|(tok, ty)| {
+                tok == "expired-syncer-token-01"
+                    && ty == "com.atproto.space.notifySpaceUpdate#registrationExpired"
+            })
+            .count();
+        assert_eq!(
+            healthy_count, 17,
+            "all 17 healthy targets must receive #repoWrite"
+        );
+        assert_eq!(
+            expired_count, 1,
+            "expired subscriber must receive #registrationExpired"
+        );
+    }
+
+    mock_server.abort();
+}
+
+#[tokio::test]
+async fn chat_runtime_post_commit_hooks_reuse_shared_space_host_runtime_did_cache() {
+    let _env = SPACE_HOST_ENV.lock().await;
+    let authority_did = "did:web:shared-rt-authority.routing.example.com";
+    std::env::set_var("SERVICE_DID", authority_did);
+    std::env::set_var(
+        "SELF_ENDPOINT",
+        "https://shared-rt-authority.routing.example.com",
+    );
+
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
+    let pool = db.connect(4).await;
+    common::http_acceptance::ensure_fence(&pool).await;
+    let fixture = seed_clean_slate_application_fixture(&pool, false, authority_did, None)
+        .await
+        .expect("seed group conversation");
+    let space_uri: String = sqlx::query_scalar(
+        "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
+    )
+    .bind(fixture.conversation_id)
+    .fetch_one(&pool)
+    .await
+    .expect("conversation_spaces row");
+
+    let (mock_url, recorded_notices) = start_mock_pds_and_syncer().await;
+    let authority_key = P256SigningKey::from_bytes((&[0x91u8; 32]).into()).unwrap();
+    let sender_key = P256SigningKey::from_bytes((&[0x92u8; 32]).into()).unwrap();
+
+    let shared_space_runtime = Arc::new(SpaceHostRuntime::new(
+        pool.clone(),
+        SpaceHostConfig::for_test(authority_did.to_string(), authority_key),
+    ));
+    // Seed directly into `did_cache` (NOT test_did_overrides) so repeated revocations prove
+    // warm `did_cache` hits on the shared `SpaceHostRuntime`.
+    shared_space_runtime.seed_did_cache_entry(
+        &fixture.sender_did,
+        sender_key.verifying_key(),
+        &mock_url,
+    );
+
+    let spawner = Arc::new(catbird_server::sim_hooks::QueuedTaskSpawner::new());
+    let sse_state = Arc::new(catbird_server::realtime::SseState::new(16));
+    let chat_runtime = catbird_server::handlers::chat::ChatRuntime::from_env(sse_state)
+        .expect("build ChatRuntime from env")
+        .with_spawner(Arc::clone(&spawner) as _)
+        .with_space_host_runtime(Arc::clone(&shared_space_runtime));
+
+    assert!(
+        Arc::ptr_eq(
+            chat_runtime
+                .space_host_runtime()
+                .expect("shared space host runtime attached"),
+            &shared_space_runtime
+        ),
+        "ChatRuntime must hold the exact shared Arc<SpaceHostRuntime>"
+    );
+
+    // Seed sender as a writer in the Space.
+    let now = Utc::now();
+    sqlx::query(
+        "INSERT INTO chat.conversation_space_writers (space_uri, writer_did, repo_rev, space_rev, data_cid, updated_at) \
+         VALUES ($1, $2, '3k2shared0001', '3k2shared0001', $3, $4) \
+         ON CONFLICT (space_uri, writer_did) DO NOTHING",
+    )
+    .bind(&space_uri)
+    .bind(&fixture.sender_did)
+    .bind(&[0x33u8; 32][..])
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Run two post-commit device revocation hooks with fresh active JTIs each time.
+    for round in 1..=2 {
+        sqlx::query(
+            "INSERT INTO chat.space_credential_jtis (jti, space_uri, writer_did, expires_at, created_at) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(format!("shared-cache-jti-{round}"))
+        .bind(&space_uri)
+        .bind(&fixture.sender_did)
+        .bind(now + chrono::Duration::minutes(10))
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        chat_runtime.spawn_post_commit_device_revoked(&pool, &fixture.sender_did);
+        spawner.drain_all().await;
+    }
+
+    assert!(
+        shared_space_runtime.did_cache_hits() >= 2,
+        "post-commit hooks must reuse shared SpaceHostRuntime and hit did_cache on repeated revocations, got {}",
+        shared_space_runtime.did_cache_hits()
+    );
+    let rev_count = recorded_notices
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|n| n.path == "/xrpc/com.atproto.space.notifyCredentialsRevoked")
+        .count();
+    assert_eq!(
+        rev_count, 2,
+        "both post-commit revocations must deliver notifyCredentialsRevoked"
+    );
 }
 
 async fn wait_for_pg_lock_waiter(pool: &sqlx::PgPool, query_sql: &str, timeout_secs: u64) {
@@ -4564,336 +4648,444 @@ async fn closing_generation_returns_space_deleted_for_inflight_space_mutations()
 }
 
 #[tokio::test]
-async fn space_host_write_handlers_return_immediately_when_webhook_server_stalls() {
+async fn incremental_lthash_counters_watermark_and_sql_snapshot_pagination() {
     let _env = SPACE_HOST_ENV.lock().await;
-    let authority_did = "did:web:stall-authority.routing.example.com";
-    std::env::set_var("SERVICE_DID", authority_did);
-    std::env::set_var(
-        "SELF_ENDPOINT",
-        "https://stall-authority.routing.example.com",
-    );
+    let authority = "did:web:ds-incremental.example.com";
+    std::env::set_var("SERVICE_DID", authority);
+    std::env::set_var("SELF_ENDPOINT", "https://ds-incremental.example.com");
 
     let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
     let pool = db.connect(4).await;
     common::http_acceptance::ensure_fence(&pool).await;
-    let fixture = seed_clean_slate_application_fixture(&pool, false, authority_did, None)
+    let fixture = seed_clean_slate_application_fixture(&pool, false, authority, None)
         .await
-        .expect("seed group conversation");
-    let space_uri: String = sqlx::query_scalar(
+        .unwrap();
+    let space: String = sqlx::query_scalar(
         "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
     )
     .bind(fixture.conversation_id)
     .fetch_one(&pool)
     .await
-    .expect("conversation_spaces row");
+    .unwrap();
 
-    // Mock server that answers confirmRegistration immediately, but stalls all
-    // notifySpaceUpdate and notifyCredentialsRevoked calls for 15 seconds.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let stall_addr = listener.local_addr().unwrap();
-    let stall_url = format!("http://{stall_addr}");
-    let stall_router = Router::new()
-        .route(
-            "/xrpc/com.atproto.space.confirmRegistration",
-            post(|Json(body): Json<Value>| async move {
-                Json(json!({ "challenge": body["challenge"] }))
-            }),
-        )
-        .route(
-            "/xrpc/com.atproto.space.notifySpaceUpdate",
-            post(|| async {
-                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-                StatusCode::OK
-            }),
-        )
-        .route(
-            "/xrpc/com.atproto.space.notifyCredentialsRevoked",
-            post(|| async {
-                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-                StatusCode::OK
-            }),
-        );
-    let stall_server = tokio::spawn(async move {
-        let _ = axum::serve(listener, stall_router).await;
-    });
+    // Verify GIN index on chat.conversation_space_records (archived_seqs).
+    let gin_index_am: Option<String> = sqlx::query_scalar(
+        "SELECT am.amname \
+           FROM pg_index i \
+           JOIN pg_class idx ON idx.oid = i.indexrelid \
+           JOIN pg_namespace ns ON ns.oid = idx.relnamespace \
+           JOIN pg_am am ON am.oid = idx.relam \
+          WHERE ns.nspname = 'chat' \
+            AND idx.relname = 'conversation_space_records_archived_seqs_gin_idx'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(gin_index_am.as_deref(), Some("gin"));
 
-    let authority_key = P256SigningKey::from_bytes((&[0x71u8; 32]).into()).unwrap();
-    let sender_key = P256SigningKey::from_bytes((&[0x72u8; 32]).into()).unwrap();
-    let outsider_did = "did:web:stall-outsider.routing.example.com";
-    let outsider_key = P256SigningKey::from_bytes((&[0x73u8; 32]).into()).unwrap();
+    let (endpoint, _notices) = start_mock_pds_and_syncer().await;
+    let authority_key = P256SigningKey::random(&mut OsRng);
+    let sender_key = P256SigningKey::random(&mut OsRng);
+    let peer_key = P256SigningKey::random(&mut OsRng);
+    let third_did = "did:web:writer003.incremental.example.com";
+    let third_key = P256SigningKey::random(&mut OsRng);
+    let pop_key = P256SigningKey::random(&mut OsRng);
 
-    let host_runtime = Arc::new(SpaceHostRuntime::new(
+    let host = Arc::new(SpaceHostRuntime::new(
         pool.clone(),
-        SpaceHostConfig::for_test(authority_did.to_string(), authority_key.clone()),
+        SpaceHostConfig::for_test(authority.to_owned(), authority_key.clone()),
     ));
-    host_runtime.register_test_did_endpoint(
-        &fixture.sender_did,
-        sender_key.verifying_key(),
-        &stall_url,
-    );
-    host_runtime.register_test_did_endpoint(outsider_did, outsider_key.verifying_key(), &stall_url);
-    let app = space_host_router(Arc::clone(&host_runtime));
-    let aud = format!("{authority_did}#atproto_mls");
+    host.register_test_did_endpoint(&fixture.sender_did, sender_key.verifying_key(), &endpoint);
+    host.register_test_did_endpoint(&fixture.recipient_did, peer_key.verifying_key(), &endpoint);
+    host.register_test_did_endpoint(third_did, third_key.verifying_key(), &endpoint);
+    let app = space_host_router(host.clone());
 
-    // Register a confirmed subscriber pointing at the stalled server.
-    let now_sec = Utc::now().timestamp().max(0) as u64;
-    let sender_pop = P256SigningKey::from_bytes((&[0x74u8; 32]).into()).unwrap();
-    let sender_kid = did_key(&P256PublicKey::from(sender_pop.verifying_key()));
-    let sender_del = mint_delegation(
-        &fixture.sender_did,
-        &sender_key,
-        &space_uri,
-        &sender_kid,
-        "stall-del-sender",
-        now_sec,
+    // Grant managed write access to third_did via putMembers.
+    let aud = format!("{authority}#atproto_mls");
+    let put_members_jwt = mint_service_jwt_es256(
+        authority,
+        &authority_key,
+        &aud,
+        "com.atproto.memberspace.putMembers",
     );
-    let auth_resp = app
+    let pm_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/xrpc/com.atproto.space.authorizeSpaceSync")
+                .uri("/xrpc/com.atproto.memberspace.putMembers")
                 .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {put_members_jwt}"))
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "space": space_uri,
-                        "delegationToken": sender_del,
-                        "credentialKey": sender_kid,
-                        "notify": {
-                            "endpoint": stall_url,
-                            "token": "stall-syncer-token",
+                        "space": space,
+                        "members": [{ "did": third_did, "read": true, "write": true }],
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pm_resp.status(), StatusCode::OK);
+
+    let put_rec = |writer_did: &str, writer_key: &P256SigningKey, rkey: &str, payload: &str| {
+        let app = app.clone();
+        let space = space.clone();
+        let writer_did = writer_did.to_owned();
+        let rkey = rkey.to_owned();
+        let payload = payload.to_owned();
+        let jwt =
+            mint_service_jwt_es256(&writer_did, writer_key, &aud, "com.atproto.space.putRecord");
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.putRecord")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {jwt}"))
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "space": space,
+                        "repo": writer_did,
+                        "collection": "blue.catbird.partridge.test",
+                        "rkey": rkey,
+                        "record": {
+                            "$type": "blue.catbird.partridge.test",
+                            "payload": payload,
                         },
                     }))
                     .unwrap(),
                 ))
-                .unwrap(),
+                .unwrap();
+            app.oneshot(req).await.unwrap()
+        }
+    };
+
+    // Helper: assert stored counters, writer LtHash, and Space inventory_lthash_state
+    // exactly match full recomputation from PostgreSQL rows.
+    let assert_all_invariants = |pool: &sqlx::PgPool, space: &str| {
+        let pool = pool.clone();
+        let space = space.to_owned();
+        async move {
+            let (stored_space_recs, stored_space_bytes, stored_inv_state): (
+                i64,
+                i64,
+                Option<Vec<u8>>,
+            ) = sqlx::query_as(
+                "SELECT record_count, total_bytes, inventory_lthash_state \
+                   FROM chat.conversation_spaces \
+                  WHERE space_uri = $1",
+            )
+            .bind(&space)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+            let (actual_space_recs, actual_space_bytes): (i64, i64) = sqlx::query_as(
+                "SELECT COUNT(*)::BIGINT, COALESCE(SUM(octet_length(record_cbor)), 0)::BIGINT \
+                   FROM chat.conversation_space_records \
+                  WHERE space_uri = $1",
+            )
+            .bind(&space)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(stored_space_recs, actual_space_recs);
+            assert_eq!(stored_space_bytes, actual_space_bytes);
+
+            let writers: Vec<(
+                String,
+                Option<String>,
+                String,
+                Option<Vec<u8>>,
+                Option<DateTime<Utc>>,
+                i64,
+                i64,
+                Option<Vec<u8>>,
+            )> = sqlx::query_as(
+                "SELECT writer_did, repo_rev, space_rev, data_cid, removed_at, \
+                        record_count, total_bytes, lt_hash_state \
+                   FROM chat.conversation_space_writers \
+                  WHERE space_uri = $1 \
+                  ORDER BY writer_did ASC",
+            )
+            .bind(&space)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+
+            let mut recomputed_inv = [0u8; 2048];
+            for (did, repo_rev, space_rev, data_cid, removed_at, w_recs, w_bytes, lt_state) in
+                &writers
+            {
+                let records: Vec<(String, String, String, i64)> = sqlx::query_as(
+                    "SELECT collection, rkey, cid, octet_length(record_cbor)::BIGINT \
+                       FROM chat.conversation_space_records \
+                      WHERE space_uri = $1 AND writer_did = $2 \
+                      ORDER BY collection ASC, rkey ASC",
+                )
+                .bind(&space)
+                .bind(did)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+
+                let actual_w_recs = records.len() as i64;
+                let actual_w_bytes: i64 = records.iter().map(|(_, _, _, b)| *b).sum();
+                assert_eq!(*w_recs, actual_w_recs);
+                assert_eq!(*w_bytes, actual_w_bytes);
+
+                if removed_at.is_none() {
+                    let mut lt = petrel_spaces::LtHash::new();
+                    for (col, rk, cid_s, _) in &records {
+                        let parsed: cid::Cid = cid_s.parse().unwrap();
+                        lt.add_entry(&format!("{col}/{rk}"), &parsed.to_string());
+                    }
+                    assert_eq!(data_cid.as_deref(), Some(lt.digest().as_slice()));
+                    assert_eq!(lt_state.as_deref(), Some(lt.state().as_slice()));
+
+                    let data_32: [u8; 32] = data_cid.as_deref().unwrap().try_into().unwrap();
+                    catbird_server::space_host::add_inventory_entry(
+                        &mut recomputed_inv,
+                        did,
+                        repo_rev.as_deref().unwrap(),
+                        space_rev,
+                        &data_32,
+                    )
+                    .unwrap();
+                } else {
+                    assert!(lt_state.is_none());
+                    assert_eq!(*w_recs, 0);
+                    assert_eq!(*w_bytes, 0);
+                }
+            }
+
+            let inv_state = stored_inv_state.expect("inventory_lthash_state should be populated");
+            assert_eq!(inv_state.as_slice(), recomputed_inv.as_slice());
+        }
+    };
+
+    // 1. Inserts across 3 writers.
+    assert_eq!(
+        put_rec(&fixture.sender_did, &sender_key, "3k2inc000001", "hello-1")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        put_rec(
+            &fixture.sender_did,
+            &sender_key,
+            "3k2inc000002",
+            "hello-2222"
         )
         .await
-        .unwrap();
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        put_rec(
+            &fixture.recipient_did,
+            &peer_key,
+            "3k2inc000001",
+            "peer-payload"
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        put_rec(third_did, &third_key, "3k2inc000001", "third-payload")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_all_invariants(&pool, &space).await;
+
+    // 2. Overwrite (both growing and shrinking) updates counters, LtHash, and inventory_lthash_state.
+    assert_eq!(
+        put_rec(
+            &fixture.sender_did,
+            &sender_key,
+            "3k2inc000001",
+            &"x".repeat(256)
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_all_invariants(&pool, &space).await;
+    assert_eq!(
+        put_rec(&fixture.sender_did, &sender_key, "3k2inc000001", "tiny")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_all_invariants(&pool, &space).await;
+
+    // 3. Simulate a pre-migration writer whose lt_hash_state is NULL -> automatic one-time rebuild.
+    sqlx::query(
+        "UPDATE chat.conversation_space_writers \
+            SET lt_hash_state = NULL \
+          WHERE space_uri = $1 AND writer_did = $2",
+    )
+    .bind(&space)
+    .bind(&fixture.sender_did)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        put_rec(&fixture.sender_did, &sender_key, "3k2inc000003", "rebuilt")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_all_invariants(&pool, &space).await;
+
+    // 4. Watermark recomputation when another record has trusted archived_seqs vs overwrite clearing it.
+    sqlx::query(
+        "UPDATE chat.conversation_space_records \
+            SET archived_seqs = ARRAY[1::BIGINT] \
+          WHERE space_uri = $1 AND writer_did = $2 AND rkey = '3k2inc000003'",
+    )
+    .bind(&space)
+    .bind(&fixture.sender_did)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        put_rec(
+            &fixture.sender_did,
+            &sender_key,
+            "3k2inc000004",
+            "no-archive"
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let watermark_after_other_record_write: i64 = sqlx::query_scalar(
+        "SELECT archived_through_seq FROM chat.conversation_spaces WHERE space_uri = $1",
+    )
+    .bind(&space)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        watermark_after_other_record_write, 1,
+        "putRecord on another record must recompute space-wide archived_through_seq"
+    );
+
+    assert_eq!(
+        put_rec(
+            &fixture.sender_did,
+            &sender_key,
+            "3k2inc000003",
+            "overwrite-archived"
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let watermark_after_overwrite: i64 = sqlx::query_scalar(
+        "SELECT archived_through_seq FROM chat.conversation_spaces WHERE space_uri = $1",
+    )
+    .bind(&space)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        watermark_after_overwrite, 0,
+        "overwriting a record that had archived_seqs must recompute archived_through_seq"
+    );
+
+    // 5. Multi-page SQL snapshot pagination using persisted inventory_lthash_state + SnapshotChanged.
+    let auth_resp = reader_subscription(
+        app.clone(),
+        &space,
+        &fixture.sender_did,
+        &sender_key,
+        &pop_key,
+        &endpoint,
+        "inc-snapshot-token",
+    )
+    .await;
     assert_eq!(auth_resp.status(), StatusCode::OK);
+    let auth_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(auth_resp.into_body(), 65_536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let credential = auth_body["credential"].as_str().unwrap().to_owned();
+    let now_sec = Utc::now().timestamp() as u64;
 
-    // Grant outsider read+write via putMembers, mint a credential so withdrawals have active JTIs.
-    let put_grant_jwt = mint_service_jwt_es256(
-        authority_did,
+    let (page1_resp, _, _) = inventory_page(
+        &app,
+        &pop_key,
+        &credential,
+        authority,
         &authority_key,
-        &aud,
-        "com.atproto.memberspace.putMembers",
-    );
-    let grant_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/xrpc/com.atproto.memberspace.putMembers")
-                .header("authorization", format!("Bearer {put_grant_jwt}"))
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&json!({
-                        "space": space_uri,
-                        "members": [{ "did": outsider_did, "read": true, "write": true }],
-                    }))
-                    .unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(grant_resp.status(), StatusCode::OK);
-
-    let outsider_pop = P256SigningKey::from_bytes((&[0x75u8; 32]).into()).unwrap();
-    let outsider_kid = did_key(&P256PublicKey::from(outsider_pop.verifying_key()));
-    let outsider_del = mint_delegation(
-        outsider_did,
-        &outsider_key,
-        &space_uri,
-        &outsider_kid,
-        "stall-del-outsider",
         now_sec,
-    );
-    let out_auth_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/xrpc/com.atproto.space.authorizeSpaceSync")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&json!({
-                        "space": space_uri,
-                        "delegationToken": outsider_del,
-                        "credentialKey": outsider_kid,
-                    }))
-                    .unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(out_auth_resp.status(), StatusCode::OK);
+        &space,
+        None,
+        2,
+    )
+    .await;
+    assert_eq!(page1_resp.status(), StatusCode::OK);
+    let page1: Value = serde_json::from_slice(
+        &axum::body::to_bytes(page1_resp.into_body(), 65_536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(page1["repos"].as_array().unwrap().len(), 2);
+    assert_eq!(page1["complete"], false);
+    let cursor1 = page1["cursor"].as_str().unwrap().to_owned();
 
-    let max_write_latency = std::time::Duration::from_secs(2);
-
-    // 1. notifyRepoUpdate
-    let t0 = std::time::Instant::now();
-    let jwt = mint_service_jwt_es256(
-        &fixture.sender_did,
-        &sender_key,
-        &aud,
-        "com.atproto.space.notifyRepoUpdate",
-    );
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/xrpc/com.atproto.space.notifyRepoUpdate")
-                .header("authorization", format!("Bearer {jwt}"))
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&json!({
-                        "space": space_uri,
-                        "repo": fixture.sender_did,
-                        "repoRev": "3k2staaaaaaaa",
-                        "data": { "$bytes": base64::engine::general_purpose::STANDARD.encode([0x11u8; 32]) },
-                    }))
-                    .unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(
-        t0.elapsed() < max_write_latency,
-        "notifyRepoUpdate blocked on stalled webhook: {:?}",
-        t0.elapsed()
-    );
-
-    // 2. putRecord
-    let t0 = std::time::Instant::now();
-    let jwt = mint_service_jwt_es256(
-        &fixture.sender_did,
-        &sender_key,
-        &aud,
-        "com.atproto.space.putRecord",
-    );
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/xrpc/com.atproto.space.putRecord")
-                .header("authorization", format!("Bearer {jwt}"))
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&json!({
-                        "space": space_uri,
-                        "repo": fixture.sender_did,
-                        "collection": "blue.catbird.partridge.archive",
-                        "rkey": "3k2starecaaaa",
-                        "record": { "$type": "blue.catbird.partridge.archive", "epoch": 1 },
-                    }))
-                    .unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(
-        t0.elapsed() < max_write_latency,
-        "putRecord blocked on stalled webhook: {:?}",
-        t0.elapsed()
-    );
-
-    // 3. putMembers (withdrawing read grant)
-    let t0 = std::time::Instant::now();
-    let jwt = mint_service_jwt_es256(
-        authority_did,
+    let (page2_resp, _, _) = inventory_page(
+        &app,
+        &pop_key,
+        &credential,
+        authority,
         &authority_key,
-        &aud,
-        "com.atproto.memberspace.putMembers",
-    );
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/xrpc/com.atproto.memberspace.putMembers")
-                .header("authorization", format!("Bearer {jwt}"))
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&json!({
-                        "space": space_uri,
-                        "members": [{ "did": outsider_did, "read": false, "write": false }],
-                    }))
-                    .unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(
-        t0.elapsed() < max_write_latency,
-        "putMembers blocked on stalled webhook: {:?}",
-        t0.elapsed()
-    );
+        now_sec,
+        &space,
+        Some(&cursor1),
+        2,
+    )
+    .await;
+    assert_eq!(page2_resp.status(), StatusCode::OK);
+    let page2: Value = serde_json::from_slice(
+        &axum::body::to_bytes(page2_resp.into_body(), 65_536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(page2["repos"].as_array().unwrap().len(), 1);
+    assert_eq!(page2["complete"], true);
+    assert_eq!(page2["commit"], page1["commit"]);
 
-    // 4. removeMembers
-    let t0 = std::time::Instant::now();
-    let jwt = mint_service_jwt_es256(
-        authority_did,
-        &authority_key,
-        &aud,
-        "com.atproto.memberspace.removeMembers",
-    );
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/xrpc/com.atproto.memberspace.removeMembers")
-                .header("authorization", format!("Bearer {jwt}"))
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&json!({
-                        "space": space_uri,
-                        "dids": [outsider_did],
-                    }))
-                    .unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(
-        t0.elapsed() < max_write_latency,
-        "removeMembers blocked on stalled webhook: {:?}",
-        t0.elapsed()
-    );
-
-    // 5. removeWriter
-    let t0 = std::time::Instant::now();
-    let jwt = mint_service_jwt_es256(
-        authority_did,
+    // Mutate Space via removeWriter -> counters & inventory_lthash_state stay exact,
+    // and old cursor returns 409 SnapshotChanged.
+    let remove_jwt = mint_service_jwt_es256(
+        authority,
         &authority_key,
         &aud,
         "com.atproto.space.removeWriter",
     );
-    let resp = app
+    let remove_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/xrpc/com.atproto.space.removeWriter")
-                .header("authorization", format!("Bearer {jwt}"))
                 .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {remove_jwt}"))
                 .body(Body::from(
                     serde_json::to_vec(&json!({
-                        "space": space_uri,
-                        "repo": fixture.sender_did,
+                        "space": space,
+                        "repo": third_did,
                     }))
                     .unwrap(),
                 ))
@@ -4901,378 +5093,186 @@ async fn space_host_write_handlers_return_immediately_when_webhook_server_stalls
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(
-        t0.elapsed() < max_write_latency,
-        "removeWriter blocked on stalled webhook: {:?}",
-        t0.elapsed()
-    );
+    assert_eq!(remove_resp.status(), StatusCode::OK);
+    assert_all_invariants(&pool, &space).await;
 
-    stall_server.abort();
-}
-
-#[tokio::test]
-async fn space_host_concurrent_fanout_delivers_to_17_healthy_subscribers_without_waiting_on_3_stalled(
-) {
-    let _env = SPACE_HOST_ENV.lock().await;
-    let authority_did = "did:web:concurrent-authority.routing.example.com";
-    std::env::set_var("SERVICE_DID", authority_did);
-    std::env::set_var(
-        "SELF_ENDPOINT",
-        "https://concurrent-authority.routing.example.com",
-    );
-
-    let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
-    let pool = db.connect(4).await;
-    common::http_acceptance::ensure_fence(&pool).await;
-    let fixture = seed_clean_slate_application_fixture(&pool, false, authority_did, None)
-        .await
-        .expect("seed group conversation");
-    let space_uri: String = sqlx::query_scalar(
-        "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
-    )
-    .bind(fixture.conversation_id)
-    .fetch_one(&pool)
-    .await
-    .expect("conversation_spaces row");
-
-    let healthy_tokens = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
-    let healthy_tokens_clone = Arc::clone(&healthy_tokens);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_addr = listener.local_addr().unwrap();
-    let mock_url = format!("http://{mock_addr}");
-
-    let mock_router = Router::new()
-        .route(
-            "/xrpc/com.atproto.space.confirmRegistration",
-            post(|Json(body): Json<Value>| async move {
-                Json(json!({ "challenge": body["challenge"] }))
-            }),
-        )
-        .route(
-            "/xrpc/com.atproto.space.notifySpaceUpdate",
-            post(
-                move |State(recorded): State<Arc<Mutex<Vec<(String, String)>>>>,
-                      Json(body): Json<Value>| async move {
-                    let token = body["token"].as_str().unwrap_or_default().to_string();
-                    let update_type = body["update"]["$type"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string();
-                    if token.starts_with("stalled-") {
-                        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-                        return StatusCode::OK;
-                    }
-                    recorded.lock().unwrap().push((token, update_type));
-                    StatusCode::OK
-                },
-            ),
-        )
-        .with_state(healthy_tokens_clone);
-    let mock_server = tokio::spawn(async move {
-        let _ = axum::serve(listener, mock_router).await;
-    });
-
-    let authority_key = P256SigningKey::from_bytes((&[0x81u8; 32]).into()).unwrap();
-    let sender_key = P256SigningKey::from_bytes((&[0x82u8; 32]).into()).unwrap();
-    let host_runtime = Arc::new(SpaceHostRuntime::new(
-        pool.clone(),
-        SpaceHostConfig::for_test(authority_did.to_string(), authority_key),
-    ));
-    host_runtime.register_test_did_endpoint(
-        &fixture.sender_did,
-        sender_key.verifying_key(),
-        &mock_url,
-    );
-    let app = space_host_router(Arc::clone(&host_runtime));
-
-    // Mint one valid credential for sender_did to attach 20 subscribers (3 stalled + 17 healthy),
-    // plus 1 expired subscriber and 1 withdrawn subscriber to exercise the batched auth check.
-    let now_sec = Utc::now().timestamp().max(0) as u64;
-    let sender_pop = P256SigningKey::from_bytes((&[0x83u8; 32]).into()).unwrap();
-    let sender_kid = did_key(&P256PublicKey::from(sender_pop.verifying_key()));
-    let sender_del = mint_delegation(
-        &fixture.sender_did,
-        &sender_key,
-        &space_uri,
-        &sender_kid,
-        "conc-del-sender",
+    let (stale_resp, _, _) = inventory_page(
+        &app,
+        &pop_key,
+        &credential,
+        authority,
+        &authority_key,
         now_sec,
-    );
-    let auth_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/xrpc/com.atproto.space.authorizeSpaceSync")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&json!({
-                        "space": space_uri,
-                        "delegationToken": sender_del,
-                        "credentialKey": sender_kid,
-                        "notify": {
-                            "endpoint": mock_url,
-                            "token": "stalled-syncer-token-00",
-                        },
-                    }))
-                    .unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(auth_resp.status(), StatusCode::OK);
-
-    let cred_jti: String = sqlx::query_scalar(
-        "SELECT jti FROM chat.space_credential_jtis WHERE space_uri = $1 AND writer_did = $2 LIMIT 1",
+        &space,
+        Some(&cursor1),
+        2,
     )
-    .bind(&space_uri)
-    .bind(&fixture.sender_did)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-
-    let now = Utc::now();
-    let future_exp = now + chrono::Duration::minutes(10);
-    let past_exp = now - chrono::Duration::minutes(1);
-
-    // Insert the remaining 2 stalled subscribers (stalled-1, stalled-2) and 17 healthy subscribers.
-    for idx in 1..3 {
-        sqlx::query(
-            "INSERT INTO chat.conversation_space_subscribers \
-                (space_uri, endpoint_url, token, grantee_did, credential_jti, confirmed, expires_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7)",
-        )
-        .bind(&space_uri)
-        .bind(&mock_url)
-        .bind(format!("stalled-syncer-token-{idx:02}"))
-        .bind(&fixture.sender_did)
-        .bind(&cred_jti)
-        .bind(future_exp)
-        .bind(now)
-        .execute(&pool)
-        .await
-        .unwrap();
-    }
-    for idx in 0..17 {
-        sqlx::query(
-            "INSERT INTO chat.conversation_space_subscribers \
-                (space_uri, endpoint_url, token, grantee_did, credential_jti, confirmed, expires_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7)",
-        )
-        .bind(&space_uri)
-        .bind(&mock_url)
-        .bind(format!("healthy-syncer-token-{idx:02}"))
-        .bind(&fixture.sender_did)
-        .bind(&cred_jti)
-        .bind(future_exp)
-        .bind(now)
-        .execute(&pool)
-        .await
-        .unwrap();
-    }
-    // Insert 1 expired subscriber (should receive #registrationExpired).
-    sqlx::query(
-        "INSERT INTO chat.conversation_space_subscribers \
-            (space_uri, endpoint_url, token, grantee_did, credential_jti, confirmed, expires_at, updated_at) \
-         VALUES ($1, $2, 'expired-syncer-token-01', $3, $4, TRUE, $5, $6)",
+    .await;
+    assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
+    let stale_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(stale_resp.into_body(), 65_536)
+            .await
+            .unwrap(),
     )
-    .bind(&space_uri)
-    .bind(&mock_url)
-    .bind(&fixture.sender_did)
-    .bind(&cred_jti)
-    .bind(past_exp)
-    .bind(now)
-    .execute(&pool)
-    .await
     .unwrap();
+    assert_eq!(stale_body["error"], "SnapshotChanged");
 
-    // Trigger notifyRepoUpdate; all 17 healthy + 1 expired should arrive concurrently in < 2s
-    // while the 3 stalled targets are still hanging on their 15s sleep.
-    let t0 = std::time::Instant::now();
-    let aud = format!("{authority_did}#atproto_mls");
-    let jwt = mint_service_jwt_es256(
-        &fixture.sender_did,
-        &sender_key,
-        &aud,
-        "com.atproto.space.notifyRepoUpdate",
+    // Re-inserting a record for the previously removed writer restores exact state.
+    assert_eq!(
+        put_rec(third_did, &third_key, "3k2inc000099", "reborn")
+            .await
+            .status(),
+        StatusCode::OK
     );
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/xrpc/com.atproto.space.notifyRepoUpdate")
-                .header("authorization", format!("Bearer {jwt}"))
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&json!({
-                        "space": space_uri,
-                        "repo": fixture.sender_did,
-                        "repoRev": "3k2concaaaaaa",
-                        "data": { "$bytes": base64::engine::general_purpose::STANDARD.encode([0x22u8; 32]) },
-                    }))
-                    .unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(
-        t0.elapsed() < std::time::Duration::from_secs(2),
-        "notifyRepoUpdate must return immediately: {:?}",
-        t0.elapsed()
-    );
-
-    // Wait up to 3 seconds for all 17 healthy + 1 expired deliveries to arrive concurrently
-    // (proving we did NOT wait serially on the 3 stalled endpoints which take 10s each).
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    loop {
-        let count = healthy_tokens.lock().unwrap().len();
-        if count >= 18 {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "expected 17 healthy + 1 expired deliveries concurrently within 3s, got {count}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-
-    {
-        let log = healthy_tokens.lock().unwrap();
-        let healthy_count = log
-            .iter()
-            .filter(|(tok, ty)| {
-                tok.starts_with("healthy-syncer-token-") && ty == "com.atproto.space.defs#repoWrite"
-            })
-            .count();
-        let expired_count = log
-            .iter()
-            .filter(|(tok, ty)| {
-                tok == "expired-syncer-token-01"
-                    && ty == "com.atproto.space.notifySpaceUpdate#registrationExpired"
-            })
-            .count();
-        assert_eq!(
-            healthy_count, 17,
-            "all 17 healthy targets must receive #repoWrite"
-        );
-        assert_eq!(
-            expired_count, 1,
-            "expired subscriber must receive #registrationExpired"
-        );
-    }
-
-    mock_server.abort();
+    assert_all_invariants(&pool, &space).await;
 }
 
 #[tokio::test]
-async fn chat_runtime_post_commit_hooks_reuse_shared_space_host_runtime_did_cache() {
+async fn migration_20261230000001_backfills_counters_and_creates_gin_index() {
     let _env = SPACE_HOST_ENV.lock().await;
-    let authority_did = "did:web:shared-rt-authority.routing.example.com";
-    std::env::set_var("SERVICE_DID", authority_did);
-    std::env::set_var(
-        "SELF_ENDPOINT",
-        "https://shared-rt-authority.routing.example.com",
-    );
+    let authority = "did:web:ds-backfill.example.com";
+    std::env::set_var("SERVICE_DID", authority);
 
-    let db = common::fresh_db::fresh_fully_migrated_db("chat_space_host_").await;
+    let _migration_guard = common::fresh_db::acquire_migration_lock().await;
+    let db = common::fresh_db::DisposableDatabase::mint("chat_space_host_").await;
     let pool = db.connect(4).await;
-    common::http_acceptance::ensure_fence(&pool).await;
-    let fixture = seed_clean_slate_application_fixture(&pool, false, authority_did, None)
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query("SET chat.operation_claim_activation_approved = 'handlers-and-legacy-apis-sealed'")
+        .execute(&mut *conn)
         .await
-        .expect("seed group conversation");
-    let space_uri: String = sqlx::query_scalar(
+        .unwrap();
+
+    // Apply all migrations strictly BEFORE 20261230000001.
+    let prior_entries: Vec<sqlx::migrate::Migration> = sqlx::migrate!("./migrations")
+        .migrations
+        .iter()
+        .filter(|m| m.version < 20261230000001)
+        .cloned()
+        .collect();
+    #[derive(Debug)]
+    struct SliceSource(Vec<sqlx::migrate::Migration>);
+    impl<'s> sqlx::migrate::MigrationSource<'s> for SliceSource {
+        fn resolve(
+            self,
+        ) -> futures::future::BoxFuture<
+            's,
+            Result<Vec<sqlx::migrate::Migration>, sqlx::error::BoxDynError>,
+        > {
+            Box::pin(async move { Ok(self.0) })
+        }
+    }
+    let prior_migrator = sqlx::migrate::Migrator::new(SliceSource(prior_entries))
+        .await
+        .unwrap();
+    prior_migrator.run_direct(&mut *conn).await.unwrap();
+    sqlx::query("RESET chat.operation_claim_activation_approved")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    common::http_acceptance::ensure_fence(&pool).await;
+    let fixture = seed_clean_slate_application_fixture(&pool, false, authority, None)
+        .await
+        .unwrap();
+    let space: String = sqlx::query_scalar(
         "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0",
     )
     .bind(fixture.conversation_id)
     .fetch_one(&pool)
     .await
-    .expect("conversation_spaces row");
-
-    let (mock_url, recorded_notices) = start_mock_pds_and_syncer().await;
-    let authority_key = P256SigningKey::from_bytes((&[0x91u8; 32]).into()).unwrap();
-    let sender_key = P256SigningKey::from_bytes((&[0x92u8; 32]).into()).unwrap();
-
-    let shared_space_runtime = Arc::new(SpaceHostRuntime::new(
-        pool.clone(),
-        SpaceHostConfig::for_test(authority_did.to_string(), authority_key),
-    ));
-    // Seed directly into `did_cache` (NOT test_did_overrides) so repeated revocations prove
-    // warm `did_cache` hits on the shared `SpaceHostRuntime`.
-    shared_space_runtime.seed_did_cache_entry(
-        &fixture.sender_did,
-        sender_key.verifying_key(),
-        &mock_url,
-    );
-
-    let spawner = Arc::new(catbird_server::sim_hooks::QueuedTaskSpawner::new());
-    let sse_state = Arc::new(catbird_server::realtime::SseState::new(16));
-    let chat_runtime = catbird_server::handlers::chat::ChatRuntime::from_env(sse_state)
-        .expect("build ChatRuntime from env")
-        .with_spawner(Arc::clone(&spawner) as _)
-        .with_space_host_runtime(Arc::clone(&shared_space_runtime));
-
-    assert!(
-        Arc::ptr_eq(
-            chat_runtime
-                .space_host_runtime()
-                .expect("shared space host runtime attached"),
-            &shared_space_runtime
-        ),
-        "ChatRuntime must hold the exact shared Arc<SpaceHostRuntime>"
-    );
-
-    // Seed sender as a writer in the Space.
-    let now = Utc::now();
-    sqlx::query(
-        "INSERT INTO chat.conversation_space_writers (space_uri, writer_did, repo_rev, space_rev, data_cid, updated_at) \
-         VALUES ($1, $2, '3k2shared0001', '3k2shared0001', $3, $4) \
-         ON CONFLICT (space_uri, writer_did) DO NOTHING",
-    )
-    .bind(&space_uri)
-    .bind(&fixture.sender_did)
-    .bind(&[0x33u8; 32][..])
-    .bind(now)
-    .execute(&pool)
-    .await
     .unwrap();
 
-    // Run two post-commit device revocation hooks with fresh active JTIs each time.
-    for round in 1..=2 {
+    // Seed pre-migration writers and records.
+    let now = Utc::now();
+    for (writer, recs) in [
+        (
+            &fixture.sender_did,
+            vec![("r1", vec![1u8; 10]), ("r2", vec![2u8; 25])],
+        ),
+        (&fixture.recipient_did, vec![("r3", vec![3u8; 40])]),
+    ] {
         sqlx::query(
-            "INSERT INTO chat.space_credential_jtis (jti, space_uri, writer_did, expires_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO chat.conversation_space_writers \
+                 (space_uri, writer_did, repo_rev, space_rev, data_cid, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
-        .bind(format!("shared-cache-jti-{round}"))
-        .bind(&space_uri)
-        .bind(&fixture.sender_did)
-        .bind(now + chrono::Duration::minutes(10))
+        .bind(&space)
+        .bind(writer)
+        .bind("3k2bf00000001")
+        .bind(if writer == &fixture.sender_did {
+            "3k2bf00000001"
+        } else {
+            "3k2bf00000002"
+        })
+        .bind(vec![0xabu8; 32])
         .bind(now)
         .execute(&pool)
         .await
         .unwrap();
-
-        chat_runtime.spawn_post_commit_device_revoked(&pool, &fixture.sender_did);
-        spawner.drain_all().await;
+        for (rkey, bytes) in recs {
+            sqlx::query(
+                "INSERT INTO chat.conversation_space_records \
+                     (space_uri, writer_did, collection, rkey, cid, record_cbor, repo_rev, updated_at) \
+                 VALUES ($1, $2, 'blue.catbird.partridge.test', $3, 'bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', $4, '3k2bf00000001', $5)",
+            )
+            .bind(&space)
+            .bind(writer)
+            .bind(rkey)
+            .bind(bytes)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
     }
 
-    assert!(
-        shared_space_runtime.did_cache_hits() >= 2,
-        "post-commit hooks must reuse shared SpaceHostRuntime and hit did_cache on repeated revocations, got {}",
-        shared_space_runtime.did_cache_hits()
-    );
-    let rev_count = recorded_notices
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|n| n.path == "/xrpc/com.atproto.space.notifyCredentialsRevoked")
-        .count();
-    assert_eq!(
-        rev_count, 2,
-        "both post-commit revocations must deliver notifyCredentialsRevoked"
-    );
+    // Apply the forward migration on top of the populated database.
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::migrate!("./migrations")
+        .run_direct(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    let (space_recs, space_bytes, inv_state): (i64, i64, Option<Vec<u8>>) = sqlx::query_as(
+        "SELECT record_count, total_bytes, inventory_lthash_state \
+           FROM chat.conversation_spaces \
+          WHERE space_uri = $1",
+    )
+    .bind(&space)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(space_recs, 3);
+    assert_eq!(space_bytes, 75);
+    assert!(inv_state.is_none());
+
+    let (sender_recs, sender_bytes, sender_lt): (i64, i64, Option<Vec<u8>>) = sqlx::query_as(
+        "SELECT record_count, total_bytes, lt_hash_state \
+           FROM chat.conversation_space_writers \
+          WHERE space_uri = $1 AND writer_did = $2",
+    )
+    .bind(&space)
+    .bind(&fixture.sender_did)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sender_recs, 2);
+    assert_eq!(sender_bytes, 35);
+    assert!(sender_lt.is_none());
+
+    let (peer_recs, peer_bytes, peer_lt): (i64, i64, Option<Vec<u8>>) = sqlx::query_as(
+        "SELECT record_count, total_bytes, lt_hash_state \
+           FROM chat.conversation_space_writers \
+          WHERE space_uri = $1 AND writer_did = $2",
+    )
+    .bind(&space)
+    .bind(&fixture.recipient_did)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(peer_recs, 1);
+    assert_eq!(peer_bytes, 40);
+    assert!(peer_lt.is_none());
 }
