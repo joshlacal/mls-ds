@@ -1567,7 +1567,8 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
 
     def test_workflow_triggers_on_scripts_directory(self):
         workflow = WORKFLOW.read_text()
-        self.assertGreaterEqual(workflow.count("- 'scripts/**'"), 2)
+        self.assertIn("- 'scripts/**'", workflow)
+        self.assertIn("--include 'scripts/**'", workflow)
 
     def test_sql_scripts_default_to_rollback_and_protect_sessions(self):
         sql_files = sorted(self.cutover_dir.glob("*.sql"))
@@ -3047,7 +3048,16 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
         job_names = set(re.findall(r"^  ([a-zA-Z0-9_-]+):\s*$", jobs_block, re.M))
         self.assertEqual(
             job_names,
-            {"test", "db-integration-tests", "build", "security-scan-pr", "security-scan"},
+            {
+                "changes",
+                "test-run",
+                "test",
+                "db-integration-tests-run",
+                "db-integration-tests",
+                "build",
+                "security-scan-pr",
+                "security-scan",
+            },
         )
         for match in re.finditer(r"^\s*-?\s*uses:\s*(\S+)", self.workflow_text, re.M):
             self.assertRegex(match.group(1), r"@[0-9a-f]{40}$", match.group(1))
@@ -3096,6 +3106,504 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
                 wf.read_text(),
                 f"{wf.name} must not add zizmor ignore exceptions",
             )
+
+    @staticmethod
+    def _compile_gha_glob(pattern):
+        parts = ["^"]
+        i = 0
+        n = len(pattern)
+        while i < n:
+            if pattern[i : i + 3] == "**/":
+                parts.append("(?:.*/)?")
+                i += 3
+            elif pattern[i : i + 3] == "/**":
+                parts.append("/.*")
+                i += 3
+            elif pattern[i : i + 2] == "**":
+                parts.append(".*")
+                i += 2
+            elif pattern[i] == "*":
+                parts.append("[^/]*")
+                i += 1
+            elif pattern[i] == "?":
+                parts.append("[^/]")
+                i += 1
+            else:
+                parts.append(re.escape(pattern[i]))
+                i += 1
+        parts.append("$")
+        return re.compile("".join(parts))
+
+    @classmethod
+    def _parse_pr_trigger(cls, workflow_path):
+        on_block = cls._extract_top_level_block(workflow_path.read_text(encoding="utf-8"), "on")
+        lines = on_block.splitlines()
+        pr = None
+        pr_indent = None
+        current_key = None
+        key_indent = None
+
+        def strip_scalar(raw):
+            val = raw.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                return val[1:-1]
+            return val
+
+        for raw_line in lines:
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip(" "))
+            if pr is None:
+                if stripped.startswith("pull_request:"):
+                    pr = {}
+                    pr_indent = indent
+                continue
+            if indent <= pr_indent:
+                break
+            if stripped.startswith("- "):
+                item = stripped[2:].strip()
+                if item and item[0] not in ("'", '"') and " #" in item:
+                    item = item.split(" #", 1)[0].strip()
+                if current_key is not None and key_indent is not None and indent >= key_indent:
+                    pr.setdefault(current_key, []).append(strip_scalar(item))
+                continue
+            if ":" in stripped:
+                key, _, rest = stripped.partition(":")
+                current_key = strip_scalar(key)
+                key_indent = indent
+                rest = rest.strip()
+                if rest and not rest.startswith("#"):
+                    if rest.startswith("[") and rest.endswith("]"):
+                        inner = rest[1:-1].strip()
+                        pr[current_key] = [strip_scalar(x) for x in inner.split(",")] if inner else []
+                    else:
+                        pr[current_key] = strip_scalar(rest)
+                else:
+                    pr[current_key] = []
+        return pr
+
+    @classmethod
+    def _workflow_runs_on_pr(cls, workflow_path, changed_files, event_type="synchronize"):
+        pr = cls._parse_pr_trigger(workflow_path)
+        if pr is None:
+            return False
+        types = pr.get("types")
+        if types is not None and event_type not in types:
+            return False
+        paths = pr.get("paths")
+        if paths is not None:
+            return any(
+                any(cls._compile_gha_glob(pat).match(path) is not None for pat in paths)
+                for path in changed_files
+            )
+        paths_ignore = pr.get("paths-ignore")
+        if paths_ignore is not None:
+            return any(
+                not any(cls._compile_gha_glob(pat).match(path) is not None for pat in paths_ignore)
+                for path in changed_files
+            )
+        return True
+
+    @classmethod
+    def _mls_deploy_code_jobs_run_on_pr(cls, changed_files):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        patterns = re.findall(r"--include\s+'([^']+)'", text)
+        if not patterns:
+            raise AssertionError("No --include patterns found in mls-deploy.yml changes job")
+        return any(
+            any(cls._compile_gha_glob(pat).match(path) is not None for pat in patterns)
+            for path in changed_files
+        )
+
+    @classmethod
+    def _extract_job_if_expr(cls, workflow_path, job_name):
+        lines = workflow_path.read_text(encoding="utf-8").splitlines()
+        in_jobs = False
+        job_indent = None
+        in_job = False
+        for idx, raw_line in enumerate(lines):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip(" "))
+            if not in_jobs:
+                if indent == 0 and stripped == "jobs:":
+                    in_jobs = True
+                continue
+            if indent == 0:
+                break
+            if not in_job:
+                if stripped == f"{job_name}:":
+                    in_job = True
+                    job_indent = indent
+                continue
+            if indent <= job_indent:
+                break
+            if stripped.startswith("if:"):
+                rest = stripped[len("if:") :].strip()
+                if rest in (">", ">-", "|", "|-"):
+                    if_indent = indent
+                    parts = []
+                    for next_line in lines[idx + 1 :]:
+                        next_stripped = next_line.strip()
+                        if not next_stripped:
+                            continue
+                        next_indent = len(next_line) - len(next_line.lstrip(" "))
+                        if next_indent <= if_indent:
+                            break
+                        parts.append(next_stripped)
+                    return " ".join(parts)
+                return rest
+        return None
+
+    @classmethod
+    def _eval_gha_expr(cls, expr, *, event_name, action=None, added_label=None, pr_labels=(), detect_should_run="", failed=False, cancelled=False):
+        label_set = set(pr_labels)
+        replacements = [
+            (
+                "!contains(github.event.pull_request.labels.*.name, 'run-sibling-heads')",
+                str("run-sibling-heads" not in label_set),
+            ),
+            (
+                "contains(github.event.pull_request.labels.*.name, 'run-sibling-heads')",
+                str("run-sibling-heads" in label_set),
+            ),
+            (
+                "github.event.label.name == 'run-sibling-heads'",
+                str(added_label == "run-sibling-heads"),
+            ),
+            (
+                "github.event.action == 'labeled'",
+                str(action == "labeled"),
+            ),
+            (
+                "github.event.action != 'labeled'",
+                str(action != "labeled"),
+            ),
+            (
+                "github.event_name == 'pull_request'",
+                str(event_name == "pull_request"),
+            ),
+            (
+                "github.event_name != 'pull_request'",
+                str(event_name != "pull_request"),
+            ),
+            (
+                "needs.detect.outputs.should_run == 'true'",
+                str(detect_should_run == "true"),
+            ),
+            (
+                "!failure()",
+                str(not failed),
+            ),
+            (
+                "!cancelled()",
+                str(not cancelled),
+            ),
+        ]
+        py_expr = expr
+        for token, val in replacements:
+            py_expr = py_expr.replace(token, val)
+        py_expr = py_expr.replace("&&", " and ").replace("||", " or ")
+        # Ensure every expression atom was substituted before evaluating.
+        if re.search(r"github\.|needs\.|failure\(|cancelled\(", py_expr):
+            raise AssertionError(f"Unsubstituted GitHub expression in sibling-heads.yml: {py_expr}")
+        return bool(eval(py_expr, {"__builtins__": {}}, {}))
+
+    @classmethod
+    def _eval_sibling_heads_detect_paths(cls, changed_files):
+        text = SIBLING_HEADS_WORKFLOW.read_text(encoding="utf-8")
+        match = re.search(r'case "\$path" in\s*\n\s*([^\n]+)\)', text)
+        if not match:
+            raise AssertionError("Could not find path case matcher in sibling-heads.yml")
+        case_pattern = match.group(1).strip()
+        script = (
+            "should_run=false\n"
+            "while IFS= read -r path; do\n"
+            '  case "$path" in\n'
+            f"    {case_pattern})\n"
+            "      should_run=true\n"
+            "      break\n"
+            "      ;;\n"
+            "  esac\n"
+            "done\n"
+            'printf "%s" "$should_run"\n'
+        )
+        res = subprocess.run(
+            ["bash", "-c", script],
+            input="\n".join(changed_files) + ("\n" if changed_files else ""),
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        return res.stdout.strip()
+
+    @classmethod
+    def _eval_sibling_heads_job(
+        cls,
+        event_name,
+        action=None,
+        added_label=None,
+        pr_labels=(),
+        changed_files=(),
+    ):
+        if event_name == "pull_request":
+            pr = cls._parse_pr_trigger(SIBLING_HEADS_WORKFLOW)
+            if pr is None:
+                return False
+            types = pr.get("types")
+            if types is not None and action not in types:
+                return False
+
+        detect_expr = cls._extract_job_if_expr(SIBLING_HEADS_WORKFLOW, "detect")
+        detect_runs = True if detect_expr is None else cls._eval_gha_expr(
+            detect_expr,
+            event_name=event_name,
+            action=action,
+            added_label=added_label,
+            pr_labels=pr_labels,
+        )
+        detect_should_run = cls._eval_sibling_heads_detect_paths(changed_files) if detect_runs else ""
+
+        heads_expr = cls._extract_job_if_expr(SIBLING_HEADS_WORKFLOW, "heads")
+        if heads_expr is None:
+            return True
+        return cls._eval_gha_expr(
+            heads_expr,
+            event_name=event_name,
+            action=action,
+            added_label=added_label,
+            pr_labels=pr_labels,
+            detect_should_run=detect_should_run,
+        )
+
+    def test_pr_trigger_filters_preserve_security_audit_required_checks_sqlx_and_bot_filter(self):
+        # Required branch-protection check names stay intact in mls-deploy.yml.
+        ruleset = json.loads((REPO / ".github" / "rulesets" / "main-protection.json").read_text(encoding="utf-8"))
+        required_contexts = {
+            check["context"]
+            for rule in ruleset["rules"]
+            if rule.get("type") == "required_status_checks"
+            for check in rule["parameters"]["required_status_checks"]
+        }
+        self.assertEqual(
+            required_contexts,
+            {"Run Tests", "DB-gated regression suites (--include-ignored)"},
+        )
+        for ctx in required_contexts:
+            self.assertIn(f"name: {ctx}", self.workflow_text)
+
+        # Pinned prebuilt sqlx-cli (both action SHA and tool version) is used across all migration workflows.
+        pinned_install = "taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87"
+        pinned_tool = "tool: sqlx-cli@0.8.6"
+        expected_tool_counts = {
+            WORKFLOW: 2,
+            SIBLING_HEADS_WORKFLOW: 1,
+            SIBLING_REPIN_WORKFLOW: 1,
+        }
+        for wf_path, expected_count in expected_tool_counts.items():
+            text = wf_path.read_text(encoding="utf-8")
+            self.assertNotIn("cargo install sqlx-cli", text, wf_path.name)
+            self.assertIn(pinned_install, text, wf_path.name)
+            self.assertEqual(text.count(pinned_tool), expected_count, wf_path.name)
+            self.assertNotRegex(text, r"(?m)^\s*tool:\s*sqlx-cli\s*$", wf_path.name)
+
+        # Bot filter and docs ignore stay intact in claude-code-review.yml.
+        claude_review = self.workflows_dir / "claude-code-review.yml"
+        claude_text = claude_review.read_text(encoding="utf-8")
+        self.assertIn(
+            "if: github.event.sender.type != 'Bot' && github.event.pull_request.user.type != 'Bot'",
+            claude_text,
+        )
+
+        # sibling-heads.yml keeps read-only permissions, depends on detect, runs automatically
+        # for pin/manifest/lockfile changes, supports manual dispatch, and allows opt-in via
+        # the run-sibling-heads label for unrelated changes (including subsequent sync commits).
+        heads_text = SIBLING_HEADS_WORKFLOW.read_text(encoding="utf-8")
+        heads_perms = self._extract_top_level_block(heads_text, "permissions")
+        self.assertEqual(
+            [line.strip() for line in heads_perms.splitlines() if line.strip()],
+            ["contents: read", "packages: read"],
+        )
+        self.assertIn("needs: detect", heads_text)
+        heads_pr = self._parse_pr_trigger(SIBLING_HEADS_WORKFLOW)
+        self.assertIsNotNone(heads_pr)
+        for required_type in ("opened", "synchronize", "reopened", "labeled"):
+            self.assertIn(required_type, heads_pr.get("types", []))
+
+        # Daily repin workflow keeps its schedule and workflow_dispatch triggers.
+        repin_on = self._extract_top_level_block(SIBLING_REPIN_WORKFLOW.read_text(encoding="utf-8"), "on")
+        self.assertRegex(repin_on, r"(?m)^  schedule:$")
+        self.assertRegex(repin_on, r"(?m)^  workflow_dispatch:$")
+
+        sibling_heads_cases = [
+            # Manual dispatch always runs.
+            ("workflow_dispatch", None, None, (), (), True),
+            # Unlabeled pin, dependency manifest, and lockfile updates automatically run heads.
+            ("pull_request", "opened", None, (), (".github/sibling-pins.json",), True),
+            ("pull_request", "synchronize", None, (), (".github/sibling-pins.json",), True),
+            ("pull_request", "reopened", None, (), (".github/sibling-pins.json",), True),
+            ("pull_request", "synchronize", None, (), ("Cargo.toml",), True),
+            ("pull_request", "synchronize", None, (), ("server/Cargo.toml",), True),
+            ("pull_request", "synchronize", None, (), ("e2e-tests/Cargo.toml",), True),
+            ("pull_request", "opened", None, (), ("Cargo.lock",), True),
+            ("pull_request", "synchronize", None, (), ("Cargo.lock",), True),
+            ("pull_request", "synchronize", None, (), ("e2e-tests/Cargo.lock",), True),
+            ("pull_request", "synchronize", None, (), ("e2e-birdaemon/Cargo.lock",), True),
+            ("pull_request", "synchronize", None, (), ("README.md", ".github/sibling-pins.json"), True),
+            # Attaching the opt-in label runs the job for unrelated changes.
+            ("pull_request", "labeled", "run-sibling-heads", ("run-sibling-heads",), ("server/src/main.rs",), True),
+            ("pull_request", "labeled", "run-sibling-heads", ("run-sibling-heads",), ("README.md",), True),
+            # Attaching an unrelated label does not run the job (even if opt-in label or pin change is present).
+            ("pull_request", "labeled", "documentation", ("documentation",), ("README.md",), False),
+            ("pull_request", "labeled", "documentation", ("run-sibling-heads", "documentation"), ("README.md",), False),
+            ("pull_request", "labeled", "documentation", ("documentation",), (".github/sibling-pins.json",), False),
+            # Subsequent synchronized commits honor an already attached opt-in label for unrelated changes.
+            ("pull_request", "synchronize", None, ("run-sibling-heads",), ("server/src/main.rs",), True),
+            ("pull_request", "synchronize", None, ("run-sibling-heads", "bug"), ("docs/guide.md",), True),
+            ("pull_request", "opened", None, ("run-sibling-heads",), ("server/src/main.rs",), True),
+            ("pull_request", "reopened", None, ("run-sibling-heads",), ("server/src/main.rs",), True),
+            # Negative cases: unlabeled unrelated docs and non-manifest files skip heads.
+            ("pull_request", "opened", None, (), ("README.md",), False),
+            ("pull_request", "synchronize", None, (), ("docs/self-hosted-runner.md",), False),
+            ("pull_request", "reopened", None, (), ("docs/guide.md", "README.md"), False),
+            ("pull_request", "synchronize", None, (), ("docs/Cargo.toml.md",), False),
+            ("pull_request", "synchronize", None, (), ("server/src/main.rs",), False),
+            ("pull_request", "synchronize", None, ("bug",), ("server/src/main.rs",), False),
+        ]
+        for event_name, action, added_label, pr_labels, changed_files, expected in sibling_heads_cases:
+            with self.subTest(
+                case="sibling-heads-opt-in",
+                event_name=event_name,
+                action=action,
+                added_label=added_label,
+                pr_labels=pr_labels,
+                changed_files=changed_files,
+            ):
+                self.assertEqual(
+                    self._eval_sibling_heads_job(
+                        event_name,
+                        action=action,
+                        added_label=added_label,
+                        pr_labels=pr_labels,
+                        changed_files=changed_files,
+                    ),
+                    expected,
+                )
+
+        # security-audit.yml keeps its existing unfiltered pull_request trigger alongside
+        # push, schedule, and workflow_dispatch so every PR continues to be audited.
+        security_audit = self.workflows_dir / "security-audit.yml"
+        sec_on = self._extract_top_level_block(security_audit.read_text(encoding="utf-8"), "on")
+        self.assertRegex(sec_on, r"(?m)^  push:$")
+        self.assertRegex(sec_on, r"(?m)^  pull_request:$")
+        self.assertRegex(sec_on, r"(?m)^  schedule:$")
+        self.assertRegex(sec_on, r"(?m)^  workflow_dispatch:$")
+        sec_pr = self._parse_pr_trigger(security_audit)
+        self.assertEqual(sec_pr, {}, "security-audit.yml pull_request trigger must remain unfiltered")
+        for audit_path in (
+            "Cargo.toml",
+            "server/Cargo.toml",
+            "e2e-tests/Cargo.toml",
+            "e2e-birdaemon/Cargo.toml",
+            "Cargo.lock",
+            "e2e-tests/Cargo.lock",
+            "e2e-birdaemon/Cargo.lock",
+            "deny.toml",
+            "osv-scanner.toml",
+            "e2e-tests/osv-scanner.toml",
+            "e2e-birdaemon/osv-scanner.toml",
+            ".github/sibling-pins.json",
+            ".github/scripts/checkout-siblings.sh",
+            ".github/workflows/security-audit.yml",
+            "server/src/main.rs",
+            "README.md",
+        ):
+            with self.subTest(audit_path=audit_path):
+                self.assertTrue(
+                    self._workflow_runs_on_pr(security_audit, [audit_path]),
+                    f"security-audit.yml must trigger for {audit_path}",
+                )
+
+        # Docs-only PRs skip filtered PR workflows (and mls-deploy.yml's code jobs while keeping
+        # its pull_request trigger unfiltered so required status checks always report), while
+        # keeping security-audit.yml active and skipping sibling-heads.yml when unlabeled.
+        workflow_lint = self.workflows_dir / "workflow-lint.yml"
+        for docs_files in (["README.md"], ["docs/self-hosted-runner.md"], ["docs/guide.md", "README.md"]):
+            for wf_path in (claude_review, workflow_lint):
+                with self.subTest(case="docs-only", files=docs_files, workflow=wf_path.name):
+                    self.assertFalse(
+                        self._workflow_runs_on_pr(wf_path, docs_files),
+                        f"{wf_path.name} should not run on docs-only PR {docs_files}",
+                    )
+            with self.subTest(case="docs-only", files=docs_files, workflow="mls-deploy.yml"):
+                self.assertTrue(
+                    self._workflow_runs_on_pr(WORKFLOW, docs_files),
+                    f"mls-deploy.yml should report required checks on docs-only PR {docs_files}",
+                )
+                self.assertFalse(
+                    self._mls_deploy_code_jobs_run_on_pr(docs_files),
+                    f"mls-deploy.yml code jobs should not run on docs-only PR {docs_files}",
+                )
+            with self.subTest(case="docs-only", files=docs_files, workflow="security-audit.yml"):
+                self.assertTrue(
+                    self._workflow_runs_on_pr(security_audit, docs_files),
+                    f"security-audit.yml should keep running on docs-only PR {docs_files}",
+                )
+            with self.subTest(case="docs-only", files=docs_files, workflow="sibling-heads.yml"):
+                self.assertFalse(
+                    self._eval_sibling_heads_job(
+                        "pull_request",
+                        action="synchronize",
+                        pr_labels=(),
+                        changed_files=docs_files,
+                    ),
+                    "sibling-heads.yml job must not run on unlabeled docs-only PR",
+                )
+
+        # Single-workflow PRs trigger only the matching path-filtered workflow(s) + lint/review,
+        # while security-audit.yml keeps running on all PRs and sibling-heads.yml stays opt-in.
+        single_workflow_cases = {
+            ".github/workflows/security-audit.yml": {
+                "mls-deploy.yml": False,
+                "security-audit.yml": True,
+                "workflow-lint.yml": True,
+                "claude-code-review.yml": True,
+            },
+            ".github/workflows/mls-deploy.yml": {
+                "mls-deploy.yml": True,
+                "security-audit.yml": True,
+                "workflow-lint.yml": True,
+                "claude-code-review.yml": True,
+            },
+            ".github/workflows/workflow-lint.yml": {
+                "mls-deploy.yml": False,
+                "security-audit.yml": True,
+                "workflow-lint.yml": True,
+                "claude-code-review.yml": True,
+            },
+            ".github/workflows/claude-code-review.yml": {
+                "mls-deploy.yml": False,
+                "security-audit.yml": True,
+                "workflow-lint.yml": True,
+                "claude-code-review.yml": True,
+            },
+        }
+        for changed_wf, expected in single_workflow_cases.items():
+            for wf_name, should_run in expected.items():
+                with self.subTest(case="single-workflow", changed=changed_wf, workflow=wf_name):
+                    actual = (
+                        self._mls_deploy_code_jobs_run_on_pr([changed_wf])
+                        if wf_name == "mls-deploy.yml"
+                        else self._workflow_runs_on_pr(self.workflows_dir / wf_name, [changed_wf])
+                    )
+                    self.assertEqual(
+                        actual,
+                        should_run,
+                        f"unexpected trigger for {wf_name} when editing only {changed_wf}",
+                    )
 
 
 class RepoHygieneTests(unittest.TestCase):
