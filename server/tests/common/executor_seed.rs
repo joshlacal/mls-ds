@@ -65,6 +65,7 @@ use crate::chat_protocol::state_machine::{
     ZeroLeafLeave,
 };
 use crate::chat_protocol::validation::ed25519_key_id;
+#[allow(clippy::duplicate_mod)]
 #[path = "frozen_public_state.rs"]
 mod frozen_public_state;
 
@@ -1287,7 +1288,7 @@ async fn seed_genuine_creation_graph_inner(
     sqlx::query("INSERT INTO chat.transitions(transition_id,conversation_id,kind,actor_did,actor_device_id,actor_key_id,actor_auth_generation,actor_role,actor_device_status,signed_request_bytes,unsigned_projection_bytes,signing_transcript_bytes,request_digest,signature,next_generation,next_state_version,metadata_snapshot_id,entry_seq,accepted_at) VALUES($1,$2,'creation',$3,$4,$5,1,'admin','active',$6,$7,$8,$9,$10,0,0,$11,1,$12)")
         .bind(creation_transition_id).bind(conversation_id).bind(actor_did).bind(actor_device_id).bind(actor_key_id).bind(&signed_request).bind(&unsigned_projection).bind(&signing_transcript).bind(&request_digest).bind(&signature).bind(metadata_snapshot_id).bind(at).execute(&mut *tx).await.expect("insert creation transition");
     sqlx::query("INSERT INTO chat.generation_states(conversation_id,generation,state_version,group_id,epoch,group_context_hash,confirmation_tag,lifecycle,state_kind,producing_transition_id,public_snapshot_bytes,snapshot_sha256,tree_summary_bytes,tree_summary_sha256,leaf_count,created_at) VALUES($1,0,0,$2,0,$3,$4,'active','creation',$5,$6,$7,$8,$9,1,$10)")
-        .bind(conversation_id).bind(&group_id).bind(&group_context_hash).bind(&confirmation_tag).bind(creation_transition_id).bind(&snapshot).bind(&snapshot_sha256).bind(&tree_summary).bind(&tree_summary_sha).bind(at).execute(&mut *tx).await.expect("insert creation state");
+        .bind(conversation_id).bind(&group_id).bind(&group_context_hash).bind(&confirmation_tag).bind(creation_transition_id).bind(&snapshot).bind(&snapshot_sha256).bind(&tree_summary).bind(tree_summary_sha).bind(at).execute(&mut *tx).await.expect("insert creation state");
     sqlx::query("INSERT INTO chat.participants(participant_period_id,conversation_id,user_did,status,role,role_transition_id,role_changed_at,created_by_did,created_by_device_id,current_membership,created_at) VALUES($1,$2,$3,'active','admin',$4,$5,$3,$6,true,$5)")
         .bind(participant_period_id).bind(conversation_id).bind(actor_did).bind(creation_transition_id).bind(at).bind(actor_device_id).execute(&mut *tx).await.expect("insert participant");
     sqlx::query("INSERT INTO chat.member_devices(leaf_period_id,participant_period_id,conversation_id,generation,user_did,device_id,leaf_index,basic_credential,leaf_signature_key,leaf_key_id,leaf_auth_generation,origin,joined_state_version,joined_transition_id,joined_seq,active,created_at) VALUES($1,$2,$3,0,$4,$5,0,$6,$7,$8,1,'genesis',0,$9,1,true,$10)")
@@ -5650,7 +5651,7 @@ pub(crate) mod genuine_terminal_fixture {
         .await;
 
         let cid = creation_graph.conversation_id;
-        let row: (
+        type IntervalRemovalFixtureRow = (
             Uuid,
             Uuid,
             Uuid,
@@ -5663,7 +5664,8 @@ pub(crate) mod genuine_terminal_fixture {
             String,
             i64,
             i64,
-        ) = sqlx::query_as(
+        );
+        let row: IntervalRemovalFixtureRow = sqlx::query_as(
             r#"SELECT participant.participant_period_id,
                       leaf.leaf_period_id,
                       interval.membership_interval_id,
@@ -5802,7 +5804,7 @@ pub(crate) mod genuine_terminal_fixture {
                 .await;
         let cid = dynamic.graph.creation_graph.conversation_id;
         let invitee = &dynamic.graph.invitee;
-        let row: (
+        type ResetIntervalFixtureRow = (
             Uuid,
             Uuid,
             Uuid,
@@ -5817,7 +5819,8 @@ pub(crate) mod genuine_terminal_fixture {
             String,
             i64,
             i64,
-        ) = sqlx::query_as(
+        );
+        let row: ResetIntervalFixtureRow = sqlx::query_as(
             r#"SELECT participant.participant_period_id,
                       leaf.leaf_period_id,
                       interval.membership_interval_id,
@@ -6070,7 +6073,7 @@ pub(crate) mod genuine_terminal_fixture {
             reset_request_id: request.request_id,
             received_at: request_at,
             expires_at,
-            prior: graph.committed.coordinate().clone(),
+            prior: *graph.committed.coordinate(),
         }
     }
 }
@@ -6906,7 +6909,6 @@ pub async fn seed_genuine_key_package_with_status_at(
 /// The acceptance `ExecutionContext` for an invitee accepting (used by the
 /// fulfillment scenario). Actor = the invitee (member/active), audience = the two
 /// current devices, recovery_open bound to the invitee's participant period.
-#[allow(clippy::too_many_arguments)]
 /// `applied_at` is the instant every durable row this acceptance writes is
 /// stamped with — including `leaf_recovery_requests.requested_at` and
 /// `key_package_reservations.created_at`, which the prior-bound release CAS later

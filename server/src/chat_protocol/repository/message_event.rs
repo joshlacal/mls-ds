@@ -5,4 +5,5 @@
 //! The merged lines carried byte-identical copies of this helper (main kept it
 //! in `delivery`, encrypted-requests moved it here); this module now re-exports
 //! the single `delivery` definition so the two cannot drift.
+#[allow(unused_imports)]
 pub(crate) use super::delivery::append_message_available_event;

@@ -434,7 +434,7 @@ pub async fn chat_device_keys(
     did: &str,
     page: &PageReq,
 ) -> LabyrinthResult<(Vec<ChatKeyRow>, Option<String>)> {
-    let mut rows: Vec<(
+    type RowTuple437 = (
         String,
         Uuid,
         Vec<u8>,
@@ -442,7 +442,8 @@ pub async fn chat_device_keys(
         Option<DateTime<Utc>>,
         String,
         String,
-    )> = sqlx::query_as(
+    );
+    let mut rows: Vec<RowTuple437> = sqlx::query_as(
         "SELECT k.key_id, k.device_id, k.signing_public_key, k.created_at, \
                 COALESCE(k.revoked_at, d.revoked_at), d.status, d.verification_tier \
            FROM chat.device_keys k \

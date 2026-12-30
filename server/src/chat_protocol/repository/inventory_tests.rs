@@ -1,4 +1,3 @@
-use crate::common;
 mod inventory_bridge {
     use crate::chat_protocol::dpop::{seal_read_admission, ReadAdmissionAttempt};
     use crate::chat_protocol::read_authority::{
@@ -95,6 +94,7 @@ mod inventory_bridge {
         device: LockedReadDeviceAuthority,
         inventory_session_id: Uuid,
     ) -> Result<VerifiedInventoryFence, ()> {
+        #[allow(clippy::type_complexity)]
         let row: Option<(
             Uuid,
             String,
@@ -467,7 +467,7 @@ async fn get_devices_excludes_revoked_devices() {
     let revoked = seed_revoked_device(&pool, &did, now).await;
 
     let mut tx = pool.begin().await.expect("begin");
-    let devices = get_devices(&mut tx, &[did.clone()])
+    let devices = get_devices(&mut tx, std::slice::from_ref(&did))
         .await
         .expect("get_devices executes");
     tx.rollback().await.expect("rollback");
@@ -979,7 +979,7 @@ async fn seed_session_shape(
     .bind(fence.protocol_instance_id)
     .bind(&fence.cursor_key_id)
     .bind(retained_floor)
-    .bind(&sealed.nonce)
+    .bind(sealed.nonce)
     .bind(&sealed.ciphertext)
     .execute(&mut *tx)
     .await
@@ -1285,12 +1285,12 @@ fn mint_and_seal_successor_seed(
 }
 
 /// Insert one unserved page receipt (replica of inventory.rs
-/// `insert_page_receipt_unserved`), mint + seal the successor under the
+/// `insert_page_receipt_unserved`), mint and seal the successor under the
 /// receipt's OWN created/expires instants (replica of `mint_and_seal_successor`
-/// + `serve_page_receipt_row`), and mark the receipt served. `domain_text` +
-/// `endpoint_nsid` are the receipt row's own columns (the served shape check
-/// binds them to the closed set). Returns the served whole-second instant and
-/// the sealed successor (only when `has_more=true`).
+/// and `serve_page_receipt_row`), and mark the receipt served. `domain_text`
+/// and `endpoint_nsid` are the receipt row's own columns (the served shape
+/// check binds them to the closed set). Returns the served whole-second
+/// instant and the sealed successor (only when `has_more=true`).
 #[allow(clippy::too_many_arguments)]
 async fn serve_page_receipt_seed(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -1746,6 +1746,7 @@ async fn session_creation_shape_proves_all_three_complete_and_false_consumed() {
 
     // The six proofs: all three *_complete true with count-0/empty-digest
     // evidence, all three *_consumed false with NULL consumed instants.
+    #[allow(clippy::type_complexity)]
     let (
         conversations_complete,
         welcomes_complete,
@@ -4133,9 +4134,8 @@ async fn production_paging_entrypoints_serve_and_replay_the_full_receipt_chain()
             )),
         "the served response embeds the identical decrypted session capability"
     );
-    assert_eq!(
-        conversations_consumed_state(&pool, session_id).await.0,
-        false,
+    assert!(
+        !conversations_consumed_state(&pool, session_id).await.0,
         "a nonfinal initial serve never consumes the domain"
     );
 
@@ -4943,7 +4943,7 @@ fn d2_receipt_sql_and_response_shapes_are_source_pinned() {
 // ===========================================================================
 
 #[cfg(feature = "test-support")]
-use common::http_acceptance as http;
+use crate::common::http_acceptance as http;
 #[cfg(feature = "test-support")]
 #[tokio::test]
 async fn http_get_devices_accepts_exact_device_and_rejects_did_device_and_jkt_drift() {

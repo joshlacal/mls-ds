@@ -98,10 +98,12 @@ jobs:
       packages: read
     env:
       # This shipping-feature workspace links many large Rust test binaries. Keep
-      # CI artifacts compact; debug information is not part of the test gate
-      # and previously exhausted the hosted runner before tests could start.
+      # CI artifacts compact; debug information and incremental compilation caches
+      # across multiple feature sets are not part of the test gate (nor cached by
+      # rust-cache) and otherwise exhaust the hosted runner disk.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     
     services:
       postgres:
@@ -119,13 +121,29 @@ jobs:
           - 5432:5432
 
     steps:
+      - name: Prepare fresh job-owned workspace
+        id: job_workspace
+        run: |
+          ws="${GITHUB_WORKSPACE%/}"
+          mkdir -p "${ws}/.ci-jobs"
+          job_dir=$(mktemp -d "${ws}/.ci-jobs/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-XXXXXX")
+          rel_dir="${job_dir#"${ws}/"}"
+          {
+            echo "parent_dir=${job_dir}"
+            echo "parent_rel=${rel_dir}"
+            echo "repo_dir=${job_dir}/mls-ds"
+            echo "repo_rel=${rel_dir}/mls-ds"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: ${{ steps.job_workspace.outputs.repo_rel }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: Reclaim runner disk for Rust test artifacts
+        if: runner.environment == 'github-hosted'
         run: |
           # mls-ds does not use the preinstalled mobile, .NET, or Haskell
           # SDKs. Removing them from this ephemeral runner prevents the
@@ -136,25 +154,32 @@ jobs:
       - name: Clone pinned sibling repos
         # server/ needs Petrel, PetrelCatbird, and labyrinth; e2e-tests/ also needs
         # catbird-mls and its atproto-spaces sibling. Only e2e-birdaemon/ needs
-        # ../BIRDaemon, and CI does not
-        # build it.
-        run: ./.github/scripts/checkout-siblings.sh Petrel PetrelCatbird catbird-atproto catbird-mls labyrinth
+        # ../BIRDaemon, and CI does not build it. Check out into the fresh
+        # job-owned parent directory so pre-existing siblings outside the
+        # checkout are never touched.
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}
+        env:
+          JOB_PARENT_DIR: ${{ steps.job_workspace.outputs.parent_dir }}
+        run: ./.github/scripts/checkout-siblings.sh --dest "$JOB_PARENT_DIR" Petrel PetrelCatbird catbird-atproto catbird-mls labyrinth
 
       - name: Setup Rust
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}
         run: |
           set -euo pipefail
           rustup install
           rustup show active-toolchain
 
       - name: Cache Rust dependencies
+        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
-            server
-            e2e-tests
+            ${{ steps.job_workspace.outputs.repo_rel }}/server
+            ${{ steps.job_workspace.outputs.repo_rel }}/e2e-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install ripgrep (required by static policy lint scripts)
+        if: runner.environment == 'github-hosted'
         run: sudo apt-get install -y ripgrep
 
       - name: Install cargo-machete
@@ -163,15 +188,17 @@ jobs:
           tool: cargo-machete@0.9.1
 
       - name: Check unused dependencies
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}
         run: cargo machete
 
       - name: Check Rust formatting
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}
         run: |
           cargo fmt --all --check
           (cd e2e-tests && cargo fmt --all --check)
 
       - name: Run linting
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         run: |
           # --all-targets covers tests/benches/examples in addition to
           # --lib --bins. Don't drop back to --lib --bins without a concrete
@@ -179,13 +206,15 @@ jobs:
           cargo clippy --all-targets --features namespace-bluecatbird,server-bin -- -D warnings
 
       - name: Type-check every target
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         # The steps below run a chosen list of test targets. Most of the others
         # are never built here, and twelve of them stopped compiling in December
         # 2026 without any check noticing. Type-checking all of them is cheap
         # next to linking them, and keeps a target that CI does not run from
         # rotting unseen.
-        run: cargo check --locked --all-targets --features test-support,sim
+        run: |
+          cargo check --locked --all-targets --features test-support,sim
+          cargo check --locked --no-default-features --features namespace-bluecatbird,server-bin --lib --bins
 
       - name: Install cargo-deny
         uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
@@ -193,30 +222,36 @@ jobs:
           tool: cargo-deny
 
       - name: Check duplicate dependency bans (cargo-deny)
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}
         run: cargo-deny --workspace check bans
 
       - name: Log redaction lint
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         run: |
           ./scripts/log_redaction_lint.sh
 
       - name: Federation static policy lint
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}
         run: |
           ./server/scripts/did_web_builder_lint.sh
           ./server/scripts/check_idempotency_schema.sh
 
       - name: Deployment policy lint
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}
         run: |
           ./server/scripts/check_deploy_policy.sh
           ./server/scripts/check_chat_production_proof_policy.sh
+          ./server/scripts/check_lint_policy.sh
           ./server/scripts/check_codegen_guardrails.sh
 
       - name: Repository hygiene lint
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}
         run: python3 server/scripts/check_repo_hygiene.py
 
       - name: Verify operations script safety
         # The local-only database reset guard, migration-log redaction, this
         # workflow's test targets and features, and the federation compose fixtures.
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}
         run: python3 server/scripts/test_ops_safety.py
 
       - name: Install sqlx-cli
@@ -224,7 +259,7 @@ jobs:
           cargo install sqlx-cli --no-default-features --features postgres --locked
 
       - name: Run migrations
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
           PGOPTIONS: "-c chat.operation_claim_activation_approved=handlers-and-legacy-apis-sealed"
@@ -232,7 +267,7 @@ jobs:
           sqlx migrate run
 
       - name: Run tests
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           # Tests look for TEST_DATABASE_URL (with fallback to localhost:5433
           # which matches the dev compose stack). CI's Postgres service
@@ -247,7 +282,7 @@ jobs:
           cargo test --bins --features namespace-bluecatbird,server-bin
 
       - name: Run integration tests
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
           TEST_DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
@@ -274,13 +309,13 @@ jobs:
       - name: Build federation-test Docker image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          context: .
-          file: ./server/Dockerfile
+          context: ${{ steps.job_workspace.outputs.repo_rel }}
+          file: ${{ steps.job_workspace.outputs.repo_rel }}/server/Dockerfile
           target: federation-test
           build-contexts: |
-            petrel=../Petrel/rust
-            petrel-catbird=../PetrelCatbird/rust/petrel-catbird
-            labyrinth-protocol=../labyrinth/labyrinth-protocol
+            petrel=${{ steps.job_workspace.outputs.parent_rel }}/Petrel/rust
+            petrel-catbird=${{ steps.job_workspace.outputs.parent_rel }}/PetrelCatbird/rust/petrel-catbird
+            labyrinth=${{ steps.job_workspace.outputs.parent_rel }}/labyrinth
           tags: mls-ds-federation-test:ci
           push: false
           load: true
@@ -289,10 +324,49 @@ jobs:
       - name: Run two-node federation lifecycle
         # The BIRDaemon-driven cutover test lives in e2e-birdaemon/, so this
         # crate builds without a BIRDaemon checkout.
-        working-directory: ./e2e-tests
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/e2e-tests
         env:
           FEDERATION_TEST_IMAGE: mls-ds-federation-test:ci
         run: cargo test --locked --test federation_two_node -- --ignored --test-threads=1
+
+      - name: Reclaim Docker disk before clean-slate reset/recovery E2E
+        if: runner.environment == 'github-hosted'
+        run: |
+          docker image rm -f mls-ds-federation-test:ci || true
+          docker buildx prune -af || true
+          docker system prune -af || true
+          df -h /
+
+      - name: Build clean-slate federation fixture for live reset/recovery E2E
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
+        run: cargo build --locked --features test-support --bin clean_slate_federation_fixture
+
+      - name: Run live leaf recovery and reset E2E suite
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/e2e-tests
+        env:
+          CLEAN_SLATE_PG_ADMIN_URL: postgresql://catbird:test_password@127.0.0.1:5432/postgres
+        run: cargo test --locked --features labyrinth --test leaf_recovery_reset_live -- --test-threads=1
+
+      - name: Clean up job-owned workspace
+        if: always()
+        env:
+          JOB_PARENT_DIR: ${{ steps.job_workspace.outputs.parent_dir }}
+        run: |
+          if [ -n "${JOB_PARENT_DIR:-}" ] && [ -d "${JOB_PARENT_DIR}" ]; then
+            case "${JOB_PARENT_DIR}" in
+              *"/.."|*"/../"*|"../"*|"..")
+                echo "Refusing to remove unsafe path: ${JOB_PARENT_DIR}" >&2
+                exit 1
+                ;;
+              "${GITHUB_WORKSPACE%/}/.ci-jobs/"?*)
+                rm -rf -- "${JOB_PARENT_DIR}"
+                ;;
+              *)
+                echo "Refusing to remove non-job-owned path: ${JOB_PARENT_DIR}" >&2
+                exit 1
+                ;;
+            esac
+          fi
 
   # N33: the `#[ignore]`-gated DB regressions in `db_tests` and the handler,
   # Labyrinth and clock-determinism suites below only execute with a live Postgres. Without
@@ -310,24 +384,44 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
 
     steps:
+      - name: Prepare fresh job-owned workspace
+        id: job_workspace
+        run: |
+          ws="${GITHUB_WORKSPACE%/}"
+          mkdir -p "${ws}/.ci-jobs"
+          job_dir=$(mktemp -d "${ws}/.ci-jobs/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-XXXXXX")
+          rel_dir="${job_dir#"${ws}/"}"
+          {
+            echo "parent_dir=${job_dir}"
+            echo "parent_rel=${rel_dir}"
+            echo "repo_dir=${job_dir}/mls-ds"
+            echo "repo_rel=${rel_dir}/mls-ds"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: ${{ steps.job_workspace.outputs.repo_rel }}
           persist-credentials: false
 
       - name: Clone pinned sibling repos
-        run: ./.github/scripts/checkout-siblings.sh Petrel PetrelCatbird labyrinth
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}
+        env:
+          JOB_PARENT_DIR: ${{ steps.job_workspace.outputs.parent_dir }}
+        run: ./.github/scripts/checkout-siblings.sh --dest "$JOB_PARENT_DIR" Petrel PetrelCatbird labyrinth
 
       - name: Setup Rust
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}
         run: |
           set -euo pipefail
           rustup install
           rustup show active-toolchain
 
       - name: Cache Rust dependencies
+        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: server
+          workspaces: ${{ steps.job_workspace.outputs.repo_rel }}/server
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Not a service container: through Docker port mapping PostgreSQL sees
@@ -335,38 +429,36 @@ jobs:
       # (validate_sim_reset_target, server/src/sim_hooks.rs) refuses any
       # non-loopback server. Host networking keeps inet_server_addr() at
       # 127.0.0.1 so the deterministic clock test can run unchanged.
-      - name: Start PostgreSQL on the host network
-        run: |
-          docker run -d --name postgres --network host \
-            -e POSTGRES_HOST_AUTH_METHOD=trust \
-            -e POSTGRES_USER=anonymous \
-            -e POSTGRES_DB=catbird_chat_protocol_test_20260722 \
-            postgres:16
-          for _ in $(seq 1 60); do
-            docker exec postgres pg_isready -h 127.0.0.1 -p 5432 && exit 0
-            sleep 2
-          done
-          docker logs postgres
-          exit 1
+      # Uses a unique per-job container name and records its container ID so
+      # pre-existing containers (such as `postgres`) are never touched.
+      - name: Start disposable PostgreSQL on the host network
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}
+        env:
+          PG_STATE_FILE: ${{ runner.temp }}/job-postgres-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}.env
+        run: ./.github/scripts/job-postgres.sh start --state-file "$PG_STATE_FILE"
 
       - name: Create legacy migration identities
         env:
           MAINTENANCE_DATABASE_URL: postgresql://anonymous@127.0.0.1:5432/postgres
         run: |
-          psql "$MAINTENANCE_DATABASE_URL" --set ON_ERROR_STOP=on --command "CREATE ROLE runner LOGIN CREATEDB"
+          RUNNER_USER="$(id -un)"
+          psql "$MAINTENANCE_DATABASE_URL" --set ON_ERROR_STOP=on --command "CREATE ROLE \"${RUNNER_USER}\" LOGIN CREATEDB"
+          if [ "${RUNNER_USER}" != "runner" ]; then
+            psql "$MAINTENANCE_DATABASE_URL" --set ON_ERROR_STOP=on --command "CREATE ROLE runner LOGIN CREATEDB"
+          fi
           psql "$MAINTENANCE_DATABASE_URL" --set ON_ERROR_STOP=on --command "CREATE ROLE catbird NOLOGIN"
-          psql "$MAINTENANCE_DATABASE_URL" --set ON_ERROR_STOP=on --command "CREATE DATABASE catbird OWNER runner"
+          psql "$MAINTENANCE_DATABASE_URL" --set ON_ERROR_STOP=on --command "CREATE DATABASE catbird OWNER \"${RUNNER_USER}\""
           # postgres:16 leaves CREATE on schema public to the database owner
-          # only, so the unnamed-user steps below (OS user runner) must own
-          # the test database or sqlx cannot create _sqlx_migrations.
-          psql "$MAINTENANCE_DATABASE_URL" --set ON_ERROR_STOP=on --command "ALTER DATABASE catbird_chat_protocol_test_20260722 OWNER TO runner"
+          # only, so the unnamed-user steps below (OS user) must own the test
+          # database or sqlx cannot create _sqlx_migrations.
+          psql "$MAINTENANCE_DATABASE_URL" --set ON_ERROR_STOP=on --command "ALTER DATABASE catbird_chat_protocol_test_20260722 OWNER TO \"${RUNNER_USER}\""
 
       - name: Install sqlx-cli
         run: |
           cargo install sqlx-cli --no-default-features --features postgres --locked
 
       - name: Run migrations
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
           PGOPTIONS: "-c chat.operation_claim_activation_approved=handlers-and-legacy-apis-sealed"
@@ -374,7 +466,7 @@ jobs:
           sqlx migrate run
 
       - name: Verify the clean chat migration catalog
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
           CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
@@ -384,7 +476,7 @@ jobs:
         run: cargo test --locked --features sim,test-support --test clean_chat_empty_preflight -- --include-ignored --test-threads=1
 
       - name: Run DB and relationship regression suites
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
           TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -404,7 +496,7 @@ jobs:
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/relationship-verdicts.log"
 
       - name: Run pruning and Nov-12 Spaces regressions
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
           TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -416,7 +508,7 @@ jobs:
         # superuser selected by PGUSER. Serialize each binary's tests because
         # they deliberately vary process-wide service identity settings.
         run: |
-          cargo test --locked --features sim,test-support \
+          cargo test --locked --features sim,test-support,compat-servers \
             --test w2d_multidevice_pruning_and_spaces_nov12 \
             --test entry_payload_pruning_and_contiguity \
             -- --test-threads=1
@@ -427,7 +519,7 @@ jobs:
           grep -Fq "test result: ok. 4 passed; 0 failed" "$RUNNER_TEMP/expiry-sweep.log"
 
       - name: Verify invitation limits and the import exemption
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
           CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
@@ -439,7 +531,7 @@ jobs:
             -- --test-threads=1 invitation_quota hostile_custom_guc
 
       - name: Verify inline event authority and replay
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
           CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
@@ -455,7 +547,7 @@ jobs:
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/inline-room-replay.log"
 
       - name: Verify device revocation with stale target state
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
           CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
@@ -470,7 +562,7 @@ jobs:
           grep -Fq "test result: ok. 4 passed; 0 failed" "$RUNNER_TEMP/revoke-stale-state.log"
 
       - name: Run moderation label tests
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
           TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -482,7 +574,7 @@ jobs:
           cargo test --locked --features sim,test-support --test moderation_labels -- --test-threads=1
 
       - name: Run Labyrinth integration tests
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
           TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -504,10 +596,10 @@ jobs:
         # their own. Serialize tests because the harness varies process-wide
         # cutover configuration while constructing runtimes.
         run: |
-          cargo test --locked --features sim,test-support --test labyrinth_directory --test labyrinth_retention --test labyrinth_recovery_shares --test labyrinth_account_deletion -- --test-threads=1
+          cargo test --locked --features sim,test-support,compat-servers --test labyrinth_directory --test labyrinth_retention --test labyrinth_recovery_shares --test labyrinth_account_deletion -- --test-threads=1
 
       - name: Run deterministic clock and federated send regressions
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
           TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -520,14 +612,14 @@ jobs:
         # not a speed budget. Its disposable database takes the superuser reset
         # path, as in the local gate.
         run: |
-          cargo test --locked --features sim,test-support --test deterministic_server_clock_test
-          cargo test --locked --features sim,test-support --test federation_group_and_space_relay \
+          cargo test --locked --features sim,test-support,compat-servers --test deterministic_server_clock_test
+          cargo test --locked --features sim,test-support,compat-servers --test federation_group_and_space_relay \
             a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_homes \
             -- --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/federated-send-ack.log"
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/federated-send-ack.log"
 
       - name: Run invite-link and join-request integration tests
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
           TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -541,7 +633,7 @@ jobs:
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/remote-invite-membership-order.log"
 
       - name: Run authenticated handler regressions
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
           TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -562,7 +654,7 @@ jobs:
       # reviewed clean-protocol manifest and refuse any other schema; tests that
       # need the current schema mint their own database.
       - name: Run the library test suite
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
           CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
@@ -584,6 +676,37 @@ jobs:
           name: generated-transition-handler-receipts
           path: ${{ runner.temp }}/generated-transition-handlers
           if-no-files-found: warn
+
+      - name: Clean up job-owned PostgreSQL container
+        if: always()
+        env:
+          JOB_REPO_DIR: ${{ steps.job_workspace.outputs.repo_dir }}
+          PG_STATE_FILE: ${{ runner.temp }}/job-postgres-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}.env
+        run: |
+          if [ -n "${JOB_REPO_DIR:-}" ] && [ -x "${JOB_REPO_DIR}/.github/scripts/job-postgres.sh" ]; then
+            "${JOB_REPO_DIR}/.github/scripts/job-postgres.sh" cleanup --state-file "$PG_STATE_FILE"
+          fi
+
+      - name: Clean up job-owned workspace
+        if: always()
+        env:
+          JOB_PARENT_DIR: ${{ steps.job_workspace.outputs.parent_dir }}
+        run: |
+          if [ -n "${JOB_PARENT_DIR:-}" ] && [ -d "${JOB_PARENT_DIR}" ]; then
+            case "${JOB_PARENT_DIR}" in
+              *"/.."|*"/../"*|"../"*|"..")
+                echo "Refusing to remove unsafe path: ${JOB_PARENT_DIR}" >&2
+                exit 1
+                ;;
+              "${GITHUB_WORKSPACE%/}/.ci-jobs/"?*)
+                rm -rf -- "${JOB_PARENT_DIR}"
+                ;;
+              *)
+                echo "Refusing to remove non-job-owned path: ${JOB_PARENT_DIR}" >&2
+                exit 1
+                ;;
+            esac
+          fi
 
   build:
     name: Build and Push Docker Image
@@ -647,7 +770,7 @@ jobs:
           build-contexts: |
             petrel=../Petrel/rust
             petrel-catbird=../PetrelCatbird/rust/petrel-catbird
-            labyrinth-protocol=../labyrinth/labyrinth-protocol
+            labyrinth=../labyrinth
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
