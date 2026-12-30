@@ -3171,6 +3171,92 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
             )
         return True
 
+    @classmethod
+    def _extract_job_if_expr(cls, workflow_path, job_name):
+        lines = workflow_path.read_text(encoding="utf-8").splitlines()
+        in_jobs = False
+        job_indent = None
+        in_job = False
+        for idx, raw_line in enumerate(lines):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip(" "))
+            if not in_jobs:
+                if indent == 0 and stripped == "jobs:":
+                    in_jobs = True
+                continue
+            if indent == 0:
+                break
+            if not in_job:
+                if stripped == f"{job_name}:":
+                    in_job = True
+                    job_indent = indent
+                continue
+            if indent <= job_indent:
+                break
+            if stripped.startswith("if:"):
+                rest = stripped[len("if:") :].strip()
+                if rest in (">", ">-", "|", "|-"):
+                    if_indent = indent
+                    parts = []
+                    for next_line in lines[idx + 1 :]:
+                        next_stripped = next_line.strip()
+                        if not next_stripped:
+                            continue
+                        next_indent = len(next_line) - len(next_line.lstrip(" "))
+                        if next_indent <= if_indent:
+                            break
+                        parts.append(next_stripped)
+                    return " ".join(parts)
+                return rest
+        return None
+
+    @classmethod
+    def _eval_sibling_heads_job(cls, event_name, action=None, added_label=None, pr_labels=()):
+        if event_name == "pull_request":
+            pr = cls._parse_pr_trigger(SIBLING_HEADS_WORKFLOW)
+            if pr is None:
+                return False
+            types = pr.get("types")
+            if types is not None and action not in types:
+                return False
+        expr = cls._extract_job_if_expr(SIBLING_HEADS_WORKFLOW, "heads")
+        if expr is None:
+            return True
+
+        label_set = set(pr_labels)
+        replacements = [
+            (
+                "contains(github.event.pull_request.labels.*.name, 'run-sibling-heads')",
+                str("run-sibling-heads" in label_set),
+            ),
+            (
+                "github.event.label.name == 'run-sibling-heads'",
+                str(added_label == "run-sibling-heads"),
+            ),
+            (
+                "github.event.action == 'labeled'",
+                str(action == "labeled"),
+            ),
+            (
+                "github.event.action != 'labeled'",
+                str(action != "labeled"),
+            ),
+            (
+                "github.event_name != 'pull_request'",
+                str(event_name != "pull_request"),
+            ),
+        ]
+        py_expr = expr
+        for token, val in replacements:
+            py_expr = py_expr.replace(token, val)
+        py_expr = py_expr.replace("&&", " and ").replace("||", " or ")
+        # Ensure every expression atom was substituted before evaluating.
+        if re.search(r"github\.", py_expr):
+            raise AssertionError(f"Unsubstituted GitHub expression in sibling-heads.yml: {py_expr}")
+        return bool(eval(py_expr, {"__builtins__": {}}, {}))
+
     def test_pr_trigger_filters_preserve_security_audit_required_checks_sqlx_and_bot_filter(self):
         # Required branch-protection check names stay intact in mls-deploy.yml.
         ruleset = json.loads((REPO / ".github" / "rulesets" / "main-protection.json").read_text(encoding="utf-8"))
@@ -3187,13 +3273,20 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
         for ctx in required_contexts:
             self.assertIn(f"name: {ctx}", self.workflow_text)
 
-        # Pinned prebuilt sqlx-cli is carried forward across all migration workflows.
+        # Pinned prebuilt sqlx-cli (both action SHA and tool version) is used across all migration workflows.
         pinned_install = "taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87"
-        for wf_path in (WORKFLOW, SIBLING_HEADS_WORKFLOW, SIBLING_REPIN_WORKFLOW):
+        pinned_tool = "tool: sqlx-cli@0.8.6"
+        expected_tool_counts = {
+            WORKFLOW: 2,
+            SIBLING_HEADS_WORKFLOW: 1,
+            SIBLING_REPIN_WORKFLOW: 1,
+        }
+        for wf_path, expected_count in expected_tool_counts.items():
             text = wf_path.read_text(encoding="utf-8")
             self.assertNotIn("cargo install sqlx-cli", text, wf_path.name)
             self.assertIn(pinned_install, text, wf_path.name)
-            self.assertIn("tool: sqlx-cli", text, wf_path.name)
+            self.assertEqual(text.count(pinned_tool), expected_count, wf_path.name)
+            self.assertNotRegex(text, r"(?m)^\s*tool:\s*sqlx-cli\s*$", wf_path.name)
 
         # Bot filter and docs ignore stay intact in claude-code-review.yml.
         claude_review = self.workflows_dir / "claude-code-review.yml"
@@ -3203,20 +3296,61 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
             claude_text,
         )
 
-        # sibling-heads.yml is opt-in via the run-sibling-heads label on pull requests.
-        heads_text = SIBLING_HEADS_WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn(
-            "if: github.event_name != 'pull_request' || github.event.label.name == 'run-sibling-heads'",
-            heads_text,
-        )
+        # sibling-heads.yml is opt-in via the run-sibling-heads label on pull requests:
+        # it triggers on label creation AND honors an already attached label on subsequent
+        # synchronized commits, reopened PRs, and manual dispatch without running on unlabeled PRs.
+        heads_pr = self._parse_pr_trigger(SIBLING_HEADS_WORKFLOW)
+        self.assertIsNotNone(heads_pr)
+        for required_type in ("opened", "synchronize", "reopened", "labeled"):
+            self.assertIn(required_type, heads_pr.get("types", []))
 
-        # security-audit.yml keeps push, schedule, workflow_dispatch, and triggers on
-        # root + harness-specific osv-scanner.toml policies (including #183 paths).
+        sibling_heads_cases = [
+            # Manual dispatch always runs.
+            ("workflow_dispatch", None, None, (), True),
+            # Attaching the opt-in label runs the job.
+            ("pull_request", "labeled", "run-sibling-heads", ("run-sibling-heads",), True),
+            # Attaching an unrelated label does not run the job (even if opt-in label was already attached).
+            ("pull_request", "labeled", "documentation", ("documentation",), False),
+            ("pull_request", "labeled", "documentation", ("run-sibling-heads", "documentation"), False),
+            # Subsequent synchronized commits honor an already attached opt-in label.
+            ("pull_request", "synchronize", None, ("run-sibling-heads",), True),
+            ("pull_request", "synchronize", None, ("run-sibling-heads", "bug"), True),
+            ("pull_request", "synchronize", None, (), False),
+            ("pull_request", "synchronize", None, ("bug",), False),
+            # Opened and reopened PRs honor an already attached opt-in label and skip unlabeled PRs.
+            ("pull_request", "opened", None, (), False),
+            ("pull_request", "opened", None, ("run-sibling-heads",), True),
+            ("pull_request", "reopened", None, (), False),
+            ("pull_request", "reopened", None, ("run-sibling-heads",), True),
+        ]
+        for event_name, action, added_label, pr_labels, expected in sibling_heads_cases:
+            with self.subTest(
+                case="sibling-heads-opt-in",
+                event_name=event_name,
+                action=action,
+                added_label=added_label,
+                pr_labels=pr_labels,
+            ):
+                self.assertEqual(
+                    self._eval_sibling_heads_job(
+                        event_name,
+                        action=action,
+                        added_label=added_label,
+                        pr_labels=pr_labels,
+                    ),
+                    expected,
+                )
+
+        # security-audit.yml keeps its existing unfiltered pull_request trigger alongside
+        # push, schedule, and workflow_dispatch so every PR continues to be audited.
         security_audit = self.workflows_dir / "security-audit.yml"
         sec_on = self._extract_top_level_block(security_audit.read_text(encoding="utf-8"), "on")
         self.assertRegex(sec_on, r"(?m)^  push:$")
+        self.assertRegex(sec_on, r"(?m)^  pull_request:$")
         self.assertRegex(sec_on, r"(?m)^  schedule:$")
         self.assertRegex(sec_on, r"(?m)^  workflow_dispatch:$")
+        sec_pr = self._parse_pr_trigger(security_audit)
+        self.assertEqual(sec_pr, {}, "security-audit.yml pull_request trigger must remain unfiltered")
         for audit_path in (
             "Cargo.toml",
             "server/Cargo.toml",
@@ -3232,6 +3366,8 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
             ".github/sibling-pins.json",
             ".github/scripts/checkout-siblings.sh",
             ".github/workflows/security-audit.yml",
+            "server/src/main.rs",
+            "README.md",
         ):
             with self.subTest(audit_path=audit_path):
                 self.assertTrue(
@@ -3239,46 +3375,53 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
                     f"security-audit.yml must trigger for {audit_path}",
                 )
 
-        # Docs-only PRs skip all PR-triggered workflows on opened/synchronize.
+        # Docs-only PRs skip filtered PR workflows while keeping security-audit.yml active
+        # and keeping sibling-heads.yml gated on the opt-in label.
         workflow_lint = self.workflows_dir / "workflow-lint.yml"
-        pr_workflows = (WORKFLOW, security_audit, claude_review, workflow_lint, SIBLING_HEADS_WORKFLOW)
         for docs_files in (["README.md"], ["docs/self-hosted-runner.md"], ["docs/guide.md", "README.md"]):
-            for wf_path in pr_workflows:
+            for wf_path in (WORKFLOW, claude_review, workflow_lint):
                 with self.subTest(case="docs-only", files=docs_files, workflow=wf_path.name):
                     self.assertFalse(
                         self._workflow_runs_on_pr(wf_path, docs_files),
                         f"{wf_path.name} should not run on docs-only PR {docs_files}",
                     )
+            with self.subTest(case="docs-only", files=docs_files, workflow="security-audit.yml"):
+                self.assertTrue(
+                    self._workflow_runs_on_pr(security_audit, docs_files),
+                    f"security-audit.yml should keep running on docs-only PR {docs_files}",
+                )
+            with self.subTest(case="docs-only", files=docs_files, workflow="sibling-heads.yml"):
+                self.assertFalse(
+                    self._eval_sibling_heads_job("pull_request", action="synchronize", pr_labels=()),
+                    "sibling-heads.yml job must not run on unlabeled docs-only PR",
+                )
 
-        # Single-workflow PRs trigger only the matching workflow(s) + lint/review.
+        # Single-workflow PRs trigger only the matching path-filtered workflow(s) + lint/review,
+        # while security-audit.yml keeps running on all PRs and sibling-heads.yml stays opt-in.
         single_workflow_cases = {
             ".github/workflows/security-audit.yml": {
                 "mls-deploy.yml": False,
                 "security-audit.yml": True,
                 "workflow-lint.yml": True,
                 "claude-code-review.yml": True,
-                "sibling-heads.yml": False,
             },
             ".github/workflows/mls-deploy.yml": {
                 "mls-deploy.yml": True,
-                "security-audit.yml": False,
+                "security-audit.yml": True,
                 "workflow-lint.yml": True,
                 "claude-code-review.yml": True,
-                "sibling-heads.yml": False,
             },
             ".github/workflows/workflow-lint.yml": {
                 "mls-deploy.yml": False,
-                "security-audit.yml": False,
+                "security-audit.yml": True,
                 "workflow-lint.yml": True,
                 "claude-code-review.yml": True,
-                "sibling-heads.yml": False,
             },
             ".github/workflows/claude-code-review.yml": {
                 "mls-deploy.yml": False,
-                "security-audit.yml": False,
+                "security-audit.yml": True,
                 "workflow-lint.yml": True,
                 "claude-code-review.yml": True,
-                "sibling-heads.yml": False,
             },
         }
         for changed_wf, expected in single_workflow_cases.items():

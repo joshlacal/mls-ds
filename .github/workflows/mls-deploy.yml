@@ -228,7 +228,7 @@ jobs:
       - name: Install sqlx-cli
         uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
-          tool: sqlx-cli
+          tool: sqlx-cli@0.8.6
 
       - name: Run migrations
         working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
@@ -427,7 +427,7 @@ jobs:
       - name: Install sqlx-cli
         uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
-          tool: sqlx-cli
+          tool: sqlx-cli@0.8.6
 
       - name: Run migrations
         working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
