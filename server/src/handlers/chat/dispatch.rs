@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-use sqlx::{postgres::PgConnection, Connection, Row};
+use sqlx::{postgres::PgConnection, Connection};
 use uuid::Uuid;
 
 use crate::{
@@ -32,7 +32,13 @@ pub const MAX_WS_PER_DID: usize = 16;
 pub const MAX_WS_GLOBAL: usize = 8_192;
 
 const SHARED_POLL_INTERVAL: Duration = Duration::from_millis(250);
-const DISPATCH_EVENT_PAGE_SIZE: i64 = 256;
+const DISPATCH_DEVICE_BATCH_SIZE: usize = 256;
+const TYPING_AFFECTING_EVENT_KINDS: &[&str] = &[
+    "conversationChanged",
+    "conversationClosed",
+    "accessEnded",
+    "welcomeDisposition",
+];
 
 /// Typed reason for server-initiated WebSocket eviction on `subscribeEvents`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +75,7 @@ struct ConnectionSlot {
     cancel_tx: tokio::sync::watch::Sender<Option<WsCloseReason>>,
     wake_tx: tokio::sync::watch::Sender<DeviceWakeState>,
     scan_position: Arc<AtomicI64>,
+    stream_bound: Arc<AtomicBool>,
     fence_binding: Arc<Mutex<Option<(Uuid, String)>>>,
 }
 
@@ -89,6 +96,7 @@ pub struct WsSlotGuard {
     cancel_rx: tokio::sync::watch::Receiver<Option<WsCloseReason>>,
     wake_rx: tokio::sync::watch::Receiver<DeviceWakeState>,
     scan_position: Arc<AtomicI64>,
+    stream_bound: Arc<AtomicBool>,
     fence_binding: Arc<Mutex<Option<(Uuid, String)>>>,
 }
 
@@ -118,18 +126,21 @@ impl WsSlotGuard {
         cursor_key_id: String,
     ) {
         self.scan_position.store(scan_position, Ordering::Release);
+        self.stream_bound.store(true, Ordering::Release);
         *self.fence_binding.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((protocol_instance_id, cursor_key_id));
     }
 
     pub(crate) fn set_scan_position(&self, scan_position: i64) {
         self.scan_position.store(scan_position, Ordering::Release);
+        self.stream_bound.store(true, Ordering::Release);
     }
 
     pub(crate) fn current_wake_state(&self) -> DeviceWakeState {
         *self.wake_rx.borrow()
     }
 
+    #[cfg(test)]
     pub(crate) async fn wait_for_wakeup(&mut self) -> Option<DeviceWakeState> {
         self.wake_rx
             .changed()
@@ -228,6 +239,7 @@ impl DeviceDispatchHub {
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
         let (wake_tx, wake_rx) = tokio::sync::watch::channel(DeviceWakeState::default());
         let scan_position = Arc::new(AtomicI64::new(0));
+        let stream_bound = Arc::new(AtomicBool::new(false));
         let fence_binding = Arc::new(Mutex::new(None));
         guard
             .per_device
@@ -238,6 +250,7 @@ impl DeviceDispatchHub {
                 cancel_tx,
                 wake_tx,
                 scan_position: Arc::clone(&scan_position),
+                stream_bound: Arc::clone(&stream_bound),
                 fence_binding: Arc::clone(&fence_binding),
             });
         Ok(WsSlotGuard {
@@ -248,6 +261,7 @@ impl DeviceDispatchHub {
             cancel_rx,
             wake_rx,
             scan_position,
+            stream_bound,
             fence_binding,
         })
     }
@@ -365,8 +379,12 @@ impl DeviceDispatchHub {
     }
 
     /// Nudge the single shared coordinator after a local durable commit.
+    ///
+    /// Uses `notify_one()` so a commit finishing while the coordinator awaits
+    /// PostgreSQL I/O stores a wakeup permit and triggers an immediate follow-up
+    /// dispatch pass once the current pass completes.
     pub(crate) fn wake_coordinator(&self) {
-        self.coordinator_wake.notify_waiters();
+        self.coordinator_wake.notify_one();
     }
 
     /// Wait for either `wake_coordinator()` or `timeout_dur`.
@@ -376,9 +394,35 @@ impl DeviceDispatchHub {
             .is_ok()
     }
 
-    pub(crate) fn has_connected_devices(&self) -> bool {
+    /// Return the per-device dispatch cursor `(user_did, device_id, after_position)`
+    /// for every connected device with at least one bound stream.
+    ///
+    /// For each bound socket, the high-water mark is `max(scan_position, target_position)`
+    /// so an already-notified position is not re-scanned while the socket drains it.
+    /// Across multiple bound sockets for the same device, the minimum high-water mark
+    /// is used so slower sockets never miss events.
+    pub(crate) fn connected_device_cursors(&self) -> Vec<(String, Uuid, i64)> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.total > 0
+        let mut cursors = Vec::with_capacity(guard.per_device.len());
+        for ((did, device_id), slots) in &guard.per_device {
+            let mut min_high_water: Option<i64> = None;
+            for slot in slots {
+                if !slot.stream_bound.load(Ordering::Acquire) {
+                    continue;
+                }
+                let scan_pos = slot.scan_position.load(Ordering::Acquire);
+                let wake_pos = slot.wake_tx.borrow().target_position;
+                let high_water = scan_pos.max(wake_pos);
+                min_high_water = Some(match min_high_water {
+                    Some(current) => current.min(high_water),
+                    None => high_water,
+                });
+            }
+            if let Some(after_position) = min_high_water {
+                cursors.push((did.clone(), *device_id, after_position));
+            }
+        }
+        cursors
     }
 
     pub(crate) fn connected_devices(&self) -> Vec<(String, Uuid)> {
@@ -412,13 +456,6 @@ impl DeviceDispatchHub {
     }
 }
 
-fn event_kind_affects_typing(event_kind: &str) -> bool {
-    matches!(
-        event_kind,
-        "conversationChanged" | "conversationClosed" | "accessEnded" | "welcomeDisposition"
-    )
-}
-
 async fn connect_dedicated_poll_conn(pool: &DbPool) -> Option<PgConnection> {
     let options = (*pool.connect_options()).clone();
     PgConnection::connect_with(&options).await.ok()
@@ -445,70 +482,47 @@ async fn load_protocol_fence_from_conn(
     ))
 }
 
-async fn load_max_event_position(conn: &mut PgConnection) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT coalesce(max(event_position), 0)::bigint FROM chat.events")
-        .fetch_one(&mut *conn)
-        .await
-}
-
 async fn dispatch_new_events(
     hub: &DeviceDispatchHub,
     conn: &mut PgConnection,
-    last_dispatched_position: &mut i64,
 ) -> Result<(), sqlx::Error> {
-    if !hub.has_connected_devices() {
+    let device_cursors = hub.connected_device_cursors();
+    if device_cursors.is_empty() {
         return Ok(());
     }
 
-    loop {
-        let rows = sqlx::query(
-            r#"WITH latest AS (
-                   SELECT event_position, event_kind
-                     FROM chat.events
-                    WHERE event_position > $1
-                    ORDER BY event_position ASC
-                    LIMIT $2
-               )
-               SELECT l.event_position, l.event_kind, r.user_did, r.device_id
-                 FROM latest l
-                 LEFT JOIN chat.event_recipients r USING (event_position)
-                ORDER BY l.event_position ASC"#,
+    for chunk in device_cursors.chunks(DISPATCH_DEVICE_BATCH_SIZE) {
+        let user_dids: Vec<&str> = chunk.iter().map(|(did, _, _)| did.as_str()).collect();
+        let device_ids: Vec<Uuid> = chunk.iter().map(|(_, device_id, _)| *device_id).collect();
+        let after_positions: Vec<i64> = chunk.iter().map(|(_, _, pos)| *pos).collect();
+
+        let updates: Vec<(String, Uuid, i64, bool)> = sqlx::query_as(
+            r#"SELECT u.user_did,
+                      u.device_id,
+                      agg.max_event_position,
+                      agg.typing_dirty
+                 FROM unnest($1::text[], $2::uuid[], $3::bigint[])
+                      AS u(user_did, device_id, after_position)
+                CROSS JOIN LATERAL (
+                      SELECT max(r.event_position) AS max_event_position,
+                             coalesce(bool_or(e.event_kind = ANY($4::text[])), false) AS typing_dirty
+                        FROM chat.event_recipients r
+                        JOIN chat.events e ON e.event_position = r.event_position
+                       WHERE r.user_did = u.user_did
+                         AND r.device_id = u.device_id
+                         AND r.event_position > u.after_position
+                ) agg
+                WHERE agg.max_event_position IS NOT NULL"#,
         )
-        .bind(*last_dispatched_position)
-        .bind(DISPATCH_EVENT_PAGE_SIZE)
+        .bind(&user_dids)
+        .bind(&device_ids)
+        .bind(&after_positions)
+        .bind(TYPING_AFFECTING_EVENT_KINDS)
         .fetch_all(&mut *conn)
         .await?;
 
-        if rows.is_empty() {
-            break;
-        }
-
-        let mut distinct_events = 0_i64;
-        let mut prev_pos: Option<i64> = None;
-        for row in rows {
-            let event_position: i64 = row.try_get("event_position")?;
-            if prev_pos != Some(event_position) {
-                distinct_events += 1;
-                prev_pos = Some(event_position);
-            }
-            if event_position > *last_dispatched_position {
-                *last_dispatched_position = event_position;
-            }
-            let user_did: Option<String> = row.try_get("user_did")?;
-            let device_id: Option<Uuid> = row.try_get("device_id")?;
-            if let (Some(user_did), Some(device_id)) = (user_did, device_id) {
-                let event_kind: String = row.try_get("event_kind")?;
-                hub.notify_device_event(
-                    &user_did,
-                    device_id,
-                    event_position,
-                    event_kind_affects_typing(&event_kind),
-                );
-            }
-        }
-
-        if distinct_events < DISPATCH_EVENT_PAGE_SIZE {
-            break;
+        for (user_did, device_id, max_event_position, typing_dirty) in updates {
+            hub.notify_device_event(&user_did, device_id, max_event_position, typing_dirty);
         }
     }
 
@@ -523,37 +537,35 @@ async fn evict_revoked_connected_devices(
     if devices.is_empty() {
         return Ok(());
     }
-    let user_dids: Vec<&str> = devices.iter().map(|(d, _)| d.as_str()).collect();
-    let device_ids: Vec<Uuid> = devices.iter().map(|(_, id)| *id).collect();
-    let revoked: Vec<(String, Uuid)> = sqlx::query_as(
-        r#"SELECT u.user_did, u.device_id
-             FROM unnest($1::text[], $2::uuid[]) AS u(user_did, device_id)
-            WHERE NOT EXISTS (
-                SELECT 1
-                  FROM chat.devices d
-                 WHERE d.user_did = u.user_did
-                   AND d.device_id = u.device_id
-                   AND d.status = 'active'
-                   AND d.revoked_at IS NULL
-            )"#,
-    )
-    .bind(&user_dids)
-    .bind(&device_ids)
-    .fetch_all(&mut *conn)
-    .await?;
+    for chunk in devices.chunks(DISPATCH_DEVICE_BATCH_SIZE) {
+        let user_dids: Vec<&str> = chunk.iter().map(|(d, _)| d.as_str()).collect();
+        let device_ids: Vec<Uuid> = chunk.iter().map(|(_, id)| *id).collect();
+        let revoked: Vec<(String, Uuid)> = sqlx::query_as(
+            r#"SELECT u.user_did, u.device_id
+                 FROM unnest($1::text[], $2::uuid[]) AS u(user_did, device_id)
+                WHERE NOT EXISTS (
+                    SELECT 1
+                      FROM chat.devices d
+                     WHERE d.user_did = u.user_did
+                       AND d.device_id = u.device_id
+                       AND d.status = 'active'
+                       AND d.revoked_at IS NULL
+                )"#,
+        )
+        .bind(&user_dids)
+        .bind(&device_ids)
+        .fetch_all(&mut *conn)
+        .await?;
 
-    for (user_did, device_id) in revoked {
-        hub.disconnect_device_ws(&user_did, device_id, WsCloseReason::DeviceRevoked);
+        for (user_did, device_id) in revoked {
+            hub.disconnect_device_ws(&user_did, device_id, WsCloseReason::DeviceRevoked);
+        }
     }
     Ok(())
 }
 
 async fn run_coordinator_loop(weak_hub: Weak<DeviceDispatchHub>, pool: DbPool) {
     let mut poll_conn = connect_dedicated_poll_conn(&pool).await;
-    let mut last_dispatched_position = match poll_conn.as_mut() {
-        Some(conn) => load_max_event_position(conn).await.unwrap_or(0),
-        None => 0,
-    };
 
     if let (Some(hub), Some(conn)) = (weak_hub.upgrade(), poll_conn.as_mut()) {
         if let Ok(Some(fence)) = load_protocol_fence_from_conn(conn).await {
@@ -581,10 +593,7 @@ async fn run_coordinator_loop(weak_hub: Weak<DeviceDispatchHub>, pool: DbPool) {
             biased;
             _ = coordinator_wake.notified() => {
                 if let Some(conn) = poll_conn.as_mut() {
-                    if dispatch_new_events(&hub, conn, &mut last_dispatched_position)
-                        .await
-                        .is_err()
-                    {
+                    if dispatch_new_events(&hub, conn).await.is_err() {
                         poll_conn = None;
                     }
                 }
@@ -605,10 +614,7 @@ async fn run_coordinator_loop(weak_hub: Weak<DeviceDispatchHub>, pool: DbPool) {
                         poll_conn = None;
                         continue;
                     }
-                    if dispatch_new_events(&hub, conn, &mut last_dispatched_position)
-                        .await
-                        .is_err()
-                    {
+                    if dispatch_new_events(&hub, conn).await.is_err() {
                         poll_conn = None;
                     }
                 }
@@ -680,5 +686,79 @@ mod tests {
             fresh_res.is_err(),
             "socket ahead of retained_floor must remain connected"
         );
+    }
+
+    #[tokio::test]
+    async fn wake_coordinator_stores_permit_for_next_await() {
+        let hub = Arc::new(DeviceDispatchHub::new());
+
+        // Trigger a wakeup while no task is awaiting `notified()`.
+        hub.wake_coordinator();
+
+        let woke = hub
+            .wait_for_coordinator_wake_or_timeout(Duration::from_millis(50))
+            .await;
+        assert!(
+            woke,
+            "stored permit from wake_coordinator() must wake the next await immediately"
+        );
+
+        // Subsequent await with no new wakeup must time out (only one permit stored).
+        let second = hub
+            .wait_for_coordinator_wake_or_timeout(Duration::from_millis(20))
+            .await;
+        assert!(!second, "permit must be consumed by the first await");
+    }
+
+    #[tokio::test]
+    async fn connected_device_cursors_uses_min_high_water_across_bound_sockets() {
+        let hub = Arc::new(DeviceDispatchHub::new());
+        let did = "did:plc:multisocketdeviceaaaaaaa";
+        let dev = Uuid::new_v4();
+        let pid = Uuid::new_v4();
+
+        // Unbound socket must not appear in connected_device_cursors.
+        let guard_fast = hub.acquire_ws_slot(did, dev).unwrap();
+        assert!(hub.connected_device_cursors().is_empty());
+
+        // Bind first socket at position 100.
+        guard_fast.bind_stream(100, pid, "k1".to_owned());
+        assert_eq!(
+            hub.connected_device_cursors(),
+            vec![(did.to_owned(), dev, 100)]
+        );
+
+        // Notifying device advances target_position to 120 even before scan_position moves.
+        hub.notify_device_event(did, dev, 120, false);
+        assert_eq!(
+            hub.connected_device_cursors(),
+            vec![(did.to_owned(), dev, 120)]
+        );
+
+        // A second, slower socket binds at position 60: device cursor drops to min(120, 60) = 60
+        // so the slower socket does not miss events in (60, 120].
+        let guard_slow = hub.acquire_ws_slot(did, dev).unwrap();
+        // While unbound, it does not pull the cursor down to 0.
+        assert_eq!(
+            hub.connected_device_cursors(),
+            vec![(did.to_owned(), dev, 120)]
+        );
+        guard_slow.bind_stream(60, pid, "k1".to_owned());
+        assert_eq!(
+            hub.connected_device_cursors(),
+            vec![(did.to_owned(), dev, 60)]
+        );
+
+        // Once the slower socket is notified to 120 (or advances scan_position), cursor reaches 120.
+        hub.notify_device_event(did, dev, 120, false);
+        assert_eq!(
+            hub.connected_device_cursors(),
+            vec![(did.to_owned(), dev, 120)]
+        );
+
+        // Dropping all sockets leaves connected_device_cursors empty.
+        drop(guard_fast);
+        drop(guard_slow);
+        assert!(hub.connected_device_cursors().is_empty());
     }
 }

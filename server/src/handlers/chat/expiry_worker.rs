@@ -246,6 +246,8 @@ pub async fn run_chat_expiry_sweeper(pool: DbPool, runtime: Arc<ChatRuntime>) {
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) async fn run_sweep_cycle(
     pool: &DbPool,
     config: ChatExpirySweepConfig,

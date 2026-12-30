@@ -142,6 +142,7 @@ pub(crate) async fn has_retained_close(
 /// signed entry plus its source sequencer/proof. An empty audience still needs
 /// terminal evidence so the operational wipe can complete. `None` means only
 /// that the same close entry was already recorded (a redelivered fan-out).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn append_remote_close_event(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,

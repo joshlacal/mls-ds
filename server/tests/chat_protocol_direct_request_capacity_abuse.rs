@@ -1,4 +1,5 @@
 //! Regression tests for capacity abuse, quota separation, and replay fencing.
+#![allow(clippy::needless_range_loop)]
 //!
 //! Target: docs/design-docs/2026-09-23-request-capacity-abuse-fix.md
 //! All tests run on dedicated databases (catbird_direct_requests_fault_<16hex>)
@@ -370,8 +371,8 @@ mod repository {
             }
 
             // Spammer publishes 10 requests.
-            for n in 0..10 {
-                let req = identity(&spammer, &targets[n]);
+            for (n, target) in targets.iter().enumerate().take(10) {
+                let req = identity(&spammer, target);
                 prepare(&mut tx, &req).await.unwrap();
                 let l = lock(&mut tx, &req).await.unwrap();
                 finish_terminal_charged(

@@ -9,9 +9,7 @@ use crate::chat_protocol::{
     transcript::{decode_canonical_signed_mutation, VerifiedMutationProjection},
     validation::{BareDid, CanonicalHttpMethod, CanonicalUuidV4, TrustedRequestInstant},
 };
-use base64::Engine as _;
 use chrono::{DateTime, Utc};
-use sha2::Digest as _;
 use sqlx::{Postgres, Transaction};
 
 #[path = "group_recovery_reads.rs"]
@@ -20,8 +18,10 @@ pub(crate) use recovery_reads::{recovery_window_for_home, try_relay_recovery_ent
 
 const DIRECTORY_NSID: &str = "blue.catbird.mlsDS.resolveGroupDevices";
 const PACKAGE_NSID: &str = "blue.catbird.mlsDS.fetchKeyPackage";
+#[allow(dead_code)]
 const LABYRINTH_DIRECTORY_NSID: &str = "blue.catbird.mlsDS.getPartridgeDirectory";
 const GROUP_STATE_NSID: &str = "blue.catbird.mlsDS.getGroupConversationState";
+#[allow(dead_code)]
 const LABYRINTH_MEMBER_DEVICES_ENDPOINT: &str = "blue.catbird.partridge.getMemberDevices";
 const GROUP_WELCOMES_NSID: &str = "blue.catbird.mlsDS.getGroupPendingWelcomes";
 
@@ -60,7 +60,7 @@ struct GroupPackage {
 }
 
 pub(super) fn routes() -> Router<GroupRelayState> {
-    Router::new()
+    let router = Router::new()
         .merge(recovery_reads::route())
         .route(
             "/xrpc/blue.catbird.mlsDS.resolveGroupDevices",
@@ -70,11 +70,13 @@ pub(super) fn routes() -> Router<GroupRelayState> {
             "/xrpc/blue.catbird.mlsDS.fetchKeyPackage",
             post(ClockScoped(fetch_package))
                 .layer(DefaultBodyLimit::max(SINGLE_MLS_ARTIFACT_BODY_LIMIT_BYTES)),
-        )
-        .route(
-            "/xrpc/blue.catbird.mlsDS.getPartridgeDirectory",
-            post(ClockScoped(get_labyrinth_directory)).layer(DefaultBodyLimit::max(65_536)),
-        )
+        );
+    #[cfg(feature = "compat-servers")]
+    let router = router.route(
+        "/xrpc/blue.catbird.mlsDS.getPartridgeDirectory",
+        post(ClockScoped(get_labyrinth_directory)).layer(DefaultBodyLimit::max(65_536)),
+    );
+    router
         .route(
             "/xrpc/blue.catbird.mlsDS.getGroupConversationState",
             post(ClockScoped(get_group_state)).layer(DefaultBodyLimit::max(65_536)),
@@ -401,7 +403,8 @@ pub(crate) async fn stage_verified_remote_device(
                 "remote directory cannot rebind a locally enrolled device",
             ));
         }
-        let key: Option<(String, Vec<u8>, i64, Option<DateTime<Utc>>)> = sqlx::query_as(
+        type RowTuple402 = (String, Vec<u8>, i64, Option<DateTime<Utc>>);
+        let key: Option<RowTuple402> = sqlx::query_as(
             "SELECT key_id,signing_public_key,enrollment_auth_generation,revoked_at \
              FROM chat.device_keys WHERE user_did=$1 AND device_id=$2 \
              ORDER BY enrollment_auth_generation DESC LIMIT 1 FOR UPDATE",
@@ -637,7 +640,14 @@ async fn export_package(
             .map_err(RelayFailure::denied)?;
         }
     }
-    let candidate: Option<(Vec<u8>, Vec<u8>, DateTime<Utc>, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+    type RowTuple638 = (
+        Vec<u8>,
+        Vec<u8>,
+        DateTime<Utc>,
+        DateTime<Utc>,
+        DateTime<Utc>,
+    );
+    let candidate: Option<RowTuple638> = sqlx::query_as(
         "SELECT kp.key_package_ref,kp.wrapper_bytes,kp.created_at,kp.not_before,kp.not_after FROM chat.key_packages kp \
           LEFT JOIN chat.group_key_package_exports e USING(key_package_ref) \
          WHERE kp.owner_did=$1 AND kp.owner_device_id=$2 AND kp.owner_key_id=$3 \
@@ -987,6 +997,7 @@ pub(super) enum RelayFailure {
     /// step; retrying cannot change that.
     Denied(String),
     /// The authoritative sequencer has no such conversation.
+    #[allow(dead_code)]
     NotFound(String),
     /// A declared clean-chat protocol error the client must see.
     Protocol(ChatProtocolErrorCode),
@@ -1001,6 +1012,7 @@ impl RelayFailure {
         Self::Denied(error.to_string())
     }
 
+    #[allow(dead_code)]
     fn not_found(error: impl std::fmt::Display) -> Self {
         Self::NotFound(error.to_string())
     }
@@ -1895,57 +1907,61 @@ pub(super) async fn stage_home_package(
     Ok(())
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LabyrinthDirectoryRequest {
-    endpoint: String,
-    query: String,
-    actor_did: String,
-    actor_device_id: Uuid,
-    sequencer_term: Option<i64>,
-    read_header: String,
-    read_signature: String,
-}
+#[cfg(feature = "compat-servers")]
+mod labyrinth_directory_compat {
+    use super::*;
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct LabyrinthMemberDevicesResponse {
-    endpoint: String,
-    query: String,
-    sequencer_did: String,
-    sequencer_term: i64,
-    actor_did: String,
-    actor_device_id: Uuid,
-    conversation_id: Uuid,
-    subject_did: String,
-    page: LabyrinthMemberDevicesPage,
-}
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(super) struct LabyrinthDirectoryRequest {
+        endpoint: String,
+        query: String,
+        actor_did: String,
+        actor_device_id: Uuid,
+        sequencer_term: Option<i64>,
+        read_header: String,
+        read_signature: String,
+    }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct LabyrinthMemberDevicesPage {
-    items: Vec<LabyrinthMemberDevice>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cursor: Option<String>,
-}
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct LabyrinthMemberDevicesResponse {
+        endpoint: String,
+        query: String,
+        sequencer_did: String,
+        sequencer_term: i64,
+        actor_did: String,
+        actor_device_id: Uuid,
+        conversation_id: Uuid,
+        subject_did: String,
+        page: LabyrinthMemberDevicesPage,
+    }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct LabyrinthMemberDevice {
-    key_id: String,
-    signing_public_key: crate::labyrinth::wire::bytes::Bytes,
-    joined_seq: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    removed_seq: Option<i64>,
-}
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct LabyrinthMemberDevicesPage {
+        items: Vec<LabyrinthMemberDevice>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+    }
 
-async fn member_devices_sequencer(
-    pool: &DbPool,
-    conversation_id: Uuid,
-    actor_did: &str,
-) -> crate::labyrinth::error::LabyrinthResult<Option<(String, i64)>> {
-    let route = sqlx::query_as(
-        "SELECT sequencer, term FROM (\
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct LabyrinthMemberDevice {
+        key_id: String,
+        signing_public_key: crate::labyrinth::wire::bytes::Bytes,
+        joined_seq: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        removed_seq: Option<i64>,
+    }
+
+    async fn member_devices_sequencer(
+        pool: &DbPool,
+        conversation_id: Uuid,
+        actor_did: &str,
+    ) -> crate::labyrinth::error::LabyrinthResult<Option<(String, i64)>> {
+        let route = sqlx::query_as(
+            "SELECT sequencer, term FROM (\
              SELECT sequencer_ds AS sequencer, sequencer_term AS term, 0 AS priority \
                FROM chat.conversations \
               WHERE conversation_id=$1 AND is_remote \
@@ -1960,493 +1976,521 @@ async fn member_devices_sequencer(
                FROM chat.direct_request_transport_inbox i \
               WHERE i.conversation_id=$1 AND i.recipient_did=$2 AND i.status='accepted'\
          ) routes ORDER BY priority LIMIT 1",
-    )
-    .bind(conversation_id)
-    .bind(actor_did)
-    .fetch_optional(pool)
-    .await?;
-    Ok(route)
-}
-
-fn member_devices_relay_denied(message: &'static str) -> crate::labyrinth::error::LabyrinthError {
-    crate::labyrinth::error::LabyrinthError::forbidden("NotAuthorized", message)
-}
-
-fn decode_member_devices_relay(
-    bytes: &[u8],
-    sequencer: &str,
-    sequencer_term: i64,
-    admission: &crate::labyrinth::auth::Admission,
-    conversation_id: Uuid,
-    subject_did: &str,
-    query: &str,
-) -> crate::labyrinth::error::LabyrinthResult<Vec<u8>> {
-    let response: LabyrinthMemberDevicesResponse = serde_json::from_slice(bytes)
-        .map_err(|_| member_devices_relay_denied("invalid member device relay response"))?;
-    if response.endpoint != LABYRINTH_MEMBER_DEVICES_ENDPOINT
-        || response.query != query
-        || response.sequencer_did != sequencer
-        || response.sequencer_term != sequencer_term
-        || response.actor_did != admission.did
-        || response.actor_device_id != admission.device_id
-        || response.conversation_id != conversation_id
-        || response.subject_did != subject_did
-    {
-        return Err(member_devices_relay_denied(
-            "member device relay response binding mismatch",
-        ));
+        )
+        .bind(conversation_id)
+        .bind(actor_did)
+        .fetch_optional(pool)
+        .await?;
+        Ok(route)
     }
-    if response.page.items.len() > crate::labyrinth::repo::MAX_PAGE as usize
-        || response
-            .page
-            .cursor
-            .as_ref()
-            .is_some_and(|cursor| cursor.len() > 64)
-    {
-        return Err(member_devices_relay_denied(
-            "invalid member device relay page",
-        ));
+
+    fn member_devices_relay_denied(
+        message: &'static str,
+    ) -> crate::labyrinth::error::LabyrinthError {
+        crate::labyrinth::error::LabyrinthError::forbidden("NotAuthorized", message)
     }
-    for item in &response.page.items {
-        let safe_seq = |seq: i64| (0..=9_007_199_254_740_991).contains(&seq);
-        let expected_key_id =
-            crate::chat_protocol::validation::ed25519_key_id(&item.signing_public_key.0)
-                .map(|key| key.as_str().to_owned())
-                .map_err(|_| member_devices_relay_denied("invalid member device relay page"))?;
-        if item.key_id.is_empty()
-            || item.key_id.len() > 128
-            || item.key_id != expected_key_id
-            || !safe_seq(item.joined_seq)
-            || item
-                .removed_seq
-                .is_some_and(|seq| !safe_seq(seq) || seq < item.joined_seq)
+
+    pub(super) fn decode_member_devices_relay(
+        bytes: &[u8],
+        sequencer: &str,
+        sequencer_term: i64,
+        admission: &crate::labyrinth::auth::Admission,
+        conversation_id: Uuid,
+        subject_did: &str,
+        query: &str,
+    ) -> crate::labyrinth::error::LabyrinthResult<Vec<u8>> {
+        let response: LabyrinthMemberDevicesResponse = serde_json::from_slice(bytes)
+            .map_err(|_| member_devices_relay_denied("invalid member device relay response"))?;
+        if response.endpoint != LABYRINTH_MEMBER_DEVICES_ENDPOINT
+            || response.query != query
+            || response.sequencer_did != sequencer
+            || response.sequencer_term != sequencer_term
+            || response.actor_did != admission.did
+            || response.actor_device_id != admission.device_id
+            || response.conversation_id != conversation_id
+            || response.subject_did != subject_did
+        {
+            return Err(member_devices_relay_denied(
+                "member device relay response binding mismatch",
+            ));
+        }
+        if response.page.items.len() > crate::labyrinth::repo::MAX_PAGE as usize
+            || response
+                .page
+                .cursor
+                .as_ref()
+                .is_some_and(|cursor| cursor.len() > 64)
         {
             return Err(member_devices_relay_denied(
                 "invalid member device relay page",
             ));
         }
-    }
-    serde_json::to_vec(&response.page)
-        .map_err(|_| crate::labyrinth::error::LabyrinthError::internal())
-}
-
-pub(crate) async fn try_relay_labyrinth_member_devices(
-    pool: &DbPool,
-    resolver: Option<&super::super::resolver::DsResolver>,
-    admission: &crate::labyrinth::auth::Admission,
-    conversation_id: Uuid,
-    subject_did: &str,
-    query: Option<&str>,
-) -> crate::labyrinth::error::LabyrinthResult<Option<Vec<u8>>> {
-    let Some((sequencer, sequencer_term)) =
-        member_devices_sequencer(pool, conversation_id, &admission.did).await?
-    else {
-        return Ok(None);
-    };
-    let resolver =
-        resolver.ok_or_else(crate::labyrinth::error::LabyrinthError::relay_unavailable)?;
-    if crate::identity::dids_equivalent(&sequencer, resolver.self_did()) {
-        return Ok(None);
-    }
-    super::super::peer_policy::ensure_federation_open().map_err(labyrinth_relay_failure)?;
-    super::super::peer_policy::enforce_outbound_peer_policy(pool, &sequencer)
-        .await
-        .map_err(labyrinth_relay_failure)?;
-    crate::labyrinth::auth::begin_read(pool, admission.clone())
-        .await?
-        .finish_read()
-        .await?;
-    let proof = admission
-        .read
-        .as_ref()
-        .ok_or_else(crate::labyrinth::error::LabyrinthError::internal)?;
-    let query = crate::labyrinth::read_auth::canonical_query(query);
-    let payload = json!({
-        "endpoint": LABYRINTH_MEMBER_DEVICES_ENDPOINT,
-        "query": query,
-        "sequencerTerm": sequencer_term,
-        "actorDid": admission.did,
-        "actorDeviceId": admission.device_id,
-        "readHeader": proof.header,
-        "readSignature": proof.signature,
-    });
-    let (status, bytes) = call_home_response_via(
-        pool,
-        Some(resolver),
-        &sequencer,
-        LABYRINTH_DIRECTORY_NSID,
-        &payload,
-    )
-    .await
-    .map_err(labyrinth_relay_failure)?;
-    if !(200..300).contains(&status) {
-        return Err(labyrinth_peer_failure(status, &bytes));
-    }
-    let page = decode_member_devices_relay(
-        &bytes,
-        &sequencer,
-        sequencer_term,
-        admission,
-        conversation_id,
-        subject_did,
-        &query,
-    )?;
-    match member_devices_sequencer(pool, conversation_id, &admission.did).await? {
-        Some((current, term)) if current == sequencer && term == sequencer_term => Ok(Some(page)),
-        _ => Err(member_devices_relay_denied(
-            "member device sequencer route changed during the read",
-        )),
-    }
-}
-
-pub(crate) async fn try_relay_labyrinth_directory(
-    pool: &DbPool,
-    resolver: Option<&super::super::resolver::DsResolver>,
-    admission: &crate::labyrinth::auth::Admission,
-    target_did: &str,
-    endpoint: &str,
-    query: Option<&str>,
-) -> crate::labyrinth::error::LabyrinthResult<Option<Vec<u8>>> {
-    let Some(resolver) = resolver else {
-        return Ok(None);
-    };
-    // The caller's own directory is read here. The caller was admitted as a device
-    // enrolled on this home, and its own directory writes (`publishEpochHead`,
-    // `purgeMailbox`) are recorded here with no relay, so reading them back from
-    // anywhere else could not return what it just wrote. Skipping the live
-    // declaration lookup also matters for speed: it costs a round trip to the
-    // account's PDS, and setting up a backup reads the owner's directory dozens
-    // of times in a row. Another account's home is still resolved live.
-    if crate::identity::dids_equivalent(target_did, &admission.did) {
-        return Ok(None);
-    }
-    let target = resolver
-        .resolve_authoritative_ds(target_did)
-        .await
-        .map_err(labyrinth_relay_failure)?;
-    if crate::identity::dids_equivalent(&target.did, resolver.self_did()) {
-        return Ok(None);
-    }
-    super::super::peer_policy::enforce_outbound_peer_policy(pool, &target.did)
-        .await
-        .map_err(labyrinth_relay_failure)?;
-    // Recheck the home device, then release its connection and lock before S2S.
-    crate::labyrinth::auth::begin_read(pool, admission.clone())
-        .await?
-        .finish_read()
-        .await?;
-    let proof = admission
-        .read
-        .as_ref()
-        .ok_or_else(crate::labyrinth::error::LabyrinthError::internal)?;
-    let payload = json!({
-        "endpoint": endpoint,
-        "query": crate::labyrinth::read_auth::canonical_query(query),
-        "actorDid": admission.did,
-        "actorDeviceId": admission.device_id,
-        "readHeader": proof.header,
-        "readSignature": proof.signature,
-    });
-    let (status, bytes) = call_home_response(pool, &target.did, LABYRINTH_DIRECTORY_NSID, &payload)
-        .await
-        .map_err(labyrinth_relay_failure)?;
-    if (200..300).contains(&status) {
-        return Ok(Some(bytes));
-    }
-    Err(labyrinth_peer_failure(status, &bytes))
-}
-
-/// A directory relay that failed on this side: this store or configuration
-/// failing is internal; a gate, home or resolver that could not answer now is
-/// `RelayUnavailable` with a retry; a target home this DS permanently cannot
-/// route to (resolution or peer-policy refusal) is `403 NotAuthorized`.
-fn labyrinth_relay_failure(error: FederationError) -> crate::labyrinth::error::LabyrinthError {
-    use crate::labyrinth::error::LabyrinthError;
-    tracing::warn!(%error, "Labyrinth directory relay failed");
-    match error {
-        FederationError::Database(_) => LabyrinthError::internal(),
-        error if error.is_retryable() => LabyrinthError::relay_unavailable(),
-        error if error.status_code().is_server_error() => LabyrinthError::internal(),
-        error => LabyrinthError::forbidden("NotAuthorized", error.to_string()),
-    }
-}
-
-/// The target home's non-2xx answer. A 5xx or 429 decided nothing:
-/// `RelayUnavailable` with a retry. Any other answer is the home's refusal:
-/// its declared name and status, `400 InvalidRequest` for a name this relay
-/// does not forward.
-fn labyrinth_peer_failure(status: u16, body: &[u8]) -> crate::labyrinth::error::LabyrinthError {
-    use crate::labyrinth::error::LabyrinthError;
-    if status >= 500 || status == 429 {
-        return LabyrinthError::relay_unavailable();
-    }
-    let error: Value = serde_json::from_slice(body).unwrap_or_default();
-    let message = error
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("remote directory rejected the read");
-    let name = match error.get("error").and_then(Value::as_str) {
-        Some("EpochNotFound") => "EpochNotFound",
-        Some("ConversationNotFound") => "ConversationNotFound",
-        Some("InvalidSignature") => "InvalidSignature",
-        Some("NotAuthorized") => "NotAuthorized",
-        Some("DeviceRevoked") => "DeviceRevoked",
-        _ => return LabyrinthError::invalid(message),
-    };
-    LabyrinthError::new(
-        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
-        name,
-        message,
-    )
-}
-
-async fn get_labyrinth_directory(
-    State(state): State<GroupRelayState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let caller = match verify_s2s_caller(&state, &headers, LABYRINTH_DIRECTORY_NSID, &body).await {
-        Ok(caller) => caller,
-        Err(response) => return response,
-    };
-    let request: LabyrinthDirectoryRequest = match serde_json::from_slice(&body) {
-        Ok(request) => request,
-        Err(e) => return s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", e.to_string()),
-    };
-    if !matches!(
-        request.endpoint.as_str(),
-        "blue.catbird.partridge.getEpochHead"
-            | "blue.catbird.partridge.getChatDeviceKeys"
-            | LABYRINTH_MEMBER_DEVICES_ENDPOINT
-    ) {
-        return s2s_err(
-            StatusCode::BAD_REQUEST,
-            "InvalidRequest",
-            "unsupported directory endpoint",
-        );
-    }
-    let result: Result<Option<(Uuid, String, i64)>, RelayFailure> = async {
-        let resolver = resolver(&state.pool);
-        if request.endpoint == LABYRINTH_MEMBER_DEVICES_ENDPOINT {
-            if request.query != crate::labyrinth::read_auth::canonical_query(Some(&request.query)) {
-                return Err(RelayFailure::denied(
-                    "member device directory query is not canonical",
+        for item in &response.page.items {
+            let safe_seq = |seq: i64| (0..=9_007_199_254_740_991).contains(&seq);
+            let expected_key_id =
+                crate::chat_protocol::validation::ed25519_key_id(&item.signing_public_key.0)
+                    .map(|key| key.as_str().to_owned())
+                    .map_err(|_| member_devices_relay_denied("invalid member device relay page"))?;
+            if item.key_id.is_empty()
+                || item.key_id.len() > 128
+                || item.key_id != expected_key_id
+                || !safe_seq(item.joined_seq)
+                || item
+                    .removed_seq
+                    .is_some_and(|seq| !safe_seq(seq) || seq < item.joined_seq)
+            {
+                return Err(member_devices_relay_denied(
+                    "invalid member device relay page",
                 ));
             }
-            let mut conversation = None;
-            let mut subject = None;
-            for (key, value) in url::form_urlencoded::parse(request.query.as_bytes()) {
-                match key.as_ref() {
-                    "threadId" if conversation.is_none() => {
-                        conversation = Some(
-                            crate::labyrinth::repo::parse_thread_id(&value)
-                                .map_err(RelayFailure::denied)?,
-                        );
+        }
+        serde_json::to_vec(&response.page)
+            .map_err(|_| crate::labyrinth::error::LabyrinthError::internal())
+    }
+
+    pub(crate) async fn try_relay_labyrinth_member_devices(
+        pool: &DbPool,
+        resolver: Option<&crate::federation::resolver::DsResolver>,
+        admission: &crate::labyrinth::auth::Admission,
+        conversation_id: Uuid,
+        subject_did: &str,
+        query: Option<&str>,
+    ) -> crate::labyrinth::error::LabyrinthResult<Option<Vec<u8>>> {
+        let Some((sequencer, sequencer_term)) =
+            member_devices_sequencer(pool, conversation_id, &admission.did).await?
+        else {
+            return Ok(None);
+        };
+        let resolver =
+            resolver.ok_or_else(crate::labyrinth::error::LabyrinthError::relay_unavailable)?;
+        if crate::identity::dids_equivalent(&sequencer, resolver.self_did()) {
+            return Ok(None);
+        }
+        crate::federation::peer_policy::ensure_federation_open()
+            .map_err(labyrinth_relay_failure)?;
+        crate::federation::peer_policy::enforce_outbound_peer_policy(pool, &sequencer)
+            .await
+            .map_err(labyrinth_relay_failure)?;
+        crate::labyrinth::auth::begin_read(pool, admission.clone())
+            .await?
+            .finish_read()
+            .await?;
+        let proof = admission
+            .read
+            .as_ref()
+            .ok_or_else(crate::labyrinth::error::LabyrinthError::internal)?;
+        let query = crate::labyrinth::read_auth::canonical_query(query);
+        let payload = json!({
+            "endpoint": LABYRINTH_MEMBER_DEVICES_ENDPOINT,
+            "query": query,
+            "sequencerTerm": sequencer_term,
+            "actorDid": admission.did,
+            "actorDeviceId": admission.device_id,
+            "readHeader": proof.header,
+            "readSignature": proof.signature,
+        });
+        let (status, bytes) = call_home_response_via(
+            pool,
+            Some(resolver),
+            &sequencer,
+            LABYRINTH_DIRECTORY_NSID,
+            &payload,
+        )
+        .await
+        .map_err(labyrinth_relay_failure)?;
+        if !(200..300).contains(&status) {
+            return Err(labyrinth_peer_failure(status, &bytes));
+        }
+        let page = decode_member_devices_relay(
+            &bytes,
+            &sequencer,
+            sequencer_term,
+            admission,
+            conversation_id,
+            subject_did,
+            &query,
+        )?;
+        match member_devices_sequencer(pool, conversation_id, &admission.did).await? {
+            Some((current, term)) if current == sequencer && term == sequencer_term => {
+                Ok(Some(page))
+            }
+            _ => Err(member_devices_relay_denied(
+                "member device sequencer route changed during the read",
+            )),
+        }
+    }
+
+    pub(crate) async fn try_relay_labyrinth_directory(
+        pool: &DbPool,
+        resolver: Option<&crate::federation::resolver::DsResolver>,
+        admission: &crate::labyrinth::auth::Admission,
+        target_did: &str,
+        endpoint: &str,
+        query: Option<&str>,
+    ) -> crate::labyrinth::error::LabyrinthResult<Option<Vec<u8>>> {
+        let Some(resolver) = resolver else {
+            return Ok(None);
+        };
+        // The caller's own directory is read here. The caller was admitted as a device
+        // enrolled on this home, and its own directory writes (`publishEpochHead`,
+        // `purgeMailbox`) are recorded here with no relay, so reading them back from
+        // anywhere else could not return what it just wrote. Skipping the live
+        // declaration lookup also matters for speed: it costs a round trip to the
+        // account's PDS, and setting up a backup reads the owner's directory dozens
+        // of times in a row. Another account's home is still resolved live.
+        if crate::identity::dids_equivalent(target_did, &admission.did) {
+            return Ok(None);
+        }
+        let target = resolver
+            .resolve_authoritative_ds(target_did)
+            .await
+            .map_err(labyrinth_relay_failure)?;
+        if crate::identity::dids_equivalent(&target.did, resolver.self_did()) {
+            return Ok(None);
+        }
+        crate::federation::peer_policy::enforce_outbound_peer_policy(pool, &target.did)
+            .await
+            .map_err(labyrinth_relay_failure)?;
+        // Recheck the home device, then release its connection and lock before S2S.
+        crate::labyrinth::auth::begin_read(pool, admission.clone())
+            .await?
+            .finish_read()
+            .await?;
+        let proof = admission
+            .read
+            .as_ref()
+            .ok_or_else(crate::labyrinth::error::LabyrinthError::internal)?;
+        let payload = json!({
+            "endpoint": endpoint,
+            "query": crate::labyrinth::read_auth::canonical_query(query),
+            "actorDid": admission.did,
+            "actorDeviceId": admission.device_id,
+            "readHeader": proof.header,
+            "readSignature": proof.signature,
+        });
+        let (status, bytes) =
+            call_home_response(pool, &target.did, LABYRINTH_DIRECTORY_NSID, &payload)
+                .await
+                .map_err(labyrinth_relay_failure)?;
+        if (200..300).contains(&status) {
+            return Ok(Some(bytes));
+        }
+        Err(labyrinth_peer_failure(status, &bytes))
+    }
+
+    /// A directory relay that failed on this side: this store or configuration
+    /// failing is internal; a gate, home or resolver that could not answer now is
+    /// `RelayUnavailable` with a retry; a target home this DS permanently cannot
+    /// route to (resolution or peer-policy refusal) is `403 NotAuthorized`.
+    pub(super) fn labyrinth_relay_failure(
+        error: FederationError,
+    ) -> crate::labyrinth::error::LabyrinthError {
+        use crate::labyrinth::error::LabyrinthError;
+        tracing::warn!(%error, "Labyrinth directory relay failed");
+        match error {
+            FederationError::Database(_) => LabyrinthError::internal(),
+            error if error.is_retryable() => LabyrinthError::relay_unavailable(),
+            error if error.status_code().is_server_error() => LabyrinthError::internal(),
+            error => LabyrinthError::forbidden("NotAuthorized", error.to_string()),
+        }
+    }
+
+    /// The target home's non-2xx answer. A 5xx or 429 decided nothing:
+    /// `RelayUnavailable` with a retry. Any other answer is the home's refusal:
+    /// its declared name and status, `400 InvalidRequest` for a name this relay
+    /// does not forward.
+    pub(super) fn labyrinth_peer_failure(
+        status: u16,
+        body: &[u8],
+    ) -> crate::labyrinth::error::LabyrinthError {
+        use crate::labyrinth::error::LabyrinthError;
+        if status >= 500 || status == 429 {
+            return LabyrinthError::relay_unavailable();
+        }
+        let error: Value = serde_json::from_slice(body).unwrap_or_default();
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("remote directory rejected the read");
+        let name = match error.get("error").and_then(Value::as_str) {
+            Some("EpochNotFound") => "EpochNotFound",
+            Some("ConversationNotFound") => "ConversationNotFound",
+            Some("InvalidSignature") => "InvalidSignature",
+            Some("NotAuthorized") => "NotAuthorized",
+            Some("DeviceRevoked") => "DeviceRevoked",
+            _ => return LabyrinthError::invalid(message),
+        };
+        LabyrinthError::new(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+            name,
+            message,
+        )
+    }
+
+    pub(super) async fn get_labyrinth_directory(
+        State(state): State<GroupRelayState>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        let caller =
+            match verify_s2s_caller(&state, &headers, LABYRINTH_DIRECTORY_NSID, &body).await {
+                Ok(caller) => caller,
+                Err(response) => return response,
+            };
+        let request: LabyrinthDirectoryRequest = match serde_json::from_slice(&body) {
+            Ok(request) => request,
+            Err(e) => return s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", e.to_string()),
+        };
+        if !matches!(
+            request.endpoint.as_str(),
+            "blue.catbird.partridge.getEpochHead"
+                | "blue.catbird.partridge.getChatDeviceKeys"
+                | LABYRINTH_MEMBER_DEVICES_ENDPOINT
+        ) {
+            return s2s_err(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "unsupported directory endpoint",
+            );
+        }
+        let result: Result<Option<(Uuid, String, i64)>, RelayFailure> = async {
+            let resolver = resolver(&state.pool);
+            if request.endpoint == LABYRINTH_MEMBER_DEVICES_ENDPOINT {
+                if request.query
+                    != crate::labyrinth::read_auth::canonical_query(Some(&request.query))
+                {
+                    return Err(RelayFailure::denied(
+                        "member device directory query is not canonical",
+                    ));
+                }
+                let mut conversation = None;
+                let mut subject = None;
+                for (key, value) in url::form_urlencoded::parse(request.query.as_bytes()) {
+                    match key.as_ref() {
+                        "threadId" if conversation.is_none() => {
+                            conversation = Some(
+                                crate::labyrinth::repo::parse_thread_id(&value)
+                                    .map_err(RelayFailure::denied)?,
+                            );
+                        }
+                        "did" if subject.is_none() => {
+                            crate::labyrinth::wire::bytes::check_did("did", &value)
+                                .map_err(RelayFailure::denied)?;
+                            subject = Some(value.into_owned());
+                        }
+                        "threadId" | "did" => {
+                            return Err(RelayFailure::denied(
+                                "member device directory selector is duplicated",
+                            ))
+                        }
+                        _ => {}
                     }
-                    "did" if subject.is_none() => {
-                        crate::labyrinth::wire::bytes::check_did("did", &value)
-                            .map_err(RelayFailure::denied)?;
-                        subject = Some(value.into_owned());
-                    }
-                    "threadId" | "did" => {
-                        return Err(RelayFailure::denied(
-                            "member device directory selector is duplicated",
+                }
+                let conversation = conversation.ok_or_else(|| {
+                    RelayFailure::denied("member device directory query has no conversation")
+                })?;
+                let subject = subject.ok_or_else(|| {
+                    RelayFailure::denied("member device directory query has no target DID")
+                })?;
+                let route: Option<(bool, Option<String>, i64)> = sqlx::query_as(
+                    "SELECT is_remote, sequencer_ds, sequencer_term FROM chat.conversations \
+                  WHERE conversation_id=$1",
+                )
+                .bind(conversation)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(RelayFailure::storage)?;
+                let sequencer_term = match route {
+                    None => {
+                        return Err(RelayFailure::not_found(
+                            "conversation is not present at this sequencer",
                         ))
                     }
-                    _ => {}
-                }
-            }
-            let conversation = conversation.ok_or_else(|| {
-                RelayFailure::denied("member device directory query has no conversation")
-            })?;
-            let subject = subject.ok_or_else(|| {
-                RelayFailure::denied("member device directory query has no target DID")
-            })?;
-            let route: Option<(bool, Option<String>, i64)> = sqlx::query_as(
-                "SELECT is_remote, sequencer_ds, sequencer_term FROM chat.conversations \
-                  WHERE conversation_id=$1",
-            )
-            .bind(conversation)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(RelayFailure::storage)?;
-            let sequencer_term = match route {
-                None => {
-                    return Err(RelayFailure::not_found(
-                        "conversation is not present at this sequencer",
-                    ))
-                }
-                Some((false, None, term)) if request.sequencer_term == Some(term) => term,
-                Some((false, None, _)) => {
-                    return Err(RelayFailure::denied(
-                        "member device directory sequencer term is stale",
-                    ))
-                }
-                Some(_) => {
-                    return Err(RelayFailure::denied(
-                        "conversation is not authoritative at this sequencer",
-                    ))
-                }
-            };
-            let participant_route_matches: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM chat.participants \
+                    Some((false, None, term)) if request.sequencer_term == Some(term) => term,
+                    Some((false, None, _)) => {
+                        return Err(RelayFailure::denied(
+                            "member device directory sequencer term is stale",
+                        ))
+                    }
+                    Some(_) => {
+                        return Err(RelayFailure::denied(
+                            "conversation is not authoritative at this sequencer",
+                        ))
+                    }
+                };
+                let participant_route_matches: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM chat.participants \
                   WHERE conversation_id=$1 AND user_did=$2 AND ds_did=$3 \
                     AND status IN ('active','left','removed'))",
-            )
-            .bind(conversation)
-            .bind(&request.actor_did)
-            .bind(&caller)
-            .fetch_one(&state.pool)
-            .await
-            .map_err(RelayFailure::storage)?;
-            if !participant_route_matches {
-                let historical_member: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM chat.member_devices \
-                      WHERE conversation_id=$1 AND user_did=$2)",
                 )
                 .bind(conversation)
                 .bind(&request.actor_did)
+                .bind(&caller)
                 .fetch_one(&state.pool)
                 .await
                 .map_err(RelayFailure::storage)?;
-                let actor_home_did =
-                    match crate::federation::canonical_relay::pinned_direct_home_ds(
-                        &state.pool,
-                        conversation,
-                        None,
-                        &request.actor_did,
+                if !participant_route_matches {
+                    let historical_member: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM chat.member_devices \
+                      WHERE conversation_id=$1 AND user_did=$2)",
                     )
+                    .bind(conversation)
+                    .bind(&request.actor_did)
+                    .fetch_one(&state.pool)
                     .await
-                    .map_err(RelayFailure::federation)?
+                    .map_err(RelayFailure::storage)?;
+                    let actor_home_did =
+                        match crate::federation::canonical_relay::pinned_direct_home_ds(
+                            &state.pool,
+                            conversation,
+                            None,
+                            &request.actor_did,
+                        )
+                        .await
+                        .map_err(RelayFailure::federation)?
+                        {
+                            Some(pinned_home) => pinned_home,
+                            None => {
+                                resolver
+                                    .resolve_authoritative_ds(&request.actor_did)
+                                    .await
+                                    .map_err(RelayFailure::federation)?
+                                    .did
+                            }
+                        };
+                    if !historical_member
+                        || !crate::identity::dids_equivalent(&actor_home_did, &caller)
                     {
-                        Some(pinned_home) => pinned_home,
-                        None => {
-                            resolver
-                                .resolve_authoritative_ds(&request.actor_did)
-                                .await
-                                .map_err(RelayFailure::federation)?
-                                .did
-                        }
-                    };
-                if !historical_member || !crate::identity::dids_equivalent(&actor_home_did, &caller)
-                {
-                    return Err(RelayFailure::denied(
-                        "caller has no participant authority at this conversation sequencer",
-                    ));
+                        return Err(RelayFailure::denied(
+                            "caller has no participant authority at this conversation sequencer",
+                        ));
+                    }
                 }
+                let staged: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM chat.devices WHERE user_did=$1 AND device_id=$2)",
+                )
+                .bind(&request.actor_did)
+                .bind(request.actor_device_id)
+                .fetch_one(&state.pool)
+                .await
+                .map_err(RelayFailure::storage)?;
+                if !staged {
+                    let routes =
+                        BTreeMap::from([(request.actor_did.clone(), Some(caller.clone()))]);
+                    stage_remote_group_participants(&state.pool, &routes)
+                        .await
+                        .map_err(RelayFailure::federation)?;
+                }
+                return Ok(Some((conversation, subject, sequencer_term)));
             }
-            let staged: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM chat.devices WHERE user_did=$1 AND device_id=$2)",
-            )
-            .bind(&request.actor_did)
-            .bind(request.actor_device_id)
-            .fetch_one(&state.pool)
-            .await
-            .map_err(RelayFailure::storage)?;
-            if !staged {
-                let routes = BTreeMap::from([(request.actor_did.clone(), Some(caller.clone()))]);
-                stage_remote_group_participants(&state.pool, &routes)
-                    .await
-                    .map_err(RelayFailure::federation)?;
-            }
-            return Ok(Some((conversation, subject, sequencer_term)));
-        }
 
-        let actor_home = resolver
-            .resolve_authoritative_ds(&request.actor_did)
-            .await
-            .map_err(RelayFailure::federation)?;
-        if !crate::identity::dids_equivalent(&actor_home.did, &caller) {
-            return Err(RelayFailure::denied(
-                "directory caller is not the actor's home",
-            ));
-        }
-        let target = url::form_urlencoded::parse(request.query.as_bytes())
-            .find_map(|(key, value)| (key == "did").then(|| value.into_owned()))
-            .ok_or_else(|| RelayFailure::denied("directory query has no target DID"))?;
-        let target_home = resolver
-            .resolve_authoritative_ds(&target)
-            .await
-            .map_err(RelayFailure::federation)?;
-        if !crate::identity::dids_equivalent(&target_home.did, &state.self_did) {
-            return Err(RelayFailure::denied(
-                "directory query is not at its authoritative home",
-            ));
-        }
-        let routes = BTreeMap::from([(request.actor_did.clone(), Some(caller))]);
-        stage_remote_group_participants(&state.pool, &routes)
-            .await
-            .map_err(RelayFailure::federation)?;
-        Ok(None)
-    }
-    .await;
-    let member_binding = match result {
-        Ok(binding) => binding,
-        Err(failure) => return failure.into_response(),
-    };
-    match crate::handlers::labyrinth::read_federated_directory(
-        &state.pool,
-        &request.endpoint,
-        &request.query,
-        &request.actor_did,
-        request.actor_device_id,
-        crate::labyrinth::read_auth::ReadProof {
-            header: request.read_header,
-            signature: request.read_signature,
-        },
-    )
-    .await
-    {
-        Ok(bytes) => {
-            let Some((conversation_id, subject_did, sequencer_term)) = member_binding else {
-                return (
-                    [(axum::http::header::CONTENT_TYPE, "application/json")],
-                    bytes,
-                )
-                    .into_response();
-            };
-            let current_term: Option<i64> = match sqlx::query_scalar(
-                "SELECT sequencer_term FROM chat.conversations \
-                  WHERE conversation_id=$1 AND NOT is_remote AND sequencer_ds IS NULL",
-            )
-            .bind(conversation_id)
-            .fetch_optional(&state.pool)
-            .await
-            {
-                Ok(term) => term,
-                Err(error) => return RelayFailure::storage(error).into_response(),
-            };
-            if current_term != Some(sequencer_term) {
-                return RelayFailure::denied(
-                    "member device sequencer route changed during the read",
-                )
-                .into_response();
+            let actor_home = resolver
+                .resolve_authoritative_ds(&request.actor_did)
+                .await
+                .map_err(RelayFailure::federation)?;
+            if !crate::identity::dids_equivalent(&actor_home.did, &caller) {
+                return Err(RelayFailure::denied(
+                    "directory caller is not the actor's home",
+                ));
             }
-            let page: LabyrinthMemberDevicesPage = match serde_json::from_slice(&bytes) {
-                Ok(page) => page,
-                Err(error) => {
-                    tracing::error!(?error, "sequencer produced an invalid member device page");
-                    return RelayFailure::storage(error).into_response();
-                }
-            };
-            Json(LabyrinthMemberDevicesResponse {
-                endpoint: request.endpoint,
-                query: request.query,
-                sequencer_did: state.self_did,
-                sequencer_term,
-                actor_did: request.actor_did,
-                actor_device_id: request.actor_device_id,
-                conversation_id,
-                subject_did,
-                page,
-            })
-            .into_response()
+            let target = url::form_urlencoded::parse(request.query.as_bytes())
+                .find_map(|(key, value)| (key == "did").then(|| value.into_owned()))
+                .ok_or_else(|| RelayFailure::denied("directory query has no target DID"))?;
+            let target_home = resolver
+                .resolve_authoritative_ds(&target)
+                .await
+                .map_err(RelayFailure::federation)?;
+            if !crate::identity::dids_equivalent(&target_home.did, &state.self_did) {
+                return Err(RelayFailure::denied(
+                    "directory query is not at its authoritative home",
+                ));
+            }
+            let routes = BTreeMap::from([(request.actor_did.clone(), Some(caller))]);
+            stage_remote_group_participants(&state.pool, &routes)
+                .await
+                .map_err(RelayFailure::federation)?;
+            Ok(None)
         }
-        Err(error) => error.into_response(),
+        .await;
+        let member_binding = match result {
+            Ok(binding) => binding,
+            Err(failure) => return failure.into_response(),
+        };
+        match crate::handlers::labyrinth::read_federated_directory(
+            &state.pool,
+            &request.endpoint,
+            &request.query,
+            &request.actor_did,
+            request.actor_device_id,
+            crate::labyrinth::read_auth::ReadProof {
+                header: request.read_header,
+                signature: request.read_signature,
+            },
+        )
+        .await
+        {
+            Ok(bytes) => {
+                let Some((conversation_id, subject_did, sequencer_term)) = member_binding else {
+                    return (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        bytes,
+                    )
+                        .into_response();
+                };
+                let current_term: Option<i64> = match sqlx::query_scalar(
+                    "SELECT sequencer_term FROM chat.conversations \
+                  WHERE conversation_id=$1 AND NOT is_remote AND sequencer_ds IS NULL",
+                )
+                .bind(conversation_id)
+                .fetch_optional(&state.pool)
+                .await
+                {
+                    Ok(term) => term,
+                    Err(error) => return RelayFailure::storage(error).into_response(),
+                };
+                if current_term != Some(sequencer_term) {
+                    return RelayFailure::denied(
+                        "member device sequencer route changed during the read",
+                    )
+                    .into_response();
+                }
+                let page: LabyrinthMemberDevicesPage = match serde_json::from_slice(&bytes) {
+                    Ok(page) => page,
+                    Err(error) => {
+                        tracing::error!(?error, "sequencer produced an invalid member device page");
+                        return RelayFailure::storage(error).into_response();
+                    }
+                };
+                Json(LabyrinthMemberDevicesResponse {
+                    endpoint: request.endpoint,
+                    query: request.query,
+                    sequencer_did: state.self_did,
+                    sequencer_term,
+                    actor_did: request.actor_did,
+                    actor_device_id: request.actor_device_id,
+                    conversation_id,
+                    subject_did,
+                    page,
+                })
+                .into_response()
+            }
+            Err(error) => error.into_response(),
+        }
     }
 }
 
-#[cfg(test)]
+#[cfg(feature = "compat-servers")]
+use labyrinth_directory_compat::get_labyrinth_directory;
+#[cfg(all(test, feature = "compat-servers"))]
+use labyrinth_directory_compat::{
+    decode_member_devices_relay, labyrinth_peer_failure, labyrinth_relay_failure,
+};
+#[cfg(feature = "compat-servers")]
+pub(crate) use labyrinth_directory_compat::{
+    try_relay_labyrinth_directory, try_relay_labyrinth_member_devices,
+};
+
+#[cfg(all(test, feature = "compat-servers"))]
 mod labyrinth_relay_tests {
     use super::*;
     use crate::federation::errors::ResolutionFailureKind;
@@ -3022,6 +3066,6 @@ mod reenrollment_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compat-servers"))]
 #[path = "group_membership_c2_unit_tests.rs"]
 mod c2_unit_tests;

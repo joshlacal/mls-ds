@@ -1,5 +1,7 @@
 //! Mount the private Labyrinth write-body wire alongside the chat repository harness.
+#[cfg(feature = "compat-servers")]
 pub use catbird_server::labyrinth::*;
 
-#[path = "../../src/labyrinth/write_body_wire.rs"]
-pub mod auth;
+pub mod auth {
+    pub use catbird_server::account_erasure::*;
+}

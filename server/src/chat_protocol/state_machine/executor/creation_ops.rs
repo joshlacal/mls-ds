@@ -731,7 +731,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_metadata_tr
     // KEYED expectation immediately, before any other writer runs. No unrelated
     // write may intervene. The counts are reachable ONLY through this call, so the
     // fence cannot be dropped without breaking the build.
-    let mut superseded = receipt.reconcile_into_counts(&partition)?;
+    let mut superseded = receipt.reconcile_into_counts(partition)?;
     superseded.welcomes = write_welcome_supersessions(
         transaction,
         ctx,

@@ -247,6 +247,16 @@ impl RemoteDigestAnchor {
     }
 }
 
+pub(crate) type RemotePrefixBootstrapParts = (
+    RemotePrefixBootstrapSelector,
+    ValidatedRemoteDestination,
+    RemoteDigestAnchor,
+    Vec<StrictCleanRemoteEvent>,
+    BTreeMap<String, Option<String>>,
+    usize,
+    RemotePrefixAdmissionPurpose,
+);
+
 /// Pinned, verified remote prefix admission.
 ///
 /// This type is move-only and intentionally does not implement `Clone`, `Copy`,
@@ -259,11 +269,15 @@ pub struct VerifiedRemotePrefixAdmission {
     events: Vec<StrictCleanRemoteEvent>,
     participant_routes: BTreeMap<String, Option<String>>,
     canonical_material_bytes: usize,
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     page_count: usize,
     purpose: RemotePrefixAdmissionPurpose,
 }
 
 impl VerifiedRemotePrefixAdmission {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub fn conversation_id(&self) -> Uuid {
         self.selector.conversation_id()
     }
@@ -307,17 +321,7 @@ impl VerifiedRemotePrefixAdmission {
         &self.participant_routes
     }
 
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        RemotePrefixBootstrapSelector,
-        ValidatedRemoteDestination,
-        RemoteDigestAnchor,
-        Vec<StrictCleanRemoteEvent>,
-        BTreeMap<String, Option<String>>,
-        usize,
-        RemotePrefixAdmissionPurpose,
-    ) {
+    pub(crate) fn into_parts(self) -> RemotePrefixBootstrapParts {
         (
             self.selector,
             self.destination,
@@ -537,7 +541,7 @@ pub async fn bind_direct_welcome_admission(
         .collect();
     if participant_dids.len() != 2
         || participants.len() != 2
-        || !participants.contains(&canonical_did(binding.recipient_did).to_string())
+        || !participants.contains(canonical_did(binding.recipient_did))
         || canonical_did(creation.actor_did().as_str()) == canonical_did(binding.recipient_did)
     {
         return Err(RemotePrefixBootstrapError::Authority);
@@ -969,6 +973,8 @@ pub async fn fetch_remote_prefix_admission(
 }
 
 /// Execute live fetch and atomic bootstrap for one remote clean mailbox from a selector.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub async fn bootstrap_remote_mailbox_from_selector(
     pool: &PgPool,
     resolver: &DsResolver,

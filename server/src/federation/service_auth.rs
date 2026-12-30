@@ -275,11 +275,7 @@ mod tests {
         assert!(!token.is_empty());
 
         // Decode without verification to check claims structure
-        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
-        validation.insecure_disable_signature_validation();
-        validation.set_audience(&["did:web:ds-b.example.com"]);
-        let key = jsonwebtoken::DecodingKey::from_secret(b"test-secret-key-minimum-32-bytes!");
-        let decoded = jsonwebtoken::decode::<ServiceAuthClaims>(&token, &key, &validation);
+        let decoded = jsonwebtoken::dangerous::insecure_decode::<ServiceAuthClaims>(&token);
         assert!(decoded.is_ok());
         let claims = decoded.unwrap().claims;
         assert_eq!(claims.iss, "did:web:ds-a.example.com");
@@ -302,13 +298,10 @@ mod tests {
         assert!(token.is_ok());
         let token = token.unwrap();
 
-        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
-        validation.insecure_disable_signature_validation();
-        validation.set_audience(&["did:web:other.example.com"]);
-        let key = jsonwebtoken::DecodingKey::from_secret(b"unused");
-        let decoded = jsonwebtoken::decode::<ServiceAuthClaims>(&token, &key, &validation);
+        let decoded = jsonwebtoken::dangerous::insecure_decode::<ServiceAuthClaims>(&token);
         assert!(decoded.is_ok());
         let claims = decoded.unwrap().claims;
+        assert_eq!(claims.aud, "did:web:other.example.com");
         assert_eq!(claims.exp - claims.iat, SERVICE_AUTH_LIFETIME_SECONDS);
     }
 
@@ -327,10 +320,6 @@ mod tests {
             "did:web:ds.example.com".to_string(),
             b"test-secret-key-minimum-32-bytes!",
         );
-        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
-        validation.insecure_disable_signature_validation();
-        validation.set_audience(&["did:web:target.example.com"]);
-        let key = jsonwebtoken::DecodingKey::from_secret(b"unused");
 
         let token1 = client
             .sign_request("did:web:target.example.com", "m")
@@ -339,11 +328,11 @@ mod tests {
             .sign_request("did:web:target.example.com", "m")
             .unwrap();
 
-        let jti1 = jsonwebtoken::decode::<ServiceAuthClaims>(&token1, &key, &validation)
+        let jti1 = jsonwebtoken::dangerous::insecure_decode::<ServiceAuthClaims>(&token1)
             .unwrap()
             .claims
             .jti;
-        let jti2 = jsonwebtoken::decode::<ServiceAuthClaims>(&token2, &key, &validation)
+        let jti2 = jsonwebtoken::dangerous::insecure_decode::<ServiceAuthClaims>(&token2)
             .unwrap()
             .claims
             .jti;

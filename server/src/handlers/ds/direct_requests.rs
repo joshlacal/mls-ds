@@ -4,15 +4,13 @@ use axum::{
     extract::{Query, State},
     Json,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::{
     auth::AuthUser,
-    chat_protocol::validation::TrustedRequestInstant,
     federation::{
         canonical_relay::{
             self, DeliverAcceptanceEntryInput, DeliverAcceptanceInput, DeliverAcceptanceOutput,
