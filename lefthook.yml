@@ -8,10 +8,8 @@ pre-commit:
           exit 1
         fi
     rustfmt:
-      # Scoped to staged Rust files so baseline full-repository formatting debt
-      # tracked in .github/workflows/mls-deploy.yml does not block commits.
       glob: "*.rs"
-      run: rustfmt --edition 2021 --check {staged_files}
+      run: cargo fmt --all --check && (cd e2e-tests && cargo fmt --all --check)
     clippy:
       glob: "*.rs"
-      run: cargo clippy --locked --manifest-path server/Cargo.toml --lib --bins --features namespace-bluecatbird,server-bin
+      run: cargo clippy --locked --manifest-path server/Cargo.toml --all-targets --features namespace-bluecatbird,server-bin -- -D warnings

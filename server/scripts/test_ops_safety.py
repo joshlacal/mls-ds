@@ -554,19 +554,49 @@ class SiblingBuildInputTests(unittest.TestCase):
         stages = set(re.findall(r"^FROM \S+ AS (\S+)", self.dockerfile, re.M))
         contexts = set(re.findall(r"^COPY --from=(\S+) ", self.dockerfile, re.M)) - stages
         self.assertIn("labyrinth", contexts)
-        builds = []
+
+        def expected_layout(prefix: str) -> dict[str, str]:
+            return {
+                "petrel": f"{prefix}/Petrel/rust",
+                "petrel-catbird": f"{prefix}/PetrelCatbird/rust/petrel-catbird",
+                "labyrinth": f"{prefix}/labyrinth",
+            }
+
+        builds: list[tuple[str, dict[str, str]]] = []
         for compose in (REPO / "docker-compose.federation.yml", REPO / "e2e-tests" / "docker-compose.federation.yml"):
             for block in re.finditer(r"^( *)additional_contexts:\n((?:\1 +\S.*\n)+)", compose.read_text(), re.M):
-                builds.append((compose.relative_to(REPO), set(re.findall(r"^ +([\w-]+): \S+$", block[2], re.M))))
+                entries = {
+                    k: v.strip()
+                    for k, v in re.findall(r"^ +([\w-]+):\s+(.+)$", block[2], re.M)
+                }
+                builds.append((str(compose.relative_to(REPO)), entries))
         for workflow in (WORKFLOW, SIBLING_HEADS_WORKFLOW, SIBLING_REPIN_WORKFLOW):
             for block in re.finditer(r"^( *)build-contexts: \|\n((?:\1 +\S.*\n)+)", workflow.read_text(), re.M):
-                builds.append((workflow.name, set(re.findall(r"^ +([\w-]+)=\S+$", block[2], re.M))))
+                entries = {
+                    k: v.strip()
+                    for k, v in re.findall(r"^ +([\w-]+)=(.+)$", block[2], re.M)
+                }
+                builds.append((workflow.name, entries))
         # The root compose's shared build anchor, the two e2e homes, the
-        # federation-test CI pre-build, the release image, and both
-        # sibling-heads and scheduled sibling-repin federation images.
+        # federation-test CI pre-build (job-local), the release image (standard
+        # parent-relative), the sibling-heads federation image (job-local), and
+        # the scheduled sibling-repin federation image (standard parent-relative).
+        job_local = "${{ steps.job_workspace.outputs.parent_rel }}"
+        expected_builds = [
+            ("docker-compose.federation.yml", expected_layout("..")),
+            ("e2e-tests/docker-compose.federation.yml", expected_layout("../..")),
+            ("e2e-tests/docker-compose.federation.yml", expected_layout("../..")),
+            ("mls-deploy.yml", expected_layout(job_local)),
+            ("mls-deploy.yml", expected_layout("..")),
+            ("sibling-heads.yml", expected_layout(job_local)),
+            ("sibling-repin.yml", expected_layout("..")),
+        ]
         self.assertEqual(len(builds), 7, builds)
-        for name, supplied in builds:
-            self.assertEqual(supplied, contexts, name)
+        for (name, supplied), (expected_name, expected_paths) in zip(builds, expected_builds, strict=True):
+            with self.subTest(build=name, expected_labyrinth=expected_paths["labyrinth"]):
+                self.assertEqual(name, expected_name)
+                self.assertEqual(set(supplied.keys()), contexts, name)
+                self.assertEqual(supplied, expected_paths, name)
 
     def test_dockerfile_labyrinth_copy_excludes_artifacts_and_parameterizes_cargo_locked(self):
         labyrinth_copies = re.findall(r"^COPY --from=labyrinth .*$", self.dockerfile, re.M)
@@ -593,11 +623,15 @@ class SiblingBuildInputTests(unittest.TestCase):
                 self.assertIn("${CARGO_LOCKED}", body)
                 self.assertNotIn(" --locked ", body)
 
-        for workflow in (SIBLING_HEADS_WORKFLOW, SIBLING_REPIN_WORKFLOW):
+        expected_labyrinth_contexts = {
+            SIBLING_HEADS_WORKFLOW: "labyrinth=${{ steps.job_workspace.outputs.parent_rel }}/labyrinth\n",
+            SIBLING_REPIN_WORKFLOW: "labyrinth=../labyrinth\n",
+        }
+        for workflow, expected_context in expected_labyrinth_contexts.items():
             with self.subTest(workflow=workflow.name):
                 text = workflow.read_text()
                 self.assertIn("CARGO_LOCKED=${{ env.SERVER_LOCKED }}", text)
-                self.assertIn("labyrinth=../labyrinth\n", text)
+                self.assertIn(expected_context, text)
         self.assertNotIn("CARGO_LOCKED", self.workflow)
 
     def test_every_ci_job_that_builds_the_server_clones_its_path_dependencies(self):
@@ -611,7 +645,12 @@ class SiblingBuildInputTests(unittest.TestCase):
         self.assertIn("PetrelCatbird", repos)
         self.assertIn("labyrinth", repos)
         jobs = re.split(r"^  (?=[\w-]+:\n)", self.workflow.split("\njobs:\n", 1)[1], flags=re.M)
-        builders = [job for job in jobs if "working-directory: ./server" in job or "file: ./server/Dockerfile" in job]
+        builders = [
+            job
+            for job in jobs
+            if re.search(r"working-directory:\s+(?:\./|\$\{\{[^}]+\}\}/)server\b", job)
+            or re.search(r"file:\s+(?:\./|\$\{\{[^}]+\}\}/)server/Dockerfile\b", job)
+        ]
         self.assertEqual(len(builders), 3, [job.split(":", 1)[0] for job in builders])
         for job in builders:
             match = re.search(r"\./\.github/scripts/checkout-siblings\.sh\s+([^\n]+)", job)
@@ -925,6 +964,577 @@ class SiblingBuildInputTests(unittest.TestCase):
                         self.assertNotEqual(res.returncode, 0, res.stdout)
                         self.assertFalse(dest.exists(), f"{dest} should not be created on manifest error")
                         self.assertFalse(summary.exists(), f"{summary} should not be written on manifest error")
+
+
+class JobIsolationTests(unittest.TestCase):
+    """CI jobs isolate sibling checkouts and disposable Postgres containers without touching pre-existing resources."""
+
+    mls_deploy = (REPO / ".github" / "workflows" / "mls-deploy.yml").read_text(encoding="utf-8")
+    sibling_heads = (REPO / ".github" / "workflows" / "sibling-heads.yml").read_text(encoding="utf-8")
+    job_postgres = REPO / ".github" / "scripts" / "job-postgres.sh"
+
+    # Stateful stub docker: tracks active containers and host-network loopback port bindings in DOCKER_STATE (JSON)
+    # and logs every invocation to DOCKER_LOG.
+    STUB_DOCKER = """#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import sys
+import uuid
+
+state_path = Path(os.environ["DOCKER_STATE"])
+log_path = Path(os.environ["DOCKER_LOG"])
+args = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as log_fh:
+    log_fh.write("docker " + " ".join(args) + "\\n")
+
+state = json.loads(state_path.read_text(encoding="utf-8"))
+cmd = args[0] if args else ""
+
+if cmd == "run":
+    if os.environ.get("DOCKER_FAIL_RUN") == "1":
+        sys.stderr.write("Error response from daemon: simulated bind failure\\n")
+        sys.exit(125)
+    name = args[args.index("--name") + 1]
+    if any(c["name"] == name for c in state["containers"]):
+        sys.stderr.write(f"Conflict: container name {name!r} is already in use\\n")
+        sys.exit(125)
+
+    # Parse postgres -c key=value arguments after the image.
+    pg_opts = {}
+    i = 0
+    while i < len(args):
+        if args[i] == "-c" and i + 1 < len(args) and "=" in args[i + 1]:
+            k, v = args[i + 1].split("=", 1)
+            pg_opts[k] = v
+            i += 2
+            continue
+        i += 1
+
+    listen_address = pg_opts.get("listen_addresses", "*")
+    port = int(pg_opts.get("port", "5432"))
+    cluster_name = pg_opts.get("cluster_name", "")
+    cid = "cid-" + uuid.uuid4().hex[:12]
+
+    # Check if another running container already holds this port on host network.
+    port_in_use = any(
+        c.get("running", True) and c.get("bound", True) and int(c.get("port", 5432)) == port
+        for c in state["containers"]
+    )
+    # Optionally simulate a container still running during initdb for 1 inspect before exiting on EADDRINUSE.
+    delay_exit = int(os.environ.get("DOCKER_DELAY_BIND_EXIT_INSPECTS", "0")) if port_in_use else 0
+    container = {
+        "id": cid,
+        "name": name,
+        "listen_addresses": listen_address,
+        "port": port,
+        "cluster_name": cluster_name,
+        "running": (not port_in_use) or (delay_exit > 0),
+        "bound": not port_in_use,
+        "exit_after_inspects": delay_exit,
+        "logs": f"FATAL: could not bind IPv4 address 127.0.0.1:{port}: Address already in use\\n" if port_in_use else "",
+    }
+    state["containers"].append(container)
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    print(cid)
+    sys.exit(0)
+
+if cmd == "inspect":
+    target = args[-1]
+    for c in state["containers"]:
+        if c["id"] == target or c["name"] == target:
+            is_running = bool(c.get("running", True))
+            if c.get("exit_after_inspects", 0) > 0:
+                c["exit_after_inspects"] -= 1
+                if c["exit_after_inspects"] == 0 and not c.get("bound", True):
+                    c["running"] = False
+                state_path.write_text(json.dumps(state), encoding="utf-8")
+            print("true" if is_running else "false")
+            sys.exit(0)
+    sys.stderr.write(f"No such container: {target}\\n")
+    sys.exit(1)
+
+if cmd == "exec":
+    # Skip leading exec flags like `-e KEY=VAL`.
+    idx = 1
+    while idx < len(args) and args[idx].startswith("-"):
+        if args[idx] in ("-e", "--env", "-u", "--user", "-w", "--workdir"):
+            idx += 2
+        else:
+            idx += 1
+    target = args[idx]
+    exec_cmd = args[idx + 1:]
+    container = next((c for c in state["containers"] if c["id"] == target or c["name"] == target), None)
+    if container is None or not container.get("running", True):
+        sys.stderr.write(f"Container {target} is not running\\n")
+        sys.exit(1)
+
+    if exec_cmd and exec_cmd[0] == "psql":
+        host = exec_cmd[exec_cmd.index("-h") + 1] if "-h" in exec_cmd else "127.0.0.1"
+        port = int(exec_cmd[exec_cmd.index("-p") + 1]) if "-p" in exec_cmd else 5432
+        # Over host network, TCP to 127.0.0.1:<port> reaches whichever running server actually bound <port>.
+        listener = next(
+            (
+                c for c in state["containers"]
+                if c.get("running", True)
+                and c.get("bound", True)
+                and int(c.get("port", 5432)) == port
+                and (c.get("listen_addresses", "*") in ("*", "127.0.0.1", host))
+            ),
+            None,
+        )
+        if listener is None:
+            sys.stderr.write(f"psql: error: connection to server at {host}, port {port} failed: Connection refused\\n")
+            sys.exit(2)
+        if "SHOW cluster_name;" in exec_cmd:
+            print(listener.get("cluster_name", ""))
+            sys.exit(0)
+        sys.exit(0)
+
+    sys.exit(0)
+
+if cmd == "logs":
+    target = args[-1]
+    for c in state["containers"]:
+        if c["id"] == target or c["name"] == target:
+            if c.get("logs"):
+                sys.stderr.write(c["logs"])
+            sys.exit(0)
+    sys.exit(0)
+
+if cmd == "rm":
+    targets = [a for a in args[1:] if a not in ("-f", "--force", "--")]
+    remaining = [
+        c for c in state["containers"]
+        if c["id"] not in targets and c["name"] not in targets
+    ]
+    state["containers"] = remaining
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit(0)
+
+sys.stderr.write(f"Unsupported stub docker command: {args!r}\\n")
+sys.exit(2)
+"""
+
+    def _install_stub_docker(self, root: Path, containers: list[dict]) -> tuple[Path, Path, Path]:
+        stubs_dir = root / "stubs"
+        stubs_dir.mkdir(exist_ok=True)
+        docker_bin = stubs_dir / "docker"
+        docker_bin.write_text(self.STUB_DOCKER, encoding="utf-8")
+        docker_bin.chmod(0o755)
+        docker_state = root / "docker-state.json"
+        docker_log = root / "docker.log"
+        docker_state.write_text(json.dumps({"containers": containers}), encoding="utf-8")
+        docker_log.write_text("", encoding="utf-8")
+        return stubs_dir, docker_state, docker_log
+
+    def test_ci_workflows_keep_ubuntu_latest_and_never_delete_preexisting_siblings_or_postgres(self):
+        for name, text in (
+            ("mls-deploy.yml", self.mls_deploy),
+            ("sibling-heads.yml", self.sibling_heads),
+        ):
+            with self.subTest(workflow=name):
+                self.assertNotIn("runs-on: self-hosted", text)
+                self.assertNotRegex(text, r"rm\s+-rf\s+\.\./")
+                self.assertNotIn("docker rm -f postgres", text)
+                self.assertNotIn("--name postgres", text)
+                self.assertIn('mktemp -d "${ws}/.ci-jobs/', text)
+                self.assertIn("path: ${{ steps.job_workspace.outputs.repo_rel }}", text)
+                self.assertIn('--dest "$JOB_PARENT_DIR"', text)
+                self.assertIn('"${GITHUB_WORKSPACE%/}/.ci-jobs/"?*)', text)
+                # Preserve locked Labyrinth workspace build contexts and live reset/recovery E2E steps.
+                self.assertIn("labyrinth=${{ steps.job_workspace.outputs.parent_rel }}/labyrinth", text)
+                self.assertIn("--features labyrinth --test leaf_recovery_reset_live", text)
+
+        self.assertIn('./.github/scripts/job-postgres.sh start --state-file "$PG_STATE_FILE"', self.mls_deploy)
+        self.assertIn('job-postgres.sh" cleanup --state-file "$PG_STATE_FILE"', self.mls_deploy)
+        self.assertIn("cargo build --locked --features test-support --bin clean_slate_federation_fixture", self.mls_deploy)
+        self.assertIn("cargo test --locked --features labyrinth --test leaf_recovery_reset_live", self.mls_deploy)
+
+    def test_dry_run_preexisting_siblings_and_postgres_container_survive_job_lifecycle(self):
+        siblings = ("Petrel", "PetrelCatbird", "catbird-atproto", "catbird-mls", "labyrinth")
+
+        def make_bare_repo(remotes_dir: Path, name: str) -> str:
+            work = remotes_dir / f"{name}-work"
+            bare = remotes_dir / f"{name}.git"
+            work.mkdir(parents=True)
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
+            (work / "README.md").write_text(f"{name}\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(work), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", "init"], env=git_env, check=True)
+            sha = subprocess.check_output(
+                ["git", "-C", str(work), "rev-parse", "HEAD"], text=True
+            ).strip()
+            subprocess.run(["git", "clone", "-q", "--bare", str(work), str(bare)], check=True)
+            return sha
+
+        with tempfile.TemporaryDirectory(prefix="mls-job-isolation-dry-run-") as tmp:
+            root = Path(tmp)
+            remotes = root / "remotes"
+            pins = {name: make_bare_repo(remotes, name) for name in siblings}
+
+            # Simulate a shared host parent with pre-existing sibling checkouts outside GITHUB_WORKSPACE.
+            host_parent = root / "shared-host"
+            github_workspace = host_parent / "mls-ds"
+            github_workspace.mkdir(parents=True)
+
+            preexisting_sentinels = {}
+            for name in siblings:
+                sib_dir = host_parent / name
+                sib_dir.mkdir(parents=True)
+                sentinel = sib_dir / "SENTINEL.txt"
+                body = f"preexisting-{name}-do-not-delete\n"
+                sentinel.write_text(body, encoding="utf-8")
+                preexisting_sentinels[name] = (sentinel, body)
+
+            # Simulate another concurrent job's directory under .ci-jobs/.
+            other_job_sentinel = github_workspace / ".ci-jobs" / "other-run-999-test-keep" / "Petrel" / "OTHER.txt"
+            other_job_sentinel.parent.mkdir(parents=True)
+            other_job_sentinel.write_text("other-job-work\n", encoding="utf-8")
+
+            # Install stub docker with a pre-existing container named `postgres` bound to a different port (5433).
+            preexisting_pg = {
+                "id": "preexisting-postgres-0001",
+                "name": "postgres",
+                "listen_addresses": "127.0.0.1",
+                "port": 5433,
+                "cluster_name": "preexisting-host-postgres",
+                "running": True,
+                "bound": True,
+            }
+            stubs_dir, docker_state, docker_log = self._install_stub_docker(root, [preexisting_pg])
+
+            base_env = {
+                **os.environ,
+                "PATH": f"{stubs_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "GITHUB_WORKSPACE": str(github_workspace),
+                "GITHUB_RUN_ID": "424242",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_JOB": "db-integration-tests",
+                "SIBLING_GIT_BASE_URL": f"file://{remotes}",
+                "DOCKER_STATE": str(docker_state),
+                "DOCKER_LOG": str(docker_log),
+            }
+
+            def setup_job_checkout(job_label: str) -> tuple[Path, Path]:
+                job_parent = Path(
+                    tempfile.mkdtemp(
+                        prefix=f"424242-1-{job_label}-",
+                        dir=github_workspace / ".ci-jobs",
+                    )
+                )
+                repo_dir = job_parent / "mls-ds"
+                scripts_dir = repo_dir / ".github" / "scripts"
+                scripts_dir.mkdir(parents=True)
+                for script_name in ("checkout-siblings.sh", "clone-sibling-heads.sh", "job-postgres.sh"):
+                    shutil.copy2(REPO / ".github" / "scripts" / script_name, scripts_dir / script_name)
+                (repo_dir / ".github" / "sibling-pins.json").write_text(
+                    json.dumps(pins, indent=2) + "\n", encoding="utf-8"
+                )
+                return job_parent, repo_dir
+
+            # 1. Dry-run pinned sibling checkout + disposable postgres start & cleanup.
+            job_parent, repo_dir = setup_job_checkout("db-integration-tests")
+            res = subprocess.run(
+                [str(repo_dir / ".github" / "scripts" / "checkout-siblings.sh"), "--dest", str(job_parent), *siblings],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            for name, expected_sha in pins.items():
+                actual_sha = subprocess.check_output(
+                    ["git", "-C", str(job_parent / name), "rev-parse", "HEAD"], text=True
+                ).strip()
+                self.assertEqual(actual_sha, expected_sha)
+
+            state_file = root / "runner-temp" / "job-postgres.env"
+            pg_helper = repo_dir / ".github" / "scripts" / "job-postgres.sh"
+            res = subprocess.run(
+                [str(pg_helper), "start", "--state-file", str(state_file), "--wait-attempts", "2", "--wait-sleep", "0"],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(state_file.is_file())
+            state_lines = dict(
+                line.split("=", 1) for line in state_file.read_text(encoding="utf-8").splitlines() if "=" in line
+            )
+            created_id = state_lines["CONTAINER_ID"]
+            created_name = state_lines["CONTAINER_NAME"]
+            self.assertNotEqual(created_name, "postgres")
+            self.assertNotEqual(created_id, preexisting_pg["id"])
+            self.assertEqual(state_lines["PG_HOST"], "127.0.0.1")
+            self.assertEqual(state_lines["PG_PORT"], "5432")
+
+            active = json.loads(docker_state.read_text(encoding="utf-8"))["containers"]
+            self.assertEqual({c["id"] for c in active}, {preexisting_pg["id"], created_id})
+
+            # Cleanup must remove ONLY the job-created container ID.
+            res = subprocess.run(
+                [str(pg_helper), "cleanup", "--state-file", str(state_file)],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(state_file.exists())
+            active = json.loads(docker_state.read_text(encoding="utf-8"))["containers"]
+            self.assertEqual(active, [preexisting_pg])
+
+            def run_workspace_cleanup(target_dir: Path) -> subprocess.CompletedProcess[str]:
+                cleanup_script = """set -euo pipefail
+if [ -n "${JOB_PARENT_DIR:-}" ] && [ -d "${JOB_PARENT_DIR}" ]; then
+  case "${JOB_PARENT_DIR}" in
+    *"/.."|*"/../"*|"../"*|"..")
+      echo "Refusing to remove unsafe path: ${JOB_PARENT_DIR}" >&2
+      exit 1
+      ;;
+    "${GITHUB_WORKSPACE%/}/.ci-jobs/"?*)
+      rm -rf -- "${JOB_PARENT_DIR}"
+      ;;
+    *)
+      echo "Refusing to remove non-job-owned path: ${JOB_PARENT_DIR}" >&2
+      exit 1
+      ;;
+  esac
+fi
+"""
+                return subprocess.run(
+                    ["bash", "-c", cleanup_script],
+                    env={**base_env, "JOB_PARENT_DIR": str(target_dir)},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            # Cleanup guard must refuse pre-existing sibling dirs or the shared .ci-jobs root.
+            for forbidden in (host_parent / "Petrel", github_workspace / ".ci-jobs", host_parent):
+                res = run_workspace_cleanup(forbidden)
+                self.assertNotEqual(res.returncode, 0, f"cleanup should refuse {forbidden}")
+                self.assertTrue(forbidden.is_dir())
+
+            # Job-owned workspace cleanup removes ONLY job_parent.
+            res = run_workspace_cleanup(job_parent)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(job_parent.exists())
+
+            # 2. Dry-run sibling-heads checkout in a second fresh job-owned parent directory.
+            heads_parent, heads_repo = setup_job_checkout("heads")
+            summary = root / "heads-summary.md"
+            res = subprocess.run(
+                [str(heads_repo / ".github" / "scripts" / "clone-sibling-heads.sh"), "--dest", str(heads_parent)],
+                env={**base_env, "GITHUB_STEP_SUMMARY": str(summary)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            for name in siblings:
+                self.assertTrue((heads_parent / name / "README.md").is_file())
+            res = run_workspace_cleanup(heads_parent)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(heads_parent.exists())
+
+            # 3. Failure path: if `docker run` fails, cleanup touches nothing.
+            fail_state_file = root / "runner-temp" / "job-postgres-failed.env"
+            res = subprocess.run(
+                [
+                    str(self.job_postgres),
+                    "start",
+                    "--state-file",
+                    str(fail_state_file),
+                    "--wait-attempts",
+                    "1",
+                    "--wait-sleep",
+                    "0",
+                ],
+                env={**base_env, "DOCKER_FAIL_RUN": "1"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertFalse(fail_state_file.exists())
+
+            res = subprocess.run(
+                [str(self.job_postgres), "cleanup", "--state-file", str(fail_state_file)],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+            # Verify every pre-existing sibling, the other job's directory, and the pre-existing `postgres` container survived.
+            for name, (sentinel, body) in preexisting_sentinels.items():
+                with self.subTest(preexisting_sibling=name):
+                    self.assertTrue(sentinel.is_file())
+                    self.assertEqual(sentinel.read_text(encoding="utf-8"), body)
+            self.assertEqual(other_job_sentinel.read_text(encoding="utf-8"), "other-job-work\n")
+
+            active = json.loads(docker_state.read_text(encoding="utf-8"))["containers"]
+            self.assertEqual(active, [preexisting_pg])
+            calls = docker_log.read_text(encoding="utf-8")
+            self.assertNotIn("docker rm -f postgres", calls)
+            self.assertNotIn(f"docker rm -f -- {preexisting_pg['id']}", calls)
+            self.assertIn(f"docker rm -f -- {created_id}", calls)
+
+    def test_job_postgres_non_default_port_configures_loopback_and_verifies_identity(self):
+        with tempfile.TemporaryDirectory(prefix="mls-job-pg-port-") as tmp:
+            root = Path(tmp)
+            # Pre-existing server occupies default port 5432.
+            preexisting_pg = {
+                "id": "preexisting-default-5432",
+                "name": "postgres",
+                "listen_addresses": "127.0.0.1",
+                "port": 5432,
+                "cluster_name": "unrelated-default-server",
+                "running": True,
+                "bound": True,
+            }
+            stubs_dir, docker_state, docker_log = self._install_stub_docker(root, [preexisting_pg])
+            env = {
+                **os.environ,
+                "PATH": f"{stubs_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "GITHUB_RUN_ID": "777",
+                "GITHUB_RUN_ATTEMPT": "2",
+                "GITHUB_JOB": "db-integration-tests",
+                "DOCKER_STATE": str(docker_state),
+                "DOCKER_LOG": str(docker_log),
+            }
+            state_file = root / "state" / "pg-15432.env"
+            res = subprocess.run(
+                [
+                    str(self.job_postgres),
+                    "start",
+                    "--state-file",
+                    str(state_file),
+                    "--port",
+                    "15432",
+                    "--wait-attempts",
+                    "2",
+                    "--wait-sleep",
+                    "0",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            state_lines = dict(
+                line.split("=", 1) for line in state_file.read_text(encoding="utf-8").splitlines() if "=" in line
+            )
+            self.assertEqual(state_lines["PG_HOST"], "127.0.0.1")
+            self.assertEqual(state_lines["PG_PORT"], "15432")
+            cluster_name = state_lines["CLUSTER_NAME"]
+            self.assertLessEqual(len(cluster_name), 63)
+
+            active = json.loads(docker_state.read_text(encoding="utf-8"))["containers"]
+            created = next(c for c in active if c["id"] == state_lines["CONTAINER_ID"])
+            self.assertEqual(created["listen_addresses"], "127.0.0.1")
+            self.assertEqual(created["port"], 15432)
+            self.assertEqual(created["cluster_name"], cluster_name)
+
+            calls = docker_log.read_text(encoding="utf-8")
+            self.assertIn("-c listen_addresses=127.0.0.1 -c port=15432 -c cluster_name=" + cluster_name, calls)
+            self.assertIn("psql -h 127.0.0.1 -p 15432", calls)
+            self.assertIn("SHOW cluster_name;", calls)
+
+            # Cleanup removes only the job-owned container; the 5432 server survives intact.
+            res = subprocess.run(
+                [str(self.job_postgres), "cleanup", "--state-file", str(state_file)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(state_file.exists())
+            active = json.loads(docker_state.read_text(encoding="utf-8"))["containers"]
+            self.assertEqual(active, [preexisting_pg])
+
+    def test_job_postgres_preoccupied_port_fails_and_leaves_existing_server_untouched(self):
+        with tempfile.TemporaryDirectory(prefix="mls-job-pg-occupied-") as tmp:
+            root = Path(tmp)
+            # Pre-existing server already occupies the requested port 15432.
+            existing_pg = {
+                "id": "existing-15432-server",
+                "name": "existing-pg-15432",
+                "listen_addresses": "127.0.0.1",
+                "port": 15432,
+                "cluster_name": "unrelated-existing-cluster",
+                "running": True,
+                "bound": True,
+            }
+            stubs_dir, docker_state, docker_log = self._install_stub_docker(root, [existing_pg])
+            env = {
+                **os.environ,
+                "PATH": f"{stubs_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "GITHUB_RUN_ID": "888",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_JOB": "db-integration-tests",
+                "DOCKER_STATE": str(docker_state),
+                "DOCKER_LOG": str(docker_log),
+                # Simulate the initdb race: new container is briefly still Running=true on the first inspect,
+                # so the probe actually connects to 127.0.0.1:15432 and sees the unrelated server's cluster_name,
+                # MUST NOT treat it as ready, and then observes the new container exit on bind failure.
+                "DOCKER_DELAY_BIND_EXIT_INSPECTS": "1",
+            }
+            state_file = root / "state" / "pg-occupied.env"
+            res = subprocess.run(
+                [
+                    str(self.job_postgres),
+                    "start",
+                    "--state-file",
+                    str(state_file),
+                    "--port",
+                    "15432",
+                    "--wait-attempts",
+                    "3",
+                    "--wait-sleep",
+                    "0",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0, "start must fail when port is already occupied by another server")
+            self.assertFalse(state_file.exists(), "failed start should clean up its own state file")
+
+            # Existing server on 15432 must remain running and untouched; the failed job container must be removed.
+            active = json.loads(docker_state.read_text(encoding="utf-8"))["containers"]
+            self.assertEqual(active, [existing_pg])
+
+            # Subsequent cleanup call is a safe no-op and still leaves the existing server untouched.
+            res = subprocess.run(
+                [str(self.job_postgres), "cleanup", "--state-file", str(state_file)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            active = json.loads(docker_state.read_text(encoding="utf-8"))["containers"]
+            self.assertEqual(active, [existing_pg])
+
+            calls = docker_log.read_text(encoding="utf-8")
+            self.assertNotIn(existing_pg["id"], calls)
+            self.assertNotIn(existing_pg["name"], calls)
+            self.assertIn("psql -h 127.0.0.1 -p 15432", calls)
 
 
 class DestructiveRouteTests(unittest.TestCase):
