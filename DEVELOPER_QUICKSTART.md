@@ -17,6 +17,17 @@ Use the Rust package `catbird-server` (`server/`) to build the delivery service 
 
    `chat_protocol_route_inventory` instantiates the Axum router and verifies all **45 authenticated `blue.catbird.chat.*` HTTP XRPC endpoints** (plus public `getInviteLinkPreview` and WebSocket `subscribeEvents`), their HTTP verbs and their individual responses with chat disabled. Check [the route reference](server/README.md#routes) for request body limits.
 
+## Enable pre-commit hooks
+
+Install [`lefthook`](https://github.com/evilmartians/lefthook) and register the repository's pre-commit hooks (`lefthook.yml`) to catch merge conflicts, formatting drift, and `clippy` warnings locally before pushing:
+
+```sh
+brew install lefthook
+# or: go install github.com/evilmartians/lefthook@latest
+
+make setup-hooks   # or: lefthook install
+```
+
 ## Exercise a running service
 
 For a disposable two-home federation test, run [`e2e-tests/federation-two-node-e2e.sh`](e2e-tests/federation-two-node-e2e.sh) from the repository root. It uses the [Compose stack with per-home recovery keys and deletion journals](SELF_HOSTING.md#9-local-stacks). For PostgreSQL 16 integration suites (`--features test-support` and `--features sim`, including `workstream_c_resilience`), follow the [server test instructions](server/README.md#tests).
