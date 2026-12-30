@@ -3448,9 +3448,11 @@ async fn chat_runtime_post_commit_hooks_reuse_shared_space_host_runtime_did_cach
     ));
     // Seed directly into `did_cache` (NOT test_did_overrides) so repeated revocations prove
     // warm `did_cache` hits on the shared `SpaceHostRuntime`.
-    shared_space_runtime
-        .seed_did_cache_entry(&fixture.sender_did, sender_key.verifying_key(), &mock_url)
-        .await;
+    shared_space_runtime.seed_did_cache_entry(
+        &fixture.sender_did,
+        sender_key.verifying_key(),
+        &mock_url,
+    );
 
     let spawner = Arc::new(catbird_server::sim_hooks::QueuedTaskSpawner::new());
     let sse_state = Arc::new(catbird_server::realtime::SseState::new(16));

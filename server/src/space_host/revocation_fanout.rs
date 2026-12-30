@@ -6,7 +6,8 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::Arc,
+    net::SocketAddr,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -17,10 +18,87 @@ use uuid::Uuid;
 
 use super::SpaceHostRuntime;
 use crate::push_gateway::ssrf::{
-    shared_pinned_http_client_pool, validate_https_url_async, ValidatedGatewayTarget,
+    build_pinned_http_client, validate_https_url_async, ValidatedGatewayTarget,
 };
 
 const SPACE_WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_WEBHOOK_CLIENT_POOL_CAPACITY: u64 = 256;
+const DEFAULT_WEBHOOK_CLIENT_POOL_TTL_SECS: u64 = 300;
+
+fn webhook_client_pool_max_capacity() -> u64 {
+    std::env::var("SPACE_HOST_WEBHOOK_CLIENT_POOL_CAPACITY")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_WEBHOOK_CLIENT_POOL_CAPACITY)
+}
+
+fn webhook_client_pool_ttl() -> Duration {
+    let secs = std::env::var("SPACE_HOST_WEBHOOK_CLIENT_POOL_TTL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_WEBHOOK_CLIENT_POOL_TTL_SECS);
+    Duration::from_secs(secs)
+}
+
+type PinnedWebhookClientKey = (String, Vec<SocketAddr>, Duration);
+
+struct PinnedWebhookClientCache {
+    cache: moka::future::Cache<PinnedWebhookClientKey, reqwest::Client>,
+    #[cfg(test)]
+    builds_by_host: dashmap::DashMap<String, u64>,
+}
+
+impl PinnedWebhookClientCache {
+    fn new(max_capacity: u64, ttl: Duration) -> Self {
+        Self {
+            cache: moka::future::Cache::builder()
+                .eviction_policy(moka::policy::EvictionPolicy::lru())
+                .max_capacity(max_capacity)
+                .time_to_live(ttl)
+                .build(),
+            #[cfg(test)]
+            builds_by_host: dashmap::DashMap::new(),
+        }
+    }
+
+    async fn get_or_build(
+        &self,
+        validated: &ValidatedGatewayTarget,
+        timeout: Duration,
+    ) -> Result<reqwest::Client, String> {
+        let mut sorted_addrs = validated.pinned_addrs.clone();
+        sorted_addrs.sort_unstable();
+        let key = (validated.host.clone(), sorted_addrs, timeout);
+        let target = validated.clone();
+        self.cache
+            .try_get_with(key, async move {
+                #[cfg(test)]
+                {
+                    *self.builds_by_host.entry(target.host.clone()).or_default() += 1;
+                }
+                build_pinned_http_client(&target, timeout).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|err| err.to_string())
+    }
+}
+
+static SPACE_WEBHOOK_CLIENT_POOL: LazyLock<PinnedWebhookClientCache> = LazyLock::new(|| {
+    PinnedWebhookClientCache::new(
+        webhook_client_pool_max_capacity(),
+        webhook_client_pool_ttl(),
+    )
+});
+
+#[cfg(test)]
+fn pinned_webhook_client_pool_build_count(host: &str) -> u64 {
+    SPACE_WEBHOOK_CLIENT_POOL
+        .builds_by_host
+        .get(host)
+        .map_or(0, |count| *count)
+}
 
 fn fanout_concurrency(runtime: &SpaceHostRuntime) -> usize {
     if crate::sim_hooks::is_deterministic_clock_active() {
@@ -39,10 +117,9 @@ async fn get_or_build_pinned_space_webhook_client(
     validated: &ValidatedGatewayTarget,
     timeout: Duration,
 ) -> Result<reqwest::Client, String> {
-    shared_pinned_http_client_pool()
-        .get_or_build_for_target(validated, Some(timeout), None)
+    SPACE_WEBHOOK_CLIENT_POOL
+        .get_or_build(validated, timeout)
         .await
-        .map_err(|e| e.to_string())
 }
 
 pub(crate) async fn build_space_webhook_client(
@@ -743,9 +820,9 @@ mod tests {
     #[tokio::test]
     async fn pinned_space_webhook_client_ignores_env_proxies() {
         let host = "space-webhook-proxy-test.example";
-        crate::push_gateway::ssrf::test_support::assert_pinned_client_ignores_env_proxies_async(
+        crate::push_gateway::ssrf::test_support::assert_pinned_client_ignores_env_proxies(
             host,
-            |target_addr| async move {
+            |target_addr| {
                 let effective_url =
                     format!("https://{host}/xrpc/com.atproto.space.notifySpaceUpdate");
                 let validated = ValidatedGatewayTarget {
@@ -755,9 +832,11 @@ mod tests {
                     effective_url,
                     is_test_override: false,
                 };
-                get_or_build_pinned_space_webhook_client(&validated, SPACE_WEBHOOK_TIMEOUT)
-                    .await
-                    .expect("build pinned space webhook client")
+                futures::executor::block_on(get_or_build_pinned_space_webhook_client(
+                    &validated,
+                    SPACE_WEBHOOK_TIMEOUT,
+                ))
+                .expect("build pinned space webhook client")
             },
         )
         .await;
@@ -767,8 +846,8 @@ mod tests {
     async fn pinned_space_webhook_client_pool_reuses_and_keys_by_addrs_and_timeout() {
         let host = "space-webhook-pool-reuse.example";
         let effective_url = format!("https://{host}/xrpc/com.atproto.space.notifySpaceUpdate");
-        let addr_a: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
-        let addr_b: std::net::SocketAddr = "93.184.216.35:443".parse().unwrap();
+        let addr_a: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let addr_b: SocketAddr = "93.184.216.35:443".parse().unwrap();
 
         let target_ab = ValidatedGatewayTarget {
             url: url::Url::parse(&effective_url).unwrap(),
@@ -777,10 +856,10 @@ mod tests {
             effective_url: effective_url.clone(),
             is_test_override: false,
         };
-        let target_ba_upper_dedup = ValidatedGatewayTarget {
+        let target_ba = ValidatedGatewayTarget {
             url: url::Url::parse(&effective_url).unwrap(),
-            host: host.to_uppercase(),
-            pinned_addrs: vec![addr_b, addr_a, addr_b],
+            host: host.to_string(),
+            pinned_addrs: vec![addr_b, addr_a],
             effective_url: effective_url.clone(),
             is_test_override: false,
         };
@@ -792,43 +871,29 @@ mod tests {
             is_test_override: false,
         };
 
-        let before = shared_pinned_http_client_pool().build_count_for_host(host);
+        let before = pinned_webhook_client_pool_build_count(host);
         let _c1 = get_or_build_pinned_space_webhook_client(&target_ab, SPACE_WEBHOOK_TIMEOUT)
             .await
             .expect("first pooled client");
-        assert_eq!(
-            shared_pinned_http_client_pool().build_count_for_host(host),
-            before + 1
-        );
+        assert_eq!(pinned_webhook_client_pool_build_count(host), before + 1);
 
-        // Same canonical host (case-insensitive) and addrs (reversed/duplicated), same timeout -> cache hit!
-        let _c2 =
-            get_or_build_pinned_space_webhook_client(&target_ba_upper_dedup, SPACE_WEBHOOK_TIMEOUT)
-                .await
-                .expect("second pooled client");
-        assert_eq!(
-            shared_pinned_http_client_pool().build_count_for_host(host),
-            before + 1,
-            "repeated webhook deliveries to the same canonical host/addrs must reuse one pooled client"
-        );
+        // Same host, same addrs (even in reversed order), same timeout -> cache hit!
+        let _c2 = get_or_build_pinned_space_webhook_client(&target_ba, SPACE_WEBHOOK_TIMEOUT)
+            .await
+            .expect("second pooled client");
+        assert_eq!(pinned_webhook_client_pool_build_count(host), before + 1);
 
         // Different pinned addrs -> cache miss!
         let _c3 = get_or_build_pinned_space_webhook_client(&target_a_only, SPACE_WEBHOOK_TIMEOUT)
             .await
             .expect("third pooled client");
-        assert_eq!(
-            shared_pinned_http_client_pool().build_count_for_host(host),
-            before + 2
-        );
+        assert_eq!(pinned_webhook_client_pool_build_count(host), before + 2);
 
         // Different timeout -> cache miss!
         let _c4 = get_or_build_pinned_space_webhook_client(&target_ab, Duration::from_secs(5))
             .await
             .expect("fourth pooled client");
-        assert_eq!(
-            shared_pinned_http_client_pool().build_count_for_host(host),
-            before + 3
-        );
+        assert_eq!(pinned_webhook_client_pool_build_count(host), before + 3);
     }
 
     #[tokio::test]

@@ -316,8 +316,8 @@ pub struct SpaceHostRuntime {
     clock: Arc<dyn crate::sim_hooks::DsClock>,
     spawner: Arc<dyn crate::sim_hooks::TaskSpawner>,
     tid_counter: AtomicU64,
-    did_cache: moka::future::Cache<String, CachedDidEntry>,
-    client_key_cache: moka::future::Cache<String, SpaceVerifyingKey>,
+    did_cache: moka::sync::Cache<String, CachedDidEntry>,
+    client_key_cache: moka::sync::Cache<String, SpaceVerifyingKey>,
     export_semaphore: Arc<Semaphore>,
     webhook_dispatcher: Arc<dispatcher::SpaceWebhookDispatcher>,
     #[cfg(any(test, feature = "test-support"))]
@@ -331,11 +331,11 @@ pub struct SpaceHostRuntime {
 impl SpaceHostRuntime {
     pub fn new(pool: DbPool, config: SpaceHostConfig) -> Self {
         let limits = config.limits;
-        let did_cache = moka::future::Cache::builder()
+        let did_cache = moka::sync::Cache::builder()
             .max_capacity(limits.did_cache_max_capacity)
             .time_to_live(SPACE_CACHE_TTL)
             .build();
-        let client_key_cache = moka::future::Cache::builder()
+        let client_key_cache = moka::sync::Cache::builder()
             .max_capacity(limits.client_key_cache_max_capacity)
             .time_to_live(SPACE_CACHE_TTL)
             .build();
@@ -415,22 +415,20 @@ impl SpaceHostRuntime {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub async fn seed_did_cache_entry(
+    pub fn seed_did_cache_entry(
         &self,
         did: &str,
         verifying_key: &P256VerifyingKey,
         endpoint_url: &str,
     ) {
         let canonical = crate::identity::canonical_did(did).to_string();
-        self.did_cache
-            .insert(
-                canonical,
-                CachedDidEntry {
-                    verifying_key: p256_verification_key(verifying_key),
-                    endpoint_url: endpoint_url.trim_end_matches('/').to_string(),
-                },
-            )
-            .await;
+        self.did_cache.insert(
+            canonical,
+            CachedDidEntry {
+                verifying_key: p256_verification_key(verifying_key),
+                endpoint_url: endpoint_url.trim_end_matches('/').to_string(),
+            },
+        );
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -683,8 +681,8 @@ impl SpaceHostRuntime {
                     .is_deterministic()
                     .then(|| Arc::clone(&self.clock))
             });
-        if let Some(clock) = sim_clock {
-            if force_refresh {
+        if force_refresh {
+            if let Some(clock) = &sim_clock {
                 if let Some(cache) = clock
                     .simulation_counters()
                     .expect("deterministic clocks own simulation counters")
@@ -696,26 +694,64 @@ impl SpaceHostRuntime {
                     cache.remove(&bare_did);
                 }
             } else {
-                let cached = clock
-                    .simulation_counters()
-                    .expect("deterministic clocks own simulation counters")
-                    .space_did_cache
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(self.authority_did())
-                    .and_then(|cache| cache.get(&bare_did))
-                    .cloned();
-                if let Some(cached) = cached {
-                    if (clock.now_utc() - cached.fetched_at)
-                        .to_std()
-                        .is_ok_and(|age| age < SPACE_CACHE_TTL)
-                    {
-                        return Ok((cached.verifying_key, cached.endpoint_url, false));
-                    }
+                self.did_cache.invalidate(&bare_did);
+            }
+        } else if let Some(clock) = &sim_clock {
+            let cached = clock
+                .simulation_counters()
+                .expect("deterministic clocks own simulation counters")
+                .space_did_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(self.authority_did())
+                .and_then(|cache| cache.get(&bare_did))
+                .cloned();
+            if let Some(cached) = cached {
+                if (clock.now_utc() - cached.fetched_at)
+                    .to_std()
+                    .is_ok_and(|age| age < SPACE_CACHE_TTL)
+                {
+                    return Ok((cached.verifying_key, cached.endpoint_url, false));
                 }
             }
+        } else if let Some(cached) = self.did_cache.get(&bare_did) {
+            #[cfg(any(test, feature = "test-support"))]
+            self.did_cache_hits.fetch_add(1, Ordering::SeqCst);
+            return Ok((cached.verifying_key, cached.endpoint_url, false));
+        }
 
-            let entry = self.fetch_did_entry_uncached(&bare_did, did_or_ref).await?;
+        let doc_url = if bare_did.starts_with("did:plc:") {
+            let plc_base = std::env::var("PLC_DIRECTORY_URL")
+                .unwrap_or_else(|_| "https://plc.directory".to_string());
+            format!("{}/{}", plc_base.trim_end_matches('/'), bare_did)
+        } else if bare_did.starts_with("did:web:") {
+            crate::identity::did_web_document_url(&bare_did).ok_or_else(|| {
+                SpaceError::DidResolutionFailed(format!("invalid did:web: {bare_did}"))
+            })?
+        } else {
+            return Err(SpaceError::InvalidDid(bare_did));
+        };
+
+        let validated = validate_https_url_async(&doc_url, None, false)
+            .await
+            .map_err(|e| SpaceError::DidResolutionFailed(e.to_string()))?;
+
+        let client = build_pinned_did_document_client(&validated).await?;
+
+        let doc = fetch_space_identity_json(client.get(&validated.effective_url), "DID document")
+            .await
+            .map_err(SpaceError::DidResolutionFailed)?;
+        let vk = extract_atproto_verifying_key(&doc, &bare_did)?;
+        let fragment = did_or_ref
+            .split_once('#')
+            .map(|(_, f)| format!("#{f}"))
+            .unwrap_or_else(|| "#atproto_pds".to_string());
+        let ep = extract_service_endpoint(&doc, &fragment)
+            .or_else(|| extract_service_endpoint(&doc, "#atproto_pds"))
+            .or_else(|| extract_service_endpoint(&doc, "#atproto_sync"))
+            .unwrap_or_default();
+
+        if let Some(clock) = sim_clock {
             let now = clock.now_utc();
             let max_cap =
                 usize::try_from(self.config.limits.did_cache_max_capacity).unwrap_or(usize::MAX);
@@ -748,78 +784,22 @@ impl SpaceHostRuntime {
                 cache.insert(
                     bare_did,
                     SimCachedDidEntry {
-                        verifying_key: entry.verifying_key.clone(),
-                        endpoint_url: entry.endpoint_url.clone(),
+                        verifying_key: vk.clone(),
+                        endpoint_url: ep.clone(),
                         fetched_at: now,
                     },
                 );
             }
-            return Ok((entry.verifying_key, entry.endpoint_url, false));
-        }
-
-        if force_refresh {
-            self.did_cache.invalidate(&bare_did).await;
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        let mut fetched_from_origin = false;
-        let entry = self
-            .did_cache
-            .try_get_with(bare_did.clone(), async {
-                #[cfg(any(test, feature = "test-support"))]
-                {
-                    fetched_from_origin = true;
-                }
-                self.fetch_did_entry_uncached(&bare_did, did_or_ref).await
-            })
-            .await
-            .map_err(|err| (*err).clone())?;
-        #[cfg(any(test, feature = "test-support"))]
-        if !fetched_from_origin {
-            self.did_cache_hits.fetch_add(1, Ordering::SeqCst);
-        }
-        Ok((entry.verifying_key, entry.endpoint_url, false))
-    }
-
-    async fn fetch_did_entry_uncached(
-        &self,
-        bare_did: &str,
-        did_or_ref: &str,
-    ) -> Result<CachedDidEntry, SpaceError> {
-        let doc_url = if bare_did.starts_with("did:plc:") {
-            let plc_base = std::env::var("PLC_DIRECTORY_URL")
-                .unwrap_or_else(|_| "https://plc.directory".to_string());
-            format!("{}/{}", plc_base.trim_end_matches('/'), bare_did)
-        } else if bare_did.starts_with("did:web:") {
-            crate::identity::did_web_document_url(bare_did).ok_or_else(|| {
-                SpaceError::DidResolutionFailed(format!("invalid did:web: {bare_did}"))
-            })?
         } else {
-            return Err(SpaceError::InvalidDid(bare_did.to_string()));
-        };
-
-        let validated = validate_https_url_async(&doc_url, None, false)
-            .await
-            .map_err(|e| SpaceError::DidResolutionFailed(e.to_string()))?;
-
-        let client = build_pinned_did_document_client(&validated).await?;
-
-        let doc = fetch_space_identity_json(client.get(&validated.effective_url), "DID document")
-            .await
-            .map_err(SpaceError::DidResolutionFailed)?;
-        let vk = extract_atproto_verifying_key(&doc, bare_did)?;
-        let fragment = did_or_ref
-            .split_once('#')
-            .map(|(_, f)| format!("#{f}"))
-            .unwrap_or_else(|| "#atproto_pds".to_string());
-        let ep = extract_service_endpoint(&doc, &fragment)
-            .or_else(|| extract_service_endpoint(&doc, "#atproto_pds"))
-            .or_else(|| extract_service_endpoint(&doc, "#atproto_sync"))
-            .unwrap_or_default();
-
-        Ok(CachedDidEntry {
-            verifying_key: vk,
-            endpoint_url: ep,
-        })
+            self.did_cache.insert(
+                bare_did,
+                CachedDidEntry {
+                    verifying_key: vk.clone(),
+                    endpoint_url: ep.clone(),
+                },
+            );
+        }
+        Ok((vk, ep, false))
     }
 
     async fn resolve_client_attestation_key(
@@ -851,23 +831,11 @@ impl SpaceHostRuntime {
         }
 
         if force_refresh {
-            self.client_key_cache.invalidate(&cache_key).await;
+            self.client_key_cache.invalidate(&cache_key);
+        } else if let Some(vk) = self.client_key_cache.get(&cache_key) {
+            return Ok(vk);
         }
 
-        self.client_key_cache
-            .try_get_with(cache_key, async {
-                self.fetch_client_attestation_key_uncached(client_id_url, kid)
-                    .await
-            })
-            .await
-            .map_err(|err| (*err).clone())
-    }
-
-    async fn fetch_client_attestation_key_uncached(
-        &self,
-        client_id_url: &str,
-        kid: &str,
-    ) -> Result<SpaceVerifyingKey, SpaceError> {
         let allow_loopback = revocation_fanout::allow_loopback_space_endpoint(client_id_url);
         let validated = validate_https_url_async(client_id_url, None, allow_loopback)
             .await
@@ -916,7 +884,9 @@ impl SpaceHostRuntime {
             ));
         };
 
-        extract_client_jwk_verifying_key(&keys_val, kid)
+        let vk = extract_client_jwk_verifying_key(&keys_val, kid)?;
+        self.client_key_cache.insert(cache_key, vk.clone());
+        Ok(vk)
     }
 
     /// Resolve the issuer key once and refresh it once on a signature mismatch.
@@ -1302,7 +1272,7 @@ mod tests {
         let (first, second) = tokio::join!(spawn_run(5), spawn_run(7));
         first.unwrap();
         second.unwrap();
-        runtime.did_cache.run_pending_tasks().await;
+        runtime.did_cache.run_pending_tasks();
         assert_eq!(runtime.did_cache.entry_count(), 0);
     }
 
@@ -1327,18 +1297,15 @@ mod tests {
         let vk = runtime.authority_verifying_key();
 
         for i in 0..64 {
-            runtime
-                .did_cache
-                .insert(
-                    format!("did:web:flood-{i}.example"),
-                    CachedDidEntry {
-                        verifying_key: vk.clone(),
-                        endpoint_url: format!("https://flood-{i}.example"),
-                    },
-                )
-                .await;
+            runtime.did_cache.insert(
+                format!("did:web:flood-{i}.example"),
+                CachedDidEntry {
+                    verifying_key: vk.clone(),
+                    endpoint_url: format!("https://flood-{i}.example"),
+                },
+            );
         }
-        runtime.did_cache.run_pending_tasks().await;
+        runtime.did_cache.run_pending_tasks();
         assert!(
             runtime.did_cache.entry_count() <= limits.did_cache_max_capacity,
             "did_cache entry_count {} exceeded cap {}",
@@ -1347,15 +1314,12 @@ mod tests {
         );
 
         for i in 0..48 {
-            runtime
-                .client_key_cache
-                .insert(
-                    format!("https://client-{i}.example/metadata.json#kid-{i}"),
-                    vk.clone(),
-                )
-                .await;
+            runtime.client_key_cache.insert(
+                format!("https://client-{i}.example/metadata.json#kid-{i}"),
+                vk.clone(),
+            );
         }
-        runtime.client_key_cache.run_pending_tasks().await;
+        runtime.client_key_cache.run_pending_tasks();
         assert!(
             runtime.client_key_cache.entry_count() <= limits.client_key_cache_max_capacity,
             "client_key_cache entry_count {} exceeded cap {}",
@@ -1414,8 +1378,8 @@ mod tests {
             "expected Unauthorized for long kid, got {kid_err:?}"
         );
 
-        runtime.did_cache.run_pending_tasks().await;
-        runtime.client_key_cache.run_pending_tasks().await;
+        runtime.did_cache.run_pending_tasks();
+        runtime.client_key_cache.run_pending_tasks();
         assert_eq!(runtime.did_cache.entry_count(), 0);
         assert_eq!(runtime.client_key_cache.entry_count(), 0);
     }
@@ -1435,16 +1399,13 @@ mod tests {
         let vk = runtime.authority_verifying_key();
 
         let invalid_did = "did:unknown:stale-entry";
-        runtime
-            .did_cache
-            .insert(
-                invalid_did.to_string(),
-                CachedDidEntry {
-                    verifying_key: vk.clone(),
-                    endpoint_url: "https://stale.example".to_string(),
-                },
-            )
-            .await;
+        runtime.did_cache.insert(
+            invalid_did.to_string(),
+            CachedDidEntry {
+                verifying_key: vk.clone(),
+                endpoint_url: "https://stale.example".to_string(),
+            },
+        );
         let (_, ep, _) = runtime.resolve_did_entry(invalid_did, false).await.unwrap();
         assert_eq!(ep, "https://stale.example");
 
@@ -1453,12 +1414,12 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(refresh_err, SpaceError::InvalidDid(_)));
-        assert!(runtime.did_cache.get(invalid_did).await.is_none());
+        assert!(runtime.did_cache.get(invalid_did).is_none());
 
         let invalid_client_id = "not-a-valid-https-url";
         let kid = "kid-stale";
         let cache_key = format!("{invalid_client_id}#{kid}");
-        runtime.client_key_cache.insert(cache_key.clone(), vk).await;
+        runtime.client_key_cache.insert(cache_key.clone(), vk);
         assert!(runtime
             .resolve_client_attestation_key(invalid_client_id, kid, false)
             .await
@@ -1469,7 +1430,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(client_refresh_err, SpaceError::Unauthorized(_)));
-        assert!(runtime.client_key_cache.get(&cache_key).await.is_none());
+        assert!(runtime.client_key_cache.get(&cache_key).is_none());
     }
 
     #[tokio::test]
@@ -1552,347 +1513,5 @@ mod tests {
             1,
             "DID, client metadata, and JWKS calls to the same canonical (host, addrs) must share one pooled client"
         );
-    }
-
-    #[cfg(feature = "sim")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn space_host_coalesces_concurrent_did_and_client_key_misses_and_does_not_cache_errors() {
-        use crate::sim_hooks::{scope_sim_ds, SimDsHooks};
-
-        let did_host = "space-singleflight-did.example";
-        let target_did = format!("did:web:{did_host}");
-        let client_host = "space-singleflight-client.example";
-        let client_id = format!("https://{client_host}/client-metadata.json");
-        let jwks_uri = format!("https://{client_host}/jwks.json");
-        let kid = "kid-sf-1";
-
-        let signing_key = P256SigningKey::from_slice(&[21; 32]).unwrap();
-        let encoded_point = signing_key.verifying_key().to_encoded_point(false);
-        let x_b64 = URL_SAFE_NO_PAD.encode(encoded_point.x().expect("x"));
-        let y_b64 = URL_SAFE_NO_PAD.encode(encoded_point.y().expect("y"));
-
-        let did_doc_body = serde_json::to_vec(&json!({
-            "id": target_did,
-            "verificationMethod": [{
-                "id": "#atproto",
-                "type": "Multikey",
-                "controller": target_did,
-                "publicKeyMultibase": crate::identity::did_doc::encode_p256_multikey(signing_key.verifying_key()),
-            }],
-            "service": [{
-                "id": "#atproto_pds",
-                "type": "AtprotoPersonalDataServer",
-                "serviceEndpoint": format!("https://{did_host}"),
-            }],
-        }))
-        .unwrap();
-        let meta_body = serde_json::to_vec(&json!({
-            "client_id": client_id,
-            "jwks_uri": jwks_uri,
-        }))
-        .unwrap();
-        let jwks_body = serde_json::to_vec(&json!({
-            "keys": [{
-                "kty": "EC",
-                "crv": "P-256",
-                "kid": kid,
-                "x": x_b64,
-                "y": y_b64,
-            }]
-        }))
-        .unwrap();
-
-        let did_calls = Arc::new(AtomicU64::new(0));
-        let meta_calls = Arc::new(AtomicU64::new(0));
-        let jwks_calls = Arc::new(AtomicU64::new(0));
-        let fail_next_did = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let fail_next_jwks = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-        let hooks = Arc::new(SimDsHooks {
-            service_did: "did:web:space-authority.example".to_string(),
-            self_endpoint: "https://space-authority.example".to_string(),
-            signing_key_pem: None,
-            group_relay_hmac_secret: None,
-            http_transport: {
-                let did_calls = Arc::clone(&did_calls);
-                let meta_calls = Arc::clone(&meta_calls);
-                let jwks_calls = Arc::clone(&jwks_calls);
-                let fail_next_did = Arc::clone(&fail_next_did);
-                let fail_next_jwks = Arc::clone(&fail_next_jwks);
-                let did_doc_body = did_doc_body.clone();
-                let meta_body = meta_body.clone();
-                let jwks_body = jwks_body.clone();
-                Arc::new(move |req| {
-                    let url = req.url.to_string();
-                    let did_calls = Arc::clone(&did_calls);
-                    let meta_calls = Arc::clone(&meta_calls);
-                    let jwks_calls = Arc::clone(&jwks_calls);
-                    let fail_next_did = Arc::clone(&fail_next_did);
-                    let fail_next_jwks = Arc::clone(&fail_next_jwks);
-                    let did_doc_body = did_doc_body.clone();
-                    let meta_body = meta_body.clone();
-                    let jwks_body = jwks_body.clone();
-                    Box::pin(async move {
-                        tokio::time::sleep(Duration::from_millis(40)).await;
-                        if url.contains(crate::identity::DID_WEB_WELL_KNOWN_PATH) {
-                            did_calls.fetch_add(1, Ordering::SeqCst);
-                            if fail_next_did.swap(false, Ordering::SeqCst) {
-                                return Ok(http::Response::builder()
-                                    .status(503)
-                                    .body(b"did upstream unavailable".to_vec())
-                                    .unwrap());
-                            }
-                            Ok(http::Response::builder()
-                                .status(200)
-                                .header("content-type", "application/json")
-                                .body(did_doc_body)
-                                .unwrap())
-                        } else if url.ends_with("/client-metadata.json") {
-                            meta_calls.fetch_add(1, Ordering::SeqCst);
-                            Ok(http::Response::builder()
-                                .status(200)
-                                .header("content-type", "application/json")
-                                .body(meta_body)
-                                .unwrap())
-                        } else {
-                            jwks_calls.fetch_add(1, Ordering::SeqCst);
-                            if fail_next_jwks.swap(false, Ordering::SeqCst) {
-                                return Ok(http::Response::builder()
-                                    .status(503)
-                                    .body(b"jwks upstream unavailable".to_vec())
-                                    .unwrap());
-                            }
-                            Ok(http::Response::builder()
-                                .status(200)
-                                .header("content-type", "application/json")
-                                .body(jwks_body)
-                                .unwrap())
-                        }
-                    })
-                })
-            },
-            dns_resolver: Arc::new(|_| Ok(vec!["93.184.216.73".parse().unwrap()])),
-            retain_application_ciphertext: false,
-        });
-
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://127.0.0.1/unused_space_singleflight_test")
-            .unwrap();
-        let runtime = Arc::new(SpaceHostRuntime::new(
-            pool,
-            SpaceHostConfig::new(
-                "did:web:space-authority.example".to_string(),
-                P256SigningKey::from_slice(&[23; 32]).unwrap(),
-            ),
-        ));
-
-        let client_pool = shared_pinned_http_client_pool();
-        let did_builds_before = client_pool.build_count_for_host(did_host);
-        let client_builds_before = client_pool.build_count_for_host(client_host);
-
-        // 1. Concurrent DID misses coalesce into one upstream fetch.
-        let mut did_tasks = Vec::new();
-        for _ in 0..8 {
-            let rt = Arc::clone(&runtime);
-            let hooks = Arc::clone(&hooks);
-            let did = target_did.clone();
-            did_tasks.push(tokio::spawn(async move {
-                scope_sim_ds(
-                    hooks,
-                    async move { rt.resolve_did_entry(&did, false).await },
-                )
-                .await
-            }));
-        }
-        for task in did_tasks {
-            let (_, ep, _) = task.await.unwrap().expect("resolve_did_entry");
-            assert_eq!(ep, format!("https://{did_host}"));
-        }
-        assert_eq!(
-            did_calls.load(Ordering::SeqCst),
-            1,
-            "concurrent resolve_did_entry misses must coalesce into one upstream fetch"
-        );
-
-        // 2. Concurrent client attestation key misses coalesce into one metadata + one JWKS fetch.
-        let mut key_tasks = Vec::new();
-        for _ in 0..8 {
-            let rt = Arc::clone(&runtime);
-            let hooks = Arc::clone(&hooks);
-            let cid = client_id.clone();
-            key_tasks.push(tokio::spawn(async move {
-                scope_sim_ds(hooks, async move {
-                    rt.resolve_client_attestation_key(&cid, kid, false).await
-                })
-                .await
-            }));
-        }
-        for task in key_tasks {
-            task.await.unwrap().expect("resolve_client_attestation_key");
-        }
-        assert_eq!(meta_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(jwks_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            client_pool.build_count_for_host(did_host) - did_builds_before,
-            1
-        );
-        assert_eq!(
-            client_pool.build_count_for_host(client_host) - client_builds_before,
-            1
-        );
-
-        // 3. Failed upstream DID and JWKS fetches return errors and do not poison the cache.
-        fail_next_did.store(true, Ordering::SeqCst);
-        scope_sim_ds(hooks.clone(), async {
-            assert!(runtime.resolve_did_entry(&target_did, true).await.is_err());
-            assert!(runtime.did_cache.get(&target_did).await.is_none());
-            runtime
-                .resolve_did_entry(&target_did, false)
-                .await
-                .expect("subsequent DID fetch must succeed after failure");
-
-            fail_next_jwks.store(true, Ordering::SeqCst);
-            assert!(runtime
-                .resolve_client_attestation_key(&client_id, kid, true)
-                .await
-                .is_err());
-            assert!(runtime
-                .client_key_cache
-                .get(&format!("{client_id}#{kid}"))
-                .await
-                .is_none());
-            runtime
-                .resolve_client_attestation_key(&client_id, kid, false)
-                .await
-                .expect("subsequent JWKS fetch must succeed after failure");
-        })
-        .await;
-    }
-
-    #[cfg(feature = "sim")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn space_host_singleflight_recovers_when_leader_is_cancelled() {
-        use crate::sim_hooks::{scope_sim_ds, SimDsHooks};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::sync::Notify;
-
-        let did_host = "space-singleflight-cancel.example";
-        let did = format!("did:web:{did_host}");
-        let signing_key = P256SigningKey::from_slice(&[29; 32]).unwrap();
-        let multikey = crate::identity::did_doc::encode_p256_multikey(signing_key.verifying_key());
-        let did_doc = serde_json::json!({
-            "id": did,
-            "verificationMethod": [{
-                "id": format!("{did}#atproto"),
-                "type": "Multikey",
-                "controller": did,
-                "publicKeyMultibase": multikey,
-            }],
-            "service": [{
-                "id": "#atproto_pds",
-                "type": "AtprotoPersonalDataServer",
-                "serviceEndpoint": format!("https://{did_host}"),
-            }]
-        });
-        let did_doc_bytes = serde_json::to_vec(&did_doc).expect("serialize DID doc");
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let first_entered = Arc::new(Notify::new());
-        let first_release = Arc::new(Notify::new());
-
-        let hooks = Arc::new(SimDsHooks {
-            service_did: "did:web:space-cancel-host.example".into(),
-            self_endpoint: "https://space-cancel-host.example".into(),
-            signing_key_pem: None,
-            group_relay_hmac_secret: None,
-            http_transport: {
-                let calls = Arc::clone(&calls);
-                let first_entered = Arc::clone(&first_entered);
-                let first_release = Arc::clone(&first_release);
-                let did_doc_bytes = did_doc_bytes.clone();
-                Arc::new(move |_| {
-                    let attempt = calls.fetch_add(1, Ordering::SeqCst);
-                    let first_entered = Arc::clone(&first_entered);
-                    let first_release = Arc::clone(&first_release);
-                    let did_doc_bytes = did_doc_bytes.clone();
-                    Box::pin(async move {
-                        if attempt == 0 {
-                            first_entered.notify_one();
-                            first_release.notified().await;
-                        }
-                        http::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/json")
-                            .body(did_doc_bytes)
-                            .map_err(|e| e.to_string())
-                    })
-                })
-            },
-            dns_resolver: Arc::new(|_| Ok(vec!["93.184.216.92".parse().unwrap()])),
-            retain_application_ciphertext: false,
-        });
-
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://127.0.0.1/unused_space_singleflight_cancel_test")
-            .unwrap();
-        let runtime = Arc::new(SpaceHostRuntime::new(
-            pool,
-            SpaceHostConfig::new(
-                "did:web:space-cancel-host.example".to_string(),
-                P256SigningKey::from_slice(&[31; 32]).unwrap(),
-            ),
-        ));
-
-        let leader = {
-            let rt = Arc::clone(&runtime);
-            let did = did.clone();
-            let hooks = Arc::clone(&hooks);
-            tokio::spawn(async move {
-                scope_sim_ds(
-                    hooks,
-                    async move { rt.resolve_did_entry(&did, false).await },
-                )
-                .await
-            })
-        };
-        first_entered.notified().await;
-
-        let follower = {
-            let rt = Arc::clone(&runtime);
-            let did = did.clone();
-            let hooks = Arc::clone(&hooks);
-            tokio::spawn(async move {
-                scope_sim_ds(
-                    hooks,
-                    async move { rt.resolve_did_entry(&did, false).await },
-                )
-                .await
-            })
-        };
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-        leader.abort();
-        let _ = leader.await;
-
-        let (_, endpoint, is_self) = tokio::time::timeout(Duration::from_secs(5), follower)
-            .await
-            .expect("follower must not hang after leader cancellation")
-            .expect("follower join")
-            .expect("follower must recover and resolve DID entry");
-        assert!(!is_self);
-        assert_eq!(endpoint, format!("https://{did_host}"));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-
-        // Subsequent lookup hits cache without another upstream fetch.
-        scope_sim_ds(hooks, async {
-            let (_, cached_ep, _) = runtime
-                .resolve_did_entry(&did, false)
-                .await
-                .expect("cached DID entry after recovery");
-            assert_eq!(cached_ep, format!("https://{did_host}"));
-        })
-        .await;
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
