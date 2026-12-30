@@ -257,8 +257,9 @@ jobs:
           python3 .github/scripts/test-changed-paths.py
 
       - name: Install sqlx-cli
-        run: |
-          cargo install sqlx-cli --no-default-features --features postgres --locked
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: sqlx-cli@0.8.6
 
       - name: Run migrations
         working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
@@ -495,8 +496,9 @@ jobs:
           psql "$MAINTENANCE_DATABASE_URL" --set ON_ERROR_STOP=on --command "ALTER DATABASE catbird_chat_protocol_test_20260722 OWNER TO \"${RUNNER_USER}\""
 
       - name: Install sqlx-cli
-        run: |
-          cargo install sqlx-cli --no-default-features --features postgres --locked
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: sqlx-cli@0.8.6
 
       - name: Run migrations
         working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
