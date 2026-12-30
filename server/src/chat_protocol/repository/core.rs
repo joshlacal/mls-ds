@@ -5357,8 +5357,8 @@ async fn verify_direct_request_durable_proof(
 ) -> Result<(), ControlEvidenceLoadError> {
     use super::super::direct_request_transcript::{
         normalize_direct_request_acceptance_entry_with_i13,
-        verify_received_direct_request_acceptance_proof_with_i13, verify_signed_request,
-        DirectRequestKind,
+        verify_received_direct_request_acceptance_proof_with_i13_for_authority,
+        verify_signed_request, DirectRequestKind,
     };
     use serde_json::Value;
     let invalid = || ControlEvidenceLoadError::InvalidEvidence;
@@ -5406,16 +5406,20 @@ async fn verify_direct_request_durable_proof(
             "SELECT l.acceptance_proof,p.signed_publication,CASE WHEN p.signed_publication IS NULL THEN (SELECT (to_jsonb(e) ->> 'pruned_payload_bytes')::bytea FROM chat.entries e WHERE e.conversation_id=p.conversation_id AND e.transition_id=p.request_id) END,k.signing_public_key FROM chat.direct_request_lifecycle l JOIN chat.direct_request_publications p USING(request_id) JOIN chat.device_keys k ON k.user_did=p.actor_did AND k.device_id=p.actor_device_id AND k.key_id=p.actor_key_id WHERE l.request_id=$1 AND p.conversation_id=$2 AND l.consent IN ('accepted','closed') AND l.accepted_at IS NOT NULL AND l.acceptance_proof IS NOT NULL")
             .bind(request).bind(conversation_id).fetch_optional(&mut **tx).await?.ok_or_else(invalid)?;
         let proof: Value = serde_json::from_slice(&proof_bytes).map_err(|_| invalid())?;
-        let key = historical_request_receipt_key(
+        let (authority_did, key) = historical_request_receipt_key(
             tx,
             proof["receipt"]["body"]["keyId"]
                 .as_str()
                 .ok_or_else(invalid)?,
         )
         .await?;
-        let proof =
-            verify_received_direct_request_acceptance_proof_with_i13(&proof_bytes, &key, actor_key)
-                .map_err(|_| invalid())?;
+        let proof = verify_received_direct_request_acceptance_proof_with_i13_for_authority(
+            &authority_did,
+            &proof_bytes,
+            &key,
+            actor_key,
+        )
+        .map_err(|_| invalid())?;
         let publication = match (publication_bytes, redacted_opening) {
             (Some(bytes), _) => {
                 verify_signed_request(DirectRequestKind::Publish, &bytes, &sender_key)
@@ -5458,7 +5462,8 @@ async fn verify_publication_receipts(
     request_digest: &[u8],
 ) -> Result<(), ControlEvidenceLoadError> {
     use super::super::direct_request_transcript::{
-        verify_direct_request_preparation, verify_signed_request, DirectRequestKind,
+        verify_direct_request_preparation_for_authority, verify_signed_request_for_authority,
+        DirectRequestKind,
     };
     use serde_json::Value;
     let invalid = || ControlEvidenceLoadError::InvalidEvidence;
@@ -5466,21 +5471,31 @@ async fn verify_publication_receipts(
         "SELECT a.prepare_response,a.terminal_response FROM chat.direct_request_attempts a JOIN chat.direct_request_publications p USING(request_id) WHERE a.request_id=$1 AND p.conversation_id=$2 AND a.status='published'")
         .bind(request).bind(conversation_id).fetch_optional(&mut **tx).await?.ok_or_else(invalid)?;
     let prepare: Value = serde_json::from_slice(&prepare_bytes).map_err(|_| invalid())?;
-    let key =
+    let (prepare_authority_did, key) =
         historical_request_receipt_key(tx, prepare["receiptKeyId"].as_str().ok_or_else(invalid)?)
             .await?;
-    let prepare = verify_direct_request_preparation(&prepare_bytes, &key).map_err(|_| invalid())?;
+    let prepare = verify_direct_request_preparation_for_authority(
+        &prepare_authority_did,
+        &prepare_bytes,
+        &key,
+    )
+    .map_err(|_| invalid())?;
     if !super::super::direct_request_transcript::direct_request_preparation_matches_publication(
         &prepare, body,
     ) {
         return Err(invalid());
     }
     let terminal: Value = serde_json::from_slice(&terminal_bytes).map_err(|_| invalid())?;
-    let key =
+    let (terminal_authority_did, key) =
         historical_request_receipt_key(tx, terminal["body"]["keyId"].as_str().ok_or_else(invalid)?)
             .await?;
-    let terminal = verify_signed_request(DirectRequestKind::Outcome, &terminal_bytes, &key)
-        .map_err(|_| invalid())?;
+    let terminal = verify_signed_request_for_authority(
+        &terminal_authority_did,
+        DirectRequestKind::Outcome,
+        &terminal_bytes,
+        &key,
+    )
+    .map_err(|_| invalid())?;
     let receipt = &terminal.body()["receipt"];
     if receipt["$type"] != "blue.catbird.chat.defs#directRequestPublishedReceipt"
         || row["publicationReceipt"]["body"] != *terminal.body()
@@ -5570,12 +5585,14 @@ async fn verify_pruned_direct_request_opening(
 async fn historical_request_receipt_key(
     tx: &mut Transaction<'_, Postgres>,
     key_id: &str,
-) -> Result<Vec<u8>, ControlEvidenceLoadError> {
-    sqlx::query_scalar("SELECT public_key FROM chat.direct_request_receipt_keys WHERE key_id=$1")
-        .bind(key_id)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(ControlEvidenceLoadError::InvalidEvidence)
+) -> Result<(String, Vec<u8>), ControlEvidenceLoadError> {
+    sqlx::query_as(
+        "SELECT authority_did, public_key FROM chat.direct_request_receipt_keys WHERE key_id=$1",
+    )
+    .bind(key_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(ControlEvidenceLoadError::InvalidEvidence)
 }
 
 // ===========================================================================

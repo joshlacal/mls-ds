@@ -187,11 +187,18 @@ async fn variable_authority_direct_request_receipt_signer_persists_and_verifies(
         }
     });
     let receipt = signer.seal_outcome(body).unwrap();
-    let verified = direct_request_transcript::verify_signed_request(
+    let verified = direct_request_transcript::verify_signed_request_for_authority(
+        authority_did,
         direct_request_transcript::DirectRequestKind::Outcome,
         receipt.bytes(),
         public.as_bytes(),
     )
     .unwrap();
     assert_eq!(verified.body()["authorityDid"], authority_did);
+    assert!(direct_request_transcript::verify_signed_request(
+        direct_request_transcript::DirectRequestKind::Outcome,
+        receipt.bytes(),
+        public.as_bytes(),
+    )
+    .is_err());
 }

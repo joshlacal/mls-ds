@@ -412,9 +412,10 @@ pub fn normalize_direct_request_acceptance_proof_with_i13(
     Ok((proof, receipt))
 }
 
-/// Verify the unchanged legacy proof, then restore its separately validated
-/// I13 receipt for read presentation.
-pub fn verify_received_direct_request_acceptance_proof_with_i13(
+/// Verify the unchanged legacy proof against an explicit trusted authority,
+/// then restore its separately validated I13 receipt for read presentation.
+pub fn verify_received_direct_request_acceptance_proof_with_i13_for_authority(
+    expected_authority: &str,
     raw_proof: &[u8],
     trusted_authority_key: &[u8],
     recipient_device_key: &[u8],
@@ -422,7 +423,8 @@ pub fn verify_received_direct_request_acceptance_proof_with_i13(
     strict_document(raw_proof)?;
     let presented: Value = serde_json::from_slice(raw_proof).map_err(error)?;
     let (legacy, receipt) = normalize_direct_request_acceptance_proof_with_i13(&presented)?;
-    let mut verified = verify_direct_request_acceptance_proof(
+    let mut verified = verify_direct_request_acceptance_proof_for_authority(
+        expected_authority,
         &serde_json::to_vec(&legacy).map_err(error)?,
         trusted_authority_key,
         recipient_device_key,
@@ -431,6 +433,21 @@ pub fn verify_received_direct_request_acceptance_proof_with_i13(
         verified["entry"]["sequencerReceipt"] = receipt;
     }
     Ok(verified)
+}
+
+/// Verify the unchanged legacy proof against the canonical authority, then
+/// restore its separately validated I13 receipt for read presentation.
+pub fn verify_received_direct_request_acceptance_proof_with_i13(
+    raw_proof: &[u8],
+    trusted_authority_key: &[u8],
+    recipient_device_key: &[u8],
+) -> Result<Value> {
+    verify_received_direct_request_acceptance_proof_with_i13_for_authority(
+        CANONICAL_DIRECT_REQUEST_AUTHORITY,
+        raw_proof,
+        trusted_authority_key,
+        recipient_device_key,
+    )
 }
 
 #[cfg(test)]
@@ -643,5 +660,297 @@ mod server_direct_request_tests {
             &recipient,
         )
         .is_err());
+    }
+
+    #[test]
+    fn acceptance_proof_with_i13_for_authority_enforces_expected_authority() {
+        let authority_did = "did:web:node-a.chat.catbird.blue";
+        let mut consent = body(DirectRequestKind::Accept);
+        consent["next"]["stateVersion"] =
+            json!(consent["prior"]["stateVersion"].as_u64().unwrap() + 1);
+        let (acceptance, recipient) = signed(DirectRequestKind::Accept, consent);
+        let checked = verify_signed_request(
+            DirectRequestKind::Accept,
+            &serde_json::to_vec(&acceptance).unwrap(),
+            &recipient,
+        )
+        .unwrap();
+        let entry = json!({"entryId":"12345678-1234-4234-8234-123456789abc","conversationId":checked.body()["prior"]["conversationId"],"seq":1,"signedRequest":acceptance,"receivedAt":"2026-09-19T12:00:00.000Z"});
+        let mut receipt_body = body(DirectRequestKind::AcceptanceCommit);
+        for field in ["requestId", "prior", "next"] {
+            receipt_body[field] = checked.body()[field].clone();
+        }
+        receipt_body["authorityDid"] = json!(authority_did);
+        receipt_body["acceptanceDigest"] = json!(STANDARD.encode(checked.request_digest()));
+        receipt_body["entryHash"] = json!(STANDARD.encode(
+            direct_request_acceptance_entry_hash(&serde_json::to_vec(&entry).unwrap()).unwrap()
+        ));
+        let authority_key = p256::ecdsa::SigningKey::from_slice(&[9; 32]).unwrap();
+        let authority_pub = authority_key
+            .verifying_key()
+            .to_encoded_point(true)
+            .as_bytes()
+            .to_vec();
+        receipt_body["keyId"] =
+            json!(
+                direct_request_receipt_key_id_for_authority(authority_did, &authority_pub).unwrap()
+            );
+        let bytes = direct_request_signing_bytes(
+            DirectRequestKind::AcceptanceCommit,
+            &serde_json::to_vec(&receipt_body).unwrap(),
+        )
+        .unwrap();
+        let signature: p256::ecdsa::Signature =
+            p256::ecdsa::signature::Signer::sign(&authority_key, &bytes);
+        let signature = signature.normalize_s().unwrap_or(signature);
+        let receipt = json!({
+            "body": receipt_body,
+            "signature": STANDARD.encode(signature.to_bytes()),
+        });
+        let i13 = json!({
+            "archiveCommitment": STANDARD.encode(checked.request_digest()),
+            "conversationId": checked.body()["prior"]["conversationId"],
+            "entryId": entry["entryId"],
+            "epoch": checked.body()["next"]["epoch"],
+            "generation": checked.body()["next"]["generation"],
+            "groupId": checked.body()["next"]["groupId"],
+            "issuedAtMs": 1_758_283_200_000_i64,
+            "kid": format!("{authority_did}#mls-receipt-1"),
+            "senderDeviceId": checked.body()["actorDeviceId"],
+            "senderDid": checked.body()["actorDid"],
+            "seq": 1,
+            "sequencerDid": authority_did,
+            "signature": STANDARD.encode([0_u8; 64]),
+        });
+        let mut extended = json!({"entry": entry, "receipt": receipt});
+        extended["entry"]["sequencerReceipt"] = i13;
+        let raw = serde_json::to_vec(&extended).unwrap();
+
+        // Explicit authority succeeds
+        let verified = verify_received_direct_request_acceptance_proof_with_i13_for_authority(
+            authority_did,
+            &raw,
+            &authority_pub,
+            &recipient,
+        )
+        .unwrap();
+        assert_eq!(verified["receipt"]["body"]["authorityDid"], authority_did);
+
+        // Canonical default rejects non-canonical authority
+        assert!(verify_received_direct_request_acceptance_proof_with_i13(
+            &raw,
+            &authority_pub,
+            &recipient,
+        )
+        .is_err());
+
+        // Wrong expected authority is rejected
+        assert!(
+            verify_received_direct_request_acceptance_proof_with_i13_for_authority(
+                "did:web:node-b.chat.catbird.blue",
+                &raw,
+                &authority_pub,
+                &recipient,
+            )
+            .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod receipt_rotation_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn method_for_authority(authority: &str, key: &p256::ecdsa::SigningKey) -> Value {
+        let point = key.verifying_key().to_encoded_point(true);
+        let mut multikey = vec![0x80, 0x24];
+        multikey.extend_from_slice(point.as_bytes());
+        json!({
+            "id": direct_request_receipt_key_id_for_authority(authority, point.as_bytes()).unwrap(),
+            "controller": authority,
+            "type": "Multikey",
+            "publicKeyMultibase": multibase::encode(multibase::Base::Base58Btc, multikey)
+        })
+    }
+
+    fn method(key: &p256::ecdsa::SigningKey) -> Value {
+        method_for_authority("did:web:chat.catbird.blue", key)
+    }
+
+    #[test]
+    fn rotation_retains_old_method_and_rejects_untrusted_shapes() {
+        let old = p256::ecdsa::SigningKey::from_slice(&[8; 32]).unwrap();
+        let new = p256::ecdsa::SigningKey::from_slice(&[9; 32]).unwrap();
+        let old_method = method(&old);
+        let new_method = method(&new);
+        let id = old_method["id"].as_str().unwrap();
+        let mut doc = json!({
+            "id": "did:web:chat.catbird.blue",
+            "verificationMethod": [old_method, new_method]
+        });
+        assert_eq!(
+            resolve_direct_request_receipt_key(&serde_json::to_vec(&doc).unwrap(), id).unwrap(),
+            old.verifying_key().to_encoded_point(true).as_bytes()
+        );
+        let baseline = doc.clone();
+        doc["verificationMethod"][0]["controller"] = json!("did:web:attacker.example");
+        assert!(
+            resolve_direct_request_receipt_key(&serde_json::to_vec(&doc).unwrap(), id).is_err()
+        );
+        doc = baseline.clone();
+        doc["verificationMethod"][0]["publicKeyMultibase"] =
+            doc["verificationMethod"][1]["publicKeyMultibase"].clone();
+        assert!(
+            resolve_direct_request_receipt_key(&serde_json::to_vec(&doc).unwrap(), id).is_err()
+        );
+        doc = baseline.clone();
+        doc["verificationMethod"][1] = doc["verificationMethod"][0].clone();
+        assert!(
+            resolve_direct_request_receipt_key(&serde_json::to_vec(&doc).unwrap(), id).is_err()
+        );
+        doc = baseline;
+        doc["verificationMethod"].as_array_mut().unwrap().remove(0);
+        assert!(
+            resolve_direct_request_receipt_key(&serde_json::to_vec(&doc).unwrap(), id).is_err()
+        );
+    }
+
+    #[test]
+    fn variable_authority_passes_and_mismatches_are_rejected() {
+        let key = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+        let auth_a = "did:web:node-a.chat.catbird.blue";
+        let auth_b = "did:web:node-b.chat.catbird.blue";
+        let method_a = method_for_authority(auth_a, &key);
+        let id_a = method_a["id"].as_str().unwrap();
+        let doc_a = json!({"id": auth_a, "verificationMethod": [method_a]});
+        let raw_doc_a = serde_json::to_vec(&doc_a).unwrap();
+
+        // Explicit variable authority passes
+        let resolved =
+            resolve_direct_request_receipt_key_for_authority(auth_a, &raw_doc_a, id_a).unwrap();
+        assert_eq!(
+            resolved,
+            key.verifying_key().to_encoded_point(true).as_bytes()
+        );
+
+        // Canonical default rejects non-canonical authority
+        assert!(resolve_direct_request_receipt_key(&raw_doc_a, id_a).is_err());
+
+        // Mismatched expected authority rejected
+        assert!(
+            resolve_direct_request_receipt_key_for_authority(auth_b, &raw_doc_a, id_a).is_err()
+        );
+
+        // Mismatched document owner vs method id authority rejected
+        let mut mismatched_doc = doc_a.clone();
+        mismatched_doc["id"] = json!(auth_b);
+        assert!(resolve_direct_request_receipt_key_for_authority(
+            auth_a,
+            &serde_json::to_vec(&mismatched_doc).unwrap(),
+            id_a
+        )
+        .is_err());
+
+        // Mismatched controller rejected
+        let mut mismatched_controller = doc_a.clone();
+        mismatched_controller["verificationMethod"][0]["controller"] = json!(auth_b);
+        assert!(resolve_direct_request_receipt_key_for_authority(
+            auth_a,
+            &serde_json::to_vec(&mismatched_controller).unwrap(),
+            id_a
+        )
+        .is_err());
+
+        // Tampered public key fingerprint mismatch rejected
+        let other_key = p256::ecdsa::SigningKey::from_slice(&[6; 32]).unwrap();
+        let mut tampered_key = doc_a.clone();
+        let other_point = other_key.verifying_key().to_encoded_point(true);
+        let mut other_multikey = vec![0x80, 0x24];
+        other_multikey.extend_from_slice(other_point.as_bytes());
+        tampered_key["verificationMethod"][0]["publicKeyMultibase"] = json!(multibase::encode(
+            multibase::Base::Base58Btc,
+            other_multikey
+        ));
+        assert!(resolve_direct_request_receipt_key_for_authority(
+            auth_a,
+            &serde_json::to_vec(&tampered_key).unwrap(),
+            id_a
+        )
+        .is_err());
+    }
+}
+
+#[cfg(test)]
+mod introduction_cbor_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn worst_case_json_escape_text_and_invitation_fit_unchanged_ciphertext_budget() {
+        let text = "\0".repeat(MAX_REQUEST_TEXT_UTF8_BYTES);
+        let value = json!({
+            "text": text,
+            "invitation": {
+                "authorityDid": "did:web:chat.catbird.blue",
+                "conversationId": "12345678-1234-4234-8234-123456789abc",
+                "invitationTransitionId": "22345678-1234-4234-8234-123456789abc",
+                "invitedByDid": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+                "invitedByDeviceId": "32345678-1234-4234-8234-123456789abc",
+                "recipientDid": "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+        });
+        let host = serde_json::to_vec(&value).unwrap();
+        assert!(host.len() > MAX_INITIAL_APPLICATION_CIPHERTEXT_BYTES);
+        let nonce = [0x42_u8; 32];
+        let (encrypted_plaintext, opening) =
+            encode_direct_request_introduction(&host, &nonce).unwrap();
+        assert!(encrypted_plaintext.len() < MAX_REQUEST_TEXT_UTF8_BYTES + 1024);
+        assert_eq!(
+            decode_direct_request_introduction(&encrypted_plaintext).unwrap(),
+            value
+        );
+        assert_eq!(
+            decode_direct_request_opening(&encrypted_plaintext).unwrap(),
+            opening
+        );
+        assert_eq!(
+            opening.archive_commitment,
+            labyrinth_protocol::receipt::compute_archive_commitment(
+                &nonce,
+                &opening.canonical_payload_bytes,
+            )
+        );
+    }
+
+    #[test]
+    fn duplicates_unknowns_and_noncanonical_encodings_fail_closed() {
+        let nonce = [0x24_u8; 32];
+        // Two text keys in a map, even if a generic decoder would choose one.
+        assert!(decode_direct_request_introduction(b"\xa2\x64text\x61a\x64text\x61b").is_err());
+        assert!(decode_direct_request_introduction(b"\xbf\x64text\x61a\xff").is_err());
+        let unknown =
+            serde_ipld_dagcbor::to_vec(&json!({"text":"hello","attachment":"forbidden"})).unwrap();
+        assert!(decode_direct_request_introduction(&unknown).is_err());
+        let mut invalid = json!({
+            "text": "hello",
+            "invitation": {
+                "authorityDid": "did:web:chat.catbird.blue",
+                "conversationId": "NOT-A-UUID",
+                "invitationTransitionId": "22345678-1234-4234-8234-123456789abc",
+                "invitedByDid": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa",
+                "invitedByDeviceId": "32345678-1234-4234-8234-123456789abc",
+                "recipientDid": "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+        });
+        assert!(
+            encode_direct_request_introduction(&serde_json::to_vec(&invalid).unwrap(), &nonce)
+                .is_err()
+        );
+        invalid["invitation"] = Value::Null;
+        assert!(
+            encode_direct_request_introduction(&serde_json::to_vec(&invalid).unwrap(), &nonce)
+                .is_err()
+        );
     }
 }

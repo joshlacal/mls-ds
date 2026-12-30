@@ -281,7 +281,9 @@ mod tests {
 
     #[test]
     fn variable_configured_authority_signer_signs_and_verifies_own_authority() {
-        use super::super::super::direct_request_transcript::verify_signed_request;
+        use super::super::super::direct_request_transcript::{
+            verify_signed_request, verify_signed_request_for_authority,
+        };
         let receipt = key(21);
         let service = key(22);
         let pem = receipt.to_pkcs8_pem(LineEnding::LF).unwrap();
@@ -334,14 +336,30 @@ mod tests {
         });
         let sealed = signer.seal_outcome(body.clone()).unwrap();
 
-        // Verify passes with matching public key
-        let verified = verify_signed_request(
+        // Verify passes with explicit configured authority and matching public key
+        let verified = verify_signed_request_for_authority(
+            authority,
             DirectRequestKind::Outcome,
             sealed.bytes(),
             public_key.as_bytes(),
         )
         .unwrap();
         assert_eq!(verified.body()["authorityDid"], authority);
+
+        // Canonical default and mismatched explicit authority both reject
+        assert!(verify_signed_request(
+            DirectRequestKind::Outcome,
+            sealed.bytes(),
+            public_key.as_bytes(),
+        )
+        .is_err());
+        assert!(verify_signed_request_for_authority(
+            "did:web:other.example.com",
+            DirectRequestKind::Outcome,
+            sealed.bytes(),
+            public_key.as_bytes(),
+        )
+        .is_err());
 
         // Mismatched authority in body is rejected during signing
         let mut bad_body = body.clone();

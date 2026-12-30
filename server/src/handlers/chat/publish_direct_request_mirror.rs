@@ -205,7 +205,8 @@ pub(in crate::handlers::chat) async fn materialize_sender_home_published_mirror(
         serde_json::to_vec(receipt_val).map_err(|_| ChatFailure::invariant(endpoint))?;
 
     let verified_receipt =
-        crate::chat_protocol::direct_request_transcript::verify_received_signed_request(
+        crate::chat_protocol::direct_request_transcript::verify_received_signed_request_for_authority(
+            crate::identity::canonical_did(coordinator_did),
             crate::chat_protocol::direct_request_transcript::DirectRequestKind::Outcome,
             &receipt_bytes,
             &receipt_public_key,
