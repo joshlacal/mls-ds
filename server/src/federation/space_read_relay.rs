@@ -39,8 +39,9 @@ use crate::{
     },
     push_gateway::ssrf::PushGatewaySsrfError,
     util::outbound_body::{
-        collect_bounded, OutboundBodyError, ResponseBodyBudget, DID_DOCUMENT_MAX_BYTES,
-        ERROR_RESPONSE_MAX_BYTES, ORDINARY_DS_CONTROL_MAX_BYTES, PROFILE_OR_DEVICE_MAX_BYTES,
+        collect_bounded, stream_bounded, OutboundBodyError, ResponseBodyBudget, StreamBodyError,
+        StreamingBodyBudget, DID_DOCUMENT_MAX_BYTES, ERROR_RESPONSE_MAX_BYTES,
+        ORDINARY_DS_CONTROL_MAX_BYTES, PROFILE_OR_DEVICE_MAX_BYTES,
     },
 };
 
@@ -56,11 +57,22 @@ pub const ALLOWED_SPACE_READ_NSIDS: &[&str] = &[
     "com.atproto.space.getBlob",
 ];
 
+/// Record reads cover 1 MiB `MAX_RECORD_BYTES` payloads plus JSON envelope
+/// fields and base64 expansion for binary values.
+const SPACE_RECORD_RESPONSE_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// List reads (`listRecords`, `listRepoOps`) cover `atproto-spacesd`'s 4 MiB
+/// `MAX_LIST_RECORDS_RESPONSE_BYTES` page budget plus JSON framing overhead.
+const SPACE_LIST_RESPONSE_MAX_BYTES: usize = 5 * 1024 * 1024;
 /// Blob reads cover the client's 10 MiB encrypted-attachment ceiling plus
-/// framing overhead. Repository exports are larger but still explicitly
-/// bounded because this relay currently returns one in-memory HTTP body.
+/// framing overhead. Repository exports are larger and stream directly to
+/// clients under an explicit byte ceiling.
 const SPACE_BLOB_RESPONSE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const SPACE_REPO_RESPONSE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const SPACE_RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const SPACE_READ_IDLE_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
+const SPACE_READ_DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
+const SPACE_BLOB_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
+const SPACE_REPO_TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
 const MAILBOX_KEYS_RECORD_MAX_BYTES: usize = 1024 * 1024;
 /// `accountDeletedEntry.keyProof` and `accountDeletedEntry.revocationProof` lexicon ceiling, including CAR framing.
 const CHAT_DEVICE_KEY_PROOF_MAX_BYTES: usize = 16 * 1024;
@@ -78,9 +90,44 @@ fn space_read_response_max_bytes(nsid: &str, status: reqwest::StatusCode) -> usi
         return ERROR_RESPONSE_MAX_BYTES;
     }
     match nsid {
+        "com.atproto.space.getRecord" => SPACE_RECORD_RESPONSE_MAX_BYTES,
+        "com.atproto.space.listRecords" | "com.atproto.space.listRepoOps" => {
+            SPACE_LIST_RESPONSE_MAX_BYTES
+        }
         "com.atproto.space.getBlob" => SPACE_BLOB_RESPONSE_MAX_BYTES,
         "com.atproto.space.getRepo" => SPACE_REPO_RESPONSE_MAX_BYTES,
+        "com.atproto.space.listWriters"
+        | "com.atproto.space.getSpace"
+        | "com.atproto.space.getLatestCommit" => ORDINARY_DS_CONTROL_MAX_BYTES,
         _ => ORDINARY_DS_CONTROL_MAX_BYTES,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SpaceReadTimeoutBudget {
+    total: Duration,
+    idle_chunk: Duration,
+}
+
+fn space_read_timeout_budget(nsid: &str) -> SpaceReadTimeoutBudget {
+    let total = match nsid {
+        "com.atproto.space.getBlob" => SPACE_BLOB_TOTAL_TIMEOUT,
+        "com.atproto.space.getRepo" => SPACE_REPO_TOTAL_TIMEOUT,
+        _ => SPACE_READ_DEFAULT_TOTAL_TIMEOUT,
+    };
+    SpaceReadTimeoutBudget {
+        total,
+        idle_chunk: SPACE_READ_IDLE_CHUNK_TIMEOUT.min(total),
+    }
+}
+
+async fn send_reqwest_with_deadline(
+    req: reqwest::RequestBuilder,
+    deadline: tokio::time::Instant,
+) -> Result<reqwest::Response, String> {
+    match tokio::time::timeout_at(deadline, crate::sim_hooks::send_reqwest(req)).await {
+        Ok(result) => result,
+        Err(_) => Err("upstream Space request timed out waiting for response headers".to_string()),
     }
 }
 
@@ -177,18 +224,19 @@ const SPACE_ENDPOINT_CACHE_MAX: usize = 16_384;
 const PINNED_SPACE_CLIENTS_MAX: usize = 1_024;
 const PINNED_SPACE_CLIENTS_IDLE_TTL: Duration = Duration::from_secs(10 * 60);
 
-static SPACE_ENDPOINT_CACHE: std::sync::LazyLock<moka::sync::Cache<String, ResolvedRelayEndpoint>> =
-    std::sync::LazyLock::new(|| {
-        moka::sync::Cache::builder()
-            .max_capacity(SPACE_ENDPOINT_CACHE_MAX as u64)
-            .time_to_live(SPACE_ENDPOINT_CACHE_TTL)
-            .build()
-    });
+static SPACE_ENDPOINT_CACHE: std::sync::LazyLock<
+    moka::future::Cache<String, ResolvedRelayEndpoint>,
+> = std::sync::LazyLock::new(|| {
+    moka::future::Cache::builder()
+        .max_capacity(SPACE_ENDPOINT_CACHE_MAX as u64)
+        .time_to_live(SPACE_ENDPOINT_CACHE_TTL)
+        .build()
+});
 
 static SPACE_CREDENTIAL_KEY_CACHE: std::sync::LazyLock<
-    moka::sync::Cache<String, SpaceVerifyingKey>,
+    moka::future::Cache<String, SpaceVerifyingKey>,
 > = std::sync::LazyLock::new(|| {
-    moka::sync::Cache::builder()
+    moka::future::Cache::builder()
         .max_capacity(SPACE_ENDPOINT_CACHE_MAX as u64)
         .time_to_live(SPACE_ENDPOINT_CACHE_TTL)
         .build()
@@ -211,14 +259,26 @@ async fn validate_https_url_nonblocking(
         .map_err(target_endpoint_error)
 }
 
-fn invalidate_cached_space_endpoint(target_did: &str) {
+async fn invalidate_cached_space_endpoint(target_did: &str) {
     let bare = crate::identity::canonical_did(target_did);
-    SPACE_ENDPOINT_CACHE.invalidate(bare);
+    SPACE_ENDPOINT_CACHE.invalidate(bare).await;
 }
 
 async fn resolve_ssrf_safe_space_endpoint(
     target_did: &str,
 ) -> Result<ResolvedRelayEndpoint, SpaceRelayError> {
+    resolve_ssrf_safe_space_endpoint_with(target_did, resolve_ssrf_safe_space_endpoint_uncached)
+        .await
+}
+
+async fn resolve_ssrf_safe_space_endpoint_with<F, Fut>(
+    target_did: &str,
+    resolver: F,
+) -> Result<ResolvedRelayEndpoint, SpaceRelayError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<ResolvedRelayEndpoint, SpaceRelayError>>,
+{
     let bare_did = crate::identity::canonical_did(target_did).to_string();
 
     #[cfg(any(test, feature = "test-support"))]
@@ -236,28 +296,34 @@ async fn resolve_ssrf_safe_space_endpoint(
     }
 
     let can_cache = !crate::sim_hooks::is_deterministic_clock_active();
-    if can_cache {
-        if let Some(resolved) = SPACE_ENDPOINT_CACHE.get(&bare_did) {
-            return Ok(resolved);
-        }
+    if !can_cache {
+        return resolver(bare_did).await;
     }
 
+    let lookup_did = bare_did.clone();
+    SPACE_ENDPOINT_CACHE
+        .try_get_with(bare_did, async move { resolver(lookup_did).await })
+        .await
+        .map_err(|arc_err| {
+            std::sync::Arc::try_unwrap(arc_err).unwrap_or_else(|shared| (*shared).clone())
+        })
+}
+
+async fn resolve_ssrf_safe_space_endpoint_uncached(
+    bare_did: String,
+) -> Result<ResolvedRelayEndpoint, SpaceRelayError> {
     if bare_did.starts_with("did:web:") {
         let base_url = crate::identity::did_web_service_endpoint(&bare_did).ok_or_else(|| {
             SpaceRelayError::InvalidTargetEndpoint(format!("bad did:web: {bare_did}"))
         })?;
         let trimmed = base_url.trim_end_matches('/').to_string();
         let validated = validate_https_url_nonblocking(&trimmed).await?;
-        let resolved = ResolvedRelayEndpoint {
+        return Ok(ResolvedRelayEndpoint {
             base_url: trimmed,
             host: validated.host,
             pinned_addrs: validated.pinned_addrs,
             is_test_override: false,
-        };
-        if can_cache {
-            SPACE_ENDPOINT_CACHE.insert(bare_did, resolved.clone());
-        }
-        return Ok(resolved);
+        });
     }
 
     if bare_did.starts_with("did:plc:") {
@@ -273,9 +339,10 @@ async fn resolve_ssrf_safe_space_endpoint(
         };
         let plc_client = build_pinned_client(&plc_target)?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let doc_resp = crate::sim_hooks::send_reqwest(plc_client.get(&validated_plc.effective_url))
-            .await
-            .map_err(SpaceRelayError::UpstreamUnavailable)?;
+        let doc_resp =
+            send_reqwest_with_deadline(plc_client.get(&validated_plc.effective_url), deadline)
+                .await
+                .map_err(SpaceRelayError::UpstreamUnavailable)?;
         let status = doc_resp.status();
         if !status.is_success() {
             let reason = format!("PLC resolution HTTP {}", status.as_u16());
@@ -321,16 +388,12 @@ async fn resolve_ssrf_safe_space_endpoint(
             .to_string();
 
         let validated = validate_https_url_nonblocking(&svc_ep).await?;
-        let resolved = ResolvedRelayEndpoint {
+        return Ok(ResolvedRelayEndpoint {
             base_url: svc_ep,
             host: validated.host,
             pinned_addrs: validated.pinned_addrs,
             is_test_override: false,
-        };
-        if can_cache {
-            SPACE_ENDPOINT_CACHE.insert(bare_did, resolved.clone());
-        }
-        return Ok(resolved);
+        });
     }
 
     Err(SpaceRelayError::InvalidTargetEndpoint(format!(
@@ -348,7 +411,8 @@ fn build_pinned_client(target: &ResolvedRelayEndpoint) -> Result<reqwest::Client
                     .redirect(reqwest::redirect::Policy::none())
                     .tcp_nodelay(true)
                     .pool_max_idle_per_host(32)
-                    .timeout(Duration::from_secs(15))
+                    .connect_timeout(SPACE_RELAY_CONNECT_TIMEOUT)
+                    .read_timeout(SPACE_READ_IDLE_CHUNK_TIMEOUT)
                     .build()
                     .expect("build unpinned space relay HTTP client")
             })
@@ -360,10 +424,12 @@ fn build_pinned_client(target: &ResolvedRelayEndpoint) -> Result<reqwest::Client
     let cache_key = (target.host.clone(), canonical_addrs.clone());
     PINNED_SPACE_RELAY_CLIENTS
         .try_get_with(cache_key, || {
-            crate::push_gateway::ssrf::pinned_http_client_builder(
+            crate::push_gateway::ssrf::pinned_http_client_builder_with_timeouts(
                 &target.host,
                 &canonical_addrs,
-                Duration::from_secs(15),
+                SPACE_RELAY_CONNECT_TIMEOUT,
+                SPACE_READ_IDLE_CHUNK_TIMEOUT,
+                None,
             )
             .tcp_nodelay(true)
             .pool_max_idle_per_host(32)
@@ -377,13 +443,47 @@ async fn resolve_space_credential_key(
     target: &ResolvedRelayEndpoint,
     force_refresh: bool,
 ) -> Result<SpaceVerifyingKey, SpaceRelayError> {
+    resolve_space_credential_key_with(authority_did, target, force_refresh, |did, tgt| {
+        resolve_space_credential_key_uncached(did, tgt)
+    })
+    .await
+}
+
+async fn resolve_space_credential_key_with<F, Fut>(
+    authority_did: &str,
+    target: &ResolvedRelayEndpoint,
+    force_refresh: bool,
+    fetcher: F,
+) -> Result<SpaceVerifyingKey, SpaceRelayError>
+where
+    F: FnOnce(String, ResolvedRelayEndpoint) -> Fut,
+    Fut: std::future::Future<Output = Result<SpaceVerifyingKey, SpaceRelayError>>,
+{
     let can_cache = !target.is_test_override && !crate::sim_hooks::is_deterministic_clock_active();
-    if can_cache && !force_refresh {
-        if let Some(key) = SPACE_CREDENTIAL_KEY_CACHE.get(authority_did) {
-            return Ok(key);
-        }
+    if !can_cache {
+        return fetcher(authority_did.to_string(), target.clone()).await;
     }
 
+    if force_refresh {
+        SPACE_CREDENTIAL_KEY_CACHE.invalidate(authority_did).await;
+    }
+
+    let lookup_did = authority_did.to_string();
+    let lookup_target = target.clone();
+    SPACE_CREDENTIAL_KEY_CACHE
+        .try_get_with(authority_did.to_string(), async move {
+            fetcher(lookup_did, lookup_target).await
+        })
+        .await
+        .map_err(|arc_err| {
+            std::sync::Arc::try_unwrap(arc_err).unwrap_or_else(|shared| (*shared).clone())
+        })
+}
+
+async fn resolve_space_credential_key_uncached(
+    authority_did: String,
+    target: ResolvedRelayEndpoint,
+) -> Result<SpaceVerifyingKey, SpaceRelayError> {
     let document_url = if target.is_test_override {
         // The test-only loopback override serves every authority's document here.
         format!(
@@ -391,7 +491,7 @@ async fn resolve_space_credential_key(
             target.base_url
         )
     } else if authority_did.starts_with("did:web:") {
-        crate::identity::did_web_document_url(authority_did).ok_or_else(|| {
+        crate::identity::did_web_document_url(&authority_did).ok_or_else(|| {
             SpaceRelayError::InvalidTargetEndpoint("invalid authority did:web".into())
         })?
     } else {
@@ -400,7 +500,7 @@ async fn resolve_space_credential_key(
         format!("{}/{}", plc_base.trim_end_matches('/'), authority_did)
     };
     let (document_url, client) = if target.is_test_override {
-        (document_url, build_pinned_client(target)?)
+        (document_url, build_pinned_client(&target)?)
     } else {
         let validated = validate_https_url_nonblocking(&document_url).await?;
         let document_target = ResolvedRelayEndpoint {
@@ -413,7 +513,7 @@ async fn resolve_space_credential_key(
         (document_target.base_url, client)
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    let response = crate::sim_hooks::send_reqwest(client.get(&document_url))
+    let response = send_reqwest_with_deadline(client.get(&document_url), deadline)
         .await
         .map_err(SpaceRelayError::UpstreamUnavailable)?;
     let status = response.status();
@@ -446,12 +546,8 @@ async fn resolve_space_credential_key(
             "authority DID document id mismatch".into(),
         ));
     }
-    let key = petrel_spaces::extract_signing_key(&doc, "#atproto")
-        .map_err(|e| SpaceRelayError::UpstreamError(e.to_string()))?;
-    if can_cache {
-        SPACE_CREDENTIAL_KEY_CACHE.insert(authority_did.to_string(), key.clone());
-    }
-    Ok(key)
+    petrel_spaces::extract_signing_key(&doc, "#atproto")
+        .map_err(|e| SpaceRelayError::UpstreamError(e.to_string()))
 }
 
 /// Optional Nov-12 `authorizeSpaceSync` inputs forwarded through `relaySpaceCredential`.
@@ -565,12 +661,13 @@ pub async fn relay_space_credential_with_options(
             .map(|(endpoint, token)| UpstreamNotifyTarget { endpoint, token }),
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    let resp = crate::sim_hooks::send_reqwest(client.post(&url).json(&request))
-        .await
-        .map_err(|e| {
-            invalidate_cached_space_endpoint(authority_did);
-            SpaceRelayError::UpstreamUnavailable(e)
-        })?;
+    let resp = match send_reqwest_with_deadline(client.post(&url).json(&request), deadline).await {
+        Ok(resp) => resp,
+        Err(e) => {
+            invalidate_cached_space_endpoint(authority_did).await;
+            return Err(SpaceRelayError::UpstreamUnavailable(e));
+        }
+    };
     let status = resp.status();
     let max_bytes = if status.is_success() {
         PROFILE_OR_DEVICE_MAX_BYTES
@@ -2262,6 +2359,261 @@ pub struct RelayedSpaceReadResponse {
     pub body: bytes::Bytes,
 }
 
+pub struct RelayedSpaceReadStream {
+    pub status: u16,
+    pub content_type: String,
+    pub content_length: Option<u64>,
+    pub space_commit: Option<String>,
+    pub space_record: Option<String>,
+    pub signature_input: Option<String>,
+    pub signature: Option<String>,
+    pub vary: Option<String>,
+    pub body: axum::body::Body,
+}
+
+struct PreparedSpaceReadResponse {
+    status: reqwest::StatusCode,
+    content_type: String,
+    content_length: Option<u64>,
+    space_commit: Option<String>,
+    space_record: Option<String>,
+    signature_input: Option<String>,
+    signature: Option<String>,
+    vary: Option<String>,
+    max_bytes: usize,
+    total_deadline: tokio::time::Instant,
+    idle_chunk_timeout: Duration,
+    resp: reqwest::Response,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_space_read_request(
+    target_did: &str,
+    nsid: &str,
+    query: Option<&str>,
+    credential: &str,
+    space_audience: &str,
+    accept_signature: Option<&str>,
+    signature_input: &str,
+    signature: &str,
+    timeout_budget: SpaceReadTimeoutBudget,
+) -> Result<PreparedSpaceReadResponse, SpaceRelayError> {
+    if !is_allowed_space_read_nsid(nsid) {
+        return Err(SpaceRelayError::InvalidNsid(nsid.to_string()));
+    }
+
+    let target = resolve_ssrf_safe_space_endpoint(target_did).await?;
+    let client = build_pinned_client(&target)?;
+
+    let mut url = format!("{}/xrpc/{nsid}", target.base_url);
+    if let Some(q) = query.filter(|s| !s.is_empty()) {
+        if q.contains('\r') || q.contains('\n') || q.contains('#') {
+            return Err(SpaceRelayError::InvalidTargetEndpoint(
+                "malformed query string".into(),
+            ));
+        }
+        url.push('?');
+        url.push_str(q.trim_start_matches('?'));
+    }
+
+    let mut req = client
+        .get(&url)
+        .header(
+            reqwest::header::AUTHORIZATION,
+            format!("Atproto-Space-Credential {}", credential.trim()),
+        )
+        .header("atproto-space-audience", space_audience.trim())
+        .header("signature-input", signature_input.trim())
+        .header("signature", signature.trim());
+    if let Some(accept_sig) = accept_signature.filter(|s| !s.is_empty()) {
+        req = req.header("accept-signature", accept_sig.trim());
+    }
+
+    let now = tokio::time::Instant::now();
+    let total_deadline = now + timeout_budget.total;
+    let header_deadline = (now + timeout_budget.idle_chunk).min(total_deadline);
+    let resp = match send_reqwest_with_deadline(req, header_deadline).await {
+        Ok(resp) => resp,
+        Err(e) => {
+            invalidate_cached_space_endpoint(target_did).await;
+            return Err(SpaceRelayError::UpstreamUnavailable(e));
+        }
+    };
+
+    let status = resp.status();
+    // A 5xx/429 decided nothing; reject immediately without reading any upstream body bytes.
+    if retryable_status(status) {
+        return Err(SpaceRelayError::UpstreamUnavailable(format!(
+            "upstream {nsid} returned HTTP {}",
+            status.as_u16()
+        )));
+    }
+
+    let header_str = |name: &str| {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let space_commit = header_str("atproto-space-commit");
+    let space_record = header_str("atproto-space-record");
+    let resp_signature_input = header_str("signature-input");
+    let resp_signature = header_str("signature");
+    let vary = header_str("vary");
+    let max_bytes = space_read_response_max_bytes(nsid, status);
+    let content_length = resp.content_length().filter(|len| *len <= max_bytes as u64);
+
+    Ok(PreparedSpaceReadResponse {
+        status,
+        content_type,
+        content_length,
+        space_commit,
+        space_record,
+        signature_input: resp_signature_input,
+        signature: resp_signature,
+        vary,
+        max_bytes,
+        total_deadline,
+        idle_chunk_timeout: timeout_budget.idle_chunk,
+        resp,
+    })
+}
+
+/// Statelessly relay an RFC 9421 PoP-signed `com.atproto.space.*` read request and stream
+/// upstream bytes directly into an `axum::body::Body` under per-NSID byte and timeout budgets.
+#[allow(clippy::too_many_arguments)]
+pub async fn relay_space_read_stream(
+    target_did: &str,
+    nsid: &str,
+    query: Option<&str>,
+    credential: &str,
+    space_audience: &str,
+    accept_signature: Option<&str>,
+    signature_input: &str,
+    signature: &str,
+) -> Result<RelayedSpaceReadStream, SpaceRelayError> {
+    relay_space_read_stream_with_budget(
+        target_did,
+        nsid,
+        query,
+        credential,
+        space_audience,
+        accept_signature,
+        signature_input,
+        signature,
+        space_read_timeout_budget(nsid),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay_space_read_stream_with_budget(
+    target_did: &str,
+    nsid: &str,
+    query: Option<&str>,
+    credential: &str,
+    space_audience: &str,
+    accept_signature: Option<&str>,
+    signature_input: &str,
+    signature: &str,
+    timeout_budget: SpaceReadTimeoutBudget,
+) -> Result<RelayedSpaceReadStream, SpaceRelayError> {
+    let prepared = send_space_read_request(
+        target_did,
+        nsid,
+        query,
+        credential,
+        space_audience,
+        accept_signature,
+        signature_input,
+        signature,
+        timeout_budget,
+    )
+    .await?;
+
+    let status_code = prepared.status.as_u16();
+    let log_nsid = nsid.to_string();
+    let budget = StreamingBodyBudget::new(
+        prepared.max_bytes,
+        prepared.idle_chunk_timeout,
+        prepared.total_deadline,
+    );
+    let body = stream_bounded(prepared.resp, budget, move |error| match error {
+        StreamBodyError::StreamedTooLarge {
+            observed_at_least_bytes,
+            max_bytes,
+        } => {
+            tracing::warn!(
+                nsid = %log_nsid,
+                status = status_code,
+                observed_at_least_bytes = *observed_at_least_bytes,
+                max_bytes = *max_bytes,
+                "upstream Space read response streamed body exceeded relay budget"
+            );
+        }
+        StreamBodyError::IdleTimeout => {
+            tracing::warn!(
+                nsid = %log_nsid,
+                status = status_code,
+                "upstream Space read response stream stalled past idle chunk timeout"
+            );
+        }
+        StreamBodyError::DeadlineExceeded => {
+            tracing::warn!(
+                nsid = %log_nsid,
+                status = status_code,
+                "upstream Space read response stream exceeded total transfer deadline"
+            );
+        }
+        StreamBodyError::LengthOverflow | StreamBodyError::ReadFailed(_) => {
+            tracing::warn!(
+                nsid = %log_nsid,
+                status = status_code,
+                error = %error,
+                "upstream Space read response stream aborted"
+            );
+        }
+    })
+    .map_err(|error| {
+        if let OutboundBodyError::DeclaredTooLarge {
+            declared_bytes,
+            max_bytes,
+        } = &error
+        {
+            tracing::warn!(
+                nsid,
+                status = status_code,
+                declared_bytes = *declared_bytes,
+                max_bytes = *max_bytes,
+                "upstream Space read response declared body exceeded relay budget"
+            );
+        }
+        if body_read_was_transient(&error) {
+            SpaceRelayError::UpstreamUnavailable(error.to_string())
+        } else {
+            SpaceRelayError::UpstreamError(error.to_string())
+        }
+    })?;
+
+    Ok(RelayedSpaceReadStream {
+        status: status_code,
+        content_type: prepared.content_type,
+        content_length: prepared.content_length,
+        space_commit: prepared.space_commit,
+        space_record: prepared.space_record,
+        signature_input: prepared.signature_input,
+        signature: prepared.signature,
+        vary: prepared.vary,
+        body,
+    })
+}
+
 /// Statelessly relay an RFC 9421 PoP-signed `com.atproto.space.*` read request to `target_did`.
 #[allow(clippy::too_many_arguments)]
 pub async fn relay_space_read_stateless(
@@ -2299,87 +2651,68 @@ pub async fn relay_space_read_with_headers(
     signature_input: &str,
     signature: &str,
 ) -> Result<RelayedSpaceReadResponse, SpaceRelayError> {
-    if !is_allowed_space_read_nsid(nsid) {
-        return Err(SpaceRelayError::InvalidNsid(nsid.to_string()));
-    }
+    let prepared = send_space_read_request(
+        target_did,
+        nsid,
+        query,
+        credential,
+        space_audience,
+        accept_signature,
+        signature_input,
+        signature,
+        space_read_timeout_budget(nsid),
+    )
+    .await?;
 
-    let target = resolve_ssrf_safe_space_endpoint(target_did).await?;
-    let client = build_pinned_client(&target)?;
-
-    let mut url = format!("{}/xrpc/{nsid}", target.base_url);
-    if let Some(q) = query.filter(|s| !s.is_empty()) {
-        if q.contains('\r') || q.contains('\n') || q.contains('#') {
-            return Err(SpaceRelayError::InvalidTargetEndpoint(
-                "malformed query string".into(),
-            ));
-        }
-        url.push('?');
-        url.push_str(q.trim_start_matches('?'));
-    }
-
-    let mut req = client
-        .get(&url)
-        .header(
-            reqwest::header::AUTHORIZATION,
-            format!("Atproto-Space-Credential {}", credential.trim()),
-        )
-        .header("atproto-space-audience", space_audience.trim())
-        .header("signature-input", signature_input.trim())
-        .header("signature", signature.trim());
-    if let Some(accept_sig) = accept_signature.filter(|s| !s.is_empty()) {
-        req = req.header("accept-signature", accept_sig.trim());
-    }
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    let resp = crate::sim_hooks::send_reqwest(req).await.map_err(|e| {
-        invalidate_cached_space_endpoint(target_did);
-        SpaceRelayError::UpstreamUnavailable(e)
-    })?;
-    let status = resp.status();
-    let header_str = |name: &str| {
-        resp.headers()
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned)
-    };
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .to_string();
-    let space_commit = header_str("atproto-space-commit");
-    let space_record = header_str("atproto-space-record");
-    let resp_signature_input = header_str("signature-input");
-    let resp_signature = header_str("signature");
-    let vary = header_str("vary");
-    let max_bytes = space_read_response_max_bytes(nsid, status);
-    let body = collect_bounded(resp, ResponseBodyBudget::new(max_bytes, deadline))
-        .await
-        .map_err(|error| {
-            if retryable_status(status) || body_read_was_transient(&error) {
-                SpaceRelayError::UpstreamUnavailable(error.to_string())
-            } else {
-                SpaceRelayError::UpstreamError(error.to_string())
+    let status = prepared.status;
+    let body = collect_bounded(
+        prepared.resp,
+        ResponseBodyBudget::new(prepared.max_bytes, prepared.total_deadline),
+    )
+    .await
+    .map_err(|error| {
+        match &error {
+            OutboundBodyError::DeclaredTooLarge {
+                declared_bytes,
+                max_bytes: budget_max_bytes,
+            } => {
+                tracing::warn!(
+                    nsid,
+                    status = status.as_u16(),
+                    declared_bytes = *declared_bytes,
+                    max_bytes = *budget_max_bytes,
+                    "upstream Space read response declared body exceeded relay budget"
+                );
             }
-        })?;
-    let status = status.as_u16();
-
-    // A 5xx/429 decided nothing; any other status is the target's answer.
-    if status >= 500 || status == 429 {
-        return Err(SpaceRelayError::UpstreamUnavailable(format!(
-            "upstream {nsid} returned HTTP {status}"
-        )));
-    }
+            OutboundBodyError::StreamedTooLarge {
+                observed_at_least_bytes,
+                max_bytes: budget_max_bytes,
+            } => {
+                tracing::warn!(
+                    nsid,
+                    status = status.as_u16(),
+                    observed_at_least_bytes = *observed_at_least_bytes,
+                    max_bytes = *budget_max_bytes,
+                    "upstream Space read response streamed body exceeded relay budget"
+                );
+            }
+            _ => {}
+        }
+        if retryable_status(status) || body_read_was_transient(&error) {
+            SpaceRelayError::UpstreamUnavailable(error.to_string())
+        } else {
+            SpaceRelayError::UpstreamError(error.to_string())
+        }
+    })?;
 
     Ok(RelayedSpaceReadResponse {
-        status,
-        content_type,
-        space_commit,
-        space_record,
-        signature_input: resp_signature_input,
-        signature: resp_signature,
-        vary,
+        status: status.as_u16(),
+        content_type: prepared.content_type,
+        space_commit: prepared.space_commit,
+        space_record: prepared.space_record,
+        signature_input: prepared.signature_input,
+        signature: prepared.signature,
+        vary: prepared.vary,
         body,
     })
 }
@@ -2801,9 +3134,30 @@ mod tests {
     #[test]
     fn read_body_budgets_are_explicit_per_response_class() {
         assert_eq!(
-            space_read_response_max_bytes("com.atproto.space.listRecords", reqwest::StatusCode::OK),
-            ORDINARY_DS_CONTROL_MAX_BYTES
+            space_read_response_max_bytes("com.atproto.space.getRecord", reqwest::StatusCode::OK),
+            SPACE_RECORD_RESPONSE_MAX_BYTES
         );
+        assert_eq!(SPACE_RECORD_RESPONSE_MAX_BYTES, 2 * 1024 * 1024);
+        assert_eq!(
+            space_read_response_max_bytes("com.atproto.space.listRecords", reqwest::StatusCode::OK),
+            SPACE_LIST_RESPONSE_MAX_BYTES
+        );
+        assert_eq!(
+            space_read_response_max_bytes("com.atproto.space.listRepoOps", reqwest::StatusCode::OK),
+            SPACE_LIST_RESPONSE_MAX_BYTES
+        );
+        assert_eq!(SPACE_LIST_RESPONSE_MAX_BYTES, 5 * 1024 * 1024);
+        for control_nsid in [
+            "com.atproto.space.listWriters",
+            "com.atproto.space.getSpace",
+            "com.atproto.space.getLatestCommit",
+        ] {
+            assert_eq!(
+                space_read_response_max_bytes(control_nsid, reqwest::StatusCode::OK),
+                ORDINARY_DS_CONTROL_MAX_BYTES,
+                "control NSID {control_nsid} must stay at 1 MiB"
+            );
+        }
         assert_eq!(
             space_read_response_max_bytes("com.atproto.space.getBlob", reqwest::StatusCode::OK),
             SPACE_BLOB_RESPONSE_MAX_BYTES
@@ -2812,13 +3166,26 @@ mod tests {
             space_read_response_max_bytes("com.atproto.space.getRepo", reqwest::StatusCode::OK),
             SPACE_REPO_RESPONSE_MAX_BYTES
         );
-        assert_eq!(
-            space_read_response_max_bytes(
-                "com.atproto.space.getRepo",
-                reqwest::StatusCode::BAD_GATEWAY
+        for (nsid, status) in [
+            (
+                "com.atproto.space.getRecord",
+                reqwest::StatusCode::NOT_FOUND,
             ),
-            ERROR_RESPONSE_MAX_BYTES
-        );
+            (
+                "com.atproto.space.listRecords",
+                reqwest::StatusCode::BAD_REQUEST,
+            ),
+            (
+                "com.atproto.space.getRepo",
+                reqwest::StatusCode::BAD_GATEWAY,
+            ),
+        ] {
+            assert_eq!(
+                space_read_response_max_bytes(nsid, status),
+                ERROR_RESPONSE_MAX_BYTES,
+                "non-2xx {nsid} ({status}) must stay at ERROR_RESPONSE_MAX_BYTES"
+            );
+        }
     }
 
     /// The reference PDS's tree has nodes with a left subtree and no entries. Production
@@ -3317,6 +3684,235 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn read_relay_forwards_large_get_record_and_list_records_and_rejects_oversize_with_log() {
+        use std::io::Write;
+        use tracing::instrument::WithSubscriber as _;
+
+        #[derive(Clone, Default)]
+        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let target = "did:web:space-read-aligned-budgets.example";
+        let get_record_payload = {
+            let prefix = br#"{"uri":"at:space/did:web:space-read-aligned-budgets.example/blue.catbird.partridge.mailbox/self/did:plc:writer/blue.catbird.partridge.entry/3l2aaaaaaaaaa","cid":"bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku","value":{"$type":"blue.catbird.partridge.entry","ciphertext":""#;
+            let suffix = br#""}}"#;
+            let target_len = 1_153_434; // ~1.1 MiB wrapped getRecord response
+            let mut body = Vec::with_capacity(target_len);
+            body.extend_from_slice(prefix);
+            body.resize(target_len - suffix.len(), b'a');
+            body.extend_from_slice(suffix);
+            bytes::Bytes::from(body)
+        };
+        let list_records_4mib_payload = {
+            let prefix = br#"{"records":[{"uri":"at:space/did:web:space-read-aligned-budgets.example/blue.catbird.partridge.mailbox/self/did:plc:writer/blue.catbird.partridge.entry/3l2aaaaaaaaaa","cid":"bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku","value":{"$type":"blue.catbird.partridge.entry","ciphertext":""#;
+            let suffix = br#""}}],"cursor":"3l2aaaaaaaaaa"}"#;
+            let target_len = 4 * 1024 * 1024; // 4 MiB listRecords page
+            let mut body = Vec::with_capacity(target_len);
+            body.extend_from_slice(prefix);
+            body.resize(target_len - suffix.len(), b'b');
+            body.extend_from_slice(suffix);
+            bytes::Bytes::from(body)
+        };
+        let oversize_list_len = 5 * 1024 * 1024 + 102_400; // ~5.1 MiB > 5 MiB ceiling
+
+        let get_record_body = get_record_payload.clone();
+        let list_records_body = list_records_4mib_payload.clone();
+        let router = Router::new()
+            .route(
+                "/xrpc/com.atproto.space.getRecord",
+                get({
+                    let body = get_record_body.clone();
+                    move || {
+                        let body = body.clone();
+                        async move {
+                            http::Response::builder()
+                                .status(200)
+                                .header(http::header::CONTENT_TYPE, "application/json")
+                                .header("atproto-space-commit", "bafycommit123")
+                                .header("atproto-space-record", "bafyrecord456")
+                                .header(
+                                    "signature-input",
+                                    "sig1=(\"@status\" \"atproto-space-record\")",
+                                )
+                                .header("signature", "sig1=:BB==:")
+                                .header("vary", "Accept-Signature")
+                                .body(axum::body::Body::from(body))
+                                .unwrap()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/xrpc/com.atproto.space.listRecords",
+                get({
+                    let body = list_records_body.clone();
+                    move |OriginalUri(uri): OriginalUri| {
+                        let body = body.clone();
+                        async move {
+                            match uri.query() {
+                                Some("mode=oversize-declared") => http::Response::builder()
+                                    .status(200)
+                                    .header(http::header::CONTENT_TYPE, "application/json")
+                                    .header(
+                                        http::header::CONTENT_LENGTH,
+                                        oversize_list_len.to_string(),
+                                    )
+                                    .body(axum::body::Body::from(vec![b'x'; oversize_list_len]))
+                                    .unwrap(),
+                                Some("mode=oversize-streamed") => {
+                                    let chunk = bytes::Bytes::from(vec![b'y'; 256 * 1024]);
+                                    let chunk_count = (oversize_list_len / chunk.len()) + 1;
+                                    let stream = futures::stream::iter(
+                                        (0..chunk_count)
+                                            .map(move |_| Ok::<_, std::io::Error>(chunk.clone())),
+                                    );
+                                    http::Response::builder()
+                                        .status(200)
+                                        .header(http::header::CONTENT_TYPE, "application/json")
+                                        .body(axum::body::Body::from_stream(stream))
+                                        .unwrap()
+                                }
+                                _ => http::Response::builder()
+                                    .status(200)
+                                    .header(http::header::CONTENT_TYPE, "application/json")
+                                    .header("atproto-space-commit", "bafylistcommit")
+                                    .header(
+                                        "signature-input",
+                                        "sig1=(\"@status\" \"atproto-space-commit\")",
+                                    )
+                                    .header("signature", "sig1=:CC==:")
+                                    .header("vary", "Accept-Signature")
+                                    .body(axum::body::Body::from(body))
+                                    .unwrap(),
+                            }
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        register_test_space_relay_target(
+            target,
+            &format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let record_resp = relay_space_read_with_headers(
+            target,
+            "com.atproto.space.getRecord",
+            None,
+            "credential",
+            "space",
+            Some("sig1=(\"@status\")"),
+            "sig1=(\"@method\")",
+            "sig1=:AA==:",
+        )
+        .await
+        .expect("1.1 MiB wrapped getRecord response must succeed");
+        assert_eq!(record_resp.status, 200);
+        assert_eq!(record_resp.body, get_record_payload);
+        assert_eq!(record_resp.space_commit.as_deref(), Some("bafycommit123"));
+        assert_eq!(record_resp.space_record.as_deref(), Some("bafyrecord456"));
+        assert_eq!(
+            record_resp.signature_input.as_deref(),
+            Some("sig1=(\"@status\" \"atproto-space-record\")")
+        );
+        assert_eq!(record_resp.signature.as_deref(), Some("sig1=:BB==:"));
+        assert_eq!(record_resp.vary.as_deref(), Some("Accept-Signature"));
+
+        let list_resp = relay_space_read_with_headers(
+            target,
+            "com.atproto.space.listRecords",
+            None,
+            "credential",
+            "space",
+            Some("sig1=(\"@status\")"),
+            "sig1=(\"@method\")",
+            "sig1=:AA==:",
+        )
+        .await
+        .expect("4 MiB listRecords page must succeed");
+        assert_eq!(list_resp.status, 200);
+        assert_eq!(list_resp.body, list_records_4mib_payload);
+        assert_eq!(list_resp.space_commit.as_deref(), Some("bafylistcommit"));
+        assert_eq!(list_resp.signature.as_deref(), Some("sig1=:CC==:"));
+
+        let captured = CaptureWriter::default();
+        let make_writer = {
+            let captured = captured.clone();
+            move || captured.clone()
+        };
+        let subscriber = Arc::new(
+            tracing_subscriber::fmt::Subscriber::builder()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(make_writer)
+                .finish(),
+        );
+
+        let declared_err = relay_space_read_stateless(
+            target,
+            "com.atproto.space.listRecords",
+            Some("mode=oversize-declared"),
+            "credential",
+            "space",
+            "sig1=(\"@method\")",
+            "sig1=:AA==:",
+        )
+        .with_subscriber(Arc::clone(&subscriber))
+        .await
+        .err()
+        .expect("5.1 MiB declared listRecords response must be rejected");
+        assert!(matches!(declared_err, SpaceRelayError::UpstreamError(_)));
+
+        let streamed_err = relay_space_read_stateless(
+            target,
+            "com.atproto.space.listRecords",
+            Some("mode=oversize-streamed"),
+            "credential",
+            "space",
+            "sig1=(\"@method\")",
+            "sig1=:AA==:",
+        )
+        .with_subscriber(subscriber)
+        .await
+        .err()
+        .expect("5.1 MiB streamed listRecords response must be rejected");
+        assert!(matches!(streamed_err, SpaceRelayError::UpstreamError(_)));
+
+        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("com.atproto.space.listRecords"),
+            "warning log must include NSID; got: {logs}"
+        );
+        assert!(
+            logs.contains(&SPACE_LIST_RESPONSE_MAX_BYTES.to_string()),
+            "warning log must include active budget ceiling {}; got: {logs}",
+            SPACE_LIST_RESPONSE_MAX_BYTES
+        );
+        assert!(
+            logs.contains("declared_bytes="),
+            "warning log must record DeclaredTooLarge; got: {logs}"
+        );
+        assert!(
+            logs.contains("observed_at_least_bytes="),
+            "warning log must record StreamedTooLarge; got: {logs}"
+        );
+
+        server.abort();
+    }
+
     fn credential_fixture(authority: &str) -> (SigningKeyPair, SpaceTokenClaims, Value) {
         let secret = p256::SecretKey::from_slice(&[0x21; 32]).unwrap();
         let pop = p256::SecretKey::from_slice(&[0x31; 32]).unwrap();
@@ -3675,36 +4271,40 @@ mod tests {
         .await;
     }
 
-    #[test]
-    fn space_endpoint_cache_stays_bounded_and_invalidates() {
+    #[tokio::test]
+    async fn space_endpoint_cache_stays_bounded_and_invalidates() {
         let sample_addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
         let target_did = "did:web:invalidate-target.cache-bound.invalid";
-        SPACE_ENDPOINT_CACHE.insert(
-            target_did.to_string(),
-            ResolvedRelayEndpoint {
-                base_url: "https://invalidate-target.cache-bound.invalid".to_string(),
-                host: "invalidate-target.cache-bound.invalid".to_string(),
-                pinned_addrs: vec![sample_addr],
-                is_test_override: false,
-            },
-        );
-        assert!(SPACE_ENDPOINT_CACHE.get(target_did).is_some());
-        invalidate_cached_space_endpoint(target_did);
-        assert!(SPACE_ENDPOINT_CACHE.get(target_did).is_none());
-
-        for idx in 0..(SPACE_ENDPOINT_CACHE_MAX + 512) {
-            let host = format!("ep-{idx}.cache-bound.invalid");
-            SPACE_ENDPOINT_CACHE.insert(
-                format!("did:web:{host}"),
+        SPACE_ENDPOINT_CACHE
+            .insert(
+                target_did.to_string(),
                 ResolvedRelayEndpoint {
-                    base_url: format!("https://{host}"),
-                    host,
+                    base_url: "https://invalidate-target.cache-bound.invalid".to_string(),
+                    host: "invalidate-target.cache-bound.invalid".to_string(),
                     pinned_addrs: vec![sample_addr],
                     is_test_override: false,
                 },
-            );
+            )
+            .await;
+        assert!(SPACE_ENDPOINT_CACHE.get(target_did).await.is_some());
+        invalidate_cached_space_endpoint(target_did).await;
+        assert!(SPACE_ENDPOINT_CACHE.get(target_did).await.is_none());
+
+        for idx in 0..(SPACE_ENDPOINT_CACHE_MAX + 512) {
+            let host = format!("ep-{idx}.cache-bound.invalid");
+            SPACE_ENDPOINT_CACHE
+                .insert(
+                    format!("did:web:{host}"),
+                    ResolvedRelayEndpoint {
+                        base_url: format!("https://{host}"),
+                        host,
+                        pinned_addrs: vec![sample_addr],
+                        is_test_override: false,
+                    },
+                )
+                .await;
         }
-        SPACE_ENDPOINT_CACHE.run_pending_tasks();
+        SPACE_ENDPOINT_CACHE.run_pending_tasks().await;
         assert!(
             SPACE_ENDPOINT_CACHE.entry_count() <= SPACE_ENDPOINT_CACHE_MAX as u64,
             "SPACE_ENDPOINT_CACHE entry_count {} exceeded cap {}",
@@ -3713,8 +4313,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn space_credential_key_cache_stays_bounded() {
+    #[tokio::test]
+    async fn space_credential_key_cache_stays_bounded() {
         let (_, _, document) = credential_fixture("did:web:key-fixture.cache-bound.invalid");
         let parsed_doc = petrel_spaces::SpaceDidDocument::from_json_bytes(
             &serde_json::to_vec(&document).unwrap(),
@@ -3723,17 +4323,507 @@ mod tests {
         let key = petrel_spaces::extract_signing_key(&parsed_doc, "#atproto").unwrap();
 
         for idx in 0..(SPACE_ENDPOINT_CACHE_MAX + 512) {
-            SPACE_CREDENTIAL_KEY_CACHE.insert(
-                format!("did:web:key-{idx}.cache-bound.invalid"),
-                key.clone(),
-            );
+            SPACE_CREDENTIAL_KEY_CACHE
+                .insert(
+                    format!("did:web:key-{idx}.cache-bound.invalid"),
+                    key.clone(),
+                )
+                .await;
         }
-        SPACE_CREDENTIAL_KEY_CACHE.run_pending_tasks();
+        SPACE_CREDENTIAL_KEY_CACHE.run_pending_tasks().await;
         assert!(
             SPACE_CREDENTIAL_KEY_CACHE.entry_count() <= SPACE_ENDPOINT_CACHE_MAX as u64,
             "SPACE_CREDENTIAL_KEY_CACHE entry_count {} exceeded cap {}",
             SPACE_CREDENTIAL_KEY_CACHE.entry_count(),
             SPACE_ENDPOINT_CACHE_MAX
+        );
+    }
+
+    #[test]
+    fn space_read_timeout_budgets_scale_by_nsid() {
+        assert_eq!(
+            space_read_timeout_budget("com.atproto.space.getRepo"),
+            SpaceReadTimeoutBudget {
+                total: Duration::from_secs(180),
+                idle_chunk: Duration::from_secs(15),
+            }
+        );
+        assert_eq!(
+            space_read_timeout_budget("com.atproto.space.getBlob"),
+            SpaceReadTimeoutBudget {
+                total: Duration::from_secs(60),
+                idle_chunk: Duration::from_secs(15),
+            }
+        );
+        for nsid in [
+            "com.atproto.space.listWriters",
+            "com.atproto.space.getSpace",
+            "com.atproto.space.listRecords",
+            "com.atproto.space.getRecord",
+            "com.atproto.space.listRepoOps",
+            "com.atproto.space.getLatestCommit",
+        ] {
+            assert_eq!(
+                space_read_timeout_budget(nsid),
+                SpaceReadTimeoutBudget {
+                    total: Duration::from_secs(15),
+                    idle_chunk: Duration::from_secs(15),
+                },
+                "unexpected timeout budget for {nsid}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_get_repo_forwards_first_chunk_before_upstream_finishes() {
+        use futures::StreamExt;
+
+        let target = "did:web:stream-passthrough.example";
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gate_for_server = Arc::clone(&gate);
+
+        let router = Router::new().route(
+            "/xrpc/com.atproto.space.getRepo",
+            get(move || {
+                let gate = Arc::clone(&gate_for_server);
+                async move {
+                    let stream = futures::stream::unfold((0u8, gate), |(step, gate)| async move {
+                        match step {
+                            0 => Some((
+                                Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"chunk-one:")),
+                                (1, gate),
+                            )),
+                            1 => {
+                                gate.notified().await;
+                                Some((
+                                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+                                        b"chunk-two",
+                                    )),
+                                    (2, gate),
+                                ))
+                            }
+                            _ => None,
+                        }
+                    });
+                    http::Response::builder()
+                        .status(200)
+                        .header(http::header::CONTENT_TYPE, "application/vnd.ipld.car")
+                        .header("atproto-space-commit", "bafystreamcommit")
+                        .header("vary", "Accept-Signature")
+                        .body(axum::body::Body::from_stream(stream))
+                        .unwrap()
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        register_test_space_relay_target(
+            target,
+            &format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let relayed = relay_space_read_stream(
+            target,
+            "com.atproto.space.getRepo",
+            None,
+            "credential",
+            "space",
+            None,
+            "sig1=(\"@method\")",
+            "sig1=:AA==:",
+        )
+        .await
+        .expect("stream headers must return immediately");
+        assert_eq!(relayed.status, 200);
+        assert_eq!(relayed.content_type, "application/vnd.ipld.car");
+        assert_eq!(relayed.space_commit.as_deref(), Some("bafystreamcommit"));
+        assert_eq!(relayed.vary.as_deref(), Some("Accept-Signature"));
+
+        let mut data_stream = relayed.body.into_data_stream();
+
+        // First chunk must arrive while upstream is still blocked on `gate`.
+        let first_chunk = tokio::time::timeout(Duration::from_secs(2), data_stream.next())
+            .await
+            .expect("first chunk must arrive before upstream completes")
+            .expect("expected first chunk")
+            .expect("first chunk must succeed");
+        assert_eq!(first_chunk.as_ref(), b"chunk-one:");
+
+        // Release the second chunk and verify completion.
+        gate.notify_one();
+        let mut rest = Vec::new();
+        while let Some(chunk) = data_stream.next().await {
+            rest.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(rest.as_slice(), b"chunk-two");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn streaming_get_repo_allows_steady_progress_past_idle_timeout_and_aborts_on_stall() {
+        let target = "did:web:stream-deadlines.example";
+        let router = Router::new().route(
+            "/xrpc/com.atproto.space.getRepo",
+            get(|OriginalUri(uri): OriginalUri| async move {
+                match uri.query() {
+                    Some("mode=steady") => {
+                        let stream = futures::stream::unfold(0u8, |idx| async move {
+                            if idx >= 5 {
+                                return None;
+                            }
+                            tokio::time::sleep(Duration::from_millis(45)).await;
+                            Some((
+                                Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'a' + idx; 16])),
+                                idx + 1,
+                            ))
+                        });
+                        http::Response::builder()
+                            .status(200)
+                            .header(http::header::CONTENT_TYPE, "application/vnd.ipld.car")
+                            .body(axum::body::Body::from_stream(stream))
+                            .unwrap()
+                    }
+                    _ => {
+                        let stream = futures::stream::unfold(0u8, |idx| async move {
+                            match idx {
+                                0 => Some((
+                                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"first")),
+                                    1,
+                                )),
+                                1 => {
+                                    tokio::time::sleep(Duration::from_millis(400)).await;
+                                    Some((
+                                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"late")),
+                                        2,
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        });
+                        http::Response::builder()
+                            .status(200)
+                            .header(http::header::CONTENT_TYPE, "application/vnd.ipld.car")
+                            .body(axum::body::Body::from_stream(stream))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        register_test_space_relay_target(
+            target,
+            &format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        // Steady: 5 * 45ms = ~225ms total > 120ms idle_chunk, but < 2s total deadline -> succeeds.
+        let budget = SpaceReadTimeoutBudget {
+            total: Duration::from_secs(2),
+            idle_chunk: Duration::from_millis(120),
+        };
+        let steady = relay_space_read_stream_with_budget(
+            target,
+            "com.atproto.space.getRepo",
+            Some("mode=steady"),
+            "credential",
+            "space",
+            None,
+            "sig1=(\"@method\")",
+            "sig1=:AA==:",
+            budget,
+        )
+        .await
+        .expect("steady stream headers must succeed");
+        let steady_bytes = axum::body::to_bytes(steady.body, 1024).await.unwrap();
+        assert_eq!(steady_bytes.len(), 5 * 16);
+
+        // Stalled: upstream pauses 400ms > 120ms idle_chunk -> aborts mid-stream.
+        let stalled = relay_space_read_stream_with_budget(
+            target,
+            "com.atproto.space.getRepo",
+            Some("mode=stall"),
+            "credential",
+            "space",
+            None,
+            "sig1=(\"@method\")",
+            "sig1=:AA==:",
+            budget,
+        )
+        .await
+        .expect("stalled stream headers arrive before stall");
+        let err = axum::body::to_bytes(stalled.body, 1024)
+            .await
+            .expect_err("stalled upstream must abort at idle-chunk timeout");
+        assert!(
+            err.to_string().contains("idle chunk timeout"),
+            "expected idle chunk timeout error, got: {err}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn streaming_relay_rejects_oversize_and_retryable_status_without_reading_body() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tracing::instrument::WithSubscriber as _;
+
+        #[derive(Clone, Default)]
+        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let target = "did:web:stream-guards.example";
+        let retryable_body_polled = Arc::new(AtomicBool::new(false));
+        let retryable_polled_for_server = Arc::clone(&retryable_body_polled);
+        let oversize_len = SPACE_LIST_RESPONSE_MAX_BYTES + 1024;
+
+        let router = Router::new().route(
+            "/xrpc/com.atproto.space.listRecords",
+            get(move |OriginalUri(uri): OriginalUri| {
+                let polled = Arc::clone(&retryable_polled_for_server);
+                async move {
+                    match uri.query() {
+                        Some("mode=503") | Some("mode=429") => {
+                            let status = if uri.query() == Some("mode=429") {
+                                429
+                            } else {
+                                503
+                            };
+                            let stream = futures::stream::unfold(
+                                (false, polled),
+                                |(done, polled)| async move {
+                                    if done {
+                                        return None;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(80)).await;
+                                    polled.store(true, Ordering::SeqCst);
+                                    Some((
+                                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+                                            b"should-not-read",
+                                        )),
+                                        (true, polled),
+                                    ))
+                                },
+                            );
+                            http::Response::builder()
+                                .status(status)
+                                .body(axum::body::Body::from_stream(stream))
+                                .unwrap()
+                        }
+                        Some("mode=declared-oversize") => http::Response::builder()
+                            .status(200)
+                            .header(http::header::CONTENT_LENGTH, oversize_len.to_string())
+                            .body(axum::body::Body::from(vec![b'x'; oversize_len]))
+                            .unwrap(),
+                        _ => {
+                            let chunk = bytes::Bytes::from(vec![b'y'; 256 * 1024]);
+                            let count = (oversize_len / chunk.len()) + 1;
+                            let stream = futures::stream::iter(
+                                (0..count).map(move |_| Ok::<_, std::io::Error>(chunk.clone())),
+                            );
+                            http::Response::builder()
+                                .status(200)
+                                .body(axum::body::Body::from_stream(stream))
+                                .unwrap()
+                        }
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        register_test_space_relay_target(
+            target,
+            &format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        for mode in ["mode=503", "mode=429"] {
+            let err = relay_space_read_stream(
+                target,
+                "com.atproto.space.listRecords",
+                Some(mode),
+                "credential",
+                "space",
+                None,
+                "sig1=(\"@method\")",
+                "sig1=:AA==:",
+            )
+            .await
+            .err()
+            .expect("retryable status must fail immediately");
+            assert!(matches!(err, SpaceRelayError::UpstreamUnavailable(_)));
+        }
+        assert!(
+            !retryable_body_polled.load(Ordering::SeqCst),
+            "5xx/429 must not read the upstream body"
+        );
+
+        let captured = CaptureWriter::default();
+        let make_writer = {
+            let captured = captured.clone();
+            move || captured.clone()
+        };
+        let subscriber = Arc::new(
+            tracing_subscriber::fmt::Subscriber::builder()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(make_writer)
+                .finish(),
+        );
+
+        let declared_err = relay_space_read_stream(
+            target,
+            "com.atproto.space.listRecords",
+            Some("mode=declared-oversize"),
+            "credential",
+            "space",
+            None,
+            "sig1=(\"@method\")",
+            "sig1=:AA==:",
+        )
+        .with_subscriber(Arc::clone(&subscriber))
+        .await
+        .err()
+        .expect("declared oversize must fail before streaming");
+        assert!(matches!(declared_err, SpaceRelayError::UpstreamError(_)));
+
+        let streamed = relay_space_read_stream(
+            target,
+            "com.atproto.space.listRecords",
+            Some("mode=chunked-oversize"),
+            "credential",
+            "space",
+            None,
+            "sig1=(\"@method\")",
+            "sig1=:AA==:",
+        )
+        .await
+        .expect("chunked headers succeed before oversize chunk");
+        let stream_err = axum::body::to_bytes(streamed.body, SPACE_LIST_RESPONSE_MAX_BYTES * 2)
+            .with_subscriber(subscriber)
+            .await
+            .expect_err("oversize chunked stream must abort mid-stream");
+        assert!(stream_err.to_string().contains("exceeding limit"));
+
+        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("declared_bytes="),
+            "expected DeclaredTooLarge warning; got: {logs}"
+        );
+        assert!(
+            logs.contains("observed_at_least_bytes="),
+            "expected StreamedTooLarge warning; got: {logs}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_space_endpoint_and_credential_key_cache_misses_coalesce_to_single_fetch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sample_addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let target_did = "did:web:singleflight-endpoint.coalesce.invalid";
+        SPACE_ENDPOINT_CACHE.invalidate(target_did).await;
+
+        let endpoint_fetches = Arc::new(AtomicUsize::new(0));
+        let mut endpoint_tasks = Vec::new();
+        for _ in 0..10 {
+            let fetches = Arc::clone(&endpoint_fetches);
+            endpoint_tasks.push(tokio::spawn(async move {
+                resolve_ssrf_safe_space_endpoint_with(target_did, move |did| async move {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Ok(ResolvedRelayEndpoint {
+                        base_url: format!("https://{did}"),
+                        host: "singleflight-endpoint.coalesce.invalid".to_string(),
+                        pinned_addrs: vec![sample_addr],
+                        is_test_override: false,
+                    })
+                })
+                .await
+            }));
+        }
+        for task in endpoint_tasks {
+            let resolved = task.await.unwrap().expect("coalesced endpoint resolution");
+            assert_eq!(resolved.host, "singleflight-endpoint.coalesce.invalid");
+        }
+        assert_eq!(
+            endpoint_fetches.load(Ordering::SeqCst),
+            1,
+            "10 concurrent endpoint cache misses must issue exactly 1 outbound lookup"
+        );
+
+        let authority_did = "did:web:singleflight-key.coalesce.invalid";
+        SPACE_CREDENTIAL_KEY_CACHE.invalidate(authority_did).await;
+        let (_, _, document) = credential_fixture(authority_did);
+        let parsed_doc = petrel_spaces::SpaceDidDocument::from_json_bytes(
+            &serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        let expected_key = petrel_spaces::extract_signing_key(&parsed_doc, "#atproto").unwrap();
+        let target = ResolvedRelayEndpoint {
+            base_url: "https://singleflight-key.coalesce.invalid".to_string(),
+            host: "singleflight-key.coalesce.invalid".to_string(),
+            pinned_addrs: vec![sample_addr],
+            is_test_override: false,
+        };
+
+        let key_fetches = Arc::new(AtomicUsize::new(0));
+        let mut key_tasks = Vec::new();
+        for _ in 0..10 {
+            let fetches = Arc::clone(&key_fetches);
+            let key = expected_key.clone();
+            let tgt = target.clone();
+            key_tasks.push(tokio::spawn(async move {
+                resolve_space_credential_key_with(
+                    authority_did,
+                    &tgt,
+                    false,
+                    move |_, _| async move {
+                        fetches.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        Ok(key)
+                    },
+                )
+                .await
+            }));
+        }
+        for task in key_tasks {
+            task.await.unwrap().expect("coalesced key resolution");
+        }
+        assert_eq!(
+            key_fetches.load(Ordering::SeqCst),
+            1,
+            "10 concurrent credential key cache misses must issue exactly 1 DID document fetch"
+        );
+
+        // force_refresh must invalidate the cached key and trigger a fresh fetch.
+        resolve_space_credential_key_with(authority_did, &target, true, {
+            let fetches = Arc::clone(&key_fetches);
+            let key = expected_key.clone();
+            move |_, _| async move {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                Ok(key)
+            }
+        })
+        .await
+        .expect("force_refresh must succeed");
+        assert_eq!(
+            key_fetches.load(Ordering::SeqCst),
+            2,
+            "force_refresh must invalidate cache and fetch again"
         );
     }
 

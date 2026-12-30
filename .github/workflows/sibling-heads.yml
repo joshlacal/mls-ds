@@ -3,8 +3,11 @@ name: Sibling heads
 # mls-deploy.yml builds this repository against the sibling commits pinned in
 # .github/sibling-pins.json, so it cannot see a sibling's `main` moving away
 # from this code. This workflow builds and tests the same tree against each
-# sibling's current `main` on pull requests (scheduled daily drift validation
-# lives in sibling-repin.yml).
+# sibling's current `main` on manual dispatch, automatically on pull requests
+# that change `.github/sibling-pins.json`, `Cargo.toml`, or `Cargo.lock`, or
+# when a pull request receives or already carries the `run-sibling-heads`
+# label (including subsequent synchronized commits; scheduled daily drift
+# validation lives in sibling-repin.yml).
 #
 # It is not a merge gate. A failure here means the tree no longer fits what the
 # siblings look like today, and the next repin will hit it.
@@ -14,6 +17,11 @@ on:
     branches:
       - main
       - staging
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - labeled
   workflow_dispatch:
 
 permissions:
@@ -35,8 +43,56 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
+  detect:
+    name: Check sibling pin or Cargo changes
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.action != 'labeled' &&
+      !contains(github.event.pull_request.labels.*.name, 'run-sibling-heads')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_run: ${{ steps.diff.outputs.should_run }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check for sibling pin, dependency manifest, or lockfile changes
+        id: diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+            changed=$(git -c core.quotepath=false diff --name-only HEAD^1 HEAD)
+          else
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            changed=$(git -c core.quotepath=false diff --name-only "$BASE_SHA" HEAD)
+          fi
+          should_run=false
+          while IFS= read -r path; do
+            case "$path" in
+              .github/sibling-pins.json|Cargo.toml|*/Cargo.toml|Cargo.lock|*/Cargo.lock)
+                should_run=true
+                break
+                ;;
+            esac
+          done <<< "$changed"
+          echo "should_run=${should_run}" >> "$GITHUB_OUTPUT"
+
   heads:
     name: Build and test against sibling main heads
+    needs: detect
+    if: >-
+      !failure() && !cancelled() && (
+        github.event_name != 'pull_request' ||
+        (github.event.action == 'labeled' && github.event.label.name == 'run-sibling-heads') ||
+        (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-sibling-heads')) ||
+        needs.detect.outputs.should_run == 'true'
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
@@ -56,31 +112,52 @@ jobs:
           - 5432:5432
 
     steps:
+      - name: Prepare fresh job-owned workspace
+        id: job_workspace
+        run: |
+          ws="${GITHUB_WORKSPACE%/}"
+          mkdir -p "${ws}/.ci-jobs"
+          job_dir=$(mktemp -d "${ws}/.ci-jobs/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}-XXXXXX")
+          rel_dir="${job_dir#"${ws}/"}"
+          {
+            echo "parent_dir=${job_dir}"
+            echo "parent_rel=${rel_dir}"
+            echo "repo_dir=${job_dir}/mls-ds"
+            echo "repo_rel=${rel_dir}/mls-ds"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: ${{ steps.job_workspace.outputs.repo_rel }}
           persist-credentials: false
 
       - name: Reclaim runner disk for Rust test artifacts
+        if: runner.environment == 'github-hosted'
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           df -h /
 
       - name: Clone sibling main heads and report drift from the pins
-        run: ./scripts/clone-sibling-heads.sh
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}
+        env:
+          JOB_PARENT_DIR: ${{ steps.job_workspace.outputs.parent_dir }}
+        run: ./scripts/clone-sibling-heads.sh --dest "$JOB_PARENT_DIR"
 
       - name: Setup Rust
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}
         run: |
           set -euo pipefail
           rustup install
           rustup show active-toolchain
 
       - name: Cache Rust dependencies
+        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
-            server
-            e2e-tests
+            ${{ steps.job_workspace.outputs.repo_rel }}/server
+            ${{ steps.job_workspace.outputs.repo_rel }}/e2e-tests
           shared-key: sibling-heads
           save-if: false
 
@@ -88,6 +165,7 @@ jobs:
         # Both lock files are resolved against the pinned siblings. When a
         # sibling's dependencies have moved since, --locked cannot hold here;
         # say so and resolve afresh instead of failing before anything builds.
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}
         run: |
           for crate in server e2e-tests; do
             name=$(echo "$crate" | tr 'a-z-' 'A-Z_')_LOCKED
@@ -100,18 +178,20 @@ jobs:
           done
 
       - name: Type-check every server target
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         run: cargo check $SERVER_LOCKED --all-targets --features test-support,sim
 
       - name: Type-check every end-to-end target
-        working-directory: ./e2e-tests
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/e2e-tests
         run: cargo check $E2E_TESTS_LOCKED --all-targets
 
       - name: Install sqlx-cli
-        run: cargo install sqlx-cli --no-default-features --features postgres --locked
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: sqlx-cli@0.8.6
 
       - name: Run migrations
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
           PGOPTIONS: "-c chat.operation_claim_activation_approved=handlers-and-legacy-apis-sealed"
@@ -119,14 +199,14 @@ jobs:
 
       # The same test commands as the `test` job in mls-deploy.yml.
       - name: Run tests
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
           TEST_DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
         run: cargo test $SERVER_LOCKED --bins --features namespace-bluecatbird,server-bin
 
       - name: Run integration tests
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
           TEST_DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
@@ -151,32 +231,53 @@ jobs:
       - name: Build federation-test Docker image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          context: .
-          file: ./server/Dockerfile
+          context: ${{ steps.job_workspace.outputs.repo_rel }}
+          file: ${{ steps.job_workspace.outputs.repo_rel }}/server/Dockerfile
           target: federation-test
           build-args: |
             CARGO_LOCKED=${{ env.SERVER_LOCKED }}
           build-contexts: |
-            petrel=../Petrel/rust
-            petrel-catbird=../PetrelCatbird/rust/petrel-catbird
-            labyrinth=../labyrinth
+            petrel=${{ steps.job_workspace.outputs.parent_rel }}/Petrel/rust
+            petrel-catbird=${{ steps.job_workspace.outputs.parent_rel }}/PetrelCatbird/rust/petrel-catbird
+            labyrinth=${{ steps.job_workspace.outputs.parent_rel }}/labyrinth
           tags: mls-ds-federation-test:ci
           push: false
           load: true
           cache-from: type=registry,ref=ghcr.io/${{ github.repository }}/mls-server:buildcache
 
       - name: Run two-node federation lifecycle
-        working-directory: ./e2e-tests
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/e2e-tests
         env:
           FEDERATION_TEST_IMAGE: mls-ds-federation-test:ci
         run: cargo test $E2E_TESTS_LOCKED --test federation_two_node -- --ignored --test-threads=1
 
       - name: Build clean-slate federation fixture for live reset/recovery E2E
-        working-directory: ./server
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         run: cargo build $SERVER_LOCKED --features test-support --bin clean_slate_federation_fixture
 
       - name: Run live leaf recovery and reset E2E suite
-        working-directory: ./e2e-tests
+        working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/e2e-tests
         env:
           CLEAN_SLATE_PG_ADMIN_URL: postgresql://catbird:test_password@127.0.0.1:5432/postgres
         run: cargo test $E2E_TESTS_LOCKED --features labyrinth --test leaf_recovery_reset_live -- --test-threads=1
+
+      - name: Clean up job-owned workspace
+        if: always()
+        env:
+          JOB_PARENT_DIR: ${{ steps.job_workspace.outputs.parent_dir }}
+        run: |
+          if [ -n "${JOB_PARENT_DIR:-}" ] && [ -d "${JOB_PARENT_DIR}" ]; then
+            case "${JOB_PARENT_DIR}" in
+              *"/.."|*"/../"*|"../"*|"..")
+                echo "Refusing to remove unsafe path: ${JOB_PARENT_DIR}" >&2
+                exit 1
+                ;;
+              "${GITHUB_WORKSPACE%/}/.ci-jobs/"?*)
+                rm -rf -- "${JOB_PARENT_DIR}"
+                ;;
+              *)
+                echo "Refusing to remove non-job-owned path: ${JOB_PARENT_DIR}" >&2
+                exit 1
+                ;;
+            esac
+          fi

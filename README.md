@@ -21,6 +21,17 @@ Each AT Protocol account declares a home delivery service in `blue.catbird.chat.
 - [`server/`](server/README.md) (`catbird-server`): Production Rust/Axum MLS delivery service and sequencer (`catbird-server` consumes canonical generated types from `petrel-catbird`).
 - `e2e-tests/` (`mls-e2e-tests`) & `e2e-birdaemon/`: Standalone multi-home federation and end-to-end encrypted chat integration suites.
 
+## Pre-commit Hooks
+
+Install [`lefthook`](https://github.com/evilmartians/lefthook) and enable the repository hooks so formatting (`cargo fmt`) and strict `cargo clippy --all-targets -- -D warnings` checks run automatically on staged Rust changes before pushing:
+
+```bash
+brew install lefthook
+# or: go install github.com/evilmartians/lefthook@latest
+
+make setup-hooks   # or: lefthook install
+```
+
 ## Documentation
 
 - Contributor & coding-agent guide: [AGENTS.md](AGENTS.md) · [server/AGENTS.md](server/AGENTS.md)
