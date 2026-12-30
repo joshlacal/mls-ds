@@ -546,6 +546,7 @@ pub(crate) fn recovery_supersession_terminal_matches(
         && transition_consumes_coordinate(evidence, bound_coordinate)
 }
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 pub(crate) fn recovery_supersession_terminal_matches_kind(
     evidence: &TransitionEvidence,

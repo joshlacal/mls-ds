@@ -261,9 +261,9 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_leaf_recove
         generation,
         state_version,
         epoch,
-        &coordinate.group_id().to_vec(),
-        &coordinate.group_context_hash().to_vec(),
-        &coordinate.confirmation_tag().to_vec(),
+        coordinate.group_id().as_ref(),
+        coordinate.group_context_hash().as_ref(),
+        coordinate.confirmation_tag().as_ref(),
         transition_id,
         applied_at,
     )
@@ -569,7 +569,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_leaf_recove
         Some(ds) => {
             let self_base = crate::identity::service_did_base();
             let canonical_ds = crate::identity::canonical_did(ds);
-            crate::identity::dids_equivalent(&canonical_ds, &self_base)
+            crate::identity::dids_equivalent(canonical_ds, &self_base)
         }
     };
 
@@ -605,7 +605,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_leaf_recove
             .map_err(|_| ExecutorError::InconsistentPlan("invalid tree summary sha256"))?;
 
         let coordinates = catbird_server::blue_catbird::chat::ConversationCoordinates {
-            conversation_id: String::from(conversation_id.hyphenated().to_string()),
+            conversation_id: conversation_id.hyphenated().to_string(),
             generation,
             state_version,
             epoch,

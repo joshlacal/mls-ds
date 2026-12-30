@@ -63,6 +63,7 @@ use crate::chat_protocol::state_machine::{ExecutorError, HydrationAuthority, Sta
 /// retry/logging policy can distinguish "the database said no" from "this exact
 /// row is not sweepable", and none is translated into an XRPC code here.
 #[derive(Debug, thiserror::Error)]
+#[allow(private_interfaces)]
 pub enum ExpirySweepError {
     #[error("clean-chat expiry sweep database error: {0}")]
     Database(#[from] sqlx::Error),
@@ -175,7 +176,10 @@ pub(crate) async fn expire_due_welcome_delivery(
     welcome_id: Uuid,
     observed_at: DateTime<Utc>,
 ) -> Result<WelcomeSweepOutcome, ExpirySweepError> {
-    if observed_at.timestamp_subsec_nanos() % 1_000_000 != 0 {
+    if !observed_at
+        .timestamp_subsec_nanos()
+        .is_multiple_of(1_000_000)
+    {
         return Err(ExpirySweepError::TrustedInstantMismatch);
     }
     // Discovery grants no authority. Lock the exact stored recipient before the
@@ -221,7 +225,7 @@ pub(crate) async fn trusted_sweep_instant(
         sqlx::query_scalar("SELECT date_trunc('milliseconds', transaction_timestamp())")
             .fetch_one(&mut **transaction)
             .await?;
-    if instant.timestamp_subsec_nanos() % 1_000_000 != 0 {
+    if !instant.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
         return Err(ExpirySweepError::TrustedInstantMismatch);
     }
     Ok(instant)
@@ -344,7 +348,7 @@ pub async fn expire_due_published_requests(
                 continue;
             }
         };
-        let row: Option<(
+        type RowTuple347 = (
             Uuid,
             String,
             Uuid,
@@ -354,7 +358,8 @@ pub async fn expire_due_published_requests(
             Vec<u8>,
             Vec<u8>,
             i64,
-        )> = sqlx::query_as(
+        );
+        let row: Option<RowTuple347> = sqlx::query_as(
             r#"
             SELECT p.conversation_id, a.actor_did, a.actor_device_id, a.actor_key_id,
                    a.actor_auth_generation, a.recipient_did, a.prepare_digest,

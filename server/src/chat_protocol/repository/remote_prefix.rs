@@ -11,9 +11,7 @@ use super::prelude::{
     discover_conversation_event_lock_scope, lock_conversation_event_scope, CanonicalDeviceIdentity,
     CanonicalLockScope, ConversationEventLockScope,
 };
-use crate::chat_protocol::state_machine::executor::{
-    apply_conversation_persistence_plan, ExecutionContext,
-};
+use crate::chat_protocol::state_machine::executor::apply_conversation_persistence_plan;
 use crate::chat_protocol::state_machine::{
     checked_artifact_bytes, AppliedTransition, ConversationPersistencePlan, ExecutorError,
     HistoricalExecutionWriteAuthority, HistoricalPlanWitness, HydrationAuthority,
@@ -31,7 +29,6 @@ use crate::federation::bootstrap::{
 use crate::federation::reconciliation::StrictCleanRemoteEvent;
 use crate::federation::{peer_policy, reconciliation};
 use crate::identity::canonical_did;
-use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
@@ -97,6 +94,7 @@ impl HistoricalWriteWitness {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum HistoricalLockedHead {
     Creation(core::LockedConversationHeadGuard),
     Existing(core::LockedConversationStateGuard),
@@ -130,10 +128,11 @@ impl<'borrow, 'conn> HistoricalPrefixAuthority<'borrow, 'conn> {
     ///
     /// Verifies the signer's registration and active keys in `chat.devices` /
     /// `chat.device_keys` under transaction locks.
+    #[allow(clippy::too_many_arguments)]
     async fn verify_and_bind_for_event(
         transaction: &'borrow mut Transaction<'conn, Postgres>,
         admission_digest: &[u8; 32],
-        closing_last_seq: i64,
+        _closing_last_seq: i64,
         selector: &RemotePrefixBootstrapSelector,
         participant_routes: &BTreeMap<String, Option<String>>,
         purpose: RemotePrefixAdmissionPurpose,
@@ -163,7 +162,7 @@ impl<'borrow, 'conn> HistoricalPrefixAuthority<'borrow, 'conn> {
         require_prefix_event_scope(transaction, event_scope, &signer_scope).await?;
 
         // 2. Lock and verify the signer's identity in the database.
-        let row: Option<(
+        type RowTuple163 = (
             String,
             i64,
             String,
@@ -171,7 +170,8 @@ impl<'borrow, 'conn> HistoricalPrefixAuthority<'borrow, 'conn> {
             Option<DateTime<Utc>>,
             Option<DateTime<Utc>>,
             Vec<u8>,
-        )> = sqlx::query_as(
+        );
+        let row: Option<RowTuple163> = sqlx::query_as(
             r#"
             SELECT d.user_did,
                    d.auth_generation,
@@ -469,9 +469,11 @@ fn decode_and_rebind_control_entry(
         .map_err(|_| RemotePrefixBootstrapError::Authority)
 }
 
+type AcceptancePackageMaterial = ([u8; 32], Vec<u8>, [u8; 32]);
+
 fn acceptance_package_material(
     entry: &VerifiedControlEntry,
-) -> Result<([u8; 32], Vec<u8>, [u8; 32]), RemotePrefixBootstrapError> {
+) -> Result<AcceptancePackageMaterial, RemotePrefixBootstrapError> {
     let server_fields = entry.server_fields();
     let recovery = match server_fields.get("recovery") {
         Some(CanonicalValueRef::Object(value)) => value,
@@ -913,12 +915,10 @@ pub(crate) async fn apply_remote_migrated_reset_clean_graph(
         }
     }
 
+    type VerifiedEntryMaterial = (VerifiedControlEntry, [u8; 32], [u8; 32], DateTime<Utc>);
     let load_verified_entry = |entry_bytes: &[u8],
                                signing_public_key: &[u8]|
-     -> Result<
-        (VerifiedControlEntry, [u8; 32], [u8; 32], DateTime<Utc>),
-        RemotePrefixBootstrapError,
-    > {
+     -> Result<VerifiedEntryMaterial, RemotePrefixBootstrapError> {
         let raw: serde_json::Value = serde_json::from_slice(entry_bytes)
             .map_err(|_| RemotePrefixBootstrapError::InvalidEvent)?;
         let mut signed_req_val = unwrap_atproto_bytes(
@@ -1233,21 +1233,21 @@ pub(crate) async fn apply_remote_clean_prefix(
         }
 
         // Return an existing sticky quarantine marker without changing it.
-        let sync_row: Option<(String, Option<String>, Option<i64>, i64, i64, i64, String)> =
-            sqlx::query_as(
-                r#"
+        type RowTuple1233 = (String, Option<String>, Option<i64>, i64, i64, i64, String);
+        let sync_row: Option<RowTuple1233> = sqlx::query_as(
+            r#"
             SELECT status, quarantine_reason, first_mismatch_seq,
                    sequencer_term, last_seq, last_epoch, last_digest
               FROM federation_sync_state
              WHERE convo_id = $1 AND sequencer_ds_did = $2
              FOR SHARE
             "#,
-            )
-            .bind(conversation_id.to_string())
-            .bind(canonical_did(&sequencer_did))
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(|_| RemotePrefixBootstrapError::Database)?;
+        )
+        .bind(conversation_id.to_string())
+        .bind(canonical_did(&sequencer_did))
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| RemotePrefixBootstrapError::Database)?;
 
         if let Some((status, reason, mismatch_seq, ..)) = sync_row.as_ref() {
             if status == "quarantined" {
@@ -1288,7 +1288,7 @@ pub(crate) async fn apply_remote_clean_prefix(
                 .map_err(map_hydration_error)?;
 
         // Correctly routed existing remote conversation: check every source-bound clean row field
-        let local_entries: Vec<(
+        type RowTuple1288 = (
             i64,
             i64,
             Uuid,
@@ -1301,7 +1301,8 @@ pub(crate) async fn apply_remote_clean_prefix(
             DateTime<Utc>,
             Option<Uuid>,
             Option<DateTime<Utc>>,
-        )> = sqlx::query_as(
+        );
+        let local_entries: Vec<RowTuple1288> = sqlx::query_as(
             r#"
             SELECT CAST(seq AS BIGINT),
                    CAST(COALESCE(generation, 0) AS BIGINT),

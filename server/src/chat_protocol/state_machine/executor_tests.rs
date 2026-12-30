@@ -56,7 +56,6 @@ use crate::chat_protocol::transcript::{
 };
 use crate::chat_protocol::validation::ed25519_key_id;
 use crate::chat_protocol::wire::{validate_public_commit, MAX_PUBLIC_MESSAGE_WIRE_BYTES};
-use crate::common;
 use crate::common::executor_seed::*;
 
 /// A FRESH invitee each run. Only the creator (alice) must match the corpus
@@ -94,6 +93,8 @@ async fn build_creation(pool: &PgPool, kind: ConversationKind) -> CreationApply 
 
 /// Pre-clean any leftover ACTIVE direct conversation for the fixed corpus pair
 /// so the `conversations_active_direct_pair_uq` does not collide across runs.
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 async fn preclean_direct_pair(pool: &PgPool, did_a: &str, did_b: &str) {
     let (low, high) = if did_a <= did_b {
         (did_a, did_b)
@@ -113,9 +114,11 @@ async fn preclean_direct_pair(pool: &PgPool, did_a: &str, did_b: &str) {
     }
 }
 
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 fn rand_byte() -> u8 {
     use std::cell::Cell;
-    thread_local!(static SEED: Cell<u64> = Cell::new(0x9E37_79B9_7F4A_7C15));
+    thread_local!(static SEED: Cell<u64> = const { Cell::new(0x9E37_79B9_7F4A_7C15) });
     SEED.with(|s| {
         let mut x = s.get();
         x ^= x << 13;
@@ -3909,6 +3912,7 @@ async fn reset_activation_over_overdue_leave_and_welcome_expires_them_instead_of
     // transition provenance — the activation observed the lapse, it did not cause it
     // (`leave_requests_terminal_shape_check`: expired => digest/transition NULL and
     // terminal_at = expires_at). Before the fix this activation could not run at all.
+    #[allow(clippy::type_complexity)]
     let (leave_status, leave_terminal, leave_tid, leave_digest): (
         String,
         Option<DateTime<Utc>>,
@@ -7697,6 +7701,7 @@ async fn signed_generic_remove_commit_closes_only_removed_leaf_and_interval() {
     .expect("metadata snapshot");
     assert_eq!(metadata_snapshots, 1);
 
+    #[allow(clippy::type_complexity)]
     let removed: (
         bool,
         Option<i64>,
@@ -7721,6 +7726,7 @@ async fn signed_generic_remove_commit_closes_only_removed_leaf_and_interval() {
             Some(applied_at)
         )
     );
+    #[allow(clippy::type_complexity)]
     let interval: (
         Option<i64>,
         Option<i64>,
@@ -8424,6 +8430,7 @@ async fn lapsed_leave_request_is_expired_by_its_requesters_own_re_request() {
 
     // The lapsed request is `expired` at its own deadline, with NO provenance:
     // nobody cancelled it, no transition staled it, the server observed the lapse.
+    #[allow(clippy::type_complexity)]
     let (status, terminal_at, terminal_tid, terminal_digest): (
         String,
         Option<DateTime<Utc>>,
@@ -8600,6 +8607,7 @@ async fn leave_cancellation_terminalizes_pending_request_and_conflicts_on_replay
 
     // The request is cancelled: terminal digest == the cancellation entry's digest,
     // terminal_at set, no terminal transition (non-mutating).
+    #[allow(clippy::type_complexity)]
     let (status, term_digest, term_transition, term_at): (
         String,
         Option<Vec<u8>>,
@@ -10524,7 +10532,7 @@ async fn close_after_leave_emits_proof_only_for_removed_device() {
 #[tokio::test]
 async fn generic_commit_supersedes_prior_open_recovery_request() {
     let (pool, _db) = setup().await;
-    let manifest = corpus_manifest();
+    let _manifest = corpus_manifest();
     let scenario = run_fulfillment_scenario(&pool).await;
     let fixture = &scenario.fixture;
     let conversation_id = scenario.conversation_id;
@@ -12081,6 +12089,7 @@ async fn zero_leaf_leave_over_an_overdue_peer_leave_expires_it_instead_of_wedgin
     // an expiry is not caused by the leavePolicy, only observed by it
     // (`leave_requests_terminal_shape_check`: expired => digest/transition NULL and
     // terminal_at = expires_at).
+    #[allow(clippy::type_complexity)]
     let (status, terminal_at, terminal_tid, terminal_digest): (
         String,
         Option<DateTime<Utc>>,
@@ -13300,6 +13309,7 @@ async fn commit_pre_v4_welcome_terminalization(
     // recovery assertion before the next statement can materialize its work.
     let transcript = vec![0xE2; 24];
     let digest = Sha256::digest(&transcript).to_vec();
+    #[allow(clippy::type_complexity)]
     let (signed_request, signing_transcript, request_digest, signature, rejection_reason): (
         Option<Vec<u8>>,
         Option<Vec<u8>>,
@@ -13449,6 +13459,8 @@ async fn assert_pre_v4_welcome_terminalization(
     assert_eq!(row.6, terminalization.terminal_at);
 }
 
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 async fn welcome_disposition_triggers_are_initially_deferred(pool: &PgPool) -> bool {
     let states: Vec<bool> = sqlx::query_scalar(
         "SELECT tginitdeferred FROM pg_trigger \

@@ -2,8 +2,10 @@
 mod common_impl;
 pub use common_impl::*;
 
+#[allow(clippy::duplicate_mod)]
 #[path = "../tests/common/executor_seed.rs"]
-pub mod executor_seed;
+pub(crate) mod executor_seed;
 
+#[allow(clippy::duplicate_mod)]
 #[path = "../tests/common/frozen_public_state.rs"]
-pub mod frozen_public_state;
+pub(crate) mod frozen_public_state;

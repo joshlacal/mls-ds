@@ -274,7 +274,7 @@ async fn authorize(
     // burning the one-use ticket.
     let ws_guard = match runtime.acquire_ws_slot(&ticket.user_did, ticket.device_id) {
         Ok(guard) => guard,
-        Err(()) => {
+        Err(crate::handlers::chat::runtime::WsSlotExhausted) => {
             let _ = transaction.rollback().await;
             return Err(ChatFailure::rate_limited(
                 ENDPOINT,
@@ -597,67 +597,6 @@ fn admit_inbound_frame(
     true
 }
 
-#[cfg(test)]
-mod frame_tests {
-    use super::*;
-
-    #[test]
-    fn inbound_frame_budget_reopens_at_the_window_boundary() {
-        let start = tokio::time::Instant::now();
-        let mut window = start;
-        let mut frames = 0;
-        for _ in 0..MAX_INBOUND_FRAMES_PER_SECOND {
-            assert!(admit_inbound_frame(&mut window, &mut frames, start));
-        }
-        assert!(!admit_inbound_frame(
-            &mut window,
-            &mut frames,
-            start + Duration::from_millis(999)
-        ));
-        assert!(admit_inbound_frame(
-            &mut window,
-            &mut frames,
-            start + Duration::from_secs(1)
-        ));
-    }
-
-    #[test]
-    fn ticket_errors_map_to_non_empty_rfc6455_close_frames() {
-        for (error, expected_code, expected_reason) in [
-            (
-                TicketRepositoryError::CursorExpired,
-                CLOSE_CODE_CURSOR_EXPIRED,
-                "CursorExpired",
-            ),
-            (
-                TicketRepositoryError::TicketExpired,
-                CLOSE_CODE_CURSOR_EXPIRED,
-                "CursorExpired",
-            ),
-            (
-                TicketRepositoryError::DeviceBindingMismatch,
-                4001,
-                "DeviceRevoked",
-            ),
-            (
-                TicketRepositoryError::Database(sqlx::Error::PoolTimedOut),
-                close_code::ERROR,
-                "StorageError",
-            ),
-            (
-                TicketRepositoryError::InvalidReceipt,
-                close_code::ERROR,
-                "CursorError",
-            ),
-        ] {
-            let (code, reason) = ticket_error_close_code_and_reason(&error);
-            assert_eq!(code, expected_code);
-            assert_eq!(reason, expected_reason);
-            assert!(!reason.is_empty());
-        }
-    }
-}
-
 async fn recv_next_typing(
     receivers: &mut HashMap<String, Receiver<StreamEvent>>,
 ) -> Option<StreamEvent> {
@@ -831,6 +770,67 @@ fn map_ticket_error(error: TicketRepositoryError) -> ChatFailure {
         }
         E::Database(_) => ChatFailure::storage(ENDPOINT),
         E::InvalidReceipt => ChatFailure::invariant(ENDPOINT),
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn inbound_frame_budget_reopens_at_the_window_boundary() {
+        let start = tokio::time::Instant::now();
+        let mut window = start;
+        let mut frames = 0;
+        for _ in 0..MAX_INBOUND_FRAMES_PER_SECOND {
+            assert!(admit_inbound_frame(&mut window, &mut frames, start));
+        }
+        assert!(!admit_inbound_frame(
+            &mut window,
+            &mut frames,
+            start + Duration::from_millis(999)
+        ));
+        assert!(admit_inbound_frame(
+            &mut window,
+            &mut frames,
+            start + Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn ticket_errors_map_to_non_empty_rfc6455_close_frames() {
+        for (error, expected_code, expected_reason) in [
+            (
+                TicketRepositoryError::CursorExpired,
+                CLOSE_CODE_CURSOR_EXPIRED,
+                "CursorExpired",
+            ),
+            (
+                TicketRepositoryError::TicketExpired,
+                CLOSE_CODE_CURSOR_EXPIRED,
+                "CursorExpired",
+            ),
+            (
+                TicketRepositoryError::DeviceBindingMismatch,
+                4001,
+                "DeviceRevoked",
+            ),
+            (
+                TicketRepositoryError::Database(sqlx::Error::PoolTimedOut),
+                close_code::ERROR,
+                "StorageError",
+            ),
+            (
+                TicketRepositoryError::InvalidReceipt,
+                close_code::ERROR,
+                "CursorError",
+            ),
+        ] {
+            let (code, reason) = ticket_error_close_code_and_reason(&error);
+            assert_eq!(code, expected_code);
+            assert_eq!(reason, expected_reason);
+            assert!(!reason.is_empty());
+        }
     }
 }
 

@@ -1,7 +1,22 @@
+#![allow(
+    unused_imports,
+    unused_variables,
+    clippy::cloned_ref_to_slice_refs,
+    clippy::items_after_test_module,
+    clippy::large_enum_variant,
+    clippy::manual_is_multiple_of,
+    clippy::needless_borrows_for_generic_args,
+    clippy::single_element_loop,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::unnecessary_unwrap
+)]
+
 mod common;
 
 pub use catbird_server::{
-    atproto_bytes, atproto_conv, auth, config, crypto, handlers, identity, sim_hooks, util,
+    account_erasure, atproto_bytes, atproto_conv, auth, config, crypto, handlers, identity,
+    sim_hooks, util,
 };
 
 #[path = "common/chat_protocol_federation.rs"]
@@ -13,9 +28,7 @@ pub mod labyrinth;
 #[path = "common/chat_protocol_harness.rs"]
 mod chat_protocol;
 
-mod repository {
-    pub(crate) use crate::chat_protocol::repository::*;
-}
+mod repository {}
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -27,7 +40,6 @@ use base64::{
     Engine,
 };
 use ed25519_dalek::SigningKey as Ed25519SigningKey;
-use p256::ecdsa::{signature::Signer, Signature as P256Signature, SigningKey};
 use serde::{
     de::{MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer,
@@ -35,15 +47,13 @@ use serde::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use chat_protocol::dpop::{
-    verify_enrollment_request_auth, verify_ordinary_request_auth, TrustedNestVerifier,
-    MAX_TRUSTED_NEST_AUDIENCE_BYTES, MAX_TRUSTED_NEST_ISSUER_BYTES, MAX_TRUSTED_NEST_KEY_ID_BYTES,
-};
+use auth::{VerifiedServicePrincipal, MLS_APPVIEW_SERVICE_REF};
+use chat_protocol::dpop::standard_service_auth_evidence;
 use chat_protocol::transcript::{
     build_verified_control_entry, decode_and_verify_control_entry,
     decode_and_verify_enrollment_body, decode_and_verify_signed_mutation,
-    decode_canonical_signed_mutation, decode_control_fingerprint, verify_signed_mutation,
-    CanonicalControlServerFields, ControlEntryKind, SignedMutationKind, VerifiedMutationProjection,
+    decode_canonical_signed_mutation, decode_control_fingerprint, CanonicalControlServerFields,
+    ControlEntryKind, SignedMutationKind, VerifiedMutationProjection,
 };
 use chat_protocol::validation::{
     basic_credential_identity, ed25519_key_id, enrollment_grant_expiry,
@@ -53,15 +63,14 @@ use chat_protocol::validation::{
 };
 
 const DID: &str = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
+const OTHER_DID: &str = "did:plc:z72i7hdynmk6r22z27h6tvur";
 const DEVICE_ID: &str = "3b241101-e2bb-4255-8caf-4136c566a962";
+const OTHER_DEVICE_ID: &str = "11111111-1111-4111-8111-111111111111";
 const CHAT_INSTANCE: &str = "018f3f6a-7b2c-4d91-8a5e-0f123456789a";
 const TOKEN_JTI: &str = "8cb4f5d2-0d31-4b6f-a9c2-7e18f5403d61";
 const AUTH_TXN: &str = "36e5e67b-98d1-4c47-96d5-44c09bc2b921";
 const RETRY_TOKEN_JTI: &str = "44444444-4444-4444-8444-444444444444";
-const RETRY_AUTH_TXN: &str = "55555555-5555-4555-8555-555555555555";
 const KEY_ID: &str = "If4x36FUomFia_hUBG_SJxt77UtqvkWqWId-9H-XIbk";
-const ISSUER: &str = "did:web:api.catbird.blue";
-const AUDIENCE: &str = "did:web:chat.catbird.blue";
 
 fn control_endpoint(kind: ControlEntryKind) -> &'static str {
     match kind {
@@ -87,43 +96,6 @@ fn control_endpoint(kind: ControlEntryKind) -> &'static str {
         ControlEntryKind::InviteLinkRedemption => "blue.catbird.chat.redeemInviteLink",
         ControlEntryKind::JoinRequestApproved => "blue.catbird.chat.resolveJoinRequest",
     }
-}
-
-#[test]
-fn trusted_nest_configuration_has_explicit_ascii_byte_bounds() {
-    let accepts = |issuer: &str, audience: &str, key_id: &str| {
-        TrustedNestVerifier::new(
-            issuer,
-            audience,
-            CanonicalUuidV4::parse(CHAT_INSTANCE).unwrap(),
-            key_id,
-            signing_key(7).verifying_key().to_owned(),
-            TrustedExternalBase::parse("https://chat.example.net", &BTreeSet::new()).unwrap(),
-        )
-        .is_ok()
-    };
-
-    assert!(accepts(
-        &"i".repeat(MAX_TRUSTED_NEST_ISSUER_BYTES),
-        &"a".repeat(MAX_TRUSTED_NEST_AUDIENCE_BYTES),
-        &"k".repeat(MAX_TRUSTED_NEST_KEY_ID_BYTES),
-    ));
-    assert!(!accepts(
-        &"i".repeat(MAX_TRUSTED_NEST_ISSUER_BYTES + 1),
-        AUDIENCE,
-        "nest-key-1",
-    ));
-    assert!(!accepts(
-        ISSUER,
-        &"a".repeat(MAX_TRUSTED_NEST_AUDIENCE_BYTES + 1),
-        "nest-key-1",
-    ));
-    assert!(!accepts(
-        ISSUER,
-        AUDIENCE,
-        &"k".repeat(MAX_TRUSTED_NEST_KEY_ID_BYTES + 1),
-    ));
-    assert!(!accepts(ISSUER, AUDIENCE, "nést-key"));
 }
 
 #[test]
@@ -1213,471 +1185,94 @@ fn sealed_control_builder_rejects_endpoint_conversation_seq_and_server_field_mis
 }
 
 #[test]
-fn ordinary_nest_token_and_dpop_proof_verify_as_one_bound_request() {
-    let nest_signing = signing_key(7);
-    let proof_signing = signing_key(9);
-    let allowlisted = BTreeSet::new();
-    let origin = TrustedExternalBase::parse("https://chat.example.net", &allowlisted).unwrap();
-    let endpoint = ValidatedChatNsid::parse("blue.catbird.chat.getEntries").unwrap();
+fn standard_service_auth_ordinary_request_evidence_validates_principal_and_device() {
     let method = CanonicalHttpMethod::parse("GET").unwrap();
     let now = TrustedRequestInstant::from_canonical_for_test(
         CanonicalTimestamp::parse("2023-11-14T22:14:20.000Z").unwrap(),
     );
-    let proof_jwk = public_jwk(&proof_signing);
-    let proof_jkt = jwk_thumbprint(&proof_jwk);
-    let token = sign_jwt(
-        json!({"alg":"ES256","typ":"JWT","kid":"nest-key-1"}),
-        json!({
-            "iss": ISSUER,
-            "sub": DID,
-            "aud": AUDIENCE,
-            "lxm": endpoint.as_str(),
-            "iat": 1_700_000_000_i64,
-            "exp": 1_700_000_120_i64,
-            "jti": TOKEN_JTI,
-            "cnf": {"jkt": proof_jkt},
-            "device_id": DEVICE_ID,
-            "chat_instance": CHAT_INSTANCE
-        }),
-        &nest_signing,
-    );
-    let htu = origin.htu(&endpoint);
-    let proof = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "GET",
-        &htu,
-        &token,
-        1_700_000_060,
-        &[1; 12],
-    );
-    let trust = TrustedNestVerifier::new(
-        ISSUER,
-        AUDIENCE,
-        CanonicalUuidV4::parse(CHAT_INSTANCE).unwrap(),
-        "nest-key-1",
-        nest_signing.verifying_key().to_owned(),
-        origin,
-    )
-    .unwrap();
-    let verified = verify_ordinary_request_auth(
-        &trust,
-        &format!("DPoP {token}"),
-        &proof,
-        &endpoint,
-        &method,
-        &now,
-    )
-    .unwrap();
+    let principal =
+        VerifiedServicePrincipal::for_federated_s2s(DID, "blue.catbird.chat.getEntries");
+    let expected_token_sha256: [u8; 32] = Sha256::digest(principal.token_bytes()).into();
+    let expected_jti_sha256: [u8; 32] = Sha256::digest(principal.jti().as_bytes()).into();
+    let expected_iat = principal.iat();
+    let expected_exp = principal.exp();
 
+    let verified =
+        standard_service_auth_evidence(principal, DEVICE_ID, method.clone(), now.clone(), None)
+            .unwrap();
+
+    assert!(verified.is_standard_service_auth());
+    assert!(verified.standard_service_evidence().is_some());
     assert_eq!(verified.subject().as_str(), DID);
     assert_eq!(verified.device_id().as_str(), DEVICE_ID);
-    assert_eq!(verified.dpop_jkt().unwrap().as_str(), proof_jkt);
-    assert_eq!(verified.token_replay().unwrap().issuer(), ISSUER);
-    assert_eq!(verified.token_replay().unwrap().jti().as_str(), TOKEN_JTI);
-    assert_eq!(verified.proof_replay().unwrap().jkt().as_str(), proof_jkt);
-    assert_eq!(verified.proof_replay().unwrap().jti_bytes(), &[1; 12]);
-    assert!(verified.auth_transaction_replay().is_none());
-    assert_eq!(
-        verified.token_sha256(),
-        &Sha256::digest(token.as_bytes())[..]
-    );
-    assert_eq!(
-        verified.proof_sha256(),
-        &Sha256::digest(proof.as_bytes())[..]
-    );
+    assert_eq!(verified.audience(), MLS_APPVIEW_SERVICE_REF);
+    assert!(verified.dpop_jkt().is_none());
+    assert!(verified.chat_instance().is_none());
+    assert!(verified.enrollment_body().is_none());
+    assert_eq!(verified.token_sha256(), &expected_token_sha256);
+    assert_eq!(verified.proof_sha256(), &expected_jti_sha256);
     assert_eq!(verified.endpoint().as_str(), "blue.catbird.chat.getEntries");
     assert_eq!(verified.method().as_str(), "GET");
-    assert_eq!(verified.htu(), htu);
-    assert_eq!(verified.chat_instance().unwrap().as_str(), CHAT_INSTANCE);
-    assert_eq!(verified.token_iat().get(), 1_700_000_000);
-    assert_eq!(verified.token_exp().get(), 1_700_000_120);
-    assert_eq!(verified.proof_iat().get(), 1_700_000_060);
+    assert_eq!(verified.token_iat().get(), expected_iat);
+    assert_eq!(verified.token_exp().get(), expected_exp);
+    assert_eq!(verified.proof_iat().get(), expected_iat);
     assert_eq!(verified.trusted_instant().as_str(), now.as_str());
     assert!(verified.requires_atomic_replay_consumption());
-
-    let repeated = verify_ordinary_request_auth(
-        &trust,
-        &format!("DPoP {token}"),
-        &proof,
-        &endpoint,
-        &method,
-        &now,
-    )
-    .unwrap();
-    assert_eq!(
-        repeated.token_replay().unwrap().jti(),
-        verified.token_replay().unwrap().jti()
-    );
-    assert_eq!(
-        repeated.proof_replay().unwrap().jti_bytes(),
-        verified.proof_replay().unwrap().jti_bytes()
-    );
-    assert!(repeated.requires_atomic_replay_consumption());
-
-    assert!(verify_ordinary_request_auth(
-        &trust,
-        &format!("Bearer {token}"),
-        &proof,
-        &endpoint,
-        &method,
-        &now,
-    )
-    .is_err());
-    let (proof_without_signature, _) = proof.rsplit_once('.').unwrap();
-    let oversized_signature_proof = format!("{proof_without_signature}.{}", "A".repeat(87));
-    assert!(verify_ordinary_request_auth(
-        &trust,
-        &format!("DPoP {token}"),
-        &oversized_signature_proof,
-        &endpoint,
-        &method,
-        &now,
-    )
-    .is_err());
-    let wrong_method = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "POST",
-        &htu,
-        &token,
-        1_700_000_060,
-        &[2; 12],
-    );
-    assert!(verify_ordinary_request_auth(
-        &trust,
-        &format!("DPoP {token}"),
-        &wrong_method,
-        &endpoint,
-        &method,
-        &now,
-    )
-    .is_err());
-    assert!(verify_ordinary_request_auth(
-        &trust,
-        &format!("DPoP {token}"),
-        &wrong_method,
-        &endpoint,
-        &CanonicalHttpMethod::parse("POST").unwrap(),
-        &now,
-    )
-    .is_err());
-    let wrong_ath = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "GET",
-        &htu,
-        "different-token",
-        1_700_000_060,
-        &[3; 12],
-    );
-    assert!(verify_ordinary_request_auth(
-        &trust,
-        &format!("DPoP {token}"),
-        &wrong_ath,
-        &endpoint,
-        &method,
-        &now,
-    )
-    .is_err());
-
-    let base_claims = decode_payload(&token);
-    for (field, replacement) in [
-        ("iss", json!("did:web:other.example.net")),
-        ("aud", json!("did:web:other.example.net")),
-        ("lxm", json!("blue.catbird.chat.getDevices")),
-        (
-            "chat_instance",
-            json!("11111111-1111-4111-9111-111111111111"),
-        ),
-        ("device_id", json!("not-a-device")),
-        ("jti", json!("not-a-token-jti")),
-        ("exp", json!(1_700_000_121_i64)),
-    ] {
-        let mut claims = base_claims.clone();
-        claims
-            .as_object_mut()
-            .unwrap()
-            .insert(field.to_owned(), replacement);
-        let changed_token = sign_jwt(
-            json!({"alg":"ES256","typ":"JWT","kid":"nest-key-1"}),
-            claims,
-            &nest_signing,
-        );
-        let changed_proof = dpop_proof(
-            &proof_signing,
-            &proof_jwk,
-            "GET",
-            &htu,
-            &changed_token,
-            1_700_000_060,
-            &[4; 12],
-        );
-        assert!(
-            verify_ordinary_request_auth(
-                &trust,
-                &format!("DPoP {changed_token}"),
-                &changed_proof,
-                &endpoint,
-                &method,
-                &now,
-            )
-            .is_err(),
-            "accepted changed {field}"
-        );
-    }
-
-    let mut enrollment_shaped_claims = base_claims.clone();
-    enrollment_shaped_claims.as_object_mut().unwrap().extend([
-        ("key_id".to_owned(), json!(KEY_ID)),
-        (
-            "signing_key_sha256".to_owned(),
-            json!(URL_SAFE_NO_PAD.encode([1_u8; 32])),
-        ),
-        (
-            "enrollment_transcript_sha256".to_owned(),
-            json!(URL_SAFE_NO_PAD.encode([2_u8; 32])),
-        ),
-        ("auth_time".to_owned(), json!(1_700_000_000_i64)),
-        ("auth_txn".to_owned(), json!(AUTH_TXN)),
-    ]);
-    let enrollment_shaped_token = sign_jwt(
-        json!({"alg":"ES256","typ":"JWT","kid":"nest-key-1"}),
-        enrollment_shaped_claims,
-        &nest_signing,
-    );
-    let enrollment_shaped_proof = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "GET",
-        &htu,
-        &enrollment_shaped_token,
-        1_700_000_060,
-        &[5; 12],
-    );
-    assert!(verify_ordinary_request_auth(
-        &trust,
-        &format!("DPoP {enrollment_shaped_token}"),
-        &enrollment_shaped_proof,
-        &endpoint,
-        &method,
-        &now,
-    )
-    .is_err());
-
-    let wrong_htu = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "GET",
-        "https://evil.example.net/xrpc/blue.catbird.chat.getEntries",
-        &token,
-        1_700_000_060,
-        &[7; 12],
-    );
-    assert!(verify_ordinary_request_auth(
-        &trust,
-        &format!("DPoP {token}"),
-        &wrong_htu,
-        &endpoint,
-        &method,
-        &now,
-    )
-    .is_err());
-    let stale_proof = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "GET",
-        &htu,
-        &token,
-        1_699_999_999,
-        &[8; 12],
-    );
-    assert!(verify_ordinary_request_auth(
-        &trust,
-        &format!("DPoP {token}"),
-        &stale_proof,
-        &endpoint,
-        &method,
-        &now,
-    )
-    .is_err());
-    let short_jti = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "GET",
-        &htu,
-        &token,
-        1_700_000_060,
-        &[9; 11],
-    );
-    assert!(verify_ordinary_request_auth(
-        &trust,
-        &format!("DPoP {token}"),
-        &short_jti,
-        &endpoint,
-        &method,
-        &now,
-    )
-    .is_err());
-
-    let mut extra_jwk = proof_jwk.clone();
-    extra_jwk["kid"] = json!("forbidden-metadata");
-    let extra_jwk_proof = dpop_proof(
-        &proof_signing,
-        &extra_jwk,
-        "GET",
-        &htu,
-        &token,
-        1_700_000_060,
-        &[10; 12],
-    );
-    assert!(verify_ordinary_request_auth(
-        &trust,
-        &format!("DPoP {token}"),
-        &extra_jwk_proof,
-        &endpoint,
-        &method,
-        &now,
-    )
-    .is_err());
-
-    let other_proof_key = signing_key(11);
-    let other_jwk = public_jwk(&other_proof_key);
-    let ath_alone = dpop_proof(
-        &other_proof_key,
-        &other_jwk,
-        "GET",
-        &htu,
-        &token,
-        1_700_000_060,
-        &[11; 12],
-    );
-    assert!(verify_ordinary_request_auth(
-        &trust,
-        &format!("DPoP {token}"),
-        &ath_alone,
-        &endpoint,
-        &method,
-        &now,
-    )
-    .is_err());
-
-    let duplicate_jti_payload = format!(
-        "{{\"htm\":\"GET\",\"htu\":\"{htu}\",\"ath\":\"{}\",\"iat\":1700000060,\"jti\":\"{}\",\"jti\":\"{}\"}}",
-        URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes())),
-        URL_SAFE_NO_PAD.encode([12_u8; 12]),
-        URL_SAFE_NO_PAD.encode([13_u8; 12]),
-    );
-    let duplicate_jti_proof = sign_jwt_raw_payload(
-        json!({"typ":"dpop+jwt","alg":"ES256","jwk":proof_jwk}),
-        &duplicate_jti_payload,
-        &proof_signing,
-    );
-    assert!(verify_ordinary_request_auth(
-        &trust,
-        &format!("DPoP {token}"),
-        &duplicate_jti_proof,
-        &endpoint,
-        &method,
-        &now,
-    )
-    .is_err());
-
-    let subscription_endpoint =
-        ValidatedChatNsid::parse("blue.catbird.chat.subscribeEvents").unwrap();
-    assert!(verify_ordinary_request_auth(
-        &trust,
-        &format!("DPoP {token}"),
-        &proof,
-        &subscription_endpoint,
-        &method,
-        &now,
-    )
-    .is_err());
-
-    for special in ["blue.catbird.chat.enrollDevice"] {
-        assert!(verify_ordinary_request_auth(
-            &trust,
-            &format!("DPoP {token}"),
-            &proof,
-            &ValidatedChatNsid::parse(special).unwrap(),
-            &method,
-            &now,
-        )
+    assert!(verified
+        .validate_enrollment_first_execution_signed_at()
         .is_err());
-    }
+
+    assert!(standard_service_auth_evidence(
+        VerifiedServicePrincipal::for_federated_s2s("not-a-did", "blue.catbird.chat.getEntries"),
+        DEVICE_ID,
+        method.clone(),
+        now.clone(),
+        None,
+    )
+    .is_err());
+    assert!(standard_service_auth_evidence(
+        VerifiedServicePrincipal::for_federated_s2s(DID, "blue.catbird.chat.getEntries"),
+        "not-a-device",
+        method.clone(),
+        now.clone(),
+        None,
+    )
+    .is_err());
+    assert!(standard_service_auth_evidence(
+        VerifiedServicePrincipal::for_federated_s2s(DID, "com.atproto.server.getSession"),
+        DEVICE_ID,
+        method,
+        now,
+        None,
+    )
+    .is_err());
 }
 
 #[test]
-fn enrollment_grant_has_exact_claims_formula_bindings_and_third_replay_identity() {
-    let nest_signing = signing_key(17);
-    let proof_signing = signing_key(19);
+fn standard_service_auth_enrollment_binds_actor_device_and_signed_body() {
     let body_signing = Ed25519SigningKey::from_bytes(&[23_u8; 32]);
-    let origin = TrustedExternalBase::parse("https://chat.example.net", &BTreeSet::new()).unwrap();
-    let endpoint = ValidatedChatNsid::parse("blue.catbird.chat.enrollDevice").unwrap();
+    let method = CanonicalHttpMethod::parse("POST").unwrap();
     let now = TrustedRequestInstant::from_canonical_for_test(
         CanonicalTimestamp::parse("2023-11-14T22:18:15.000Z").unwrap(),
     );
-    let proof_jwk = public_jwk(&proof_signing);
-    let proof_jkt = jwk_thumbprint(&proof_jwk);
     let enrollment_raw = sign_chat_body(
-        enrollment_body(&proof_jkt, &body_signing, &[1_u8, 2_u8]),
+        enrollment_body(KEY_ID, &body_signing, &[1_u8, 2_u8]),
         &body_signing,
     );
     let body = decode_and_verify_enrollment_body(&enrollment_raw).unwrap();
-    let signing_key_hash = *body.signing_key_sha256();
     let transcript_hash = *body.enrollment_transcript_sha256();
-    let body_key_id = body.key_id().as_str().to_owned();
-    let token = sign_jwt(
-        json!({"alg":"ES256","typ":"JWT","kid":"nest-key-1"}),
-        json!({
-            "iss": ISSUER,
-            "sub": DID,
-            "aud": AUDIENCE,
-            "lxm": endpoint.as_str(),
-            "iat": 1_700_000_290_i64,
-            "exp": 1_700_000_300_i64,
-            "jti": TOKEN_JTI,
-            "cnf": {"jkt": proof_jkt},
-            "device_id": DEVICE_ID,
-            "chat_instance": CHAT_INSTANCE,
-            "key_id": body_key_id,
-            "signing_key_sha256": URL_SAFE_NO_PAD.encode(signing_key_hash),
-            "enrollment_transcript_sha256": URL_SAFE_NO_PAD.encode(transcript_hash),
-            "auth_time": 1_700_000_000_i64,
-            "auth_txn": AUTH_TXN
-        }),
-        &nest_signing,
-    );
-    let proof = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "POST",
-        &origin.htu(&endpoint),
-        &token,
-        1_700_000_295,
-        &[5; 12],
-    );
-    let trust = TrustedNestVerifier::new(
-        ISSUER,
-        AUDIENCE,
-        CanonicalUuidV4::parse(CHAT_INSTANCE).unwrap(),
-        "nest-key-1",
-        nest_signing.verifying_key().to_owned(),
-        origin,
+
+    let verified = standard_service_auth_evidence(
+        VerifiedServicePrincipal::for_federated_s2s(DID, "blue.catbird.chat.enrollDevice"),
+        DEVICE_ID,
+        method.clone(),
+        now.clone(),
+        Some(body),
     )
     .unwrap();
-    let verified =
-        verify_enrollment_request_auth(&trust, &format!("DPoP {token}"), &proof, body, &now)
-            .unwrap();
     verified
         .validate_enrollment_first_execution_signed_at()
         .unwrap();
-    let auth_txn = verified.auth_transaction_replay().unwrap();
-    assert_eq!(auth_txn.issuer(), ISSUER);
-    assert_eq!(auth_txn.auth_txn().as_str(), AUTH_TXN);
-    assert_eq!(verified.auth_time().unwrap().get(), 1_700_000_000);
-    let enrollment = verified.enrollment().unwrap();
     let carried_body = verified.enrollment_body().unwrap();
     assert_eq!(carried_body.idempotency_key().as_str(), CHAT_INSTANCE);
     assert_eq!(carried_body.accepted_wrapper_bytes(), enrollment_raw);
@@ -1685,36 +1280,22 @@ fn enrollment_grant_has_exact_claims_formula_bindings_and_third_replay_identity(
         carried_body.mutation().projection(),
         VerifiedMutationProjection::DeviceEnrollment(_)
     ));
-    assert_eq!(enrollment.key_id(), carried_body.key_id());
-    assert_eq!(enrollment.signing_key_sha256(), &signing_key_hash);
-    assert_eq!(enrollment.enrollment_transcript_sha256(), &transcript_hash);
     assert_eq!(carried_body.request_digest(), &transcript_hash);
 
-    let mut claims = decode_payload(&token);
-    claims
-        .as_object_mut()
-        .unwrap()
-        .insert("unknown".into(), json!(true));
-    let extra_claim_token = sign_jwt(
-        json!({"alg":"ES256","typ":"JWT","kid":"nest-key-1"}),
-        claims,
-        &nest_signing,
-    );
-    let extra_proof = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "POST",
-        &trust.external_base().htu(&endpoint),
-        &extra_claim_token,
-        1_700_000_295,
-        &[6; 12],
-    );
-    assert!(verify_enrollment_request_auth(
-        &trust,
-        &format!("DPoP {extra_claim_token}"),
-        &extra_proof,
-        decode_and_verify_enrollment_body(&enrollment_raw).unwrap(),
-        &now,
+    assert!(standard_service_auth_evidence(
+        VerifiedServicePrincipal::for_federated_s2s(OTHER_DID, "blue.catbird.chat.enrollDevice"),
+        DEVICE_ID,
+        method.clone(),
+        now.clone(),
+        Some(decode_and_verify_enrollment_body(&enrollment_raw).unwrap()),
+    )
+    .is_err());
+    assert!(standard_service_auth_evidence(
+        VerifiedServicePrincipal::for_federated_s2s(DID, "blue.catbird.chat.enrollDevice"),
+        OTHER_DEVICE_ID,
+        method.clone(),
+        now.clone(),
+        Some(decode_and_verify_enrollment_body(&enrollment_raw).unwrap()),
     )
     .is_err());
 
@@ -1725,91 +1306,38 @@ fn enrollment_grant_has_exact_claims_formula_bindings_and_third_replay_identity(
     );
 
     let reversed = sign_chat_body(
-        enrollment_body(&proof_jkt, &body_signing, &[2_u8, 1_u8]),
+        enrollment_body(KEY_ID, &body_signing, &[2_u8, 1_u8]),
         &body_signing,
     );
     assert!(decode_and_verify_enrollment_body(&reversed).is_err());
     let duplicate = sign_chat_body(
-        enrollment_body(&proof_jkt, &body_signing, &[1_u8, 1_u8]),
+        enrollment_body(KEY_ID, &body_signing, &[1_u8, 1_u8]),
         &body_signing,
     );
     assert!(decode_and_verify_enrollment_body(&duplicate).is_err());
 
-    let mut overlong_utf8_name = enrollment_body(&proof_jkt, &body_signing, &[1_u8]);
+    let mut overlong_utf8_name = enrollment_body(KEY_ID, &body_signing, &[1_u8]);
     overlong_utf8_name["deviceName"] = json!("é".repeat(65));
     let overlong_utf8_name = sign_chat_body(overlong_utf8_name, &body_signing);
     assert!(decode_and_verify_enrollment_body(&overlong_utf8_name).is_err());
 
-    let mut stale_exact_json = enrollment_body(&proof_jkt, &body_signing, &[1_u8, 2_u8]);
+    let mut stale_exact_json = enrollment_body(KEY_ID, &body_signing, &[1_u8, 2_u8]);
     stale_exact_json["signedAt"] = json!("2023-11-14T22:13:15.000Z");
     let stale_exact_raw = sign_chat_body(stale_exact_json, &body_signing);
     let stale_exact_body = decode_and_verify_enrollment_body(&stale_exact_raw).unwrap();
     validate_first_execution_signed_at(stale_exact_body.signed_at(), &now).unwrap();
-    let stale_exact_token = sign_jwt(
-        json!({"alg":"ES256","typ":"JWT","kid":"nest-key-1"}),
-        json!({
-            "iss": ISSUER,
-            "sub": DID,
-            "aud": AUDIENCE,
-            "lxm": endpoint.as_str(),
-            "iat": 1_700_000_290_i64,
-            "exp": 1_700_000_300_i64,
-            "jti": RETRY_TOKEN_JTI,
-            "cnf": {"jkt": proof_jkt},
-            "device_id": DEVICE_ID,
-            "chat_instance": CHAT_INSTANCE,
-            "key_id": stale_exact_body.key_id().as_str(),
-            "signing_key_sha256": URL_SAFE_NO_PAD.encode(stale_exact_body.signing_key_sha256()),
-            "enrollment_transcript_sha256": URL_SAFE_NO_PAD.encode(stale_exact_body.enrollment_transcript_sha256()),
-            "auth_time": 1_700_000_000_i64,
-            "auth_txn": RETRY_AUTH_TXN
-        }),
-        &nest_signing,
-    );
-    let stale_exact_proof = dpop_proof(
-        &proof_signing,
-        &proof_jwk,
-        "POST",
-        &trust.external_base().htu(&endpoint),
-        &stale_exact_token,
-        1_700_000_296,
-        &[7; 12],
-    );
+
     let retry_instant = TrustedRequestInstant::from_canonical_for_test(
         CanonicalTimestamp::parse("2023-11-14T22:18:16.000Z").unwrap(),
     );
-    let stale_exact_pre_replay = verify_enrollment_request_auth(
-        &trust,
-        &format!("DPoP {stale_exact_token}"),
-        &stale_exact_proof,
-        stale_exact_body,
-        &retry_instant,
+    let stale_exact_pre_replay = standard_service_auth_evidence(
+        VerifiedServicePrincipal::for_federated_s2s(DID, "blue.catbird.chat.enrollDevice"),
+        DEVICE_ID,
+        method,
+        retry_instant,
+        Some(stale_exact_body),
     )
     .unwrap();
-    assert_eq!(
-        stale_exact_pre_replay
-            .token_replay()
-            .unwrap()
-            .jti()
-            .as_str(),
-        RETRY_TOKEN_JTI
-    );
-    assert_eq!(
-        stale_exact_pre_replay
-            .auth_transaction_replay()
-            .unwrap()
-            .auth_txn()
-            .as_str(),
-        RETRY_AUTH_TXN
-    );
-    assert_ne!(
-        stale_exact_pre_replay.token_replay().unwrap().jti(),
-        verified.token_replay().unwrap().jti()
-    );
-    assert_ne!(
-        stale_exact_pre_replay.proof_replay().unwrap().jti_bytes(),
-        verified.proof_replay().unwrap().jti_bytes()
-    );
     assert!(stale_exact_pre_replay
         .validate_enrollment_first_execution_signed_at()
         .is_err());
@@ -2354,76 +1882,4 @@ fn repair_embedded_key_bindings_for_schema_audit(value: &mut Value) {
         }
         _ => {}
     }
-}
-
-fn signing_key(fill: u8) -> SigningKey {
-    SigningKey::from_bytes((&[fill; 32]).into()).unwrap()
-}
-
-fn public_jwk(key: &SigningKey) -> Value {
-    let point = key.verifying_key().to_encoded_point(false);
-    json!({
-        "kty": "EC",
-        "crv": "P-256",
-        "x": URL_SAFE_NO_PAD.encode(point.x().unwrap()),
-        "y": URL_SAFE_NO_PAD.encode(point.y().unwrap())
-    })
-}
-
-fn jwk_thumbprint(jwk: &Value) -> String {
-    let canonical = format!(
-        "{{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"{}\",\"y\":\"{}\"}}",
-        jwk["x"].as_str().unwrap(),
-        jwk["y"].as_str().unwrap()
-    );
-    URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.as_bytes()))
-}
-
-fn sign_jwt(header: Value, claims: Value, key: &SigningKey) -> String {
-    let encoded_header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
-    let encoded_claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
-    let signing_input = format!("{encoded_header}.{encoded_claims}");
-    let signature: P256Signature = key.sign(signing_input.as_bytes());
-    format!(
-        "{signing_input}.{}",
-        URL_SAFE_NO_PAD.encode(signature.to_bytes())
-    )
-}
-
-fn sign_jwt_raw_payload(header: Value, payload: &str, key: &SigningKey) -> String {
-    let encoded_header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
-    let encoded_claims = URL_SAFE_NO_PAD.encode(payload.as_bytes());
-    let signing_input = format!("{encoded_header}.{encoded_claims}");
-    let signature: P256Signature = key.sign(signing_input.as_bytes());
-    format!(
-        "{signing_input}.{}",
-        URL_SAFE_NO_PAD.encode(signature.to_bytes())
-    )
-}
-
-fn dpop_proof(
-    key: &SigningKey,
-    jwk: &Value,
-    htm: &str,
-    htu: &str,
-    access_token: &str,
-    iat: i64,
-    jti_bytes: &[u8],
-) -> String {
-    sign_jwt(
-        json!({"typ":"dpop+jwt","alg":"ES256","jwk":jwk}),
-        json!({
-            "htm": htm,
-            "htu": htu,
-            "ath": URL_SAFE_NO_PAD.encode(Sha256::digest(access_token.as_bytes())),
-            "iat": iat,
-            "jti": URL_SAFE_NO_PAD.encode(jti_bytes)
-        }),
-        key,
-    )
-}
-
-fn decode_payload(token: &str) -> Value {
-    let payload = token.split('.').nth(1).unwrap();
-    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap()
 }

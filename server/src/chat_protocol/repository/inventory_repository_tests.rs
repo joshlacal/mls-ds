@@ -20,15 +20,14 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::chat_protocol::cursor::{
-    self, mint_capability_token, CapabilityToken, CursorCodec, CursorSealer, InventoryPageDomain,
+    mint_capability_token, CapabilityToken, CursorCodec, CursorSealer, InventoryPageDomain,
     SealedCapability, SealerBinding, SealerError, SecureRandom, SecureRandomError,
 };
-use crate::chat_protocol::model;
 use crate::chat_protocol::repository::inventory::{
     self, lock_inventory_session_for_test, page_last_ordinal, CanonicalInventoryResponse,
     InventoryCompletionEvidence, InventoryRepositoryError, InventorySessionLockFixture,
 };
-use crate::chat_protocol::validation::{self, ed25519_key_id, KeyThumbprint};
+use crate::chat_protocol::validation::{ed25519_key_id, KeyThumbprint};
 
 const DID: &str = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
 const DEVICE_ID: &str = "3b241101-e2bb-4255-8caf-4136c566a962";
@@ -448,6 +447,7 @@ fn replay_served_receipt(
 
 /// One mint + serve: mint the successor (when `has_more`), seal it under the
 /// page binding, assemble the canonical response, and record the receipt.
+#[allow(clippy::too_many_arguments)]
 fn fresh_serve(
     fields: &SessionFields,
     request: &inventory::InventoryPublicRequestBinding,
@@ -504,6 +504,7 @@ fn fresh_serve(
 /// The deterministic one-winner serve-or-replay over the shared store: the
 /// first caller serves (fresh); every later caller replays the winner's
 /// retained receipt byte-for-byte, including the identical decrypted successor.
+#[allow(clippy::too_many_arguments)]
 fn serve_or_replay(
     store: &ReceiptStore,
     key: &BoundaryKey,
@@ -763,16 +764,14 @@ fn lost_response_replay_is_byte_identical_for_initial_continuation_and_final_pag
         "final replay is byte-identical"
     );
     assert!(
-        matches!(
-            store
-                .served
-                .lock()
-                .expect("store lock")
-                .get(&final_key)
-                .expect("final receipt")
-                .successor,
-            None
-        ),
+        store
+            .served
+            .lock()
+            .expect("store lock")
+            .get(&final_key)
+            .expect("final receipt")
+            .successor
+            .is_none(),
         "the final page carries no successor capability"
     );
 
@@ -1473,7 +1472,7 @@ fn page_item_response_and_session_byte_ceilings_fail_closed_at_the_exact_limits(
     // payload vectors sum to exactly 64 MiB at the bound; one byte over fails
     // the schema's aggregate ceiling check (pinned below).
     let domain_a = vec![0x00u8; SESSION_CEILING - 8];
-    let domain_b = vec![0x00u8; 8];
+    let domain_b = [0x00u8; 8];
     let session_total: usize = [domain_a.len(), domain_b.len()].iter().sum();
     assert_eq!(
         session_total, SESSION_CEILING,

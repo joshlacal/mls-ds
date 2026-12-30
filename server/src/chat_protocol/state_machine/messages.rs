@@ -416,6 +416,7 @@ impl HydrationAuthority {
         self.locked.as_ref()
     }
 
+    // Retained for test-support, feature-gated proof hooks, or integration test harnesses.
     #[allow(dead_code)]
     pub(crate) fn from_locked_existing_head(
         head: &LockedConversationHeadGuard,
@@ -718,6 +719,7 @@ impl HydrationAuthority {
         self.transition_from_control(&entry)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_creation<T: PublicTransport>(
         &self,
         entry: VerifiedControlEntry,
