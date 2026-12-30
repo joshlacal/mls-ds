@@ -3,8 +3,11 @@ name: Sibling heads
 # mls-deploy.yml builds this repository against the sibling commits pinned in
 # .github/sibling-pins.json, so it cannot see a sibling's `main` moving away
 # from this code. This workflow builds and tests the same tree against each
-# sibling's current `main` on pull requests (scheduled daily drift validation
-# lives in sibling-repin.yml).
+# sibling's current `main` on manual dispatch, automatically on pull requests
+# that change `.github/sibling-pins.json`, `Cargo.toml`, or `Cargo.lock`, or
+# when a pull request receives or already carries the `run-sibling-heads`
+# label (including subsequent synchronized commits; scheduled daily drift
+# validation lives in sibling-repin.yml).
 #
 # It is not a merge gate. A failure here means the tree no longer fits what the
 # siblings look like today, and the next repin will hit it.
@@ -14,6 +17,11 @@ on:
     branches:
       - main
       - staging
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - labeled
   workflow_dispatch:
 
 permissions:
@@ -35,8 +43,56 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
+  detect:
+    name: Check sibling pin or Cargo changes
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.action != 'labeled' &&
+      !contains(github.event.pull_request.labels.*.name, 'run-sibling-heads')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_run: ${{ steps.diff.outputs.should_run }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check for sibling pin, dependency manifest, or lockfile changes
+        id: diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+            changed=$(git -c core.quotepath=false diff --name-only HEAD^1 HEAD)
+          else
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            changed=$(git -c core.quotepath=false diff --name-only "$BASE_SHA" HEAD)
+          fi
+          should_run=false
+          while IFS= read -r path; do
+            case "$path" in
+              .github/sibling-pins.json|Cargo.toml|*/Cargo.toml|Cargo.lock|*/Cargo.lock)
+                should_run=true
+                break
+                ;;
+            esac
+          done <<< "$changed"
+          echo "should_run=${should_run}" >> "$GITHUB_OUTPUT"
+
   heads:
     name: Build and test against sibling main heads
+    needs: detect
+    if: >-
+      !failure() && !cancelled() && (
+        github.event_name != 'pull_request' ||
+        (github.event.action == 'labeled' && github.event.label.name == 'run-sibling-heads') ||
+        (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-sibling-heads')) ||
+        needs.detect.outputs.should_run == 'true'
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
@@ -130,7 +186,9 @@ jobs:
         run: cargo check ${E2E_TESTS_LOCKED:+"$E2E_TESTS_LOCKED"} --all-targets
 
       - name: Install sqlx-cli
-        run: cargo install sqlx-cli --no-default-features --features postgres --locked
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: sqlx-cli@0.8.6
 
       - name: Run migrations
         working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
