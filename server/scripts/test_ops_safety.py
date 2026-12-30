@@ -3024,7 +3024,16 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
         job_names = set(re.findall(r"^  ([a-zA-Z0-9_-]+):\s*$", jobs_block, re.M))
         self.assertEqual(
             job_names,
-            {"changes", "test", "db-integration-tests", "build", "security-scan-pr", "security-scan", "ci-gate"},
+            {
+                "changes",
+                "test-run",
+                "test",
+                "db-integration-tests-run",
+                "db-integration-tests",
+                "build",
+                "security-scan-pr",
+                "security-scan",
+            },
         )
         for match in re.finditer(r"^\s*-?\s*uses:\s*(\S+)", self.workflow_text, re.M):
             self.assertRegex(match.group(1), r"@[0-9a-f]{40}$", match.group(1))
