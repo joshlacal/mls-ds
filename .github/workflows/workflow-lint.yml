@@ -32,6 +32,8 @@ jobs:
           persist-credentials: false
       - name: Check sibling pin consistency
         run: python3 .github/scripts/check-sibling-pins.py
+      - name: Run cache report offline fixture tests
+        run: python3 .github/scripts/test-cache-report.py
       - name: Test workflow path filter helpers
         run: python3 .github/scripts/test-changed-paths.py
       - name: Run zizmor
