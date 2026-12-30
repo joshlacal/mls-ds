@@ -2706,4 +2706,203 @@ mod tests {
         gate.notify_waiters();
         first.await.unwrap().unwrap();
     }
+
+    #[cfg(feature = "sim")]
+    #[tokio::test]
+    async fn singleflight_leader_cancellation_cleans_up_inflight_and_allows_retry() {
+        use crate::sim_hooks::{scope_ds_clock, scope_sim_ds, SimDsHooks};
+        use std::sync::atomic::AtomicBool;
+
+        const TARGET_DID: &str = "did:web:cancel-target.example";
+        const CLIENT_ID: &str = "https://cancel-client.example/client-metadata.json";
+        const KID: &str = "cancel-kid-1";
+
+        let now = DateTime::from_timestamp(1_600_000_000, 0).unwrap();
+        let clock = Arc::new(ManualDsClock::new(now));
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1/unused_space_cancel_test")
+            .unwrap();
+        // Use max_concurrency = 1 so a leaked semaphore permit on leader abort
+        // would cause the follow-up retry to time out.
+        let limits = SpaceHostLimits {
+            identity_fetch_max_concurrency: 1,
+            identity_fetch_acquire_timeout: Duration::from_millis(200),
+            ..SpaceHostLimits::default()
+        };
+        let runtime = Arc::new(
+            SpaceHostRuntime::new(
+                pool,
+                SpaceHostConfig::new(
+                    "did:web:authority.example".to_string(),
+                    P256SigningKey::from_slice(&[43; 32]).unwrap(),
+                )
+                .with_limits(limits),
+            )
+            .with_clock(clock.clone()),
+        );
+
+        let key = P256SigningKey::from_slice(&[44; 32]).unwrap();
+        let did_doc = serde_json::to_vec(&json!({
+            "id": TARGET_DID,
+            "verificationMethod": [{
+                "id": "#atproto",
+                "type": "Multikey",
+                "controller": TARGET_DID,
+                "publicKeyMultibase": crate::identity::did_doc::encode_p256_multikey(key.verifying_key()),
+            }],
+        }))
+        .unwrap();
+        let point = key.verifying_key().to_encoded_point(false);
+        let client_doc = serde_json::to_vec(&json!({
+            "client_id": CLIENT_ID,
+            "jwks": {
+                "keys": [{
+                    "kty": "EC",
+                    "crv": "P-256",
+                    "alg": "ES256",
+                    "kid": KID,
+                    "x": URL_SAFE_NO_PAD.encode(point.x().unwrap().as_slice()),
+                    "y": URL_SAFE_NO_PAD.encode(point.y().unwrap().as_slice()),
+                }]
+            }
+        }))
+        .unwrap();
+
+        let hold_request = Arc::new(AtomicBool::new(true));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let never_release = Arc::new(tokio::sync::Notify::new());
+        let hold_t = Arc::clone(&hold_request);
+        let started_t = Arc::clone(&started);
+        let never_t = Arc::clone(&never_release);
+
+        let hooks = Arc::new(SimDsHooks {
+            service_did: runtime.authority_did().to_string(),
+            self_endpoint: "https://authority.example".to_string(),
+            signing_key_pem: None,
+            group_relay_hmac_secret: None,
+            http_transport: Arc::new(move |req| {
+                let url = req.url.as_str().to_string();
+                let body = if url.contains("cancel-target.example") {
+                    did_doc.clone()
+                } else {
+                    client_doc.clone()
+                };
+                let hold_t = Arc::clone(&hold_t);
+                let started_t = Arc::clone(&started_t);
+                let never_t = Arc::clone(&never_t);
+                Box::pin(async move {
+                    if hold_t.load(Ordering::SeqCst) {
+                        started_t.notify_one();
+                        never_t.notified().await;
+                    }
+                    Ok(http::Response::builder()
+                        .header("content-type", "application/json")
+                        .body(body)
+                        .unwrap())
+                })
+            }),
+            dns_resolver: Arc::new(|_| Ok(vec!["93.184.216.34".parse().unwrap()])),
+            retain_application_ciphertext: false,
+        });
+
+        // 1. DID singleflight leader cancellation
+        let rt_l = Arc::clone(&runtime);
+        let clk_l = clock.clone();
+        let hk_l = hooks.clone();
+        let leader = tokio::spawn(async move {
+            scope_ds_clock(
+                clk_l,
+                scope_sim_ds(hk_l, async move {
+                    rt_l.resolve_did_entry(TARGET_DID, false).await
+                }),
+            )
+            .await
+        });
+        started.notified().await;
+
+        let rt_w = Arc::clone(&runtime);
+        let clk_w = clock.clone();
+        let hk_w = hooks.clone();
+        let waiter = tokio::spawn(async move {
+            scope_ds_clock(
+                clk_w,
+                scope_sim_ds(hk_w, async move {
+                    rt_w.resolve_did_entry(TARGET_DID, false).await
+                }),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        leader.abort();
+        let _ = leader.await;
+
+        let waiter_err = waiter.await.unwrap().unwrap_err();
+        assert!(
+            matches!(waiter_err, SpaceError::DidResolutionFailed(ref msg) if msg.contains("cancelled")),
+            "expected cancelled DID error for waiter, got {waiter_err:?}"
+        );
+
+        hold_request.store(false, Ordering::SeqCst);
+        scope_ds_clock(
+            clock.clone(),
+            scope_sim_ds(hooks.clone(), async {
+                runtime.resolve_did_entry(TARGET_DID, false).await.unwrap();
+            }),
+        )
+        .await;
+
+        // 2. Client key singleflight leader cancellation
+        hold_request.store(true, Ordering::SeqCst);
+        let rt_l = Arc::clone(&runtime);
+        let clk_l = clock.clone();
+        let hk_l = hooks.clone();
+        let leader = tokio::spawn(async move {
+            scope_ds_clock(
+                clk_l,
+                scope_sim_ds(hk_l, async move {
+                    rt_l.resolve_client_attestation_key(CLIENT_ID, KID, false)
+                        .await
+                }),
+            )
+            .await
+        });
+        started.notified().await;
+
+        let rt_w = Arc::clone(&runtime);
+        let clk_w = clock.clone();
+        let hk_w = hooks.clone();
+        let waiter = tokio::spawn(async move {
+            scope_ds_clock(
+                clk_w,
+                scope_sim_ds(hk_w, async move {
+                    rt_w.resolve_client_attestation_key(CLIENT_ID, KID, false)
+                        .await
+                }),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        leader.abort();
+        let _ = leader.await;
+
+        let waiter_err = waiter.await.unwrap().unwrap_err();
+        assert!(
+            matches!(waiter_err, SpaceError::Unauthorized(ref msg) if msg.contains("cancelled")),
+            "expected cancelled client key error for waiter, got {waiter_err:?}"
+        );
+
+        hold_request.store(false, Ordering::SeqCst);
+        scope_ds_clock(
+            clock.clone(),
+            scope_sim_ds(hooks, async {
+                runtime
+                    .resolve_client_attestation_key(CLIENT_ID, KID, false)
+                    .await
+                    .unwrap();
+            }),
+        )
+        .await;
+    }
 }
