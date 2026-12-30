@@ -42,6 +42,12 @@ pub const DEFAULT_PINNED_HTTP_CLIENT_POOL_MAX_CAPACITY: u64 = 512;
 /// Default time-to-live for entries in the shared pinned `reqwest::Client` pool.
 pub const DEFAULT_PINNED_HTTP_CLIENT_POOL_TTL: Duration = Duration::from_secs(300);
 
+/// Default maximum idle keep-alive connections retained per destination inside each pooled client.
+pub const DEFAULT_PINNED_HTTP_CLIENT_POOL_MAX_IDLE_PER_HOST: usize = 16;
+
+/// Default idle timeout for keep-alive connections inside each pooled client.
+pub const DEFAULT_PINNED_HTTP_CLIENT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// Returns `true` iff `ip` is a publicly routable global unicast address safe for outbound
 /// server HTTP requests.
 ///
@@ -190,6 +196,28 @@ pub fn pinned_http_client_builder_without_timeout(
         builder = builder.resolve_to_addrs(host, pinned_addrs);
     }
     builder
+}
+
+/// Build a `reqwest::ClientBuilder` pinned to pre-validated socket addresses with
+/// environment proxies (`.no_proxy()`) and HTTP redirects disabled by construction,
+/// configuring connect, per-read (idle), and optional total request timeouts separately.
+///
+/// Callers may chain additional transport or pool options (such as `.tcp_nodelay(true)`
+/// or `.pool_max_idle_per_host(...)`) before calling `.build()`.
+pub fn pinned_http_client_builder_with_timeouts(
+    host: &str,
+    pinned_addrs: &[SocketAddr],
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    total_timeout: Option<Duration>,
+) -> reqwest::ClientBuilder {
+    let builder = pinned_http_client_builder_without_timeout(host, pinned_addrs)
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout);
+    match total_timeout {
+        Some(timeout) => builder.timeout(timeout),
+        None => builder,
+    }
 }
 
 /// Build a `reqwest::ClientBuilder` pinned to pre-validated socket addresses with
@@ -379,7 +407,9 @@ where
                         .or_default() += 1;
                 }
                 let mut builder =
-                    pinned_http_client_builder_without_timeout(&build_key.host, &build_key.addrs);
+                    pinned_http_client_builder_without_timeout(&build_key.host, &build_key.addrs)
+                        .pool_max_idle_per_host(DEFAULT_PINNED_HTTP_CLIENT_POOL_MAX_IDLE_PER_HOST)
+                        .pool_idle_timeout(DEFAULT_PINNED_HTTP_CLIENT_POOL_IDLE_TIMEOUT);
                 if let Some(timeout) = build_key.timeout {
                     builder = builder.timeout(timeout);
                 }
@@ -858,6 +888,28 @@ mod tests {
                     .expect("build pooled pinned client")
             },
         )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pinned_http_client_builder_with_timeouts_ignores_env_proxies() {
+        assert_eq!(DEFAULT_PINNED_HTTP_CLIENT_POOL_MAX_IDLE_PER_HOST, 16);
+        assert_eq!(
+            DEFAULT_PINNED_HTTP_CLIENT_POOL_IDLE_TIMEOUT,
+            Duration::from_secs(90)
+        );
+        let host = "net-ssrf-timeouts-proxy-test.example";
+        test_support::assert_pinned_client_ignores_env_proxies(host, |target_addr| {
+            pinned_http_client_builder_with_timeouts(
+                host,
+                &[target_addr],
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                None,
+            )
+            .build()
+            .expect("build pinned client with connect/read timeouts")
+        })
         .await;
     }
 }

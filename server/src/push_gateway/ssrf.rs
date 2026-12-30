@@ -23,9 +23,12 @@ use url::Url;
 #[cfg(test)]
 pub(crate) use crate::net::ssrf::test_support;
 pub use crate::net::ssrf::{
-    is_publicly_routable_ip, pinned_http_client_builder, shared_pinned_http_client_pool,
-    PinnedHttpClientKey, PinnedHttpClientPool, DEFAULT_PINNED_HTTP_CLIENT_POOL_MAX_CAPACITY,
-    DEFAULT_PINNED_HTTP_CLIENT_POOL_TTL,
+    canonical_pinned_addrs, is_publicly_routable_ip, outbound_http_client_builder,
+    pinned_http_client_builder, pinned_http_client_builder_with_timeouts,
+    pinned_http_client_builder_without_timeout, shared_pinned_http_client_pool,
+    PinnedHttpClientKey, PinnedHttpClientPool, DEFAULT_PINNED_HTTP_CLIENT_POOL_IDLE_TIMEOUT,
+    DEFAULT_PINNED_HTTP_CLIENT_POOL_MAX_CAPACITY,
+    DEFAULT_PINNED_HTTP_CLIENT_POOL_MAX_IDLE_PER_HOST, DEFAULT_PINNED_HTTP_CLIENT_POOL_TTL,
 };
 
 pub const PUSH_DELIVER_PATH: &str = "/xrpc/blue.catbird.push.deliver";
