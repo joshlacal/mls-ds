@@ -1,5 +1,17 @@
 //! Live-PostgreSQL repository test for the clean-chat append-log entry
 //! allocator (`chat_protocol::repository::delivery::append_entry`).
+#![allow(
+    unused_imports,
+    unused_variables,
+    clippy::cloned_ref_to_slice_refs,
+    clippy::items_after_test_module,
+    clippy::large_enum_variant,
+    clippy::manual_is_multiple_of,
+    clippy::needless_borrows_for_generic_args,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::unnecessary_unwrap
+)]
 //!
 //! This is the first executor primitive that actually writes `chat.entries`.
 //! It proves the row-lock-serialized seq allocation is unique, contiguous among
@@ -21,7 +33,8 @@
 mod common;
 
 pub use catbird_server::{
-    atproto_bytes, atproto_conv, auth, config, crypto, handlers, identity, sim_hooks, util,
+    account_erasure, atproto_bytes, atproto_conv, auth, config, crypto, handlers, identity,
+    sim_hooks, util,
 };
 
 #[path = "common/chat_protocol_federation.rs"]

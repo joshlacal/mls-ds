@@ -30,13 +30,17 @@ use tls_codec::{Deserialize as TlsDeserialize, VLBytes};
 // crate-private trusted-time seam is exercised directly. The two XWing
 // helpers are inert support for compiling unrelated wire validators; this
 // test calls only the production timestamp conversion below.
+#[allow(dead_code)]
 const MIN_BASIC_CREDENTIAL_BYTES: usize = 12 + 1 + 36;
+#[allow(dead_code)]
 const MAX_BASIC_CREDENTIAL_BYTES: usize = (8 + 253) + 1 + 36;
 
+#[allow(dead_code)]
 fn xwing_public_key_is_valid(_bytes: &[u8]) -> bool {
     false
 }
 
+#[allow(dead_code)]
 fn xwing_kem_output_is_valid(_bytes: &[u8]) -> bool {
     false
 }
@@ -4480,7 +4484,7 @@ fn sealed_crypto_wire_v09_corpus_consumer_validation() {
         else {
             panic!("stateVersion");
         };
-        let CanonicalValueRef::Integer(sv7_epoch) = sv7_proj.next().get("epoch").unwrap() else {
+        let CanonicalValueRef::Integer(_sv7_epoch) = sv7_proj.next().get("epoch").unwrap() else {
             panic!("epoch");
         };
         assert_eq!(sv7_prior_sv, 6);

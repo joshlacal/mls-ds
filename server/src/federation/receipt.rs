@@ -439,7 +439,7 @@ pub struct AccountDeletionEvidence {
 impl AccountDeletionEvidence {
     /// The `operationId` (16 bytes) of a well-formed `writeBody`.
     pub fn operation_id(&self) -> Result<[u8; 16], String> {
-        let wire: crate::labyrinth::auth::WriteBodyWire =
+        let wire: crate::account_erasure::WriteBodyWire =
             serde_json::from_slice(&self.actor_write.write_body)
                 .map_err(|error| format!("actorWrite.writeBody: {error}"))?;
         let raw = hex::decode(&wire.operation_id)
@@ -450,7 +450,7 @@ impl AccountDeletionEvidence {
 
     /// The `signedAt` of a well-formed `writeBody`.
     pub fn signed_at(&self) -> Result<DateTime<Utc>, String> {
-        let wire: crate::labyrinth::auth::WriteBodyWire =
+        let wire: crate::account_erasure::WriteBodyWire =
             serde_json::from_slice(&self.actor_write.write_body)
                 .map_err(|error| format!("actorWrite.writeBody: {error}"))?;
         DateTime::parse_from_rfc3339(&wire.signed_at)
@@ -479,7 +479,7 @@ impl AccountDeletionEvidence {
                 return Err("revocationProof length is out of range".to_string());
             }
         }
-        let wire: crate::labyrinth::auth::WriteBodyWire = serde_json::from_slice(write_body)
+        let wire: crate::account_erasure::WriteBodyWire = serde_json::from_slice(write_body)
             .map_err(|error| format!("actorWrite.writeBody: {error}"))?;
         if let Some(payload) = &self.actor_write.payload_bytes {
             if payload.len() < 2 || payload.len() > ACTOR_PAYLOAD_MAX_BYTES {
@@ -504,7 +504,7 @@ impl AccountDeletionEvidence {
         if op.len() != 16 {
             return Err("actorWrite.writeBody.operationId must be 16 bytes".to_string());
         }
-        crate::labyrinth::auth::parse_device_id(&wire.actor_device_id)
+        crate::account_erasure::parse_device_id(&wire.actor_device_id)
             .map_err(|_| "actorWrite.writeBody.actorDeviceId is not a UUID".to_string())?;
         self.signed_at().map(|_| ())
     }

@@ -404,7 +404,7 @@ async fn prepare_fanout(
     let space_uri = match stored_space_uri {
         Some(uri) => uri,
         // `at:space/{sequencer}/blue.catbird.partridge.conversation/{convo}-{generation}`
-        None => crate::space_host::conversation_space_ref(
+        None => crate::space_primitives::conversation_space_ref(
             &sequencer_did,
             &format!("{convo_id}-{generation}"),
         )
