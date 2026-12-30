@@ -32,6 +32,8 @@ jobs:
           persist-credentials: false
       - name: Check sibling pin consistency
         run: python3 .github/scripts/check-sibling-pins.py
+      - name: Run cache report offline fixture tests
+        run: python3 .github/scripts/test-cache-report.py
       - name: Test Cargo lockfile review artifact helper
         run: python3 .github/scripts/test-cargo-lock-review-artifacts.py
       - name: Run zizmor
