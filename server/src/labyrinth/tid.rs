@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const ALPHABET: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
+use petrel_core::Tid;
 
 static LAST_MICROS: AtomicU64 = AtomicU64::new(0);
 
@@ -12,7 +12,7 @@ static LAST_MICROS: AtomicU64 = AtomicU64::new(0);
 /// deterministic workers use their own clock's resettable microsecond sequence.
 pub fn next_tid() -> String {
     let (micros, clock_id) = match crate::sim_hooks::next_deterministic_tid_micros() {
-        Some(micros) => (micros, 0),
+        Some(micros) => (micros, 0u16),
         None => {
             let now = crate::sim_hooks::current_utc().timestamp_micros().max(0) as u64;
             let micros = LAST_MICROS
@@ -21,19 +21,12 @@ pub fn next_tid() -> String {
                 })
                 .map(|last| now.max(last.saturating_add(1)))
                 .expect("TID counter updates cannot fail");
-            (micros, u64::from(rand::random::<u16>() & 0x3ff))
+            (micros, rand::random::<u16>() & 0x3ff)
         }
     };
-    encode(((micros & ((1 << 53) - 1)) << 10) | clock_id)
-}
-
-fn encode(mut value: u64) -> String {
-    let mut out = [0u8; 13];
-    for slot in out.iter_mut().rev() {
-        *slot = ALPHABET[(value & 31) as usize];
-        value >>= 5;
-    }
-    String::from_utf8(out.to_vec()).expect("alphabet is ASCII")
+    Tid::from_parts(micros & Tid::MAX_TIMESTAMP_MICROS, clock_id & 0x3ff)
+        .expect("53-bit timestamp and 10-bit clock ID always form a valid TID")
+        .into_string()
 }
 
 #[cfg(test)]
@@ -46,8 +39,10 @@ mod tests {
         let b = next_tid();
         assert_eq!(a.len(), 13);
         assert!(b > a, "{b} must sort after {a}");
-        assert!(matches!(a.as_bytes()[0], b'2'..=b'7' | b'a'..=b'j'));
-        assert_eq!(encode(0), "2222222222222");
+        assert!(matches!(a.as_bytes()[0], b'2'..=b'7' | b'a' | b'b'));
+        assert!(Tid::parse(&a).is_ok());
+        assert!(Tid::parse(&b).is_ok());
+        assert_eq!(Tid::from_parts(0, 0).unwrap().as_str(), "2222222222222");
     }
 
     #[test]

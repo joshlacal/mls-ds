@@ -32,39 +32,20 @@ pub fn conversation_space_ref(
     )
 }
 
-#[cfg(feature = "compat-servers")]
-const TID_CHARS: &[u8; 32] = b"234567abcdefghijklmnopqrstuvwxyz";
-
-#[cfg(feature = "compat-servers")]
+#[cfg(any(test, feature = "compat-servers"))]
 pub(crate) fn encode_tid_micros(micros: u64, clock_id: u16) -> String {
-    let val = ((micros & 0x1fff_ffff_ffff_ffff) << 10) | u64::from(clock_id & 0x03ff);
-    let mut out = [b'2'; 13];
-    for (idx_pos, slot) in out.iter_mut().enumerate().rev() {
-        let shift = (12 - idx_pos) * 5;
-        let idx = ((val >> shift) & 0x1f) as usize;
-        *slot = TID_CHARS[idx];
-    }
-    String::from_utf8(out.to_vec()).expect("ASCII TID")
+    petrel_core::Tid::from_parts(
+        micros & petrel_core::Tid::MAX_TIMESTAMP_MICROS,
+        clock_id & 0x03ff,
+    )
+    .expect("53-bit timestamp and 10-bit clock ID always form a valid TID")
+    .into_string()
 }
 
 pub(crate) fn decode_tid_micros(tid: &str) -> Option<u64> {
-    if tid.len() != 13 {
-        return None;
-    }
-    let bytes = tid.as_bytes();
-    if bytes[0] > b'j' {
-        return None;
-    }
-    let mut val = 0_u64;
-    for &b in bytes {
-        let digit = match b {
-            b'2'..=b'7' => u64::from(b - b'2'),
-            b'a'..=b'z' => u64::from(b - b'a' + 6),
-            _ => return None,
-        };
-        val = (val << 5) | digit;
-    }
-    Some(val >> 10)
+    petrel_core::Tid::parse(tid)
+        .ok()
+        .map(|parsed| parsed.timestamp_micros())
 }
 
 #[cfg(test)]
@@ -98,6 +79,31 @@ mod tests {
     fn decode_tid_micros_rejects_malformed_tids() {
         assert!(decode_tid_micros("short").is_none());
         assert!(decode_tid_micros("zzzzzzzzzzzzz").is_none());
+        // Leading characters 'c'..'j' set bit 63 and are rejected by draft-holmgren-at-repository-04.
+        assert!(decode_tid_micros("c222222222222").is_none());
+        assert!(decode_tid_micros("jzzzzzzzzzzzz").is_none());
+        assert!(decode_tid_micros("0222222222222").is_none());
         assert!(decode_tid_micros("3jui7kd54zh2y").is_some());
+        assert_eq!(decode_tid_micros("2222222222222"), Some(0));
+        assert_eq!(
+            decode_tid_micros("bzzzzzzzzzzzz"),
+            Some(petrel_core::Tid::MAX_TIMESTAMP_MICROS)
+        );
+    }
+
+    #[test]
+    fn encode_tid_micros_enforces_53_bit_timestamp_and_10_bit_clock_id() {
+        assert_eq!(encode_tid_micros(0, 0), "2222222222222");
+        assert_eq!(
+            encode_tid_micros(petrel_core::Tid::MAX_TIMESTAMP_MICROS, 0x03ff),
+            "bzzzzzzzzzzzz"
+        );
+        // Bits above 53 in micros and above 10 in clock_id are masked off.
+        let high_bits_micros = (0b1011u64 << 53) | 1_700_000_000_123_456;
+        let encoded = encode_tid_micros(high_bits_micros, 0xfc00 | 42);
+        let parsed = petrel_core::Tid::parse(&encoded).expect("canonical TID");
+        assert_eq!(parsed.timestamp_micros(), 1_700_000_000_123_456);
+        assert_eq!(parsed.clock_id(), 42);
+        assert_eq!(decode_tid_micros(&encoded), Some(1_700_000_000_123_456));
     }
 }

@@ -39,7 +39,7 @@ if len(packages) != 1:
 package = packages[0]
 features = package["features"]
 defaults = set(features.get("default", []))
-required_defaults = {"namespace-bluecatbird", "server-bin", "compat-servers"}
+required_defaults = {"namespace-bluecatbird", "server-bin"}
 if defaults != required_defaults:
     raise SystemExit(
         "catbird-server default features must be exactly "

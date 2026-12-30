@@ -243,6 +243,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn writer_inventory_shared_conformance_vector() {
+        let mut ab = [0u8; 2048];
+        add_inventory_entry(
+            &mut ab,
+            "did:plc:alice",
+            "3m2aaaaaaaaa2",
+            "3m2aaaaaaaab2",
+            &[0x11u8; 32],
+        )
+        .unwrap();
+        add_inventory_entry(
+            &mut ab,
+            "did:plc:bob",
+            "3m2aaaaaaaac2",
+            "3m2aaaaaaaad2",
+            &[0x22u8; 32],
+        )
+        .unwrap();
+
+        let mut ba = [0u8; 2048];
+        add_inventory_entry(
+            &mut ba,
+            "did:plc:bob",
+            "3m2aaaaaaaac2",
+            "3m2aaaaaaaad2",
+            &[0x22u8; 32],
+        )
+        .unwrap();
+        add_inventory_entry(
+            &mut ba,
+            "did:plc:alice",
+            "3m2aaaaaaaaa2",
+            "3m2aaaaaaaab2",
+            &[0x11u8; 32],
+        )
+        .unwrap();
+
+        assert_eq!(ab, ba);
+        let expected: [u8; 32] = [
+            0x59, 0xf3, 0xff, 0xc1, 0x85, 0x19, 0xba, 0x4a, 0x64, 0xad, 0x1f, 0x90, 0xc9, 0x0d,
+            0x41, 0x6f, 0xa0, 0x6b, 0x96, 0x7c, 0x10, 0x69, 0x5b, 0xea, 0x70, 0xea, 0x27, 0x70,
+            0xe9, 0x09, 0xc6, 0xb8,
+        ];
+        assert_eq!(petrel_spaces::LtHash::from_state(ab).digest(), expected);
+    }
+
+    #[test]
     fn accepts_a_peer_selected_label_for_a_signed_presentation() {
         // The public minimal_profile interoperability vector, using a peer-selected label.
         let key = "did:key:zDnaerxEGHGe8yDDxEVcNvNRKyyPotnMrBb5saawSY12RkkpS";
