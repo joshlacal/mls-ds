@@ -190,6 +190,31 @@ fn is_publicly_routable_ipv6(ip: Ipv6Addr) -> bool {
 }
 
 /// Build a `reqwest::ClientBuilder` pinned to pre-validated socket addresses with
+/// environment proxies (`.no_proxy()`) and HTTP redirects disabled by construction,
+/// configuring connect, per-read (idle), and optional total request timeouts separately.
+///
+/// Callers may chain additional transport or pool options (such as `.tcp_nodelay(true)`
+/// or `.pool_max_idle_per_host(...)`) before calling `.build()`.
+pub fn pinned_http_client_builder_with_timeouts(
+    host: &str,
+    pinned_addrs: &[SocketAddr],
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    total_timeout: Option<Duration>,
+) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
+        .resolve_to_addrs(host, pinned_addrs);
+    match total_timeout {
+        Some(timeout) => builder.timeout(timeout),
+        None => builder,
+    }
+}
+
+/// Build a `reqwest::ClientBuilder` pinned to pre-validated socket addresses with
 /// environment proxies (`.no_proxy()`) and HTTP redirects disabled by construction.
 ///
 /// Callers may chain additional transport or pool options (such as `.tcp_nodelay(true)`

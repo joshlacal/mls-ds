@@ -789,6 +789,145 @@ async fn cross_instance_revocation_and_retention_floor_evict_affected_sockets_pr
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_instance_revocation_and_retention_floor_evict_under_sustained_commit_wakeups() {
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    };
+
+    std::env::set_var("CHAT_WS_SAFETY_RECONCILE_MS", "60000");
+
+    let (pool, _db) = owned_db("clean_slate_").await;
+    let device_a = http::seed_read_device(&pool).await;
+    let device_b = http::seed_read_device(&pool).await;
+    let unrelated_device = http::seed_read_device(&pool).await;
+
+    let (router, runtime) =
+        http::router_and_runtime_for_authenticated_acceptance(pool.clone()).await;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local listener");
+    let address = listener.local_addr().unwrap();
+    let (shutdown, stopped) = oneshot::channel();
+    let serve_router = router.clone();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, serve_router)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .expect("serve router");
+    });
+    let server = RunningServer {
+        address,
+        router,
+        shutdown: Some(shutdown),
+        task,
+    };
+
+    let session_a = server.bootstrap_session(&device_a).await;
+    let session_b = server.bootstrap_session(&device_b).await;
+
+    let mut socket_a = server
+        .connect_ws(&device_a, &session_a, &session_a.initial_cursor)
+        .await;
+    let mut socket_b = server
+        .connect_ws(&device_b, &session_b, &session_b.initial_cursor)
+        .await;
+    sleep(StdDuration::from_millis(300)).await;
+
+    // Drive durable commits and coordinator wakeups faster than SHARED_POLL_INTERVAL (250ms)
+    // so coordinator_wake.notified() fires continuously throughout both eviction windows.
+    let stop_driver = Arc::new(AtomicBool::new(false));
+    let commit_count = Arc::new(AtomicU64::new(0));
+    let driver_stop = Arc::clone(&stop_driver);
+    let driver_commits = Arc::clone(&commit_count);
+    let driver_pool = pool.clone();
+    let driver_runtime = Arc::clone(&runtime);
+    let driver_device = unrelated_device.account;
+    let driver_task = tokio::spawn(async move {
+        let mut counter = 1_u64;
+        while !driver_stop.load(Ordering::Relaxed) {
+            let issued_at = format!(
+                "2026-09-27T08:34:{:02}.{:06}Z",
+                (counter / 1000) % 60,
+                counter % 1_000_000
+            );
+            insert_direct_event_for_device(&driver_pool, &driver_device, &issued_at).await;
+            driver_runtime.notify_events();
+            driver_commits.fetch_add(1, Ordering::Relaxed);
+            counter += 1;
+            sleep(StdDuration::from_millis(50)).await;
+        }
+    });
+
+    // Wait until the commit driver is actively waking the coordinator.
+    timeout(StdDuration::from_secs(3), async {
+        while commit_count.load(Ordering::Relaxed) < 5 {
+            sleep(StdDuration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("commit driver should start committing promptly");
+
+    let commits_before_revoke = commit_count.load(Ordering::Relaxed);
+
+    // Simulate another server instance revoking device A directly in PostgreSQL.
+    sqlx::query(
+        "UPDATE chat.devices SET status = 'revoked', revoked_at = clock_timestamp() WHERE user_did = $1 AND device_id = $2",
+    )
+    .bind(&device_a.account.did)
+    .bind(device_a.account.device_id)
+    .execute(&pool)
+    .await
+    .expect("revoke device A directly in PG");
+
+    // Device A must still disconnect promptly despite continuous commit wakeups.
+    expect_socket_closed(&mut socket_a, StdDuration::from_secs(3)).await;
+
+    // Device B must remain connected and able to receive events while commits continue.
+    let (_pos_b, issued_b) =
+        insert_direct_event_for_device(&pool, &device_b.account, "2026-09-27T08:35:00.000001Z")
+            .await;
+    let frame_b = recv_event_frame(&mut socket_b, StdDuration::from_secs(3)).await;
+    assert_eq!(
+        frame_b["payload"]["issuedAt"].as_str(),
+        Some(issued_b.as_str())
+    );
+
+    // Advance chat.event_retention.retained_floor past device B's cursor position while
+    // the background commit driver continues waking the coordinator.
+    let mut ret_tx = pool.begin().await.expect("begin retention advance");
+    sqlx::query(
+        "ALTER TABLE chat.inventory_sessions DROP CONSTRAINT inventory_sessions_retention_binding_fk",
+    )
+    .execute(&mut *ret_tx)
+    .await
+    .expect("drop test FK to advance retained_floor");
+    sqlx::query(
+        "UPDATE chat.event_retention SET retained_floor = retained_floor + 100, updated_at = clock_timestamp()",
+    )
+    .execute(&mut *ret_tx)
+    .await
+    .expect("advance retained_floor");
+    ret_tx.commit().await.expect("commit retention advance");
+
+    // Device B must now disconnect promptly via the shared coordinator's cached fence update.
+    expect_socket_closed(&mut socket_b, StdDuration::from_secs(3)).await;
+
+    stop_driver.store(true, Ordering::Relaxed);
+    driver_task
+        .await
+        .expect("background commit driver exited cleanly");
+    assert!(
+        commit_count.load(Ordering::Relaxed) > commits_before_revoke,
+        "background commit driver must have continued committing during eviction"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn out_of_order_commits_across_devices_do_not_skip_earlier_event() {
     std::env::set_var("CHAT_WS_SAFETY_RECONCILE_MS", "60000");
     let (pool, _db) = owned_db("clean_slate_").await;

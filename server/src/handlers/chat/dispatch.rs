@@ -573,6 +573,12 @@ async fn run_coordinator_loop(weak_hub: Weak<DeviceDispatchHub>, pool: DbPool) {
         }
     }
 
+    let mut maintenance_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + SHARED_POLL_INTERVAL,
+        SHARED_POLL_INTERVAL,
+    );
+    maintenance_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
         let Some(hub) = weak_hub.upgrade() else {
             break;
@@ -586,19 +592,10 @@ async fn run_coordinator_loop(weak_hub: Weak<DeviceDispatchHub>, pool: DbPool) {
         }
 
         let coordinator_wake = Arc::clone(&hub.coordinator_wake);
-        let sleep_fut = tokio::time::sleep(SHARED_POLL_INTERVAL);
-        tokio::pin!(sleep_fut);
 
         tokio::select! {
             biased;
-            _ = coordinator_wake.notified() => {
-                if let Some(conn) = poll_conn.as_mut() {
-                    if dispatch_new_events(&hub, conn).await.is_err() {
-                        poll_conn = None;
-                    }
-                }
-            }
-            _ = &mut sleep_fut => {
+            _ = maintenance_interval.tick() => {
                 if let Some(conn) = poll_conn.as_mut() {
                     match load_protocol_fence_from_conn(conn).await {
                         Ok(fence) => {
@@ -614,6 +611,13 @@ async fn run_coordinator_loop(weak_hub: Weak<DeviceDispatchHub>, pool: DbPool) {
                         poll_conn = None;
                         continue;
                     }
+                    if dispatch_new_events(&hub, conn).await.is_err() {
+                        poll_conn = None;
+                    }
+                }
+            }
+            _ = coordinator_wake.notified() => {
+                if let Some(conn) = poll_conn.as_mut() {
                     if dispatch_new_events(&hub, conn).await.is_err() {
                         poll_conn = None;
                     }
