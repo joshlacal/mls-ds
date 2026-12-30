@@ -856,9 +856,9 @@ async fn main() -> anyhow::Result<()> {
 
     // Initialize SSE state for realtime events
     let sse_buffer_size = std::env::var("SSE_BUFFER_SIZE")
-        .unwrap_or_else(|_| "5000".to_string())
+        .unwrap_or_else(|_| "128".to_string())
         .parse()
-        .unwrap_or(5000);
+        .unwrap_or(128);
     let sse_state = Arc::new(realtime::SseState::new(sse_buffer_size));
     tracing::info!("SSE state initialized with buffer size {}", sse_buffer_size);
 

@@ -13,8 +13,10 @@ use axum::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use futures::StreamExt;
 use serde::Deserialize;
-use std::collections::HashMap;
-use tokio::sync::broadcast::{error::RecvError, Receiver};
+use tokio_stream::{
+    wrappers::{errors::BroadcastStreamRecvError, BroadcastStream},
+    StreamMap,
+};
 
 use crate::realtime::StreamEvent;
 use crate::{
@@ -39,9 +41,10 @@ use super::{context, errors::ChatFailure, runtime::ChatRuntime};
 const ENDPOINT: ChatEndpoint = ChatEndpoint::SubscribeEvents;
 const BATCH_SIZE: i64 = 128;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
-// Staggered slightly past HEARTBEAT_INTERVAL so safety reconciliation does not
-// fire on the exact same tick as transport Ping frames.
-const DEFAULT_SAFETY_RECONCILE_INTERVAL: Duration = Duration::from_millis(30_500);
+// Coarse fallback interval when DeviceDispatchHub is active; jittered per
+// connection to avoid synchronized database reconciliation bursts.
+const DEFAULT_SAFETY_RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
+const DEFAULT_SAFETY_RECONCILE_JITTER_MS: u64 = 60_000;
 const MAX_INBOUND_FRAMES_PER_SECOND: u32 = 32;
 const WS_SLOT_RETRY_AFTER_SECS: NonZeroU64 = match NonZeroU64::new(5) {
     Some(secs) => secs,
@@ -82,13 +85,20 @@ fn ticket_error_close_code_and_reason(error: &TicketRepositoryError) -> (u16, &'
     }
 }
 
-fn safety_reconcile_interval() -> Duration {
-    std::env::var("CHAT_WS_SAFETY_RECONCILE_MS")
-        .ok()
+fn resolve_safety_reconcile_interval(env_override: Option<&str>, jitter_ms: u64) -> Duration {
+    env_override
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|&ms| ms > 0)
         .map(Duration::from_millis)
-        .unwrap_or(DEFAULT_SAFETY_RECONCILE_INTERVAL)
+        .unwrap_or_else(|| {
+            DEFAULT_SAFETY_RECONCILE_INTERVAL
+                + Duration::from_millis(jitter_ms % (DEFAULT_SAFETY_RECONCILE_JITTER_MS + 1))
+        })
+}
+
+fn safety_reconcile_interval() -> Duration {
+    let env_override = std::env::var("CHAT_WS_SAFETY_RECONCILE_MS").ok();
+    resolve_safety_reconcile_interval(env_override.as_deref(), rand::random::<u64>())
 }
 
 /// ATProto subscriptions carry two consecutive DAG-CBOR maps in one binary
@@ -390,8 +400,8 @@ async fn stream(
         }
     }
 
-    let mut typing_receivers: HashMap<String, Receiver<StreamEvent>> = HashMap::new();
-    if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_receivers)
+    let mut typing_streams: StreamMap<String, BroadcastStream<StreamEvent>> = StreamMap::new();
+    if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_streams)
         .await
         .is_err()
     {
@@ -417,15 +427,20 @@ async fn stream(
     let mut frame_window = tokio::time::Instant::now();
     let mut frames_in_window = 0;
 
+    let now = crate::sim_hooks::current_utc();
+    if now >= ticket.expires_at {
+        send_close_frame(&mut socket, CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired").await;
+        return;
+    }
+    let until_expiry = (ticket.expires_at - now).to_std().unwrap_or(Duration::ZERO);
+    let ticket_expiry = tokio::time::sleep(until_expiry);
+    tokio::pin!(ticket_expiry);
+
     loop {
-        let now = crate::sim_hooks::current_utc();
-        if now >= ticket.expires_at {
+        if crate::sim_hooks::current_utc() >= ticket.expires_at {
             send_close_frame(&mut socket, CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired").await;
             return;
         }
-        let until_expiry = (ticket.expires_at - now).to_std().unwrap_or(Duration::ZERO);
-        let ticket_expiry = tokio::time::sleep(until_expiry);
-        tokio::pin!(ticket_expiry);
 
         tokio::select! {
             biased;
@@ -461,7 +476,7 @@ async fn stream(
                         }
                         if wake.typing_version != last_typing_version {
                             last_typing_version = wake.typing_version;
-                            if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_receivers)
+                            if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_streams)
                                 .await
                                 .is_err()
                             {
@@ -479,7 +494,8 @@ async fn stream(
             _ = safety_reconcile.tick() => {
                 // Coarse safety-net reconciliation: verify device, ticket, and
                 // protocol/retention fence directly against PostgreSQL and drain
-                // any durable events or typing membership changes.
+                // any durable events. Typing membership refreshes are driven by
+                // `typing_version` updates from `DeviceDispatchHub::notify_device_event`.
                 let mut transaction = match pool.begin().await {
                     Ok(transaction) => transaction,
                     Err(_) => {
@@ -528,15 +544,30 @@ async fn stream(
                         return;
                     }
                 }
-                if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_receivers)
-                    .await
-                    .is_err()
-                {
-                    send_close_frame(&mut socket, close_code::ERROR, "StorageError").await;
-                    return;
+                let current_typing_version = ws_guard.current_wake_state().typing_version;
+                if current_typing_version != last_typing_version {
+                    last_typing_version = current_typing_version;
+                    if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_streams)
+                        .await
+                        .is_err()
+                    {
+                        send_close_frame(&mut socket, close_code::ERROR, "StorageError").await;
+                        return;
+                    }
                 }
             }
-            Some(event) = recv_next_typing(&mut typing_receivers), if !typing_receivers.is_empty() => {
+            Some((conversation_id, item)) = typing_streams.next(), if !typing_streams.is_empty() => {
+                let event = match item {
+                    Ok(event) => event,
+                    Err(BroadcastStreamRecvError::Lagged(skipped)) => {
+                        tracing::debug!(
+                            convo = %crate::crypto::redact_for_log(&conversation_id),
+                            skipped,
+                            "typing broadcast stream lagged"
+                        );
+                        continue;
+                    }
+                };
                 if crate::sim_hooks::current_utc() >= ticket.expires_at {
                     send_close_frame(&mut socket, CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired").await;
                     return;
@@ -597,38 +628,11 @@ fn admit_inbound_frame(
     true
 }
 
-async fn recv_next_typing(
-    receivers: &mut HashMap<String, Receiver<StreamEvent>>,
-) -> Option<StreamEvent> {
-    if receivers.is_empty() {
-        return None;
-    }
-    loop {
-        let mut keys = Vec::with_capacity(receivers.len());
-        let mut futs = Vec::with_capacity(receivers.len());
-        for (conversation_id, rx) in receivers.iter_mut() {
-            keys.push(conversation_id.clone());
-            futs.push(Box::pin(rx.recv()));
-        }
-        let (result, idx, _) = futures::future::select_all(futs).await;
-        match result {
-            Ok(event) => return Some(event),
-            Err(RecvError::Lagged(_)) => continue,
-            Err(RecvError::Closed) => {
-                receivers.remove(&keys[idx]);
-                if receivers.is_empty() {
-                    return None;
-                }
-            }
-        }
-    }
-}
-
 async fn refresh_typing_receivers(
     pool: &DbPool,
     runtime: &ChatRuntime,
     ticket: &ConsumedTicket,
-    receivers: &mut HashMap<String, Receiver<StreamEvent>>,
+    typing_streams: &mut StreamMap<String, BroadcastStream<StreamEvent>>,
 ) -> Result<(), sqlx::Error> {
     let conversations: Vec<uuid::Uuid> = sqlx::query_scalar(
         r#"SELECT DISTINCT conversation_id
@@ -643,11 +647,18 @@ async fn refresh_typing_receivers(
     .await?;
     let entitled: std::collections::HashSet<String> =
         conversations.into_iter().map(|id| id.to_string()).collect();
-    receivers.retain(|conversation_id, _| entitled.contains(conversation_id));
+    let stale: Vec<String> = typing_streams
+        .keys()
+        .filter(|conversation_id| !entitled.contains(*conversation_id))
+        .cloned()
+        .collect();
+    for conversation_id in stale {
+        typing_streams.remove(&conversation_id);
+    }
     for conversation_id in entitled {
-        if let std::collections::hash_map::Entry::Vacant(entry) = receivers.entry(conversation_id) {
-            let rx = runtime.subscribe_typing(entry.key()).await;
-            entry.insert(rx);
+        if !typing_streams.contains_key(&conversation_id) {
+            let rx = runtime.subscribe_typing(&conversation_id).await;
+            typing_streams.insert(conversation_id, BroadcastStream::new(rx));
         }
     }
     Ok(())
@@ -831,6 +842,73 @@ mod frame_tests {
             assert_eq!(reason, expected_reason);
             assert!(!reason.is_empty());
         }
+    }
+
+    #[test]
+    fn safety_reconcile_interval_widens_with_jitter_and_honors_env_override() {
+        assert_eq!(
+            resolve_safety_reconcile_interval(Some("15000"), 12345),
+            Duration::from_millis(15_000)
+        );
+        assert_eq!(
+            resolve_safety_reconcile_interval(Some(" 0 "), 0),
+            DEFAULT_SAFETY_RECONCILE_INTERVAL
+        );
+        let min = resolve_safety_reconcile_interval(None, 0);
+        let max = resolve_safety_reconcile_interval(None, DEFAULT_SAFETY_RECONCILE_JITTER_MS);
+        assert_eq!(min, DEFAULT_SAFETY_RECONCILE_INTERVAL);
+        assert_eq!(
+            max,
+            DEFAULT_SAFETY_RECONCILE_INTERVAL
+                + Duration::from_millis(DEFAULT_SAFETY_RECONCILE_JITTER_MS)
+        );
+        assert!(min >= Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn typing_stream_map_handles_lag_and_removes_closed_streams_in_place() {
+        let (tx_a, rx_a) = tokio::sync::broadcast::channel::<u32>(1);
+        let (tx_b, rx_b) = tokio::sync::broadcast::channel::<u32>(4);
+        let mut map: StreamMap<String, BroadcastStream<u32>> = StreamMap::new();
+        map.insert("convo-a".to_owned(), BroadcastStream::new(rx_a));
+        map.insert("convo-b".to_owned(), BroadcastStream::new(rx_b));
+
+        // Overflow convo-a so its receiver lags while convo-b stays live.
+        let _ = tx_a.send(1);
+        let _ = tx_a.send(2);
+        let _ = tx_b.send(42);
+
+        let mut saw_lagged = false;
+        let mut saw_a_val = false;
+        let mut saw_b = false;
+        while !(saw_lagged && saw_a_val && saw_b) {
+            let (convo_id, item) = map.next().await.expect("streams should yield events");
+            match (convo_id.as_str(), item) {
+                ("convo-a", Err(BroadcastStreamRecvError::Lagged(1))) => {
+                    saw_lagged = true;
+                }
+                ("convo-a", Ok(2)) => {
+                    saw_a_val = true;
+                }
+                ("convo-b", Ok(42)) => {
+                    saw_b = true;
+                }
+                other => panic!("unexpected stream item: {other:?}"),
+            }
+        }
+
+        // Close convo-a and poll the map with convo-b idle so StreamMap removes convo-a in place.
+        drop(tx_a);
+        assert!(tokio::time::timeout(Duration::from_millis(20), map.next())
+            .await
+            .is_err());
+        assert!(!map.contains_key("convo-a"));
+        assert!(map.contains_key("convo-b"));
+
+        let _ = tx_b.send(99);
+        let next = map.next().await.expect("convo-b should still be active");
+        assert_eq!(next.0, "convo-b");
+        assert_eq!(next.1, Ok(99));
     }
 }
 
