@@ -338,6 +338,7 @@ pub struct DsClockCounters {
     #[cfg(feature = "compat-servers")]
     pub(crate) space_did_cache:
         RwLock<HashMap<String, HashMap<String, crate::space_host::SimCachedDidEntry>>>,
+    #[cfg(feature = "compat-servers")]
     pub(crate) space_did_negative_cache:
         RwLock<HashMap<String, HashMap<String, crate::space_host::SimNegativeDidEntry>>>,
 }
@@ -357,6 +358,7 @@ impl DsClockCounters {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        #[cfg(feature = "compat-servers")]
         self.space_did_negative_cache
             .write()
             .unwrap_or_else(|e| e.into_inner())
