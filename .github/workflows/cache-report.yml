@@ -1,0 +1,41 @@
+name: Cache report
+
+# Daily and manual read-only GitHub Actions cache inventory and usage report.
+# Never deletes caches or requests write permissions; publishes a read-only
+# summary table to $GITHUB_STEP_SUMMARY.
+
+on:
+  schedule:
+    - cron: '35 4 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: cache-report-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  report:
+    name: Report GitHub Actions cache usage
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Generate read-only GitHub Actions cache report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+          HIGH_WATERMARK_BYTES: '8053063680'
+          LOW_WATERMARK_BYTES: '7516192768'
+          QUOTA_BYTES: '10737418240'
+        run: python3 .github/scripts/cache-report.py
