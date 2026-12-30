@@ -3073,6 +3073,223 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
                 f"{wf.name} must not add zizmor ignore exceptions",
             )
 
+    @staticmethod
+    def _compile_gha_glob(pattern):
+        parts = ["^"]
+        i = 0
+        n = len(pattern)
+        while i < n:
+            if pattern[i : i + 3] == "**/":
+                parts.append("(?:.*/)?")
+                i += 3
+            elif pattern[i : i + 3] == "/**":
+                parts.append("/.*")
+                i += 3
+            elif pattern[i : i + 2] == "**":
+                parts.append(".*")
+                i += 2
+            elif pattern[i] == "*":
+                parts.append("[^/]*")
+                i += 1
+            elif pattern[i] == "?":
+                parts.append("[^/]")
+                i += 1
+            else:
+                parts.append(re.escape(pattern[i]))
+                i += 1
+        parts.append("$")
+        return re.compile("".join(parts))
+
+    @classmethod
+    def _parse_pr_trigger(cls, workflow_path):
+        on_block = cls._extract_top_level_block(workflow_path.read_text(encoding="utf-8"), "on")
+        lines = on_block.splitlines()
+        pr = None
+        pr_indent = None
+        current_key = None
+        key_indent = None
+
+        def strip_scalar(raw):
+            val = raw.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                return val[1:-1]
+            return val
+
+        for raw_line in lines:
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip(" "))
+            if pr is None:
+                if stripped.startswith("pull_request:"):
+                    pr = {}
+                    pr_indent = indent
+                continue
+            if indent <= pr_indent:
+                break
+            if stripped.startswith("- "):
+                item = stripped[2:].strip()
+                if item and item[0] not in ("'", '"') and " #" in item:
+                    item = item.split(" #", 1)[0].strip()
+                if current_key is not None and key_indent is not None and indent >= key_indent:
+                    pr.setdefault(current_key, []).append(strip_scalar(item))
+                continue
+            if ":" in stripped:
+                key, _, rest = stripped.partition(":")
+                current_key = strip_scalar(key)
+                key_indent = indent
+                rest = rest.strip()
+                if rest and not rest.startswith("#"):
+                    if rest.startswith("[") and rest.endswith("]"):
+                        inner = rest[1:-1].strip()
+                        pr[current_key] = [strip_scalar(x) for x in inner.split(",")] if inner else []
+                    else:
+                        pr[current_key] = strip_scalar(rest)
+                else:
+                    pr[current_key] = []
+        return pr
+
+    @classmethod
+    def _workflow_runs_on_pr(cls, workflow_path, changed_files, event_type="synchronize"):
+        pr = cls._parse_pr_trigger(workflow_path)
+        if pr is None:
+            return False
+        types = pr.get("types")
+        if types is not None and event_type not in types:
+            return False
+        paths = pr.get("paths")
+        if paths is not None:
+            return any(
+                any(cls._compile_gha_glob(pat).match(path) is not None for pat in paths)
+                for path in changed_files
+            )
+        paths_ignore = pr.get("paths-ignore")
+        if paths_ignore is not None:
+            return any(
+                not any(cls._compile_gha_glob(pat).match(path) is not None for pat in paths_ignore)
+                for path in changed_files
+            )
+        return True
+
+    def test_pr_trigger_filters_preserve_security_audit_required_checks_sqlx_and_bot_filter(self):
+        # Required branch-protection check names stay intact in mls-deploy.yml.
+        ruleset = json.loads((REPO / ".github" / "rulesets" / "main-protection.json").read_text(encoding="utf-8"))
+        required_contexts = {
+            check["context"]
+            for rule in ruleset["rules"]
+            if rule.get("type") == "required_status_checks"
+            for check in rule["parameters"]["required_status_checks"]
+        }
+        self.assertEqual(
+            required_contexts,
+            {"Run Tests", "DB-gated regression suites (--include-ignored)"},
+        )
+        for ctx in required_contexts:
+            self.assertIn(f"name: {ctx}", self.workflow_text)
+
+        # Pinned prebuilt sqlx-cli is carried forward across all migration workflows.
+        pinned_install = "taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87"
+        for wf_path in (WORKFLOW, SIBLING_HEADS_WORKFLOW, SIBLING_REPIN_WORKFLOW):
+            text = wf_path.read_text(encoding="utf-8")
+            self.assertNotIn("cargo install sqlx-cli", text, wf_path.name)
+            self.assertIn(pinned_install, text, wf_path.name)
+            self.assertIn("tool: sqlx-cli", text, wf_path.name)
+
+        # Bot filter and docs ignore stay intact in claude-code-review.yml.
+        claude_review = self.workflows_dir / "claude-code-review.yml"
+        claude_text = claude_review.read_text(encoding="utf-8")
+        self.assertIn(
+            "if: github.event.sender.type != 'Bot' && github.event.pull_request.user.type != 'Bot'",
+            claude_text,
+        )
+
+        # sibling-heads.yml is opt-in via the run-sibling-heads label on pull requests.
+        heads_text = SIBLING_HEADS_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn(
+            "if: github.event_name != 'pull_request' || github.event.label.name == 'run-sibling-heads'",
+            heads_text,
+        )
+
+        # security-audit.yml keeps push, schedule, workflow_dispatch, and triggers on
+        # root + harness-specific osv-scanner.toml policies (including #183 paths).
+        security_audit = self.workflows_dir / "security-audit.yml"
+        sec_on = self._extract_top_level_block(security_audit.read_text(encoding="utf-8"), "on")
+        self.assertRegex(sec_on, r"(?m)^  push:$")
+        self.assertRegex(sec_on, r"(?m)^  schedule:$")
+        self.assertRegex(sec_on, r"(?m)^  workflow_dispatch:$")
+        for audit_path in (
+            "Cargo.toml",
+            "server/Cargo.toml",
+            "e2e-tests/Cargo.toml",
+            "e2e-birdaemon/Cargo.toml",
+            "Cargo.lock",
+            "e2e-tests/Cargo.lock",
+            "e2e-birdaemon/Cargo.lock",
+            "deny.toml",
+            "osv-scanner.toml",
+            "e2e-tests/osv-scanner.toml",
+            "e2e-birdaemon/osv-scanner.toml",
+            ".github/sibling-pins.json",
+            ".github/scripts/checkout-siblings.sh",
+            ".github/workflows/security-audit.yml",
+        ):
+            with self.subTest(audit_path=audit_path):
+                self.assertTrue(
+                    self._workflow_runs_on_pr(security_audit, [audit_path]),
+                    f"security-audit.yml must trigger for {audit_path}",
+                )
+
+        # Docs-only PRs skip all PR-triggered workflows on opened/synchronize.
+        workflow_lint = self.workflows_dir / "workflow-lint.yml"
+        pr_workflows = (WORKFLOW, security_audit, claude_review, workflow_lint, SIBLING_HEADS_WORKFLOW)
+        for docs_files in (["README.md"], ["docs/self-hosted-runner.md"], ["docs/guide.md", "README.md"]):
+            for wf_path in pr_workflows:
+                with self.subTest(case="docs-only", files=docs_files, workflow=wf_path.name):
+                    self.assertFalse(
+                        self._workflow_runs_on_pr(wf_path, docs_files),
+                        f"{wf_path.name} should not run on docs-only PR {docs_files}",
+                    )
+
+        # Single-workflow PRs trigger only the matching workflow(s) + lint/review.
+        single_workflow_cases = {
+            ".github/workflows/security-audit.yml": {
+                "mls-deploy.yml": False,
+                "security-audit.yml": True,
+                "workflow-lint.yml": True,
+                "claude-code-review.yml": True,
+                "sibling-heads.yml": False,
+            },
+            ".github/workflows/mls-deploy.yml": {
+                "mls-deploy.yml": True,
+                "security-audit.yml": False,
+                "workflow-lint.yml": True,
+                "claude-code-review.yml": True,
+                "sibling-heads.yml": False,
+            },
+            ".github/workflows/workflow-lint.yml": {
+                "mls-deploy.yml": False,
+                "security-audit.yml": False,
+                "workflow-lint.yml": True,
+                "claude-code-review.yml": True,
+                "sibling-heads.yml": False,
+            },
+            ".github/workflows/claude-code-review.yml": {
+                "mls-deploy.yml": False,
+                "security-audit.yml": False,
+                "workflow-lint.yml": True,
+                "claude-code-review.yml": True,
+                "sibling-heads.yml": False,
+            },
+        }
+        for changed_wf, expected in single_workflow_cases.items():
+            for wf_name, should_run in expected.items():
+                with self.subTest(case="single-workflow", changed=changed_wf, workflow=wf_name):
+                    self.assertEqual(
+                        self._workflow_runs_on_pr(self.workflows_dir / wf_name, [changed_wf]),
+                        should_run,
+                        f"unexpected trigger for {wf_name} when editing only {changed_wf}",
+                    )
+
 
 class RepoHygieneTests(unittest.TestCase):
     script = SCRIPTS / "check_repo_hygiene.py"
