@@ -13,7 +13,10 @@ use crate::blue_catbird::chat::{
 use axum::{
     body::Bytes,
     extract::State,
-    http::{header::CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    http::{
+        header::{CONTENT_LENGTH, CONTENT_TYPE},
+        HeaderMap, HeaderName, HeaderValue, StatusCode,
+    },
     response::{IntoResponse, Response},
 };
 use serde_json::json;
@@ -26,8 +29,8 @@ use crate::{
         validation::CanonicalUuidV4,
     },
     federation::space_read_relay::{
-        relay_space_credential_with_options, relay_space_read_with_headers, RelayCredentialOptions,
-        RelayedCredentialOutput, SpaceRelayError,
+        relay_space_credential_with_options, relay_space_read_stream, RelayCredentialOptions,
+        RelayedCredentialOutput, RelayedSpaceReadStream, SpaceRelayError,
     },
     storage::DbPool,
 };
@@ -258,7 +261,7 @@ async fn relay_read(
         ));
     }
 
-    let relayed = relay_space_read_with_headers(
+    let relayed = relay_space_read_stream(
         input.target_did.as_ref(),
         input.nsid.as_ref(),
         input.query.as_ref().map(|s| s.as_ref()),
@@ -271,8 +274,12 @@ async fn relay_read(
     .await
     .map_err(read_relay_failure)?;
 
+    Ok(stream_read_response(relayed))
+}
+
+fn stream_read_response(relayed: RelayedSpaceReadStream) -> Response {
     let status = StatusCode::from_u16(relayed.status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let mut resp_headers = HeaderMap::with_capacity(8);
+    let mut resp_headers = HeaderMap::with_capacity(9);
     if let Ok(ct) = HeaderValue::from_str(&relayed.content_type) {
         resp_headers.insert(CONTENT_TYPE, ct);
     } else {
@@ -280,6 +287,9 @@ async fn relay_read(
             CONTENT_TYPE,
             HeaderValue::from_static("application/octet-stream"),
         );
+    }
+    if let Some(len) = relayed.content_length {
+        resp_headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
     }
     resp_headers.insert(
         HeaderName::from_static("access-control-expose-headers"),
@@ -301,7 +311,7 @@ async fn relay_read(
         }
     }
 
-    Ok((status, resp_headers, relayed.body).into_response())
+    (status, resp_headers, relayed.body).into_response()
 }
 
 #[cfg(test)]
@@ -596,5 +606,69 @@ mod tests {
         for invalid in [missing_pop_key, at_space_scheme] {
             assert!(serde_json::from_value::<RelaySpaceCredential>(invalid).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn stream_read_response_forwards_headers_content_length_and_body() {
+        let target = "did:web:space-relay-stream-headers.example";
+        let payload = b"streaming-space-blob-bytes";
+        let router = Router::new().route(
+            "/xrpc/com.atproto.space.getBlob",
+            axum::routing::get(move || async move {
+                axum::http::Response::builder()
+                    .status(200)
+                    .header(CONTENT_TYPE, "application/octet-stream")
+                    .header(CONTENT_LENGTH, payload.len().to_string())
+                    .header("atproto-space-commit", "bafycommit")
+                    .header("atproto-space-record", "bafyrecord")
+                    .header("signature-input", "sig1=(\"@status\")")
+                    .header("signature", "sig1=:AA==:")
+                    .header("vary", "Accept-Signature")
+                    .body(axum::body::Body::from(payload.as_slice()))
+                    .unwrap()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        register_test_space_relay_target(
+            target,
+            &format!("http://{}", listener.local_addr().unwrap()),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let relayed = relay_space_read_stream(
+            target,
+            "com.atproto.space.getBlob",
+            None,
+            "credential",
+            "audience",
+            Some("sig1=(\"@status\")"),
+            "signature-input",
+            "signature",
+        )
+        .await
+        .expect("stream relay must succeed");
+        let response = stream_read_response(relayed);
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/octet-stream");
+        assert_eq!(
+            response.headers()[CONTENT_LENGTH],
+            payload.len().to_string().as_str()
+        );
+        assert_eq!(
+            response.headers()["access-control-expose-headers"],
+            "Atproto-Space-Commit, Atproto-Space-Record, Signature-Input, Signature"
+        );
+        assert_eq!(response.headers()["atproto-space-commit"], "bafycommit");
+        assert_eq!(response.headers()["atproto-space-record"], "bafyrecord");
+        assert_eq!(response.headers()["signature-input"], "sig1=(\"@status\")");
+        assert_eq!(response.headers()["signature"], "sig1=:AA==:");
+        assert_eq!(response.headers()["vary"], "Accept-Signature");
+
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), payload);
+        server.abort();
     }
 }
