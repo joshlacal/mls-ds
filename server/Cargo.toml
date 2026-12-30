@@ -69,7 +69,7 @@ petrel-crypto = { path = "../../Petrel/rust/petrel-crypto" }
 petrel-lexicon = { path = "../../Petrel/rust/petrel-lexicon" }
 petrel-spaces = { path = "../../Petrel/rust/petrel-spaces" }
 petrel-catbird = { path = "../../PetrelCatbird/rust/petrel-catbird" }
-labyrinth-protocol = { path = "../../labyrinth/labyrinth-protocol" }
+labyrinth-protocol = { path = "../../labyrinth/labyrinth-protocol", features = ["recovery-storage"] }
 bytes = { workspace = true }
 
 # HTTP client (for DID resolution)

@@ -14,13 +14,13 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use hmac::{Hmac, KeyInit as _, Mac};
+use labyrinth_protocol::{TOMBSTONE_HEADER_PREFIX as HEADER, TOMBSTONE_MAC_DOMAIN as MAC_DOMAIN};
 use sha2::Sha256;
 use sqlx::PgPool;
+use zeroize::Zeroizing;
 
 use super::error::{LabyrinthError, LabyrinthResult};
 
-const HEADER: &str = "catbird-labyrinth-recovery-tombstones-v1";
-const MAC_DOMAIN: &[u8] = b"catbird-labyrinth-recovery-tombstone-mac-v1\0";
 const SEGMENT_BYTES: u64 = 256 * 1024 * 1024;
 type HmacSha256 = Hmac<Sha256>;
 type Key = (String, [u8; 16]);
@@ -72,13 +72,17 @@ pub struct RecoveryTombstones {
     state: Arc<Mutex<JournalState>>,
     path: PathBuf,
     segment_bytes: u64,
-    mac_key: [u8; 32],
+    mac_key: Zeroizing<[u8; 32]>,
 }
 
 impl RecoveryTombstones {
     /// Provision a *new* journal. Production startup calls `open_existing`;
     /// this explicit provisioning path is useful for a new volume or a test.
-    pub fn provision_new(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self, String> {
+    pub fn provision_new(
+        path: impl AsRef<Path>,
+        key: impl Into<Zeroizing<[u8; 32]>>,
+    ) -> Result<Self, String> {
+        let key = key.into();
         let path = path.as_ref();
         create_segment(path, &header_line(&key))?;
         Self::open_existing(path, key)
@@ -86,7 +90,11 @@ impl RecoveryTombstones {
 
     /// Open the v1 base and every linked segment. The base inode lock is
     /// retained for the lifetime of the writer even after a rollover.
-    pub fn open_existing(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self, String> {
+    pub fn open_existing(
+        path: impl AsRef<Path>,
+        key: impl Into<Zeroizing<[u8; 32]>>,
+    ) -> Result<Self, String> {
+        let key = key.into();
         let path = path.as_ref().to_path_buf();
         let root = open_segment(&path)?;
         root.try_lock()
@@ -236,7 +244,7 @@ impl RecoveryTombstones {
         let state = Arc::clone(&self.state);
         let path = self.path.clone();
         let segment_bytes = self.segment_bytes;
-        let mac_key = self.mac_key;
+        let mac_key = self.mac_key.clone();
         let did = did.to_owned();
         tokio::task::spawn_blocking(move || {
             append_batch_locked(&state, &path, segment_bytes, &mac_key, &did, &entries, kind)
