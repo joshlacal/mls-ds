@@ -1934,6 +1934,25 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
         self.assertIn(checksum, lthash_step)
         self.assertNotIn("12-apply-space-write-grant-locks", self.runner_py.read_text())
         self.assertNotIn("12-apply-space-write-grant-locks", self.runner_sh.read_text())
+        readme_lines = (self.cutover_dir / "README.md").read_text().splitlines()
+        step11b_rows = [
+            (idx, line)
+            for idx, line in enumerate(readme_lines)
+            if line.startswith("| `11b-apply-account-deletion-records-migration.sql` | `catbird_mls` |")
+        ]
+        step12_rows = [
+            (idx, line)
+            for idx, line in enumerate(readme_lines)
+            if line.startswith(f"| `{name}` | `catbird_mls` |")
+        ]
+        self.assertEqual(len(step11b_rows), 1)
+        self.assertEqual(len(step12_rows), 1)
+        self.assertLess(step11b_rows[0][0], step12_rows[0][0])
+        step12_row = step12_rows[0][1]
+        self.assertIn("after step 11b", step12_row)
+        self.assertIn("20261229000001_space_write_grant_locks.sql", step12_row)
+        self.assertIn("from 170 to 171 migrations", step12_row)
+        self.assertIn("Read-only preflight by default.", step12_row)
 
     SPACE_HOST_LTHASH_MIGRATIONS = {
         "20261230000001": "20261230000001_space_host_lthash_and_counters.sql",
@@ -1956,6 +1975,25 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
         self.assertEqual(newest, list(self.SPACE_HOST_LTHASH_MIGRATIONS.values())[-1])
         self.assertNotIn("13-apply-space-host-lthash-and-counters", self.runner_py.read_text())
         self.assertNotIn("13-apply-space-host-lthash-and-counters", self.runner_sh.read_text())
+        readme_lines = (self.cutover_dir / "README.md").read_text().splitlines()
+        step12_rows = [
+            (idx, line)
+            for idx, line in enumerate(readme_lines)
+            if line.startswith("| `12-apply-space-write-grant-locks-migration.sql` | `catbird_mls` |")
+        ]
+        step13_rows = [
+            (idx, line)
+            for idx, line in enumerate(readme_lines)
+            if line.startswith(f"| `{name}` | `catbird_mls` |")
+        ]
+        self.assertEqual(len(step12_rows), 1)
+        self.assertEqual(len(step13_rows), 1)
+        self.assertLess(step12_rows[0][0], step13_rows[0][0])
+        step13_row = step13_rows[0][1]
+        self.assertIn("after step 12", step13_row)
+        self.assertIn("20261230000001_space_host_lthash_and_counters.sql", step13_row)
+        self.assertIn("from 171 to 172 migrations", step13_row)
+        self.assertIn("Read-only preflight by default.", step13_row)
 
     def _run_cutover_with_stubs(
         self,
