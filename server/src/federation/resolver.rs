@@ -2339,92 +2339,17 @@ fn derive_ds_did_from_https_endpoint(endpoint: &str) -> Option<String> {
 
 /// Returns `true` if an IPv4 address is non-global (private, loopback, link-local, unspecified, CGNAT, documentation, benchmarking, multicast, or reserved/broadcast).
 pub fn is_non_global_ipv4(v4: &std::net::Ipv4Addr) -> bool {
-    let octets = v4.octets();
-    // 0.0.0.0/8 (unspecified / "this host on this network", RFC 1122)
-    octets[0] == 0
-        // 10.0.0.0/8 (RFC 1918 private)
-        || octets[0] == 10
-        // 127.0.0.0/8 (loopback, RFC 1122)
-        || octets[0] == 127
-        // 100.64.0.0/10 (CGNAT / Shared Address Space, RFC 6598: 100.64.0.0 - 100.127.255.255)
-        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-        // 169.254.0.0/16 (link-local, RFC 3927)
-        || (octets[0] == 169 && octets[1] == 254)
-        // 172.16.0.0/12 (RFC 1918 private: 172.16.0.0 - 172.31.255.255)
-        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
-        // 192.0.0.0/24 (IETF protocol assignments, RFC 6890)
-        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-        // 192.0.2.0/24 (TEST-NET-1 documentation, RFC 5737)
-        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
-        // 192.88.99.0/24 (6to4 Relay Anycast deprecated, RFC 7526)
-        || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
-        // 192.168.0.0/16 (RFC 1918 private)
-        || (octets[0] == 192 && octets[1] == 168)
-        // 198.18.0.0/15 (benchmarking, RFC 2544: 198.18.0.0 - 198.19.255.255)
-        || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
-        // 198.51.100.0/24 (TEST-NET-2 documentation, RFC 5737)
-        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
-        // 203.0.113.0/24 (TEST-NET-3 documentation, RFC 5737)
-        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
-        // 224.0.0.0/4 (multicast, RFC 5771) & 240.0.0.0/4 (reserved / Class E / broadcast, RFC 1112)
-        || octets[0] >= 224
+    !crate::net::ssrf::is_publicly_routable_ip(std::net::IpAddr::V4(*v4))
 }
 
-/// Returns `true` if an IPv6 address is non-global (private, loopback, link-local, unspecified, unique local, IPv4-mapped/compatible non-global, NAT64 non-global, documentation, benchmarking, or discard).
+/// Returns `true` if an IPv6 address is non-global (private, loopback, link-local, unspecified, unique local, IPv4-mapped/compatible non-global, NAT64, Teredo, ORCHIDv2, documentation including RFC 9637 `3fff::/20`, benchmarking, or discard).
 pub fn is_non_global_ipv6(v6: &std::net::Ipv6Addr) -> bool {
-    let segments = v6.segments();
-    // 1. IPv4-mapped IPv6: ::ffff:0:0/96 (RFC 4291)
-    if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-        return is_non_global_ipv4(&mapped_v4);
-    }
-    if let [0, 0, 0, 0, 0, 0xffff, high, low] = segments {
-        let v4 =
-            std::net::Ipv4Addr::new((high >> 8) as u8, high as u8, (low >> 8) as u8, low as u8);
-        return is_non_global_ipv4(&v4);
-    }
-    // 2. IPv4-compatible IPv6 (deprecated RFC 4291): [0, 0, 0, 0, 0, 0, high, low]
-    if let [0, 0, 0, 0, 0, 0, high, low] = segments {
-        if high == 0 && low == 1 {
-            return true; // ::1 loopback
-        }
-        if high == 0 && low == 0 {
-            return true; // :: unspecified
-        }
-        let v4 =
-            std::net::Ipv4Addr::new((high >> 8) as u8, high as u8, (low >> 8) as u8, low as u8);
-        return is_non_global_ipv4(&v4);
-    }
-    // 3. NAT64 well-known prefix: 64:ff9b::/96 (RFC 6052)
-    if let [0x64, 0xff9b, 0, 0, 0, 0, high, low] = segments {
-        let v4 =
-            std::net::Ipv4Addr::new((high >> 8) as u8, high as u8, (low >> 8) as u8, low as u8);
-        return is_non_global_ipv4(&v4);
-    }
-    // 4. Standard IPv6 checks
-    if v6.is_unspecified()
-        || v6.is_loopback()
-        || v6.is_multicast()
-        || v6.is_unicast_link_local()
-        || (segments[0] & 0xfe00) == 0xfc00 // Unique Local (fc00::/7)
-        || (segments[0] & 0xffc0) == 0xfec0 // Site-Local (fec0::/10)
-        || matches!(segments, [0x0100, 0, 0, 0, ..]) // Discard prefix (100::/64)
-        || matches!(segments, [0x2001, 0x0db8, ..]) // Documentation (2001:db8::/32)
-        || matches!(segments, [0x2001, 0x0002, ..]) // Benchmarking (2001:2::/48)
-        || matches!(segments, [0x2002, ..])
-    // 6to4 (2002::/16)
-    {
-        return true;
-    }
-    // Global unicast space must be within 2000::/3
-    (segments[0] & 0xe000) != 0x2000
+    !crate::net::ssrf::is_publicly_routable_ip(std::net::IpAddr::V6(*v6))
 }
 
-/// Returns `true` if the IP is private, loopback, link-local, or unspecified.
+/// Returns `true` if the IP is private, loopback, link-local, unspecified, or otherwise non-global.
 pub fn is_private_ip(ip: &std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => is_non_global_ipv4(v4),
-        std::net::IpAddr::V6(v6) => is_non_global_ipv6(v6),
-    }
+    !crate::net::ssrf::is_publicly_routable_ip(*ip)
 }
 
 fn allow_insecure_http() -> bool {
@@ -2883,30 +2808,26 @@ pub(crate) async fn send_hardened_resolution_request(
                 )),
             })?
         } else {
-            static RESOLUTION_PINNED_POOL: LazyLock<
-                moka::future::Cache<(String, Vec<SocketAddr>), reqwest::Client>,
-            > = LazyLock::new(|| {
-                moka::future::Cache::builder()
-                    .eviction_policy(moka::policy::EvictionPolicy::lru())
-                    .max_capacity(pinned_client_cache_max_capacity())
-                    .time_to_live(pinned_client_cache_ttl())
-                    .build()
-            });
-            let pool_key = (destination.host.clone(), destination.addrs.clone());
+            static RESOLUTION_PINNED_POOL: LazyLock<crate::net::ssrf::PinnedHttpClientPool> =
+                LazyLock::new(|| {
+                    crate::net::ssrf::PinnedHttpClientPool::new(
+                        pinned_client_cache_max_capacity(),
+                        pinned_client_cache_ttl(),
+                    )
+                });
             RESOLUTION_PINNED_POOL
-                .try_get_with(pool_key, async {
-                    reqwest::Client::builder()
-                        .user_agent("catbird-mls-ds/1.0")
-                        .no_proxy()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .resolve_to_addrs(&destination.host, &destination.addrs)
-                        .build()
-                        .map_err(|e| format!("{context}: client build failed: {e}"))
-                })
+                .get_or_build(
+                    &destination.host,
+                    &destination.addrs,
+                    None,
+                    Some("catbird-mls-ds/1.0"),
+                )
                 .await
-                .map_err(|msg| FederationError::ResolutionFailed {
+                .map_err(|e| FederationError::ResolutionFailed {
                     did: did.to_string(),
-                    kind: ResolutionFailureKind::InvalidConfiguration(msg.to_string()),
+                    kind: ResolutionFailureKind::InvalidConfiguration(format!(
+                        "{context}: client build failed: {e}"
+                    )),
                 })?
         };
 
@@ -2923,28 +2844,37 @@ pub(crate) async fn resolve_and_pin_destination(
     Ok((destination.host, destination.addrs))
 }
 
-type PinnedClientKey = (String, Vec<SocketAddr>, Duration, Duration);
+fn configure_federation_pinned_client_builder(
+    mut builder: reqwest::ClientBuilder,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> reqwest::ClientBuilder {
+    builder = builder
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+        .pool_max_idle_per_host(10)
+        .user_agent("catbird-mls-ds/1.0");
+
+    #[cfg(any(test, feature = "test-support"))]
+    if let Ok(ca_path) = std::env::var("REQUEST_FIXTURE_DID_CA_PEM") {
+        if let Ok(ca_bytes) = std::fs::read(&ca_path) {
+            if let Ok(cert) = reqwest::Certificate::from_pem(&ca_bytes) {
+                builder = builder.tls_certs_only([cert]);
+            }
+        }
+    }
+
+    builder
+}
 
 pub(crate) struct PinnedClientCache {
-    cache: moka::future::Cache<PinnedClientKey, reqwest::Client>,
-    #[cfg(test)]
-    builds_by_host: dashmap::DashMap<String, u64>,
-    #[cfg(any(test, feature = "test-support"))]
-    build_count: std::sync::atomic::AtomicU64,
+    pool: crate::net::ssrf::PinnedHttpClientPool<(Duration, Duration)>,
 }
 
 impl PinnedClientCache {
     pub(crate) fn new(max_capacity: u64, ttl: Duration) -> Self {
         Self {
-            cache: moka::future::Cache::builder()
-                .eviction_policy(moka::policy::EvictionPolicy::lru())
-                .max_capacity(max_capacity)
-                .time_to_live(ttl)
-                .build(),
-            #[cfg(any(test, feature = "test-support"))]
-            build_count: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
-            builds_by_host: dashmap::DashMap::new(),
+            pool: crate::net::ssrf::PinnedHttpClientPool::new(max_capacity, ttl),
         }
     }
 
@@ -2955,27 +2885,25 @@ impl PinnedClientCache {
         connect_timeout: Duration,
         request_timeout: Duration,
     ) -> Result<reqwest::Client, FederationError> {
-        let key = (
-            host.to_string(),
-            addrs.to_vec(),
-            connect_timeout,
-            request_timeout,
-        );
-        let host_owned = host.to_string();
-        let addrs_owned = addrs.to_vec();
-        self.cache
-            .try_get_with(key, async move {
-                #[cfg(any(test, feature = "test-support"))]
-                self.build_count
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                #[cfg(test)]
-                {
-                    *self.builds_by_host.entry(host_owned.clone()).or_default() += 1;
-                }
-                build_pinned_client(&host_owned, &addrs_owned, connect_timeout, request_timeout)
-                    .map_err(|e| e.to_string())
-            })
+        self.pool
+            .get_or_try_build(
+                host,
+                addrs,
+                Some(request_timeout),
+                Some("catbird-mls-ds/1.0"),
+                (connect_timeout, request_timeout),
+                |builder| {
+                    configure_federation_pinned_client_builder(
+                        builder,
+                        connect_timeout,
+                        request_timeout,
+                    )
+                    .build()
+                    .map_err(|e| format!("Failed to build pinned HTTP client for {host}: {e}"))
+                },
+            )
             .await
+            .map(|client| client.as_ref().clone())
             .map_err(|msg| FederationError::ResolutionFailed {
                 did: String::new(),
                 kind: ResolutionFailureKind::InvalidConfiguration(msg.to_string()),
@@ -2984,18 +2912,18 @@ impl PinnedClientCache {
 
     #[cfg(test)]
     pub(crate) fn build_count(&self) -> u64 {
-        self.build_count.load(std::sync::atomic::Ordering::SeqCst)
+        self.pool.build_count()
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) async fn run_pending_tasks(&self) {
-        self.cache.run_pending_tasks().await;
+        self.pool.run_pending_tasks().await;
     }
 
     #[cfg(any(test, feature = "test-support"))]
     #[allow(dead_code)] // Used by test-support helper clear_pinned_client_pool_for_test.
     pub(crate) fn invalidate_all(&self) {
-        self.cache.invalidate_all();
+        self.pool.invalidate_all();
     }
 }
 
@@ -3010,10 +2938,7 @@ static PINNED_CLIENT_POOL: LazyLock<PinnedClientCache> = LazyLock::new(|| {
 // host assigned to each request fixture.
 #[cfg(test)]
 pub(crate) fn pinned_client_pool_build_count(host: &str) -> u64 {
-    PINNED_CLIENT_POOL
-        .builds_by_host
-        .get(host)
-        .map_or(0, |count| *count)
+    PINNED_CLIENT_POOL.pool.build_count_for_host(host)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -3066,27 +2991,8 @@ pub(crate) fn build_pinned_client(
         return Ok(client);
     }
 
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(connect_timeout)
-        .timeout(request_timeout)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .pool_max_idle_per_host(10)
-        .user_agent("catbird-mls-ds/1.0");
-    if !addrs.is_empty() {
-        builder = builder.resolve_to_addrs(host, addrs);
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    if let Ok(ca_path) = std::env::var("REQUEST_FIXTURE_DID_CA_PEM") {
-        if let Ok(ca_bytes) = std::fs::read(&ca_path) {
-            if let Ok(cert) = reqwest::Certificate::from_pem(&ca_bytes) {
-                builder = builder.tls_certs_only([cert]);
-            }
-        }
-    }
-
-    builder
+    let builder = crate::net::ssrf::pinned_http_client_builder_without_timeout(host, addrs);
+    configure_federation_pinned_client_builder(builder, connect_timeout, request_timeout)
         .build()
         .map_err(|e| FederationError::ResolutionFailed {
             did: String::new(),
@@ -3119,10 +3025,8 @@ pub fn build_resolver_http_client() -> reqwest::Client {
         if let (Ok(port), Ok(ca_pem)) = (port_str.parse::<u16>(), std::fs::read(&ca_path)) {
             if let Ok(cert) = reqwest::Certificate::from_pem(&ca_pem) {
                 let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-                let mut builder = reqwest::Client::builder()
+                let mut builder = crate::net::ssrf::outbound_http_client_builder()
                     .timeout(Duration::from_secs(10))
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
                     .pool_max_idle_per_host(10)
                     .user_agent("catbird-mls-ds/1.0")
                     .tls_certs_only([cert]);
@@ -3139,10 +3043,8 @@ pub fn build_resolver_http_client() -> reqwest::Client {
     static RESOLVER_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     RESOLVER_HTTP_CLIENT
         .get_or_init(|| {
-            reqwest::Client::builder()
+            crate::net::ssrf::outbound_http_client_builder()
                 .timeout(Duration::from_secs(10))
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
                 .pool_max_idle_per_host(10)
                 .user_agent("catbird-mls-ds/1.0")
                 .build()
@@ -3914,111 +3816,7 @@ mod tests {
     }
 
     use sqlx::postgres::PgPoolOptions;
-    use std::net::IpAddr;
     use uuid::Uuid;
-
-    // -- is_private_ip tests --
-
-    #[test]
-    fn test_loopback_v4_is_private() {
-        assert!(is_private_ip(&"127.0.0.1".parse::<IpAddr>().unwrap()));
-        assert!(is_private_ip(&"127.1.2.3".parse::<IpAddr>().unwrap()));
-    }
-
-    #[test]
-    fn test_10_x_is_private() {
-        assert!(is_private_ip(&"10.0.0.1".parse::<IpAddr>().unwrap()));
-        assert!(is_private_ip(&"10.255.255.255".parse::<IpAddr>().unwrap()));
-    }
-
-    #[test]
-    fn test_192_168_is_private() {
-        assert!(is_private_ip(&"192.168.1.1".parse::<IpAddr>().unwrap()));
-    }
-
-    #[test]
-    fn test_172_16_is_private() {
-        assert!(is_private_ip(&"172.16.0.1".parse::<IpAddr>().unwrap()));
-        assert!(is_private_ip(&"172.31.255.254".parse::<IpAddr>().unwrap()));
-    }
-
-    #[test]
-    fn test_ipv4_cgnat_and_link_local_and_nonglobal() {
-        // CGNAT (100.64.0.0/10)
-        assert!(is_private_ip(&"100.64.0.1".parse::<IpAddr>().unwrap()));
-        assert!(is_private_ip(&"100.127.255.254".parse::<IpAddr>().unwrap()));
-        // Link-local
-        assert!(is_private_ip(&"169.254.1.1".parse::<IpAddr>().unwrap()));
-        // Documentation / benchmarking / multicast / broadcast / 0.0.0.0
-        assert!(is_private_ip(&"0.0.0.0".parse::<IpAddr>().unwrap()));
-        assert!(is_private_ip(&"192.0.2.1".parse::<IpAddr>().unwrap()));
-        assert!(is_private_ip(&"198.18.0.1".parse::<IpAddr>().unwrap()));
-        assert!(is_private_ip(&"198.51.100.1".parse::<IpAddr>().unwrap()));
-        assert!(is_private_ip(&"203.0.113.1".parse::<IpAddr>().unwrap()));
-        assert!(is_private_ip(&"224.0.0.1".parse::<IpAddr>().unwrap()));
-        assert!(is_private_ip(&"240.0.0.1".parse::<IpAddr>().unwrap()));
-        assert!(is_private_ip(&"255.255.255.255".parse::<IpAddr>().unwrap()));
-    }
-
-    #[test]
-    fn test_ipv4_mapped_ipv6_is_properly_classified_and_rejected() {
-        // Mapped loopback
-        assert!(is_private_ip(
-            &"::ffff:127.0.0.1".parse::<IpAddr>().unwrap()
-        ));
-        assert!(is_private_ip(
-            &"::ffff:127.0.0.2".parse::<IpAddr>().unwrap()
-        ));
-        // Mapped RFC 1918
-        assert!(is_private_ip(&"::ffff:10.0.0.1".parse::<IpAddr>().unwrap()));
-        assert!(is_private_ip(
-            &"::ffff:172.16.0.1".parse::<IpAddr>().unwrap()
-        ));
-        assert!(is_private_ip(
-            &"::ffff:192.168.1.1".parse::<IpAddr>().unwrap()
-        ));
-        // Mapped link-local
-        assert!(is_private_ip(
-            &"::ffff:169.254.1.1".parse::<IpAddr>().unwrap()
-        ));
-        // Mapped CGNAT
-        assert!(is_private_ip(
-            &"::ffff:100.64.0.1".parse::<IpAddr>().unwrap()
-        ));
-        assert!(is_private_ip(
-            &"::ffff:100.127.255.254".parse::<IpAddr>().unwrap()
-        ));
-        // Mapped non-global / doc / multicast / 0.0.0.0
-        assert!(is_private_ip(&"::ffff:0.0.0.0".parse::<IpAddr>().unwrap()));
-        assert!(is_private_ip(
-            &"::ffff:192.0.2.1".parse::<IpAddr>().unwrap()
-        ));
-        assert!(is_private_ip(
-            &"::ffff:198.18.0.1".parse::<IpAddr>().unwrap()
-        ));
-        assert!(is_private_ip(
-            &"::ffff:198.51.100.1".parse::<IpAddr>().unwrap()
-        ));
-        assert!(is_private_ip(
-            &"::ffff:203.0.113.1".parse::<IpAddr>().unwrap()
-        ));
-        assert!(is_private_ip(
-            &"::ffff:224.0.0.1".parse::<IpAddr>().unwrap()
-        ));
-        assert!(is_private_ip(
-            &"::ffff:240.0.0.1".parse::<IpAddr>().unwrap()
-        ));
-        assert!(is_private_ip(
-            &"::ffff:255.255.255.255".parse::<IpAddr>().unwrap()
-        ));
-
-        // Mapped public global IPs must NOT be private
-        assert!(!is_private_ip(&"::ffff:8.8.8.8".parse::<IpAddr>().unwrap()));
-        assert!(!is_private_ip(
-            &"::ffff:93.184.216.34".parse::<IpAddr>().unwrap()
-        ));
-        assert!(!is_private_ip(&"::ffff:1.1.1.1".parse::<IpAddr>().unwrap()));
-    }
 
     #[tokio::test]
     async fn test_ssrf_rejects_direct_private_ip_even_if_allowlisted() {
@@ -4056,22 +3854,6 @@ mod tests {
             Some(&allowlist),
         );
         assert!(res2.is_ok());
-    }
-
-    #[test]
-    fn test_loopback_v6_is_private() {
-        assert!(is_private_ip(&"::1".parse::<IpAddr>().unwrap()));
-    }
-
-    #[test]
-    fn test_unspecified_v6_is_private() {
-        assert!(is_private_ip(&"::".parse::<IpAddr>().unwrap()));
-    }
-
-    #[test]
-    fn test_public_ip_not_private() {
-        assert!(!is_private_ip(&"8.8.8.8".parse::<IpAddr>().unwrap()));
-        assert!(!is_private_ip(&"1.1.1.1".parse::<IpAddr>().unwrap()));
     }
 
     // -- validate_endpoint_url tests --
@@ -5490,50 +5272,6 @@ mod tests {
             assert!(
                 result.is_err(),
                 "expected error for private target {target}, got {result:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_is_private_ip_coverage() {
-        for private in [
-            "127.0.0.1",
-            "127.255.255.255",
-            "::1",
-            "10.0.0.1",
-            "10.255.255.254",
-            "172.16.0.1",
-            "172.31.255.254",
-            "192.168.0.1",
-            "192.168.255.254",
-            "169.254.169.254",
-            "fe80::1",
-            "100.64.0.1",
-            "100.127.255.254",
-            "192.0.2.1",
-            "198.51.100.1",
-            "203.0.113.1",
-            "fc00::1",
-            "fd12:3456:789a::1",
-            "::ffff:127.0.0.1",
-            "::ffff:10.0.0.1",
-            "::ffff:169.254.169.254",
-        ] {
-            assert!(
-                is_private_ip(&private.parse::<IpAddr>().unwrap()),
-                "{private}"
-            );
-        }
-        for public in [
-            "8.8.8.8",
-            "1.1.1.1",
-            "93.184.216.34",
-            "2606:4700:4700::1111",
-            "::ffff:8.8.8.8",
-        ] {
-            assert!(
-                !is_private_ip(&public.parse::<IpAddr>().unwrap()),
-                "{public}"
             );
         }
     }

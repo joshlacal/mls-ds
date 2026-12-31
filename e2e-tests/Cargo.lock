@@ -2423,6 +2423,7 @@ dependencies = [
  "elliptic-curve 0.14.3",
  "primeorder 0.14.0",
  "sha2 0.11.0",
+ "signature 3.0.0",
  "wnaf",
 ]
 
@@ -2492,7 +2493,9 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac 0.13.0",
+ "k256",
  "ml-kem",
+ "multibase",
  "p256 0.13.2",
  "p256 0.14.0",
  "serde",
