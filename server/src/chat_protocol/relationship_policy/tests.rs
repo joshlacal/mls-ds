@@ -2528,13 +2528,14 @@ fn public_ip_filter_rejects_every_private_or_reserved_class() {
         "fe80::1",
         "fc00::1",
         "ff02::1",
+        "64:ff9b::808:808",
         "64:ff9b::a00:1",
         "64:ff9b::7f00:1",
         "64:ff9b::a9fe:a9fe",
         "64:ff9b::c000:201",
         "64:ff9b::f000:1",
         "64:ff9b:1::808:808",
-        "::ffff:8.8.8.8",
+        "::ffff:127.0.0.1",
         "2001:db8::1",
         "3fff::1",
         "4000::1",
@@ -2549,7 +2550,7 @@ fn public_ip_filter_rejects_every_private_or_reserved_class() {
     for raw in [
         "1.1.1.1",
         "8.8.8.8",
-        "64:ff9b::808:808",
+        "::ffff:8.8.8.8",
         "2001:4860:4860::8888",
     ] {
         assert!(
