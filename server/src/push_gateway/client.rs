@@ -19,7 +19,6 @@ use std::time::Duration;
 
 use crate::blue_catbird::push::deliver::{Input as Deliver, WakePayload, WakePayloadWakeKind};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use moka::sync::Cache;
 use p256::ecdsa::{signature::Signer, Signature, SigningKey as P256SigningKey};
 use petrel_core::Bytes;
 use serde_json::json;
@@ -27,10 +26,8 @@ use sha2::{Digest as _, Sha256};
 use sqlx::FromRow;
 use uuid::Uuid;
 
-use super::ssrf::{
-    pinned_http_client_builder, validate_push_gateway_url_async, PushGatewaySsrfError,
-    ValidatedGatewayTarget,
-};
+use super::ssrf::{validate_push_gateway_url_async, PushGatewaySsrfError, ValidatedGatewayTarget};
+use crate::net::ssrf::{outbound_http_client_builder, PinnedHttpClientPool};
 use crate::storage::DbPool;
 
 /// Why a wake dispatch stopped, by what a retry could change.
@@ -137,29 +134,11 @@ const PINNED_CLIENT_CACHE_MAX_ENTRIES: u64 = 128;
 /// Evict idle DNS-pinned HTTP clients so stale IP pins do not linger indefinitely.
 const PINNED_CLIENT_CACHE_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 
-type PinnedClientKey = (String, Vec<SocketAddr>);
-
-fn canonical_pinned_addrs(pinned_addrs: &[SocketAddr]) -> Vec<SocketAddr> {
-    let mut addrs = pinned_addrs.to_vec();
-    addrs.sort_unstable();
-    addrs.dedup();
-    addrs
-}
-
-fn build_cached_pinned_http_client(
-    host: &str,
-    pinned_addrs: &[SocketAddr],
-) -> Result<Arc<reqwest::Client>, reqwest::Error> {
-    pinned_http_client_builder(host, pinned_addrs, Duration::from_secs(10))
-        .build()
-        .map(Arc::new)
-}
-
 #[derive(Debug, Clone)]
 pub struct PushGatewayClient {
     service_did: String,
     signing_key: P256SigningKey,
-    pinned_clients: Cache<PinnedClientKey, Arc<reqwest::Client>>,
+    pinned_clients: PinnedHttpClientPool,
 }
 
 #[derive(Debug, FromRow)]
@@ -176,24 +155,28 @@ impl PushGatewayClient {
         Self {
             service_did: crate::identity::canonical_did(&service_did).to_string(),
             signing_key,
-            pinned_clients: Cache::builder()
-                .max_capacity(PINNED_CLIENT_CACHE_MAX_ENTRIES)
-                .time_to_idle(PINNED_CLIENT_CACHE_IDLE_TTL)
-                .build(),
+            pinned_clients: PinnedHttpClientPool::new_with_idle_ttl(
+                PINNED_CLIENT_CACHE_MAX_ENTRIES,
+                PINNED_CLIENT_CACHE_IDLE_TTL,
+            ),
         }
     }
 
-    fn pinned_http_client(
+    async fn pinned_http_client(
         &self,
         host: &str,
         pinned_addrs: &[SocketAddr],
     ) -> Result<Arc<reqwest::Client>, PushDispatchError> {
-        let canonical_addrs = canonical_pinned_addrs(pinned_addrs);
-        let key = (host.to_owned(), canonical_addrs.clone());
         self.pinned_clients
-            .try_get_with(key, || {
-                build_cached_pinned_http_client(host, &canonical_addrs)
-            })
+            .get_or_try_build(
+                host,
+                pinned_addrs,
+                Some(Duration::from_secs(10)),
+                None,
+                (),
+                |builder| builder.build(),
+            )
+            .await
             .map_err(|e| PushDispatchError::Unavailable(e.to_string()))
     }
 
@@ -369,15 +352,15 @@ impl PushGatewayClient {
                 std::sync::OnceLock::new();
             UNPINNED_PUSH_GATEWAY_CLIENT
                 .get_or_init(|| {
-                    reqwest::Client::builder()
-                        .redirect(reqwest::redirect::Policy::none())
+                    outbound_http_client_builder()
                         .timeout(Duration::from_secs(10))
                         .build()
                         .expect("build unpinned push gateway HTTP client")
                 })
                 .clone()
         } else {
-            self.pinned_http_client(&validated.host, &validated.pinned_addrs)?
+            self.pinned_http_client(&validated.host, &validated.pinned_addrs)
+                .await?
                 .as_ref()
                 .clone()
         };
@@ -813,8 +796,8 @@ mod tests {
         assert_eq!(claims["body_sha256"], expected_sha);
     }
 
-    #[test]
-    fn pinned_http_client_reuses_client_for_same_pin_and_misses_on_dns_change() {
+    #[tokio::test]
+    async fn pinned_http_client_reuses_client_for_same_pin_and_misses_on_dns_change() {
         let mut key_bytes = [0u8; 32];
         key_bytes[31] = 9;
         let signing_key = P256SigningKey::from_bytes((&key_bytes).into()).expect("valid P-256 key");
@@ -829,9 +812,11 @@ mod tests {
 
         let first = client
             .pinned_http_client("push.catbird.blue", &[ip_a, ip_b])
+            .await
             .expect("build initial pinned client");
         let second = client
             .pinned_http_client("push.catbird.blue", &[ip_b, ip_a])
+            .await
             .expect("reuse pinned client regardless of DNS round-robin order");
         assert!(
             Arc::ptr_eq(&first, &second),
@@ -841,11 +826,13 @@ mod tests {
         let cloned_gateway_client = client.clone();
         let via_clone = cloned_gateway_client
             .pinned_http_client("push.catbird.blue", &[ip_a, ip_b])
+            .await
             .expect("cloned PushGatewayClient shares pinned client cache");
         assert!(Arc::ptr_eq(&first, &via_clone));
 
         let rotated = client
             .pinned_http_client("push.catbird.blue", &[ip_a, ip_c])
+            .await
             .expect("build new client when DNS IP changes");
         assert!(
             !Arc::ptr_eq(&first, &rotated),
@@ -854,6 +841,7 @@ mod tests {
 
         let other_host = client
             .pinned_http_client("push-alt.catbird.blue", &[ip_a, ip_b])
+            .await
             .expect("build distinct client for another host");
         assert!(
             !Arc::ptr_eq(&first, &other_host),
@@ -871,11 +859,12 @@ mod tests {
             signing_key,
         );
         let host = "push-gateway-proxy-test.example";
-        crate::push_gateway::ssrf::test_support::assert_pinned_client_ignores_env_proxies(
+        crate::push_gateway::ssrf::test_support::assert_pinned_client_ignores_env_proxies_async(
             host,
-            |target_addr| {
+            |target_addr| async move {
                 gateway_client
                     .pinned_http_client(host, &[target_addr])
+                    .await
                     .expect("build pinned push gateway client")
                     .as_ref()
                     .clone()

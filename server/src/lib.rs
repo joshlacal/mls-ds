@@ -35,6 +35,7 @@ pub mod labyrinth;
 pub mod metrics;
 pub mod middleware;
 pub mod moderation;
+pub mod net;
 pub mod push_gateway;
 pub mod realtime;
 pub mod rendezvous;
