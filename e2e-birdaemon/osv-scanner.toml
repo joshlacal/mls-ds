@@ -1,0 +1,159 @@
+# OSV-Scanner configuration scoped exclusively to e2e-birdaemon/Cargo.lock
+# e2e-birdaemon depends on ../BIRDaemon (not checked out in CI) so its lockfile
+# cannot be refreshed independently here. Every waiver is time-boxed
+# (effectiveUntil) so e2e-birdaemon advisories never waive root Cargo.lock.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0190"
+effectiveUntil = 2027-03-29
+reason = "anyhow 1.0.101 is pinned in e2e-birdaemon/Cargo.lock (test harness depending on ../BIRDaemon); refresh lockfile past 1.0.103 before waiver expiration."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0150"
+effectiveUntil = 2027-03-29
+reason = "audiopus_sys 0.2.2 is marked unmaintained upstream (transitive via pinned catbird-mls); no drop-in replacement exists."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0374"
+effectiveUntil = 2027-03-29
+reason = "basic-toml 0.1.10 is marked unmaintained upstream (transitive build/dev dependency via uniffi in catbird-mls); no fixed release exists."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0141"
+effectiveUntil = 2027-03-29
+reason = "bincode 1.3.3 is marked unmaintained upstream (transitive via catbird-mls); no 1.x replacement exists."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+effectiveUntil = 2027-03-29
+reason = "chrono 0.4.43 is marked unmaintained upstream; no fixed release exists."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0105"
+effectiveUntil = 2027-03-29
+reason = "core2 0.4.0 is marked unmaintained upstream (transitive via cid/multihash in catbird-mls); no fixed release exists."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0387"
+effectiveUntil = 2027-03-29
+reason = "crypto-bigint 0.5.5 is pulled transitively by elliptic-curve 0.13 / p256 0.13; no fixed 0.5.x release exists."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0620"
+effectiveUntil = 2027-03-29
+reason = "curve25519-dalek 4.1.3 / 5.0.0 is pinned in e2e-birdaemon/Cargo.lock (test harness only; AVX-512 IFMA is not enabled); refresh lockfile past 5.1.0 before waiver expiration."
+
+[[IgnoredVulns]]
+id = "GHSA-h395-gr6q-cpjc"
+effectiveUntil = 2027-03-29
+reason = "jsonwebtoken 9.3.1 is pinned in e2e-birdaemon/Cargo.lock (test harness depending on ../BIRDaemon); refresh lockfile past 10.3.0 before waiver expiration."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0329"
+effectiveUntil = 2027-03-29
+reason = "libcrux-hmac-drbg 0.0.1 is pinned in e2e-birdaemon/Cargo.lock (test harness depending on ../BIRDaemon); refresh lockfile past 0.0.2 before waiver expiration."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0330"
+effectiveUntil = 2027-03-29
+reason = "libcrux-kem 0.0.9 is pinned in e2e-birdaemon/Cargo.lock (test harness depending on ../BIRDaemon); refresh lockfile past 0.0.10 before waiver expiration."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0331"
+effectiveUntil = 2027-03-29
+reason = "libcrux-kem 0.0.9 is pinned in e2e-birdaemon/Cargo.lock (test harness depending on ../BIRDaemon); refresh lockfile past 0.0.10 before waiver expiration."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0459"
+effectiveUntil = 2027-03-29
+reason = "libsqlite3-sys 0.35.0 is pinned in e2e-birdaemon/Cargo.lock (test harness only; not shipped in production server binaries)."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0463"
+effectiveUntil = 2027-03-29
+reason = "openssl 0.10.75 is pinned in e2e-birdaemon/Cargo.lock (test harness depending on ../BIRDaemon); refresh lockfile past 0.10.80 before waiver expiration."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0473"
+effectiveUntil = 2027-03-29
+reason = "openssl 0.10.75 is pinned in e2e-birdaemon/Cargo.lock (test harness depending on ../BIRDaemon); refresh lockfile past 0.10.80 before waiver expiration."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0474"
+effectiveUntil = 2027-03-29
+reason = "openssl 0.10.75 is pinned in e2e-birdaemon/Cargo.lock (test harness depending on ../BIRDaemon); refresh lockfile past 0.10.80 before waiver expiration."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0475"
+effectiveUntil = 2027-03-29
+reason = "openssl 0.10.75 is pinned in e2e-birdaemon/Cargo.lock (test harness depending on ../BIRDaemon); refresh lockfile past 0.10.80 before waiver expiration."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0476"
+effectiveUntil = 2027-03-29
+reason = "openssl 0.10.75 is pinned in e2e-birdaemon/Cargo.lock (test harness depending on ../BIRDaemon); refresh lockfile past 0.10.80 before waiver expiration."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0477"
+effectiveUntil = 2027-03-29
+reason = "openssl 0.10.75 is pinned in e2e-birdaemon/Cargo.lock (test harness depending on ../BIRDaemon); refresh lockfile past 0.10.80 before waiver expiration."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0478"
+effectiveUntil = 2027-03-29
+reason = "openssl 0.10.75 is pinned in e2e-birdaemon/Cargo.lock (test harness depending on ../BIRDaemon); refresh lockfile past 0.10.80 before waiver expiration."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0479"
+effectiveUntil = 2027-03-29
+reason = "openssl 0.10.75 is pinned in e2e-birdaemon/Cargo.lock (test harness depending on ../BIRDaemon); refresh lockfile past 0.10.80 before waiver expiration."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0436"
+effectiveUntil = 2027-03-29
+reason = "paste 1.0.15 is marked unmaintained upstream (transitive proc-macro dependency); no fixed release exists."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0441"
+effectiveUntil = 2027-03-29
+reason = "pin-utils 0.1.0 is marked unmaintained upstream (transitive via futures-util); no fixed release exists."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0173"
+effectiveUntil = 2027-03-29
+reason = "proc-macro-error2 2.0.1 is marked unmaintained upstream (transitive via hax-lib-macros / openmls_libcrux_crypto); no fixed release exists."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0097"
+effectiveUntil = 2027-03-29
+reason = "rand 0.8.5 / 0.9.2 is pinned in e2e-birdaemon/Cargo.lock (test harness depending on ../BIRDaemon); refresh lockfile past 0.8.6 / 0.9.3 before waiver expiration."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0486"
+effectiveUntil = 2027-03-29
+reason = "rustix 1.1.3 is pinned in e2e-birdaemon/Cargo.lock (test harness depending on ../BIRDaemon); refresh lockfile past 1.1.6 before waiver expiration."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0649"
+effectiveUntil = 2027-03-29
+reason = "serde_json 1.0.149 is pinned in e2e-birdaemon/Cargo.lock (test harness depending on ../BIRDaemon); refresh lockfile past 1.0.157 before waiver expiration."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0650"
+effectiveUntil = 2027-03-29
+reason = "serde_json 1.0.149 is pinned in e2e-birdaemon/Cargo.lock (test harness depending on ../BIRDaemon); refresh lockfile past 1.0.157 before waiver expiration."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0659"
+effectiveUntil = 2027-03-29
+reason = "serde_json 1.0.149 is pinned in e2e-birdaemon/Cargo.lock (test harness depending on ../BIRDaemon); refresh lockfile past 1.0.156 before waiver expiration."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0386"
+effectiveUntil = 2027-03-29
+reason = "tokio 1.49.0 is pinned in e2e-birdaemon/Cargo.lock (test harness depending on ../BIRDaemon); refresh lockfile past 1.51.6 before waiver expiration."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0592"
+effectiveUntil = 2027-03-29
+reason = "url 2.5.8 is pinned in e2e-birdaemon/Cargo.lock (test harness depending on ../BIRDaemon); refresh lockfile past 2.5.9 before waiver expiration."

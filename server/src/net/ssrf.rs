@@ -435,23 +435,6 @@ where
             .map_or(0, |count| *count)
     }
 
-    #[cfg(test)]
-    pub(crate) async fn get_cached(
-        &self,
-        key: &PinnedHttpClientKey<K>,
-    ) -> Option<Arc<reqwest::Client>> {
-        self.cache.get(key).await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn insert_for_test(
-        &self,
-        key: PinnedHttpClientKey<K>,
-        client: Arc<reqwest::Client>,
-    ) {
-        self.cache.insert(key, client).await;
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     #[allow(dead_code)]
     pub fn entry_count(&self) -> u64 {
