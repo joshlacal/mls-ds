@@ -57,7 +57,7 @@ fn audience_matches_any_expected(claimed: &str, expected: &[&str]) -> bool {
 }
 
 /// Authentication errors
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum AuthError {
     #[error("Missing authorization header")]
     MissingAuthHeader,
@@ -810,16 +810,15 @@ impl AuthMiddleware {
                     http_client: reqwest::Client::builder()
                         .timeout(Duration::from_secs(10))
                         .redirect(reqwest::redirect::Policy::none())
+                        .no_proxy()
                         .build()
                         .unwrap_or_else(|_| reqwest::Client::new()),
                 })
                 .http_client
                 .clone()
         } else {
-            reqwest::Client::builder()
+            crate::net::ssrf::outbound_http_client_builder()
                 .timeout(Duration::from_secs(did_resolution_timeout_seconds))
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new())
         };
@@ -1384,33 +1383,54 @@ impl AuthMiddleware {
             )));
         }
 
-        // Check cache first
-        if let Some(cached) = self.cached_did_document(did).await {
-            debug!(
-                did = %crate::crypto::redact_for_log(did),
-                "DID document cache hit"
-            );
-            return Ok(cached);
+        if crate::sim_hooks::active_scoped_clock().is_some_and(|clock| clock.is_deterministic()) {
+            if let Some(cached) = self.cached_did_document(did).await {
+                debug!(
+                    did = %crate::crypto::redact_for_log(did),
+                    "DID document cache hit"
+                );
+                return Ok(cached);
+            }
+            let resolution = self.resolve_did_uncached(did).await;
+            return self.cache_successful_did_resolution(did, resolution).await;
         }
 
+        if !did.starts_with("did:plc:") && !did.starts_with("did:web:") {
+            return Err(AuthError::InvalidDid(format!(
+                "Unsupported DID method: {}",
+                did
+            )));
+        }
+
+        self.did_cache
+            .try_get_with(did.to_string(), async {
+                let doc = self.resolve_did_uncached(did).await?;
+                Ok::<CachedDidDoc, AuthError>(CachedDidDoc::new(
+                    doc,
+                    crate::sim_hooks::current_utc(),
+                ))
+            })
+            .await
+            .map_err(|err| (*err).clone())
+    }
+
+    async fn resolve_did_uncached(&self, did: &str) -> Result<DidDocument, AuthError> {
         debug!(
             did = %crate::crypto::redact_for_log(did),
             "Resolving DID document"
         );
 
         // Resolve based on DID method
-        let resolution = if did.starts_with("did:plc:") {
+        if did.starts_with("did:plc:") {
             self.resolve_plc_did(did).await
         } else if did.starts_with("did:web:") {
             self.resolve_web_did(did).await
         } else {
-            return Err(AuthError::InvalidDid(format!(
+            Err(AuthError::InvalidDid(format!(
                 "Unsupported DID method: {}",
                 did
-            )));
-        };
-
-        self.cache_successful_did_resolution(did, resolution).await
+            )))
+        }
     }
 
     async fn cache_successful_did_resolution(
@@ -1467,21 +1487,24 @@ impl AuthMiddleware {
         cached
     }
 
-    fn build_pinned_did_http_client(
+    async fn build_pinned_did_http_client(
         &self,
         host: &str,
         resolved_addrs: &[std::net::SocketAddr],
     ) -> Result<reqwest::Client, AuthError> {
-        let mut builder = reqwest::Client::builder()
-            .timeout(self.did_resolution_timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy();
-        if host.parse::<std::net::IpAddr>().is_err() {
-            builder = builder.resolve_to_addrs(host, resolved_addrs);
-        }
-        builder.build().map_err(|e| {
-            AuthError::DidResolutionUnavailable(format!("failed to build pinned HTTP client: {e}"))
-        })
+        crate::net::ssrf::shared_pinned_http_client_pool()
+            .get_or_build(
+                host,
+                resolved_addrs,
+                Some(self.did_resolution_timeout),
+                None,
+            )
+            .await
+            .map_err(|e| {
+                AuthError::DidResolutionUnavailable(format!(
+                    "failed to build pinned HTTP client: {e}"
+                ))
+            })
     }
 
     /// Resolve did:plc DID via PLC directory
@@ -1518,7 +1541,8 @@ impl AuthMiddleware {
             self.http_client.clone()
         } else {
             let resolved_addrs = validate_resolved_host_is_public(plc_host, 443).await?;
-            self.build_pinned_did_http_client(plc_host, &resolved_addrs)?
+            self.build_pinned_did_http_client(plc_host, &resolved_addrs)
+                .await?
         };
         let url = format!("https://plc.directory/did:plc:{plc_id}");
 
@@ -1602,7 +1626,8 @@ impl AuthMiddleware {
             self.http_client.clone()
         } else {
             let resolved_addrs = validate_resolved_host_is_public(host, port).await?;
-            self.build_pinned_did_http_client(host, &resolved_addrs)?
+            self.build_pinned_did_http_client(host, &resolved_addrs)
+                .await?
         };
 
         self.send_and_decode_did_document(client.get(parsed.as_str()), |status| {
@@ -2068,7 +2093,7 @@ fn host_is_allowlisted(host: &str, allowlist: &[String]) -> bool {
 }
 
 fn ip_is_disallowed(ip: &std::net::IpAddr) -> bool {
-    !crate::push_gateway::ssrf::is_publicly_routable_ip(*ip)
+    !crate::net::ssrf::is_publicly_routable_ip(*ip)
 }
 
 fn kid_matches(vm_id: &str, kid: &str) -> bool {
@@ -4915,6 +4940,311 @@ pub(crate) mod federation_fixture_tests {
             .await
             .expect("valid bounded JWT must verify");
         assert_eq!(verified.iss, issuer);
+    }
+
+    #[tokio::test]
+    async fn auth_middleware_reuses_pooled_pinned_client_for_same_host_and_addrs() {
+        let middleware = AuthMiddleware::with_config(60, 100, 60);
+        let host = "auth-pool-reuse-test.example";
+        let addr_a: std::net::SocketAddr = "93.184.216.51:443".parse().unwrap();
+        let addr_b: std::net::SocketAddr = "93.184.216.52:443".parse().unwrap();
+
+        let pool = crate::net::ssrf::shared_pinned_http_client_pool();
+        let before = pool.build_count_for_host(host);
+
+        let _ = middleware
+            .build_pinned_did_http_client(host, &[addr_b, addr_a])
+            .await
+            .expect("first pinned DID client");
+        let _ = middleware
+            .build_pinned_did_http_client(&host.to_uppercase(), &[addr_a, addr_b, addr_a])
+            .await
+            .expect("second pinned DID client");
+
+        let after = pool.build_count_for_host(host);
+        assert_eq!(
+            after - before,
+            1,
+            "repeated AuthMiddleware pinned client lookups for the same canonical host/addrs must reuse one pooled client"
+        );
+    }
+
+    #[cfg(feature = "sim")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auth_middleware_coalesces_concurrent_did_misses_and_reuses_pooled_client() {
+        use crate::sim_hooks::{scope_sim_ds, SimDsHooks};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let host = "auth-singleflight-test.example";
+        let did = format!("did:web:{host}");
+        let doc = DidDocument {
+            id: did.clone(),
+            verification_method: Vec::new(),
+            service: Some(vec![Service {
+                id: "#atproto_pds".to_string(),
+                service_type: "AtprotoPersonalDataServer".to_string(),
+                service_endpoint: format!("https://{host}"),
+            }]),
+        };
+        let body = serde_json::to_vec(&doc).expect("serialize DID document");
+        let http_calls = Arc::new(AtomicUsize::new(0));
+        let hooks = Arc::new(SimDsHooks {
+            service_did: "did:web:sim-auth-singleflight.test".into(),
+            self_endpoint: "https://sim-auth-singleflight.test".into(),
+            signing_key_pem: None,
+            group_relay_hmac_secret: None,
+            http_transport: {
+                let http_calls = Arc::clone(&http_calls);
+                Arc::new(move |_| {
+                    http_calls.fetch_add(1, Ordering::SeqCst);
+                    let body = body.clone();
+                    Box::pin(async move {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        http::Response::builder()
+                            .status(StatusCode::OK)
+                            .body(body)
+                            .map_err(|e| e.to_string())
+                    })
+                })
+            },
+            dns_resolver: Arc::new(|_| Ok(vec!["93.184.216.61".parse().unwrap()])),
+            retain_application_ciphertext: false,
+        });
+
+        let middleware = Arc::new(AuthMiddleware::with_config(60, 100, 60));
+        let pool = crate::net::ssrf::shared_pinned_http_client_pool();
+        let builds_before = pool.build_count_for_host(host);
+
+        scope_sim_ds(hooks.clone(), async {
+            let mut tasks = Vec::new();
+            for _ in 0..8 {
+                let mw = Arc::clone(&middleware);
+                let did = did.clone();
+                let hooks = Arc::clone(&hooks);
+                tasks.push(tokio::spawn(async move {
+                    scope_sim_ds(hooks, async move { mw.resolve_did(&did).await }).await
+                }));
+            }
+            for task in tasks {
+                let resolved = task.await.expect("join").expect("resolve DID");
+                assert_eq!(resolved.id, did);
+            }
+            assert_eq!(
+                http_calls.load(Ordering::SeqCst),
+                1,
+                "concurrent cache misses for one DID must coalesce into one upstream HTTP request"
+            );
+
+            // Force a second production miss after invalidation; HTTP call increments to 2
+            // while the pinned reqwest::Client for (host, addrs) is reused without rebuilding.
+            middleware.did_cache.invalidate(&did).await;
+            let resolved_again = middleware.resolve_did(&did).await.expect("re-resolve DID");
+            assert_eq!(resolved_again.id, did);
+            assert_eq!(http_calls.load(Ordering::SeqCst), 2);
+        })
+        .await;
+
+        assert_eq!(
+            pool.build_count_for_host(host) - builds_before,
+            1,
+            "repeated production DID misses to the same (host, addrs) must reuse one pooled client"
+        );
+    }
+
+    #[cfg(feature = "sim")]
+    #[tokio::test]
+    async fn auth_middleware_does_not_cache_failed_did_lookups() {
+        use crate::sim_hooks::{scope_sim_ds, SimDsHooks};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let host = "auth-error-nocache-test.example";
+        let did = format!("did:web:{host}");
+        let doc = DidDocument {
+            id: did.clone(),
+            verification_method: Vec::new(),
+            service: None,
+        };
+        let ok_body = serde_json::to_vec(&doc).expect("serialize DID document");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hooks = Arc::new(SimDsHooks {
+            service_did: "did:web:sim-auth-error.test".into(),
+            self_endpoint: "https://sim-auth-error.test".into(),
+            signing_key_pem: None,
+            group_relay_hmac_secret: None,
+            http_transport: {
+                let calls = Arc::clone(&calls);
+                Arc::new(move |_| {
+                    let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                    let ok_body = ok_body.clone();
+                    Box::pin(async move {
+                        if attempt == 0 {
+                            http::Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .body(b"upstream down".to_vec())
+                                .map_err(|e| e.to_string())
+                        } else {
+                            http::Response::builder()
+                                .status(StatusCode::OK)
+                                .body(ok_body)
+                                .map_err(|e| e.to_string())
+                        }
+                    })
+                })
+            },
+            dns_resolver: Arc::new(|_| Ok(vec!["93.184.216.62".parse().unwrap()])),
+            retain_application_ciphertext: false,
+        });
+
+        let middleware = AuthMiddleware::with_config(60, 100, 60);
+        scope_sim_ds(hooks, async {
+            let err = middleware
+                .resolve_did(&did)
+                .await
+                .expect_err("first lookup must fail on 503");
+            assert!(matches!(err, AuthError::DidResolutionUnavailable(_)));
+            assert!(middleware.did_cache.get(&did).await.is_none());
+
+            let resolved = middleware
+                .resolve_did(&did)
+                .await
+                .expect("subsequent lookup must retry and succeed");
+            assert_eq!(resolved.id, did);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        })
+        .await;
+    }
+
+    #[cfg(feature = "sim")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auth_middleware_singleflight_recovers_when_leader_or_follower_is_cancelled() {
+        use crate::sim_hooks::{scope_sim_ds, SimDsHooks};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let host = "auth-singleflight-cancel-test.example";
+        let did = format!("did:web:{host}");
+        let doc = DidDocument {
+            id: did.clone(),
+            verification_method: Vec::new(),
+            service: None,
+        };
+        let body = serde_json::to_vec(&doc).expect("serialize DID document");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let first_entered = Arc::new(Notify::new());
+        let first_release = Arc::new(Notify::new());
+
+        let hooks = Arc::new(SimDsHooks {
+            service_did: "did:web:sim-auth-cancel.test".into(),
+            self_endpoint: "https://sim-auth-cancel.test".into(),
+            signing_key_pem: None,
+            group_relay_hmac_secret: None,
+            http_transport: {
+                let calls = Arc::clone(&calls);
+                let first_entered = Arc::clone(&first_entered);
+                let first_release = Arc::clone(&first_release);
+                let body = body.clone();
+                Arc::new(move |_| {
+                    let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                    let first_entered = Arc::clone(&first_entered);
+                    let first_release = Arc::clone(&first_release);
+                    let body = body.clone();
+                    Box::pin(async move {
+                        if attempt == 0 {
+                            first_entered.notify_one();
+                            first_release.notified().await;
+                        }
+                        http::Response::builder()
+                            .status(StatusCode::OK)
+                            .body(body)
+                            .map_err(|e| e.to_string())
+                    })
+                })
+            },
+            dns_resolver: Arc::new(|_| Ok(vec!["93.184.216.63".parse().unwrap()])),
+            retain_application_ciphertext: false,
+        });
+
+        let middleware = Arc::new(AuthMiddleware::with_config(60, 100, 60));
+
+        // 1. Leader cancelled mid-flight: coalesced follower must take over and populate cache.
+        let leader = {
+            let mw = Arc::clone(&middleware);
+            let did = did.clone();
+            let hooks = Arc::clone(&hooks);
+            tokio::spawn(async move {
+                scope_sim_ds(hooks, async move { mw.resolve_did(&did).await }).await
+            })
+        };
+        first_entered.notified().await;
+
+        let follower = {
+            let mw = Arc::clone(&middleware);
+            let did = did.clone();
+            let hooks = Arc::clone(&hooks);
+            tokio::spawn(async move {
+                scope_sim_ds(hooks, async move { mw.resolve_did(&did).await }).await
+            })
+        };
+        // Yield briefly so follower enters try_get_with waiter queue behind leader.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        leader.abort();
+        let _ = leader.await;
+
+        let resolved = tokio::time::timeout(Duration::from_secs(5), follower)
+            .await
+            .expect("follower must not hang after leader cancellation")
+            .expect("follower join")
+            .expect("follower must recover and resolve DID");
+        assert_eq!(resolved.id, did);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Subsequent call hits cache without another upstream fetch.
+        scope_sim_ds(hooks.clone(), async {
+            let cached = middleware
+                .resolve_did(&did)
+                .await
+                .expect("cached DID after recovery");
+            assert_eq!(cached.id, did);
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 2. Follower cancelled mid-flight: leader must still complete and populate cache.
+        middleware.did_cache.invalidate(&did).await;
+        calls.store(0, Ordering::SeqCst);
+
+        let leader2 = {
+            let mw = Arc::clone(&middleware);
+            let did = did.clone();
+            let hooks = Arc::clone(&hooks);
+            tokio::spawn(async move {
+                scope_sim_ds(hooks, async move { mw.resolve_did(&did).await }).await
+            })
+        };
+        first_entered.notified().await;
+
+        let follower2 = {
+            let mw = Arc::clone(&middleware);
+            let did = did.clone();
+            let hooks = Arc::clone(&hooks);
+            tokio::spawn(async move {
+                scope_sim_ds(hooks, async move { mw.resolve_did(&did).await }).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        follower2.abort();
+        let _ = follower2.await;
+
+        first_release.notify_one();
+        let resolved2 = tokio::time::timeout(Duration::from_secs(5), leader2)
+            .await
+            .expect("leader must complete after follower cancellation")
+            .expect("leader join")
+            .expect("leader must resolve DID");
+        assert_eq!(resolved2.id, did);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

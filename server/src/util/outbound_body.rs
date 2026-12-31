@@ -1,9 +1,12 @@
+use axum::body::Body;
 use bytes::{Bytes, BytesMut};
+use futures::stream::{self, Stream};
 use serde::de::DeserializeOwned;
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 use tokio::time::Instant;
 
 pub(crate) const DID_DOCUMENT_MAX_BYTES: usize = 256 * 1024;
@@ -37,6 +40,101 @@ impl ResponseBodyBudget {
 
     pub fn deadline(self) -> Instant {
         self.deadline
+    }
+}
+
+/// An explicit response-body limit, per-chunk idle timeout, and total transfer deadline
+/// for streaming an upstream response directly into an `axum::body::Body`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StreamingBodyBudget {
+    max_bytes: usize,
+    idle_timeout: Duration,
+    deadline: Instant,
+}
+
+impl StreamingBodyBudget {
+    pub fn new(max_bytes: usize, idle_timeout: Duration, deadline: Instant) -> Self {
+        Self {
+            max_bytes,
+            idle_timeout,
+            deadline,
+        }
+    }
+
+    pub fn max_bytes(self) -> usize {
+        self.max_bytes
+    }
+
+    pub fn idle_timeout(self) -> Duration {
+        self.idle_timeout
+    }
+
+    pub fn deadline(self) -> Instant {
+        self.deadline
+    }
+}
+
+/// Mid-stream abort reasons emitted when a bounded streaming response cannot complete.
+pub enum StreamBodyError {
+    StreamedTooLarge {
+        observed_at_least_bytes: usize,
+        max_bytes: usize,
+    },
+    LengthOverflow,
+    IdleTimeout,
+    DeadlineExceeded,
+    ReadFailed(reqwest::Error),
+}
+
+impl fmt::Debug for StreamBodyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StreamedTooLarge {
+                observed_at_least_bytes,
+                max_bytes,
+            } => formatter
+                .debug_struct("StreamBodyError::StreamedTooLarge")
+                .field("observed_at_least_bytes", observed_at_least_bytes)
+                .field("max_bytes", max_bytes)
+                .finish(),
+            Self::LengthOverflow => formatter.write_str("StreamBodyError::LengthOverflow"),
+            Self::IdleTimeout => formatter.write_str("StreamBodyError::IdleTimeout"),
+            Self::DeadlineExceeded => formatter.write_str("StreamBodyError::DeadlineExceeded"),
+            Self::ReadFailed(_) => formatter.write_str("StreamBodyError::ReadFailed"),
+        }
+    }
+}
+
+impl fmt::Display for StreamBodyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StreamedTooLarge {
+                observed_at_least_bytes,
+                max_bytes,
+            } => write!(
+                formatter,
+                "outbound response stream reached at least {observed_at_least_bytes} bytes, exceeding limit {max_bytes}"
+            ),
+            Self::LengthOverflow => {
+                formatter.write_str("outbound response stream length arithmetic overflowed")
+            }
+            Self::IdleTimeout => {
+                formatter.write_str("outbound response stream idle chunk timeout exceeded")
+            }
+            Self::DeadlineExceeded => {
+                formatter.write_str("outbound response stream total deadline exceeded")
+            }
+            Self::ReadFailed(_) => formatter.write_str("outbound response stream read failed"),
+        }
+    }
+}
+
+impl Error for StreamBodyError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::ReadFailed(source) => Some(source),
+            _ => None,
+        }
     }
 }
 
@@ -148,6 +246,26 @@ pub async fn collect_bounded(
         .map_err(map_collect_error)
 }
 
+/// Wraps a `reqwest::Response` into a bounded `axum::body::Body` stream that enforces
+/// `max_bytes`, an idle-chunk timeout, and a total transfer deadline without buffering
+/// the entire response in memory.
+///
+/// Declared `Content-Length` violations and already-expired deadlines are rejected
+/// synchronously before returning the streaming body. Mid-stream failures invoke
+/// `on_stream_error` and abort the HTTP response stream.
+pub fn stream_bounded<F>(
+    response: reqwest::Response,
+    budget: StreamingBodyBudget,
+    on_stream_error: F,
+) -> Result<Body, OutboundBodyError>
+where
+    F: FnOnce(&StreamBodyError) + Send + 'static,
+{
+    let stream = stream_source(response, budget, map_stream_error, on_stream_error)
+        .map_err(map_collect_error)?;
+    Ok(Body::from_stream(stream))
+}
+
 /// Collects fully within the bound before attempting JSON deserialization.
 pub(crate) async fn decode_json_bounded<T: DeserializeOwned>(
     mut response: reqwest::Response,
@@ -175,8 +293,9 @@ trait ChunkSource: Unpin {
 
     fn declared_length(&self) -> Option<u64>;
 
-    fn next_chunk(self: Pin<&mut Self>)
-        -> impl Future<Output = Result<Option<Bytes>, Self::Error>>;
+    fn next_chunk(
+        self: Pin<&mut Self>,
+    ) -> impl Future<Output = Result<Option<Bytes>, Self::Error>> + Send;
 }
 
 impl ChunkSource for reqwest::Response {
@@ -188,7 +307,7 @@ impl ChunkSource for reqwest::Response {
 
     fn next_chunk(
         self: Pin<&mut Self>,
-    ) -> impl Future<Output = Result<Option<Bytes>, Self::Error>> {
+    ) -> impl Future<Output = Result<Option<Bytes>, Self::Error>> + Send {
         self.get_mut().chunk()
     }
 }
@@ -328,6 +447,135 @@ async fn summarize_source<S: ChunkSource>(
     }
 }
 
+#[derive(Debug)]
+enum StreamSourceError<E> {
+    StreamedTooLarge {
+        observed_at_least_bytes: usize,
+        max_bytes: usize,
+    },
+    LengthOverflow,
+    IdleTimeout,
+    DeadlineExceeded,
+    ReadFailed(E),
+}
+
+fn stream_source<S, OutErr, MapErr, OnErr>(
+    source: S,
+    budget: StreamingBodyBudget,
+    map_err: MapErr,
+    on_error: OnErr,
+) -> Result<impl Stream<Item = Result<Bytes, OutErr>> + Send + 'static, CollectError<S::Error>>
+where
+    S: ChunkSource + Send + 'static,
+    S::Error: Send + 'static,
+    OutErr: Send + 'static,
+    MapErr: FnOnce(StreamSourceError<S::Error>) -> OutErr + Send + 'static,
+    OnErr: FnOnce(&OutErr) + Send + 'static,
+{
+    if let Some(declared_bytes) = source.declared_length() {
+        if declared_bytes > budget.max_bytes() as u64 {
+            return Err(CollectError::DeclaredTooLarge {
+                declared_bytes,
+                max_bytes: budget.max_bytes(),
+            });
+        }
+    }
+    if Instant::now() >= budget.deadline() {
+        return Err(CollectError::DeadlineExceeded);
+    }
+
+    let state = Some((source, 0usize, budget, map_err, on_error));
+    Ok(stream::unfold(state, |state| async move {
+        let (mut source, received_bytes, budget, map_err, on_error) = state?;
+        let now = Instant::now();
+        if now >= budget.deadline() {
+            let err = map_err(StreamSourceError::DeadlineExceeded);
+            on_error(&err);
+            drop(source);
+            return Some((Err(err), None));
+        }
+
+        let idle_deadline = now + budget.idle_timeout();
+        let (chunk_deadline, is_idle_limit) = if idle_deadline < budget.deadline() {
+            (idle_deadline, true)
+        } else {
+            (budget.deadline(), false)
+        };
+
+        let next =
+            tokio::time::timeout_at(chunk_deadline, Pin::new(&mut source).next_chunk()).await;
+        match next {
+            Err(_) => {
+                let raw_err = if is_idle_limit {
+                    StreamSourceError::IdleTimeout
+                } else {
+                    StreamSourceError::DeadlineExceeded
+                };
+                let err = map_err(raw_err);
+                on_error(&err);
+                drop(source);
+                Some((Err(err), None))
+            }
+            Ok(Err(read_err)) => {
+                let err = map_err(StreamSourceError::ReadFailed(read_err));
+                on_error(&err);
+                drop(source);
+                Some((Err(err), None))
+            }
+            Ok(Ok(None)) => None,
+            Ok(Ok(Some(chunk))) => {
+                match checked_observed_size::<S::Error>(
+                    received_bytes,
+                    chunk.len(),
+                    budget.max_bytes(),
+                ) {
+                    Ok(new_received) => Some((
+                        Ok(chunk),
+                        Some((source, new_received, budget, map_err, on_error)),
+                    )),
+                    Err(CollectError::LengthOverflow) => {
+                        let err = map_err(StreamSourceError::LengthOverflow);
+                        on_error(&err);
+                        drop(source);
+                        Some((Err(err), None))
+                    }
+                    Err(CollectError::StreamedTooLarge {
+                        observed_at_least_bytes,
+                        max_bytes,
+                    }) => {
+                        let err = map_err(StreamSourceError::StreamedTooLarge {
+                            observed_at_least_bytes,
+                            max_bytes,
+                        });
+                        on_error(&err);
+                        drop(source);
+                        Some((Err(err), None))
+                    }
+                    Err(_) => {
+                        unreachable!("checked_observed_size only returns overflow or too large")
+                    }
+                }
+            }
+        }
+    }))
+}
+
+fn map_stream_error(error: StreamSourceError<reqwest::Error>) -> StreamBodyError {
+    match error {
+        StreamSourceError::StreamedTooLarge {
+            observed_at_least_bytes,
+            max_bytes,
+        } => StreamBodyError::StreamedTooLarge {
+            observed_at_least_bytes,
+            max_bytes,
+        },
+        StreamSourceError::LengthOverflow => StreamBodyError::LengthOverflow,
+        StreamSourceError::IdleTimeout => StreamBodyError::IdleTimeout,
+        StreamSourceError::DeadlineExceeded => StreamBodyError::DeadlineExceeded,
+        StreamSourceError::ReadFailed(source) => StreamBodyError::ReadFailed(source),
+    }
+}
+
 fn map_collect_error(error: CollectError<reqwest::Error>) -> OutboundBodyError {
     match error {
         CollectError::DeclaredTooLarge {
@@ -383,7 +631,7 @@ mod tests {
         }
     }
 
-    impl<E: Unpin> ChunkSource for FakeBody<E> {
+    impl<E: Unpin + Send> ChunkSource for FakeBody<E> {
         type Error = E;
 
         fn declared_length(&self) -> Option<u64> {
@@ -745,5 +993,194 @@ mod tests {
         assert!(!format!("{json_error}").contains(body_sentinel));
         assert!(!format!("{json_error:?}").contains(body_sentinel));
         assert!(std::error::Error::source(&json_error).is_some());
+    }
+
+    #[tokio::test]
+    async fn stream_declared_oversize_rejects_without_polling() {
+        let body = FakeBody::<Infallible>::new(Some(5), vec![Ok(Bytes::from_static(b"x"))]);
+        let budget = StreamingBodyBudget::new(
+            4,
+            Duration::from_secs(1),
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        );
+        let result = stream_source(body, budget, |e| e, |_| {});
+        assert!(matches!(
+            result,
+            Err(CollectError::DeclaredTooLarge {
+                declared_bytes: 5,
+                max_bytes: 4
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_steady_progress_past_idle_timeout_succeeds_within_total_deadline() {
+        use futures::StreamExt;
+
+        // 4 chunks spaced 35ms apart = 140ms total, which exceeds the 70ms idle timeout
+        // but stays within the 500ms total deadline.
+        let body = FakeBody::<Infallible>::new(
+            None,
+            vec![
+                Ok(Bytes::from_static(b"aa")),
+                Ok(Bytes::from_static(b"bb")),
+                Ok(Bytes::from_static(b"cc")),
+                Ok(Bytes::from_static(b"dd")),
+            ],
+        )
+        .delayed(Duration::from_millis(35));
+        let budget = StreamingBodyBudget::new(
+            8,
+            Duration::from_millis(70),
+            tokio::time::Instant::now() + Duration::from_millis(500),
+        );
+        let stream = stream_source(body, budget, |e| e, |_| {}).unwrap();
+        futures::pin_mut!(stream);
+
+        let mut received = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            received.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(received, b"aabbccdd");
+    }
+
+    #[tokio::test]
+    async fn stream_stalled_upstream_aborts_at_idle_timeout() {
+        use futures::StreamExt;
+
+        let body = FakeBody::<Infallible>::new(None, vec![Ok(Bytes::from_static(b"slow"))])
+            .delayed(Duration::from_millis(200));
+        let budget = StreamingBodyBudget::new(
+            16,
+            Duration::from_millis(50),
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        );
+        let hook_fired = std::sync::Arc::new(AtomicBool::new(false));
+        let hook_fired_clone = hook_fired.clone();
+        let stream = stream_source(
+            body,
+            budget,
+            |e| e,
+            move |err| {
+                if matches!(err, StreamSourceError::IdleTimeout) {
+                    hook_fired_clone.store(true, Ordering::SeqCst);
+                }
+            },
+        )
+        .unwrap();
+        futures::pin_mut!(stream);
+
+        let item = stream.next().await.expect("expected idle timeout error");
+        assert!(matches!(item, Err(StreamSourceError::IdleTimeout)));
+        assert!(stream.next().await.is_none());
+        assert!(hook_fired.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn stream_slow_trickle_exceeding_total_deadline_aborts() {
+        use futures::StreamExt;
+
+        let body = FakeBody::<Infallible>::new(
+            None,
+            vec![
+                Ok(Bytes::from_static(b"a")),
+                Ok(Bytes::from_static(b"b")),
+                Ok(Bytes::from_static(b"c")),
+                Ok(Bytes::from_static(b"d")),
+            ],
+        )
+        .delayed(Duration::from_millis(40));
+        let budget = StreamingBodyBudget::new(
+            16,
+            Duration::from_millis(200),
+            tokio::time::Instant::now() + Duration::from_millis(100),
+        );
+        let stream = stream_source(body, budget, |e| e, |_| {}).unwrap();
+        futures::pin_mut!(stream);
+
+        let mut saw_deadline = false;
+        while let Some(item) = stream.next().await {
+            if matches!(item, Err(StreamSourceError::DeadlineExceeded)) {
+                saw_deadline = true;
+                break;
+            }
+        }
+        assert!(saw_deadline, "expected DeadlineExceeded on slow trickle");
+    }
+
+    #[tokio::test]
+    async fn stream_crossing_chunk_aborts_and_invokes_error_hook() {
+        use futures::StreamExt;
+
+        let body = FakeBody::<Infallible>::new(
+            None,
+            vec![
+                Ok(Bytes::from_static(b"1234")),
+                Ok(Bytes::from_static(b"56")),
+                Ok(Bytes::from_static(b"never")),
+            ],
+        );
+        let budget = StreamingBodyBudget::new(
+            5,
+            Duration::from_secs(1),
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        );
+        let observed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed_clone = observed.clone();
+        let stream = stream_source(
+            body,
+            budget,
+            |e| e,
+            move |err| {
+                if let StreamSourceError::StreamedTooLarge {
+                    observed_at_least_bytes,
+                    ..
+                } = err
+                {
+                    observed_clone.store(*observed_at_least_bytes, Ordering::SeqCst);
+                }
+            },
+        )
+        .unwrap();
+        futures::pin_mut!(stream);
+
+        assert_eq!(
+            stream.next().await.unwrap().unwrap(),
+            Bytes::from_static(b"1234")
+        );
+        assert!(matches!(
+            stream.next().await.unwrap(),
+            Err(StreamSourceError::StreamedTooLarge {
+                observed_at_least_bytes: 6,
+                max_bytes: 5
+            })
+        ));
+        assert!(stream.next().await.is_none());
+        assert_eq!(observed.load(Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test]
+    async fn stream_body_error_debug_is_source_content_free() {
+        assert_eq!(
+            format!("{:?}", StreamBodyError::IdleTimeout),
+            "StreamBodyError::IdleTimeout"
+        );
+        assert_eq!(
+            format!("{:?}", StreamBodyError::DeadlineExceeded),
+            "StreamBodyError::DeadlineExceeded"
+        );
+        let url_sentinel = "UNIQUE-SECRET-STREAM-URL";
+        let read_source = reqwest::Client::new()
+            .get(format!(
+                "ftp://example.invalid/private?token={url_sentinel}"
+            ))
+            .send()
+            .await
+            .unwrap_err();
+        let read_error = StreamBodyError::ReadFailed(read_source);
+        assert_eq!(format!("{read_error:?}"), "StreamBodyError::ReadFailed");
+        assert!(!format!("{read_error}").contains(url_sentinel));
+        assert!(!format!("{read_error:?}").contains(url_sentinel));
+        assert!(std::error::Error::source(&read_error).is_some());
     }
 }

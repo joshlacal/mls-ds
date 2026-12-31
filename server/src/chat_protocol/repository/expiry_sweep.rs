@@ -545,6 +545,13 @@ pub async fn expire_due_published_requests(
 }
 
 /// Deterministic test entrypoint for sweeping overdue published `C33` direct requests.
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "expiry_sweep helper exercised by unit or test-support suites"
+    )
+)]
 pub async fn sweep_expired_published_direct_requests_for_test(
     pool: &PgPool,
     signer: &super::direct_request_receipts::DirectRequestReceiptSigner,

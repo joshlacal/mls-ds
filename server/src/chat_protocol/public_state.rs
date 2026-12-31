@@ -92,8 +92,13 @@ impl EncodedPublicTreeSummary {
         &self.sha256
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "public_state helper exercised by unit or test-support suites"
+        )
+    )]
     pub(crate) fn into_parts(self) -> (Vec<u8>, [u8; 32]) {
         (self.bytes, self.sha256)
     }
@@ -1313,8 +1318,10 @@ impl VerifiedRecoveryWelcome {
         &self.wire_bytes
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "public_state staged protocol or integration-harness API"
+    )]
     pub(crate) fn inner_bytes(&self) -> &[u8] {
         &self.inner_bytes
     }

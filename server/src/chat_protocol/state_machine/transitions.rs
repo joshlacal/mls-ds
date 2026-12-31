@@ -93,6 +93,10 @@ impl DeviceRevocationEvidence {
     }
 }
 
+#[expect(
+    dead_code,
+    reason = "transitions staged protocol or integration-harness API"
+)]
 impl RequestEvidence {
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
@@ -297,20 +301,14 @@ impl RequestEvidence {
         &self.durable_row_digest
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn request_digest(&self) -> &[u8; 32] {
         &self.request_digest
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn signature(&self) -> &[u8; 64] {
         &self.signature
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn signed_request_bytes(&self) -> &[u8] {
         &self.signed_request_bytes
     }

@@ -1,5 +1,5 @@
 //! Regression table compiled from the production pending-consent policy.
-#![allow(dead_code)]
+#![allow(dead_code, unfulfilled_lint_expectations)]
 pub use catbird_server::sim_hooks;
 #[path = "../src/chat_protocol/model.rs"]
 mod model;
