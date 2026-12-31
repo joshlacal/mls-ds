@@ -20,6 +20,11 @@
             "acknowledge": {
               "type": "ref",
               "ref": "blue.catbird.chat.defs#piggybackedEntryAck"
+            },
+            "delegationToken": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#delegationToken",
+              "description": "Optional single-use ATProto Space delegation JWT (atproto-space-delegation+jwt) for the channel's bound channelSpaceUri under OD-1C server-side enforcement."
             }
           }
         }
@@ -49,6 +54,10 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 9007199254740991
+            },
+            "workspaceHostStaleAllow": {
+              "type": "boolean",
+              "description": "True when mls-ds admitted this channel send under OD-1C Policy B bounded stale-allow while the workspace group-host was unreachable; clients surface a non-blocking outage banner."
             }
           }
         }
@@ -129,6 +138,18 @@
         },
         {
           "name": "RateLimited"
+        },
+        {
+          "name": "ChannelAuthorizationRequired",
+          "description": "OD-1C membership cache is cold or expired for this channel's workspace Space; mint a fresh com.atproto.space.getDelegationToken and retry once."
+        },
+        {
+          "name": "DelegationTokenRejected",
+          "description": "Submitted delegationToken failed validation or was already spent; retry once with a fresh token."
+        },
+        {
+          "name": "ChannelAccessDenied",
+          "description": "Workspace group-host confirmed the caller is no longer authorized to read the channel Space; trigger workspace reconciliation."
         }
       ]
     }

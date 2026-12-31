@@ -260,6 +260,7 @@ mod recovery_plan_fingerprint_tests {
                     locked_at: received_at,
                     locked_head_digest: [0x49; 32],
                 }),
+                exported_ratchet_tree: None,
             },
         }
     }
@@ -712,7 +713,11 @@ mod recovery_plan_fingerprint_tests {
                 panic!("fixture authority");
             };
             assert!(
-                !fulfillment_fingerprint_families_are_closed(&plan.effects, producer),
+                !fulfillment_fingerprint_families_are_closed_for_kind(
+                    ConversationKind::Group,
+                    &plan.effects,
+                    producer
+                ),
                 "the closed-family fence itself must reject, independently of CAS validation"
             );
             assert!(recovery_plan_fingerprint(plan, Some(b"canonical-control")).is_err());

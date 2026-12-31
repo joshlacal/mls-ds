@@ -26,6 +26,11 @@ use crate::{
 
 const MAX_BATCH: i64 = 256;
 const INLINE_MESSAGE_ENTRY_MAX_BYTES: usize = 32 * 1024;
+/// Flush batched `chat.channel_device_cursors` after this many channel events.
+pub(crate) const CHANNEL_CURSOR_FLUSH_BATCH_THRESHOLD: usize = 50;
+/// Periodic flush cadence for idle/low-volume channel cursor updates.
+pub(crate) const CHANNEL_CURSOR_FLUSH_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(5);
 
 #[derive(Clone)]
 pub(crate) struct VisibleEvent {
@@ -33,6 +38,14 @@ pub(crate) struct VisibleEvent {
     pub(crate) payload: ProtocolEventPayload,
     pub(crate) created_at: DateTime<Utc>,
     pub(crate) entry_was_pruned: bool,
+    /// True for channel-scoped events (`chat.channel_events` or
+    /// `chat.channel_close_memberships`), which use in-memory cursors + batched
+    /// `chat.channel_device_cursors` instead of per-event `chat.event_cursor_receipts`.
+    pub(crate) is_channel_event: bool,
+    /// Present for live `chat.channel_events` rows that advance a device's
+    /// durable per-channel cursor; `None` for closed-channel tombstones.
+    pub(crate) channel_conversation_id: Option<uuid::Uuid>,
+    pub(crate) channel_entry_seq: Option<i64>,
     // Only used to verify an existing cursor issued while the entry was visible.
     // This projection must never be part of the outgoing message.
     previous_inline_projection: Option<Box<ProtocolEventPayload>>,
@@ -60,37 +73,153 @@ pub(crate) async fn replay_high_water(
     Ok(high_water.max(ticket.event_position))
 }
 
-/// Freeze the durable replay boundary for this exact device after authority
-/// validation. Scoped to `(user_did, device_id)` in `chat.event_recipients` so
-/// unrelated conversations do not advance this device's high-water mark.
+/// Separate durable replay boundaries for per-device (`event_recipients`) and
+/// channel-scoped (`channel_events` / `channel_close_memberships`) streams.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DeviceReplayHighWater {
+    pub(crate) direct: i64,
+    pub(crate) channel: i64,
+}
+
+/// Freeze the durable replay boundaries for this exact device after authority
+/// validation. Scoped to `(user_did, device_id)` in `chat.event_recipients` and
+/// to entitled channels in `chat.channel_events` so unrelated conversations do
+/// not advance either high-water mark.
 pub(crate) async fn device_replay_high_water(
     transaction: &mut Transaction<'_, Postgres>,
     ticket: &ConsumedTicket,
-    after_position: i64,
+    after_direct_position: i64,
+    after_channel_position: i64,
     cached_fence: Option<&CachedProtocolFence>,
-) -> Result<i64, TicketRepositoryError> {
-    let high_water: i64 = sqlx::query_scalar(
-        r#"SELECT coalesce(max(event_position), 0)::bigint
-             FROM chat.event_recipients
-            WHERE user_did = $1
-              AND device_id = $2
-              AND event_position > $3"#,
+) -> Result<DeviceReplayHighWater, TicketRepositoryError> {
+    let has_channel_events: bool = sqlx::query_scalar(
+        "SELECT to_regclass('chat.channel_events') IS NOT NULL \
+            AND to_regclass('chat.channel_close_memberships') IS NOT NULL",
     )
-    .bind(&ticket.user_did)
-    .bind(ticket.device_id)
-    .bind(after_position)
     .fetch_one(&mut **transaction)
     .await?;
+    let (direct_hw, channel_hw): (i64, i64) = if has_channel_events {
+        let direct: i64 = sqlx::query_scalar(
+            r#"SELECT coalesce(max(event_position), 0)::bigint
+                 FROM chat.event_recipients
+                WHERE user_did = $1
+                  AND device_id = $2
+                  AND event_position > $3"#,
+        )
+        .bind(&ticket.user_did)
+        .bind(ticket.device_id)
+        .bind(after_direct_position)
+        .fetch_one(&mut **transaction)
+        .await?;
+        let channel: i64 = sqlx::query_scalar(
+            r#"SELECT GREATEST(
+                   coalesce((
+                       SELECT max(ce.event_position)
+                         FROM chat.channel_events ce
+                         JOIN chat.events e ON e.event_position = ce.event_position
+                        WHERE e.protocol_instance_id = $3
+                          AND ce.event_position > $4
+                          AND (
+                              EXISTS (
+                                  SELECT 1
+                                    FROM chat.application_intervals ai
+                                   WHERE ai.conversation_id = ce.conversation_id
+                                     AND ai.recipient_did = $1
+                                     AND ai.recipient_device_id = $2
+                                     AND (
+                                         (e.event_kind = 'messageAvailable'
+                                             AND ai.generation = ce.generation
+                                             AND ce.entry_seq IS NOT NULL
+                                             AND ai.start_seq <= ce.entry_seq
+                                             AND (ai.terminal_seq IS NULL OR ce.entry_seq <= ai.terminal_seq))
+                                         OR (e.event_kind <> 'messageAvailable'
+                                             AND ((ce.entry_seq IS NULL AND ai.terminal_seq IS NULL)
+                                                 OR (ce.entry_seq IS NOT NULL
+                                                     AND ai.start_seq <= ce.entry_seq
+                                                     AND (ai.terminal_seq IS NULL OR ce.entry_seq <= ai.terminal_seq))))
+                                     )
+                              )
+                              OR (e.event_kind <> 'messageAvailable' AND (
+                                  EXISTS (
+                                      SELECT 1
+                                        FROM chat.application_schedule_terminal_proofs tp
+                                       WHERE tp.conversation_id = ce.conversation_id
+                                         AND tp.recipient_did = $1
+                                         AND tp.recipient_device_id = $2
+                                         AND ce.entry_seq IS NOT NULL
+                                         AND ce.entry_seq <= tp.terminal_seq
+                                  )
+                                  OR EXISTS (
+                                      SELECT 1
+                                        FROM chat.participants p
+                                       WHERE p.conversation_id = ce.conversation_id
+                                         AND p.user_did = $1
+                                         AND p.current_membership
+                                         AND e.created_at >= p.created_at
+                                  )
+                              ))
+                              OR EXISTS (
+                                  SELECT 1
+                                    FROM chat.conversations rc
+                                    JOIN chat.remote_group_memberships rm
+                                      ON rm.conversation_id = rc.conversation_id
+                                   WHERE rc.conversation_id = ce.conversation_id
+                                     AND rc.kind = 'channel'
+                                     AND rc.is_remote
+                                     AND rm.user_did = $1
+                                     AND rm.status = 'active'
+                                     AND (
+                                         e.event_kind <> 'messageAvailable'
+                                         OR ce.entry_seq IS NULL
+                                         OR ce.entry_seq >= rm.evidence_seq
+                                     )
+                              )
+                          )
+                   ), 0),
+                   coalesce((
+                       SELECT max(ccm.event_position)
+                         FROM chat.channel_close_memberships ccm
+                        WHERE ccm.user_did = $1
+                          AND ccm.device_id = $2
+                          AND ccm.event_position > $4
+                   ), 0)
+               )::bigint"#,
+        )
+        .bind(&ticket.user_did)
+        .bind(ticket.device_id)
+        .bind(ticket.protocol_instance_id)
+        .bind(after_channel_position)
+        .fetch_one(&mut **transaction)
+        .await?;
+        (direct, channel)
+    } else {
+        let direct: i64 = sqlx::query_scalar(
+            r#"SELECT coalesce(max(event_position), 0)::bigint
+                 FROM chat.event_recipients
+                WHERE user_did = $1
+                  AND device_id = $2
+                  AND event_position > $3"#,
+        )
+        .bind(&ticket.user_did)
+        .bind(ticket.device_id)
+        .bind(after_direct_position)
+        .fetch_one(&mut **transaction)
+        .await?;
+        (direct, after_channel_position)
+    };
     let observed_at = crate::sim_hooks::current_utc();
     revalidate_consumed_ticket_with_fence(
         transaction,
         ticket,
-        after_position,
+        after_direct_position.min(after_channel_position),
         observed_at,
         cached_fence,
     )
     .await?;
-    Ok(high_water.max(after_position))
+    Ok(DeviceReplayHighWater {
+        direct: direct_hw.max(after_direct_position),
+        channel: channel_hw.max(after_channel_position),
+    })
 }
 
 /// Read one ordered, exact-device-visible batch. `through_position` is an
@@ -111,6 +240,8 @@ pub(crate) async fn visible_events(
         transaction,
         ticket,
         after_position,
+        after_position,
+        through_position,
         through_position,
         limit,
         None,
@@ -118,16 +249,21 @@ pub(crate) async fn visible_events(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn visible_events_with_fence(
     transaction: &mut Transaction<'_, Postgres>,
     ticket: &ConsumedTicket,
-    after_position: i64,
-    through_position: i64,
+    after_direct_position: i64,
+    after_channel_position: i64,
+    through_direct_position: i64,
+    through_channel_position: i64,
     limit: i64,
     cached_fence: Option<&CachedProtocolFence>,
 ) -> Result<Vec<VisibleEvent>, TicketRepositoryError> {
-    if after_position < ticket.event_position
-        || through_position < after_position
+    if after_direct_position < ticket.event_position
+        || after_channel_position < ticket.event_position
+        || through_direct_position < after_direct_position
+        || through_channel_position < after_channel_position
         || !(1..=MAX_BATCH).contains(&limit)
     {
         return Err(TicketRepositoryError::InvalidReceipt);
@@ -136,14 +272,176 @@ pub(crate) async fn visible_events_with_fence(
     revalidate_consumed_ticket_with_fence(
         transaction,
         ticket,
-        after_position,
+        after_direct_position.min(after_channel_position),
         observed_at,
         cached_fence,
     )
     .await?;
-    let rows = sqlx::query(
+    let has_channel_events: bool = sqlx::query_scalar(
+        "SELECT to_regclass('chat.channel_events') IS NOT NULL \
+            AND to_regclass('chat.channel_close_memberships') IS NOT NULL",
+    )
+    .fetch_one(&mut **transaction)
+    .await?;
+    let sql = if has_channel_events {
+        r#"SELECT event_position, payload_bytes, payload_sha256, created_at,
+                  is_channel_event, channel_conversation_id, channel_entry_seq
+             FROM (
+                 SELECT event.event_position,
+                        event.payload_bytes,
+                        event.payload_sha256,
+                        event.created_at,
+                        FALSE AS is_channel_event,
+                        NULL::uuid AS channel_conversation_id,
+                        NULL::bigint AS channel_entry_seq
+                   FROM chat.event_recipients recipient
+                   JOIN chat.events event USING (event_position)
+                   JOIN chat.inventory_sessions session ON session.inventory_session_id = $7
+                  WHERE recipient.user_did = $1
+                    AND recipient.device_id = $2
+                    AND event.protocol_instance_id = $3
+                    AND event.event_position > $4
+                    AND event.event_position <= $5
+                    AND (session.supported_protocol_versions IS NULL
+                         OR event.event_kind IN ('watermark', 'conversationClosed', 'joinRequest')
+                         OR EXISTS (SELECT 1 FROM chat.conversations c
+                             WHERE c.conversation_id = COALESCE(
+                                 CASE
+                                     WHEN (convert_from(event.payload_bytes, 'UTF8')::jsonb->>'conversationId')
+                                          ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                                     THEN (convert_from(event.payload_bytes, 'UTF8')::jsonb->>'conversationId')::uuid
+                                 END,
+                                 (SELECT w.conversation_id FROM chat.welcome_bundles w
+                                  WHERE w.welcome_id = CASE
+                                      WHEN (convert_from(event.payload_bytes, 'UTF8')::jsonb->>'welcomeId')
+                                           ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                                      THEN (convert_from(event.payload_bytes, 'UTF8')::jsonb->>'welcomeId')::uuid
+                                  END))
+                               AND c.protocol_version = ANY(session.supported_protocol_versions)))
+                 UNION ALL
+                 SELECT event.event_position,
+                        event.payload_bytes,
+                        event.payload_sha256,
+                        event.created_at,
+                        TRUE AS is_channel_event,
+                        ce.conversation_id AS channel_conversation_id,
+                        ce.entry_seq AS channel_entry_seq
+                   FROM chat.channel_events ce
+                   JOIN chat.events event ON event.event_position = ce.event_position
+                   JOIN chat.inventory_sessions session ON session.inventory_session_id = $7
+                  WHERE event.protocol_instance_id = $3
+                    AND event.event_position > $8
+                    AND event.event_position <= $9
+                    AND (session.supported_protocol_versions IS NULL
+                         OR event.event_kind IN ('watermark', 'conversationClosed', 'joinRequest')
+                         OR EXISTS (SELECT 1 FROM chat.conversations c
+                             WHERE c.conversation_id = ce.conversation_id
+                               AND c.protocol_version = ANY(session.supported_protocol_versions)))
+                    AND (
+                        (
+                            event.event_kind = 'messageAvailable'
+                            AND (
+                                EXISTS (
+                                    SELECT 1
+                                      FROM chat.application_intervals ai
+                                     WHERE ai.conversation_id = ce.conversation_id
+                                       AND ai.generation = ce.generation
+                                       AND ai.recipient_did = $1
+                                       AND ai.recipient_device_id = $2
+                                       AND ce.entry_seq IS NOT NULL
+                                       AND ai.start_seq <= ce.entry_seq
+                                       AND (ai.terminal_seq IS NULL OR ce.entry_seq <= ai.terminal_seq)
+                                )
+                                OR EXISTS (
+                                    SELECT 1
+                                      FROM chat.conversations rc
+                                      JOIN chat.remote_group_memberships rm
+                                        ON rm.conversation_id = rc.conversation_id
+                                     WHERE rc.conversation_id = ce.conversation_id
+                                       AND rc.kind = 'channel'
+                                       AND rc.is_remote
+                                       AND rm.user_did = $1
+                                       AND rm.status = 'active'
+                                       AND (ce.entry_seq IS NULL OR ce.entry_seq >= rm.evidence_seq)
+                                )
+                            )
+                        )
+                        OR (
+                            event.event_kind <> 'messageAvailable'
+                            AND (
+                                EXISTS (
+                                    SELECT 1
+                                      FROM chat.application_intervals ai
+                                     WHERE ai.conversation_id = ce.conversation_id
+                                       AND ai.recipient_did = $1
+                                       AND ai.recipient_device_id = $2
+                                       AND (
+                                           (ce.entry_seq IS NULL AND ai.terminal_seq IS NULL)
+                                           OR (ce.entry_seq IS NOT NULL
+                                               AND ai.start_seq <= ce.entry_seq
+                                               AND (ai.terminal_seq IS NULL OR ce.entry_seq <= ai.terminal_seq))
+                                       )
+                                )
+                                OR EXISTS (
+                                    SELECT 1
+                                      FROM chat.application_schedule_terminal_proofs tp
+                                     WHERE tp.conversation_id = ce.conversation_id
+                                       AND tp.recipient_did = $1
+                                       AND tp.recipient_device_id = $2
+                                       AND ce.entry_seq IS NOT NULL
+                                       AND ce.entry_seq <= tp.terminal_seq
+                                )
+                                OR EXISTS (
+                                    SELECT 1
+                                      FROM chat.participants p
+                                     WHERE p.conversation_id = ce.conversation_id
+                                       AND p.user_did = $1
+                                       AND p.current_membership
+                                       AND event.created_at >= p.created_at
+                                )
+                                OR EXISTS (
+                                    SELECT 1
+                                      FROM chat.conversations rc
+                                      JOIN chat.remote_group_memberships rm
+                                        ON rm.conversation_id = rc.conversation_id
+                                     WHERE rc.conversation_id = ce.conversation_id
+                                       AND rc.kind = 'channel'
+                                       AND rc.is_remote
+                                       AND rm.user_did = $1
+                                       AND rm.status = 'active'
+                                )
+                            )
+                        )
+                    )
+                 UNION ALL
+                 SELECT event.event_position,
+                        event.payload_bytes,
+                        event.payload_sha256,
+                        event.created_at,
+                        TRUE AS is_channel_event,
+                        NULL::uuid AS channel_conversation_id,
+                        NULL::bigint AS channel_entry_seq
+                   FROM chat.channel_close_memberships ccm
+                   JOIN chat.events event ON event.event_position = ccm.event_position
+                  WHERE ccm.user_did = $1
+                    AND ccm.device_id = $2
+                    AND event.protocol_instance_id = $3
+                    AND event.event_position > $8
+                    AND event.event_position <= $9
+                    AND event.event_kind = 'conversationClosed'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM chat.channel_events ce_dup
+                         WHERE ce_dup.event_position = ccm.event_position
+                    )
+             ) AS combined
+            ORDER BY event_position
+            LIMIT $6"#
+    } else {
         r#"SELECT event.event_position, event.payload_bytes,
-                  event.payload_sha256, event.created_at
+                  event.payload_sha256, event.created_at,
+                  FALSE AS is_channel_event,
+                  NULL::uuid AS channel_conversation_id,
+                  NULL::bigint AS channel_entry_seq
              FROM chat.event_recipients recipient
              JOIN chat.events event USING (event_position)
              JOIN chat.inventory_sessions session ON session.inventory_session_id = $7
@@ -169,17 +467,20 @@ pub(crate) async fn visible_events_with_fence(
                             END))
                          AND c.protocol_version = ANY(session.supported_protocol_versions)))
             ORDER BY event.event_position
-            LIMIT $6"#,
-    )
-    .bind(&ticket.user_did)
-    .bind(ticket.device_id)
-    .bind(ticket.protocol_instance_id)
-    .bind(after_position)
-    .bind(through_position)
-    .bind(limit)
-    .bind(ticket.inventory_session_id)
-    .fetch_all(&mut **transaction)
-    .await?;
+            LIMIT $6"#
+    };
+    let rows = sqlx::query(sql)
+        .bind(&ticket.user_did)
+        .bind(ticket.device_id)
+        .bind(ticket.protocol_instance_id)
+        .bind(after_direct_position)
+        .bind(through_direct_position)
+        .bind(limit)
+        .bind(ticket.inventory_session_id)
+        .bind(after_channel_position)
+        .bind(through_channel_position)
+        .fetch_all(&mut **transaction)
+        .await?;
 
     let mut events: Vec<VisibleEvent> = rows
         .into_iter()
@@ -199,6 +500,9 @@ pub(crate) async fn visible_events_with_fence(
                 payload,
                 created_at: row.try_get("created_at")?,
                 entry_was_pruned: false,
+                is_channel_event: row.try_get("is_channel_event")?,
+                channel_conversation_id: row.try_get("channel_conversation_id")?,
+                channel_entry_seq: row.try_get("channel_entry_seq")?,
                 previous_inline_projection: None,
             })
         })
@@ -218,13 +522,15 @@ pub(super) async fn current_inline_rooms(
         return Ok(Vec::new());
     }
     // A sender may already hold the room lock and need our device lock to fan
-    // out its event. Deliver lean notices for contended rooms without waiting,
-    // and verify current entry-read authority through the canonical
-    // `lock_entry_membership_scope` gate (which enforces quarantine, reset,
-    // removal, and close-interval boundaries).
+    // out its event. Deliver lean notices for contended non-channel rooms
+    // without waiting, NEVER take `FOR UPDATE` on `channel` heads (their
+    // events never lock device rows), and verify current entry-read authority
+    // through the canonical `lock_entry_membership_scope` gate (which enforces
+    // quarantine, reset, removal, and close-interval boundaries).
     let current_rooms: Vec<uuid::Uuid> = sqlx::query_scalar(
         "SELECT conversation_id FROM chat.conversations
           WHERE conversation_id = ANY($1::uuid[])
+            AND kind <> 'channel'
           ORDER BY conversation_id FOR UPDATE SKIP LOCKED",
     )
     .bind(conversations)
@@ -243,6 +549,26 @@ pub(super) async fn current_inline_rooms(
             open_rooms.push(room);
         }
     }
+    let open_channels: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT c.conversation_id
+           FROM chat.conversations c
+          WHERE c.conversation_id = ANY($1::uuid[])
+            AND c.kind = 'channel'
+            AND EXISTS (
+                SELECT 1 FROM chat.application_intervals i
+                 WHERE i.conversation_id = c.conversation_id
+                   AND i.recipient_did = $2
+                   AND i.recipient_device_id = $3
+                   AND i.terminal_seq IS NULL
+            )
+          ORDER BY c.conversation_id",
+    )
+    .bind(conversations)
+    .bind(user_did)
+    .bind(device_id)
+    .fetch_all(&mut **transaction)
+    .await?;
+    open_rooms.extend(open_channels);
 
     Ok(open_rooms)
 }
@@ -472,9 +798,85 @@ pub(crate) async fn ensure_initial_receipt(
     .await
 }
 
+/// Derive a session-bound, deterministic in-memory wire cursor for a channel
+/// event. Uses the session-invariant sealed snapshot ciphertext + nonce (so
+/// resuming from either the snapshot cursor or any later durable receipt on
+/// the same `inventory_session_id` produces the exact same cursor for a given
+/// `event_position`) with zero DB queries or locks.
+fn derive_channel_cursor(ticket: &ConsumedTicket, event_position: i64) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"CATBIRD-CHAT-CHANNEL-CURSOR-V1\0");
+    hasher.update(ticket.inventory_session_id.as_bytes());
+    hasher.update(ticket.device_id.as_bytes());
+    hasher.update(ticket.snapshot_cursor_nonce);
+    hasher.update(&ticket.snapshot_cursor_ciphertext);
+    hasher.update(event_position.to_be_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+    URL_SAFE_NO_PAD.encode(digest)
+}
+
+/// Materialize a channel-scoped event envelope purely in memory: zero DB
+/// writes, zero `chat.inventory_sessions FOR UPDATE` lock, and zero
+/// `chat.event_cursor_receipts` row. Durable channel progress is persisted in
+/// batched upserts via [`flush_channel_device_cursors`].
+pub(crate) fn materialize_channel_envelope(
+    ticket: &ConsumedTicket,
+    event: VisibleEvent,
+    previous_cursor: &str,
+) -> Result<(SubscriptionMessage, String), TicketRepositoryError> {
+    if crate::sim_hooks::current_utc() >= ticket.expires_at {
+        return Err(TicketRepositoryError::TicketExpired);
+    }
+    let cursor = derive_channel_cursor(ticket, event.event_position);
+    let message = SubscriptionMessage::EventEnvelope(Box::new(EventEnvelope {
+        created_at: chrono_to_canonical_datetime(event.created_at),
+        cursor: cursor.clone(),
+        payload: event.payload,
+        previous_cursor: previous_cursor.into(),
+        extra_data: None,
+    }));
+    Ok((message, cursor))
+}
+
+/// Flush pending per-(device, channel) stream cursors in one batched `UNNEST`
+/// upsert into `chat.channel_device_cursors`. Clears `pending` on commit.
+pub(crate) async fn flush_channel_device_cursors(
+    pool: &sqlx::PgPool,
+    ticket: &ConsumedTicket,
+    pending: &mut std::collections::HashMap<uuid::Uuid, (i64, Option<i64>)>,
+) -> Result<usize, TicketRepositoryError> {
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    let mut entries: Vec<(uuid::Uuid, i64, Option<i64>)> = pending
+        .iter()
+        .map(|(cid, (pos, seq))| (*cid, *pos, *seq))
+        .collect();
+    entries.sort_by_key(|(cid, _, _)| *cid);
+    let mut tx = pool.begin().await?;
+    let now = crate::sim_hooks::current_utc();
+    super::delivery::upsert_channel_device_cursors(
+        &mut tx,
+        &ticket.user_did,
+        ticket.device_id,
+        &entries,
+        now,
+    )
+    .await
+    .map_err(|err| match err {
+        super::delivery::DeliveryRepositoryError::Database(db) => {
+            TicketRepositoryError::Database(db)
+        }
+        _ => TicketRepositoryError::InvalidReceipt,
+    })?;
+    tx.commit().await?;
+    pending.clear();
+    Ok(entries.len())
+}
+
 /// Materialize or replay one cursor-bound generated envelope. Delegates to
-/// [`materialize_envelopes_batch`] so single-event callers share the exact same
-/// receipt verification and sealing logic.
+/// [`materialize_envelopes_batch_with_durable_predecessor`] so single-event
+/// callers share the exact same receipt verification and sealing logic.
 #[expect(
     dead_code,
     reason = "subscription staged protocol or integration-harness API"
@@ -487,10 +889,11 @@ pub(crate) async fn materialize_envelope(
     previous_cursor_hash: [u8; 32],
     sealer: &CursorSealer,
 ) -> Result<(SubscriptionMessage, String, [u8; 32]), TicketRepositoryError> {
-    let mut batch = materialize_envelopes_batch(
+    let mut batch = materialize_envelopes_batch_with_durable_predecessor(
         transaction,
         ticket,
         vec![event],
+        previous_cursor,
         previous_cursor,
         previous_cursor_hash,
         sealer,
@@ -503,11 +906,19 @@ pub(crate) async fn materialize_envelope(
 /// transaction: locks `chat.inventory_sessions` once, fetches all existing
 /// receipts for the batch in one set-based query, verifies/seals the cursor
 /// chain in order, and inserts all new receipts in one batch query.
-pub(crate) async fn materialize_envelopes_batch(
+///
+/// Separates the first frame's contiguous wire `initial_wire_previous_cursor` (which may be an in-memory
+/// channel cursor) from `initial_durable_previous_cursor` (the exact receipt
+/// predecessor whose SHA-256 equals `initial_previous_cursor_hash`).
+///
+/// Subsequent events in the same contiguous non-channel batch have
+/// `wire_previous_cursor == durable_previous_cursor` and seal identically.
+pub(crate) async fn materialize_envelopes_batch_with_durable_predecessor(
     transaction: &mut Transaction<'_, Postgres>,
     ticket: &ConsumedTicket,
     events: Vec<VisibleEvent>,
-    initial_previous_cursor: &str,
+    initial_wire_previous_cursor: &str,
+    initial_durable_previous_cursor: &str,
     initial_previous_cursor_hash: [u8; 32],
     sealer: &CursorSealer,
 ) -> Result<Vec<(SubscriptionMessage, String, [u8; 32])>, TicketRepositoryError> {
@@ -553,7 +964,8 @@ pub(crate) async fn materialize_envelopes_batch(
     }
 
     let created_at = crate::sim_hooks::current_utc();
-    let mut prev_cursor = initial_previous_cursor.to_owned();
+    let mut prev_wire_cursor = initial_wire_previous_cursor.to_owned();
+    let mut prev_durable_cursor = initial_durable_previous_cursor.to_owned();
     let mut prev_hash = initial_previous_cursor_hash;
     let mut results = Vec::with_capacity(events.len());
     let mut new_receipts = Vec::new();
@@ -627,10 +1039,20 @@ pub(crate) async fn materialize_envelopes_batch(
             created_at: chrono_to_canonical_datetime(event_created_at),
             cursor: cursor.clone(),
             payload: event.payload,
-            previous_cursor: prev_cursor.as_str().into(),
+            previous_cursor: prev_wire_cursor.as_str().into(),
             extra_data: None,
         }));
-        let canonical_bytes = catbird_server::atproto_conv::wire_json_bytes(&message)
+        let durable_message = if prev_wire_cursor == prev_durable_cursor {
+            None
+        } else {
+            let mut durable = message.clone();
+            if let SubscriptionMessage::EventEnvelope(env) = &mut durable {
+                env.previous_cursor = prev_durable_cursor.as_str().into();
+            }
+            Some(durable)
+        };
+        let sealed_message = durable_message.as_ref().unwrap_or(&message);
+        let canonical_bytes = catbird_server::atproto_conv::wire_json_bytes(sealed_message)
             .map_err(|_| TicketRepositoryError::InvalidReceipt)?;
         let envelope_hash: [u8; 32] = Sha256::digest(&canonical_bytes).into();
 
@@ -654,11 +1076,14 @@ pub(crate) async fn materialize_envelopes_batch(
                             == expected_envelope_hash)
                     };
 
-                let mut matched = matches_known_variant(&message)?;
+                let mut matched = matches_known_variant(sealed_message)?;
+                if !matched && durable_message.is_some() {
+                    matched = matches_known_variant(&message)?;
+                }
                 if !matched {
                     // Pre-WP-1 receipts were sealed over the lean `{conversationId, seq}`
                     // `messageAvailableEvent` before inline `entry` hydration existed.
-                    let mut stripped = message.clone();
+                    let mut stripped = sealed_message.clone();
                     if let SubscriptionMessage::EventEnvelope(env) = &mut stripped {
                         if let ProtocolEventPayload::MessageAvailableEvent(msg) = &mut env.payload {
                             if msg.entry.is_some() || msg.sequencer_receipt.is_some() {
@@ -673,7 +1098,7 @@ pub(crate) async fn materialize_envelopes_batch(
                     if let Some(previous_payload) = event.previous_inline_projection {
                         // A current membership change can narrow this replay. Verify
                         // the original digest privately, then return the lean message.
-                        let mut previous = message.clone();
+                        let mut previous = sealed_message.clone();
                         if let SubscriptionMessage::EventEnvelope(env) = &mut previous {
                             env.payload = *previous_payload;
                             matched = matches_known_variant(&previous)?;
@@ -718,7 +1143,8 @@ pub(crate) async fn materialize_envelopes_batch(
             });
         }
 
-        prev_cursor = cursor.clone();
+        prev_wire_cursor = cursor.clone();
+        prev_durable_cursor = cursor.clone();
         prev_hash = cursor_hash;
         results.push((message, cursor, cursor_hash));
     }

@@ -199,13 +199,17 @@ pub(in crate::chat_protocol::state_machine::executor) mod prior_bound {
             ));
         }
 
+        let conversation_kind = plan.state().kind;
         // The arm's own family, derived by exact typed shape and cardinality.
         let own = match own_kind {
             OwnFamilyKind::None => None,
             OwnFamilyKind::Acceptance => Some(classify_own_acceptance_family(effects, prior)?),
-            OwnFamilyKind::LeafRecoveryFulfillment => {
-                Some(classify_own_fulfillment_family(effects, prior, producer)?)
-            }
+            OwnFamilyKind::LeafRecoveryFulfillment => Some(classify_own_fulfillment_family(
+                conversation_kind,
+                effects,
+                prior,
+                producer,
+            )?),
         };
 
         let mut request_keys: BTreeMap<([u8; 16], [u8; 32]), (LeafRecoveryKind, bool)> =
@@ -249,7 +253,8 @@ pub(in crate::chat_protocol::state_machine::executor) mod prior_bound {
             };
             if !recovery_request_identity_is_unchanged(before_request, after_request)
                 || before_request.status != RecoveryRequestStatus::Open
-                || !crate::chat_protocol::state_machine::recovery_coordinate_matches_prior(
+                || !crate::chat_protocol::state_machine::recovery_coordinate_matches_prior_for_kind(
+                    conversation_kind,
                     before_request.kind,
                     &before_request.bound_coordinate,
                     prior,
@@ -311,7 +316,8 @@ pub(in crate::chat_protocol::state_machine::executor) mod prior_bound {
             };
             if !recovery_reservation_identity_is_unchanged(before_reservation, after_reservation)
                 || before_reservation.status != ReservationStatus::Active
-                || !crate::chat_protocol::state_machine::recovery_coordinate_matches_prior(
+                || !crate::chat_protocol::state_machine::recovery_coordinate_matches_prior_for_kind(
+                    conversation_kind,
                     req_kind,
                     &before_reservation.bound_coordinate,
                     prior,
@@ -466,7 +472,8 @@ pub(in crate::chat_protocol::state_machine::executor) mod prior_bound {
                     || binding.target != reservation.target
                     || binding.target_key_id != origin_key_id
                     || binding.target_auth_generation != origin_auth_generation
-                    || !crate::chat_protocol::state_machine::recovery_coordinate_matches_prior(
+                    || !crate::chat_protocol::state_machine::recovery_coordinate_matches_prior_for_kind(
+                        conversation_kind,
                         request.kind,
                         &binding.bound_coordinate,
                         prior,
@@ -607,6 +614,7 @@ pub(in crate::chat_protocol::state_machine::executor) mod prior_bound {
     /// Its terminal must be the exact producer transition — an `Expiry` terminal
     /// is never the fulfilling device's own work.
     fn classify_own_fulfillment_family(
+        conversation_kind: ConversationKind,
         effects: &TransitionEffects,
         prior: &PublicGroupSnapshotCoordinate,
         producer: &crate::chat_protocol::state_machine::TransitionEvidence,
@@ -622,7 +630,8 @@ pub(in crate::chat_protocol::state_machine::executor) mod prior_bound {
                 continue;
             }
             if !recovery_request_identity_is_unchanged(before, after)
-                || !crate::chat_protocol::state_machine::recovery_coordinate_matches_prior(
+                || !crate::chat_protocol::state_machine::recovery_coordinate_matches_prior_for_kind(
+                    conversation_kind,
                     before.kind,
                     &before.bound_coordinate,
                     prior,
@@ -658,7 +667,8 @@ pub(in crate::chat_protocol::state_machine::executor) mod prior_bound {
             if before.status != ReservationStatus::Active
                 || after.status != ReservationStatus::Consumed
                 || !recovery_reservation_identity_is_unchanged(before, after)
-                || !crate::chat_protocol::state_machine::recovery_coordinate_matches_prior(
+                || !crate::chat_protocol::state_machine::recovery_coordinate_matches_prior_for_kind(
+                    conversation_kind,
                     own_request.kind,
                     &before.bound_coordinate,
                     prior,

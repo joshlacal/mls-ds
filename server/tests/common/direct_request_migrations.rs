@@ -46,7 +46,7 @@ pub fn reviewed_baseline() -> [BaselineMigration; 14] {
     ]
 }
 
-pub fn reviewed_request_migrations() -> [BaselineMigration; 85] {
+pub fn reviewed_request_migrations() -> [BaselineMigration; 90] {
     [
         baseline!(20260919000001, "direct request preparation", "20260919000001_direct_request_preparation.sql", "d4d3527aa77b8fe91d8d754f72290b682571cc6731866d72c059f10d4b2f7cf8ef629069737addeedaabd6f6eee682ca"),
         baseline!(20260919000002, "direct request publication", "20260919000002_direct_request_publication.sql", "7fda0b09fcdef20e4da2e1701f6a56c12f636f7881b46e2f6e249cb0d5fc2aa63c734dc07cbb543169398253e29cec9e"),
@@ -133,6 +133,11 @@ pub fn reviewed_request_migrations() -> [BaselineMigration; 85] {
         baseline!(20261224000001, "restore historical bootstrap invitation quota", "20261224000001_restore_historical_bootstrap_invitation_quota.sql", "a512e32e58d75c467cbbcf1d2e87db18fc3ffe7e341d38ee4fe7ab16f14f9c24a20e04056fcf98b131a3b8bc7dcab9c2"),
         baseline!(20261225000001, "chat account deletion records", "20261225000001_chat_account_deletion_records.sql", "218375d326eac1fb2b356a53af80b6037cce607bbfec67e2250b7ae92b05010ca758ad7fe344415905bf867c80e7704e"),
         baseline!(20261229000001, "space write grant locks", "20261229000001_space_write_grant_locks.sql", "75562e1cad8d31b0d409bf2e4a35c1ef53d082739907f4bf57b98756ad194d195c231a46e55c33487d103a4c2d4b04ad"),
+        baseline!(20261231000001, "channel kind and moderator role", "20261231000001_channel_kind_and_moderator_role.sql", "da5bee8cd1ab3c5f7a4a3575721c642d94e06ac9d2ed677c0d9d2d881c2349fa30c8ffc732833a88ecfe48e0b6ddaf1c"),
+        baseline!(20261231000002, "channel events", "20261231000002_channel_events.sql", "d041ac03dbfad11da575ada3282dfe5f35a5acf8cc2167325be1ebfc60394a660488ec4674be7bae32f34d246332cd40"),
+        baseline!(20261231000003, "channel scaling v4", "20261231000003_channel_scaling_v4.sql", "65a999ab5e4ece43932db765e403888b88420559d54684c3f83f9c63b3af1ba676a56a722203a6c939bda3b2916ec20b"),
+        baseline!(20261231000004, "channel od1c workspace binding", "20261231000004_channel_od1c_workspace_binding.sql", "22416582397078a75f233e59226a41b78bb93eb7fb2f5733b8112f93993195c6cbc90504e5a4f820bd9cca3b2cea216d"),
+        baseline!(20261231000005, "channel validate constraints", "20261231000005_channel_validate_constraints.sql", "da1f9b96308628b68a4c83a74fece87abc5d060820ebe6c13528177bed0d2128ac62ff0b810a66491cea47a5f61e1f5b"),
     ]
 }
 pub fn reviewed_auth_replay_prerequisite() -> BaselineMigration {

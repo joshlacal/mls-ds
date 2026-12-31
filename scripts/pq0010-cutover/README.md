@@ -29,6 +29,7 @@ Catbird Chat is cutting over from the interim OpenMLS 0.9 post-quantum cipher su
 | `10-apply-reset-sequencer-migration.sql` | `catbird_mls` | Run by hand after step 09, and only before deploying an image containing Workstream C P2-5a (optional immutable `new_sequencer_did` column on `chat.reset_requests` and local-takeover preservation of `historical_bootstrap_last_seq`). Applies `20261215000002_reset_request_sequencer_migration.sql` and records its sqlx SHA-384 checksum, taking the database from 167 to 168 migrations. Read-only preflight by default. |
 | `11-apply-import-invitation-quota-migration.sql` | `catbird_mls` | Run by hand after step 10, and only before deploying an image that contains the import invitation-limit repair. Applies `20261224000001_restore_historical_bootstrap_invitation_quota.sql` (replaces one function; no table or row changes) and records its sqlx SHA-384 checksum, taking the database from 168 to 169 migrations. Read-only preflight by default. |
 | `11b-apply-account-deletion-records-migration.sql` | `catbird_mls` | Run by hand after step 11, and only before deploying an image that serves `blue.catbird.chat.deleteAccountData`. Applies `20261225000001_chat_account_deletion_records.sql` (adds two chat tables and copies the run-once deletion guards into one of them; existing tables are unchanged) and records its sqlx SHA-384 checksum, taking the database from 169 to 170 migrations. Read-only preflight by default. |
+| `13-apply-channel-migrations.sql` | `catbird_mls` | Run by hand after step 12 with `catbird-mls-server.service` stopped, and only before deploying an image that serves channels. Applies the five channel migrations (`20261231000001` through `20261231000005`), one transaction each, and records their sqlx SHA-384 checksums, taking the database from 171 to 176 migrations. Resumes after a failure. Read-only preflight by default. |
 | `run_pq0010_cutover.py` / `run-pq0010-cutover.sh` | All 3 DBs + Valkey DB 1 | Orchestrates `--dry-run` (`ROLLBACK`) or `--execute-pq0010-cutover` (`BGSAVE`, `pg_dump -Fc` + `pg_restore --list`, systemd quiesce check, `COMMIT`, post-cutover gate, and pre/post `nest` Valkey + Postgres session assertions). |
 | `purge_test_pds_spaces.py` | Swan / PDSes | **Gap 5** allowlist-gated read-only inventory (`--dry-run`) and authenticated XRPC cleanup (`--execute`) of test `blue.catbird.circle*` / `blue.catbird.labyrinth.*` Spaces and `blue.catbird.labyrinth.mailboxKeys` records (never touching non-Catbird Spaces or logging out `nest` sessions). |
 
@@ -180,6 +181,19 @@ sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -d catbird_mls 
   -f ./scripts/pq0010-cutover/12-apply-space-write-grant-locks-migration.sql
 sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -v pq0010_commit=1 -d catbird_mls \
   -f ./scripts/pq0010-cutover/12-apply-space-write-grant-locks-migration.sql
+```
+
+### 13. Step 13: Encrypted channels (`chat.channel_events`)
+
+`13-apply-channel-migrations.sql` applies the five channel migrations, `20261231000001` through `20261231000005`, and records their sqlx SHA-384 checksums, taking the database from 171 to 176 migrations. Run it only when an image that serves channels is about to be deployed, after step 12 has committed, and keep `catbird-mls-server.service` stopped until it finishes. Rehearse it on a restored copy of the current `catbird_mls` backup first: the migrations fill new columns and validate constraints against every existing row.
+
+Unlike the earlier steps, each migration commits in its own transaction. If one fails, the migrations before it stay committed. Fix the cause and run the file again; it continues with the first migration that is not recorded. Preflight first, then commit:
+
+```bash
+sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -d catbird_mls \
+  -f ./scripts/pq0010-cutover/13-apply-channel-migrations.sql
+sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -v pq0010_commit=1 -d catbird_mls \
+  -f ./scripts/pq0010-cutover/13-apply-channel-migrations.sql
 ```
 
 ## Partial Cutover Recovery

@@ -889,7 +889,7 @@ pub(in crate::chat_protocol::state_machine) fn validate_creation_command(
         || coordinate.state_version() != 0
         || coordinate.epoch() != 0
         || coordinate.lifecycle() != PublicGroupSnapshotLifecycle::Active
-        || command.invitees.len() + 1 > MAX_PARTICIPANTS
+        || command.invitees.len() + 1 > max_participants_for_kind(command.kind)
         || command.invitees.windows(2).any(|pair| pair[0] >= pair[1])
         || command
             .invitees

@@ -615,7 +615,7 @@ fn origin_hostname_is_valid(host: &str) -> bool {
     })
 }
 
-const CHAT_ENDPOINTS: [&str; 47] = [
+const CHAT_ENDPOINTS: [&str; 51] = [
     "blue.catbird.chat.publishDirectRequestKeys",
     "blue.catbird.chat.prepareDirectRequest",
     "blue.catbird.chat.getDirectRequestOutcome",
@@ -663,6 +663,10 @@ const CHAT_ENDPOINTS: [&str; 47] = [
     "blue.catbird.chat.listJoinRequests",
     "blue.catbird.chat.listOwnJoinRequests",
     "blue.catbird.chat.deleteAccountData",
+    "blue.catbird.chat.getRatchetTree",
+    "blue.catbird.chat.getConversationRoster",
+    "blue.catbird.chat.getChannelArchiveToken",
+    "blue.catbird.chat.requestWorkspaceAdmission",
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -696,7 +700,10 @@ impl ValidatedChatNsid {
             | "blue.catbird.chat.getInviteLinkPreview"
             | "blue.catbird.chat.listInviteLinks"
             | "blue.catbird.chat.listJoinRequests"
-            | "blue.catbird.chat.listOwnJoinRequests" => Ok(CanonicalHttpMethod("GET")),
+            | "blue.catbird.chat.listOwnJoinRequests"
+            | "blue.catbird.chat.getRatchetTree"
+            | "blue.catbird.chat.getConversationRoster"
+            | "blue.catbird.chat.getChannelArchiveToken" => Ok(CanonicalHttpMethod("GET")),
             "blue.catbird.chat.subscribeEvents" => Err(AuthPrimitiveError::invalid(
                 "subscription tickets do not use DPoP request authentication",
             )),

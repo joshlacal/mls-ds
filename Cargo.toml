@@ -1,6 +1,6 @@
 [workspace]
 default-members = ["server"]
-members = ["server"]
+members = ["server", "archive-indexer"]
 exclude = ["e2e-tests", "e2e-birdaemon"]
 resolver = "2"
 

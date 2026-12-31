@@ -6,9 +6,24 @@ pub(crate) mod acceptance;
 pub mod acceptance;
 
 #[cfg(not(any(test, feature = "test-support")))]
+pub(crate) mod archive_token;
+#[cfg(any(test, feature = "test-support"))]
+pub mod archive_token;
+
+#[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod auth;
 #[cfg(any(test, feature = "test-support"))]
 pub mod auth;
+
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) mod batch_fulfillment;
+#[cfg(any(test, feature = "test-support"))]
+pub mod batch_fulfillment;
+
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) mod workspace_binding;
+#[cfg(any(test, feature = "test-support"))]
+pub mod workspace_binding;
 
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod conversation;
@@ -113,9 +128,18 @@ pub(crate) mod prelude;
 pub mod prelude;
 
 #[cfg(not(any(test, feature = "test-support")))]
+pub(crate) mod ratchet_tree;
+#[cfg(any(test, feature = "test-support"))]
+pub mod ratchet_tree;
+
+#[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod recovery;
 #[cfg(any(test, feature = "test-support"))]
 pub mod recovery;
+#[cfg(not(any(test, feature = "test-support")))]
+pub(crate) mod roster;
+#[cfg(any(test, feature = "test-support"))]
+pub mod roster;
 
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod relationship;

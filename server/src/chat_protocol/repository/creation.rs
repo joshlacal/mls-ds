@@ -84,15 +84,7 @@ pub(crate) enum CreationFacadeError {
         reason = "creation schema or domain field preserved for deserialization and protocol invariants"
     )]
     Executor(ExecutorError),
-    #[expect(
-        dead_code,
-        reason = "creation schema or domain field preserved for deserialization and protocol invariants"
-    )]
     Database(sqlx::Error),
-    #[expect(
-        dead_code,
-        reason = "creation schema or domain field preserved for deserialization and protocol invariants"
-    )]
     Delivery(super::delivery::DeliveryRepositoryError),
 }
 
@@ -358,14 +350,20 @@ async fn execute_first_creation<T: PublicTransport>(
         Uuid::from_bytes(*authority.device_id().as_bytes()),
     )];
     let scope = CanonicalLockScope::new(principals.clone(), std::mem::take(&mut devices))?;
-    let scope = super::prelude::discover_conversation_event_lock_scope(
-        transaction,
-        conversation_id,
-        &scope,
-        &principals,
-        false,
-    )
-    .await?;
+    let scope = if kind == "channel" {
+        // Channel creation writes channel-scoped events (zero event_recipients),
+        // so only initial principals and the creator's own device require locks.
+        scope
+    } else {
+        super::prelude::discover_conversation_event_lock_scope(
+            transaction,
+            conversation_id,
+            &scope,
+            &principals,
+            false,
+        )
+        .await?
+    };
     let prelude =
         prepare_identity_scope_prelude(transaction, &authority, reservation, scope).await?;
     let prelude = prelude.verify_creation_operation(operation_id, mutation)?;
@@ -488,7 +486,7 @@ async fn execute_first_creation<T: PublicTransport>(
         .cloned()
         .collect::<Vec<_>>();
     let planned = if pending.is_empty() {
-        if kind != "group" {
+        if !matches!(kind.as_str(), "group" | "channel") {
             return Err(CreationFacadeError::InvalidCanonicalMaterial);
         }
         let no_admission = seal_group_creation_no_pending_admission(&head, &quota, &registration)?;
@@ -560,6 +558,20 @@ async fn execute_first_creation<T: PublicTransport>(
     };
     let response = creation_response(&plan, &response_entry)?;
     let accepted = products.durable_json().to_vec();
+    let initial_workspace_binding = match mutation.projection() {
+        VerifiedMutationProjection::Creation(value) => match value.workspace_binding() {
+            Some(obj) => {
+                if kind != "channel" {
+                    return Err(CreationFacadeError::InvalidCanonicalMaterial);
+                }
+                let parsed = super::workspace_binding::parse_workspace_binding_object(&obj)
+                    .map_err(|_| CreationFacadeError::InvalidCanonicalMaterial)?;
+                Some(parsed)
+            }
+            None => None,
+        },
+        _ => return Err(CreationFacadeError::InvalidCanonicalMaterial),
+    };
     let genesis = match mutation.projection() {
         VerifiedMutationProjection::Creation(value) => {
             match value.genesis_group_info().get("bytes") {
@@ -595,6 +607,18 @@ async fn execute_first_creation<T: PublicTransport>(
             conversation_id,
             1,
             &receipt_bytes,
+        )
+        .await?;
+    }
+    if let Some(binding) = &initial_workspace_binding {
+        super::workspace_binding::insert_initial_channel_workspace_binding(
+            transaction,
+            conversation_id,
+            binding,
+            transition_id,
+            authority.subject().as_str(),
+            Uuid::from_bytes(*authority.device_id().as_bytes()),
+            scope.trusted_instant(),
         )
         .await?;
     }

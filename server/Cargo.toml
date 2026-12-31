@@ -269,6 +269,26 @@ path = "tests/chat_protocol_invite_links.rs"
 required-features = ["test-support"]
 
 [[test]]
+name = "chat_protocol_channel_phase1"
+path = "tests/chat_protocol_channel_phase1.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "chat_protocol_channel_phase2_tree"
+path = "tests/chat_protocol_channel_phase2_tree.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "chat_protocol_channel_archive_token"
+path = "tests/chat_protocol_channel_archive_token.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "chat_protocol_channel_od1c"
+path = "tests/chat_protocol_channel_od1c.rs"
+required-features = ["test-support"]
+
+[[test]]
 name = "federation_dispatch_pause"
 path = "tests/federation_dispatch_pause.rs"
 required-features = ["test-support"]

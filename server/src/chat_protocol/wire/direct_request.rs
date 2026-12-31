@@ -152,19 +152,18 @@ pub fn verify_final_group_info(
         .ok_or(WireValidationError::MissingRatchetTree)?
         .ratchet_tree()
         .clone();
-    let provider = openmls_libcrux_crypto::Provider::new()
+    let crypto = openmls_libcrux_crypto::CryptoProvider::new()
         .map_err(|_| WireValidationError::ProviderInitialization)?;
+    let storage = super::super::snapshot::BinaryPublicStorage::default();
     let key = SignaturePublicKey::from(policy.expected_signature_key)
         .into_signature_public_key_enriched(info.ciphersuite().signature_algorithm());
-    std::panic::catch_unwind(AssertUnwindSafe(|| {
-        info.verify_no_out(provider.crypto(), &key)
-    }))
-    .map_err(|_| WireValidationError::WrongGroupInfoSigner)?
-    .map_err(|_| WireValidationError::WrongGroupInfoSigner)?;
+    std::panic::catch_unwind(AssertUnwindSafe(|| info.verify_no_out(&crypto, &key)))
+        .map_err(|_| WireValidationError::WrongGroupInfoSigner)?
+        .map_err(|_| WireValidationError::WrongGroupInfoSigner)?;
     let (group, _) = std::panic::catch_unwind(AssertUnwindSafe(|| {
         PublicGroup::from_external_with_lifetime_policy(
-            provider.crypto(),
-            provider.storage(),
+            &crypto,
+            &storage,
             tree,
             info,
             ProposalStore::new(),
@@ -186,7 +185,7 @@ pub fn verify_final_group_info(
     {
         return Err(WireValidationError::WrongGroupInfoSigner);
     }
-    let state = PublicGroupState::new(provider, group);
+    let state = PublicGroupState::new_binary(crypto, storage, group);
     let summary = super::super::snapshot::public_group_snapshot_tree_summary(&state)
         .map_err(|_| WireValidationError::InvalidGroupInfo)?;
     if &summary != expected.tree_summary() {

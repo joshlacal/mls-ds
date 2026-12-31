@@ -95,7 +95,25 @@
               "type": "integer",
               "minimum": 0,
               "maximum": 100,
-              "description": "Number of currently pending approvalRequired join requests for this group. Present for active admins of group conversations; omitted for non-admins, direct conversations, and older servers."
+              "description": "Number of currently pending approvalRequired join requests for this group or channel. Present for active admins and channel moderators; omitted for non-admins, direct conversations, and older servers."
+            },
+            "memberCount": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Total active and pending logical participant count. For scalable channels (>100 participants), state.participants carries only the caller's own row and callers paginate full membership via getConversationRoster."
+            },
+            "leafCount": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Total active MLS device leaf count across the conversation."
+            },
+            "rosterVersion": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Monotonic snapshot version of the roster for consistent pagination with blue.catbird.chat.getConversationRoster."
             }
           }
         }

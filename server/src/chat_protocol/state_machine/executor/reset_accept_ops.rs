@@ -126,14 +126,16 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_leave_cance
 
     // 4. Audience + event.
     let recipients = build_entry_recipients(&ctx.entry_recipients)?;
-    delivery::insert_entry_recipients(
-        transaction,
-        conversation_id,
-        u64::try_from(seq_i64).unwrap(),
-        &recipients,
-    )
-    .await?;
-    let event_positions = write_events(transaction, ctx, None).await?;
+    if !recipients.is_empty() {
+        delivery::insert_entry_recipients(
+            transaction,
+            conversation_id,
+            u64::try_from(seq_i64).unwrap(),
+            &recipients,
+        )
+        .await?;
+    }
+    let event_positions = write_events(transaction, plan, ctx, None).await?;
 
     Ok(AppliedTransition {
         allocated_seq: u64::try_from(seq_i64).unwrap(),
@@ -194,7 +196,8 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_reset_activ
             .ok_or(ExecutorError::InconsistentPlan(
                 "reset successor has no verified public state",
             ))?;
-    let successor_tree = encode_public_tree_summary(
+    let successor_tree = encode_public_tree_summary_for_kind(
+        hydration.kind,
         successor_public_state.binding().tree_summary(),
     )
     .map_err(|_| ExecutorError::InconsistentPlan("reset successor tree is not canonical"))?;
@@ -622,14 +625,16 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_reset_activ
 
     // 12. Audience + event.
     let recipients = build_entry_recipients(&ctx.entry_recipients)?;
-    delivery::insert_entry_recipients(
-        transaction,
-        conversation_id,
-        u64::try_from(seq_i64).unwrap(),
-        &recipients,
-    )
-    .await?;
-    let event_positions = write_events(transaction, ctx, historical_write_authority).await?;
+    if !recipients.is_empty() {
+        delivery::insert_entry_recipients(
+            transaction,
+            conversation_id,
+            u64::try_from(seq_i64).unwrap(),
+            &recipients,
+        )
+        .await?;
+    }
+    let event_positions = write_events(transaction, plan, ctx, historical_write_authority).await?;
 
     // 13. Supersede prior-coordinate open work the reset retired: the retired
     //     generation's pending welcome(s) + any open recovery request / active
@@ -965,7 +970,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_acceptance(
         )
         .await?;
     }
-    let event_positions = write_events(transaction, ctx, historical_write_authority).await?;
+    let event_positions = write_events(transaction, plan, ctx, historical_write_authority).await?;
 
     // 11. Supersede any prior-coordinate open work a DIFFERENT member left bound
     //     to the retired coordinate (Open->Superseded recovery / Active->Released

@@ -43,7 +43,7 @@ pub(super) async fn handle(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    match submit(&pool, &runtime, &headers, &body).await {
+    match crate::chat_protocol::box_fut(|| submit(&pool, &runtime, &headers, &body)).await {
         Ok(response) => response,
         Err(failure) => failure.into_response(),
     }
@@ -64,9 +64,13 @@ pub(super) async fn execute_admitted(
     pool: &DbPool,
     runtime: &ChatRuntime,
     admission: crate::chat_protocol::repository::auth::SignedOperationAdmission,
-    _body: &[u8],
+    body: &[u8],
     relay_home: Option<&str>,
 ) -> Result<Response, ChatFailure> {
+    let delegation_token = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .as_ref()
+        .and_then(|v| crate::chat_protocol::channel_auth::extract_delegation_token(Some(v)));
     let mut pending_admission = Some(admission);
     for attempt in 0..2 {
         let current_admission = if attempt == 0 {
@@ -79,7 +83,17 @@ pub(super) async fn execute_admitted(
                 .take()
                 .expect("rolled-back retry preserves initial admission")
         };
-        match execute_admitted_inner(pool, runtime, current_admission, relay_home).await {
+        match crate::chat_protocol::box_fut(|| {
+            execute_admitted_inner(
+                pool,
+                runtime,
+                current_admission,
+                delegation_token.clone(),
+                relay_home,
+            )
+        })
+        .await
+        {
             Ok(response) => return Ok(response),
             Err(SubmitExecError::StaleProjection) if attempt == 0 => continue,
             Err(SubmitExecError::StaleProjection) => {
@@ -95,6 +109,7 @@ async fn execute_admitted_inner(
     pool: &DbPool,
     runtime: &ChatRuntime,
     admission: crate::chat_protocol::repository::auth::SignedOperationAdmission,
+    delegation_token: Option<String>,
     relay_home: Option<&str>,
 ) -> Result<Response, SubmitExecError> {
     let actor = admission.subject().to_owned();
@@ -112,26 +127,29 @@ async fn execute_admitted_inner(
     } else if let Ok(add_principals) = admission.policy_addition_dids() {
         if !add_principals.is_empty() {
             add_principals_for_prefetch = add_principals.clone();
-            let routes =
+            let routes = crate::chat_protocol::box_fut(|| {
                 crate::chat_protocol::federation_routing::resolve_participant_routing_authoritative(
                     pool,
                     runtime.resolver().map(|resolver| resolver.as_ref()),
                     &add_principals,
                 )
-                .await
-                .map_err(|err| {
-                    tracing::warn!(
-                        ?err,
-                        "submitTransition participant routing resolution failed"
-                    );
-                    context::routing_failure(ENDPOINT, &err)
-                })?;
-            crate::federation::group_relay::stage_remote_group_participants(pool, &routes)
-                .await
-                .map_err(|err| {
-                    tracing::warn!(?err, "submitTransition remote participant staging failed");
-                    context::remote_member_failure(ENDPOINT, &err)
-                })?;
+            })
+            .await
+            .map_err(|err| {
+                tracing::warn!(
+                    ?err,
+                    "submitTransition participant routing resolution failed"
+                );
+                context::routing_failure(ENDPOINT, &err)
+            })?;
+            crate::chat_protocol::box_fut(|| {
+                crate::federation::group_relay::stage_remote_group_participants(pool, &routes)
+            })
+            .await
+            .map_err(|err| {
+                tracing::warn!(?err, "submitTransition remote participant staging failed");
+                context::remote_member_failure(ENDPOINT, &err)
+            })?;
             Some(crate::chat_protocol::federation_routing::ParticipantRoutingIntent::new(routes))
         } else {
             None
@@ -140,24 +158,101 @@ async fn execute_admitted_inner(
         None
     };
     let conversation_id = admission.conversation_id().ok();
+    if !completed_preflight {
+        if admission.mutation_kind() == SignedMutationKind::SetWorkspaceBinding {
+            let binding = admission
+                .workspace_binding()
+                .map_err(|_| {
+                    SubmitExecError::Failure(ChatFailure::protocol(
+                        ENDPOINT,
+                        ChatProtocolErrorCode::InvalidRequest,
+                    ))
+                })?
+                .ok_or_else(|| {
+                    SubmitExecError::Failure(ChatFailure::protocol(
+                        ENDPOINT,
+                        ChatProtocolErrorCode::InvalidRequest,
+                    ))
+                })?;
+            if let Some(cid) = conversation_id {
+                let eligibility = crate::chat_protocol::repository::workspace_binding::check_set_workspace_binding_probe_eligibility(
+                    pool,
+                    cid,
+                    &actor,
+                    &binding.group_did,
+                )
+                .await
+                .map_err(|_| SubmitExecError::Failure(ChatFailure::storage(ENDPOINT)))?;
+                if eligibility.eligible_for_probe {
+                    // Probe ONLY the target Space (`publicRead: false`), skipping the
+                    // old Space so an active admin can rescue a channel whose old Space
+                    // was flipped to `publicRead: true` or deleted.
+                    crate::chat_protocol::box_fut(|| {
+                        runtime
+                            .channel_authorizer()
+                            .verify_workspace_binding(&binding)
+                    })
+                    .await
+                    .map_err(|err| {
+                        SubmitExecError::Failure(ChatFailure::channel_auth(ENDPOINT, err))
+                    })?;
+                    // When moving an already-bound channel to a new Space under OD-1C,
+                    // authorize the admin against the TARGET binding (keeping initial
+                    // bind of a previously unbound channel compatible with #201).
+                    if eligibility.has_existing_binding {
+                        let _ = crate::chat_protocol::box_fut(|| {
+                            context::authorize_channel_send_with_binding(
+                                pool,
+                                runtime,
+                                ENDPOINT,
+                                cid,
+                                &actor,
+                                admission.device_id(),
+                                binding,
+                                delegation_token,
+                            )
+                        })
+                        .await?;
+                    }
+                }
+            }
+        } else if let Some(cid) = conversation_id {
+            let _ = crate::chat_protocol::box_fut(|| {
+                context::authorize_channel_send_if_channel(
+                    pool,
+                    runtime,
+                    ENDPOINT,
+                    cid,
+                    &actor,
+                    admission.device_id(),
+                    delegation_token,
+                )
+            })
+            .await?;
+        }
+    }
     let prefetched = match (completed_preflight, conversation_id, admission.mutation_kind()) {
         (false, Some(cid), SignedMutationKind::LeafRecoveryFulfillment) => {
-            relationship::collect_conversation_recovery_projection(
-                pool,
-                cid,
-                crate::chat_protocol::relationship_policy::ProjectionOperationScope::RecoveryFulfillment,
-                runtime.relationship_authority().as_ref(),
-            )
+            crate::chat_protocol::box_fut(|| {
+                relationship::collect_conversation_recovery_projection(
+                    pool,
+                    cid,
+                    crate::chat_protocol::relationship_policy::ProjectionOperationScope::RecoveryFulfillment,
+                    runtime.relationship_authority().as_ref(),
+                )
+            })
             .await
         }
         (false, Some(cid), SignedMutationKind::PolicyTransition) if !add_principals_for_prefetch.is_empty() => {
-            relationship::collect_conversation_pending_add_projection(
-                pool,
-                cid,
-                &actor,
-                &add_principals_for_prefetch,
-                runtime.relationship_authority().as_ref(),
-            )
+            crate::chat_protocol::box_fut(|| {
+                relationship::collect_conversation_pending_add_projection(
+                    pool,
+                    cid,
+                    &actor,
+                    &add_principals_for_prefetch,
+                    runtime.relationship_authority().as_ref(),
+                )
+            })
             .await
         }
         _ => Ok(None),
@@ -187,68 +282,174 @@ async fn execute_admitted_inner(
         submit_transition::RemoteCommitPreflightOutcome::NotRemoteOrDeferred
     } else {
         let preflight_kind = admission.mutation_kind();
-        submit_transition::preflight_remote_commit(
-            pool,
-            &admission,
-            routing_intent.as_ref(),
-            runtime.commit_submitter().map(|s| s.as_ref()),
-        )
+        crate::chat_protocol::box_fut(|| {
+            submit_transition::preflight_remote_commit(
+                pool,
+                &admission,
+                routing_intent.as_ref(),
+                runtime.commit_submitter().map(|s| s.as_ref()),
+            )
+        })
         .await
         .map_err(|error| submit_failure(preflight_kind, error))?
+    };
+
+    let _large_commit_permit = if !completed_preflight {
+        if let Some(cid) = conversation_id {
+            let is_large_channel =
+                crate::chat_protocol::repository::workspace_binding::requires_large_channel_commit_permit(
+                    pool,
+                    cid,
+                    admission.mutation_kind(),
+                    super::runtime::LARGE_COMMIT_LEAF_THRESHOLD,
+                )
+                .await
+                .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+            if is_large_channel {
+                Some(
+                    runtime
+                        .acquire_large_commit_permit()
+                        .await
+                        .ok_or_else(|| ChatFailure::unavailable(ENDPOINT))?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     };
 
     let mut transaction = pool
         .begin()
         .await
         .map_err(|_| ChatFailure::storage(ENDPOINT))?;
-    let prepared = prelude::prepare_signed_operation(&mut transaction, admission)
-        .await
-        .map_err(|error| context::operation_prelude_failure(ENDPOINT, error))?;
+    let prepared = crate::chat_protocol::box_fut(|| {
+        prelude::prepare_signed_operation(&mut transaction, admission)
+    })
+    .await
+    .map_err(|error| context::operation_prelude_failure(ENDPOINT, error))?;
     let mutation_kind = prepared
         .mutation_kind()
         .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
 
     let (response, post_commit_bytes, group_fanout, local_push) = match mutation_kind {
         SignedMutationKind::LeafRecoveryFulfillment => {
-            let (resp, bytes) = recovery::execute_prepared(
-                &mut transaction,
-                runtime,
-                ENDPOINT,
-                prepared,
-                prefetched,
-            )
+            let (resp, bytes) = crate::chat_protocol::box_fut(|| {
+                recovery::execute_prepared(
+                    &mut transaction,
+                    runtime,
+                    ENDPOINT,
+                    prepared,
+                    prefetched,
+                )
+            })
             .await
             .map_err(|error| match error {
                 recovery::RecoveryExecError::StaleProjection => SubmitExecError::StaleProjection,
                 recovery::RecoveryExecError::Failure(failure) => SubmitExecError::Failure(failure),
             })?;
             if let Some(cid) = conversation_id {
-                crate::chat_protocol::repository::delivery::prune_unblocked_for_conversation_and_notify(
-                    &mut transaction,
-                    cid,
-                    crate::sim_hooks::current_utc(),
-                )
+                crate::chat_protocol::box_fut(|| {
+                    crate::chat_protocol::repository::delivery::prune_unblocked_for_conversation_and_notify(
+                        &mut transaction,
+                        cid,
+                        crate::sim_hooks::current_utc(),
+                    )
+                })
                 .await
                 .map_err(|_| ChatFailure::storage(ENDPOINT))?;
             }
             enqueue_c33_control(&mut transaction, c33_control_home.as_deref(), &bytes).await?;
-            let (fanout, local_push) =
-                prepare_post_commit_work(&mut transaction, runtime, &bytes).await?;
+            let (fanout, local_push) = crate::chat_protocol::box_fut(|| {
+                prepare_post_commit_work(&mut transaction, runtime, &bytes)
+            })
+            .await?;
+            (resp, None, fanout, local_push)
+        }
+        SignedMutationKind::BatchMembershipFulfillment => {
+            let outcome = crate::chat_protocol::box_fut(|| {
+                crate::chat_protocol::repository::batch_fulfillment::execute_prepared_batch_fulfillment(
+                    &mut transaction,
+                    prepared,
+                    runtime.i13_receipt_signer(),
+                )
+            })
+            .await
+            .map_err(|error| SubmitExecError::Failure(submit_failure(mutation_kind, error)))?;
+            if let Some(cid) = conversation_id {
+                crate::chat_protocol::box_fut(|| {
+                    crate::chat_protocol::repository::delivery::prune_unblocked_for_conversation_and_notify(
+                        &mut transaction,
+                        cid,
+                        crate::sim_hooks::current_utc(),
+                    )
+                })
+                .await
+                .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+            }
+            let bytes = outcome.response_bytes().to_vec();
+            enqueue_c33_control(&mut transaction, c33_control_home.as_deref(), &bytes).await?;
+            let (fanout, local_push) = crate::chat_protocol::box_fut(|| {
+                prepare_post_commit_work(&mut transaction, runtime, &bytes)
+            })
+            .await?;
+            let resp = context::canonical_json_response(ENDPOINT, outcome.status(), bytes)
+                .inspect_err(|error| {
+                    tracing::error!(
+                        ?error,
+                        "submitTransition batch fulfillment response construction failed"
+                    );
+                })?;
+            (
+                resp,
+                Some(outcome.response_bytes().to_vec()),
+                fanout,
+                local_push,
+            )
+        }
+        SignedMutationKind::SetWorkspaceBinding => {
+            let outcome = crate::chat_protocol::box_fut(|| {
+                crate::chat_protocol::repository::workspace_binding::execute_prepared_set_workspace_binding(
+                    &mut transaction,
+                    prepared,
+                    runtime.i13_receipt_signer(),
+                )
+            })
+            .await
+            .map_err(|error| SubmitExecError::Failure(submit_failure(mutation_kind, error)))?;
+            let bytes = outcome.response_bytes().to_vec();
+            enqueue_c33_control(&mut transaction, c33_control_home.as_deref(), &bytes).await?;
+            let (fanout, local_push) = crate::chat_protocol::box_fut(|| {
+                prepare_post_commit_work(&mut transaction, runtime, &bytes)
+            })
+            .await?;
+            let resp = context::canonical_json_response(ENDPOINT, outcome.status(), bytes)
+                .inspect_err(|error| {
+                    tracing::error!(
+                        ?error,
+                        "submitTransition setWorkspaceBinding response construction failed"
+                    );
+                })?;
             (resp, None, fanout, local_push)
         }
         SignedMutationKind::CommitTransition
         | SignedMutationKind::PolicyTransition
         | SignedMutationKind::MetadataTransition
         | SignedMutationKind::LeaveCommitFulfillment => {
-            let outcome = match submit_transition::execute_prepared_submit_transition(
-                &mut transaction,
-                prepared,
-                runtime.relationship_authority().as_ref(),
-                runtime.i13_receipt_signer(),
-                routing_intent,
-                remote_commit,
-                prefetched,
-            )
+            let outcome = match crate::chat_protocol::box_fut(|| {
+                submit_transition::execute_prepared_submit_transition(
+                    &mut transaction,
+                    prepared,
+                    runtime.relationship_authority().as_ref(),
+                    runtime.i13_receipt_signer(),
+                    routing_intent,
+                    remote_commit,
+                    prefetched,
+                )
+            })
             .await
             {
                 Ok(outcome) => outcome,
@@ -265,10 +466,26 @@ async fn execute_admitted_inner(
                     )));
                 }
             };
+            if mutation_kind == SignedMutationKind::PolicyTransition {
+                if let Some(cid) = conversation_id {
+                    crate::chat_protocol::box_fut(|| {
+                        crate::chat_protocol::repository::invite_links::auto_rotate_channel_invite_links_at_denial_cap(
+                            &mut transaction,
+                            cid,
+                            &actor,
+                            crate::sim_hooks::current_utc(),
+                        )
+                    })
+                    .await
+                    .map_err(|_| ChatFailure::storage(ENDPOINT))?;
+                }
+            }
             let bytes = outcome.response_bytes().to_vec();
             enqueue_c33_control(&mut transaction, c33_control_home.as_deref(), &bytes).await?;
-            let (fanout, local_push) =
-                prepare_post_commit_work(&mut transaction, runtime, &bytes).await?;
+            let (fanout, local_push) = crate::chat_protocol::box_fut(|| {
+                prepare_post_commit_work(&mut transaction, runtime, &bytes)
+            })
+            .await?;
             let post_commit = matches!(
                 mutation_kind,
                 SignedMutationKind::CommitTransition
@@ -310,15 +527,21 @@ async fn submit(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response, ChatFailure> {
-    let admission =
-        context::admit_signed_operation_only(pool, runtime, ENDPOINT, headers, body).await?;
-    if let Some(relayed) =
-        context::try_relay_remote_lifecycle(pool, runtime, ENDPOINT, &admission, body).await?
+    let admission = crate::chat_protocol::box_fut(|| {
+        context::admit_signed_operation_only(pool, runtime, ENDPOINT, headers, body)
+    })
+    .await?;
+    if let Some(relayed) = crate::chat_protocol::box_fut(|| {
+        context::try_relay_remote_lifecycle(pool, runtime, ENDPOINT, &admission, body)
+    })
+    .await?
     {
         return Ok(relayed);
     }
-    if let Some(relayed) =
-        try_relay_remote_group_submit_transition(pool, runtime, &admission, body).await?
+    if let Some(relayed) = crate::chat_protocol::box_fut(|| {
+        try_relay_remote_group_submit_transition(pool, runtime, &admission, body)
+    })
+    .await?
     {
         return Ok(relayed);
     }
@@ -330,9 +553,12 @@ async fn submit(
             | SignedMutationKind::LeaveCommitFulfillment
     ) && runtime.commit_submitter().is_some();
     if !deferred_remote_transition {
-        context::refuse_remote_sequencing(pool, ENDPOINT, &admission).await?;
+        crate::chat_protocol::box_fut(|| {
+            context::refuse_remote_sequencing(pool, ENDPOINT, &admission)
+        })
+        .await?;
     }
-    execute_admitted(pool, runtime, admission, body, None).await
+    crate::chat_protocol::box_fut(|| execute_admitted(pool, runtime, admission, body, None)).await
 }
 
 /// Capture remote group fan-out and local push audiences before commit.
@@ -556,6 +782,13 @@ fn map_state_machine_error(
         S::AdminRequired => ChatFailure::protocol(ENDPOINT, C::AdminRequired),
         S::LastAdminRequired => ChatFailure::protocol(ENDPOINT, C::LastAdminRequired),
         S::InvalidWelcomeMapping => ChatFailure::protocol(ENDPOINT, C::InvalidWelcomeMapping),
+        S::BatchMixedRecoveryKinds => ChatFailure::protocol(ENDPOINT, C::BatchMixedRecoveryKinds),
+        S::ConversationLeafLimitReached => {
+            ChatFailure::protocol(ENDPOINT, C::ConversationLeafLimitReached)
+        }
+        S::ParticipantLeafLimitReached => {
+            ChatFailure::protocol(ENDPOINT, C::ParticipantLeafLimitReached)
+        }
         S::MetadataVersionOverflow => ChatFailure::protocol(ENDPOINT, C::MetadataVersionOverflow),
         S::InvalidPolicyAuthority => ChatFailure::protocol(ENDPOINT, C::BlockedRelationship),
         S::LeaveRequestNotFound => ChatFailure::protocol(ENDPOINT, C::LeaveRequestNotFound),
@@ -567,6 +800,9 @@ fn map_state_machine_error(
         }
         S::WorkExpired => ChatFailure::protocol(ENDPOINT, C::LeafRecoveryExpired),
         S::InvalidMetadataAuthority => ChatFailure::protocol(ENDPOINT, C::InvalidMetadataSnapshot),
+        S::InvalidTransition if mutation_kind == SignedMutationKind::SetWorkspaceBinding => {
+            ChatFailure::protocol(ENDPOINT, C::InvalidRequest)
+        }
         S::InvalidTransition | S::InvalidCommitEffects | S::InvalidPublicState
             if mutation_kind == SignedMutationKind::MetadataTransition =>
         {

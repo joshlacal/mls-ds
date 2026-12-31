@@ -78,7 +78,7 @@ pub(super) async fn create_invite_link(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle_create_invite_link(&pool, &runtime, &headers, &body)
+    crate::chat_protocol::box_fut(|| handle_create_invite_link(&pool, &runtime, &headers, &body))
         .await
         .unwrap_or_else(IntoResponse::into_response)
 }
@@ -125,6 +125,8 @@ async fn handle_create_invite_link(
                     encrypted_preview: Some(STANDARD.encode(&encrypted_preview)),
                     key_package: None,
                     actor_signing_public_key: pk_b64,
+                    delegation_token: None,
+                    approval_required: None,
                 };
                 let bytes = relay_invite_link_mutation_to_sequencer(
                     pool,
@@ -148,6 +150,8 @@ async fn handle_create_invite_link(
         Some(encrypted_preview),
         None,
         None,
+        None,
+        false,
     )
     .await
 }
@@ -162,7 +166,7 @@ pub(super) async fn revoke_invite_link(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle_revoke_invite_link(&pool, &runtime, &headers, &body)
+    crate::chat_protocol::box_fut(|| handle_revoke_invite_link(&pool, &runtime, &headers, &body))
         .await
         .unwrap_or_else(IntoResponse::into_response)
 }
@@ -200,6 +204,8 @@ async fn handle_revoke_invite_link(
                     encrypted_preview: None,
                     key_package: None,
                     actor_signing_public_key: pk_b64,
+                    delegation_token: None,
+                    approval_required: None,
                 };
                 let bytes = relay_invite_link_mutation_to_sequencer(
                     pool,
@@ -215,7 +221,10 @@ async fn handle_revoke_invite_link(
         }
     }
 
-    execute_admitted_invite_link(pool, runtime, ENDPOINT, admission, None, None, None).await
+    execute_admitted_invite_link(
+        pool, runtime, ENDPOINT, admission, None, None, None, None, false,
+    )
+    .await
 }
 
 // ============================================================================
@@ -492,7 +501,7 @@ pub(super) async fn redeem_invite_link(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle_redeem_invite_link(&pool, &runtime, &headers, &body)
+    crate::chat_protocol::box_fut(|| handle_redeem_invite_link(&pool, &runtime, &headers, &body))
         .await
         .unwrap_or_else(IntoResponse::into_response)
 }
@@ -537,8 +546,7 @@ async fn handle_redeem_invite_link(
         let invite_link_id = signed_value
             .pointer("/body/inviteLinkId")
             .and_then(Value::as_str)
-            .and_then(|id| Uuid::parse_str(id).ok())
-            .ok_or_else(invalid)?;
+            .and_then(|id| Uuid::parse_str(id).ok());
         // Refuse a link that contradicts a conversation recorded here before
         // the sequencer can act on it. The write below checks again.
         let mut tx = pool
@@ -604,6 +612,12 @@ async fn handle_redeem_invite_link(
             }
         };
 
+        let delegation_token =
+            crate::chat_protocol::channel_auth::extract_delegation_token(Some(&body_json));
+        let approval_required_hint = body_json
+            .get("approvalRequired")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let req = RelayInviteLinkMutationRequest {
             conversation_id: None,
             endpoint: ENDPOINT.nsid().to_owned(),
@@ -614,6 +628,8 @@ async fn handle_redeem_invite_link(
             encrypted_preview: None,
             key_package: relay_kp_val,
             actor_signing_public_key: Some(pk_b64),
+            delegation_token,
+            approval_required: approval_required_hint.then_some(true),
         };
         let bytes = relay_invite_link_mutation_to_sequencer(
             pool,
@@ -703,6 +719,12 @@ async fn handle_redeem_invite_link(
         return context::canonical_json_response(ENDPOINT, 200, bytes);
     }
 
+    let delegation_token =
+        crate::chat_protocol::channel_auth::extract_delegation_token(Some(&body_json));
+    let approval_required_hint = body_json
+        .get("approvalRequired")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     execute_admitted_invite_link(
         pool,
         runtime,
@@ -711,6 +733,8 @@ async fn handle_redeem_invite_link(
         None,
         inline_kp_parsed,
         None,
+        delegation_token,
+        approval_required_hint,
     )
     .await
 }
@@ -725,7 +749,7 @@ pub(super) async fn resolve_join_request(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle_resolve_join_request(&pool, &runtime, &headers, &body)
+    crate::chat_protocol::box_fut(|| handle_resolve_join_request(&pool, &runtime, &headers, &body))
         .await
         .unwrap_or_else(IntoResponse::into_response)
 }
@@ -763,6 +787,8 @@ async fn handle_resolve_join_request(
                     encrypted_preview: None,
                     key_package: None,
                     actor_signing_public_key: pk_b64,
+                    delegation_token: None,
+                    approval_required: None,
                 };
                 let bytes = relay_invite_link_mutation_to_sequencer(
                     pool,
@@ -778,7 +804,10 @@ async fn handle_resolve_join_request(
         }
     }
 
-    execute_admitted_invite_link(pool, runtime, ENDPOINT, admission, None, None, None).await
+    execute_admitted_invite_link(
+        pool, runtime, ENDPOINT, admission, None, None, None, None, false,
+    )
+    .await
 }
 
 // ============================================================================
@@ -791,7 +820,7 @@ pub(super) async fn withdraw_join_request(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle_withdraw_join_request(&pool, &runtime, &headers, &body)
+    crate::chat_protocol::box_fut(|| handle_withdraw_join_request(&pool, &runtime, &headers, &body))
         .await
         .unwrap_or_else(IntoResponse::into_response)
 }
@@ -836,6 +865,8 @@ async fn handle_withdraw_join_request(
                     encrypted_preview: None,
                     key_package: None,
                     actor_signing_public_key: pk_b64,
+                    delegation_token: None,
+                    approval_required: None,
                 };
                 let bytes = relay_invite_link_mutation_to_sequencer(
                     pool,
@@ -853,8 +884,7 @@ async fn handle_withdraw_join_request(
                 let link_id = response
                     .pointer("/joinRequest/inviteLinkId")
                     .and_then(Value::as_str)
-                    .and_then(|id| Uuid::parse_str(id).ok())
-                    .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
+                    .and_then(|id| Uuid::parse_str(id).ok());
                 let resolved_at = response
                     .pointer("/joinRequest/resolvedAt")
                     .and_then(Value::as_str)
@@ -909,7 +939,10 @@ async fn handle_withdraw_join_request(
         }
     }
 
-    execute_admitted_invite_link(pool, runtime, ENDPOINT, admission, None, None, None).await
+    execute_admitted_invite_link(
+        pool, runtime, ENDPOINT, admission, None, None, None, None, false,
+    )
+    .await
 }
 
 // ============================================================================
@@ -1018,6 +1051,7 @@ async fn handle_list_own_join_requests(
 // Federated S2S execution entrypoints (called by `federation/invite_link_relay.rs`)
 // ============================================================================
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_federated_invite_link(
     pool: &DbPool,
     runtime: &ChatRuntime,
@@ -1026,6 +1060,8 @@ pub(crate) async fn execute_federated_invite_link(
     encrypted_preview: Option<Vec<u8>>,
     key_package_json: Option<&Value>,
     requester_home_ds_did: Option<&str>,
+    delegation_token: Option<String>,
+    approval_required_hint: bool,
 ) -> Response {
     let inline_kp = match key_package_json {
         Some(v) if !v.is_null() => match parse_inline_key_package(v) {
@@ -1042,6 +1078,8 @@ pub(crate) async fn execute_federated_invite_link(
         encrypted_preview,
         inline_kp,
         requester_home_ds_did,
+        delegation_token,
+        approval_required_hint,
     )
     .await
     .unwrap_or_else(IntoResponse::into_response)
@@ -1105,6 +1143,7 @@ enum InviteLinkExecError {
 /// converging on the current roster.
 const MAX_INVITE_STALE_PROJECTION_ATTEMPTS: usize = 8;
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_admitted_invite_link(
     pool: &DbPool,
     runtime: &ChatRuntime,
@@ -1113,6 +1152,8 @@ async fn execute_admitted_invite_link(
     encrypted_preview: Option<Vec<u8>>,
     inline_key_package: Option<InlineKeyPackageInput>,
     requester_home_ds_did: Option<&str>,
+    delegation_token: Option<String>,
+    approval_required_hint: bool,
 ) -> Result<Response, ChatFailure> {
     let mut pending_admission = Some(admission);
     for attempt in 0..MAX_INVITE_STALE_PROJECTION_ATTEMPTS {
@@ -1127,15 +1168,19 @@ async fn execute_admitted_invite_link(
                 .take()
                 .expect("rolled-back retry preserves initial admission")
         };
-        match execute_admitted_invite_link_with_retry_signal(
-            pool,
-            runtime,
-            endpoint,
-            current_admission,
-            encrypted_preview.clone(),
-            inline_key_package.clone(),
-            requester_home_ds_did,
-        )
+        match crate::chat_protocol::box_fut(|| {
+            execute_admitted_invite_link_with_retry_signal(
+                pool,
+                runtime,
+                endpoint,
+                current_admission,
+                encrypted_preview.clone(),
+                inline_key_package.clone(),
+                requester_home_ds_did,
+                delegation_token.clone(),
+                approval_required_hint,
+            )
+        })
         .await
         {
             Ok(response) => return Ok(response),
@@ -1174,6 +1219,8 @@ async fn execute_admitted_invite_link_with_retry_signal(
     encrypted_preview: Option<Vec<u8>>,
     inline_key_package: Option<InlineKeyPackageInput>,
     requester_home_ds_did: Option<&str>,
+    delegation_token: Option<String>,
+    approval_required_hint: bool,
 ) -> Result<Response, InviteLinkExecError> {
     let self_did = runtime_self_did(runtime);
     let completed_preflight = matches!(
@@ -1192,6 +1239,19 @@ async fn execute_admitted_invite_link_with_retry_signal(
         match endpoint {
             ChatEndpoint::RedeemInviteLink => {
                 if let Ok(conversation_id) = admission.conversation_id() {
+                    let _ = crate::chat_protocol::box_fut(|| {
+                        context::authorize_channel_join_if_channel(
+                            pool,
+                            runtime,
+                            endpoint,
+                            conversation_id,
+                            admission.subject(),
+                            admission.device_id(),
+                            delegation_token,
+                        )
+                    })
+                    .await
+                    .map_err(InviteLinkExecError::Failure)?;
                     let already_active: bool = sqlx::query_scalar(
                         "SELECT EXISTS(SELECT 1 FROM chat.participants \
                           WHERE conversation_id = $1 AND user_did = $2 \
@@ -1271,11 +1331,12 @@ async fn execute_admitted_invite_link_with_retry_signal(
         .begin()
         .await
         .map_err(|_| InviteLinkExecError::Failure(ChatFailure::storage(endpoint)))?;
-    let prepared = prelude::prepare_signed_operation(&mut tx, admission)
-        .await
-        .map_err(|e| {
-            InviteLinkExecError::Failure(context::operation_prelude_failure(endpoint, e))
-        })?;
+    let prepared =
+        crate::chat_protocol::box_fut(|| prelude::prepare_signed_operation(&mut tx, admission))
+            .await
+            .map_err(|e| {
+                InviteLinkExecError::Failure(context::operation_prelude_failure(endpoint, e))
+            })?;
 
     let outcome: InviteLinkMutationOutcome = match endpoint {
         ChatEndpoint::CreateInviteLink => {
@@ -1285,34 +1346,42 @@ async fn execute_admitted_invite_link_with_retry_signal(
                     ChatProtocolErrorCode::InvalidPreview,
                 ))
             })?;
-            invite_links::execute_create_invite_link(
-                &mut tx,
-                prepared,
-                preview,
-                &self_did,
-                runtime.i13_receipt_signer(),
-            )
+            crate::chat_protocol::box_fut(|| {
+                invite_links::execute_create_invite_link(
+                    &mut tx,
+                    prepared,
+                    preview,
+                    &self_did,
+                    runtime.i13_receipt_signer(),
+                )
+            })
             .await
             .map_err(|e| InviteLinkExecError::Failure(invite_link_failure(endpoint, e)))?
         }
-        ChatEndpoint::RevokeInviteLink => invite_links::execute_revoke_invite_link(
-            &mut tx,
-            prepared,
-            &self_did,
-            runtime.i13_receipt_signer(),
-        )
+        ChatEndpoint::RevokeInviteLink => crate::chat_protocol::box_fut(|| {
+            invite_links::execute_revoke_invite_link(
+                &mut tx,
+                prepared,
+                &self_did,
+                runtime.i13_receipt_signer(),
+            )
+        })
         .await
         .map_err(|e| InviteLinkExecError::Failure(invite_link_failure(endpoint, e)))?,
-        ChatEndpoint::RedeemInviteLink => match invite_links::execute_redeem_invite_link(
-            &mut tx,
-            prepared,
-            inline_key_package,
-            &self_did,
-            requester_home_ds_did,
-            min_block_projection_revision,
-            runtime.relationship_authority().as_ref(),
-            runtime.i13_receipt_signer(),
-        )
+        ChatEndpoint::RedeemInviteLink => match crate::chat_protocol::box_fut(|| {
+            invite_links::execute_redeem_invite_link(
+                &mut tx,
+                prepared,
+                inline_key_package,
+                &self_did,
+                requester_home_ds_did,
+                min_block_projection_revision,
+                runtime.relationship_authority().as_ref(),
+                runtime.i13_receipt_signer(),
+                runtime.channel_authorizer().enforces_workspace_binding(),
+                approval_required_hint,
+            )
+        })
         .await
         {
             Ok(outcome) => outcome,
@@ -1326,14 +1395,16 @@ async fn execute_admitted_invite_link_with_retry_signal(
                 )))
             }
         },
-        ChatEndpoint::ResolveJoinRequest => match invite_links::execute_resolve_join_request(
-            &mut tx,
-            prepared,
-            &self_did,
-            min_block_projection_revision,
-            runtime.relationship_authority().as_ref(),
-            runtime.i13_receipt_signer(),
-        )
+        ChatEndpoint::ResolveJoinRequest => match crate::chat_protocol::box_fut(|| {
+            invite_links::execute_resolve_join_request(
+                &mut tx,
+                prepared,
+                &self_did,
+                min_block_projection_revision,
+                runtime.relationship_authority().as_ref(),
+                runtime.i13_receipt_signer(),
+            )
+        })
         .await
         {
             Ok(outcome) => outcome,
@@ -1347,11 +1418,11 @@ async fn execute_admitted_invite_link_with_retry_signal(
                 )))
             }
         },
-        ChatEndpoint::WithdrawJoinRequest => {
+        ChatEndpoint::WithdrawJoinRequest => crate::chat_protocol::box_fut(|| {
             invite_links::execute_withdraw_join_request(&mut tx, prepared, &self_did)
-                .await
-                .map_err(|e| InviteLinkExecError::Failure(invite_link_failure(endpoint, e)))?
-        }
+        })
+        .await
+        .map_err(|e| InviteLinkExecError::Failure(invite_link_failure(endpoint, e)))?,
         _ => {
             return Err(InviteLinkExecError::Failure(ChatFailure::invariant(
                 endpoint,
@@ -1363,9 +1434,11 @@ async fn execute_admitted_invite_link_with_retry_signal(
         .map_err(|_| InviteLinkExecError::Failure(ChatFailure::invariant(endpoint)))?;
 
     let group_fanout = if !outcome.is_replay && response_value.get("entry").is_some() {
-        crate::federation::group_fanout::prepare_group_entry_fanout(&mut tx, &response_value)
-            .await
-            .map_err(|_| InviteLinkExecError::Failure(ChatFailure::storage(endpoint)))?
+        crate::chat_protocol::box_fut(|| {
+            crate::federation::group_fanout::prepare_group_entry_fanout(&mut tx, &response_value)
+        })
+        .await
+        .map_err(|_| InviteLinkExecError::Failure(ChatFailure::storage(endpoint)))?
     } else {
         None
     };

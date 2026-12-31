@@ -17,6 +17,7 @@
 use chrono::{DateTime, Utc};
 
 use super::*;
+use crate::chat_protocol::state_machine::derive_batch_delivery_welcome_id;
 use crate::chat_protocol::transcript::{
     decode_and_verify_control_entry, decode_control_entry_mutation_unverified,
 };
@@ -27,6 +28,8 @@ const CREATION_BODY: &str = "blue.catbird.chat.defs#creationBody";
 const ACCEPTANCE_BODY: &str = "blue.catbird.chat.defs#participantAcceptanceBody";
 const INVITE_LINK_REDEMPTION_BODY: &str = "blue.catbird.chat.defs#inviteLinkRedemptionBody";
 const JOIN_REQUEST_APPROVE_BODY: &str = "blue.catbird.chat.defs#joinRequestApproveBody";
+const ZERO_LEAF_LEAVE_BODY: &str = "blue.catbird.chat.defs#zeroLeafLeaveBody";
+const BATCH_FULFILLMENT_BODY: &str = "blue.catbird.chat.defs#batchMembershipFulfillmentBody";
 const ACCOUNT_DELETED_ENTRY: &str = "blue.catbird.chat.defs#accountDeletedEntry";
 const CONVERSATION_INVENTORY_STATE: &str = "blue.catbird.chat.defs#conversationInventoryState";
 /// `getConversations` / `getPendingWelcomes` lexicon `items.maxLength`.
@@ -84,6 +87,8 @@ fn claimed_evidence(entry: &Value, body: &Value, seq: i64, entry_id: Uuid) -> Me
             }
         }
         Some(ACCEPTANCE_BODY) => claimed.active.extend(text(body, "actorDid")),
+        // A leafless member's own leave names no participant change.
+        Some(ZERO_LEAF_LEAVE_BODY) => claimed.removed.extend(text(body, "actorDid")),
         Some(INVITE_LINK_REDEMPTION_BODY) => claimed.direct_active.extend(text(body, "actorDid")),
         Some(JOIN_REQUEST_APPROVE_BODY) => {
             claimed.direct_active.extend(
@@ -109,20 +114,30 @@ fn claimed_evidence(entry: &Value, body: &Value, seq: i64, entry_id: Uuid) -> Me
         }
     }
     if let Some(bundle) = body.pointer("/manifest/welcomeBundle") {
-        let welcome = bundle
-            .get("welcomeId")
-            .and_then(Value::as_str)
-            .and_then(|id| Uuid::parse_str(id).ok());
+        let uuid = |value: &Value, key: &str| Uuid::parse_str(value.get(key)?.as_str()?).ok();
+        let bundle_welcome = uuid(bundle, "welcomeId");
+        let is_batch = body.get("$type").and_then(Value::as_str) == Some(BATCH_FULFILLMENT_BODY);
         for delivery in bundle
             .get("deliveries")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
         {
-            let device = delivery
-                .get("recipientDeviceId")
-                .and_then(Value::as_str)
-                .and_then(|id| Uuid::parse_str(id).ok());
+            let device = uuid(delivery, "recipientDeviceId");
+            // Every recipient of a batch gets its own Welcome ID, derived from
+            // the shared bundle and the recipient's recovery request.
+            let welcome = if is_batch {
+                bundle_welcome
+                    .zip(uuid(delivery, "recoveryRequestId"))
+                    .map(|(bundle, request)| {
+                        Uuid::from_bytes(derive_batch_delivery_welcome_id(
+                            bundle.as_bytes(),
+                            request.as_bytes(),
+                        ))
+                    })
+            } else {
+                bundle_welcome
+            };
             if let (Some(did), Some(device), Some(welcome)) =
                 (text(delivery, "recipientDid"), device, welcome)
             {
@@ -557,7 +572,7 @@ async fn relayed_conversations(
              ON c.conversation_id = m.conversation_id \
           WHERE m.user_did = $1 AND m.status IN ('pending', 'active') \
             AND (c.conversation_id IS NULL \
-                 OR (c.kind = 'group' AND c.is_remote AND c.sequencer_ds = m.sequencer_did)) \
+                 OR (c.kind IN ('group', 'channel') AND c.is_remote AND c.sequencer_ds = m.sequencer_did)) \
             AND NOT EXISTS(SELECT 1 FROM chat.participants p \
                  WHERE p.conversation_id = m.conversation_id AND p.user_did = m.user_did \
                    AND p.current_membership) \
@@ -735,7 +750,7 @@ pub(crate) async fn conversation_accepts_sequencer(
     Ok(match recorded {
         None => true,
         Some((kind, is_remote, sequencer)) => {
-            kind == "group"
+            matches!(kind.as_str(), "group" | "channel")
                 && is_remote
                 && sequencer
                     .is_some_and(|did| crate::identity::dids_equivalent(&did, sequencer_did))
@@ -1014,6 +1029,54 @@ mod tests {
         );
         assert_eq!(fulfilment.welcomes, [(INVITEE.to_owned(), device, welcome)]);
         assert!(fulfilment.invited.is_empty() && fulfilment.active.is_empty());
+
+        let (request, other_request) = (Uuid::new_v4(), Uuid::new_v4());
+        let other_device = Uuid::new_v4();
+        let batch = claimed_evidence(
+            &empty,
+            &json!({
+                "$type": BATCH_FULFILLMENT_BODY,
+                "actorDid": MEMBER,
+                "manifest": {
+                    "participantChanges": [],
+                    "leafChanges": [],
+                    "recoveryRequestIds": [request, other_request],
+                    "welcomeBundle": {
+                        "welcomeId": welcome,
+                        "deliveries": [
+                            {"recipientDid": INVITEE, "recipientDeviceId": device,
+                             "recoveryRequestId": request},
+                            {"recipientDid": INVITEE, "recipientDeviceId": other_device,
+                             "recoveryRequestId": other_request},
+                        ],
+                    },
+                },
+            }),
+            3,
+            entry,
+        );
+        let delivery_id = |request: Uuid| {
+            Uuid::from_bytes(derive_batch_delivery_welcome_id(
+                welcome.as_bytes(),
+                request.as_bytes(),
+            ))
+        };
+        assert_eq!(
+            batch.welcomes,
+            [
+                (INVITEE.to_owned(), device, delivery_id(request)),
+                (INVITEE.to_owned(), other_device, delivery_id(other_request)),
+            ]
+        );
+        assert!(batch.welcomes.iter().all(|(_, _, id)| *id != welcome));
+
+        let leafless_leave = claimed_evidence(
+            &empty,
+            &json!({"$type": ZERO_LEAF_LEAVE_BODY, "actorDid": INVITEE}),
+            4,
+            entry,
+        );
+        assert_eq!(leafless_leave.removed, [INVITEE]);
 
         let policy = claimed_evidence(
             &empty,

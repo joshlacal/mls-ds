@@ -542,7 +542,8 @@ pub(crate) async fn execute_publication_with_pair_routing<T: PublicTransport>(
     let initial = binary(&a["initialCiphertext"])?;
     let genesis_info = binary(&a["genesisGroupInfo"]["bytes"])?;
     let unsigned_body = encode(&b)?;
-    let tree = crate::chat_protocol::public_state::encode_public_tree_summary(
+    let tree = crate::chat_protocol::public_state::encode_public_tree_summary_for_kind(
+        crate::chat_protocol::state_machine::ConversationKind::Direct,
         final_state.binding().tree_summary(),
     )
     .map_err(|_| PublicationError::Invariant)?;

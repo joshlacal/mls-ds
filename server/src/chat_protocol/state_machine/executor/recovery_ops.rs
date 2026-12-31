@@ -429,7 +429,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_leaf_recove
     }
 
     // 5. No control entry (internal op); only events.
-    let event_positions = write_events(transaction, ctx, None).await?;
+    let event_positions = write_events(transaction, plan, ctx, None).await?;
 
     Ok(AppliedTransition {
         allocated_seq: u64::try_from(successor_next_entry_seq).unwrap(),
@@ -644,7 +644,7 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_leaf_recove
         )
         .await?;
     }
-    let event_positions = write_events(transaction, ctx, None).await?;
+    let event_positions = write_events(transaction, plan, ctx, None).await?;
     Ok(AppliedTransition {
         allocated_seq: u64::try_from(successor_next_entry_seq).unwrap(),
         entry_id: operation_id,

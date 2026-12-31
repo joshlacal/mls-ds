@@ -20,6 +20,7 @@ COPY --from=labyrinth --exclude=target --exclude=.git / /labyrinth
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo .cargo
 COPY server server
+COPY archive-indexer archive-indexer
 COPY e2e-tests/support e2e-tests/support
 RUN cargo chef prepare --recipe-path recipe.json
 
@@ -42,6 +43,7 @@ FROM cacher AS builder
 
 COPY Cargo.toml Cargo.lock ./
 COPY server server
+COPY archive-indexer archive-indexer
 COPY lexicon lexicon
 # server/Cargo.toml declares fixture bins under ../e2e-tests/support/;
 # cargo resolves every declared target path even when it is not built.
@@ -59,6 +61,7 @@ FROM cacher AS minimal-builder
 
 COPY Cargo.toml Cargo.lock ./
 COPY server server
+COPY archive-indexer archive-indexer
 COPY lexicon lexicon
 COPY e2e-tests e2e-tests
 ARG CARGO_LOCKED=--locked
@@ -74,6 +77,7 @@ FROM cacher AS federation-builder
 
 COPY Cargo.toml Cargo.lock ./
 COPY server server
+COPY archive-indexer archive-indexer
 COPY lexicon lexicon
 COPY e2e-tests e2e-tests
 ARG CARGO_LOCKED=--locked
