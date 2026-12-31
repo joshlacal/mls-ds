@@ -171,6 +171,17 @@ sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -v pq0010_commi
   -f ./scripts/pq0010-cutover/11b-apply-account-deletion-records-migration.sql
 ```
 
+### 12. Step 12: Space write-grant advisory lock triggers (`can_write`)
+
+`12-apply-space-write-grant-locks-migration.sql` follows the same rules as steps 06..11b. Run it only when an image that serializes SpaceHost writes with write-grant advisory locks is about to be deployed, after step 11b has committed. It applies `20261229000001_space_write_grant_locks.sql` in one transaction and records its sqlx SHA-384 checksum, taking the database from 170 to 171 migrations. It accepts only those two states. Preflight first, then commit:
+
+```bash
+sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -d catbird_mls \
+  -f ./scripts/pq0010-cutover/12-apply-space-write-grant-locks-migration.sql
+sudo /usr/sbin/runuser -u postgres -- psql -X -v ON_ERROR_STOP=1 -v pq0010_commit=1 -d catbird_mls \
+  -f ./scripts/pq0010-cutover/12-apply-space-write-grant-locks-migration.sql
+```
+
 ## Partial Cutover Recovery
 
 The runner completes read-only preflight on all three databases before committing any change. The databases commit independently. The backup directory contains an append-only `cutover-progress.jsonl`, which records each step before submission and again after PostgreSQL returns success. If a step has only a `started` record, inspect that database to determine whether it committed. A timeout or interruption can occur after the database commits and before the completion record is written.
