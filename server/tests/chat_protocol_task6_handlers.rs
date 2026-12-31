@@ -57,7 +57,7 @@ fn runtime(cutover_enabled: bool) -> Arc<ChatRuntime> {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
     ENV.call_once(|| {
         let signing_key = SigningKey::from_bytes((&[0x5a_u8; 32]).into()).unwrap();
-        let point = signing_key.verifying_key().to_encoded_point(false);
+        let point = signing_key.verifying_key().to_sec1_point(false);
         std::env::set_var("CHAT_NEST_ISSUER", "did:web:api.catbird.blue");
         std::env::set_var("CHAT_NEST_AUDIENCE", "did:web:chat.catbird.blue");
         std::env::set_var("CHAT_NEST_KEY_ID", "nest-key-1");

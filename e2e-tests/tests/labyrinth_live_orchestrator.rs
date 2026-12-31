@@ -256,8 +256,8 @@ async fn labyrinth_backup_restore_import_and_revocation_against_live_mlsds() -> 
     let directory = DidDirectory::new();
     directory.publish(&ds.service_did, ds.did_document.clone());
     let pds = SpacesPds::start(PDS_DID, true, directory).await;
-    let alice_key = SigningKey::random(&mut rand::rngs::OsRng);
-    let bob_key = SigningKey::random(&mut rand::rngs::OsRng);
+    let alice_key = <SigningKey as p256::elliptic_curve::Generate>::generate();
+    let bob_key = <SigningKey as p256::elliptic_curve::Generate>::generate();
     pds.add_account(ALICE, alice_key.clone(), "alice-phone-oauth");
     pds.add_account(BOB, bob_key.clone(), "bob-phone-oauth");
     for (did, session) in [

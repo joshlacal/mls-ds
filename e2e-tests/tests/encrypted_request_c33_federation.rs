@@ -272,7 +272,7 @@ fn ds_did_document(
     let receipt_key = SigningKey::from_bytes((&[seed_byte; 32]).into())?;
     let service_key = SigningKey::from_bytes((&[seed_byte + 1; 32]).into())?;
     let sequencer_receipt_key = SigningKey::from_bytes((&[seed_byte + 2; 32]).into())?;
-    let receipt_point = receipt_key.verifying_key().to_encoded_point(true);
+    let receipt_point = receipt_key.verifying_key().to_sec1_point(true);
     let receipt_key_id = format!(
         "{}#chat-request-receipt-{}",
         did,
@@ -285,11 +285,11 @@ fn ds_did_document(
     sequencer_multikey.extend_from_slice(
         sequencer_receipt_key
             .verifying_key()
-            .to_encoded_point(true)
+            .to_sec1_point(true)
             .as_bytes(),
     );
 
-    let service_point = service_key.verifying_key().to_encoded_point(false);
+    let service_point = service_key.verifying_key().to_sec1_point(false);
     let service_jwk = json!({
         "kty": "EC",
         "crv": "P-256",
@@ -470,7 +470,7 @@ impl FederatedAuthorityServer {
             receipt_public_key,
             sequencer_receipt_public_key: sequencer_receipt_key
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes()
                 .to_vec(),
             receipt_key_id,
