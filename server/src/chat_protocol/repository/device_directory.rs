@@ -84,7 +84,6 @@ pub(crate) struct DeviceDirectoryView {
 }
 
 impl DeviceDirectoryView {
-    #[allow(dead_code)]
     pub(crate) fn wire_status(&self) -> &str {
         if self.status == "active" && self.dormant_at.is_some() {
             "dormant"

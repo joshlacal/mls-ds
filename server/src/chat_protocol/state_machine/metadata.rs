@@ -1,13 +1,18 @@
 #![allow(unused_imports)]
 use super::*;
 
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "metadata helper exercised by unit or test-support suites"
+    )
+)]
 impl HydrationAuthority {
     /// Re-enters a persisted public control row only after re-verifying its
     /// separately retained exact signed wrapper. Stored canonical projection,
     /// special server fields, fingerprint, and the digest of the complete
     /// durable row are all compared before sealed state evidence is returned.
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn hydrate_persisted_control(
         &self,
         row: PersistedControlRow,
@@ -61,8 +66,6 @@ impl HydrationAuthority {
     /// checking the frozen digest of the complete durable row. Stored
     /// `receivedAt` participates in that digest and therefore cannot be
     /// rewritten during restart.
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn hydrate_persisted_signed_request(
         &self,
         row: PersistedSignedRequestRow,
@@ -82,25 +85,6 @@ impl HydrationAuthority {
             .map_err(|_| StateMachineError::InvalidHydrationAuthority)?;
         let evidence = self.signed_request(envelope, mutation)?;
         if evidence.durable_row_digest != durable_row_digest {
-            return Err(StateMachineError::InvalidHydrationAuthority);
-        }
-        Ok(evidence)
-    }
-
-    /// Re-verifies a persisted global device-revocation wrapper using its
-    /// historical key and the frozen server acceptance instant.
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
-    pub(crate) fn hydrate_persisted_device_revocation(
-        row: PersistedDeviceRevocationRow,
-        raw_signed_request: &[u8],
-        historical_public_key: &[u8],
-    ) -> Result<DeviceRevocationEvidence, StateMachineError> {
-        let mutation = decode_and_verify_signed_mutation(raw_signed_request, historical_public_key)
-            .map_err(|_| StateMachineError::InvalidHydrationAuthority)?;
-        let evidence =
-            Self::device_revocation_at(mutation, canonical_server_timestamp(&row.accepted_at)?)?;
-        if evidence.durable_row_digest != row.durable_row_digest {
             return Err(StateMachineError::InvalidHydrationAuthority);
         }
         Ok(evidence)
@@ -193,8 +177,6 @@ impl HydrationAuthority {
         })
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn locked_registration_from_guard(
         &self,
         guard: BusinessAuthorityGuard,
@@ -554,6 +536,13 @@ impl HydrationAuthority {
 /// parsed with the same reject-rather-than-normalize canonical grammar used by
 /// the signed protocol, but authority is issued only after raw signature and
 /// stored-row digest verification.
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "metadata struct field read by unit or test-support suites"
+    )
+)]
 pub(crate) struct PersistedSignedRequestRow {
     pub(in crate::chat_protocol::state_machine) conversation_id: [u8; 16],
     pub(in crate::chat_protocol::state_machine) received_at: CanonicalTimestamp,
@@ -563,6 +552,13 @@ pub(crate) struct PersistedSignedRequestRow {
 /// Untrusted durable control-row material. Authority is issued only after the
 /// public row and separately retained exact signed wrapper both verify under
 /// the historical key, and every frozen outer-row byte/digest agrees.
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "metadata struct field read by unit or test-support suites"
+    )
+)]
 pub(crate) struct PersistedControlRow {
     pub(in crate::chat_protocol::state_machine) public_row_json: Vec<u8>,
     pub(in crate::chat_protocol::state_machine) raw_signed_wrapper: Vec<u8>,
@@ -631,7 +627,6 @@ impl PersistedControlAuthority {
     /// request can never be one, so the request arm fails closed. Called by the
     /// `repository::core` participant loader, which cannot inspect
     /// `TransitionEvidence` internals (they are module-private here).
-    #[allow(dead_code)] // wired by the G1b-2 aggregate.
     pub(crate) fn into_transition(self) -> Result<TransitionEvidence, StateMachineError> {
         match self {
             PersistedControlAuthority::Transition(evidence) => Ok(evidence),
@@ -649,7 +644,6 @@ impl PersistedControlAuthority {
     /// coordinate transition, so the transition arm fails closed. Called by the
     /// `repository::core` reset/leave loader, which cannot inspect
     /// `RequestEvidence` internals (they are module-private here).
-    #[allow(dead_code)] // wired by the G1b-2 aggregate.
     pub(crate) fn into_request(self) -> Result<RequestEvidence, StateMachineError> {
         match self {
             PersistedControlAuthority::Request(evidence) => Ok(evidence),
@@ -701,7 +695,6 @@ impl PersistedControlAuthority {
 /// it re-derives the initial role from the invitation and re-checks `Some`
 /// against a single `Policy` `ChangeRole(principal->role)`, failing closed on any
 /// disagreement with this classifier's output.
-#[allow(dead_code)] // wired by the G1b-2 aggregate.
 pub(crate) fn classify_role_producer(
     evidence: TransitionEvidence,
     principal: &PrincipalId,
@@ -753,7 +746,6 @@ pub(crate) fn classify_role_producer(
 /// `Policy` that `Add`s this principal. Fails closed otherwise. Certified
 /// original / drift fence: `invitation_matches_participant` (this file), which
 /// re-checks the returned invitation against the row + evidence at hydration.
-#[allow(dead_code)] // wired by the G1b-2 aggregate.
 pub(crate) fn classify_invitation(
     evidence: TransitionEvidence,
     principal: &PrincipalId,
@@ -804,7 +796,6 @@ pub(crate) fn classify_invitation(
 /// `principal`. Fails closed otherwise. Certified original / drift fence:
 /// `acceptance_matches_participant` (this file), which re-checks the returned
 /// acceptance against the row + evidence at hydration.
-#[allow(dead_code)] // wired by the G1b-2 aggregate.
 pub(crate) fn classify_acceptance(
     evidence: TransitionEvidence,
     principal: &PrincipalId,
@@ -840,7 +831,6 @@ pub(crate) fn classify_acceptance(
 /// row with the artifact signed into an already reverified participant
 /// acceptance or invite-link join admission. This is a read-only drift fence;
 /// it neither constructs nor relaxes transition evidence.
-#[allow(dead_code)] // wired by recovery-work hydration.
 pub(crate) fn acceptance_recovery_package_artifact_matches(
     evidence: &TransitionEvidence,
     durable_wrapper: &[u8],

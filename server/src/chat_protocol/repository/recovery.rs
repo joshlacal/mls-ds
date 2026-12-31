@@ -221,6 +221,10 @@ impl RecoveryAggregateCrossBinding {
             && self.aggregate_snapshot_digest.as_ref() == snapshot
     }
 
+    #[expect(
+        dead_code,
+        reason = "recovery staged protocol or integration-harness API"
+    )]
     fn validates_reloaded_recovery_head(&self, recovery: &LockedRecoveryHeadGraph) -> bool {
         self.seal_digest == self.rederive_digest()
             && self.conversation_id == recovery.conversation_id
@@ -236,6 +240,13 @@ impl RecoveryAggregateCrossBinding {
 }
 
 #[derive(Debug, Eq, PartialEq)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "recovery helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) enum RecoveryLockStage {
     GlobalOperation,
     Principals,
@@ -251,6 +262,13 @@ pub(crate) enum RecoveryLockStage {
     RelationshipDecision,
 }
 
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "recovery helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) const CANONICAL_RECOVERY_LOCK_ORDER: [RecoveryLockStage; 12] = [
     RecoveryLockStage::GlobalOperation,
     RecoveryLockStage::Principals,
@@ -431,7 +449,15 @@ pub(crate) async fn recovery_conversation_id(
 }
 
 #[derive(Debug)]
+#[expect(
+    dead_code,
+    reason = "recovery protocol error or state variant preserved for exhaustive mapping"
+)]
 pub(crate) enum RecoveryRepositoryError {
+    #[expect(
+        dead_code,
+        reason = "recovery schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Database(sqlx::Error),
     ForeignTransaction,
     UnsupportedAuthority,
@@ -453,7 +479,15 @@ pub(crate) enum RecoveryRepositoryError {
     Relationship(RelationshipRepositoryError),
     RelationshipUnavailable,
     StateMachine(StateMachineError),
+    #[expect(
+        dead_code,
+        reason = "recovery schema or domain field preserved for deserialization and protocol invariants"
+    )]
     ExecutionHydration(ExecutionContextHydrationError),
+    #[expect(
+        dead_code,
+        reason = "recovery schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Execution(ExecutorError),
     Prelude(PreludeError),
 }
@@ -1761,6 +1795,10 @@ pub(crate) struct RecoverySchedulerRetainedTerminal {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum RecoverySchedulerExpiryRead {
     Authority(RecoverySchedulerExpiryAuthority),
+    #[expect(
+        dead_code,
+        reason = "recovery schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Retained(RecoverySchedulerRetainedTerminal),
 }
 
@@ -2662,6 +2700,10 @@ impl PreparedRecoveryExecutionGraph {
 }
 
 impl PreparedRecoveryMutation {
+    #[expect(
+        dead_code,
+        reason = "recovery staged protocol or integration-harness API"
+    )]
     pub(crate) fn material(&self) -> RecoveryCanonicalMaterial {
         self.graph.material()
     }
@@ -2913,6 +2955,10 @@ pub(crate) fn plan_client_recovery_expiry(
 /// Handler-safe Recovery transaction result. The repository has already
 /// validated or completed the exact operation; the caller owns only transport
 /// serialization and the outer transaction commit.
+#[expect(
+    dead_code,
+    reason = "recovery schema or domain field preserved for deserialization and protocol invariants"
+)]
 pub(crate) struct RecoveryTransactionOutcome {
     status: i32,
     response_bytes: Box<[u8]>,
@@ -2920,6 +2966,10 @@ pub(crate) struct RecoveryTransactionOutcome {
     replayed: bool,
 }
 
+#[expect(
+    dead_code,
+    reason = "recovery staged protocol or integration-harness API"
+)]
 impl RecoveryTransactionOutcome {
     pub(crate) fn status(&self) -> i32 {
         self.status
@@ -3167,6 +3217,10 @@ pub(crate) struct PreparedSchedulerRecoveryExpiry {
 }
 
 impl PreparedSchedulerRecoveryExpiry {
+    #[expect(
+        dead_code,
+        reason = "recovery staged protocol or integration-harness API"
+    )]
     pub(crate) fn material(&self) -> RecoveryCanonicalMaterial {
         self.graph.material()
     }
@@ -3187,6 +3241,10 @@ impl PreparedSchedulerRecoveryExpiry {
     }
 }
 
+#[expect(
+    dead_code,
+    reason = "recovery schema or domain field preserved for deserialization and protocol invariants"
+)]
 pub(crate) struct AppliedSchedulerRecoveryExpiry {
     pub(crate) applied: AppliedTransition,
     pub(crate) material: RecoveryCanonicalMaterial,
@@ -3221,8 +3279,6 @@ pub(crate) fn plan_scheduler_recovery_expiry(
     feature = "chat-protocol-production-proof",
     not(feature = "server-bin")
 ))]
-// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
-#[allow(dead_code)]
 #[path = "recovery"]
 pub mod production_composition_proof {
     use super::*;
@@ -4454,6 +4510,10 @@ impl RecoveryRequestAuthority {
     }
 }
 
+#[expect(
+    dead_code,
+    reason = "recovery staged protocol or integration-harness API"
+)]
 fn recovery_roster(
     locked: &LockedConversationStateGuard,
 ) -> Result<Vec<String>, RecoveryRepositoryError> {
@@ -4473,6 +4533,10 @@ fn recovery_roster(
     Ok(roster)
 }
 
+#[expect(
+    dead_code,
+    reason = "recovery staged protocol or integration-harness API"
+)]
 impl RecoveryRequestPlanInput {
     pub(crate) fn transaction_id(&self) -> &str {
         &self.context.transaction_id
@@ -4547,6 +4611,10 @@ impl RecoveryCancellationAuthority {
         })
     }
 
+    #[expect(
+        dead_code,
+        reason = "recovery staged protocol or integration-harness API"
+    )]
     pub(crate) fn into_prelude(self) -> PreparedBusinessPrelude {
         self.context.prelude
     }
@@ -4592,11 +4660,19 @@ impl RecoveryFulfillmentAuthority {
         })
     }
 
+    #[expect(
+        dead_code,
+        reason = "recovery staged protocol or integration-harness API"
+    )]
     pub(crate) fn into_prelude(self) -> PreparedBusinessPrelude {
         self.context.prelude
     }
 }
 
+#[expect(
+    dead_code,
+    reason = "recovery staged protocol or integration-harness API"
+)]
 impl RecoveryCancellationPlanInput {
     pub(crate) fn transaction_id(&self) -> &str {
         &self.context.transaction_id
@@ -4650,6 +4726,10 @@ impl RecoveryCancellationPlanInput {
     }
 }
 
+#[expect(
+    dead_code,
+    reason = "recovery staged protocol or integration-harness API"
+)]
 impl RecoveryFulfillmentPlanInput {
     pub(crate) fn transaction_id(&self) -> &str {
         &self.context.transaction_id

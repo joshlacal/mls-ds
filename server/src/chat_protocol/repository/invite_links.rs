@@ -102,14 +102,20 @@ pub(crate) enum InviteLinkRepositoryError {
     ReceiptSignerUnavailable,
     InvalidCanonicalMaterial,
     Prelude(PreludeError),
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "invite_links schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Database(sqlx::Error),
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "invite_links schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Delivery(DeliveryRepositoryError),
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "invite_links schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Transition(TransitionRepositoryError),
 }
 
@@ -201,8 +207,10 @@ pub(crate) enum InviteLinkPushWake {
 
 /// Outcome of a signed invite-link or join-request procedure.
 #[derive(Debug)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "invite_links schema or domain field preserved for deserialization and protocol invariants"
+)]
 pub(crate) struct InviteLinkMutationOutcome {
     pub(crate) status: i32,
     pub(crate) response_bytes: Vec<u8>,
@@ -217,8 +225,10 @@ pub(crate) struct InviteLinkMutationOutcome {
 #[derive(Clone, Debug)]
 pub(crate) struct InlineKeyPackageInput {
     pub(crate) wrapper_bytes: Vec<u8>,
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "invite_links schema or domain field preserved for deserialization and protocol invariants"
+    )]
     pub(crate) declared_sha256: [u8; 32],
     pub(crate) declared_ref: [u8; 32],
 }

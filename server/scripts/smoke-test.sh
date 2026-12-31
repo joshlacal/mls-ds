@@ -4,7 +4,8 @@ set -euo pipefail
 # Smoke Test Script for MLS Server
 # Tests basic functionality after deployment
 
-BASE_URL="${1:-http://localhost:3000}"
+SERVER_PORT="${SERVER_PORT:-3001}"
+BASE_URL="${1:-http://localhost:${SERVER_PORT}}"
 TIMEOUT=30
 FAILED_TESTS=0
 

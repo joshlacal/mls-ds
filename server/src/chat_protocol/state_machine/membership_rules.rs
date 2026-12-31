@@ -488,7 +488,6 @@ pub(in crate::chat_protocol::state_machine) fn recovery_fulfillment_matches_requ
 /// the same signed-body/manifest predicate used by `validate_recovery_work`,
 /// with the terminal timestamp additionally pinned to the exact transition
 /// receipt selected from the request/reservation pair.
-#[allow(dead_code)]
 pub(crate) fn recovery_fulfillment_terminal_matches(
     evidence: &TransitionEvidence,
     request_id: &[u8; 16],
@@ -513,7 +512,6 @@ pub(crate) fn recovery_fulfillment_terminal_matches(
 /// cancellation is entry-less, belongs to the same requester device as the
 /// open work, binds the exact request identifier, and is retained at the exact
 /// database terminal timestamp.
-#[allow(dead_code)]
 pub(crate) fn recovery_cancellation_terminal_matches(
     evidence: &RequestEvidence,
     request_id: &[u8; 16],
@@ -536,7 +534,13 @@ pub(crate) fn recovery_cancellation_terminal_matches(
 /// The transition must consume the bound coordinate (or same-generation
 /// successor for `joinAdd`) and its certified receipt time must equal the
 /// retained terminal time.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "membership_rules helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) fn recovery_supersession_terminal_matches(
     evidence: &TransitionEvidence,
     bound_coordinate: &PublicGroupSnapshotCoordinate,
@@ -546,8 +550,6 @@ pub(crate) fn recovery_supersession_terminal_matches(
         && transition_consumes_coordinate(evidence, bound_coordinate)
 }
 
-// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
-#[allow(dead_code)]
 pub(crate) fn recovery_supersession_terminal_matches_kind(
     evidence: &TransitionEvidence,
     kind: LeafRecoveryKind,

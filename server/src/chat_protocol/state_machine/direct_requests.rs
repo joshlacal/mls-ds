@@ -741,8 +741,13 @@ impl HydrationAuthority {
             .bind_welcome_cas(welcome_cas)
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "direct_requests helper exercised by unit or test-support suites"
+        )
+    )]
     pub(crate) fn device_revocation(
         &self,
         mutation: VerifiedSignedMutation,
