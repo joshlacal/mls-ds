@@ -6,7 +6,6 @@
 
 // Reuse the genuine signed Creation -> Acceptance -> Add fixture. This module
 // is only compiled for tests/test-support; requests still enter the real router.
-#[allow(dead_code)]
 #[path = "repository/recovery/production_proof_fixture.rs"]
 mod application_routing_fixture;
 
@@ -224,8 +223,13 @@ async fn seed_application_routing_fixture_with_sequencer(
 
 /// Extended clean-slate two-member fixture exposing both devices' Ed25519 seeds/key IDs
 /// and optional `I13` `archiveCommitment` binding in `applicationSendBody.aad`.
-// Retained for test-support / integration test harnesses.
-#[allow(dead_code)]
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared test_support fixture helper used by a subset of test or proof suites"
+    )
+)]
 pub struct CleanSlateApplicationFixture {
     pub conversation_id: uuid::Uuid,
     pub message_id: uuid::Uuid,
@@ -286,8 +290,13 @@ impl CleanSlateApplicationFixture {
             .clone()
     }
 
-    // Retained for test-support / integration test harnesses.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        all(test, not(feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "shared test_support fixture helper used by a subset of test or proof suites"
+        )
+    )]
     pub(crate) fn next_recipient_signed_request(&self) -> serde_json::Value {
         let index = self
             .recipient_request_index
@@ -1733,14 +1742,25 @@ pub(crate) struct GenuinePendingDirectRequest {
     pub(crate) recipient_did: String,
     pub(crate) recipient_device_id: uuid::Uuid,
     recipient: application_routing_fixture::FixtureIdentity,
-    // Retained for test-support / integration test harnesses.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        all(test, not(feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "shared test_support fixture helper used by a subset of test or proof suites"
+        )
+    )]
     sender: application_routing_fixture::FixtureIdentity,
     next: serde_json::Value,
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared test_support fixture helper used by a subset of test or proof suites"
+    )
+)]
 impl GenuinePendingDirectRequest {
     /// `(did, deviceId, keyId, Ed25519 seed)` of the sender's device.
     pub(crate) fn sender_identity(&self) -> (String, uuid::Uuid, String, [u8; 32]) {
@@ -1836,8 +1856,13 @@ impl GenuinePendingDirectRequest {
     }
 }
 
-// Retained for test-support / integration test harnesses.
-#[allow(dead_code)]
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared test_support fixture helper used by a subset of test or proof suites"
+    )
+)]
 fn identity(
     identity: &application_routing_fixture::FixtureIdentity,
 ) -> (String, uuid::Uuid, String, [u8; 32]) {

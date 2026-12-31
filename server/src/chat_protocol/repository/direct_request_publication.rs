@@ -399,6 +399,13 @@ async fn reject_prepared(
 /// Apply the complete prepared publication in the caller-owned transaction.
 /// Every error requires rollback; no sub-operation commits, creates a separate
 /// group or sends the initial message independently.
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "direct_request_publication helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) async fn execute_publication<T: PublicTransport>(
     tx: &mut Transaction<'_, Postgres>,
     prepared: PreparedPublication,

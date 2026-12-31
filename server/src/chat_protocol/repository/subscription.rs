@@ -41,7 +41,10 @@ pub(crate) struct VisibleEvent {
 /// Freeze the durable replay boundary after the ticket/device/protocol locks
 /// have been acquired. Events appended after this value are reconciled by the
 /// live polling phase using the same strict `event_position > last` predicate.
-#[allow(dead_code)] // Used by test-support canonical receipt digest suite.
+#[expect(
+    dead_code,
+    reason = "subscription staged protocol or integration-harness API"
+)]
 pub(crate) async fn replay_high_water(
     transaction: &mut Transaction<'_, Postgres>,
     ticket: &ConsumedTicket,
@@ -93,7 +96,10 @@ pub(crate) async fn device_replay_high_water(
 /// Read one ordered, exact-device-visible batch. `through_position` is an
 /// explicit replay/live fence; callers use a frozen high-water for replay and
 /// a targeted coordinator high-water for live delivery.
-#[allow(dead_code)] // Used by test-support canonical receipt digest suite.
+#[expect(
+    dead_code,
+    reason = "subscription staged protocol or integration-harness API"
+)]
 pub(crate) async fn visible_events(
     transaction: &mut Transaction<'_, Postgres>,
     ticket: &ConsumedTicket,
@@ -469,7 +475,10 @@ pub(crate) async fn ensure_initial_receipt(
 /// Materialize or replay one cursor-bound generated envelope. Delegates to
 /// [`materialize_envelopes_batch`] so single-event callers share the exact same
 /// receipt verification and sealing logic.
-#[allow(dead_code)] // Used by test-support canonical receipt digest suite.
+#[expect(
+    dead_code,
+    reason = "subscription staged protocol or integration-harness API"
+)]
 pub(crate) async fn materialize_envelope(
     transaction: &mut Transaction<'_, Postgres>,
     ticket: &ConsumedTicket,

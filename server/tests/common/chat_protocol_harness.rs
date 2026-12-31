@@ -3,7 +3,7 @@
 //! Provides the complete `chat_protocol` module tree in its canonical hierarchy
 //! without modifying production rustdoc or relaxing production visibility.
 
-#[allow(dead_code)]
+#[allow(dead_code, unfulfilled_lint_expectations)]
 #[path = "../../../server/src/chat_protocol/cursor.rs"]
 pub mod cursor;
 
@@ -16,56 +16,56 @@ pub(crate) use cursor::{
     SealerBinding, SealerError, SecureRandom, SecureRandomError, VerifiedInventoryPageCursor,
 };
 
-#[allow(dead_code)]
+#[allow(dead_code, unfulfilled_lint_expectations)]
 #[path = "../../../server/src/chat_protocol/model.rs"]
 pub mod model;
 
-#[allow(dead_code)]
+#[allow(dead_code, unfulfilled_lint_expectations)]
 #[path = "../../../server/src/chat_protocol/transcript.rs"]
 pub mod transcript;
 
-#[allow(dead_code)]
+#[allow(dead_code, unfulfilled_lint_expectations)]
 #[path = "../../../server/src/chat_protocol/validation.rs"]
 pub mod validation;
 
-#[allow(dead_code)]
+#[allow(dead_code, unfulfilled_lint_expectations)]
 #[path = "../../../server/src/chat_protocol/relationship_policy.rs"]
 pub mod relationship_policy;
 
-#[allow(dead_code)]
+#[allow(dead_code, unfulfilled_lint_expectations)]
 #[path = "../../../server/src/chat_protocol/read_projection.rs"]
 pub mod read_projection;
 
-#[allow(dead_code)]
+#[allow(dead_code, unfulfilled_lint_expectations)]
 #[path = "../../../server/src/chat_protocol/federation_routing.rs"]
 pub mod federation_routing;
 
-#[allow(dead_code)]
+#[allow(dead_code, unfulfilled_lint_expectations)]
 #[path = "../../../server/src/chat_protocol/read_authority.rs"]
 pub mod read_authority;
 
-#[allow(dead_code)]
+#[allow(dead_code, unfulfilled_lint_expectations)]
 #[path = "../../../server/src/chat_protocol/dpop.rs"]
 pub mod dpop;
 
-#[allow(dead_code)]
+#[allow(dead_code, unfulfilled_lint_expectations)]
 #[path = "../../../server/src/chat_protocol/device_activity.rs"]
 pub mod device_activity;
 
-#[allow(dead_code)]
+#[allow(dead_code, unfulfilled_lint_expectations)]
 #[path = "../../../server/src/chat_protocol/public_state.rs"]
 pub mod public_state;
 
 // Encrypted-requests modules referenced by the mounted repository/state files.
-#[allow(dead_code)]
+#[allow(dead_code, unfulfilled_lint_expectations)]
 #[path = "../../../server/src/chat_protocol/direct_request_transcript.rs"]
 pub mod direct_request_transcript;
 
-#[allow(dead_code)]
+#[allow(dead_code, unfulfilled_lint_expectations)]
 #[path = "../../../server/src/chat_protocol/invite_link.rs"]
 pub mod invite_link;
 
-#[allow(dead_code)]
+#[allow(dead_code, unfulfilled_lint_expectations)]
 #[path = "../../../server/src/chat_protocol/request_push.rs"]
 pub mod request_push;
 #[allow(unused_imports)]
@@ -90,7 +90,7 @@ pub mod wire {
     pub use catbird_server::chat_protocol::wire::*;
 }
 
-#[allow(dead_code, unused_imports)]
+#[allow(dead_code, unused_imports, unfulfilled_lint_expectations)]
 #[path = "."]
 pub mod repository {
     #[path = "../../../server/src/chat_protocol/repository/acceptance.rs"]
@@ -321,7 +321,7 @@ pub mod repository {
     }
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, unfulfilled_lint_expectations)]
 #[path = "../../../server/src/chat_protocol/state_machine.rs"]
 pub mod state_machine;
 

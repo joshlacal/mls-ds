@@ -41,8 +41,10 @@ pub(crate) struct VerifiedBootstrap {
     final_state: ActivePublicState,
     publication_digest: [u8; 32],
     import_until: u64,
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "direct_request schema or domain field preserved for deserialization and protocol invariants"
+    )]
     total_bytes: usize,
     archive_commitment: [u8; 32],
 }
@@ -56,8 +58,10 @@ impl VerifiedBootstrap {
     pub(crate) fn import_until(&self) -> u64 {
         self.import_until
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "direct_request staged protocol or integration-harness API"
+    )]
     pub(crate) fn total_bytes(&self) -> usize {
         self.total_bytes
     }

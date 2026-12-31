@@ -119,8 +119,7 @@ pub(crate) fn checked_artifact_bytes(
     Ok(bytes.to_vec())
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(dead_code, reason = "types staged protocol or integration-harness API")]
 pub(in crate::chat_protocol::state_machine) fn checked_metadata_snapshot_digest(
     object: &crate::chat_protocol::transcript::ClosedObjectRef<'_>,
 ) -> Result<[u8; 32], StateMachineError> {
