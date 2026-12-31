@@ -818,7 +818,7 @@ impl SpaceHostRuntime {
         let claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).map_err(|e| e.to_string())?);
         let signing_input = format!("{header}.{claims}");
         let sig: Signature = self.config.signing_key.sign(signing_input.as_bytes());
-        let norm = sig.normalize_s().unwrap_or(sig);
+        let norm = sig.normalize_s();
         Ok(format!(
             "{signing_input}.{}",
             URL_SAFE_NO_PAD.encode(norm.to_bytes())
@@ -1841,7 +1841,7 @@ mod tests {
                 .config
                 .signing_key
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes(),
         )
         .unwrap();
@@ -2280,7 +2280,7 @@ mod tests {
             }],
         }))
         .unwrap();
-        let point = key.verifying_key().to_encoded_point(false);
+        let point = key.verifying_key().to_sec1_point(false);
         let client_doc = serde_json::to_vec(&json!({
             "client_id": CLIENT_ID,
             "jwks": {
@@ -2752,7 +2752,7 @@ mod tests {
             }],
         }))
         .unwrap();
-        let point = key.verifying_key().to_encoded_point(false);
+        let point = key.verifying_key().to_sec1_point(false);
         let client_doc = serde_json::to_vec(&json!({
             "client_id": CLIENT_ID,
             "jwks": {

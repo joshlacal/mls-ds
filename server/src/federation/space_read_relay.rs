@@ -3012,7 +3012,7 @@ pub mod test_car_builder {
         }));
         let signing_key = SigningKey::from(p256_secret);
         let sig: Signature = signing_key.sign(&unsigned_cbor);
-        let sig = sig.normalize_s().unwrap_or(sig);
+        let sig = sig.normalize_s();
         let commit_cbor = json_to_canonical_dagcbor(&json!({
             "did": did,
             "version": 3,
@@ -3053,8 +3053,8 @@ mod tests {
     use petrel_spaces::{CnfClaim, SigningKeyPair};
 
     fn encode_p256_did_key(key: &p256::PublicKey) -> String {
-        use p256::elliptic_curve::sec1::ToEncodedPoint;
-        petrel_spaces::encode_p256_did_key(key.to_encoded_point(true).as_bytes()).unwrap()
+        use p256::elliptic_curve::sec1::ToSec1Point;
+        petrel_spaces::encode_p256_did_key(key.to_sec1_point(true).as_bytes()).unwrap()
     }
 
     fn mint_test_credential(

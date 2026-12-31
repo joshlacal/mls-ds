@@ -724,7 +724,7 @@ impl AccountDeletionAuthority {
         }
         let signature = Signature::from_slice(&self.signature)
             .ok()
-            .filter(|signature| signature.normalize_s().is_none())
+            .filter(|signature| signature.normalize_s() == *signature)
             .ok_or_else(|| "account deletion signature is not low-S ES256".to_string())?;
         verifying_key
             .verify(
@@ -1109,11 +1109,7 @@ impl I13ReceiptSigner {
         };
         let signature: Signature =
             p256::ecdsa::signature::Signer::sign(&self.signing_key, &authority.signing_bytes());
-        authority.signature = signature
-            .normalize_s()
-            .unwrap_or(signature)
-            .to_bytes()
-            .to_vec();
+        authority.signature = signature.normalize_s().to_bytes().to_vec();
         Ok(authority)
     }
 
@@ -1132,11 +1128,7 @@ impl I13ReceiptSigner {
         Ok(AccountDeletionAuthority {
             sequencer_did: self.sequencer_did.clone(),
             key_id: self.key_id.clone(),
-            signature: signature
-                .normalize_s()
-                .unwrap_or(signature)
-                .to_bytes()
-                .to_vec(),
+            signature: signature.normalize_s().to_bytes().to_vec(),
         })
     }
 
@@ -1414,7 +1406,6 @@ pub(crate) fn result_bytes_for_receipt(
 mod tests {
     use super::*;
     use p256::ecdsa::SigningKey;
-    use p256::elliptic_curve::rand_core::OsRng;
     use p256::pkcs8::{EncodePrivateKey, LineEnding};
 
     #[test]
@@ -1784,7 +1775,7 @@ mod tests {
 
     fn did_document(method_id: &str, controller: &str, key: &VerifyingKey) -> String {
         let mut multikey = vec![0x80, 0x24]; // unsigned-varint multicodec p256-pub (0x1200)
-        multikey.extend_from_slice(key.to_encoded_point(true).as_bytes());
+        multikey.extend_from_slice(key.to_sec1_point(true).as_bytes());
         let public_key_multibase = multibase::encode(multibase::Base::Base58Btc, multikey);
         serde_json::json!({
             "id": "did:web:chat.catbird.blue",
@@ -1800,7 +1791,10 @@ mod tests {
 
     #[test]
     fn receipt_did_document_requires_fixed_method() {
-        let receipt_key = SigningKey::random(&mut OsRng);
+        let receipt_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let document = did_document(
             "did:web:chat.catbird.blue#atproto",
             "did:web:chat.catbird.blue",
@@ -1815,7 +1809,10 @@ mod tests {
 
     #[test]
     fn receipt_did_document_rejects_wrong_controller() {
-        let receipt_key = SigningKey::random(&mut OsRng);
+        let receipt_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let document = did_document(
             RECEIPT_VERIFICATION_METHOD,
             "did:web:attacker.example",
@@ -1830,7 +1827,10 @@ mod tests {
 
     #[test]
     fn receipt_did_document_rejects_duplicate_fixed_method() {
-        let receipt_key = SigningKey::random(&mut OsRng);
+        let receipt_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let document = did_document(
             RECEIPT_VERIFICATION_METHOD,
             "did:web:chat.catbird.blue",
@@ -1855,7 +1855,10 @@ mod tests {
 
     #[test]
     fn receipt_did_document_rejects_service_auth_key_reuse() {
-        let shared_key = SigningKey::random(&mut OsRng);
+        let shared_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let document = did_document(
             RECEIPT_VERIFICATION_METHOD,
             "did:web:chat.catbird.blue",
@@ -1874,8 +1877,14 @@ mod tests {
 
     #[test]
     fn receipt_did_document_rejects_signer_key_mismatch() {
-        let published_key = SigningKey::random(&mut OsRng);
-        let signer_key = SigningKey::random(&mut OsRng);
+        let published_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
+        let signer_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let document = did_document(
             RECEIPT_VERIFICATION_METHOD,
             "did:web:chat.catbird.blue",
@@ -1890,8 +1899,14 @@ mod tests {
 
     #[test]
     fn receipt_did_document_accepts_dedicated_published_key() {
-        let receipt_key = SigningKey::random(&mut OsRng);
-        let service_key = SigningKey::random(&mut OsRng);
+        let receipt_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
+        let service_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let document = did_document(
             RECEIPT_VERIFICATION_METHOD,
             "did:web:chat.catbird.blue",
@@ -1910,9 +1925,18 @@ mod tests {
 
     #[test]
     fn receipt_rotation_requires_retained_contiguous_history_and_selects_exact_key_id() {
-        let key1 = SigningKey::random(&mut OsRng);
-        let key2 = SigningKey::random(&mut OsRng);
-        let service_key = SigningKey::random(&mut OsRng);
+        let key1 = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
+        let key2 = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
+        let service_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let key2_id = "did:web:chat.catbird.blue#mls-receipt-2";
         let method1: serde_json::Value = serde_json::from_str(&did_document(
             RECEIPT_VERIFICATION_METHOD,
@@ -2014,7 +2038,10 @@ mod tests {
 
     #[test]
     fn issue_mode_requires_dedicated_receipt_key() {
-        let service_key = SigningKey::random(&mut OsRng);
+        let service_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let error = configured_receipt_signer(
             Some("issue"),
             None,
@@ -2030,7 +2057,10 @@ mod tests {
 
     #[test]
     fn issue_mode_rejects_malformed_receipt_key() {
-        let service_key = SigningKey::random(&mut OsRng);
+        let service_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let error = configured_receipt_signer(
             Some("issue"),
             Some("not-a-private-key"),
@@ -2046,8 +2076,14 @@ mod tests {
 
     #[test]
     fn issue_mode_requires_fixed_verification_method() {
-        let receipt_key = SigningKey::random(&mut OsRng);
-        let service_key = SigningKey::random(&mut OsRng);
+        let receipt_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
+        let service_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let error = configured_receipt_signer(
             Some("issue"),
             Some(&pem(&receipt_key)),
@@ -2063,8 +2099,14 @@ mod tests {
 
     #[test]
     fn issue_mode_requires_service_did_to_own_fixed_method() {
-        let receipt_key = SigningKey::random(&mut OsRng);
-        let service_key = SigningKey::random(&mut OsRng);
+        let receipt_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
+        let service_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let error = configured_receipt_signer(
             Some("issue"),
             Some(&pem(&receipt_key)),
@@ -2080,7 +2122,10 @@ mod tests {
 
     #[test]
     fn issue_mode_rejects_service_auth_key_reuse() {
-        let shared_key = SigningKey::random(&mut OsRng);
+        let shared_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let shared_pem = pem(&shared_key);
         let error = configured_receipt_signer(
             Some("issue"),
@@ -2097,8 +2142,14 @@ mod tests {
 
     #[test]
     fn issue_mode_builds_signer_only_from_dedicated_key() {
-        let receipt_key = SigningKey::random(&mut OsRng);
-        let service_key = SigningKey::random(&mut OsRng);
+        let receipt_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
+        let service_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let document = did_document(
             RECEIPT_VERIFICATION_METHOD,
             "did:web:chat.catbird.blue",
@@ -2121,7 +2172,10 @@ mod tests {
 
     #[test]
     fn disabled_mode_does_not_fall_back_to_service_auth_key() {
-        let service_key = SigningKey::random(&mut OsRng);
+        let service_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let signer = configured_receipt_signer(
             Some("disabled"),
             None,
@@ -2137,7 +2191,10 @@ mod tests {
 
     #[test]
     fn issue_mode_requires_valid_service_auth_key_for_separation() {
-        let receipt_key = SigningKey::random(&mut OsRng);
+        let receipt_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let document = did_document(
             RECEIPT_VERIFICATION_METHOD,
             "did:web:chat.catbird.blue",
@@ -2168,8 +2225,14 @@ mod tests {
 
     #[test]
     fn issue_mode_requires_published_did_document() {
-        let receipt_key = SigningKey::random(&mut OsRng);
-        let service_key = SigningKey::random(&mut OsRng);
+        let receipt_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
+        let service_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let error = configured_receipt_signer(
             Some("issue"),
             Some(&pem(&receipt_key)),
@@ -2184,9 +2247,18 @@ mod tests {
 
     #[test]
     fn issue_mode_rejects_tampered_or_wrong_published_did_document() {
-        let receipt_key = SigningKey::random(&mut OsRng);
-        let service_key = SigningKey::random(&mut OsRng);
-        let wrong_key = SigningKey::random(&mut OsRng);
+        let receipt_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
+        let service_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
+        let wrong_key = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let wrong_key_document = did_document(
             RECEIPT_VERIFICATION_METHOD,
             "did:web:chat.catbird.blue",
@@ -2249,7 +2321,10 @@ mod tests {
 
     #[test]
     fn sign_and_verify_round_trip() {
-        let sk = SigningKey::random(&mut OsRng);
+        let sk = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let signer = I13ReceiptSigner::new(sk.clone(), "did:web:ds.example.com".to_string());
         let vk = signer.verifying_key();
 
@@ -2272,7 +2347,10 @@ mod tests {
     #[test]
     fn signer_canonicalizes_fragmented_service_did() {
         let signer = I13ReceiptSigner::new(
-            SigningKey::random(&mut OsRng),
+            {
+                use p256::elliptic_curve::Generate;
+                SigningKey::generate()
+            },
             "did:web:ds.example.com#mls".to_string(),
         );
 
@@ -2283,11 +2361,17 @@ mod tests {
 
     #[test]
     fn verify_rejects_wrong_key() {
-        let sk = SigningKey::random(&mut OsRng);
+        let sk = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let signer = I13ReceiptSigner::new(sk, "did:web:ds.example.com".to_string());
         let receipt = signer.sign_receipt("convo-456", 1, 1, b"data");
 
-        let other_sk = SigningKey::random(&mut OsRng);
+        let other_sk = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let wrong_vk = *other_sk.verifying_key();
         assert!(
             !receipt.verify(&wrong_vk),
@@ -2297,7 +2381,10 @@ mod tests {
 
     #[test]
     fn verify_rejects_tampered_receipt() {
-        let sk = SigningKey::random(&mut OsRng);
+        let sk = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let signer = I13ReceiptSigner::new(sk.clone(), "did:web:ds.example.com".to_string());
         let vk = signer.verifying_key();
 
@@ -2309,7 +2396,10 @@ mod tests {
     #[test]
     fn verify_rejects_each_authority_binding_tamper() {
         let signer = I13ReceiptSigner::new(
-            SigningKey::random(&mut OsRng),
+            {
+                use p256::elliptic_curve::Generate;
+                SigningKey::generate()
+            },
             "did:web:ds.example.com".to_string(),
         );
         let verifying_key = signer.verifying_key();
@@ -2342,7 +2432,10 @@ mod tests {
 
     #[test]
     fn serde_round_trip() {
-        let sk = SigningKey::random(&mut OsRng);
+        let sk = {
+            use p256::elliptic_curve::Generate;
+            SigningKey::generate()
+        };
         let signer = I13ReceiptSigner::new(sk, "did:web:ds.example.com".to_string());
         let receipt = signer.sign_receipt("convo-serde", 10, 3, b"ciphertext");
 

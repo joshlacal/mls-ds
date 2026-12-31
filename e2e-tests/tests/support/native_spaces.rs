@@ -86,7 +86,7 @@ const CONVERSATION: &str = "blue.catbird.labyrinth.conversation";
 // ---------------------------------------------------------------------------
 
 pub fn p256_public_jwk(key: &VerifyingKey) -> Value {
-    let point = key.to_encoded_point(false);
+    let point = key.to_sec1_point(false);
     json!({
         "kty": "EC",
         "crv": "P-256",
@@ -105,8 +105,8 @@ pub fn p256_to_pem(key: &SigningKey) -> String {
 
 /// `did:key:zDn…` of a P-256 key, as published in `Multikey` verification methods.
 pub fn did_key(key: &PublicKey) -> String {
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
-    encode_p256_did_key(key.to_encoded_point(true).as_bytes()).expect("fixture P-256 key")
+    use p256::elliptic_curve::sec1::ToSec1Point;
+    encode_p256_did_key(key.to_sec1_point(true).as_bytes()).expect("fixture P-256 key")
 }
 
 /// An ES256 atproto service-auth JWT (`iss`, `aud`, `lxm`, 60 s), as a PDS mints it.
@@ -122,7 +122,7 @@ pub fn mint_es256_service_jwt(key: &SigningKey, iss: &str, aud: &str, lxm: &str)
         })),
     );
     let signature: Signature = key.sign(signing_input.as_bytes());
-    let signature = signature.normalize_s().unwrap_or(signature);
+    let signature = signature.normalize_s();
     format!(
         "{signing_input}.{}",
         URL_SAFE_NO_PAD.encode(signature.to_bytes())
@@ -296,7 +296,7 @@ impl SpacesPds {
     /// OAuth session `oauth_token`. Publishes its DID document and returns its
     /// `#atproto_kem` `did:key`.
     pub fn add_account(&self, did: &str, key: SigningKey, oauth_token: &str) -> String {
-        let kem = SecretKey::random(&mut rand::rngs::OsRng);
+        let kem = <SecretKey as p256::elliptic_curve::Generate>::generate();
         let kem_did_key = did_key(&kem.public_key());
         let multikey = |did_key: &str| did_key.trim_start_matches("did:key:").to_owned();
         let advertised_pds = self
@@ -1831,8 +1831,8 @@ impl CleanSlateDsProcess {
             .with_context(|| format!("create database {db_name}"))?;
         database_url.set_path(&format!("/{db_name}"));
         let db_url = database_url.to_string();
-        let signing_key = SigningKey::random(&mut rand::rngs::OsRng);
-        let receipt_key = SigningKey::random(&mut rand::rngs::OsRng);
+        let signing_key = <SigningKey as p256::elliptic_curve::Generate>::generate();
+        let receipt_key = <SigningKey as p256::elliptic_curve::Generate>::generate();
         let recovery_directory = tempfile::tempdir()?;
         let kek_path = recovery_directory.path().join("kek");
         let mut key_file = tempfile::NamedTempFile::new_in(recovery_directory.path())?;

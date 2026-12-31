@@ -52,7 +52,7 @@ use catbird_server::{
     },
 };
 use chrono::{DateTime, Utc};
-use p256::elliptic_curve::rand_core::OsRng;
+use p256::elliptic_curve::Generate;
 use p256::{
     ecdsa::SigningKey as P256SigningKey, pkcs8::EncodePrivateKey, PublicKey as P256PublicKey,
     SecretKey as P256Secret,
@@ -451,8 +451,8 @@ async fn space_host_enforces_active_vs_historical_rosters_replay_revocation_and_
     let recip_cred = recip_cred_json["credential"].as_str().unwrap().to_string();
 
     // 2. Pending / unaccepted C33 direct-request target MUST be denied authorizeSpaceSync & excluded from listWriters!
-    let receipt_key = P256SigningKey::random(&mut OsRng);
-    let service_key = P256SigningKey::random(&mut OsRng);
+    let receipt_key = P256SigningKey::generate();
+    let service_key = P256SigningKey::generate();
     let receipt_doc = catbird_server::identity::did_doc::build_direct_request_receipt_did_document(
         authority_did,
         receipt_key.verifying_key(),
@@ -862,7 +862,7 @@ async fn space_host_enforces_active_vs_historical_rosters_replay_revocation_and_
         charlie_did,
         Utc::now(),
         Some(&catbird_server::federation::receipt::I13ReceiptSigner::new(
-            P256SigningKey::random(&mut OsRng),
+            P256SigningKey::generate(),
             authority_did.to_owned(),
         )),
     )
@@ -1383,9 +1383,9 @@ async fn grant_removed_during_callback_confirmation_cannot_issue_a_credential() 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, callback).await.unwrap() });
-    let authority_key = P256SigningKey::random(&mut OsRng);
-    let reader_key = P256SigningKey::random(&mut OsRng);
-    let pop = P256SigningKey::random(&mut OsRng);
+    let authority_key = P256SigningKey::generate();
+    let reader_key = P256SigningKey::generate();
+    let pop = P256SigningKey::generate();
     let host = Arc::new(SpaceHostRuntime::new(
         pool.clone(),
         SpaceHostConfig::for_test(authority.to_owned(), authority_key.clone()),
@@ -1443,9 +1443,9 @@ async fn shared_callback_retains_only_independently_authorized_readers() {
         "SELECT space_uri FROM chat.conversation_spaces WHERE conversation_id = $1 AND generation = 0"
     ).bind(fixture.conversation_id).fetch_one(&pool).await.unwrap();
     let (endpoint, notices) = start_mock_pds_and_syncer().await;
-    let authority_key = P256SigningKey::random(&mut OsRng);
-    let key = P256SigningKey::random(&mut OsRng);
-    let pop = P256SigningKey::random(&mut OsRng);
+    let authority_key = P256SigningKey::generate();
+    let key = P256SigningKey::generate();
+    let pop = P256SigningKey::generate();
     let host = Arc::new(SpaceHostRuntime::new(
         pool.clone(),
         SpaceHostConfig::for_test(authority.to_owned(), authority_key),
@@ -1607,9 +1607,9 @@ async fn put_record_enforces_writer_and_space_quotas_and_net_overwrite_delta() {
     .await
     .unwrap();
 
-    let authority_key = P256SigningKey::random(&mut OsRng);
-    let sender_key = P256SigningKey::random(&mut OsRng);
-    let recipient_key = P256SigningKey::random(&mut OsRng);
+    let authority_key = P256SigningKey::generate();
+    let sender_key = P256SigningKey::generate();
+    let recipient_key = P256SigningKey::generate();
 
     // Measure the encoded CBOR size of a small payload (~120 bytes) so our byte quotas are exact.
     let limits = SpaceHostLimits {
@@ -1736,9 +1736,9 @@ async fn get_repo_enforces_export_concurrency_and_size_caps() {
     .unwrap();
 
     let (endpoint, _notices) = start_mock_pds_and_syncer().await;
-    let authority_key = P256SigningKey::random(&mut OsRng);
-    let sender_key = P256SigningKey::random(&mut OsRng);
-    let pop_key = P256SigningKey::random(&mut OsRng);
+    let authority_key = P256SigningKey::generate();
+    let sender_key = P256SigningKey::generate();
+    let pop_key = P256SigningKey::generate();
 
     let host = Arc::new(SpaceHostRuntime::new(
         pool.clone(),
@@ -1919,7 +1919,7 @@ fn sign_custom_service_jwt_es256(key: &P256SigningKey, claims: Value) -> String 
     let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
     let signing_input = format!("{header}.{payload}");
     let sig: Signature = key.sign(signing_input.as_bytes());
-    let norm = sig.normalize_s().unwrap_or(sig);
+    let norm = sig.normalize_s();
     format!(
         "{signing_input}.{}",
         URL_SAFE_NO_PAD.encode(norm.to_bytes())

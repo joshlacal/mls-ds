@@ -249,41 +249,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
-name = "atproto-spaces"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.23.1",
- "blake3",
- "bytes",
- "ciborium",
- "cid",
- "ed25519-dalek 3.0.0",
- "getrandom 0.4.3",
- "hkdf",
- "hmac 0.13.0",
- "http",
- "ipld-core",
- "k256",
- "multibase",
- "multihash",
- "p256 0.14.0",
- "petrel-api",
- "petrel-core",
- "serde",
- "serde_bytes",
- "serde_ipld_dagcbor",
- "serde_json",
- "sha2 0.11.0",
- "subtle",
- "thiserror 2.0.21",
- "url",
- "uuid",
- "web-time",
- "zeroize",
-]
-
-[[package]]
 name = "audiopus"
 version = "0.3.0-rc.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -551,9 +516,6 @@ name = "bytes"
 version = "1.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e748733b7cbc798e1434b6ac524f0c1ff2ab456fe201501e6497c8417a4fc33"
-dependencies = [
- "serde",
-]
 
 [[package]]
 name = "camino"
@@ -593,7 +555,6 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "async-trait",
- "atproto-spaces",
  "audiopus",
  "audiopus_sys",
  "base64 0.23.1",
@@ -624,11 +585,12 @@ dependencies = [
  "openmls_memory_storage",
  "openmls_rust_crypto",
  "openmls_traits",
- "p256 0.13.2",
  "p256 0.14.0",
  "petrel",
  "petrel-catbird",
  "petrel-core",
+ "petrel-crypto",
+ "petrel-spaces",
  "rand 0.10.3",
  "rand_chacha 0.10.0",
  "reqwest 0.13.5",
@@ -3049,7 +3011,7 @@ dependencies = [
  "openmls",
  "openmls_basic_credential",
  "openmls_traits",
- "p256 0.13.2",
+ "p256 0.14.0",
  "petrel-catbird",
  "petrel-core",
  "petrel-repo",

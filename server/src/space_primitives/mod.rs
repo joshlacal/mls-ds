@@ -11,7 +11,7 @@ use petrel_spaces::SpaceRef;
 
 #[allow(dead_code)]
 pub(crate) fn p256_verification_key(key: &P256VerifyingKey) -> SpaceVerifyingKey {
-    let encoded = key.to_encoded_point(true);
+    let encoded = key.to_sec1_point(true);
     let public_key = PublicKey::from_sec1(ATProtoKeyCurve::P256, encoded.as_bytes())
         .expect("validated P-256 point");
     SpaceVerifyingKey::from_public_key(&public_key)

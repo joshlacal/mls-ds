@@ -4012,7 +4012,7 @@ fn fresh_p256(label: &[u8], device_id: Uuid) -> Result<P256SigningKey, String> {
 }
 
 fn public_jwk(key: &P256SigningKey) -> Value {
-    let point = key.verifying_key().to_encoded_point(false);
+    let point = key.verifying_key().to_sec1_point(false);
     json!({
         "kty": "EC",
         "crv": "P-256",

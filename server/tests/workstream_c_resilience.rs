@@ -782,9 +782,9 @@ fn i13_signer_for(
 
 async fn cache_ds_did_document(did: &str, receipt_key: &p256::ecdsa::VerifyingKey) {
     let mut multikey = vec![0x80, 0x24];
-    multikey.extend_from_slice(receipt_key.to_encoded_point(true).as_bytes());
+    multikey.extend_from_slice(receipt_key.to_sec1_point(true).as_bytes());
     let public_key_multibase = multibase::encode(multibase::Base::Base58Btc, multikey);
-    let point = receipt_key.to_encoded_point(false);
+    let point = receipt_key.to_sec1_point(false);
     let jwk: PublicKeyJwk = serde_json::from_value(json!({
         "kty": "EC",
         "crv": "P-256",

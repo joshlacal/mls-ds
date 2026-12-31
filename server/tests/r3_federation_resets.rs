@@ -2207,7 +2207,7 @@ async fn get_convo_events_keeps_serving_a_group_after_an_account_deletion() {
     .unwrap();
 
     let peer_key = p256::ecdsa::SigningKey::from_slice(&[0x5a; 32]).unwrap();
-    let point = peer_key.verifying_key().to_encoded_point(false);
+    let point = peer_key.verifying_key().to_sec1_point(false);
     let jwk: PublicKeyJwk = serde_json::from_value(json!({
         "kty": "EC",
         "crv": "P-256",

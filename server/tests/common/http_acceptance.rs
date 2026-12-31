@@ -96,7 +96,7 @@ pub fn random_p256() -> SigningKey {
 }
 
 pub fn public_jwk(key: &SigningKey) -> Value {
-    let point = key.verifying_key().to_encoded_point(false);
+    let point = key.verifying_key().to_sec1_point(false);
     serde_json::json!({"kty":"EC","crv":"P-256","x":URL_SAFE_NO_PAD.encode(point.x().unwrap()),"y":URL_SAFE_NO_PAD.encode(point.y().unwrap())})
 }
 
@@ -334,7 +334,7 @@ async fn acceptance_state(
     .fetch_one(&pool)
     .await
     .expect("cursor key");
-    let point = nest_key().verifying_key().to_encoded_point(false);
+    let point = nest_key().verifying_key().to_sec1_point(false);
     let jwk_val = serde_json::json!({
         "kty": "EC",
         "crv": "P-256",

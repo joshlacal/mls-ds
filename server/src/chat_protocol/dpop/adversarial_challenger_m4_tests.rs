@@ -343,7 +343,7 @@ fn test_runtime(cutover_enabled: bool) -> Arc<ChatRuntime> {
     std::env::set_var("CHAT_NEST_KEY_ID", "route-inventory");
     std::env::set_var(
         "CHAT_NEST_VERIFYING_KEY",
-        STANDARD.encode(key.verifying_key().to_encoded_point(false).as_bytes()),
+        STANDARD.encode(key.verifying_key().to_sec1_point(false).as_bytes()),
     );
     std::env::set_var("CHAT_INSTANCE_ID", "018f3f6a-7b2c-4d91-8a5e-0f123456789a");
     std::env::set_var("CHAT_EXTERNAL_BASE", "https://chat.example.net");

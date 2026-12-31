@@ -1439,10 +1439,7 @@ async fn stateless_3a_space_credential_and_read_relays_preserve_headers_reject_s
     let cap_clone = captured_read.clone();
     let authority_multibase = did_key(
         &P256PublicKey::from_sec1_bytes(
-            authority_key
-                .verifying_key()
-                .to_encoded_point(true)
-                .as_bytes(),
+            authority_key.verifying_key().to_sec1_point(true).as_bytes(),
         )
         .unwrap(),
     );

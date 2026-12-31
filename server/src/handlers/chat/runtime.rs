@@ -1181,7 +1181,7 @@ mod tests {
         let receipt = p256::ecdsa::SigningKey::from_bytes((&[0x31; 32]).into()).unwrap();
         let service = p256::ecdsa::SigningKey::from_bytes((&[0x32; 32]).into()).unwrap();
         let authority = "did:web:ds-b.catbird.blue";
-        let public = receipt.verifying_key().to_encoded_point(true);
+        let public = receipt.verifying_key().to_sec1_point(true);
         let key_id = crate::chat_protocol::direct_request_transcript::direct_request_receipt_key_id_for_authority(
             authority, public.as_bytes(),
         ).unwrap();

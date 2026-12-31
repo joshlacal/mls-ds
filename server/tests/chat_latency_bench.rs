@@ -49,7 +49,7 @@ async fn bench_mls_ds_auth_jwt_cached_did_verify() {
     // 1. ES256 (P-256 JWK)
     let p256_did = "did:plc:benchp256useraaaaaaaaaaa";
     let p256_sk = P256SigningKey::from_bytes((&[0x33u8; 32]).into()).unwrap();
-    let p256_pt = p256_sk.verifying_key().to_encoded_point(false);
+    let p256_pt = p256_sk.verifying_key().to_sec1_point(false);
     let p256_jwk: PublicKeyJwk = serde_json::from_value(json!({
         "kty": "EC",
         "crv": "P-256",
@@ -88,7 +88,8 @@ async fn bench_mls_ds_auth_jwt_cached_did_verify() {
         .unwrap(),
     );
     let es256_input = format!("{es256_h}.{es256_c}");
-    let es256_sig: P256Signature = p256_sk.sign(es256_input.as_bytes());
+    let es256_sig: P256Signature =
+        p256::ecdsa::signature::Signer::sign(&p256_sk, es256_input.as_bytes());
     let es256_jwt = format!(
         "{es256_input}.{}",
         URL_SAFE_NO_PAD.encode(es256_sig.to_bytes())
