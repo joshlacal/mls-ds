@@ -230,14 +230,8 @@ fn is_line_comment(line: &str) -> bool {
 /// after the first line containing the marker are exempt (`""` = whole file,
 /// for files that are test-only modules in their entirety). Every entry must
 /// still match at least one guarded site, so a stale exemption fails loudly.
-const REVIEWED_GATE_DB_TEST_EXEMPTIONS: &[(&str, &str)] = &[
-    (
-        "chat_protocol/repository/conversation_substrate_tests.rs",
-        "",
-    ),
-    ("chat_protocol/repository/reset/tests.rs", ""),
-    ("chat_protocol/repository/transition/tests.rs", ""),
-];
+const REVIEWED_GATE_DB_TEST_EXEMPTIONS: &[(&str, &str)] =
+    &[("chat_protocol/repository/transition/tests.rs", "")];
 
 /// Splits `offenders` (`"<relative>:<line>"`) into still-failing offenders,
 /// dropping sites covered by `REVIEWED_GATE_DB_TEST_EXEMPTIONS`, and asserts no

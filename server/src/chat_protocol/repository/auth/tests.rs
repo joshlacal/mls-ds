@@ -49,8 +49,9 @@ fn test_package<'a>(key_package_ref: &'a [u8], wrapper_bytes: &'a [u8]) -> NewKe
         key_package_ref,
         wrapper_bytes,
         init_key: &TEST_PACKAGE_INIT_KEY,
-        not_before_unix: 1_700_000_000,
-        not_after_unix: 2_000_000_000,
+        // One hour before FIRST_T, for thirty days.
+        not_before_unix: 1_784_725_509,
+        not_after_unix: 1_787_317_509,
     }
 }
 
@@ -67,6 +68,15 @@ struct DeviceFixture {
 }
 
 impl DeviceFixture {
+    /// A device enrolled with standard service auth, which binds no DPoP key
+    /// and stores this inert thumbprint instead.
+    fn enrolling() -> Self {
+        Self {
+            dpop_jkt: "A".repeat(43),
+            ..Self::fresh()
+        }
+    }
+
     fn fresh() -> Self {
         let seed: [u8; 32] = Sha256::digest(uuid::Uuid::new_v4().as_bytes()).into();
         let signing_key = SigningKey::from_bytes(&seed);
@@ -105,17 +115,23 @@ fn random_proof_jti() -> [u8; 12] {
 async fn setup_auth_repository_db(
     max_connections: u32,
 ) -> (sqlx::PgPool, common::fresh_db::DisposableDatabase) {
-    common::fresh_db::fresh_clean_protocol_db(AUTH_REPOSITORY_DB_PREFIX, max_connections).await
+    let database = common::fresh_db::fresh_fully_migrated_db(AUTH_REPOSITORY_DB_PREFIX).await;
+    let pool = database.connect(max_connections).await;
+    (pool, database)
 }
 
 /// Reserved per-run database prefix owned by this target.
 const AUTH_REPOSITORY_DB_PREFIX: &str = "chat_authrepo_";
 
-fn signed_blob_deletion(operation_id: uuid::Uuid, blob_id: uuid::Uuid, signed_at: &str) -> Vec<u8> {
+fn signed_recovery_cancellation(
+    operation_id: uuid::Uuid,
+    recovery_request_id: uuid::Uuid,
+    signed_at: &str,
+) -> Vec<u8> {
     let body = json!({
-        "$type": "blue.catbird.chat.defs#blobDeletionBody",
-        "signatureDomain": "CATBIRD-CHAT-BLOB-DELETE\u{0000}",
-        "blobId": blob_id,
+        "$type": "blue.catbird.chat.defs#leafRecoveryCancellationBody",
+        "signatureDomain": "CATBIRD-CHAT-LEAF-RECOVERY-CANCEL\u{0000}",
+        "recoveryRequestId": recovery_request_id,
         "actorDid": REGISTERED_DID,
         "actorDeviceId": REGISTERED_DEVICE,
         "keyId": REGISTERED_KEY_ID,
@@ -134,7 +150,6 @@ fn signed_replenishment(operation_id: uuid::Uuid, signed_at: &str) -> Vec<u8> {
         "actorDid": REGISTERED_DID,
         "actorDeviceId": REGISTERED_DEVICE,
         "authGeneration": 1,
-        "dpopJkt": REGISTERED_JKT,
         "keyId": REGISTERED_KEY_ID,
         "keyPackages": [{
             "framing": "mlsMessage",
@@ -188,16 +203,16 @@ fn sign_exact_body_with_key(body: serde_json::Value, signing_key: &SigningKey) -
     .unwrap()
 }
 
-fn signed_blob_deletion_for(
+fn signed_recovery_cancellation_for(
     fixture: &DeviceFixture,
     operation_id: uuid::Uuid,
-    blob_id: uuid::Uuid,
+    recovery_request_id: uuid::Uuid,
     signed_at: &str,
 ) -> Vec<u8> {
     let body = json!({
-        "$type": "blue.catbird.chat.defs#blobDeletionBody",
-        "signatureDomain": "CATBIRD-CHAT-BLOB-DELETE\u{0000}",
-        "blobId": blob_id,
+        "$type": "blue.catbird.chat.defs#leafRecoveryCancellationBody",
+        "signatureDomain": "CATBIRD-CHAT-LEAF-RECOVERY-CANCEL\u{0000}",
+        "recoveryRequestId": recovery_request_id,
         "actorDid": REGISTERED_DID,
         "actorDeviceId": fixture.device_id,
         "keyId": fixture.key_id,
@@ -269,7 +284,7 @@ async fn seed_device(pool: &sqlx::PgPool, fixture: &DeviceFixture) {
     .unwrap();
 }
 
-async fn complete_blob_deletion(
+async fn complete_recovery_cancellation(
     pool: &sqlx::PgPool,
     fixture: &DeviceFixture,
     raw: &[u8],
@@ -279,7 +294,7 @@ async fn complete_blob_deletion(
         pool,
         ordinary_evidence(
             fixture,
-            "blue.catbird.chat.deleteBlob",
+            "blue.catbird.chat.cancelLeafRecovery",
             FIRST_T,
             &fixture.dpop_jkt,
         ),
@@ -315,7 +330,7 @@ async fn complete_blob_deletion(
     transaction.commit().await.unwrap();
 }
 
-async fn insert_completed_delete_fixture(
+async fn insert_completed_cancellation_fixture(
     pool: &sqlx::PgPool,
     operation_id: uuid::Uuid,
     raw: &[u8],
@@ -323,13 +338,31 @@ async fn insert_completed_delete_fixture(
 ) {
     let canonical = decode_canonical_signed_mutation(raw).unwrap();
     let response_sha256: [u8; 32] = Sha256::digest(response).into();
+    // A claim and its receipt are only valid committed together.
+    let mut transaction = pool.begin().await.unwrap();
+    common::fresh_db::insert_operation_claim(
+        &mut transaction,
+        common::fresh_db::OperationClaimSeed {
+            operation_id,
+            principal_did: REGISTERED_DID,
+            endpoint_nsid: "blue.catbird.chat.cancelLeafRecovery",
+            mutation_kind: canonical.kind().type_id(),
+            request_digest: canonical.request_digest(),
+            accepted_request_bytes: raw,
+            signature: canonical.signature(),
+            claimed_at: chrono::DateTime::parse_from_rfc3339(FIRST_T)
+                .unwrap()
+                .to_utc(),
+        },
+    )
+    .await;
     sqlx::query(
         r#"
         INSERT INTO chat.idempotency_records (
             principal_did, endpoint_nsid, operation_id, request_digest,
             accepted_request_bytes, signing_transcript_bytes, signature,
             completed_status, response_bytes, response_sha256, completed_at
-        ) VALUES ($1,'blue.catbird.chat.deleteBlob',$2,$3,$4,$5,$6,200,$7,$8,$9::timestamptz)
+        ) VALUES ($1,'blue.catbird.chat.cancelLeafRecovery',$2,$3,$4,$5,$6,200,$7,$8,$9::timestamptz)
         "#,
     )
     .bind(REGISTERED_DID)
@@ -341,9 +374,10 @@ async fn insert_completed_delete_fixture(
     .bind(response)
     .bind(response_sha256.as_slice())
     .bind(FIRST_T)
-    .execute(pool)
+    .execute(&mut *transaction)
     .await
     .unwrap();
+    transaction.commit().await.unwrap();
 }
 
 async fn insert_completed_bootstrap_fixture(
@@ -365,6 +399,24 @@ async fn insert_completed_bootstrap_fixture(
     .unwrap();
     let canonical = decode_canonical_signed_mutation(raw).unwrap();
     let response_sha256: [u8; 32] = Sha256::digest(response).into();
+    // A claim and its receipt are only valid committed together.
+    let mut transaction = pool.begin().await.unwrap();
+    common::fresh_db::insert_operation_claim(
+        &mut transaction,
+        common::fresh_db::OperationClaimSeed {
+            operation_id,
+            principal_did: REGISTERED_DID,
+            endpoint_nsid: endpoint,
+            mutation_kind: canonical.kind().type_id(),
+            request_digest: canonical.request_digest(),
+            accepted_request_bytes: raw,
+            signature: canonical.signature(),
+            claimed_at: chrono::DateTime::parse_from_rfc3339(FIRST_T)
+                .unwrap()
+                .to_utc(),
+        },
+    )
+    .await;
     sqlx::query(
         r#"
         INSERT INTO chat.idempotency_records (
@@ -387,21 +439,38 @@ async fn insert_completed_bootstrap_fixture(
     .bind(historical_jkt)
     .bind(current_jkt)
     .bind(FIRST_T)
-    .execute(pool)
+    .execute(&mut *transaction)
     .await
     .unwrap();
+    transaction.commit().await.unwrap();
 }
 
 async fn revoke_fixture(pool: &sqlx::PgPool, fixture: &DeviceFixture) {
     let revocation_id = uuid::Uuid::new_v4();
     let accepted_at = "2026-07-22T14:06:09.123Z";
-    let accepted_request_bytes = b"repository-test-revocation";
-    let signing_transcript_bytes = b"repository-test-revocation-transcript";
-    let request_digest: [u8; 32] = Sha256::digest(signing_transcript_bytes).into();
+    let (accepted_request_bytes, signing_transcript_bytes) =
+        common::fresh_db::revocation_receipt_bytes(revocation_id);
+    let request_digest: [u8; 32] = Sha256::digest(&signing_transcript_bytes).into();
     let signature = [3_u8; 64];
     let response = br#"{"revoked":true}"#;
     let response_sha256: [u8; 32] = Sha256::digest(response).into();
     let mut transaction = pool.begin().await.unwrap();
+    common::fresh_db::insert_operation_claim(
+        &mut transaction,
+        common::fresh_db::OperationClaimSeed {
+            operation_id: revocation_id,
+            principal_did: REGISTERED_DID,
+            endpoint_nsid: "blue.catbird.chat.revokeDevice",
+            mutation_kind: "blue.catbird.chat.defs#deviceRevocationBody",
+            request_digest: &request_digest,
+            accepted_request_bytes: &accepted_request_bytes,
+            signature: &signature,
+            claimed_at: chrono::DateTime::parse_from_rfc3339(accepted_at)
+                .unwrap()
+                .to_utc(),
+        },
+    )
+    .await;
     sqlx::query(
         r#"
         INSERT INTO chat.idempotency_records (
@@ -418,8 +487,8 @@ async fn revoke_fixture(pool: &sqlx::PgPool, fixture: &DeviceFixture) {
     .bind(REGISTERED_DID)
     .bind(revocation_id)
     .bind(request_digest.as_slice())
-    .bind(accepted_request_bytes.as_slice())
-    .bind(signing_transcript_bytes.as_slice())
+    .bind(&accepted_request_bytes)
+    .bind(&signing_transcript_bytes)
     .bind(signature.as_slice())
     .bind(response.as_slice())
     .bind(response_sha256.as_slice())
@@ -443,8 +512,8 @@ async fn revoke_fixture(pool: &sqlx::PgPool, fixture: &DeviceFixture) {
     .bind(REGISTERED_DID)
     .bind(fixture.device_id)
     .bind(&fixture.key_id)
-    .bind(accepted_request_bytes.as_slice())
-    .bind(signing_transcript_bytes.as_slice())
+    .bind(&accepted_request_bytes)
+    .bind(&signing_transcript_bytes)
     .bind(request_digest.as_slice())
     .bind(signature.as_slice())
     .bind(accepted_at)
@@ -498,7 +567,6 @@ fn enrollment_body(
         "deviceName": device_name,
         "keyId": fixture.key_id,
         "signaturePublicKey": STANDARD.encode(fixture.signing_key.verifying_key().as_bytes()),
-        "dpopJkt": fixture.dpop_jkt,
         "expectedAuthGeneration": 0,
         "capability": {
             "protocolVersion": "1",
@@ -654,8 +722,18 @@ async fn seed_registered_device(pool: &sqlx::PgPool) {
     .unwrap();
 }
 
+/// How many durable replay records the service token `token_jti` left behind.
+/// `consume_replay_set` stores the token's nonce only as a SHA-256 digest.
+async fn burned_admissions(pool: &sqlx::PgPool, token_jti: uuid::Uuid) -> i64 {
+    let digest = Sha256::digest(token_jti.hyphenated().to_string().as_bytes());
+    sqlx::query_scalar("SELECT count(*) FROM chat.service_auth_admissions WHERE jti_sha256 = $1")
+        .bind(digest.as_slice())
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
-#[ignore = "schema-clear gate has not been granted"]
 async fn valid_replay_evidence_is_burned_even_when_device_lookup_fails() {
     let (pool, _database) = setup_auth_repository_db(2).await;
     let token_jti = uuid::Uuid::new_v4();
@@ -673,57 +751,41 @@ async fn valid_replay_evidence_is_burned_even_when_device_lookup_fails() {
         "unexpected missing-device authorization error: {error:?}"
     );
 
-    let burned: i64 = sqlx::query_scalar(
-        r#"
-        SELECT count(*) FROM chat.dpop_replays
-        WHERE (replay_namespace = 'token' AND token_jti = $1)
-           OR (replay_namespace = 'proof' AND proof_jti_bytes = $2)
-        "#,
-    )
-    .bind(token_jti)
-    .bind(proof_jti.as_slice())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(burned, 2, "semantic denial rolled back replay evidence");
+    assert_eq!(
+        burned_admissions(&pool, token_jti).await,
+        1,
+        "semantic denial rolled back replay evidence"
+    );
 
-    let conflicting_proof_jti = random_proof_jti();
     let conflicting_set =
         crate::chat_protocol::dpop::repository_test_evidence::ordinary_missing_device_with_replay(
             token_jti,
-            conflicting_proof_jti,
+            random_proof_jti(),
         );
     let error = authorize_unsigned_request(&pool, conflicting_set)
         .await
         .unwrap_err();
     assert!(matches!(error, AuthRepositoryError::ReplayDetected));
-    let partial_new_proof: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM chat.dpop_replays WHERE replay_namespace = 'proof' AND proof_jti_bytes = $1",
-    )
-    .bind(conflicting_proof_jti.as_slice())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
     assert_eq!(
-        partial_new_proof, 0,
-        "unique conflict left a partial proof replay row"
+        burned_admissions(&pool, token_jti).await,
+        1,
+        "a refused replay changed the consumed admission"
     );
 }
 
 #[tokio::test]
-#[ignore = "schema-clear gate has not been granted"]
 async fn replay_audit_commits_independently_of_business_rollback() {
     let (pool, _database) = setup_auth_repository_db(2).await;
     seed_registered_device(&pool).await;
     let token_jti = uuid::Uuid::new_v4();
     let proof_jti = random_proof_jti();
     let operation_id = uuid::Uuid::new_v4();
-    let raw = signed_blob_deletion(operation_id, uuid::Uuid::new_v4(), FIRST_T);
+    let raw = signed_recovery_cancellation(operation_id, uuid::Uuid::new_v4(), FIRST_T);
     let canonical = decode_canonical_signed_mutation(&raw).unwrap();
     let evidence = crate::chat_protocol::dpop::repository_test_evidence::ordinary_registered_device(
         token_jti,
         proof_jti,
-        "blue.catbird.chat.deleteBlob",
+        "blue.catbird.chat.cancelLeafRecovery",
         FIRST_T,
     );
     let authority = match authorize_signed_request(&pool, evidence, canonical)
@@ -761,20 +823,12 @@ async fn replay_audit_commits_independently_of_business_rollback() {
     .unwrap();
     business.rollback().await.unwrap();
 
-    let replay_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM chat.dpop_replays WHERE token_jti = $1 OR proof_jti_bytes = $2",
-    )
-    .bind(token_jti)
-    .bind(proof_jti.as_slice())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(replay_count, 2);
+    assert_eq!(burned_admissions(&pool, token_jti).await, 1);
     let completion_count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM chat.idempotency_records WHERE principal_did = $1 AND endpoint_nsid = $2 AND operation_id = $3",
     )
     .bind(REGISTERED_DID)
-    .bind("blue.catbird.chat.deleteBlob")
+    .bind("blue.catbird.chat.cancelLeafRecovery")
     .bind(operation_id)
     .fetch_one(&pool)
     .await
@@ -783,19 +837,18 @@ async fn replay_audit_commits_independently_of_business_rollback() {
 }
 
 #[tokio::test]
-#[ignore = "schema-clear gate has not been granted"]
 async fn identical_business_racers_converge_and_exact_replay_bypasses_only_age() {
     let (pool, _database) = setup_auth_repository_db(4).await;
     seed_registered_device(&pool).await;
     let operation_id = uuid::Uuid::new_v4();
-    let raw = signed_blob_deletion(operation_id, uuid::Uuid::new_v4(), FIRST_T);
+    let raw = signed_recovery_cancellation(operation_id, uuid::Uuid::new_v4(), FIRST_T);
 
     let first = authorize_signed_request(
         &pool,
         crate::chat_protocol::dpop::repository_test_evidence::ordinary_registered_device(
             uuid::Uuid::new_v4(),
             random_proof_jti(),
-            "blue.catbird.chat.deleteBlob",
+            "blue.catbird.chat.cancelLeafRecovery",
             FIRST_T,
         ),
         decode_canonical_signed_mutation(&raw).unwrap(),
@@ -807,7 +860,7 @@ async fn identical_business_racers_converge_and_exact_replay_bypasses_only_age()
         crate::chat_protocol::dpop::repository_test_evidence::ordinary_registered_device(
             uuid::Uuid::new_v4(),
             random_proof_jti(),
-            "blue.catbird.chat.deleteBlob",
+            "blue.catbird.chat.cancelLeafRecovery",
             FIRST_T,
         ),
         decode_canonical_signed_mutation(&raw).unwrap(),
@@ -863,7 +916,7 @@ async fn identical_business_racers_converge_and_exact_replay_bypasses_only_age()
         "SELECT completed_at FROM chat.idempotency_records WHERE principal_did = $1 AND endpoint_nsid = $2 AND operation_id = $3",
     )
     .bind(REGISTERED_DID)
-    .bind("blue.catbird.chat.deleteBlob")
+    .bind("blue.catbird.chat.cancelLeafRecovery")
     .bind(operation_id)
     .fetch_one(&pool)
     .await
@@ -882,7 +935,7 @@ async fn identical_business_racers_converge_and_exact_replay_bypasses_only_age()
         crate::chat_protocol::dpop::repository_test_evidence::ordinary_registered_device(
             uuid::Uuid::new_v4(),
             random_proof_jti(),
-            "blue.catbird.chat.deleteBlob",
+            "blue.catbird.chat.cancelLeafRecovery",
             late_t,
         ),
         decode_canonical_signed_mutation(&raw).unwrap(),
@@ -900,7 +953,7 @@ async fn identical_business_racers_converge_and_exact_replay_bypasses_only_age()
         crate::chat_protocol::dpop::repository_test_evidence::ordinary_registered_device(
             uuid::Uuid::new_v4(),
             random_proof_jti(),
-            "blue.catbird.chat.deleteBlob",
+            "blue.catbird.chat.cancelLeafRecovery",
             late_t,
         ),
         decode_canonical_signed_mutation(&whitespace_raw).unwrap(),
@@ -920,7 +973,7 @@ async fn identical_business_racers_converge_and_exact_replay_bypasses_only_age()
         crate::chat_protocol::dpop::repository_test_evidence::ordinary_registered_device(
             uuid::Uuid::new_v4(),
             random_proof_jti(),
-            "blue.catbird.chat.deleteBlob",
+            "blue.catbird.chat.cancelLeafRecovery",
             late_t,
         ),
         decode_canonical_signed_mutation(&changed_signature_raw).unwrap(),
@@ -933,14 +986,14 @@ async fn identical_business_racers_converge_and_exact_replay_bypasses_only_age()
     ));
 
     let mut changed_body: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-    changed_body["body"]["blobId"] = json!(uuid::Uuid::new_v4());
+    changed_body["body"]["recoveryRequestId"] = json!(uuid::Uuid::new_v4());
     let changed_body_raw = serde_json::to_vec(&changed_body).unwrap();
     let digest_error = authorize_signed_request(
         &pool,
         crate::chat_protocol::dpop::repository_test_evidence::ordinary_registered_device(
             uuid::Uuid::new_v4(),
             random_proof_jti(),
-            "blue.catbird.chat.deleteBlob",
+            "blue.catbird.chat.cancelLeafRecovery",
             late_t,
         ),
         decode_canonical_signed_mutation(&changed_body_raw).unwrap(),
@@ -954,14 +1007,14 @@ async fn identical_business_racers_converge_and_exact_replay_bypasses_only_age()
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated clean-chat PostgreSQL database"]
-async fn completed_ordinary_replay_rechecks_current_jkt_and_auth_generation() {
+async fn completed_ordinary_replay_rechecks_current_auth_generation() {
     let (pool, _database) = setup_auth_repository_db(2).await;
     let fixture = DeviceFixture::fresh();
     seed_device(&pool, &fixture).await;
     let operation_id = uuid::Uuid::new_v4();
-    let raw = signed_blob_deletion_for(&fixture, operation_id, uuid::Uuid::new_v4(), FIRST_T);
-    complete_blob_deletion(&pool, &fixture, &raw, br#"{"completed":true}"#).await;
+    let raw =
+        signed_recovery_cancellation_for(&fixture, operation_id, uuid::Uuid::new_v4(), FIRST_T);
+    complete_recovery_cancellation(&pool, &fixture, &raw, br#"{"completed":true}"#).await;
 
     let rebound_jkt = URL_SAFE_NO_PAD.encode(Sha256::digest(uuid::Uuid::new_v4().as_bytes()));
     sqlx::query(
@@ -979,28 +1032,11 @@ async fn completed_ordinary_replay_rechecks_current_jkt_and_auth_generation() {
     .await
     .unwrap();
 
-    let stale_jkt = authorize_signed_request(
-        &pool,
-        ordinary_evidence(
-            &fixture,
-            "blue.catbird.chat.deleteBlob",
-            "2026-07-24T14:05:09.123Z",
-            &fixture.dpop_jkt,
-        ),
-        decode_canonical_signed_mutation(&raw).unwrap(),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        matches!(stale_jkt, AuthRepositoryError::DpopBindingMismatch),
-        "completed replay escaped the current JKT lock: {stale_jkt:?}"
-    );
-
     let stale_generation = authorize_signed_request(
         &pool,
         ordinary_evidence(
             &fixture,
-            "blue.catbird.chat.deleteBlob",
+            "blue.catbird.chat.cancelLeafRecovery",
             "2026-07-23T14:05:10.123Z",
             &rebound_jkt,
         ),
@@ -1018,7 +1054,6 @@ async fn completed_ordinary_replay_rechecks_current_jkt_and_auth_generation() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated clean-chat PostgreSQL database"]
 async fn completed_ordinary_replay_rechecks_current_immutable_signing_key() {
     let (pool, _database) = setup_auth_repository_db(2).await;
     let fixture = DeviceFixture::fresh();
@@ -1031,9 +1066,9 @@ async fn completed_ordinary_replay_rechecks_current_immutable_signing_key() {
         .as_str()
         .to_owned();
     let body = json!({
-        "$type": "blue.catbird.chat.defs#blobDeletionBody",
-        "signatureDomain": "CATBIRD-CHAT-BLOB-DELETE\u{0000}",
-        "blobId": uuid::Uuid::new_v4(),
+        "$type": "blue.catbird.chat.defs#leafRecoveryCancellationBody",
+        "signatureDomain": "CATBIRD-CHAT-LEAF-RECOVERY-CANCEL\u{0000}",
+        "recoveryRequestId": uuid::Uuid::new_v4(),
         "actorDid": REGISTERED_DID,
         "actorDeviceId": fixture.device_id,
         "keyId": attacker_key_id,
@@ -1042,13 +1077,13 @@ async fn completed_ordinary_replay_rechecks_current_immutable_signing_key() {
         "signedAt": FIRST_T,
     });
     let raw = sign_exact_body_with_key(body, &attacker_key);
-    insert_completed_delete_fixture(&pool, operation_id, &raw, br#"{"forged":true}"#).await;
+    insert_completed_cancellation_fixture(&pool, operation_id, &raw, br#"{"forged":true}"#).await;
 
     let error = authorize_signed_request(
         &pool,
         ordinary_evidence(
             &fixture,
-            "blue.catbird.chat.deleteBlob",
+            "blue.catbird.chat.cancelLeafRecovery",
             "2026-07-24T14:05:09.123Z",
             &fixture.dpop_jkt,
         ),
@@ -1063,7 +1098,6 @@ async fn completed_ordinary_replay_rechecks_current_immutable_signing_key() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated clean-chat PostgreSQL database"]
 async fn completed_ordinary_replay_reverifies_signature_under_the_current_key() {
     let (pool, _database) = setup_auth_repository_db(2).await;
     let fixture = DeviceFixture::fresh();
@@ -1072,9 +1106,9 @@ async fn completed_ordinary_replay_reverifies_signature_under_the_current_key() 
     let attacker_seed: [u8; 32] = Sha256::digest(uuid::Uuid::new_v4().as_bytes()).into();
     let attacker_key = SigningKey::from_bytes(&attacker_seed);
     let body = json!({
-        "$type": "blue.catbird.chat.defs#blobDeletionBody",
-        "signatureDomain": "CATBIRD-CHAT-BLOB-DELETE\u{0000}",
-        "blobId": uuid::Uuid::new_v4(),
+        "$type": "blue.catbird.chat.defs#leafRecoveryCancellationBody",
+        "signatureDomain": "CATBIRD-CHAT-LEAF-RECOVERY-CANCEL\u{0000}",
+        "recoveryRequestId": uuid::Uuid::new_v4(),
         "actorDid": REGISTERED_DID,
         "actorDeviceId": fixture.device_id,
         "keyId": fixture.key_id,
@@ -1083,13 +1117,13 @@ async fn completed_ordinary_replay_reverifies_signature_under_the_current_key() 
         "signedAt": FIRST_T,
     });
     let raw = sign_exact_body_with_key(body, &attacker_key);
-    insert_completed_delete_fixture(&pool, operation_id, &raw, br#"{"forged":true}"#).await;
+    insert_completed_cancellation_fixture(&pool, operation_id, &raw, br#"{"forged":true}"#).await;
 
     let error = authorize_signed_request(
         &pool,
         ordinary_evidence(
             &fixture,
-            "blue.catbird.chat.deleteBlob",
+            "blue.catbird.chat.cancelLeafRecovery",
             "2026-07-23T14:05:09.123Z",
             &fixture.dpop_jkt,
         ),
@@ -1104,21 +1138,21 @@ async fn completed_ordinary_replay_reverifies_signature_under_the_current_key() 
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated clean-chat PostgreSQL database"]
 async fn completed_ordinary_replay_rejects_a_now_revoked_device() {
     let (pool, _database) = setup_auth_repository_db(2).await;
     let fixture = DeviceFixture::fresh();
     seed_device(&pool, &fixture).await;
     let operation_id = uuid::Uuid::new_v4();
-    let raw = signed_blob_deletion_for(&fixture, operation_id, uuid::Uuid::new_v4(), FIRST_T);
-    complete_blob_deletion(&pool, &fixture, &raw, br#"{"completed":true}"#).await;
+    let raw =
+        signed_recovery_cancellation_for(&fixture, operation_id, uuid::Uuid::new_v4(), FIRST_T);
+    complete_recovery_cancellation(&pool, &fixture, &raw, br#"{"completed":true}"#).await;
     revoke_fixture(&pool, &fixture).await;
 
     let error = authorize_signed_request(
         &pool,
         ordinary_evidence(
             &fixture,
-            "blue.catbird.chat.deleteBlob",
+            "blue.catbird.chat.cancelLeafRecovery",
             "2026-07-23T14:05:09.123Z",
             &fixture.dpop_jkt,
         ),
@@ -1133,15 +1167,15 @@ async fn completed_ordinary_replay_rejects_a_now_revoked_device() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated clean-chat PostgreSQL database"]
 async fn completed_ordinary_replay_survives_a_fresh_pool_but_only_for_active_authority() {
     let (pool, _database) = setup_auth_repository_db(2).await;
     let fixture = DeviceFixture::fresh();
     seed_device(&pool, &fixture).await;
     let operation_id = uuid::Uuid::new_v4();
-    let raw = signed_blob_deletion_for(&fixture, operation_id, uuid::Uuid::new_v4(), FIRST_T);
+    let raw =
+        signed_recovery_cancellation_for(&fixture, operation_id, uuid::Uuid::new_v4(), FIRST_T);
     let response = br#"{"afterRestart":true}"#;
-    complete_blob_deletion(&pool, &fixture, &raw, response).await;
+    complete_recovery_cancellation(&pool, &fixture, &raw, response).await;
     pool.close().await;
 
     let restarted = _database.connect(2).await;
@@ -1149,7 +1183,7 @@ async fn completed_ordinary_replay_survives_a_fresh_pool_but_only_for_active_aut
         &restarted,
         ordinary_evidence(
             &fixture,
-            "blue.catbird.chat.deleteBlob",
+            "blue.catbird.chat.cancelLeafRecovery",
             "2026-07-23T14:05:09.123Z",
             &fixture.dpop_jkt,
         ),
@@ -1164,10 +1198,9 @@ async fn completed_ordinary_replay_survives_a_fresh_pool_but_only_for_active_aut
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated clean-chat PostgreSQL database"]
 async fn enrollment_adapter_commits_generation_one_and_durable_exact_completion() {
     let (pool, _database) = setup_auth_repository_db(3).await;
-    let fixture = DeviceFixture::fresh();
+    let fixture = DeviceFixture::enrolling();
     let operation_id = uuid::Uuid::new_v4();
     let raw = enrollment_body(&fixture, operation_id, "Fresh enrollment", FIRST_T);
     let admission = authorize_enrollment_operation_only(
@@ -1190,7 +1223,7 @@ async fn enrollment_adapter_commits_generation_one_and_durable_exact_completion(
         .unwrap();
     transaction.commit().await.unwrap();
 
-    let device: (String, String, i64, String) = sqlx::query_as(
+    let device: (String, Option<String>, i64, String) = sqlx::query_as(
         "SELECT status, dpop_jkt, auth_generation, device_name FROM chat.devices WHERE user_did = $1 AND device_id = $2",
     )
     .bind(REGISTERED_DID)
@@ -1200,12 +1233,7 @@ async fn enrollment_adapter_commits_generation_one_and_durable_exact_completion(
     .unwrap();
     assert_eq!(
         device,
-        (
-            "active".to_owned(),
-            fixture.dpop_jkt.clone(),
-            1,
-            "Fresh enrollment".to_owned(),
-        )
+        ("active".to_owned(), None, 1, "Fresh enrollment".to_owned(),)
     );
     let key: (String, Vec<u8>, i64) = sqlx::query_as(
         "SELECT key_id, signing_public_key, enrollment_auth_generation FROM chat.device_keys WHERE user_did = $1 AND device_id = $2",
@@ -1270,7 +1298,6 @@ async fn enrollment_adapter_commits_generation_one_and_durable_exact_completion(
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated clean-chat PostgreSQL database"]
 async fn replenishment_exact_replay_survives_next_day_but_stale_first_creates_no_claim() {
     let (pool, _database) = setup_auth_repository_db(3).await;
     seed_registered_device(&pool).await;
@@ -1377,7 +1404,6 @@ async fn replenishment_exact_replay_survives_next_day_but_stale_first_creates_no
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated clean-chat PostgreSQL database"]
 async fn replenishment_replay_rejects_missing_ref_hash_and_owner_manifest_drift() {
     let (pool, _database) = setup_auth_repository_db(4).await;
     seed_registered_device(&pool).await;
@@ -1418,6 +1444,13 @@ async fn replenishment_replay_rejects_missing_ref_hash_and_owner_manifest_drift(
     .await
     .unwrap();
     first_tx.commit().await.unwrap();
+
+    // The database refuses every drift below. Drop that protection in this
+    // private database to prove that replay validation catches each one itself.
+    sqlx::query("ALTER TABLE chat.key_packages DISABLE TRIGGER USER")
+        .execute(&pool)
+        .await
+        .unwrap();
 
     let assert_corrupt = |error: PreludeError| {
         assert!(
@@ -1500,12 +1533,11 @@ async fn replenishment_replay_rejects_missing_ref_hash_and_owner_manifest_drift(
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated clean-chat PostgreSQL database"]
 async fn stale_enrollment_first_execution_creates_no_operation_claim() {
     let (pool, _database) = setup_auth_repository_db(3).await;
     let late = "2026-07-24T14:05:09.123Z";
 
-    let enrollment_fixture = DeviceFixture::fresh();
+    let enrollment_fixture = DeviceFixture::enrolling();
     let enrollment_id = uuid::Uuid::new_v4();
     let enrollment_raw =
         enrollment_body(&enrollment_fixture, enrollment_id, "Stale first", FIRST_T);
@@ -1541,10 +1573,9 @@ async fn stale_enrollment_first_execution_creates_no_operation_claim() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated clean-chat PostgreSQL database"]
 async fn enrollment_adapter_rolls_back_business_state_without_unburning_replay() {
     let (pool, _database) = setup_auth_repository_db(3).await;
-    let fixture = DeviceFixture::fresh();
+    let fixture = DeviceFixture::enrolling();
     let operation_id = uuid::Uuid::new_v4();
     let raw = enrollment_body(&fixture, operation_id, "Rollback enrollment", FIRST_T);
     let token_jti = uuid::Uuid::new_v4();
@@ -1578,30 +1609,15 @@ async fn enrollment_adapter_rolls_back_business_state_without_unburning_replay()
     .fetch_one(&pool)
     .await
     .unwrap();
-    let replay_count: i64 = sqlx::query_scalar(
-        r#"
-        SELECT count(*) FROM chat.dpop_replays
-         WHERE (replay_namespace = 'token' AND token_jti = $1)
-            OR (replay_namespace = 'proof' AND proof_jti_bytes = $2)
-            OR (replay_namespace = 'authTxn' AND auth_txn = $3)
-        "#,
-    )
-    .bind(token_jti)
-    .bind(proof_jti.as_slice())
-    .bind(auth_txn)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
     assert_eq!(device_count, 0);
     assert_eq!(completion_count, 0);
-    assert_eq!(replay_count, 3);
+    assert_eq!(burned_admissions(&pool, token_jti).await, 1);
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated clean-chat PostgreSQL database"]
 async fn identical_enrollment_business_racers_converge_on_one_device_and_response() {
     let (pool, _database) = setup_auth_repository_db(4).await;
-    let fixture = DeviceFixture::fresh();
+    let fixture = DeviceFixture::enrolling();
     let operation_id = uuid::Uuid::new_v4();
     let raw = enrollment_body(&fixture, operation_id, "Racing enrollment", FIRST_T);
     let first = authorize_enrollment_operation_only(
@@ -1692,11 +1708,10 @@ async fn identical_enrollment_business_racers_converge_on_one_device_and_respons
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated clean-chat PostgreSQL database"]
 async fn dedicated_bootstrap_conflicts_burn_replay_without_mutating_authority_rows() {
     let (pool, _database) = setup_auth_repository_db(3).await;
 
-    let enrolled = DeviceFixture::fresh();
+    let enrolled = DeviceFixture::enrolling();
     seed_device(&pool, &enrolled).await;
     let enrollment_raw =
         enrollment_body(&enrolled, uuid::Uuid::new_v4(), "Already present", FIRST_T);
@@ -1725,25 +1740,10 @@ async fn dedicated_bootstrap_conflicts_burn_replay_without_mutating_authority_ro
         PreludeError::Authorization(AuthRepositoryError::DeviceAlreadyRegistered)
     ));
     enrollment_transaction.rollback().await.unwrap();
-    let enrollment_replays: i64 = sqlx::query_scalar(
-        r#"
-        SELECT count(*) FROM chat.dpop_replays
-         WHERE (replay_namespace = 'token' AND token_jti = $1)
-            OR (replay_namespace = 'proof' AND proof_jti_bytes = $2)
-            OR (replay_namespace = 'authTxn' AND auth_txn = $3)
-        "#,
-    )
-    .bind(enrollment_token)
-    .bind(enrollment_proof.as_slice())
-    .bind(enrollment_auth_txn)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(enrollment_replays, 3);
+    assert_eq!(burned_admissions(&pool, enrollment_token).await, 1);
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated clean-chat PostgreSQL database"]
 async fn enrollment_business_guard_cannot_cross_postgres_transactions() {
     let (pool, _database) = setup_auth_repository_db(2).await;
     let fixture = DeviceFixture::fresh();
@@ -1783,11 +1783,10 @@ async fn enrollment_business_guard_cannot_cross_postgres_transactions() {
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated clean-chat PostgreSQL database"]
 async fn completed_enrollment_replay_requires_exact_installed_generation_one_authority() {
     let (pool, _database) = setup_auth_repository_db(3).await;
 
-    let orphan = DeviceFixture::fresh();
+    let orphan = DeviceFixture::enrolling();
     let orphan_operation = uuid::Uuid::new_v4();
     let orphan_raw = enrollment_body(&orphan, orphan_operation, "Orphan completion", FIRST_T);
     insert_completed_bootstrap_fixture(
@@ -1825,7 +1824,7 @@ async fn completed_enrollment_replay_requires_exact_installed_generation_one_aut
     );
     transaction.rollback().await.unwrap();
 
-    let expected = DeviceFixture::fresh();
+    let expected = DeviceFixture::enrolling();
     let wrong_key_fresh = DeviceFixture::fresh();
     let wrong_key = DeviceFixture {
         device_id: expected.device_id,
@@ -1878,21 +1877,24 @@ async fn completed_enrollment_replay_requires_exact_installed_generation_one_aut
 }
 
 #[tokio::test]
-#[ignore = "requires the isolated clean-chat PostgreSQL database"]
 async fn business_convergence_revalidates_completed_authority_and_post_state() {
     let (pool, _database) = setup_auth_repository_db(4).await;
 
     let ordinary = DeviceFixture::fresh();
     seed_device(&pool, &ordinary).await;
     let ordinary_operation = uuid::Uuid::new_v4();
-    let ordinary_raw =
-        signed_blob_deletion_for(&ordinary, ordinary_operation, uuid::Uuid::new_v4(), FIRST_T);
+    let ordinary_raw = signed_recovery_cancellation_for(
+        &ordinary,
+        ordinary_operation,
+        uuid::Uuid::new_v4(),
+        FIRST_T,
+    );
     let ordinary_authority = first_authority(
         authorize_signed_request(
             &pool,
             ordinary_evidence(
                 &ordinary,
-                "blue.catbird.chat.deleteBlob",
+                "blue.catbird.chat.cancelLeafRecovery",
                 FIRST_T,
                 &ordinary.dpop_jkt,
             ),
@@ -1901,7 +1903,7 @@ async fn business_convergence_revalidates_completed_authority_and_post_state() {
         .await
         .unwrap(),
     );
-    insert_completed_delete_fixture(
+    insert_completed_cancellation_fixture(
         &pool,
         ordinary_operation,
         &ordinary_raw,
@@ -1919,7 +1921,7 @@ async fn business_convergence_revalidates_completed_authority_and_post_state() {
     );
     ordinary_transaction.rollback().await.unwrap();
 
-    let enrollment = DeviceFixture::fresh();
+    let enrollment = DeviceFixture::enrolling();
     let enrollment_operation = uuid::Uuid::new_v4();
     let enrollment_raw = enrollment_body(
         &enrollment,

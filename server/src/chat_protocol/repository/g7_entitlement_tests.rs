@@ -2149,9 +2149,8 @@ fn locked_aggregate_has_no_unchecked_or_shipping_test_hydration_constructor() {
 // guards. Nothing above is rewritten.
 //
 // The eight tests below are the sealed B-auth entitlement matrix. Four are
-// nonignored pure/source/compile guards that run in the no-database gate. Four
-// are `#[ignore]`d Tokio database cases classified `commit-write`; Task B6
-// executes them.
+// pure/source/compile guards that need no database. Four are Tokio database
+// cases classified `commit-write`.
 //
 // WHY THE DATABASE CASES USE THE PRIVATE PER-RUN EXECUTOR DATABASE
 // ----------------------------------------------------------------
@@ -2357,7 +2356,6 @@ impl cursor::SecureRandom for TicketSealRandom {
 /// implementation) makes this exact consume return TicketNotFound.
 #[cfg(feature = "subscription-production-proof")]
 #[tokio::test]
-#[ignore = "commit-write: private RAII PostgreSQL database"]
 async fn production_subscription_ticket_mint_decodes_and_consumes_once() {
     let (pool, guard) = b_auth_pool().await;
     let maintenance_url = guard.maintenance_url.clone();
@@ -2508,22 +2506,22 @@ async fn production_subscription_ticket_mint_decodes_and_consumes_once() {
 }
 
 async fn consumed_replay_rows(pool: &PgPool) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM chat.dpop_replays WHERE subject_did = $1")
+    sqlx::query_scalar("SELECT count(*) FROM chat.service_auth_admissions WHERE issuer_did = $1")
         .bind(B_AUTH_DID)
         .fetch_one(pool)
         .await
         .expect("count the committed replay rows for the test identity")
 }
 
-/// Exact signed `deleteBlob` wrapper bytes, signed by the seeded device key.
+/// Exact signed `cancelLeafRecovery` wrapper bytes, signed by the seeded device key.
 /// This is a legitimate repository variant, not an unchecked constructor: it
 /// goes through `authorize_signed_request`, which commits its replay set before
 /// any seal is attempted.
-fn signed_blob_deletion_bytes(operation_id: Uuid, blob_id: Uuid) -> Vec<u8> {
+fn signed_recovery_cancellation_bytes(operation_id: Uuid, recovery_request_id: Uuid) -> Vec<u8> {
     let body = json!({
-        "$type": "blue.catbird.chat.defs#blobDeletionBody",
-        "signatureDomain": "CATBIRD-CHAT-BLOB-DELETE\u{0000}",
-        "blobId": blob_id,
+        "$type": "blue.catbird.chat.defs#leafRecoveryCancellationBody",
+        "signatureDomain": "CATBIRD-CHAT-LEAF-RECOVERY-CANCEL\u{0000}",
+        "recoveryRequestId": recovery_request_id,
         "actorDid": B_AUTH_DID,
         "actorDeviceId": B_AUTH_DEVICE,
         "keyId": B_AUTH_KEY_ID,
@@ -2657,7 +2655,7 @@ fn declaration_with_attributes<'a>(source: &'a str, item: &str) -> &'a str {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Nonignored pure/source: every invalid receipt shape is rejected, and every
+// 1. Pure/source: every invalid receipt shape is rejected, and every
 //    rejection is redacted.
 // ---------------------------------------------------------------------------
 
@@ -3254,7 +3252,7 @@ fn b_auth_read_admission_rejects_invalid_receipt_shapes_redacted() {
 }
 
 // ---------------------------------------------------------------------------
-// 2 & 3. Nonignored pure/source/compile: the two closed budgets.
+// 2 & 3. Pure/source/compile: the two closed budgets.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -3489,7 +3487,7 @@ fn b_auth_get_own_devices_budget_mints_fixed_three_attempts() {
 const B_AUTH_G7_SELF_SOURCE: &str = include_str!("g7_entitlement_tests.rs");
 
 // ---------------------------------------------------------------------------
-// 8. Nonignored source/compile: privacy, call graph, and the exact nine.
+// 8. Source/compile: privacy, call graph, and the exact nine.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -4534,12 +4532,11 @@ const B_AUTH_DEVICE_VIEWS_SHA256: &str =
     "aa8fea23e50a248f99043e9f4585cf85bf5cd354607aaeca2a6597b6bb40cfea";
 
 // ---------------------------------------------------------------------------
-// 4-7. Ignored Tokio database cases, class `commit-write`. Task B6 runs these.
+// 4-7. Tokio database cases, class `commit-write`.
 //      Each takes its own private RAII `chat_exec_*` database.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-#[ignore]
 async fn b_auth_real_repository_receipt_seals_endpoint_bound_admission_once() {
     let (pool, guard) = b_auth_pool().await;
     let db_name = guard.db_name.clone();
@@ -4669,7 +4666,6 @@ async fn b_auth_real_repository_receipt_seals_endpoint_bound_admission_once() {
 }
 
 #[tokio::test]
-#[ignore]
 async fn b_auth_postcommit_seal_failure_keeps_replay_consumed() {
     let (pool, guard) = b_auth_pool().await;
     let db_name = guard.db_name.clone();
@@ -4679,17 +4675,17 @@ async fn b_auth_postcommit_seal_failure_keeps_replay_consumed() {
     // yields an authority the READ seal must refuse: it carries a mutation.
     let token_jti = Uuid::new_v4();
     let proof_jti = b_auth_proof_jti();
-    let raw = signed_blob_deletion_bytes(Uuid::new_v4(), Uuid::new_v4());
+    let raw = signed_recovery_cancellation_bytes(Uuid::new_v4(), Uuid::new_v4());
     let outcome = repository::auth::authorize_signed_request(
         &pool,
         chat_protocol::dpop::repository_test_evidence::ordinary_registered_device(
             token_jti,
             proof_jti,
-            "blue.catbird.chat.deleteBlob",
+            "blue.catbird.chat.cancelLeafRecovery",
             B_AUTH_T,
         ),
         transcript::decode_canonical_signed_mutation(&raw)
-            .expect("the signed deletion wrapper decodes canonically"),
+            .expect("the signed cancellation wrapper decodes canonically"),
     )
     .await
     .expect("the seeded device authorizes its own signed mutation");
@@ -4751,7 +4747,6 @@ async fn b_auth_postcommit_seal_failure_keeps_replay_consumed() {
 }
 
 #[tokio::test]
-#[ignore]
 async fn b_auth_endpoint_method_and_budget_foreign_use_fail_before_sql() {
     let (pool, guard) = b_auth_pool().await;
     let db_name = guard.db_name.clone();
@@ -4773,7 +4768,7 @@ async fn b_auth_endpoint_method_and_budget_foreign_use_fail_before_sql() {
         chat_protocol::dpop::repository_test_evidence::ordinary_registered_device(
             Uuid::new_v4(),
             b_auth_proof_jti(),
-            "blue.catbird.chat.deleteBlob",
+            "blue.catbird.chat.cancelLeafRecovery",
             B_AUTH_T,
         ),
     )
@@ -4808,7 +4803,7 @@ async fn b_auth_endpoint_method_and_budget_foreign_use_fail_before_sql() {
          that the seal maps to MethodBinding"
     );
     let mutation_endpoint =
-        chat_protocol::validation::ValidatedChatNsid::parse("blue.catbird.chat.deleteBlob")
+        chat_protocol::validation::ValidatedChatNsid::parse("blue.catbird.chat.cancelLeafRecovery")
             .expect("the mutation endpoint is in the closed set");
     assert_eq!(
         mutation_endpoint
@@ -5055,24 +5050,6 @@ async fn b_auth_endpoint_method_and_budget_foreign_use_fail_before_sql() {
             "LockedRowShape",
         ),
         (
-            "drifted JKT",
-            RowDrift {
-                textual_jkt: Some(drifted_jkt.clone()),
-                ..RowDrift::default()
-            },
-            AttemptStage::VerifierRefused,
-            "Thumbprint",
-        ),
-        (
-            "double-hashed JKT",
-            RowDrift {
-                textual_jkt: Some(double_hashed_jkt.clone()),
-                ..RowDrift::default()
-            },
-            AttemptStage::VerifierRefused,
-            "Thumbprint",
-        ),
-        (
             "zero generation",
             RowDrift {
                 auth_generation: Some(0),
@@ -5120,9 +5097,32 @@ async fn b_auth_endpoint_method_and_budget_foreign_use_fail_before_sql() {
     ];
     assert_eq!(
         drift_matrix.len(),
-        12,
+        10,
         "the sealed drift matrix must not silently shrink"
     );
+
+    // Standard service auth carries no DPoP key, so a stored key that differs
+    // cannot refuse it. The signing key binding is covered by the matrix below.
+    for (label, textual_jkt) in [
+        ("drifted JKT", drifted_jkt),
+        ("double-hashed JKT", double_hashed_jkt),
+    ] {
+        let outcome = chat_protocol::b_auth_bridge::get_devices_attempt_verifies(
+            &pool,
+            real_read_admission(&pool, "blue.catbird.chat.getDevices").await,
+            RowDrift {
+                textual_jkt: Some(textual_jkt),
+                ..RowDrift::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: the budget conversion itself failed: {error:?}"));
+        assert_eq!(
+            outcome.stage,
+            AttemptStage::Verified,
+            "{label} is not part of standard service auth"
+        );
+    }
 
     for (label, drift, expected_stage, expected_error) in drift_matrix {
         let outcome = chat_protocol::b_auth_bridge::get_devices_attempt_verifies(
@@ -5270,7 +5270,7 @@ async fn b_auth_endpoint_method_and_budget_foreign_use_fail_before_sql() {
 /// capable of failing rather than merely matching today's number. A fifth
 /// minting site anywhere in the module breaks the reconciliation.
 ///
-/// It is a pure source derivation, so it is called from the NONIGNORED
+/// It is a pure source derivation, so it is called from the database-free
 /// `b_auth_read_authority_privacy_and_call_graph_guards` (where it runs in the
 /// no-database gate today) as well as from the database-marked
 /// `b_auth_get_own_devices_fourth_attempt_fails_before_sql`, before that case
@@ -5422,7 +5422,6 @@ fn assert_attempt_minting_sites() {
 }
 
 #[tokio::test]
-#[ignore]
 async fn b_auth_get_own_devices_fourth_attempt_fails_before_sql() {
     assert_attempt_minting_sites();
 
@@ -5512,7 +5511,7 @@ async fn b_auth_get_own_devices_fourth_attempt_fails_before_sql() {
 // B-read: consuming read authority (Checkpoint B-read).
 //
 // The pure/source tests below run in the no-database gate. The database tests
-// are `#[ignore]`d exactly like the B-auth cases and take their own private
+// take their own private
 // `chat_exec_*` executor database through the frozen `executor_seed` graph
 // fixtures; every rollback first forces deferred constraints immediate
 // (BREAD-07).
@@ -5976,7 +5975,6 @@ fn read_admission_exposes_no_generation_getter_or_raw_tuple_constructor() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the B-read fixture corpus"]
 async fn read_admission_attempts_mint_only_three_fresh_transaction_guards() {
     let (pool, guard) = b_auth_pool().await;
     let db_name = guard.db_name.clone();
@@ -6007,7 +6005,6 @@ async fn read_admission_attempts_mint_only_three_fresh_transaction_guards() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the B-read fixture corpus"]
 async fn fourth_read_admission_attempt_fails_before_sql() {
     assert_attempt_minting_sites();
 
@@ -6046,7 +6043,6 @@ async fn fourth_read_admission_attempt_fails_before_sql() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the B-read fixture corpus"]
 async fn single_attempt_rejects_foreign_transaction_before_conversation_lookup() {
     let (pool, guard) = b_auth_pool().await;
     let db_name = guard.db_name.clone();
@@ -6083,7 +6079,6 @@ async fn single_attempt_rejects_foreign_transaction_before_conversation_lookup()
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the B-read fixture corpus"]
 async fn revocation_jkt_and_generation_drift_after_admission_fail_closed() {
     let (pool, guard) = b_auth_pool().await;
     let db_name = guard.db_name.clone();
@@ -6332,7 +6327,6 @@ fn only_a_later_pending_invitation_bypasses_a_finite_interval() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the B-read fixture corpus"]
 async fn pending_participants_get_state_only() {
     let fixture = executor_seed::private_genuine_group_pending_graph().await;
     let pool = fixture.pool.clone();
@@ -6550,7 +6544,6 @@ async fn pending_participants_get_state_only() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the B-read fixture corpus"]
 async fn former_exact_device_gets_access_outside_membership_interval() {
     let fixture = executor_seed::private_genuine_removal_graph().await;
     let pool = fixture.pool.clone();
@@ -6602,22 +6595,32 @@ async fn former_exact_device_gets_access_outside_membership_interval() {
     )
     .await
     .expect("single-attempt lock");
-    let entry_outcome =
-        chat_protocol::read_authority::authorize_entries(&mut tx, guard, conversation_id)
-            .await
-            .err()
-            .expect("a former exact device has no entry authority");
+    let entries = chat_protocol::read_authority::authorize_entries(&mut tx, guard, conversation_id)
+        .await
+        .expect("a removed device may still read the record of its own removal");
+    let view = chat_protocol::read_authority_bridge::entry_authority_view(&entries);
+    // CHAT_PROTOCOL.md: entitlement ends at the removal's own sequence.
     assert_eq!(
-        entry_outcome,
-        chat_protocol::read_authority::ReadAuthorityError::AccessOutsideMembershipInterval,
-        "the former-device interval denial is the outside-interval error, and G7 \
-         never synthesizes current state from historical rows"
+        view.ordered_intervals.len(),
+        1,
+        "the removed device keeps only its one finite interval"
+    );
+    assert_eq!(
+        view.ordered_intervals[0].start_seq,
+        removed.interval_start_seq
+    );
+    assert!(
+        matches!(
+            view.ordered_intervals[0].terminal,
+            chat_protocol::read_authority_bridge::IntervalTerminalView::Closed { terminal_seq, .. }
+                if terminal_seq == removed.terminal_seq
+        ),
+        "the interval ends at the removal, so nothing later is readable"
     );
     rollback_with_constraints(tx).await;
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the B-read fixture corpus"]
 async fn post_reset_old_exact_device_reads_zero_leaf_current_state_only() {
     let fixture = executor_seed::private_genuine_reset_graph().await;
     let pool = fixture.pool.clone();
@@ -6732,7 +6735,6 @@ async fn post_reset_old_exact_device_reads_zero_leaf_current_state_only() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL database"]
 async fn subscription_inline_rooms_require_a_current_exact_leaf_after_reset() {
     let fixture = executor_seed::private_genuine_reset_graph().await;
     let rooms = [fixture.graph.conversation_id];
@@ -6774,7 +6776,6 @@ async fn subscription_inline_rooms_require_a_current_exact_leaf_after_reset() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the B-read fixture corpus"]
 async fn unrelated_terminal_requester_is_not_entitled() {
     let fixture = executor_seed::private_genuine_terminal_close_graph().await;
     let pool = fixture.pool.clone();
@@ -6817,7 +6818,6 @@ async fn unrelated_terminal_requester_is_not_entitled() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the B-read fixture corpus"]
 async fn terminal_proof_holder_gets_access_outside_membership_interval() {
     let fixture = executor_seed::private_genuine_terminal_close_graph().await;
     let pool = fixture.pool.clone();
@@ -6855,7 +6855,6 @@ async fn terminal_proof_holder_gets_access_outside_membership_interval() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the B-read fixture corpus"]
 async fn entry_intervals_are_ordered_nonoverlapping_open_last_and_inclusive() {
     let fixture = executor_seed::private_genuine_removal_graph().await;
     let pool = fixture.pool.clone();
@@ -6950,14 +6949,20 @@ async fn entry_intervals_are_ordered_nonoverlapping_open_last_and_inclusive() {
     // previous_terminal`, which also rejected the touching boundary that
     // `chat.assert_application_interval_schedule` MANDATES for replace->add and
     // reset->reset. Overlap is now strict, and the touch is admitted only for
-    // the trigger's two legal kind pairs.
+    // the trigger's three legal kind pairs.
     assert!(
         B_READ_READ_AUTHORITY_SOURCE.contains("if start_seq < *terminal_seq"),
         "the validator rejects genuinely overlapping intervals"
     );
     assert!(
-        B_READ_READ_AUTHORITY_SOURCE.contains(r#"("replace", "add") | ("reset", "reset")"#),
-        "a touching boundary is admitted only for the schedule trigger's two legal kind pairs"
+        B_READ_READ_AUTHORITY_SOURCE
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains(
+                r#"("replace", "add") | ("reset", "reset") | ("directRequest", "directRequest") );"#
+            ),
+        "a touching boundary is admitted only for the schedule trigger's three legal kind pairs"
     );
     assert!(
         B_READ_READ_AUTHORITY_SOURCE.contains("An open interval must be last"),
@@ -6966,7 +6971,6 @@ async fn entry_intervals_are_ordered_nonoverlapping_open_last_and_inclusive() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the B-read fixture corpus"]
 async fn entry_intervals_preserve_readd_gaps_and_generation_boundaries() {
     let fixture = executor_seed::private_genuine_reset_graph().await;
     let pool = fixture.pool.clone();
@@ -7098,7 +7102,6 @@ async fn entry_intervals_preserve_readd_gaps_and_generation_boundaries() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the B-read fixture corpus"]
 async fn entry_authority_rejects_wrong_device_conversation_and_transaction() {
     let (pool, guard, graph) = private_genuine_graph().await;
     let maintenance_url = guard.maintenance_url.clone();
@@ -7233,7 +7236,6 @@ async fn inventory_run_for_fixture(
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the B-read fixture corpus"]
 async fn inventory_precedence_is_close_open_finite_participant_none() {
     // Close arm: terminal conversation plus exact schedule proof.
     let close_fixture = executor_seed::private_genuine_terminal_close_graph().await;
@@ -7597,7 +7599,6 @@ async fn inventory_precedence_is_close_open_finite_participant_none() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the B-read fixture corpus"]
 async fn inventory_fence_rejects_cursor_digest_session_device_and_protocol_splicing() {
     let (pool, guard, graph) = private_genuine_graph().await;
     let maintenance_url = guard.maintenance_url.clone();
@@ -7752,7 +7753,6 @@ async fn inventory_fence_rejects_cursor_digest_session_device_and_protocol_splic
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the B-read fixture corpus"]
 async fn inventory_fence_rejects_key_floor_head_and_expiry_drift() {
     let (pool, guard, graph) = private_genuine_graph().await;
     let maintenance_url = guard.maintenance_url.clone();
@@ -9703,7 +9703,6 @@ fn c1_2_source_guards_pin_checked_surface_and_encoder_byte_flow() {
 
 // Ported from encrypted-requests (581ae855); dropped by the whole-file test merge.
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the B-read fixture corpus"]
 async fn pending_invitations_authorize_state_only_for_group_and_direct() {
     let fixture = executor_seed::private_genuine_group_pending_graph().await;
     let pool = fixture.pool.clone();

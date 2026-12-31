@@ -4404,6 +4404,7 @@ mod tests {
     #[test]
     fn standard_service_claim_profile_is_exact() {
         let _guard = super::federation_fixture_tests::TEST_ENV_LOCK.blocking_lock();
+        let _cleanup = super::federation_fixture_tests::EnvVarCleanup::new(&["SERVICE_DID"]);
         std::env::remove_var("SERVICE_DID");
         let now = 2_000_000_000;
         let endpoint = "blue.catbird.chat.getOwnDevices";
@@ -4485,6 +4486,7 @@ mod tests {
     #[test]
     fn service_claims_audience_allowlist_accepts_space_host_fragments_and_rejects_foreign() {
         let _guard = super::federation_fixture_tests::TEST_ENV_LOCK.blocking_lock();
+        let _cleanup = super::federation_fixture_tests::EnvVarCleanup::new(&["SERVICE_DID"]);
         std::env::remove_var("SERVICE_DID");
         let now = 2_000_000_000;
         let endpoint = "com.atproto.space.notifyRepoUpdate";
@@ -4561,12 +4563,25 @@ pub(crate) mod federation_fixture_tests {
     /// Serializes every lib test that mutates process environment variables.
     pub(crate) static TEST_ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
-    struct EnvVarCleanup(&'static [&'static str]);
+    pub(super) struct EnvVarCleanup(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl EnvVarCleanup {
+        pub(super) fn new(keys: &[&'static str]) -> Self {
+            Self(
+                keys.iter()
+                    .map(|&key| (key, std::env::var_os(key)))
+                    .collect(),
+            )
+        }
+    }
 
     impl Drop for EnvVarCleanup {
         fn drop(&mut self) {
-            for key in self.0 {
-                std::env::remove_var(key);
+            for (key, previous) in &self.0 {
+                match previous {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
             }
         }
     }
@@ -4574,7 +4589,7 @@ pub(crate) mod federation_fixture_tests {
     #[tokio::test]
     async fn test_offline_did_fixtures_loaded_and_verified() {
         let _guard = TEST_ENV_LOCK.lock().await;
-        let _cleanup = EnvVarCleanup(&["APP_ENV", "TEST_DID_DOCUMENT_PATHS"]);
+        let _cleanup = EnvVarCleanup::new(&["APP_ENV", "TEST_DID_DOCUMENT_PATHS"]);
 
         let fixture_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -4659,7 +4674,7 @@ pub(crate) mod federation_fixture_tests {
     #[should_panic(expected = "Offline DID fixtures are forbidden outside test mode")]
     async fn test_offline_did_fixtures_aborts_outside_test_mode() {
         let _guard = TEST_ENV_LOCK.lock().await;
-        let _cleanup = EnvVarCleanup(&["APP_ENV", "TEST_DID_DOCUMENT_PATHS"]);
+        let _cleanup = EnvVarCleanup::new(&["APP_ENV", "TEST_DID_DOCUMENT_PATHS"]);
         std::env::set_var("APP_ENV", "production");
         std::env::set_var("TEST_DID_DOCUMENT_PATHS", "/nonexistent/path.json");
 
@@ -4670,7 +4685,7 @@ pub(crate) mod federation_fixture_tests {
     #[tokio::test]
     async fn test_federation_config_loads_key_from_file_and_health_check_payload() {
         let _guard = TEST_ENV_LOCK.lock().await;
-        let _cleanup = EnvVarCleanup(&[
+        let _cleanup = EnvVarCleanup::new(&[
             "APP_ENV",
             "SERVICE_DID",
             "FEDERATION_ENABLED",
@@ -4723,7 +4738,7 @@ pub(crate) mod federation_fixture_tests {
     #[should_panic(expected = "could not be read")]
     async fn test_unreadable_signing_key_file_panics_in_every_environment() {
         let _guard = TEST_ENV_LOCK.lock().await;
-        let _cleanup = EnvVarCleanup(&["SERVICE_DID", "SIGNING_KEY_FILE"]);
+        let _cleanup = EnvVarCleanup::new(&["SERVICE_DID", "SIGNING_KEY_FILE"]);
         std::env::set_var("SERVICE_DID", "did:web:ds1.catbird.blue");
         std::env::set_var("SIGNING_KEY_FILE", "/nonexistent/path/to/signing_key.pem");
         let res = crate::federation::FederationConfig::from_env();

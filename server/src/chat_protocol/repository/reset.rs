@@ -5,9 +5,6 @@
 // canonical lock order, immutable pending-request witness, expiry replacement
 // authority, and full-row terminal CAS.
 
-#[cfg(test)]
-use std::sync::Arc;
-
 use catbird_server::blue_catbird::chat as chat_dto;
 use chrono::SecondsFormat;
 use chrono::{DateTime, Duration, Utc};
@@ -282,11 +279,10 @@ async fn enforce_activate_reset_rate_limit(
 }
 
 #[cfg(test)]
+#[derive(Default)]
 pub(crate) struct ResetPrepareProbeForTest {
     inject_candidate_scope_drift_once: bool,
     attempts: usize,
-    after_scope_locks_reached: Option<Arc<tokio::sync::Notify>>,
-    release_before_head: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[cfg(test)]
@@ -295,20 +291,6 @@ impl ResetPrepareProbeForTest {
         Self {
             inject_candidate_scope_drift_once: true,
             attempts: 0,
-            after_scope_locks_reached: None,
-            release_before_head: None,
-        }
-    }
-
-    pub(crate) fn pause_before_head(
-        reached: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
-    ) -> Self {
-        Self {
-            inject_candidate_scope_drift_once: false,
-            attempts: 0,
-            after_scope_locks_reached: Some(reached),
-            release_before_head: Some(release),
         }
     }
 
@@ -2780,13 +2762,6 @@ async fn prepare_reset_attempt(
         if probe.inject_candidate_scope_drift_once {
             probe.inject_candidate_scope_drift_once = false;
             return Err(ResetRepositoryError::CandidateScopeDrift);
-        }
-        if let (Some(reached), Some(release)) = (
-            probe.after_scope_locks_reached.take(),
-            probe.release_before_head.take(),
-        ) {
-            reached.notify_one();
-            release.notified().await;
         }
     }
     lock_head_nowait(transaction, conversation_id).await?;

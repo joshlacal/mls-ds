@@ -468,7 +468,7 @@ async fn migrated_db() -> (PgPool, crate::common::fresh_db::DisposableDatabase) 
 
 #[tokio::test]
 async fn participant_insert_accept_terminalize_are_faithful_and_cas_guarded() {
-    let pool = crate::common::chat_protocol::setup_chat_protocol_db(4).await;
+    let pool = crate::common::fresh_db::current_protocol_pool(4).await;
     let fixture = seed_fixture(&pool).await;
 
     let invited_did = random_plc_did();
@@ -725,7 +725,7 @@ async fn participant_active_role_cas_is_exact_and_preserves_every_other_column()
 
 #[tokio::test]
 async fn leaf_insert_and_close_are_faithful_and_cas_guarded() {
-    let pool = crate::common::chat_protocol::setup_chat_protocol_db(4).await;
+    let pool = crate::common::fresh_db::current_protocol_pool(4).await;
     let fixture = seed_fixture(&pool).await;
 
     // A second genesis-origin device for the same actor/participant.
@@ -826,7 +826,7 @@ async fn leaf_insert_and_close_are_faithful_and_cas_guarded() {
 
 #[tokio::test]
 async fn metadata_snapshot_inserts_faithfully_and_nonce_reuse_is_typed() {
-    let pool = crate::common::chat_protocol::setup_chat_protocol_db(4).await;
+    let pool = crate::common::fresh_db::current_protocol_pool(4).await;
     let fixture = seed_fixture(&pool).await;
 
     // Nonce reuse maps to the typed variant: duplicate the (committed) creation
@@ -943,7 +943,7 @@ async fn metadata_snapshot_inserts_faithfully_and_nonce_reuse_is_typed() {
 
 #[tokio::test]
 async fn transition_and_generation_state_spine_rows_persist_faithfully() {
-    let pool = crate::common::chat_protocol::setup_chat_protocol_db(4).await;
+    let pool = crate::common::fresh_db::current_protocol_pool(4).await;
     let fixture = seed_fixture(&pool).await;
 
     let transition_id = Uuid::new_v4();
@@ -1161,7 +1161,7 @@ async fn reset_request_insert_and_terminalize_are_cas_guarded() {
 
 #[tokio::test]
 async fn leave_request_insert_and_terminalize_are_cas_guarded() {
-    let pool = crate::common::chat_protocol::setup_chat_protocol_db(4).await;
+    let pool = crate::common::fresh_db::current_protocol_pool(4).await;
     let fixture = seed_fixture(&pool).await;
 
     let leave_request_id = Uuid::new_v4();
@@ -1276,7 +1276,7 @@ async fn leave_request_insert_and_terminalize_are_cas_guarded() {
 
 #[tokio::test]
 async fn key_package_status_cas_is_guarded_and_faithful() {
-    let pool = crate::common::chat_protocol::setup_chat_protocol_db(4).await;
+    let pool = crate::common::fresh_db::current_protocol_pool(4).await;
     let fixture = seed_fixture(&pool).await;
 
     let now = clock_now(&pool).await;
@@ -1570,7 +1570,7 @@ async fn recovery_request_and_reservation_insert_shapes_are_faithful() {
 /// conflict.
 #[tokio::test]
 async fn recovery_terminalizers_conflict_on_missing_row() {
-    let pool = crate::common::chat_protocol::setup_chat_protocol_db(4).await;
+    let pool = crate::common::fresh_db::current_protocol_pool(4).await;
     let missing = Uuid::new_v4();
     let now = clock_now(&pool).await;
 
@@ -1611,7 +1611,7 @@ async fn recovery_terminalizers_conflict_on_missing_row() {
 
 #[tokio::test]
 async fn application_interval_insert_and_close_are_faithful_and_cas_guarded() {
-    let pool = crate::common::chat_protocol::setup_chat_protocol_db(4).await;
+    let pool = crate::common::fresh_db::current_protocol_pool(4).await;
     let fixture = seed_fixture(&pool).await;
     let now = clock_now(&pool).await;
 
@@ -1817,7 +1817,7 @@ async fn application_interval_insert_and_close_are_faithful_and_cas_guarded() {
 
 #[tokio::test]
 async fn schedule_terminal_proof_insert_is_faithful_and_pk_guarded() {
-    let pool = crate::common::chat_protocol::setup_chat_protocol_db(4).await;
+    let pool = crate::common::fresh_db::current_protocol_pool(4).await;
     let fixture = seed_fixture(&pool).await;
     let now = clock_now(&pool).await;
 
@@ -1872,7 +1872,7 @@ async fn schedule_terminal_proof_insert_is_faithful_and_pk_guarded() {
 
 #[tokio::test]
 async fn welcome_bundle_insert_is_faithful_and_transition_unique() {
-    let pool = crate::common::chat_protocol::setup_chat_protocol_db(4).await;
+    let pool = crate::common::fresh_db::current_protocol_pool(4).await;
     let fixture = seed_fixture(&pool).await;
     let now = clock_now(&pool).await;
 
@@ -2198,7 +2198,7 @@ async fn welcome_supersession_disposition_persists_exact_exclusive_source_id() {
 
 #[tokio::test]
 async fn recovery_work_item_insert_and_terminalize_are_cas_guarded() {
-    let pool = crate::common::chat_protocol::setup_chat_protocol_db(4).await;
+    let pool = crate::common::fresh_db::current_protocol_pool(4).await;
     let fixture = seed_fixture(&pool).await;
     let now = clock_now(&pool).await;
 
@@ -2402,14 +2402,28 @@ async fn seed_revocation_prereqs_tx(
     .expect("seed device key");
 
     let revocation_id = Uuid::new_v4();
-    let signing_transcript_bytes = random_ref();
+    let (accepted_request_bytes, signing_transcript_bytes) =
+        crate::common::fresh_db::revocation_receipt_bytes(revocation_id);
     let request_digest = Sha256::digest(&signing_transcript_bytes).to_vec();
-    let accepted_request_bytes = random_ref();
     let signature = vec![0x5a_u8; 64];
 
     if with_receipt {
         let response_bytes = b"revokeDevice-ok".to_vec();
         let response_sha256 = Sha256::digest(&response_bytes).to_vec();
+        crate::common::fresh_db::insert_operation_claim(
+            tx,
+            crate::common::fresh_db::OperationClaimSeed {
+                operation_id: revocation_id,
+                principal_did: &did,
+                endpoint_nsid: "blue.catbird.chat.revokeDevice",
+                mutation_kind: "blue.catbird.chat.defs#deviceRevocationBody",
+                request_digest: &request_digest,
+                accepted_request_bytes: &accepted_request_bytes,
+                signature: &signature,
+                claimed_at: accepted_at,
+            },
+        )
+        .await;
         sqlx::query(
             r#"
             INSERT INTO chat.idempotency_records(
@@ -2482,9 +2496,8 @@ fn registration_revoke(p: &RevocationPrereqs) -> RegistrationRevoke {
 }
 
 #[tokio::test]
-#[ignore = "fixture rot: operation-claim completeness (migrations 20260728000001-04) requires a chat.operation_claims row this seed never creates; test not realigned"]
 async fn device_revocation_insert_and_registration_revoke_commit_past_the_mapping_trigger() {
-    let pool = crate::common::chat_protocol::setup_chat_protocol_db(4).await;
+    let pool = crate::common::fresh_db::current_protocol_pool(4).await;
 
     // Fire the DEFERRED `enforce_device_revocation_mapping` trigger via
     // `SET CONSTRAINTS ALL IMMEDIATE` inside a rolled-back tx — the full footprint

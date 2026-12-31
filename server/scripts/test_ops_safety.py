@@ -265,6 +265,28 @@ class TestGateTests(unittest.TestCase):
                     self.assertIn("test-support", features, line)
                     self.assertIn("--test-threads=1", line)
 
+    def test_every_database_suite_step_runs_and_gates_the_merge(self):
+        jobs = dict(re.findall(r"^  ([\w-]+):\n((?:    .*\n|\n|  #.*\n)+)", self.workflow, re.M))
+        suites = jobs["db-integration-tests-run"]
+        parts = set(re.search(r"suite: \[(.+)\]", suites)[1].split(", "))
+        steps = suites.split("      - name: ")[1:]
+        tests = [step for step in steps if "cargo test" in step]
+        self.assertTrue(tests)
+        used = set()
+        for step in tests:
+            with self.subTest(step=step.split("\n", 1)[0]):
+                condition = re.findall(r"^        if: matrix\.suite == '(\w+)'$", step, re.M)
+                self.assertEqual(len(condition), 1)
+                self.assertIn(condition[0], parts)
+                used.update(condition)
+        self.assertEqual(used, parts)
+        # The required check reports the suites' result, including a skip.
+        gate = jobs["db-integration-tests"]
+        self.assertIn("name: DB-gated regression suites (--include-ignored)\n", gate)
+        self.assertIn("needs: [changes, db-integration-tests-run]\n    if: always()\n", gate)
+        self.assertIn("DB_RUN_RESULT: ${{ needs.db-integration-tests-run.result }}\n", gate)
+        self.assertIn('[ "${DB_RUN_RESULT}" = "success" ] ||', gate)
+
     def test_hostile_gate_filters_still_select_tests(self):
         sources = [path.read_text() for path in (SERVER / "src").rglob("*.rs")]
         commands = list(cargo_tests(self.hostile_gate))

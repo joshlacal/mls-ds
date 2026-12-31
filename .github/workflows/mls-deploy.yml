@@ -416,11 +416,18 @@ jobs:
   # `main`/`staging` (GitHub branch protection lists it as
   # "DB-gated regression suites (--include-ignored)").
   db-integration-tests-run:
-    name: DB-gated regression suites (code changes)
+    name: DB-gated regression suites (code changes, ${{ matrix.suite }})
     needs: [changes]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # One serial job came within minutes of its limit, so the suites run in
+    # parallel parts, each with its own PostgreSQL. Every test step names its
+    # part; test_ops_safety.py checks that none is missed.
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [catalog, delivery, library]
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -464,6 +471,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ${{ steps.job_workspace.outputs.repo_rel }}/server
+          key: ${{ matrix.suite }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Not a service container: through Docker port mapping PostgreSQL sees
@@ -509,6 +517,7 @@ jobs:
           sqlx migrate run
 
       - name: Verify the clean chat migration catalog
+        if: matrix.suite == 'catalog'
         working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -519,6 +528,7 @@ jobs:
         run: cargo test --locked --features sim,test-support --test clean_chat_empty_preflight -- --include-ignored --test-threads=1
 
       - name: Run DB and relationship regression suites
+        if: matrix.suite == 'catalog'
         working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -539,6 +549,7 @@ jobs:
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/relationship-verdicts.log"
 
       - name: Run pruning and Nov-12 Spaces regressions
+        if: matrix.suite == 'delivery'
         working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -562,6 +573,7 @@ jobs:
           grep -Fq "test result: ok. 4 passed; 0 failed" "$RUNNER_TEMP/expiry-sweep.log"
 
       - name: Verify invitation limits and the import exemption
+        if: matrix.suite == 'delivery'
         working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -574,6 +586,7 @@ jobs:
             -- --test-threads=1 invitation_quota hostile_custom_guc
 
       - name: Verify inline event authority and replay
+        if: matrix.suite == 'library'
         working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -582,7 +595,7 @@ jobs:
         run: |
           cargo test --locked --features sim,test-support --lib \
             chat_protocol::repository::g7_entitlement_tests::subscription_inline_rooms_require_a_current_exact_leaf_after_reset \
-            -- --ignored --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/inline-room-scope.log"
+            -- --include-ignored --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/inline-room-scope.log"
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/inline-room-scope.log"
           cargo test --locked --features sim,test-support --test chat_latency_bench \
             bench_mls_ds_http_send_message_and_get_entries_e2e \
@@ -590,6 +603,7 @@ jobs:
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/inline-room-replay.log"
 
       - name: Verify device revocation with stale target state
+        if: matrix.suite == 'library'
         working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -605,6 +619,7 @@ jobs:
           grep -Fq "test result: ok. 4 passed; 0 failed" "$RUNNER_TEMP/revoke-stale-state.log"
 
       - name: Run moderation label tests
+        if: matrix.suite == 'catalog'
         working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -617,6 +632,7 @@ jobs:
           cargo test --locked --features sim,test-support --test moderation_labels -- --test-threads=1
 
       - name: Run dispatch hub integration tests
+        if: matrix.suite == 'delivery'
         working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -629,6 +645,7 @@ jobs:
           cargo test --locked --features sim,test-support --test chat_protocol_dispatch_hub -- --test-threads=1
 
       - name: Run Labyrinth integration tests
+        if: matrix.suite == 'catalog'
         working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -654,6 +671,7 @@ jobs:
           cargo test --locked --features sim,test-support,compat-servers --test labyrinth_directory --test labyrinth_retention --test labyrinth_recovery_shares --test labyrinth_account_deletion -- --test-threads=1
 
       - name: Run deterministic clock and federated send regressions
+        if: matrix.suite == 'delivery'
         working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -674,6 +692,7 @@ jobs:
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/federated-send-ack.log"
 
       - name: Run invite-link and join-request integration tests
+        if: matrix.suite == 'delivery'
         working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -688,6 +707,7 @@ jobs:
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/remote-invite-membership-order.log"
 
       - name: Run authenticated handler regressions
+        if: matrix.suite == 'catalog'
         working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
           DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
@@ -709,9 +729,12 @@ jobs:
       # reviewed clean-protocol manifest and refuse any other schema; tests that
       # need the current schema mint their own database.
       - name: Run the library test suite
+        if: matrix.suite == 'library'
         working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
+          DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
           TEST_DATABASE_URL: postgresql://127.0.0.1:5432/catbird_chat_protocol_test_20260722
+          SERVICE_DID: did:web:chat.catbird.blue
           CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED: "handlers-and-legacy-apis-sealed"
           PGOPTIONS: "-c chat.operation_claim_activation_approved=handlers-and-legacy-apis-sealed"
           PGUSER: anonymous
@@ -725,7 +748,7 @@ jobs:
           cargo test --locked --features test-support --lib -- --test-threads=1
 
       - name: Preserve generated-transition handler receipts
-        if: always()
+        if: always() && matrix.suite == 'catalog'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: generated-transition-handler-receipts

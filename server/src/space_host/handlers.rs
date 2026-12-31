@@ -3846,7 +3846,7 @@ mod tests {
         use p256::ecdsa::signature::Signer as _;
         use std::sync::atomic::{AtomicU64, Ordering};
 
-        const ISSUER: &str = "did:web:forged-caller.example";
+        const ISSUER: &str = "did:web:forged-caller.example.com";
         const AUTHORITY: &str = "did:web:space-throttle.example";
 
         let now = chrono::DateTime::from_timestamp(1_600_000_000, 0).unwrap();

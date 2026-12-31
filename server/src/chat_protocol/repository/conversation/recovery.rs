@@ -472,7 +472,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires the loopback clean-chat test database"]
     async fn pending_recovery_sql_enforces_target_coordinate_and_liveness() {
         // Copy column types into transaction-local temporary tables only. This
         // exercises production SQL without resetting or mutating durable rows.
