@@ -696,6 +696,7 @@ fn merge_application_routers_with_cors(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Load environment variables from .env file
     dotenvy::dotenv().ok();
 

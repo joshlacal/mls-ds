@@ -29,7 +29,7 @@ http = { workspace = true }
 serde_bytes = { workspace = true }
 
 # Database
-sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "uuid", "chrono", "migrate"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "macros", "uuid", "chrono", "migrate"] }
 
 # MLS
 # Keep `draft-ietf-mls-pq-ciphersuites` on the sibling openmls_* crates rather
@@ -58,6 +58,8 @@ zeroize = { workspace = true }
 base64 = { workspace = true }
 multibase = { workspace = true }
 cid = { workspace = true }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "alloc", "sha384"] }
+ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc"] }
 
 # Auth/JWT
 jsonwebtoken = { version = "10", features = ["rust_crypto"] }
@@ -72,8 +74,9 @@ petrel-catbird = { path = "../../PetrelCatbird/rust/petrel-catbird" }
 labyrinth-protocol = { path = "../../labyrinth/labyrinth-protocol" }
 bytes = { workspace = true }
 
-# HTTP client (for DID resolution)
+# HTTP client (for DID resolution) + PQ TLS unification
 reqwest = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }
 
 # Caching and rate limiting
 moka = { version = "0.12", features = ["future", "sync"] }
