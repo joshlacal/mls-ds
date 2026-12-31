@@ -440,7 +440,7 @@ dependencies = [
  "openmls_libcrux_crypto",
  "openmls_memory_storage",
  "openmls_traits",
- "p256 0.13.2",
+ "p256 0.14.0",
  "parking_lot",
  "petrel-catbird",
  "petrel-core",

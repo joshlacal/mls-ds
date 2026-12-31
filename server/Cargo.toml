@@ -6,7 +6,7 @@ authors = ["Catbird Team"]
 description = "Private MLS group chat server with ATProto identity"
 
 [dependencies]
-p256 = { version = "0.13", features = ["ecdsa", "pem"] }
+p256 = { version = "0.14", features = ["ecdsa", "pem"] }
 k256 = { version = "0.13", features = ["ecdsa"] }
 # Web framework
 axum = { workspace = true }

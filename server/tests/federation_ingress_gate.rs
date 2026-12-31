@@ -207,7 +207,7 @@ async fn peer_did_document_outage_answers_retryable_503_and_a_bad_token_401() {
     let peer_point = SigningKey::from_bytes((&[0x41u8; 32]).into())
         .unwrap()
         .verifying_key()
-        .to_encoded_point(false);
+        .to_sec1_point(false);
     let document = serde_json::json!({
         "id": SIM_PEER,
         "verificationMethod": [{

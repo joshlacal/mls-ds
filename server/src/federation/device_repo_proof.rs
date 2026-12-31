@@ -85,7 +85,7 @@ fn target_endpoint_error(error: PushGatewaySsrfError) -> DeviceRepoProofError {
 
 #[cfg(test)]
 pub(crate) fn p256_verification_key(key: &p256::ecdsa::VerifyingKey) -> RepoVerifyingKey {
-    let encoded = key.to_encoded_point(true);
+    let encoded = key.to_sec1_point(true);
     let public_key = petrel_crypto::PublicKey::from_sec1(
         petrel_crypto::ATProtoKeyCurve::P256,
         encoded.as_bytes(),
@@ -1800,7 +1800,7 @@ pub mod test_car_builder {
         }));
         let signing_key = SigningKey::from(p256_secret);
         let sig: Signature = signing_key.sign(&unsigned_cbor);
-        let sig = sig.normalize_s().unwrap_or(sig);
+        let sig = sig.normalize_s();
         let commit_cbor = json_to_canonical_dagcbor(&json!({
             "did": did,
             "version": 3,

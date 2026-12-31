@@ -200,7 +200,7 @@ fn sign_jwt(header: Value, claims: Value, key: &P256SigningKey) -> String {
 }
 
 async fn cache_did_key(did: &str, key: &P256SigningKey) {
-    let point = key.verifying_key().to_encoded_point(false);
+    let point = key.verifying_key().to_sec1_point(false);
     let jwk_val = serde_json::json!({
         "kty": "EC",
         "crv": "P-256",
@@ -6596,9 +6596,9 @@ fn make_test_receipt_did_doc_with_auth(
     auth_key: &p256::ecdsa::VerifyingKey,
 ) -> catbird_server::auth::DidDocument {
     let mut multikey = vec![0x80, 0x24];
-    multikey.extend_from_slice(receipt_key.to_encoded_point(true).as_bytes());
+    multikey.extend_from_slice(receipt_key.to_sec1_point(true).as_bytes());
     let public_key_multibase = multibase::encode(multibase::Base::Base58Btc, multikey);
-    let point = auth_key.to_encoded_point(false);
+    let point = auth_key.to_sec1_point(false);
     let jwk_val = serde_json::json!({
         "kty": "EC",
         "crv": "P-256",

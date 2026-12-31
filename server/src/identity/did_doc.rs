@@ -11,7 +11,7 @@ use crate::chat_protocol::direct_request_transcript::direct_request_receipt_key_
 
 /// Encode a P-256 public key as a compressed `Multikey` (`0x80 0x24` `p256-pub` multicodec + 33-byte SEC1 compressed point in `base58btc`).
 pub fn encode_p256_multikey(verifying_key: &VerifyingKey) -> String {
-    let compressed = verifying_key.to_encoded_point(true);
+    let compressed = verifying_key.to_sec1_point(true);
     let mut multicodec = Vec::with_capacity(2 + compressed.as_bytes().len());
     multicodec.extend_from_slice(&[0x80, 0x24]);
     multicodec.extend_from_slice(compressed.as_bytes());
@@ -49,7 +49,7 @@ pub fn build_service_did_document(
             "controller": base_did,
             "publicKeyMultibase": receipt_multikey,
         }));
-        let compressed = receipt_vk.to_encoded_point(true);
+        let compressed = receipt_vk.to_sec1_point(true);
         if let Ok(req_key_id) =
             direct_request_receipt_key_id_for_authority(base_did, compressed.as_bytes())
         {
@@ -85,7 +85,7 @@ pub fn build_direct_request_receipt_did_document(
     receipt_verifying_key: &VerifyingKey,
 ) -> Value {
     let base_did = canonical_did(authority_did);
-    let compressed = receipt_verifying_key.to_encoded_point(true);
+    let compressed = receipt_verifying_key.to_sec1_point(true);
     let key_id = direct_request_receipt_key_id_for_authority(base_did, compressed.as_bytes())
         .expect("compressed P-256 point produces valid direct-request receipt key_id");
     json!({

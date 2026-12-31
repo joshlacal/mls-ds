@@ -27,7 +27,7 @@ fn fixture_signing_key(last_byte: u8) -> SigningKey {
 }
 
 fn jwk_document(did: &str, fragment: &str, key: &SigningKey) -> DidDocument {
-    let point = key.verifying_key().to_encoded_point(false);
+    let point = key.verifying_key().to_sec1_point(false);
     DidDocument {
         id: did.to_string(),
         verification_method: vec![VerificationMethod {
@@ -48,7 +48,7 @@ fn jwk_document(did: &str, fragment: &str, key: &SigningKey) -> DidDocument {
 
 fn multikey_document(did: &str, fragment: &str, key: &SigningKey) -> DidDocument {
     let mut multicodec_key = vec![0x80, 0x24];
-    multicodec_key.extend_from_slice(key.verifying_key().to_encoded_point(true).as_bytes());
+    multicodec_key.extend_from_slice(key.verifying_key().to_sec1_point(true).as_bytes());
     DidDocument {
         id: did.to_string(),
         verification_method: vec![VerificationMethod {

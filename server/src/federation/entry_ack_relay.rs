@@ -131,7 +131,7 @@ fn service_signing_key() -> Result<SigningKey, SignedRelayError> {
 /// Base64 low-S ES256 `r || s`; RFC 6979 nonces keep it deterministic.
 fn sign(key: &SigningKey, bytes: &[u8]) -> String {
     let signature: Signature = key.sign(bytes);
-    STANDARD.encode(signature.normalize_s().unwrap_or(signature).to_bytes())
+    STANDARD.encode(signature.normalize_s().to_bytes())
 }
 
 /// Queue a signed payload, due now. A deterministic id makes a replay add nothing.

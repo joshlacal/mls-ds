@@ -876,8 +876,8 @@ pub struct ServiceIdentity {
 
 impl ServiceIdentity {
     pub fn new(did: String) -> Self {
-        let jwt_key = SigningKey::random(&mut rand::thread_rng());
-        let point = jwt_key.verifying_key().to_encoded_point(false);
+        let jwt_key = <SigningKey as p256::elliptic_curve::Generate>::generate();
+        let point = jwt_key.verifying_key().to_sec1_point(false);
         let jwt_jwk = json!({
             "kty":"EC", "crv":"P-256",
             "x":URL_SAFE_NO_PAD.encode(point.x().expect("P256 x")),
@@ -1469,8 +1469,8 @@ impl ShippingServerFixture {
         let receipt = SigningKey::from_bytes((&[41_u8; 32]).into())?;
         let service = SigningKey::from_bytes((&[42_u8; 32]).into())?;
         let sequencer_receipt = SigningKey::from_bytes((&[43_u8; 32]).into())?;
-        let sequencer_receipt_point = sequencer_receipt.verifying_key().to_encoded_point(true);
-        let receipt_point = receipt.verifying_key().to_encoded_point(true);
+        let sequencer_receipt_point = sequencer_receipt.verifying_key().to_sec1_point(true);
+        let receipt_point = receipt.verifying_key().to_sec1_point(true);
         let receipt_key_id = protocol::direct_request_receipt_key_id(receipt_point.as_bytes())?;
         let retained_keys: Value = serde_json::from_str(&psql_query(
             "SELECT coalesce(json_agg(json_build_object('keyId',key_id,'publicKey',encode(public_key,'base64')) ORDER BY key_id),'[]'::json)::text FROM chat.direct_request_receipt_keys",
@@ -1608,7 +1608,7 @@ impl ShippingServerFixture {
             sequencer_receipt_public_key: sequencer_receipt_point.as_bytes().to_vec(),
             service_public_key: service
                 .verifying_key()
-                .to_encoded_point(true)
+                .to_sec1_point(true)
                 .as_bytes()
                 .to_vec(),
             _process: FixtureProcess { child },

@@ -216,7 +216,7 @@ impl PushGatewayClient {
         );
         let signing_input = format!("{header}.{claims}");
         let sig: Signature = self.signing_key.sign(signing_input.as_bytes());
-        let norm = sig.normalize_s().unwrap_or(sig);
+        let norm = sig.normalize_s();
         Ok(format!(
             "{signing_input}.{}",
             URL_SAFE_NO_PAD.encode(norm.to_bytes())

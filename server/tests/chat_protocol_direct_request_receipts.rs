@@ -25,7 +25,7 @@ use p256::{
 use repository::receipts::DirectRequestReceiptSigner;
 fn document(keys: &[&SigningKey]) -> String {
     let methods=keys.iter().map(|key| {
-        let public=key.verifying_key().to_encoded_point(true);
+        let public=key.verifying_key().to_sec1_point(true);
         let mut multikey=vec![0x80,0x24];multikey.extend_from_slice(public.as_bytes());
         serde_json::json!({"id":direct_request_transcript::direct_request_receipt_key_id(public.as_bytes()).unwrap(),"controller":"did:web:chat.catbird.blue","type":"Multikey","publicKeyMultibase":multibase::encode(multibase::Base::Base58Btc,multikey)})
     }).collect::<Vec<_>>();
@@ -91,7 +91,7 @@ async fn restart_and_rotation_retain_historical_receipt_trust() {
     direct_request_transcript::verify_signed_request(
         direct_request_transcript::DirectRequestKind::Outcome,
         &exact,
-        old.verifying_key().to_encoded_point(true).as_bytes(),
+        old.verifying_key().to_sec1_point(true).as_bytes(),
     )
     .unwrap();
     assert_eq!(exact, receipt.bytes());
@@ -126,7 +126,7 @@ async fn variable_authority_direct_request_receipt_signer_persists_and_verifies(
     let service_pem = service_key.to_pkcs8_pem(LineEnding::LF).unwrap();
     let authority_did = "did:web:federated-node.example.org";
 
-    let public = receipt_key.verifying_key().to_encoded_point(true);
+    let public = receipt_key.verifying_key().to_sec1_point(true);
     let mut multikey = vec![0x80, 0x24];
     multikey.extend_from_slice(public.as_bytes());
     let key_id = direct_request_transcript::direct_request_receipt_key_id_for_authority(
