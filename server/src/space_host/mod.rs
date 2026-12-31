@@ -50,9 +50,8 @@ use sha2::{Digest as _, Sha256};
 use tokens::{ParsedToken, SpaceTokenClaims, SpaceTokenKind};
 
 use crate::{
-    push_gateway::ssrf::{
-        build_pinned_http_client, validate_https_url_async, ValidatedGatewayTarget,
-    },
+    net::ssrf::shared_pinned_http_client_pool,
+    push_gateway::ssrf::{validate_https_url_async, ValidatedGatewayTarget},
     storage::DbPool,
 };
 
@@ -184,24 +183,30 @@ impl SpaceHostLimits {
     }
 }
 
-fn build_pinned_did_document_client(
+async fn build_pinned_did_document_client(
     validated: &ValidatedGatewayTarget,
 ) -> Result<reqwest::Client, SpaceError> {
-    build_pinned_http_client(validated, SPACE_IDENTITY_TIMEOUT)
+    shared_pinned_http_client_pool()
+        .get_or_build_for_target(validated, Some(SPACE_IDENTITY_TIMEOUT), None)
+        .await
         .map_err(|e| SpaceError::DidResolutionFailed(e.to_string()))
 }
 
-fn build_pinned_client_metadata_client(
+async fn build_pinned_client_metadata_client(
     validated: &ValidatedGatewayTarget,
 ) -> Result<reqwest::Client, SpaceError> {
-    build_pinned_http_client(validated, SPACE_IDENTITY_TIMEOUT)
+    shared_pinned_http_client_pool()
+        .get_or_build_for_target(validated, Some(SPACE_IDENTITY_TIMEOUT), None)
+        .await
         .map_err(|e| SpaceError::Unauthorized(e.to_string()))
 }
 
-fn build_pinned_jwks_client(
+async fn build_pinned_jwks_client(
     validated: &ValidatedGatewayTarget,
 ) -> Result<reqwest::Client, SpaceError> {
-    build_pinned_http_client(validated, SPACE_IDENTITY_TIMEOUT)
+    shared_pinned_http_client_pool()
+        .get_or_build_for_target(validated, Some(SPACE_IDENTITY_TIMEOUT), None)
+        .await
         .map_err(|e| SpaceError::Unauthorized(e.to_string()))
 }
 
@@ -730,7 +735,7 @@ impl SpaceHostRuntime {
             .await
             .map_err(|e| SpaceError::DidResolutionFailed(e.to_string()))?;
 
-        let client = build_pinned_did_document_client(&validated)?;
+        let client = build_pinned_did_document_client(&validated).await?;
 
         let doc = fetch_space_identity_json(client.get(&validated.effective_url), "DID document")
             .await
@@ -835,7 +840,7 @@ impl SpaceHostRuntime {
             .await
             .map_err(|e| SpaceError::Unauthorized(e.to_string()))?;
 
-        let client = build_pinned_client_metadata_client(&validated)?;
+        let client = build_pinned_client_metadata_client(&validated).await?;
 
         let meta =
             fetch_space_identity_json(client.get(&validated.effective_url), "client metadata")
@@ -858,7 +863,7 @@ impl SpaceHostRuntime {
             let jwks_validated = validate_https_url_async(jwks_uri, None, allow_jwks_loopback)
                 .await
                 .map_err(|e| SpaceError::Unauthorized(e.to_string()))?;
-            let jwks_client = build_pinned_jwks_client(&jwks_validated)?;
+            let jwks_client = build_pinned_jwks_client(&jwks_validated).await?;
             let jwks_doc = fetch_space_identity_json(
                 jwks_client.get(&jwks_validated.effective_url),
                 "client jwks_uri",
@@ -1429,35 +1434,22 @@ mod tests {
 
     #[tokio::test]
     async fn pinned_space_host_identity_clients_ignore_env_proxies() {
-        for (host, path, build_fn) in [
+        for (host, path, kind) in [
             (
                 "space-did-doc-proxy-test.example",
                 crate::identity::DID_WEB_WELL_KNOWN_PATH,
-                build_pinned_did_document_client
-                    as fn(
-                        &crate::push_gateway::ssrf::ValidatedGatewayTarget,
-                    ) -> Result<reqwest::Client, SpaceError>,
+                0u8,
             ),
             (
                 "space-oauth-meta-proxy-test.example",
                 "/client-metadata.json",
-                build_pinned_client_metadata_client
-                    as fn(
-                        &crate::push_gateway::ssrf::ValidatedGatewayTarget,
-                    ) -> Result<reqwest::Client, SpaceError>,
+                1u8,
             ),
-            (
-                "space-jwks-proxy-test.example",
-                "/jwks.json",
-                build_pinned_jwks_client
-                    as fn(
-                        &crate::push_gateway::ssrf::ValidatedGatewayTarget,
-                    ) -> Result<reqwest::Client, SpaceError>,
-            ),
+            ("space-jwks-proxy-test.example", "/jwks.json", 2u8),
         ] {
-            crate::push_gateway::ssrf::test_support::assert_pinned_client_ignores_env_proxies(
+            crate::push_gateway::ssrf::test_support::assert_pinned_client_ignores_env_proxies_async(
                 host,
-                |target_addr| {
+                |target_addr| async move {
                     let effective_url = format!("https://{host}{path}");
                     let validated = crate::push_gateway::ssrf::ValidatedGatewayTarget {
                         url: url::Url::parse(&effective_url).unwrap(),
@@ -1466,7 +1458,12 @@ mod tests {
                         effective_url,
                         is_test_override: false,
                     };
-                    build_fn(&validated).expect("build pinned space identity client")
+                    match kind {
+                        0 => build_pinned_did_document_client(&validated).await,
+                        1 => build_pinned_client_metadata_client(&validated).await,
+                        _ => build_pinned_jwks_client(&validated).await,
+                    }
+                    .expect("build pinned space identity client")
                 },
             )
             .await;
