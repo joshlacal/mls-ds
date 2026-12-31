@@ -13,7 +13,7 @@ The change comes in two parts, so that the server can switch over while its old 
 1. **This change** removes the code. It adds no migration and leaves the `partridge` schema and the Space tables as they are, unused.
 2. **A later change** drops those tables, after the server has run without them for a while. Do not merge it before then.
 
-Merging publishes an image and does not deploy it. The production deploy check compares only migrations, so it would let this image through at any time. Once this is on main, every later mls-ds image leaves out backups and Spaces too, including one built for an unrelated fix. Do not merge until the list below is done.
+Merging publishes an image and does not deploy it. The production deploy check compares only migrations, so it would let this image through as soon as production has every migration on main. The newest is `20261229000001_space_write_grant_locks.sql`, applied by `scripts/pq0010-cutover/12-apply-space-write-grant-locks-migration.sql`. Once this is on main, every later mls-ds image leaves out backups and Spaces too, including one built for an unrelated fix. Do not merge until the list below is done.
 
 ## Before the merge
 
