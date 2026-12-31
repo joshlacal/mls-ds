@@ -36,8 +36,6 @@ pub enum PreReplayAuthenticationEvidence {
 /// Carries no Nest, DPoP, or JKT authority.
 #[derive(Debug)]
 pub struct StandardServiceEvidence {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) principal: VerifiedServicePrincipal,
     pub(crate) subject: BareDid,
     pub(crate) device_id: CanonicalUuidV4,
@@ -59,6 +57,13 @@ pub struct PreReplayCryptographicVerification {
     evidence: PreReplayAuthenticationEvidence,
 }
 
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "dpop helper exercised by unit or test-support suites"
+    )
+)]
 impl PreReplayCryptographicVerification {
     /// Replicate pre-replay verification evidence solely when retrying a
     /// `SignedOperationAdmission` after a rolled-back transaction (for example,
@@ -102,8 +107,6 @@ impl PreReplayCryptographicVerification {
     pub fn subject(&self) -> &BareDid {
         &self.inner().subject
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn audience(&self) -> &str {
         MLS_APPVIEW_SERVICE_REF
     }
@@ -113,8 +116,6 @@ impl PreReplayCryptographicVerification {
     pub fn dpop_jkt(&self) -> Option<&KeyThumbprint> {
         None
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn auth_time(&self) -> Option<NumericDate> {
         Some(self.inner().token_iat)
     }
@@ -133,61 +134,33 @@ impl PreReplayCryptographicVerification {
     pub fn method(&self) -> &CanonicalHttpMethod {
         &self.inner().method
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn htu(&self) -> &str {
         ""
     }
     pub fn trusted_instant(&self) -> &TrustedRequestInstant {
         &self.inner().trusted_instant
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn chat_instance(&self) -> Option<&CanonicalUuidV4> {
         None
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn token_iat(&self) -> NumericDate {
         self.inner().token_iat
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn token_exp(&self) -> NumericDate {
         self.inner().token_exp
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn proof_iat(&self) -> NumericDate {
         self.inner().token_iat
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn token_sha256(&self) -> &[u8; 32] {
         &self.inner().token_sha256
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn proof_sha256(&self) -> &[u8; 32] {
         &self.inner().jti_sha256
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub const fn requires_atomic_replay_consumption(&self) -> bool {
         true
     }
-}
-
-// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
-#[allow(dead_code)]
-fn canonical_uuid_from_digest(bytes: &[u8]) -> Result<CanonicalUuidV4, AuthPrimitiveError> {
-    let digest = Sha256::digest(bytes);
-    let mut uuid_bytes: [u8; 16] = digest[..16]
-        .try_into()
-        .map_err(|_| AuthPrimitiveError::invalid("service-auth replay digest"))?;
-    uuid_bytes[6] = (uuid_bytes[6] & 0x0f) | 0x40;
-    uuid_bytes[8] = (uuid_bytes[8] & 0x3f) | 0x80;
-    CanonicalUuidV4::parse(&Uuid::from_bytes(uuid_bytes).hyphenated().to_string())
 }
 
 /// Create verified standard ATProto service-auth evidence.
@@ -401,8 +374,10 @@ struct ReadAdmissionBinding {
     locked_auth_generation: i64,
     locked_key_id: String,
     locked_signing_key_sha256: [u8; 32],
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "dpop schema or domain field preserved for deserialization and protocol invariants"
+    )]
     replay_ids: ReplayAuditIds,
     trusted_instant: TrustedRequestInstant,
 }
@@ -920,15 +895,6 @@ pub(crate) mod repository_test_evidence {
                 jti_sha256: Sha256::digest(jti_text.as_bytes()).into(),
             }),
         }
-    }
-
-    // Retained for test-support / integration test harnesses.
-    #[allow(dead_code)]
-    pub(crate) fn ordinary_missing_device() -> PreReplayCryptographicVerification {
-        ordinary_missing_device_with_replay(
-            uuid::Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap(),
-            [0; 12],
-        )
     }
 
     pub(crate) fn ordinary_missing_device_with_replay(

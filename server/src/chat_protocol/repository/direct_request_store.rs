@@ -422,6 +422,7 @@ struct SelectedDevice {
     key_package_ref: Vec<u8>,
     wrapper_bytes: Vec<u8>,
     signed_grant: Vec<u8>,
+    #[expect(dead_code, reason = "direct_request_store schema or domain field preserved for deserialization and protocol invariants")]
     expires_at: DateTime<Utc>,
 }
 

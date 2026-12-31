@@ -19,7 +19,13 @@ use uuid::Uuid;
 const REQUESTER: &str = "did:web:fetching-ds.example.com";
 
 // The revocation regression drives the HTTP harness, which needs test-support.
-#[cfg_attr(not(feature = "test-support"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "test-support"),
+    expect(
+        dead_code,
+        reason = "revocation regression drives the HTTP harness, which requires test-support"
+    )
+)]
 pub(super) struct Owner {
     pub(super) did: String,
     pub(super) device_id: Uuid,

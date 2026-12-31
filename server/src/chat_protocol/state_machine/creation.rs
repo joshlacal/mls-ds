@@ -319,8 +319,13 @@ impl LeafRecord {
         &self.device
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "creation helper exercised by unit or test-support suites"
+        )
+    )]
     pub(crate) fn leaf_index(&self) -> u32 {
         self.leaf_index
     }
@@ -361,6 +366,10 @@ pub(crate) struct AuthenticatedEntryEvidence {
     pub(in crate::chat_protocol::state_machine) transcript_bytes: Vec<u8>,
 }
 
+#[expect(
+    dead_code,
+    reason = "creation staged protocol or integration-harness API"
+)]
 impl AuthenticatedEntryEvidence {
     pub(crate) fn kind(&self) -> SignedMutationKind {
         self.kind
@@ -368,13 +377,9 @@ impl AuthenticatedEntryEvidence {
     pub(crate) fn type_id(&self) -> &str {
         self.type_id
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn domain(&self) -> &[u8] {
         &self.domain
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn control_entry_id(&self) -> Option<&[u8; 16]> {
         self.control_entry_id.as_ref()
     }
@@ -390,8 +395,6 @@ impl AuthenticatedEntryEvidence {
     pub(crate) fn auth_generation(&self) -> u64 {
         self.auth_generation
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn signed_at(&self) -> ServerTimestamp {
         self.signed_at
     }
@@ -643,6 +646,10 @@ pub(crate) struct MetadataAvatarDescriptorBinding {
     pub(in crate::chat_protocol::state_machine) digest: [u8; 32],
 }
 
+#[expect(
+    dead_code,
+    reason = "creation staged protocol or integration-harness API"
+)]
 impl MetadataAvatarDescriptorBinding {
     pub(crate) fn blob_id(&self) -> &[u8; 16] {
         &self.blob_id
@@ -656,14 +663,10 @@ impl MetadataAvatarDescriptorBinding {
         self.ciphertext_size
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn canonical_descriptor(&self) -> &[u8] {
         &self.canonical_descriptor
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn digest(&self) -> &[u8; 32] {
         &self.digest
     }

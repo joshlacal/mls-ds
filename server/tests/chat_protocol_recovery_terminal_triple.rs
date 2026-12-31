@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+#![allow(dead_code, unfulfilled_lint_expectations)]
 
 mod recovery {
     #[derive(Debug)]

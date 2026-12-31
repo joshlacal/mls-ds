@@ -209,27 +209,23 @@ pub(crate) struct LockedNoPendingAdmissionGuard {
     durable_read_set_digest: [u8; 32],
 }
 
+#[expect(
+    dead_code,
+    reason = "relationship staged protocol or integration-harness API"
+)]
 impl LockedNoPendingAdmissionGuard {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn transaction_id(&self) -> &str {
         &self.transaction_id
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn operation_scope(&self) -> ProjectionOperationScope {
         self.operation_scope
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn conversation_id(&self) -> &[u8; 16] {
         &self.conversation_id
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn inviter_did(&self) -> &str {
         &self.inviter_did
     }
@@ -336,8 +332,13 @@ impl TrustedRelationshipPersistenceInstant {
     }
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "relationship helper exercised by unit or test-support suites"
+    )
+)]
 const TEST_AUTHENTICATED_ACTOR_DIGEST: [u8; 32] = [0x11; 32];
 impl TrustedRelationshipDecisionInstant {
     #[cfg(test)]
@@ -1139,7 +1140,13 @@ fn seal_locked_conversation_relationship_scope(
     )
 }
 
-#[allow(dead_code)] // Exercised by unit tests in relationship/tests.rs and consume_locked_traffic_projection.
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "relationship helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) fn seal_traffic_fallback_scope(
     locked: &LockedConversationStateGuard,
     registration: &LockedRegistrationProjection,
@@ -1405,7 +1412,10 @@ pub(crate) async fn persist_traffic_projection(
 /// Mint the post-lock decision clock from one exact relationship scope. The
 /// scope witness is consumed, the PostgreSQL transaction identity is checked,
 /// and `clock_timestamp()` is sampled only after the caller's business locks.
-#[allow(dead_code)] // Retained locked-decision clock minting helper; referenced by recovery lock-scope tests.
+#[expect(
+    dead_code,
+    reason = "relationship staged protocol or integration-harness API"
+)]
 pub(crate) async fn observe_locked_relationship_decision(
     transaction: &mut Transaction<'_, Postgres>,
     locked_scope: LockedRelationshipFallbackScope,
@@ -1439,8 +1449,6 @@ pub(crate) async fn observe_locked_relationship_decision(
 }
 
 /// Traffic equivalent of `observe_locked_relationship_decision`.
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
 pub(crate) async fn observe_locked_traffic_decision(
     transaction: &mut Transaction<'_, Postgres>,
     locked_scope: LockedTrafficFallbackScope,
@@ -1765,7 +1773,10 @@ pub(crate) fn consume_locked_recovery_projection<T: PublicTransport>(
     )
 }
 
-#[allow(dead_code)] // Retained locked traffic projection consumption helper paired with seal_traffic_fallback_scope.
+#[expect(
+    dead_code,
+    reason = "relationship staged protocol or integration-harness API"
+)]
 pub(crate) fn consume_locked_traffic_projection<T: PublicTransport>(
     projection: &TrafficProjection,
     decision_guard: &LockedTrafficDecisionGuard,
@@ -2686,7 +2697,13 @@ pub(super) async fn verify_direct_request_acceptance_policy<T: PublicTransport>(
 /// Evaluate bilateral block policy for a direct-request wake inside the wake's
 /// eligibility transaction using the prefetched persisted projection. Never
 /// performs outbound HTTPS calls inside the transaction.
-#[allow(dead_code)] // Convenience wrapper exercised by unit tests in relationship/tests.rs.
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "relationship helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) async fn verify_direct_request_wake_policy<T: PublicTransport>(
     transaction: &mut Transaction<'_, Postgres>,
     sender: &str,

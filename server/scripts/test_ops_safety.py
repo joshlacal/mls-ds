@@ -3879,5 +3879,220 @@ exit 0
                     )
 
 
+class LintPolicyTests(unittest.TestCase):
+    script = SCRIPTS / "check_lint_policy.sh"
+
+    def _run_lint_policy(self, repo):
+        return subprocess.run(
+            ["bash", str(self.script), str(repo)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def _init_fixture_repo(self, root):
+        (root / "server" / "src" / "chat_protocol").mkdir(parents=True)
+        (root / ".github" / "workflows").mkdir(parents=True)
+        (root / "server" / "Cargo.toml").write_text('[package]\nname = "fixture"\nversion = "0.1.0"\n')
+        (root / "server" / "src" / "lib.rs").write_text("#![forbid(unsafe_code)]\n")
+        (root / "server" / "src" / "main.rs").write_text("#![forbid(unsafe_code)]\nfn main() {}\n")
+        (root / ".github" / "workflows" / "mls-deploy.yml").write_text(
+            "run: cargo clippy --all-targets --features namespace-bluecatbird,server-bin -- -D warnings\n"
+        )
+
+    def test_passes_on_current_repository(self):
+        result = self._run_lint_policy(REPO)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_rejects_multiline_item_allow_dead_code(self):
+        with tempfile.TemporaryDirectory(prefix="mls-lint-multiline-item-") as tmp:
+            repo = Path(tmp)
+            self._init_fixture_repo(repo)
+            (repo / "server" / "src" / "chat_protocol" / "fixture.rs").write_text(
+                "#[allow(\n"
+                "    dead_code,\n"
+                "    unused_imports,\n"
+                ")]\n"
+                "fn f() {}\n"
+            )
+            result = self._run_lint_policy(repo)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Blocked item-level allow(dead_code)", result.stdout + result.stderr)
+            self.assertIn("fixture.rs:1", result.stdout + result.stderr)
+
+    def test_rejects_multiline_cfg_attr_allow_dead_code(self):
+        cases = (
+            (
+                "multiline-cfg-attr",
+                "#[cfg_attr(\n"
+                "    not(any(test, feature = \"test-support\")),\n"
+                "    allow(\n"
+                "        dead_code,\n"
+                "        unused_imports,\n"
+                "    ),\n"
+                ")]\n"
+                "fn f() {}\n",
+            ),
+            (
+                "nested-multiline-cfg-attr",
+                "#[cfg_attr(\n"
+                "    feature = \"server-bin\",\n"
+                "    cfg_attr(\n"
+                "        not(test),\n"
+                "        allow(\n"
+                "            unused_imports,\n"
+                "            dead_code,\n"
+                "        ),\n"
+                "    ),\n"
+                ")]\n"
+                "fn f() {}\n",
+            ),
+        )
+        for label, body in cases:
+            with self.subTest(label=label):
+                with tempfile.TemporaryDirectory(prefix="mls-lint-cfg-attr-") as tmp:
+                    repo = Path(tmp)
+                    self._init_fixture_repo(repo)
+                    (repo / "server" / "src" / "chat_protocol" / "fixture.rs").write_text(body)
+                    result = self._run_lint_policy(repo)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("Blocked item-level allow(dead_code)", result.stdout + result.stderr)
+
+    def test_rejects_multiline_module_allow_outside_test_modules(self):
+        cases = (
+            (
+                "multiline-inner-allow",
+                "#![allow(\n"
+                "    dead_code,\n"
+                "    unused_imports,\n"
+                ")]\n",
+            ),
+            (
+                "multiline-inner-cfg-attr-allow",
+                "#![cfg_attr(\n"
+                "    not(test),\n"
+                "    allow(\n"
+                "        dead_code,\n"
+                "    ),\n"
+                ")]\n",
+            ),
+        )
+        for label, body in cases:
+            with self.subTest(label=label):
+                with tempfile.TemporaryDirectory(prefix="mls-lint-mod-allow-") as tmp:
+                    repo = Path(tmp)
+                    self._init_fixture_repo(repo)
+                    (repo / "server" / "src" / "chat_protocol" / "fixture.rs").write_text(body)
+                    result = self._run_lint_policy(repo)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn(
+                        "Blocked module-level #![allow(dead_code)] outside *_tests.rs",
+                        result.stdout + result.stderr,
+                    )
+
+    def test_preserves_test_module_exception_for_inner_allows(self):
+        with tempfile.TemporaryDirectory(prefix="mls-lint-tests-exc-") as tmp:
+            repo = Path(tmp)
+            self._init_fixture_repo(repo)
+            (repo / "server" / "src" / "chat_protocol" / "fixture_tests.rs").write_text(
+                "#![allow(\n"
+                "    dead_code,\n"
+                "    unused_imports,\n"
+                ")]\n"
+                "#![cfg_attr(\n"
+                "    test,\n"
+                "    allow(\n"
+                "        dead_code,\n"
+                "    ),\n"
+                ")]\n"
+                "fn helper() {}\n"
+            )
+            result = self._run_lint_policy(repo)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            # Item-level multiline allow(dead_code) remains blocked even in *_tests.rs.
+            (repo / "server" / "src" / "chat_protocol" / "fixture_tests.rs").write_text(
+                "#[allow(\n"
+                "    dead_code,\n"
+                ")]\n"
+                "fn helper() {}\n"
+            )
+            result = self._run_lint_policy(repo)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Blocked item-level allow(dead_code)", result.stdout + result.stderr)
+
+    def test_rejects_multiline_crate_level_allow_in_crate_roots(self):
+        for rel_path in ("server/src/lib.rs", "server/src/main.rs"):
+            for label, attr in (
+                ("multiline-allow", "#![allow(\n    dead_code,\n)]\n"),
+                ("multiline-cfg-attr", "#![cfg_attr(\n    not(test),\n    allow(\n        unused_imports,\n    ),\n)]\n"),
+            ):
+                with self.subTest(file=rel_path, label=label):
+                    with tempfile.TemporaryDirectory(prefix="mls-lint-crate-allow-") as tmp:
+                        repo = Path(tmp)
+                        self._init_fixture_repo(repo)
+                        (repo / rel_path).write_text("#![forbid(unsafe_code)]\n" + attr)
+                        result = self._run_lint_policy(repo)
+                        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertIn("Blocked crate-level #![allow(...)]", result.stdout + result.stderr)
+
+    def test_enforces_expect_ceiling_and_multiline_reason(self):
+        with tempfile.TemporaryDirectory(prefix="mls-lint-expect-") as tmp:
+            repo = Path(tmp)
+            self._init_fixture_repo(repo)
+            fixture = repo / "server" / "src" / "chat_protocol" / "fixture.rs"
+            entry = (
+                "#[cfg_attr(\n"
+                "    not(test),\n"
+                "    expect(\n"
+                "        dead_code,\n"
+                "        reason = \"staged helper (with parens)\",\n"
+                "    ),\n"
+                ")]\n"
+                "fn f_{i}() {{}}\n"
+            )
+            fixture.write_text("".join(entry.format(i=i) for i in range(386)))
+            result = self._run_lint_policy(repo)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            fixture.write_text("".join(entry.format(i=i) for i in range(387)))
+            result = self._run_lint_policy(repo)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("ceiling exceeded", result.stdout + result.stderr)
+
+            fixture.write_text(
+                "#[expect(\n"
+                "    dead_code,\n"
+                "    unused_imports,\n"
+                ")]\n"
+                "fn missing_reason() {}\n"
+            )
+            result = self._run_lint_policy(repo)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("must include a non-empty reason", result.stdout + result.stderr)
+
+    def test_ignores_allow_dead_code_in_comments_and_strings(self):
+        with tempfile.TemporaryDirectory(prefix="mls-lint-comments-") as tmp:
+            repo = Path(tmp)
+            self._init_fixture_repo(repo)
+            (repo / "server" / "src" / "chat_protocol" / "fixture.rs").write_text(
+                "// #[allow(dead_code)]\n"
+                "/* outer /* inner */ #[allow(\n"
+                "    dead_code,\n"
+                ")] */\n"
+                "const S: &str = \"#[allow(dead_code)]\";\n"
+                "const R: &str = r#\"#[allow(\n"
+                "    dead_code,\n"
+                ")]\"#;\n"
+                "#[expect(\n"
+                "    dead_code,\n"
+                "    reason = \"replaces #[allow(dead_code)]\",\n"
+                ")]\n"
+                "fn f<'a>(_x: &'a str) {}\n"
+            )
+            result = self._run_lint_policy(repo)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

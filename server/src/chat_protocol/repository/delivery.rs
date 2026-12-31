@@ -26,6 +26,13 @@ use uuid::Uuid;
 
 /// Failures the append-log allocator can surface to its caller.
 #[derive(Debug)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "delivery enum variant exercised by unit or test-support suites"
+    )
+)]
 pub enum DeliveryRepositoryError {
     /// A database error escaped the transaction (including primary-key and
     /// deferred-invariant violations raised while inserting the entry).
@@ -48,8 +55,6 @@ pub enum DeliveryRepositoryError {
     /// An outbox delivery CAS matched no row: the caller is not the current
     /// lease owner, or the row is no longer leased. The stale/non-owner caller
     /// changed nothing, which is an error rather than a silent no-op.
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     OutboxLeaseMismatch,
     /// A compare-and-set matched no row: the stored row's compared columns did
     /// not equal the expected pre-state — drift, a wrong status, or an already
@@ -281,8 +286,13 @@ pub struct ApplicationSend {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApplicationSendDisposition {
     Accept,
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "delivery enum variant exercised by unit or test-support suites"
+        )
+    )]
     Stale,
 }
 
@@ -703,8 +713,10 @@ pub(crate) enum EventEntitlementKind {
     Participant,
     Leaf,
     Welcome,
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "delivery protocol error or state variant preserved for exhaustive mapping"
+    )]
     Recovery,
     HistoricalSchedule,
     JoinRequest,
@@ -726,8 +738,10 @@ impl EventEntitlementKind {
 /// Closed `chat.events.event_kind` domain. The eleven variants map one-to-one to
 /// the schema's `events_kind_check`; no other kind can be authored.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "delivery protocol error or state variant preserved for exhaustive mapping"
+)]
 pub(crate) enum EventKind {
     ConversationChanged,
     ConversationClosed,
@@ -762,8 +776,10 @@ impl EventKind {
 
 /// Closed `chat.outbox.work_kind` domain, mirroring `outbox_kind_check`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "delivery protocol error or state variant preserved for exhaustive mapping"
+)]
 pub(crate) enum OutboxWorkKind {
     Stream,
     Notification,
@@ -822,8 +838,10 @@ pub(crate) struct EventRecipient {
 /// its lease expiry to deliver the work and later terminalize it via
 /// `mark_outbox_delivered`.
 #[derive(Clone, Debug, sqlx::FromRow)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "delivery SQLx FromRow fields preserved for schema completeness"
+)]
 pub(crate) struct ClaimedOutboxWork {
     pub(crate) outbox_id: Uuid,
     pub(crate) event_position: i64,
@@ -1189,8 +1207,13 @@ pub(crate) async fn append_message_available_event(
 /// makes concurrent workers partition the queue: a row another worker is
 /// claiming is skipped, never blocked on and never double-claimed. Claimed rows
 /// are returned in ascending `event_position` order.
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "delivery helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) async fn claim_outbox_batch(
     transaction: &mut Transaction<'_, Postgres>,
     lease_owner: Uuid,
@@ -1239,8 +1262,13 @@ pub(crate) async fn claim_outbox_batch(
 /// is still `leased` by `lease_owner`. A stale caller (the lease was reclaimed
 /// by another worker, or the row already terminalized) matches zero rows and is
 /// reported as `OutboxLeaseMismatch` rather than silently succeeding.
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "delivery helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) async fn mark_outbox_delivered(
     transaction: &mut Transaction<'_, Postgres>,
     outbox_id: Uuid,
@@ -1790,8 +1818,10 @@ pub(crate) fn canonical_welcome_available_event_payload(
 /// Closed Recovery status vocabulary from
 /// `blue.catbird.chat.defs#leafRecoveryStatus`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "delivery protocol error or state variant preserved for exhaustive mapping"
+)]
 pub(crate) enum LeafRecoveryEventStatus {
     Open,
     Fulfilled,
@@ -2315,8 +2345,13 @@ pub(crate) async fn insert_recovery_work_item(
 ///   revocation + timestamp.
 ///   Every arm requires `terminal_at >= created_at` (the DB's authority).
 #[derive(Clone, Debug)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "delivery helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) enum RecoveryWorkTermination {
     CompletedByTransition {
         terminal_transition_id: Uuid,
@@ -2338,8 +2373,13 @@ pub(crate) enum RecoveryWorkTermination {
 /// `terminal_revocation_id`, `terminal_at` to change; the lifecycle-monotonic
 /// trigger requires the row to be pending). A repeat or wrong-state attempt
 /// matches nothing and is a typed conflict.
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "delivery helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) async fn terminalize_recovery_work_item(
     transaction: &mut Transaction<'_, Postgres>,
     recovery_work_id: Uuid,
@@ -2455,7 +2495,7 @@ pub(crate) async fn supersede_recovery_work_for_revoked_device(
 //
 // No production handler consumes these yet (the `getEntries` / inventory
 // handlers land in a later slice), so the read surface carries the narrowest
-// local `#[allow(dead_code)]` sanctioned by `src/lib.rs` rather than a blanket
+// local `` sanctioned by `src/lib.rs` rather than a blanket
 // crate allow. The delivery writers above are already reachable through the
 // unconditionally-compiled transition executor.
 // ===========================================================================
@@ -3454,8 +3494,13 @@ pub(crate) async fn prune_held_transport_applications_sent_by(
 }
 
 #[derive(Clone, Debug, sqlx::FromRow)]
-// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "delivery struct field read by unit or test-support suites"
+    )
+)]
 pub(crate) struct DeliveredEntryRow {
     pub(crate) conversation_id: Uuid,
     pub(crate) seq: i64,
@@ -3484,7 +3529,13 @@ pub(crate) struct DeliveredEntryRow {
 /// is no duplicated unsigned actor / device / coordinate / messageId /
 /// applicationMessage / blobBindings field. The type itself is the closed shape.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "delivery helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) struct ApplicationEntryProjection {
     pub(crate) entry_id: Uuid,
     pub(crate) conversation_id: Uuid,
@@ -3499,7 +3550,13 @@ pub(crate) struct ApplicationEntryProjection {
 /// canonical DAG-CBOR of the kind-appropriate `serverFields` (`{}`,
 /// `{recovery}`, or `{tombstone}`); no unsigned surrogate is duplicated.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "delivery helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) struct ControlEntryProjection {
     pub(crate) entry_kind: String,
     pub(crate) entry_id: Uuid,
@@ -3511,8 +3568,13 @@ pub(crate) struct ControlEntryProjection {
     pub(crate) received_at: DateTime<Utc>,
 }
 
-// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "delivery helper exercised by unit or test-support suites"
+    )
+)]
 impl DeliveredEntryRow {
     /// True iff this row is application traffic (as opposed to a control entry).
     pub(crate) fn is_application(&self) -> bool {
@@ -3564,7 +3626,6 @@ impl DeliveredEntryRow {
 
 /// One gap-safe page of caller-visible entries, plus its continuation cursor.
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub(crate) struct EntriesPage {
     /// The caller-visible entries in this page, strictly ascending by seq, at
     /// most `limit` rows.
@@ -3589,7 +3650,13 @@ pub(crate) struct EntriesPage {
 /// (`has_more`) and is dropped from the returned page. `next_after_seq` is
 /// `after_seq` when the page is empty, else the greatest returned seq. The global
 /// log is NEVER limited before entitlement filtering.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "delivery helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) async fn get_entries(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -3817,7 +3884,13 @@ pub(crate) async fn get_entries_with_terminal_control_interval(
 /// can see, and must be read in the same snapshot as the caller's observed
 /// public state (the caller composes both inside one read-only repeatable-read
 /// transaction). Returns `None` when no conversation head exists.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "delivery helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) async fn conversation_snapshot_seq(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -3854,7 +3927,10 @@ pub(crate) async fn conversation_snapshot_seq(
 /// `{closingTransitionId, closingOuterEntryFingerprint, closingKind}` and
 /// `terminalSeq`.
 #[derive(Clone, Debug, sqlx::FromRow)]
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "delivery SQLx FromRow fields preserved for schema completeness"
+)]
 pub(crate) struct ApplicationIntervalRow {
     pub(crate) membership_interval_id: Uuid,
     pub(crate) conversation_id: Uuid,
@@ -3881,8 +3957,13 @@ pub(crate) struct ApplicationIntervalRow {
     pub(crate) created_at: DateTime<Utc>,
 }
 
-// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "delivery helper exercised by unit or test-support suites"
+    )
+)]
 impl ApplicationIntervalRow {
     /// True iff the interval is finite (closed). A finite interval has ALL of
     /// `terminal_seq`, `closing_state_version`, `closing_transition_id`,
@@ -3918,7 +3999,13 @@ impl ApplicationIntervalRow {
 /// tuple, and every row repeats it; a same-DID sibling is a DIFFERENT set and is
 /// never returned here. This never routes another device's interval and never
 /// synthesizes an opening or close.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "delivery helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) async fn fetch_device_application_intervals(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -3952,7 +4039,10 @@ pub(crate) async fn fetch_device_application_intervals(
 /// One `chat.application_schedule_terminal_proofs` row read back for an exact
 /// device: the exact Terminal entry reference and its 32-byte outer fingerprint.
 #[derive(Clone, Debug, sqlx::FromRow)]
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "delivery SQLx FromRow fields preserved for schema completeness"
+)]
 pub(crate) struct ScheduleTerminalProofRow {
     pub(crate) conversation_id: Uuid,
     pub(crate) recipient_did: String,
@@ -3967,7 +4057,13 @@ pub(crate) struct ScheduleTerminalProofRow {
 /// proof per `(conversation, recipient_did, recipient_device_id)` (the primary
 /// key). No cross-device proof listing exists; a same-DID sibling device with no
 /// proof of its own returns `None`.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "delivery helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) async fn fetch_schedule_terminal_proof(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -4002,7 +4098,13 @@ pub(crate) async fn fetch_schedule_terminal_proof(
 /// application interval no longer spans that seq. Application entries are never
 /// returned (their audience is interval-derived, never `entry_recipients`).
 /// Returns `None` when the device has no recipient row at that seq.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "delivery helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) async fn fetch_control_entry_for_device(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,

@@ -362,6 +362,10 @@ pub(super) struct LockedDirectRequestPublication {
     signed: crate::chat_protocol::direct_request_transcript::VerifiedDirectRequest,
     now: DateTime<Utc>,
 }
+#[expect(
+    dead_code,
+    reason = "direct_request_preparation staged protocol or integration-harness API"
+)]
 impl LockedDirectRequestPublication {
     pub(super) async fn existing_artifact_bytes(
         &self,
@@ -526,6 +530,10 @@ pub(super) enum PublicationDisposition {
     Published,
     Rejected,
     ExistingDirect,
+    #[expect(
+        dead_code,
+        reason = "direct_request_preparation protocol error or state variant preserved for exhaustive mapping"
+    )]
     Expired,
 }
 pub(super) async fn complete_publication(
@@ -1113,6 +1121,10 @@ pub(super) struct LockedDirectRequestAcceptance {
     operation_id: Uuid,
     recorded_response: Option<Vec<u8>>,
     signed: crate::chat_protocol::direct_request_transcript::VerifiedDirectRequest,
+    #[expect(
+        dead_code,
+        reason = "direct_request_preparation schema or domain field preserved for deserialization and protocol invariants"
+    )]
     now: DateTime<Utc>,
 }
 impl LockedDirectRequestAcceptance {
@@ -1128,6 +1140,10 @@ impl LockedDirectRequestAcceptance {
     ) -> &crate::chat_protocol::direct_request_transcript::VerifiedDirectRequest {
         &self.signed
     }
+    #[expect(
+        dead_code,
+        reason = "direct_request_preparation staged protocol or integration-harness API"
+    )]
     pub(super) fn trusted_instant(&self) -> DateTime<Utc> {
         self.now
     }

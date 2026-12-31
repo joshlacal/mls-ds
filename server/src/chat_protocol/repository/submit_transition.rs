@@ -71,8 +71,10 @@ pub(crate) enum SubmitTransitionFacadeError {
     InvalidCanonicalMaterial,
     CandidateScopeDrift,
     Prelude(PreludeError),
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "submit_transition schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Primitive(AuthPrimitiveError),
     StateMachine(StateMachineError),
     Conversation(ConversationStateHydrationError),
@@ -80,13 +82,17 @@ pub(crate) enum SubmitTransitionFacadeError {
     InvitationQuota(InvitationQuotaHydrationError),
     Relationship(RelationshipRepositoryError),
     ExecutionContext(ExecutionContextHydrationError),
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "submit_transition schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Executor(ExecutorError),
     Database(sqlx::Error),
     Federation(crate::federation::FederationError),
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "submit_transition schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Delivery(super::delivery::DeliveryRepositoryError),
 }
 
@@ -272,8 +278,10 @@ fn bind_bytes(digest: &mut Sha256, bytes: &[u8]) {
 pub(crate) struct SubmitTransitionTransactionOutcome {
     status: i32,
     response_bytes: Box<[u8]>,
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "submit_transition schema or domain field preserved for deserialization and protocol invariants"
+    )]
     event_position: Option<i64>,
 }
 
@@ -286,8 +294,10 @@ impl SubmitTransitionTransactionOutcome {
         &self.response_bytes
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "submit_transition staged protocol or integration-harness API"
+    )]
     pub(crate) fn event_position(&self) -> Option<i64> {
         self.event_position
     }

@@ -14,6 +14,13 @@ use serde_json::Value;
 use sqlx::PgPool;
 use std::collections::BTreeMap;
 
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "direct_request_receipts helper exercised by unit or test-support suites"
+    )
+)]
 pub const REQUEST_RECEIPT_AUTHORITY: &str = "did:web:chat.catbird.blue";
 
 pub struct DirectRequestReceiptSigner {

@@ -6,17 +6,19 @@
 //! the complete, exact projection is fenced again under that transaction.
 
 use crate::util::outbound_body;
+use catbird_server::net::ssrf::{
+    is_publicly_routable_ip, shared_pinned_http_client_pool, PinnedHttpClientPool,
+};
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::future::join_all;
-use reqwest::redirect::Policy as RedirectPolicy;
 use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
@@ -54,7 +56,7 @@ const MAX_PERSISTED_AGGREGATE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PERSISTED_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const CANONICAL_DID_SET_MAGIC: &[u8; 8] = b"CBDID001";
 const CANONICAL_RELATIONSHIP_EVIDENCE_MAGIC: &[u8; 8] = b"CBREL001";
-const MAX_PINNED_CLIENT_POOL_ENTRIES: usize = MAX_ROSTER_SIZE * 2 + 2;
+const RELATIONSHIP_TRANSPORT_USER_AGENT: &str = "catbird-chat-authority/1";
 pub(crate) const HARDENED_SOURCE_PROFILE_V1: &[u8] =
     b"reqwest-pinned-system-dns/no-proxy/no-redirect/public-only/credential-free/v1";
 #[cfg(feature = "test-support")]
@@ -91,33 +93,30 @@ pub struct PlannerCapacityProof {
     max_traffic_graph_calls: usize,
 }
 
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "relationship_policy helper exercised by unit or test-support suites"
+    )
+)]
 impl PlannerCapacityProof {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn roster_sizes_verified(&self) -> usize {
         self.roster_sizes_verified
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn max_admission_graph_calls(&self) -> usize {
         self.max_admission_graph_calls
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn max_declaration_http_calls(&self) -> usize {
         self.max_declaration_http_calls
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn max_admission_source_calls(&self) -> usize {
         self.max_admission_source_calls
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn max_traffic_graph_calls(&self) -> usize {
         self.max_traffic_graph_calls
     }
@@ -178,11 +177,23 @@ pub struct RelationshipPolicyConfig {
     admission_source_capacity: usize,
     traffic_graph_capacity: usize,
     fingerprint: [u8; 32],
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "relationship_policy struct field read by unit or test-support suites"
+        )
+    )]
     readiness: RelationshipAuthorityReadiness,
 }
 
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "relationship_policy helper exercised by unit or test-support suites"
+    )
+)]
 impl RelationshipPolicyConfig {
     fn validate_and_build(
         input: RelationshipPolicyConfigInput,
@@ -261,8 +272,6 @@ impl RelationshipPolicyConfig {
         &self.appview_origin
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn plc_directory_origin(&self) -> &CanonicalOrigin {
         &self.plc_directory_origin
     }
@@ -271,8 +280,6 @@ impl RelationshipPolicyConfig {
         self.fingerprint
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn readiness(&self) -> &RelationshipAuthorityReadiness {
         &self.readiness
     }
@@ -697,8 +704,13 @@ impl PublicResponse {
         Self { status, body }
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "relationship_policy helper exercised by unit or test-support suites"
+        )
+    )]
     pub fn json(status: u16, value: Value) -> Self {
         Self::new(
             status,
@@ -712,8 +724,13 @@ pub enum TransportError {
     InvalidRequest,
     UnsafeDestination,
     DnsCapacity,
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "relationship_policy enum variant exercised by unit or test-support suites"
+        )
+    )]
     DnsRebinding,
     Redirect,
     Deadline,
@@ -823,10 +840,8 @@ pub(crate) fn install_test_https_relationship_transport(
     let certificate = reqwest::Certificate::from_pem(ca_certificate_pem)
         .map_err(|_| "test HTTPS relationship fixture CA is not a PEM certificate".to_owned())?;
     let loopback = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(RedirectPolicy::none())
-        .tls_certs_only([certificate]);
+    let mut client =
+        catbird_server::net::ssrf::outbound_http_client_builder().tls_certs_only([certificate]);
     for host in &hosts {
         client = client.resolve(host, loopback);
     }
@@ -939,8 +954,13 @@ pub struct PinnedDestination {
 }
 
 impl PinnedDestination {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "relationship_policy helper exercised by unit or test-support suites"
+        )
+    )]
     pub fn addresses(&self) -> &[SocketAddr] {
         &self.addresses
     }
@@ -950,22 +970,46 @@ impl PinnedDestination {
 pub struct ReqwestPinnedTransport<R: DnsResolver> {
     resolver: R,
     max_dns_answers: usize,
-    clients: PinnedClientPool,
+    clients: PinnedHttpClientPool,
 }
-
-type PinnedClientKey = (String, Vec<SocketAddr>);
-type PinnedClientPool = Arc<AsyncMutex<BTreeMap<PinnedClientKey, reqwest::Client>>>;
 
 impl<R: DnsResolver> ReqwestPinnedTransport<R> {
     pub fn new(resolver: R, max_dns_answers: usize) -> Result<Self, TransportError> {
+        Self::with_client_pool(
+            resolver,
+            max_dns_answers,
+            shared_pinned_http_client_pool().clone(),
+        )
+    }
+
+    pub(crate) fn with_client_pool(
+        resolver: R,
+        max_dns_answers: usize,
+        clients: PinnedHttpClientPool,
+    ) -> Result<Self, TransportError> {
         if max_dns_answers == 0 || max_dns_answers > HARD_MAX_DNS_ANSWERS {
             return Err(TransportError::DnsCapacity);
         }
         Ok(Self {
             resolver,
             max_dns_answers,
-            clients: Arc::new(AsyncMutex::new(BTreeMap::new())),
+            clients,
         })
+    }
+
+    pub(crate) async fn client_for_destination(
+        &self,
+        destination: &PinnedDestination,
+    ) -> Result<reqwest::Client, TransportError> {
+        self.clients
+            .get_or_build(
+                &destination.host,
+                &destination.addresses,
+                None,
+                Some(RELATIONSHIP_TRANSPORT_USER_AGENT),
+            )
+            .await
+            .map_err(|_| TransportError::Network)
     }
 
     pub fn security_profile() -> TransportSecurityProfile {
@@ -1037,25 +1081,7 @@ impl<R: DnsResolver> PublicTransport for ReqwestPinnedTransport<R> {
             return Err(TransportError::InvalidRequest);
         }
         let destination = self.pin_destination(&request).await?;
-        let client_key = (destination.host.clone(), destination.addresses.clone());
-        let client = {
-            let mut clients = self.clients.lock().await;
-            if let Some(client) = clients.get(&client_key) {
-                client.clone()
-            } else {
-                let client = reqwest::Client::builder()
-                    .user_agent("catbird-chat-authority/1")
-                    .no_proxy()
-                    .redirect(RedirectPolicy::none())
-                    .resolve_to_addrs(&destination.host, &destination.addresses)
-                    .build()
-                    .map_err(|_| TransportError::Network)?;
-                if clients.len() < MAX_PINNED_CLIENT_POOL_ENTRIES {
-                    clients.insert(client_key, client.clone());
-                }
-                client
-            }
-        };
+        let client = self.client_for_destination(&destination).await?;
         let response =
             tokio::time::timeout_at(request.deadline, client.get(destination.url).send())
                 .await
@@ -1092,75 +1118,7 @@ impl<R: DnsResolver> PublicTransport for ReqwestPinnedTransport<R> {
 }
 
 pub fn ip_is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => ipv4_is_public(ip),
-        IpAddr::V6(ip) => ipv6_is_public(ip),
-    }
-}
-
-fn ipv4_is_public(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    !(octets[0] == 0
-        || octets[0] == 10
-        || octets[0] == 127
-        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-        || (octets[0] == 169 && octets[1] == 254)
-        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
-        || (octets[0] == 192
-            && octets[1] == 0
-            && octets[2] == 0
-            && octets[3] != 9
-            && octets[3] != 10)
-        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
-        || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
-        || (octets[0] == 192 && octets[1] == 168)
-        || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
-        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
-        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
-        || octets[0] >= 224)
-}
-
-fn ipv6_is_public(ip: Ipv6Addr) -> bool {
-    let segments = ip.segments();
-    let numeric = u128::from_be_bytes(ip.octets());
-    if matches!(segments, [0x64, 0xff9b, 0, 0, 0, 0, _, _]) {
-        let embedded = Ipv4Addr::new(
-            (segments[6] >> 8) as u8,
-            segments[6] as u8,
-            (segments[7] >> 8) as u8,
-            segments[7] as u8,
-        );
-        return ipv4_is_public(embedded);
-    }
-    // The only generally routable IPv6 destination space is global unicast
-    // 2000::/3, plus the explicitly handled well-known NAT64 prefix above.
-    // Deny every other allocation before considering exceptions within that
-    // range; this closes reserved/unallocated destinations such as 4000::/3.
-    if (segments[0] & 0xe000) != 0x2000 {
-        return false;
-    }
-    !(ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_multicast()
-        || ip.is_unicast_link_local()
-        || matches!(segments, [0, 0, 0, 0, 0, 0, _, _])
-        || matches!(segments, [0, 0, 0, 0, 0, 0xffff, _, _])
-        || matches!(segments, [0x64, 0xff9b, 1, _, _, _, _, _])
-        || (segments[0] & 0xfe00) == 0xfc00
-        || (segments[0] & 0xffc0) == 0xfec0
-        || matches!(segments, [0x0100, 0, 0, 0, _, _, _, _])
-        || matches!(segments, [0x0100, 0, 0, 1, _, _, _, _])
-        || (matches!(segments, [0x2001, second, _, _, _, _, _, _] if second < 0x0200)
-            && !(numeric == 0x2001_0001_0000_0000_0000_0000_0000_0001
-                || numeric == 0x2001_0001_0000_0000_0000_0000_0000_0002
-                || numeric == 0x2001_0001_0000_0000_0000_0000_0000_0003
-                || matches!(segments, [0x2001, 3, _, _, _, _, _, _])
-                || matches!(segments, [0x2001, 4, 0x0112, _, _, _, _, _])
-                || matches!(segments, [0x2001, second, _, _, _, _, _, _] if (0x20..=0x3f).contains(&second))))
-        || matches!(segments, [0x2002, _, _, _, _, _, _, _])
-        || matches!(segments, [0x2001, 0x0db8, ..])
-        || matches!(segments, [0x3fff, second, ..] if second <= 0x0fff)
-        || matches!(segments, [0x5f00, ..]))
+    is_publicly_routable_ip(ip)
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -1295,8 +1253,13 @@ struct ResolvedPdsService {
     origin: CanonicalOrigin,
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "relationship_policy helper exercised by unit or test-support suites"
+    )
+)]
 pub fn parse_did_document(
     expected_did: &str,
     bytes: &[u8],
@@ -1375,21 +1338,22 @@ pub struct DeclarationRecord {
     cid: Option<String>,
 }
 
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "relationship_policy helper exercised by unit or test-support suites"
+    )
+)]
 impl DeclarationRecord {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn incoming(&self) -> IncomingPolicy {
         self.incoming
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn group(&self) -> IncomingPolicy {
         self.group
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn is_absent(&self) -> bool {
         self.absent
     }
@@ -1843,7 +1807,13 @@ pub struct RelationshipProjection {
     config_fingerprint: [u8; 32],
     source_identity: [u8; 32],
     projection_revision: u64,
-    #[allow(dead_code)] // Read by unit-test-only export_persisted() helper.
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "relationship_policy struct field read by unit or test-support suites"
+        )
+    )]
     persistence_authority: ProjectionPersistenceAuthority,
     source_call_count: u64,
     started_at: DateTime<Utc>,
@@ -1865,8 +1835,13 @@ pub struct TrafficProjection {
     config_fingerprint: [u8; 32],
     source_identity: [u8; 32],
     projection_revision: u64,
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "relationship_policy struct field read by unit or test-support suites"
+        )
+    )]
     persistence_authority: ProjectionPersistenceAuthority,
     source_call_count: u64,
     started_at: DateTime<Utc>,
@@ -1890,6 +1865,13 @@ pub struct ProjectionRefreshFailure {
 /// re-persisted. The mutex permits the public projection to remain borrowable
 /// after sealing while still atomically consuming the one exact allocation.
 #[derive(Debug)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "relationship_policy struct field read by unit or test-support suites"
+    )
+)]
 struct ProjectionPersistenceAuthority(Mutex<Option<AllocatedProjectionRevisionGuard>>);
 
 impl ProjectionPersistenceAuthority {
@@ -1901,6 +1883,13 @@ impl ProjectionPersistenceAuthority {
         Self(Mutex::new(None))
     }
 
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "relationship_policy helper exercised by unit or test-support suites"
+        )
+    )]
     fn take(&self) -> Option<AllocatedProjectionRevisionGuard> {
         self.0.lock().ok()?.take()
     }
@@ -2110,6 +2099,13 @@ impl_sealed_projection_test_access!(
 #[cfg(test)]
 impl_sealed_projection_test_access!(SealedTrafficProjection, PersistedTrafficProjection);
 
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "relationship_policy helper exercised by unit or test-support suites"
+    )
+)]
 impl ProjectionRefreshFailure {
     fn new(started_at: DateTime<Utc>, failure_count: usize) -> Self {
         Self {
@@ -2128,14 +2124,10 @@ impl ProjectionRefreshFailure {
         }
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn started_at(&self) -> DateTime<Utc> {
         self.started_at
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn failure_count(&self) -> usize {
         self.failure_count
     }
@@ -2146,51 +2138,42 @@ impl ProjectionRefreshFailure {
     }
 }
 
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "relationship_policy helper exercised by unit or test-support suites"
+    )
+)]
 impl RelationshipProjection {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn projection_id(&self) -> Uuid {
         self.projection_id
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn scope(&self) -> &ProjectionScope {
         &self.scope
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn operation_scope(&self) -> ProjectionOperationScope {
         self.operation_scope
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn projection_revision(&self) -> u64 {
         self.projection_revision
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn started_at(&self) -> DateTime<Utc> {
         self.started_at
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn completed_at(&self) -> DateTime<Utc> {
         self.completed_at
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn declaration_count(&self) -> usize {
         self.declarations.len()
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn graph_batch_count(&self) -> usize {
         self.graph_batches.len()
     }
@@ -2228,7 +2211,6 @@ impl RelationshipProjection {
             && self.evidence_digest == relationship_evidence_digest(self)
     }
 
-    #[allow(dead_code)] // Exercised by unit tests in relationship_policy/tests.rs and relationship/tests.rs.
     pub(crate) fn export_persisted<T: PublicTransport>(
         &self,
         authority: &RelationshipAuthority<T>,
@@ -2326,51 +2308,46 @@ impl RelationshipProjection {
     }
 }
 
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "relationship_policy helper exercised by unit or test-support suites"
+    )
+)]
 impl TrafficProjection {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn projection_id(&self) -> Uuid {
         self.projection_id
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn scope(&self) -> &TrafficGraphScope {
         &self.scope
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "relationship_policy staged protocol or integration-harness API"
+    )]
     pub(crate) fn operation_scope(&self) -> ProjectionOperationScope {
         self.operation_scope
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn projection_revision(&self) -> u64 {
         self.projection_revision
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn started_at(&self) -> DateTime<Utc> {
         self.started_at
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn completed_at(&self) -> DateTime<Utc> {
         self.completed_at
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn graph_batch_count(&self) -> usize {
         self.graph_batches.len()
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn evidence_digest(&self) -> [u8; 32] {
         self.evidence_digest
     }
@@ -2399,8 +2376,6 @@ impl TrafficProjection {
             && self.evidence_digest == traffic_evidence_digest(self)
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn export_persisted<T: PublicTransport>(
         &self,
         authority: &RelationshipAuthority<T>,
@@ -3211,8 +3186,13 @@ pub(crate) type ProductionRelationshipAuthority =
 /// Stops compiling a production build if another transport leaks out of its
 /// feature gate.
 #[cfg(not(any(test, feature = "test-support", feature = "sim")))]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "relationship_policy helper exercised by unit or test-support suites"
+    )
+)]
 fn production_relationship_transport_is_only_public(transport: &ProductionRelationshipTransport) {
     match transport {
         ProductionRelationshipTransport::Public(_) => {}
@@ -5051,8 +5031,13 @@ mod projection_integrity_tests {
         RelationshipAuthority::new(persistence_config(), NeverTransport)
     }
 
-    // Retained for test-support / integration test harnesses.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        all(test, not(feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "relationship_policy staged protocol or integration-harness API"
+        )
+    )]
     fn trusted_at(value: DateTime<Utc>) -> TrustedRequestInstant {
         let submillisecond_nanos = value.timestamp_subsec_nanos() % 1_000_000;
         let canonical_value = if submillisecond_nanos == 0 {
