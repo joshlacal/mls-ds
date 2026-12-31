@@ -4061,7 +4061,7 @@ mod tests {
         );
         let forged_key = SigningKey::from_slice(&[16; 32]).unwrap();
         let cred_kid = petrel_spaces::encode_p256_did_key(
-            forged_key.verifying_key().to_encoded_point(true).as_bytes(),
+            forged_key.verifying_key().to_sec1_point(true).as_bytes(),
         )
         .unwrap();
 
@@ -4103,7 +4103,7 @@ mod tests {
             );
             let signing_input = format!("{header}.{claims}");
             let sig: p256::ecdsa::Signature = forged_key.sign(signing_input.as_bytes());
-            let norm = sig.normalize_s().unwrap_or(sig);
+            let norm = sig.normalize_s();
             format!(
                 "{signing_input}.{}",
                 URL_SAFE_NO_PAD.encode(norm.to_bytes())
@@ -4210,15 +4210,12 @@ mod tests {
         let client_key_v2 = SigningKey::from_slice(&[24; 32]).unwrap();
         let forged_key = SigningKey::from_slice(&[25; 32]).unwrap();
         let cred_kid = petrel_spaces::encode_p256_did_key(
-            member_key_v1
-                .verifying_key()
-                .to_encoded_point(true)
-                .as_bytes(),
+            member_key_v1.verifying_key().to_sec1_point(true).as_bytes(),
         )
         .unwrap();
 
         let p256_jwk = |sk: &SigningKey, kid: &str| {
-            let point = sk.verifying_key().to_encoded_point(false);
+            let point = sk.verifying_key().to_sec1_point(false);
             json!({
                 "kty": "EC",
                 "crv": "P-256",
@@ -4296,7 +4293,7 @@ mod tests {
             let c = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
             let signing_input = format!("{h}.{c}");
             let sig: p256::ecdsa::Signature = sk.sign(signing_input.as_bytes());
-            let norm = sig.normalize_s().unwrap_or(sig);
+            let norm = sig.normalize_s();
             format!(
                 "{signing_input}.{}",
                 URL_SAFE_NO_PAD.encode(norm.to_bytes())

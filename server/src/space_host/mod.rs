@@ -2280,7 +2280,7 @@ mod tests {
             }],
         }))
         .unwrap();
-        let point = key.verifying_key().to_encoded_point(false);
+        let point = key.verifying_key().to_sec1_point(false);
         let client_doc = serde_json::to_vec(&json!({
             "client_id": CLIENT_ID,
             "jwks": {
@@ -2752,7 +2752,7 @@ mod tests {
             }],
         }))
         .unwrap();
-        let point = key.verifying_key().to_encoded_point(false);
+        let point = key.verifying_key().to_sec1_point(false);
         let client_doc = serde_json::to_vec(&json!({
             "client_id": CLIENT_ID,
             "jwks": {
