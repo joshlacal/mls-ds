@@ -42,16 +42,16 @@
 //! moves, that is a protocol change to explain, not a diff to accept.
 
 pub use catbird_server::sim_hooks;
-#[allow(dead_code)]
+#[allow(dead_code, unfulfilled_lint_expectations)]
 #[path = "../src/chat_protocol/model.rs"]
 mod model;
-#[allow(dead_code)]
+#[allow(dead_code, unfulfilled_lint_expectations)]
 #[path = "../src/chat_protocol/read_projection.rs"]
 mod read_projection;
-#[allow(dead_code)]
+#[allow(dead_code, unfulfilled_lint_expectations)]
 #[path = "../src/chat_protocol/transcript.rs"]
 mod transcript;
-#[allow(dead_code)]
+#[allow(dead_code, unfulfilled_lint_expectations)]
 #[path = "../src/chat_protocol/validation.rs"]
 mod validation;
 

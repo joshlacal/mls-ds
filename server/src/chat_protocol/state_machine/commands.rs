@@ -915,8 +915,13 @@ pub(crate) fn plan_accept_conversation(
 }
 
 #[cfg(test)]
-// Retained for test-support / integration test harnesses.
-#[allow(dead_code)]
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "commands staged protocol or integration-harness API"
+    )
+)]
 pub(crate) fn plan_metadata(
     prior: &ConversationState,
     command: MetadataCommand,

@@ -532,8 +532,10 @@ mod chat_protocol {
         /// The BREAD-05 precedence predicate, handed to the crate root: the
         /// gate pins the invitation/interval sequence boundary directly rather
         /// than seeding one graph per sequence relationship.
-        // Retained for test-support / integration test harnesses.
-        #[allow(dead_code)]
+        #[expect(
+            dead_code,
+            reason = "shared g7_entitlement_tests fixture helper used by a subset of test or proof suites"
+        )]
         pub fn finite_interval_takes_precedence(
             interval_end_seq: u64,
             pending_invitation_seq: Option<u64>,
@@ -547,8 +549,10 @@ mod chat_protocol {
         /// Mint the ordinary budget and spend its single attempt, dropping it
         /// unspent on purpose: this probes the endpoint gate, which runs
         /// before any SQL.
-        // Retained for test-support / integration test harnesses.
-        #[allow(dead_code)]
+        #[expect(
+            dead_code,
+            reason = "shared g7_entitlement_tests fixture helper used by a subset of test or proof suites"
+        )]
         pub fn try_single_read_admission(
             admission: VerifiedReadAdmission,
             endpoint: OrdinaryReadEndpoint,
@@ -565,8 +569,10 @@ mod chat_protocol {
         /// `let [_, _, _] = …` pattern is an exact-length binding: it compiles
         /// only while `into_attempts` returns exactly three elements, so a
         /// fourth attempt is unrepresentable here as well as in production.
-        // Retained for test-support / integration test harnesses.
-        #[allow(dead_code)]
+        #[expect(
+            dead_code,
+            reason = "shared g7_entitlement_tests fixture helper used by a subset of test or proof suites"
+        )]
         pub fn try_inventory_read_admission(
             admission: VerifiedReadAdmission,
             endpoint: InventoryReadEndpoint,
@@ -596,8 +602,10 @@ mod chat_protocol {
         /// argument carriers for the tests, and the production conversions
         /// still perform the hidden endpoint/method revalidation.
         #[derive(Clone, Copy)]
-        // Retained for test-support / integration test harnesses.
-        #[allow(dead_code)]
+        #[expect(
+            dead_code,
+            reason = "shared g7_entitlement_tests fixture helper used by a subset of test or proof suites"
+        )]
         pub(crate) enum OrdinaryReadEndpoint {
             GetConversationState,
             GetEntries,
@@ -635,15 +643,19 @@ mod chat_protocol {
         }
 
         #[derive(Clone, Copy)]
-        // Retained for test-support / integration test harnesses.
-        #[allow(dead_code)]
+        #[expect(
+            dead_code,
+            reason = "shared g7_entitlement_tests fixture helper used by a subset of test or proof suites"
+        )]
         pub(crate) enum InventoryReadEndpoint {
             GetConversations,
         }
 
         impl InventoryReadEndpoint {
-            // Retained for test-support / integration test harnesses.
-            #[allow(dead_code)]
+            #[expect(
+                dead_code,
+                reason = "shared g7_entitlement_tests fixture helper used by a subset of test or proof suites"
+            )]
             fn into_production(self) -> super::read_authority::InventoryReadEndpoint {
                 super::read_authority::InventoryReadEndpoint::GetConversations
             }
@@ -713,8 +725,10 @@ mod chat_protocol {
             device.txid()
         }
 
-        // Retained for test-support / integration test harnesses.
-        #[allow(dead_code)]
+        #[expect(
+            dead_code,
+            reason = "shared g7_entitlement_tests fixture helper used by a subset of test or proof suites"
+        )]
         pub fn device_verify_same_transaction(
             device: &LockedReadDeviceAuthority,
             txid: i64,
@@ -726,8 +740,10 @@ mod chat_protocol {
             *device.device_row_sha256()
         }
 
-        // Retained for test-support / integration test harnesses.
-        #[allow(dead_code)]
+        #[expect(
+            dead_code,
+            reason = "shared g7_entitlement_tests fixture helper used by a subset of test or proof suites"
+        )]
         pub fn device_identity(device: &LockedReadDeviceAuthority) -> (String, Uuid) {
             (device.user_did().to_owned(), device.device_id())
         }
@@ -784,8 +800,10 @@ mod chat_protocol {
         /// Probe the B-read seam methods directly: the hidden endpoint/method
         /// revalidation runs before any SQL, and the seam's OWN redacted error
         /// (not the free function's mapping) is returned.
-        // Retained for test-support / integration test harnesses.
-        #[allow(dead_code)]
+        #[expect(
+            dead_code,
+            reason = "shared g7_entitlement_tests fixture helper used by a subset of test or proof suites"
+        )]
         pub fn seam_single_outcome(
             admission: VerifiedReadAdmission,
             endpoint: OrdinaryReadEndpoint,
@@ -798,8 +816,10 @@ mod chat_protocol {
         }
 
         /// Probe the inventory seam directly.
-        // Retained for test-support / integration test harnesses.
-        #[allow(dead_code)]
+        #[expect(
+            dead_code,
+            reason = "shared g7_entitlement_tests fixture helper used by a subset of test or proof suites"
+        )]
         pub fn seam_inventory_outcome(
             admission: VerifiedReadAdmission,
             endpoint: InventoryReadEndpoint,
@@ -1001,8 +1021,10 @@ mod chat_protocol {
         }
 
         #[derive(Debug, Clone)]
-        // Retained for test-support / integration test harnesses.
-        #[allow(dead_code)]
+        #[expect(
+            dead_code,
+            reason = "shared g7_entitlement_tests fixture helper used by a subset of test or proof suites"
+        )]
         pub(crate) struct StateAuthorityView {
             pub conversation_id: Uuid,
             pub graph_digest: [u8; 32],
@@ -1013,13 +1035,15 @@ mod chat_protocol {
         }
 
         #[derive(Debug, Clone)]
-        // Retained for test-support / integration test harnesses.
-        #[allow(dead_code)]
         pub(crate) enum IntervalTerminalView {
             Open {
                 observed_head_seq: u64,
                 row_sha256: [u8; 32],
             },
+            #[expect(
+                dead_code,
+                reason = "shared g7_entitlement_tests fixture helper used by a subset of test or proof suites"
+            )]
             Closed {
                 terminal_seq: u64,
                 closing_transition_id: Uuid,
@@ -1030,8 +1054,10 @@ mod chat_protocol {
         }
 
         #[derive(Debug, Clone)]
-        // Retained for test-support / integration test harnesses.
-        #[allow(dead_code)]
+        #[expect(
+            dead_code,
+            reason = "shared g7_entitlement_tests fixture helper used by a subset of test or proof suites"
+        )]
         pub(crate) struct IntervalWitnessView {
             pub membership_interval_id: Uuid,
             pub conversation_id: Uuid,
@@ -1044,8 +1070,10 @@ mod chat_protocol {
         }
 
         #[derive(Debug, Clone)]
-        // Retained for test-support / integration test harnesses.
-        #[allow(dead_code)]
+        #[expect(
+            dead_code,
+            reason = "shared g7_entitlement_tests fixture helper used by a subset of test or proof suites"
+        )]
         pub(crate) struct ControlRecipientFenceView {
             pub maximum_event_position: u64,
             pub maximum_entry_seq: u64,
@@ -1053,8 +1081,10 @@ mod chat_protocol {
         }
 
         #[derive(Debug, Clone)]
-        // Retained for test-support / integration test harnesses.
-        #[allow(dead_code)]
+        #[expect(
+            dead_code,
+            reason = "shared g7_entitlement_tests fixture helper used by a subset of test or proof suites"
+        )]
         pub(crate) struct EntryAuthorityView {
             pub ordered_intervals: Vec<IntervalWitnessView>,
             pub ordered_intervals_sha256: [u8; 32],
@@ -1062,8 +1092,10 @@ mod chat_protocol {
         }
 
         #[derive(Debug, Clone)]
-        // Retained for test-support / integration test harnesses.
-        #[allow(dead_code)]
+        #[expect(
+            dead_code,
+            reason = "shared g7_entitlement_tests fixture helper used by a subset of test or proof suites"
+        )]
         pub(crate) struct InventoryFenceWitnessView {
             pub protocol_instance_id: Uuid,
             pub cursor_key_id: String,
@@ -4491,10 +4523,13 @@ fn b_auth_read_authority_privacy_and_call_graph_guards() {
 /// `DeviceView`, and `AddressableDevice`. ec6aaa1f4 (2026-12-23) made the four
 /// package counts in `lock_active_revocation_device_view` skip packages past
 /// their lifetime at `locked_at`; row locks, joins and columns are unchanged.
+/// The stale `#[allow(dead_code)]` attribute on `DeviceDirectoryView::wire_status`
+/// was then removed for the `chat_protocol` dead-code policy with no runtime,
+/// lock, join, or column change.
 /// Both complete files remain byte-pinned, so any further change still
 /// requires review.
 const B_AUTH_DEVICE_DIRECTORY_SHA256: &str =
-    "ee88a8e6c9bfcec44c0077dae352c7f5b7531d03a934a3c0b1fcda1d12d08b6c";
+    "32db45a4796771addcd3ed8b0719008b64c81af62fa9210aa3c4415ff3451bb2";
 const B_AUTH_DEVICE_VIEWS_SHA256: &str =
     "aa8fea23e50a248f99043e9f4585cf85bf5cd354607aaeca2a6597b6bb40cfea";
 

@@ -416,8 +416,6 @@ impl HydrationAuthority {
         self.locked.as_ref()
     }
 
-    // Retained for test-support, feature-gated proof hooks, or integration test harnesses.
-    #[allow(dead_code)]
     pub(crate) fn from_locked_existing_head(
         head: &LockedConversationHeadGuard,
     ) -> Result<Self, StateMachineError> {

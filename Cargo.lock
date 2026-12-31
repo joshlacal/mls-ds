@@ -462,6 +462,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tls_codec",
  "tokio",
+ "tokio-stream",
  "tokio-tungstenite 0.21.0",
  "tokio-util",
  "tower",
@@ -4957,6 +4958,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

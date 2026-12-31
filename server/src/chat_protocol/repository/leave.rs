@@ -63,14 +63,20 @@ pub(crate) enum LeaveFacadeError {
     ExecutionContext(ExecutionContextHydrationError),
     Executor(crate::chat_protocol::state_machine::executor::ExecutorError),
     Transition(TransitionRepositoryError),
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "leave schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Database(sqlx::Error),
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "leave schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Authorization(crate::chat_protocol::repository::auth::AuthRepositoryError),
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "leave schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Delivery(super::delivery::DeliveryRepositoryError),
 }
 

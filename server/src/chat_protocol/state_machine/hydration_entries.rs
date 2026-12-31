@@ -104,8 +104,13 @@ impl ScheduleTerminalProof {
         &self.recipient
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "hydration_entries helper exercised by unit or test-support suites"
+        )
+    )]
     pub(crate) fn seq(&self) -> u64 {
         self.evidence.seq
     }
@@ -241,8 +246,13 @@ impl RecoveryRequest {
         &self.key_package_ref
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "hydration_entries helper exercised by unit or test-support suites"
+        )
+    )]
     pub(crate) fn received_at(&self) -> &ServerTimestamp {
         &self.received_at
     }
@@ -274,8 +284,13 @@ impl RecoveryReservation {
         self.status
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "hydration_entries helper exercised by unit or test-support suites"
+        )
+    )]
     pub(crate) fn expires_at(&self) -> &ServerTimestamp {
         &self.expires_at
     }

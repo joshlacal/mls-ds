@@ -1588,6 +1588,7 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
                 "10-apply-reset-sequencer-migration.sql",
                 "11-apply-import-invitation-quota-migration.sql",
                 "11b-apply-account-deletion-records-migration.sql",
+                "12-apply-space-write-grant-locks-migration.sql",
             ],
         )
         for sql_file in sql_files:
@@ -1697,7 +1698,8 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             + list(self.PAIR_PIN_MIGRATIONS.values())
             + list(self.RESET_MIGRATION_MIGRATIONS.values())
             + list(self.IMPORT_QUOTA_MIGRATIONS.values())
-            + list(self.DELETION_RECORDS_MIGRATIONS.values()),
+            + list(self.DELETION_RECORDS_MIGRATIONS.values())
+            + list(self.SPACE_WRITE_GRANT_LOCKS_MIGRATIONS.values()),
         )
         # 04 pins 159 migrations, so the runner must finish before this step.
         self.assertNotIn("05-apply-invite-link-migrations", self.runner_py.read_text())
@@ -1893,10 +1895,32 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
             self.assertIn(f"'{description}'", step)
         self.assertIn("tgenabled = 'D'", step)
-        newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
-        self.assertEqual(newest, list(self.DELETION_RECORDS_MIGRATIONS.values())[-1])
         self.assertNotIn("11b-apply-account-deletion-records", self.runner_py.read_text())
         self.assertNotIn("11b-apply-account-deletion-records", self.runner_sh.read_text())
+
+    SPACE_WRITE_GRANT_LOCKS_MIGRATIONS = {
+        "20261229000001": "20261229000001_space_write_grant_locks.sql",
+    }
+
+    def test_space_write_grant_locks_migration_step_pins_real_checksums_and_stays_out_of_the_runner(
+        self,
+    ):
+        name = "12-apply-space-write-grant-locks-migration.sql"
+        step = (self.cutover_dir / name).read_text()
+        self.assertIn("170 AND v_max_version = 20261225000001", step)
+        self.assertIn("171 AND v_max_version = 20261229000001", step)
+        for version, migration in self.SPACE_WRITE_GRANT_LOCKS_MIGRATIONS.items():
+            checksum = hashlib.sha384((SERVER / "migrations" / migration).read_bytes()).hexdigest()
+            self.assertIn(checksum, step, migration)
+            self.assertIn(version, step, migration)
+            self.assertIn("\\ir ../../server/migrations/" + migration, step)
+            description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
+            self.assertIn(f"'{description}'", step)
+        self.assertIn("tgenabled = 'D'", step)
+        newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
+        self.assertEqual(newest, list(self.SPACE_WRITE_GRANT_LOCKS_MIGRATIONS.values())[-1])
+        self.assertNotIn("12-apply-space-write-grant-locks", self.runner_py.read_text())
+        self.assertNotIn("12-apply-space-write-grant-locks", self.runner_sh.read_text())
 
     def _run_cutover_with_stubs(
         self,
@@ -3666,6 +3690,432 @@ class RepoHygieneTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
             result = self._run_hygiene(repo)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class LintPolicyTests(unittest.TestCase):
+    script = SCRIPTS / "check_lint_policy.sh"
+
+    def _run_lint_policy(self, repo):
+        return subprocess.run(
+            ["bash", str(self.script), str(repo)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def _init_fixture_repo(self, root):
+        (root / "server" / "src" / "chat_protocol").mkdir(parents=True)
+        (root / ".github" / "workflows").mkdir(parents=True)
+        (root / "server" / "Cargo.toml").write_text('[package]\nname = "fixture"\nversion = "0.1.0"\n')
+        (root / "server" / "src" / "lib.rs").write_text("#![forbid(unsafe_code)]\n")
+        (root / "server" / "src" / "main.rs").write_text("#![forbid(unsafe_code)]\nfn main() {}\n")
+        (root / ".github" / "workflows" / "mls-deploy.yml").write_text(
+            "run: cargo clippy --all-targets --features namespace-bluecatbird,server-bin -- -D warnings\n"
+        )
+
+    def test_passes_on_current_repository(self):
+        result = self._run_lint_policy(REPO)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_rejects_multiline_item_allow_dead_code(self):
+        with tempfile.TemporaryDirectory(prefix="mls-lint-multiline-item-") as tmp:
+            repo = Path(tmp)
+            self._init_fixture_repo(repo)
+            (repo / "server" / "src" / "chat_protocol" / "fixture.rs").write_text(
+                "#[allow(\n"
+                "    dead_code,\n"
+                "    unused_imports,\n"
+                ")]\n"
+                "fn f() {}\n"
+            )
+            result = self._run_lint_policy(repo)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Blocked item-level allow(dead_code)", result.stdout + result.stderr)
+            self.assertIn("fixture.rs:1", result.stdout + result.stderr)
+
+    def test_rejects_multiline_cfg_attr_allow_dead_code(self):
+        cases = (
+            (
+                "multiline-cfg-attr",
+                "#[cfg_attr(\n"
+                "    not(any(test, feature = \"test-support\")),\n"
+                "    allow(\n"
+                "        dead_code,\n"
+                "        unused_imports,\n"
+                "    ),\n"
+                ")]\n"
+                "fn f() {}\n",
+            ),
+            (
+                "nested-multiline-cfg-attr",
+                "#[cfg_attr(\n"
+                "    feature = \"server-bin\",\n"
+                "    cfg_attr(\n"
+                "        not(test),\n"
+                "        allow(\n"
+                "            unused_imports,\n"
+                "            dead_code,\n"
+                "        ),\n"
+                "    ),\n"
+                ")]\n"
+                "fn f() {}\n",
+            ),
+        )
+        for label, body in cases:
+            with self.subTest(label=label):
+                with tempfile.TemporaryDirectory(prefix="mls-lint-cfg-attr-") as tmp:
+                    repo = Path(tmp)
+                    self._init_fixture_repo(repo)
+                    (repo / "server" / "src" / "chat_protocol" / "fixture.rs").write_text(body)
+                    result = self._run_lint_policy(repo)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("Blocked item-level allow(dead_code)", result.stdout + result.stderr)
+
+    def test_rejects_multiline_module_allow_outside_test_modules(self):
+        cases = (
+            (
+                "multiline-inner-allow",
+                "#![allow(\n"
+                "    dead_code,\n"
+                "    unused_imports,\n"
+                ")]\n",
+            ),
+            (
+                "multiline-inner-cfg-attr-allow",
+                "#![cfg_attr(\n"
+                "    not(test),\n"
+                "    allow(\n"
+                "        dead_code,\n"
+                "    ),\n"
+                ")]\n",
+            ),
+        )
+        for label, body in cases:
+            with self.subTest(label=label):
+                with tempfile.TemporaryDirectory(prefix="mls-lint-mod-allow-") as tmp:
+                    repo = Path(tmp)
+                    self._init_fixture_repo(repo)
+                    (repo / "server" / "src" / "chat_protocol" / "fixture.rs").write_text(body)
+                    result = self._run_lint_policy(repo)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn(
+                        "Blocked module-level #![allow(dead_code)] outside *_tests.rs",
+                        result.stdout + result.stderr,
+                    )
+
+    def test_preserves_test_module_exception_for_inner_allows(self):
+        with tempfile.TemporaryDirectory(prefix="mls-lint-tests-exc-") as tmp:
+            repo = Path(tmp)
+            self._init_fixture_repo(repo)
+            (repo / "server" / "src" / "chat_protocol" / "fixture_tests.rs").write_text(
+                "#![allow(\n"
+                "    dead_code,\n"
+                "    unused_imports,\n"
+                ")]\n"
+                "#![cfg_attr(\n"
+                "    test,\n"
+                "    allow(\n"
+                "        dead_code,\n"
+                "    ),\n"
+                ")]\n"
+                "fn helper() {}\n"
+            )
+            result = self._run_lint_policy(repo)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            # Item-level multiline allow(dead_code) remains blocked even in *_tests.rs.
+            (repo / "server" / "src" / "chat_protocol" / "fixture_tests.rs").write_text(
+                "#[allow(\n"
+                "    dead_code,\n"
+                ")]\n"
+                "fn helper() {}\n"
+            )
+            result = self._run_lint_policy(repo)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Blocked item-level allow(dead_code)", result.stdout + result.stderr)
+
+    def test_rejects_multiline_crate_level_allow_in_crate_roots(self):
+        for rel_path in ("server/src/lib.rs", "server/src/main.rs"):
+            for label, attr in (
+                ("multiline-allow", "#![allow(\n    dead_code,\n)]\n"),
+                ("multiline-cfg-attr", "#![cfg_attr(\n    not(test),\n    allow(\n        unused_imports,\n    ),\n)]\n"),
+            ):
+                with self.subTest(file=rel_path, label=label):
+                    with tempfile.TemporaryDirectory(prefix="mls-lint-crate-allow-") as tmp:
+                        repo = Path(tmp)
+                        self._init_fixture_repo(repo)
+                        (repo / rel_path).write_text("#![forbid(unsafe_code)]\n" + attr)
+                        result = self._run_lint_policy(repo)
+                        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertIn("Blocked crate-level #![allow(...)]", result.stdout + result.stderr)
+
+    def test_enforces_expect_ceiling_and_multiline_reason(self):
+        with tempfile.TemporaryDirectory(prefix="mls-lint-expect-") as tmp:
+            repo = Path(tmp)
+            self._init_fixture_repo(repo)
+            fixture = repo / "server" / "src" / "chat_protocol" / "fixture.rs"
+            entry = (
+                "#[cfg_attr(\n"
+                "    not(test),\n"
+                "    expect(\n"
+                "        dead_code,\n"
+                "        reason = \"staged helper (with parens)\",\n"
+                "    ),\n"
+                ")]\n"
+                "fn f_{i}() {{}}\n"
+            )
+            fixture.write_text("".join(entry.format(i=i) for i in range(386)))
+            result = self._run_lint_policy(repo)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            fixture.write_text("".join(entry.format(i=i) for i in range(387)))
+            result = self._run_lint_policy(repo)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("ceiling exceeded", result.stdout + result.stderr)
+
+            fixture.write_text(
+                "#[expect(\n"
+                "    dead_code,\n"
+                "    unused_imports,\n"
+                ")]\n"
+                "fn missing_reason() {}\n"
+            )
+            result = self._run_lint_policy(repo)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("must include a non-empty reason", result.stdout + result.stderr)
+
+    def test_ignores_allow_dead_code_in_comments_and_strings(self):
+        with tempfile.TemporaryDirectory(prefix="mls-lint-comments-") as tmp:
+            repo = Path(tmp)
+            self._init_fixture_repo(repo)
+            (repo / "server" / "src" / "chat_protocol" / "fixture.rs").write_text(
+                "// #[allow(dead_code)]\n"
+                "/* outer /* inner */ #[allow(\n"
+                "    dead_code,\n"
+                ")] */\n"
+                "const S: &str = \"#[allow(dead_code)]\";\n"
+                "const R: &str = r#\"#[allow(\n"
+                "    dead_code,\n"
+                ")]\"#;\n"
+                "#[expect(\n"
+                "    dead_code,\n"
+                "    reason = \"replaces #[allow(dead_code)]\",\n"
+                ")]\n"
+                "fn f<'a>(_x: &'a str) {}\n"
+            )
+            result = self._run_lint_policy(repo)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class BuildAndHealthCheckParityTests(unittest.TestCase):
+    DOCKERFILE = SERVER / "Dockerfile"
+    TOOLCHAIN = REPO / "rust-toolchain.toml"
+    HEALTH_CHECK = SCRIPTS / "health-check.sh"
+    SMOKE_TEST = SCRIPTS / "smoke-test.sh"
+
+    def test_dockerfile_rust_toolchain_matches_rust_toolchain_toml(self):
+        toolchain_match = re.search(
+            r'^channel\s*=\s*"([^"]+)"',
+            self.TOOLCHAIN.read_text(),
+            re.M,
+        )
+        self.assertIsNotNone(toolchain_match, "rust-toolchain.toml must pin a channel")
+        toolchain_version = toolchain_match.group(1)
+
+        dockerfile_match = re.search(
+            r"^FROM\s+rust:([0-9]+\.[0-9]+\.[0-9]+)-bookworm@sha256:([0-9a-f]{64})\s+AS\s+chef\s*$",
+            self.DOCKERFILE.read_text(),
+            re.M,
+        )
+        self.assertIsNotNone(
+            dockerfile_match,
+            "server/Dockerfile must pin rust:<version>-bookworm@sha256:<64-hex> AS chef",
+        )
+        self.assertEqual(
+            dockerfile_match.group(1),
+            toolchain_version,
+            "server/Dockerfile Rust version must match rust-toolchain.toml",
+        )
+
+    def test_health_check_and_smoke_test_share_server_port_default(self):
+        dockerfile_port = re.search(r"^ENV\s+SERVER_PORT=([0-9]+)\s*$", self.DOCKERFILE.read_text(), re.M)
+        self.assertIsNotNone(dockerfile_port, "server/Dockerfile must set ENV SERVER_PORT")
+        expected_port = dockerfile_port.group(1)
+        self.assertEqual(expected_port, "3001")
+
+        for script in (self.HEALTH_CHECK, self.SMOKE_TEST):
+            text = script.read_text()
+            self.assertNotIn("localhost:3000", text, f"{script.name} must not hardcode port 3000")
+            self.assertIn(
+                f'SERVER_PORT="${{SERVER_PORT:-{expected_port}}}"',
+                text,
+                f"{script.name} must default SERVER_PORT to {expected_port}",
+            )
+
+        makefile = (SERVER / "Makefile").read_text()
+        self.assertRegex(makefile, r'(?m)^health-check:\n\t\./scripts/health-check\.sh "\$\(URL\)"$')
+        self.assertNotIn("localhost:3000", makefile)
+
+        stub_curl = """#!/bin/sh
+printf 'curl %s\\n' "$*" >> "$STUB_LOG"
+with_status=0
+case "$*" in
+  *" -w "*) with_status=1 ;;
+esac
+case "$*" in
+  *"/invalid-endpoint"*)
+    [ "$with_status" -eq 1 ] && printf '\\n404'
+    ;;
+  *" -I "*)
+    printf 'HTTP/1.1 200 OK\\r\\naccess-control-allow-origin: *\\r\\nx-frame-options: DENY\\r\\n'
+    ;;
+  *"/health/ready"*)
+    printf '{"checks":{"database":true}}'
+    [ "$with_status" -eq 1 ] && printf '\\n200'
+    ;;
+  *"/health/live"*)
+    printf 'ok'
+    [ "$with_status" -eq 1 ] && printf '\\n200'
+    ;;
+  *"/health"*)
+    printf '{"status":"healthy","checks":{"database":"healthy"}}'
+    [ "$with_status" -eq 1 ] && printf '\\n200'
+    ;;
+  *)
+    printf 'ok'
+    [ "$with_status" -eq 1 ] && printf '\\n200'
+    ;;
+esac
+exit 0
+"""
+        for script in (self.HEALTH_CHECK, self.SMOKE_TEST):
+            for label, extra_env, args, expected_prefix in (
+                ("default", {}, [], f"http://localhost:{expected_port}"),
+                ("empty-arg", {}, [""], f"http://localhost:{expected_port}"),
+                ("env-override", {"SERVER_PORT": "4123"}, [], "http://localhost:4123"),
+                ("arg-override", {"SERVER_PORT": "4123"}, ["http://127.0.0.1:4567"], "http://127.0.0.1:4567"),
+            ):
+                with self.subTest(script=script.name, mode=label):
+                    with tempfile.TemporaryDirectory(prefix="mls-port-test-") as tmp:
+                        stubs = Path(tmp)
+                        curl_bin = stubs / "curl"
+                        curl_bin.write_text(stub_curl)
+                        curl_bin.chmod(0o755)
+                        log = stubs / "calls.log"
+                        log.touch()
+                        env = {
+                            "PATH": f"{stubs}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                            "STUB_LOG": str(log),
+                            "HEALTH_CHECK_MAX_RETRIES": "1",
+                            "HEALTH_CHECK_RETRY_DELAY": "0",
+                            **extra_env,
+                        }
+                        result = subprocess.run(
+                            ["bash", str(script), *args],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=30,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        calls = log.read_text()
+                        self.assertIn(f"{expected_prefix}/health/live", calls)
+                        self.assertIn(f"{expected_prefix}/health/ready", calls)
+                        self.assertIn(f"{expected_prefix}/health", calls)
+
+    def test_health_check_retries_transient_health_endpoint_failures_under_set_e(self):
+        stub_curl = """#!/bin/sh
+printf 'curl %s\\n' "$*" >> "$STUB_LOG"
+case "$*" in
+  *"/health/live"*)
+    printf 'ok'
+    exit 0
+    ;;
+  *"/health/ready"*)
+    printf '{"checks":{"database":true}}'
+    exit 0
+    ;;
+  *"/health"*)
+    count=0
+    if [ -f "$HEALTH_COUNT_FILE" ]; then
+      count=$(cat "$HEALTH_COUNT_FILE")
+    fi
+    count=$((count + 1))
+    printf '%s' "$count" > "$HEALTH_COUNT_FILE"
+    if [ "$count" -le "$FAIL_HEALTH_ATTEMPTS" ]; then
+      exit 22
+    fi
+    printf '{"status":"healthy"}'
+    exit 0
+    ;;
+esac
+exit 0
+"""
+        for label, fail_attempts, expected_rc in (
+            ("transient-recovery", "1", 0),
+            ("exhausted-retries", "2", 3),
+        ):
+            with self.subTest(mode=label):
+                with tempfile.TemporaryDirectory(prefix="mls-health-retry-") as tmp:
+                    stubs = Path(tmp)
+                    curl_bin = stubs / "curl"
+                    curl_bin.write_text(stub_curl)
+                    curl_bin.chmod(0o755)
+                    log = stubs / "calls.log"
+                    log.touch()
+                    count_file = stubs / "health.count"
+                    env = {
+                        "PATH": f"{stubs}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                        "STUB_LOG": str(log),
+                        "HEALTH_COUNT_FILE": str(count_file),
+                        "FAIL_HEALTH_ATTEMPTS": fail_attempts,
+                        "HEALTH_CHECK_MAX_RETRIES": "2",
+                        "HEALTH_CHECK_RETRY_DELAY": "0",
+                    }
+                    result = subprocess.run(
+                        ["bash", str(self.HEALTH_CHECK)],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(result.returncode, expected_rc, result.stdout + result.stderr)
+                    self.assertEqual(count_file.read_text().strip(), "2")
+
+    def test_health_check_rejects_malformed_retry_count(self):
+        stub_curl = """#!/bin/sh
+printf 'curl %s\\n' "$*" >> "$STUB_LOG"
+exit 0
+"""
+        for bad_count in ("0", "-1", "abc", "2 3", "01"):
+            with self.subTest(max_retries=bad_count):
+                with tempfile.TemporaryDirectory(prefix="mls-health-bad-count-") as tmp:
+                    stubs = Path(tmp)
+                    curl_bin = stubs / "curl"
+                    curl_bin.write_text(stub_curl)
+                    curl_bin.chmod(0o755)
+                    log = stubs / "calls.log"
+                    log.touch()
+                    env = {
+                        "PATH": f"{stubs}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                        "STUB_LOG": str(log),
+                        "HEALTH_CHECK_MAX_RETRIES": bad_count,
+                        "HEALTH_CHECK_RETRY_DELAY": "0",
+                    }
+                    result = subprocess.run(
+                        ["bash", str(self.HEALTH_CHECK)],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn("HEALTH_CHECK_MAX_RETRIES", result.stderr)
+                    self.assertEqual(
+                        log.read_text(),
+                        "",
+                        "curl must not be called when HEALTH_CHECK_MAX_RETRIES is invalid",
+                    )
 
 
 if __name__ == "__main__":
