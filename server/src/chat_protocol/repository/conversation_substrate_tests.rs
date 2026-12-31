@@ -21223,7 +21223,7 @@ mod historical_control_loader {
                           FROM chat.welcome_dispositions disposition
                           JOIN chat.welcome_bundles bundle USING(welcome_id)
                          WHERE bundle.conversation_id=$1
-                    ) inventory ORDER BY family"#,
+                    ) inventory ORDER BY family COLLATE "C""#,
                 )
                 .bind(conversation_id)
                 .bind(protocol_instance_id)
