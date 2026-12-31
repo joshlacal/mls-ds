@@ -1,6 +1,13 @@
 #![allow(unused_imports)]
 use super::*;
 
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "lifecycle helper exercised by unit or test-support suites"
+    )
+)]
 impl HistoricalRehydrationAuthority {
     /// Re-apply, to evidence verified earlier under another locked head of the
     /// SAME conversation, the two head-dependent checks the durable-bytes
@@ -28,7 +35,6 @@ impl HistoricalRehydrationAuthority {
     /// locked head (`prior_coordinate` = `Some`, `next_entry_seq >= 2`). The
     /// head's `next_entry_seq` becomes the strict upper bound for historical
     /// control-entry seqs.
-    #[allow(dead_code)]
     pub(crate) fn from_locked_head(
         head: &LockedConversationHeadGuard,
     ) -> Result<Self, StateMachineError> {
@@ -65,7 +71,6 @@ impl HistoricalRehydrationAuthority {
     /// entry itself. Signed requests carry no entry seq, so the `seq < head`
     /// constraint does not apply here. Drift fence: the cfg(test)
     /// `historical_signed_request_matches_append_time_per_kind` equivalence test.
-    #[allow(dead_code)]
     pub(crate) fn hydrate_historical_signed_request(
         &self,
         row: PersistedSignedRequestRow,
@@ -104,7 +109,6 @@ impl HistoricalRehydrationAuthority {
     /// canonical timestamp, UUID, and nonzero-digest checks. Re-decoding the same
     /// bytes would only compare this derived digest with itself.
     /// Drift fence: `historical_signed_request_from_durable_bytes_matches_row_path`.
-    #[allow(dead_code)]
     pub(crate) fn hydrate_historical_signed_request_from_durable_bytes(
         &self,
         conversation_id: [u8; 16],
@@ -172,7 +176,6 @@ impl HistoricalRehydrationAuthority {
     /// head's `next_entry_seq` (a historical row cannot be at or after the head).
     /// Drift fence: the cfg(test)
     /// `historical_control_matches_append_time_per_kind` equivalence test.
-    #[allow(dead_code)]
     pub(crate) fn hydrate_historical_control(
         &self,
         row: PersistedControlRow,
@@ -241,7 +244,6 @@ impl HistoricalRehydrationAuthority {
     /// bound, and retain `PersistedControlRow::new`'s size/nonzero checks.
     /// Independently supplied frozen fields still use `hydrate_historical_control`.
     /// Drift fence: `historical_control_from_durable_bytes_matches_row_path_per_kind`.
-    #[allow(dead_code)]
     pub(crate) fn hydrate_historical_control_from_durable_bytes(
         &self,
         public_row_json: Vec<u8>,
@@ -302,7 +304,6 @@ impl HistoricalRehydrationAuthority {
     /// own signed publication receipt and supplies the row's immutable request
     /// digest and outer fingerprint. Same conversation and strict `seq < head`
     /// bounds as every other historical control entry.
-    #[allow(dead_code)]
     pub(crate) fn hydrate_pruned_direct_request_opening(
         &self,
         redacted_row_json: Vec<u8>,
@@ -351,7 +352,6 @@ impl HistoricalRehydrationAuthority {
 /// `VerifiedMutationProjection`); drift is fenced by the per-kind cfg(test)
 /// equivalence test, not by exhaustiveness. Read-time only; NEVER used at append
 /// time (that path keeps its head binding).
-#[allow(dead_code)]
 pub(in crate::chat_protocol::state_machine) fn historical_signed_request_evidence(
     envelope: DurableSignedRequestEnvelope,
     mutation: VerifiedSignedMutation,
@@ -449,7 +449,6 @@ pub(in crate::chat_protocol::state_machine) fn historical_signed_request_evidenc
 /// transition kinds); drift is fenced by the per-kind cfg(test)
 /// `historical_control_matches_append_time_per_kind` equivalence test, not by
 /// exhaustiveness. Read-time only; NEVER used at append time.
-#[allow(dead_code)]
 pub(in crate::chat_protocol::state_machine) fn historical_transition_evidence(
     entry: &VerifiedControlEntry,
     expected_conversation_id: &[u8; 16],
@@ -693,7 +692,6 @@ pub(in crate::chat_protocol::state_machine) fn historical_transition_evidence(
 /// per-kind cfg(test) `historical_control_matches_append_time_per_kind`
 /// equivalence test, not by exhaustiveness. Read-time only; NEVER used at append
 /// time.
-#[allow(dead_code)]
 pub(in crate::chat_protocol::state_machine) fn historical_control_request_evidence(
     entry: VerifiedControlEntry,
     expected_conversation_id: &[u8; 16],
@@ -745,16 +743,20 @@ pub(in crate::chat_protocol::state_machine) fn historical_control_request_eviden
     )
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "lifecycle staged protocol or integration-harness API"
+)]
 pub(crate) struct PersistedDeviceRevocationRow {
     pub(in crate::chat_protocol::state_machine) accepted_at: CanonicalTimestamp,
     pub(in crate::chat_protocol::state_machine) durable_row_digest: [u8; 32],
 }
 
 impl PersistedDeviceRevocationRow {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "lifecycle staged protocol or integration-harness API"
+    )]
     pub(crate) fn new(
         accepted_at: &str,
         durable_row_digest: [u8; 32],
@@ -798,8 +800,10 @@ pub(crate) enum WelcomeTerminalPlan {
     Planned(PlannedTransition),
     DueExpiry(PlannedTransition),
     Terminal {
-        // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-        #[allow(dead_code)]
+        #[expect(
+            dead_code,
+            reason = "lifecycle schema or domain field preserved for deserialization and protocol invariants"
+        )]
         classification: LockedWelcomeTerminal,
         exact_replay: bool,
     },

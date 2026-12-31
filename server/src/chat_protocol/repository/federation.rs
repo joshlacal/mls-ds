@@ -467,8 +467,10 @@ pub async fn deliver_welcome_mailbox(
     // welcome_deliveries, welcome_bundles, key_packages, key_package_reservations,
     // devices, participants, conversations, transitions, entries, generation_states.
     #[derive(sqlx::FromRow)]
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "federation staged protocol or integration-harness API"
+    )]
     struct LockedWelcomeProvenanceRow {
         d_status: String,
         d_terminal_at: Option<DateTime<Utc>>,
@@ -953,39 +955,29 @@ pub(crate) struct FederatedOperationClaimBinding {
     claimed_at: DateTime<Utc>,
 }
 
+#[expect(
+    dead_code,
+    reason = "federation staged protocol or integration-harness API"
+)]
 impl FederatedOperationClaimBinding {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn operation_id(&self) -> Uuid {
         self.operation_id
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn principal_did(&self) -> &str {
         &self.principal_did
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn endpoint_nsid(&self) -> &str {
         &self.endpoint_nsid
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn request_digest(&self) -> &[u8; 32] {
         &self.request_digest
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn accepted_request_sha256(&self) -> &[u8; 32] {
         &self.accepted_request_sha256
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn signature(&self) -> &[u8; 64] {
         &self.signature
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn claimed_at(&self) -> DateTime<Utc> {
         self.claimed_at
     }

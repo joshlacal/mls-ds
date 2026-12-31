@@ -43,8 +43,10 @@ pub(crate) enum MessageDeliveryError {
     BlockedRelationship,
     RateLimited,
     BlobNotFound,
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "message_delivery protocol error or state variant preserved for exhaustive mapping"
+    )]
     BlobBindingConflict,
     IdempotencyConflict,
     /// The device already sequenced a send at or after this one's signed
@@ -77,8 +79,10 @@ struct Head {
     direct_did_low: Option<String>,
     direct_did_high: Option<String>,
     is_remote: bool,
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "message_delivery schema or domain field preserved for deserialization and protocol invariants"
+    )]
     sequencer_ds: Option<String>,
     sequencer_term: i64,
 }
@@ -630,8 +634,10 @@ fn verified_mutation(
         .map_err(|_| MessageDeliveryError::InvalidApplicationMessage)
 }
 
-// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "message_delivery staged protocol or integration-harness API"
+)]
 pub(crate) async fn send<T: PublicTransport>(
     tx: &mut Transaction<'_, Postgres>,
     authority: &crate::chat_protocol::dpop::VerifiedChatDeviceRequest,

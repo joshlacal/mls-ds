@@ -2905,4 +2905,48 @@ mod tests {
         )
         .await;
     }
+
+    #[tokio::test]
+    async fn space_host_reuses_pooled_clients_for_did_metadata_and_jwks() {
+        let host = "space-host-pool-reuse-test.example";
+        let addr_a: std::net::SocketAddr = "93.184.216.71:443".parse().unwrap();
+        let addr_b: std::net::SocketAddr = "93.184.216.72:443".parse().unwrap();
+        let make_target = |host_str: &str, path: &str, addrs: Vec<std::net::SocketAddr>| {
+            let effective_url = format!("https://{host_str}{path}");
+            crate::push_gateway::ssrf::ValidatedGatewayTarget {
+                url: url::Url::parse(&effective_url).unwrap(),
+                host: host_str.to_string(),
+                pinned_addrs: addrs,
+                effective_url,
+                is_test_override: false,
+            }
+        };
+
+        let pool = shared_pinned_http_client_pool();
+        let before = pool.build_count_for_host(host);
+
+        let _ = build_pinned_did_document_client(&make_target(
+            host,
+            crate::identity::DID_WEB_WELL_KNOWN_PATH,
+            vec![addr_b, addr_a],
+        ))
+        .await
+        .expect("did client");
+        let _ = build_pinned_client_metadata_client(&make_target(
+            &host.to_uppercase(),
+            "/client-metadata.json",
+            vec![addr_a, addr_b, addr_a],
+        ))
+        .await
+        .expect("metadata client");
+        let _ = build_pinned_jwks_client(&make_target(host, "/jwks.json", vec![addr_a, addr_b]))
+            .await
+            .expect("jwks client");
+
+        assert_eq!(
+            pool.build_count_for_host(host) - before,
+            1,
+            "DID, client metadata, and JWKS calls to the same canonical (host, addrs) must share one pooled client"
+        );
+    }
 }

@@ -40,8 +40,10 @@ use crate::chat_protocol::state_machine::{
 };
 use crate::chat_protocol::validation::{CanonicalTimestamp, TrustedRequestInstant};
 
-// Retained for test-support / integration test harnesses.
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "shared tests fixture helper used by a subset of test or proof suites"
+)]
 fn observe_relationship_persistence() -> TrustedRelationshipPersistenceInstant {
     TrustedRelationshipPersistenceInstant::for_test(chrono::Utc::now())
 }
