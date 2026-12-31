@@ -190,6 +190,190 @@ fn receipt_key_history(
     Ok(receipt_methods)
 }
 
+/// Algorithm-agile `#mls-receipt-N` verifying key supported by `mls-ds` history/remote verifiers
+/// (while `I13ReceiptSigner` continues minting ES256 on `#mls-receipt-1` by default).
+#[derive(Clone, Debug)]
+pub enum AgileReceiptKey {
+    P256(VerifyingKey),
+    P384(p384::ecdsa::VerifyingKey),
+    MlDsa65(Box<ml_dsa::VerifyingKey<ml_dsa::MlDsa65>>),
+}
+
+impl AgileReceiptKey {
+    pub fn algorithm(&self) -> &'static str {
+        match self {
+            Self::P256(_) => "ES256",
+            Self::P384(_) => "ES384",
+            Self::MlDsa65(_) => "ML-DSA-65",
+        }
+    }
+
+    pub fn from_multikey_bytes(decoded: &[u8]) -> Result<Self, ReceiptDidDocumentError> {
+        if decoded.starts_with(&[0x80, 0x24]) && decoded.len() == 2 + 33 {
+            let key = VerifyingKey::from_sec1_bytes(&decoded[2..])
+                .map_err(|_| ReceiptDidDocumentError::UnsupportedReceiptKey)?;
+            return Ok(Self::P256(key));
+        }
+        if decoded.starts_with(&[0x81, 0x24]) && decoded.len() == 2 + 49 {
+            let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(&decoded[2..])
+                .map_err(|_| ReceiptDidDocumentError::UnsupportedReceiptKey)?;
+            return Ok(Self::P384(key));
+        }
+        if decoded.starts_with(&[0x91, 0x24]) && decoded.len() == 2 + 1952 {
+            let enc: ml_dsa::EncodedVerifyingKey<ml_dsa::MlDsa65> = decoded[2..]
+                .try_into()
+                .map_err(|_| ReceiptDidDocumentError::UnsupportedReceiptKey)?;
+            return Ok(Self::MlDsa65(Box::new(ml_dsa::VerifyingKey::decode(&enc))));
+        }
+        Err(ReceiptDidDocumentError::UnsupportedReceiptKey)
+    }
+
+    pub fn verify_transcript(&self, transcript: &[u8], signature: &[u8]) -> Result<(), String> {
+        match self {
+            Self::P256(vk) => {
+                use p256::ecdsa::signature::Verifier as _;
+                let sig = p256::ecdsa::Signature::from_slice(signature)
+                    .map_err(|_| "invalid ES256 receipt signature".to_owned())?;
+                if sig.normalize_s().is_some() {
+                    return Err("ES256 receipt signature must be low-S".to_owned());
+                }
+                vk.verify(transcript, &sig)
+                    .map_err(|_| "ES256 receipt signature mismatch".to_owned())
+            }
+            Self::P384(vk) => {
+                use p384::ecdsa::signature::Verifier as _;
+                if signature.len() != 96 {
+                    return Err("ES384 receipt signature must be 96 bytes".to_owned());
+                }
+                let sig = p384::ecdsa::Signature::from_slice(signature)
+                    .map_err(|_| "invalid ES384 receipt signature".to_owned())?;
+                if sig.normalize_s() != sig {
+                    return Err("ES384 receipt signature must be low-S".to_owned());
+                }
+                vk.verify(transcript, &sig)
+                    .map_err(|_| "ES384 receipt signature mismatch".to_owned())
+            }
+            Self::MlDsa65(vk) => {
+                if signature.len() != 3309 {
+                    return Err("ML-DSA-65 receipt signature must be 3309 bytes".to_owned());
+                }
+                let enc: ml_dsa::EncodedSignature<ml_dsa::MlDsa65> = signature
+                    .try_into()
+                    .map_err(|_| "invalid ML-DSA-65 receipt signature length".to_owned())?;
+                let sig = ml_dsa::Signature::decode(&enc)
+                    .ok_or_else(|| "malformed ML-DSA-65 receipt signature".to_owned())?;
+                if vk.verify_with_context(transcript, &[], &sig) {
+                    Ok(())
+                } else {
+                    Err("ML-DSA-65 receipt signature mismatch".to_owned())
+                }
+            }
+        }
+    }
+}
+
+/// Parse every `#mls-receipt-N` method in `document` supporting P-256 (`0x1200`),
+/// P-384 (`0x1201`), and provisional ML-DSA-65 (`0x1211`).
+pub fn agile_receipt_key_history(
+    document: &serde_json::Value,
+    method_owner: &str,
+    service_auth_key: Option<&VerifyingKey>,
+) -> Result<std::collections::BTreeMap<u64, AgileReceiptKey>, ReceiptDidDocumentError> {
+    if document.get("id").and_then(serde_json::Value::as_str) != Some(method_owner) {
+        return Err(ReceiptDidDocumentError::DocumentOwnerMismatch);
+    }
+    let methods = document
+        .get("verificationMethod")
+        .and_then(serde_json::Value::as_array)
+        .ok_or(ReceiptDidDocumentError::MissingReceiptMethod)?;
+    let mut receipt_methods = std::collections::BTreeMap::new();
+    for method in methods {
+        let Some(method_id) = method.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Ok(generation) =
+            labyrinth_protocol::receipt::receipt_key_generation(method_owner, method_id)
+        else {
+            continue;
+        };
+        if method.get("controller").and_then(serde_json::Value::as_str) != Some(method_owner) {
+            return Err(ReceiptDidDocumentError::ControllerMismatch);
+        }
+        if method.get("type").and_then(serde_json::Value::as_str) != Some("Multikey") {
+            return Err(ReceiptDidDocumentError::UnsupportedReceiptKey);
+        }
+        let encoded = method
+            .get("publicKeyMultibase")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(ReceiptDidDocumentError::UnsupportedReceiptKey)?;
+        let (_, decoded) = multibase::decode(encoded)
+            .map_err(|_| ReceiptDidDocumentError::UnsupportedReceiptKey)?;
+        let published_key = AgileReceiptKey::from_multikey_bytes(&decoded)?;
+        if let AgileReceiptKey::P256(ref p256_vk) = published_key {
+            if service_auth_key == Some(p256_vk) {
+                return Err(ReceiptDidDocumentError::ServiceAuthKeyReuse);
+            }
+        }
+        if receipt_methods.insert(generation, published_key).is_some() {
+            return Err(ReceiptDidDocumentError::AmbiguousReceiptMethod);
+        }
+    }
+    if !receipt_methods
+        .keys()
+        .copied()
+        .eq(1..=receipt_methods.len() as u64)
+    {
+        return Err(ReceiptDidDocumentError::ReceiptHistoryGap);
+    }
+    Ok(receipt_methods)
+}
+
+#[cfg(test)]
+mod agile_receipt_key_tests {
+    use super::*;
+
+    #[test]
+    fn agile_history_parses_and_verifies_p256_p384_and_ml_dsa_65() {
+        use ml_dsa::Keypair as _;
+        use p384::ecdsa::signature::Signer as _;
+        let owner = "did:web:ds.catbird.example";
+        let sk256 = p256::ecdsa::SigningKey::from_bytes((&[0x11u8; 32]).into()).unwrap();
+        let mut mk256 = vec![0x80, 0x24];
+        mk256.extend_from_slice(sk256.verifying_key().to_encoded_point(true).as_bytes());
+        let sk384 = p384::ecdsa::SigningKey::from_bytes((&[0x33u8; 48]).into()).unwrap();
+        let mut mk384 = vec![0x81, 0x24];
+        mk384.extend_from_slice(sk384.verifying_key().to_sec1_point(true).as_bytes());
+        let sk_pq = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&([0x55u8; 32].into()));
+        let mut mk_pq = vec![0x91, 0x24];
+        mk_pq.extend_from_slice(sk_pq.verifying_key().encode().as_slice());
+
+        let doc = serde_json::json!({
+            "id": owner,
+            "verificationMethod": [
+                { "id": format!("{owner}#mls-receipt-1"), "type": "Multikey", "controller": owner, "publicKeyMultibase": multibase::encode(multibase::Base::Base58Btc, &mk256) },
+                { "id": format!("{owner}#mls-receipt-2"), "type": "Multikey", "controller": owner, "publicKeyMultibase": multibase::encode(multibase::Base::Base58Btc, &mk384) },
+                { "id": format!("{owner}#mls-receipt-3"), "type": "Multikey", "controller": owner, "publicKeyMultibase": multibase::encode(multibase::Base::Base58Btc, &mk_pq) }
+            ]
+        });
+        let history = agile_receipt_key_history(&doc, owner, None).unwrap();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[&1].algorithm(), "ES256");
+        assert_eq!(history[&2].algorithm(), "ES384");
+        assert_eq!(history[&3].algorithm(), "ML-DSA-65");
+
+        let msg = b"mls-ds-agile-test";
+        let sig384: p384::ecdsa::Signature = sk384.sign(msg);
+        history[&2]
+            .verify_transcript(msg, &sig384.normalize_s().to_bytes())
+            .unwrap();
+        let sig_pq = ml_dsa::signature::Signer::sign(&sk_pq, msg);
+        history[&3]
+            .verify_transcript(msg, sig_pq.encode().as_slice())
+            .unwrap();
+        assert!(history[&1].verify_transcript(msg, sig_pq.encode().as_slice()).is_err());
+    }
+}
+
 /// Build the process's one receipt signer from its dedicated configuration.
 /// Disabled mode yields no signer, so a configured key signs nothing. Process
 /// startup refuses that result when chat cutover is enabled; signer-less
