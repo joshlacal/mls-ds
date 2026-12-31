@@ -4949,7 +4949,7 @@ pub(crate) mod federation_fixture_tests {
         let addr_a: std::net::SocketAddr = "93.184.216.51:443".parse().unwrap();
         let addr_b: std::net::SocketAddr = "93.184.216.52:443".parse().unwrap();
 
-        let pool = crate::push_gateway::ssrf::shared_pinned_http_client_pool();
+        let pool = crate::net::ssrf::shared_pinned_http_client_pool();
         let before = pool.build_count_for_host(host);
 
         let _ = middleware
@@ -5012,7 +5012,7 @@ pub(crate) mod federation_fixture_tests {
         });
 
         let middleware = Arc::new(AuthMiddleware::with_config(60, 100, 60));
-        let pool = crate::push_gateway::ssrf::shared_pinned_http_client_pool();
+        let pool = crate::net::ssrf::shared_pinned_http_client_pool();
         let builds_before = pool.build_count_for_host(host);
 
         scope_sim_ds(hooks.clone(), async {

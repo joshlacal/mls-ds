@@ -2562,7 +2562,7 @@ fn public_ip_filter_rejects_every_private_or_reserved_class() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pinned_transport_evicts_by_lru_and_ttl_and_handles_dns_rotation_without_saturation() {
-    let pool = crate::push_gateway::ssrf::PinnedHttpClientPool::new(2, Duration::from_secs(60));
+    let pool = crate::net::ssrf::PinnedHttpClientPool::new(2, Duration::from_secs(60));
     let transport = ReqwestPinnedTransport::with_client_pool(
         resolver(vec![
             vec!["93.184.216.10:443"],
@@ -2624,8 +2624,7 @@ async fn pinned_transport_evicts_by_lru_and_ttl_and_handles_dns_rotation_without
     );
 
     // TTL expiration evicts stale entries and rebuilds on next access.
-    let short_ttl_pool =
-        crate::push_gateway::ssrf::PinnedHttpClientPool::new(8, Duration::from_millis(40));
+    let short_ttl_pool = crate::net::ssrf::PinnedHttpClientPool::new(8, Duration::from_millis(40));
     let ttl_transport = ReqwestPinnedTransport::with_client_pool(
         resolver(vec![vec!["93.184.216.20:443"], vec!["93.184.216.20:443"]]),
         8,
@@ -2648,8 +2647,7 @@ async fn pinned_transport_evicts_by_lru_and_ttl_and_handles_dns_rotation_without
     assert_eq!(short_ttl_pool.build_count(), 2);
 
     // Concurrent client lookups for the same destination coalesce without holding an async mutex.
-    let concurrent_pool =
-        crate::push_gateway::ssrf::PinnedHttpClientPool::new(16, Duration::from_secs(60));
+    let concurrent_pool = crate::net::ssrf::PinnedHttpClientPool::new(16, Duration::from_secs(60));
     let concurrent_transport = Arc::new(
         ReqwestPinnedTransport::with_client_pool(
             resolver(vec![vec!["93.184.216.30:443"]]),
