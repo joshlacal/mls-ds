@@ -81,23 +81,33 @@ where
 }
 
 #[cfg(feature = "compat-servers")]
+fn mount_space_host_router_with_runtime(
+    base_router: Router,
+    space_rt: Option<Arc<catbird_server::space_host::SpaceHostRuntime>>,
+) -> Router {
+    if let Some(space_rt) = space_rt {
+        base_router.merge(catbird_server::space_host::space_host_router(space_rt))
+    } else {
+        base_router
+    }
+}
+
+#[cfg(all(test, feature = "compat-servers"))]
 fn mount_space_host_router(
     base_router: Router,
     db_pool: PgPool,
     space_cfg: Option<catbird_server::space_host::SpaceHostConfig>,
 ) -> Router {
-    if let Some(space_cfg) = space_cfg {
+    let space_rt = space_cfg.map(|space_cfg| {
         tracing::info!(
             authority_did = %space_cfg.authority_did,
             "Option A Conversation SpaceHost enabled (com.atproto.space.*)"
         );
-        let space_rt = Arc::new(catbird_server::space_host::SpaceHostRuntime::new(
+        Arc::new(catbird_server::space_host::SpaceHostRuntime::new(
             db_pool, space_cfg,
-        ));
-        base_router.merge(catbird_server::space_host::space_host_router(space_rt))
-    } else {
-        base_router
-    }
+        ))
+    });
+    mount_space_host_router_with_runtime(base_router, space_rt)
 }
 
 #[cfg(feature = "compat-servers")]
@@ -1065,6 +1075,19 @@ async fn main() -> anyhow::Result<()> {
 
     let shutdown_token = tokio_util::sync::CancellationToken::new();
 
+    #[cfg(feature = "compat-servers")]
+    let shared_space_runtime =
+        catbird_server::space_host::SpaceHostConfig::from_env().map(|space_cfg| {
+            tracing::info!(
+                authority_did = %space_cfg.authority_did,
+                "Option A Conversation SpaceHost enabled (com.atproto.space.*)"
+            );
+            Arc::new(catbird_server::space_host::SpaceHostRuntime::new(
+                db_pool.clone(),
+                space_cfg,
+            ))
+        });
+
     #[cfg_attr(not(feature = "compat-servers"), allow(unused_mut))]
     let mut chat_runtime = catbird_server::handlers::chat::ChatRuntime::from_env_with_federation(
         sse_state.clone(),
@@ -1076,6 +1099,10 @@ async fn main() -> anyhow::Result<()> {
         tracing::error!("clean-chat runtime configuration rejected: {error}");
         std::process::exit(1);
     });
+    #[cfg(feature = "compat-servers")]
+    if let Some(space_rt) = shared_space_runtime.as_ref() {
+        chat_runtime = chat_runtime.with_space_host_runtime(Arc::clone(space_rt));
+    }
     #[cfg(feature = "compat-servers")]
     if let Some((crypto, tombstones)) = recovery_shares {
         chat_runtime = chat_runtime.with_recovery_shares(crypto, tombstones);
@@ -1329,11 +1356,7 @@ async fn main() -> anyhow::Result<()> {
     let base_router = base_router.merge(chat_router);
 
     #[cfg(feature = "compat-servers")]
-    let base_router = mount_space_host_router(
-        base_router,
-        db_pool.clone(),
-        catbird_server::space_host::SpaceHostConfig::from_env(),
-    );
+    let base_router = mount_space_host_router_with_runtime(base_router, shared_space_runtime);
 
     #[cfg(feature = "compat-servers")]
     let partridge_enabled =
