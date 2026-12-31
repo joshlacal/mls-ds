@@ -293,8 +293,10 @@ impl TrustedRequestInstant {
         Ok(Self(CanonicalTimestamp::parse(&text)?))
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "validation staged protocol or integration-harness API"
+    )]
     pub(crate) fn from_clock(
         clock: &dyn crate::sim_hooks::DsClock,
     ) -> Result<Self, AuthPrimitiveError> {
@@ -348,8 +350,13 @@ impl NumericDate {
         self.0
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "validation helper exercised by unit or test-support suites"
+        )
+    )]
     pub fn checked_add(self, seconds: i64) -> Result<Self, AuthPrimitiveError> {
         let value = self
             .0
@@ -359,8 +366,13 @@ impl NumericDate {
     }
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "validation helper exercised by unit or test-support suites"
+    )
+)]
 pub fn enrollment_grant_expiry(
     iat: NumericDate,
     auth_time: NumericDate,
@@ -402,14 +414,26 @@ pub fn ed25519_key_id(public_key: &[u8]) -> Result<KeyThumbprint, AuthPrimitiveE
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "validation helper exercised by unit or test-support suites"
+    )
+)]
 pub struct ProofJti {
     text: String,
     decoded: Vec<u8>,
 }
 
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "validation helper exercised by unit or test-support suites"
+    )
+)]
 impl ProofJti {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn parse(value: &str) -> Result<Self, AuthPrimitiveError> {
         let decoded = decode_canonical_base64url(value)?;
         if !(12..=32).contains(&decoded.len()) || !(16..=43).contains(&value.len()) {
@@ -421,14 +445,10 @@ impl ProofJti {
         })
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn as_str(&self) -> &str {
         &self.text
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn decoded(&self) -> &[u8] {
         &self.decoded
     }
@@ -477,13 +497,23 @@ pub fn validate_first_execution_signed_at(
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "validation helper exercised by unit or test-support suites"
+    )
+)]
 pub struct TrustedExternalBase(String);
 
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "validation helper exercised by unit or test-support suites"
+    )
+)]
 impl TrustedExternalBase {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn parse(
         value: &str,
         allowed_nondefault_ports: &BTreeSet<u16>,
@@ -557,21 +587,22 @@ impl TrustedExternalBase {
         Ok(Self(canonical))
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn htu(&self, endpoint: &ValidatedChatNsid) -> String {
         format!("{}/xrpc/{}", self.0, endpoint.as_str())
     }
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "validation helper exercised by unit or test-support suites"
+    )
+)]
 fn origin_hostname_is_valid(host: &str) -> bool {
     host.split('.').all(|label| {
         !label.is_empty()
@@ -690,13 +721,23 @@ impl CanonicalHttpMethod {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "validation helper exercised by unit or test-support suites"
+    )
+)]
 pub struct DpopAuthorization<'a>(&'a str);
 
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "validation helper exercised by unit or test-support suites"
+    )
+)]
 impl<'a> DpopAuthorization<'a> {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn parse(value: &'a str) -> Result<Self, AuthPrimitiveError> {
         let token = value
             .strip_prefix("DPoP ")
@@ -709,8 +750,6 @@ impl<'a> DpopAuthorization<'a> {
         Ok(Self(token))
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub fn token(&self) -> &'a str {
         self.0
     }

@@ -201,6 +201,10 @@ pub(in crate::chat_protocol::repository) struct WelcomeReplayPostStateProof {
     seal: [u8; 32],
 }
 
+#[expect(
+    dead_code,
+    reason = "welcome_terminal staged protocol or integration-harness API"
+)]
 impl WelcomeReplayPostStateProof {
     #[allow(clippy::too_many_arguments)]
     fn from_locked_facts(
@@ -462,6 +466,10 @@ pub(crate) struct PreparedWelcomeMutation {
     response: WelcomeCanonicalResponse,
 }
 
+#[expect(
+    dead_code,
+    reason = "welcome_terminal staged protocol or integration-harness API"
+)]
 impl PreparedWelcomeMutation {
     pub(crate) fn material(&self) -> &WelcomeCanonicalMaterial {
         &self.material
@@ -496,6 +504,10 @@ impl PreparedWelcomeMutation {
 pub(crate) struct AppliedWelcomeMutation {
     pub(crate) applied: AppliedTransition,
     pub(crate) completion: WelcomeCompletion,
+    #[expect(
+        dead_code,
+        reason = "welcome_terminal schema or domain field preserved for deserialization and protocol invariants"
+    )]
     pub(crate) material: WelcomeCanonicalMaterial,
     pub(crate) response: WelcomeCanonicalResponse,
 }
@@ -505,11 +517,19 @@ pub(crate) enum WelcomeTerminalTransactionOutcome {
     Prepared(PreparedWelcomeMutation),
     Classified {
         completion: WelcomeCompletion,
+        #[expect(
+            dead_code,
+            reason = "welcome_terminal schema or domain field preserved for deserialization and protocol invariants"
+        )]
         material: WelcomeCanonicalMaterial,
         response: WelcomeCanonicalResponse,
     },
     Replay {
         response: CompletedIdempotentResponse,
+        #[expect(
+            dead_code,
+            reason = "welcome_terminal schema or domain field preserved for deserialization and protocol invariants"
+        )]
         material: WelcomeCanonicalMaterial,
     },
 }

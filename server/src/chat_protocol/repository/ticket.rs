@@ -31,6 +31,10 @@ const MAX_SEALED_CIPHERTEXT_BYTES: usize = 512;
 /// Failures exposed by the ticket/event repository boundary.
 #[derive(Debug)]
 pub(crate) enum TicketRepositoryError {
+    #[expect(
+        dead_code,
+        reason = "ticket schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Database(sqlx::Error),
     InvalidCapability,
     CapabilityMismatch,
@@ -287,6 +291,13 @@ pub(crate) struct CachedProtocolFence {
 /// intervals. When `cached_fence` is supplied, validates protocol instance and
 /// retention floor against the invalidated in-memory cache without locking
 /// singleton rows in `chat.protocol_instances` or `chat.event_retention`.
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "ticket helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) async fn revalidate_consumed_ticket(
     transaction: &mut Transaction<'_, Postgres>,
     ticket: &ConsumedTicket,

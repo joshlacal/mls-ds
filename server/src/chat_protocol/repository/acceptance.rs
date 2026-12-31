@@ -50,24 +50,34 @@ pub(crate) enum AcceptanceFacadeError {
     MissingMutation,
     InvalidCanonicalMaterial,
     Prelude(PreludeError),
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "acceptance schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Primitive(AuthPrimitiveError),
     StateMachine(StateMachineError),
     Conversation(super::core::ConversationStateHydrationError),
     RecoveryPackage(super::core::RecoveryPackageHydrationError),
     Relationship(super::relationship::RelationshipRepositoryError),
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "acceptance schema or domain field preserved for deserialization and protocol invariants"
+    )]
     ExecutionContext(ExecutionContextHydrationError),
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "acceptance schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Executor(ExecutorError),
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "acceptance schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Database(sqlx::Error),
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "acceptance schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Delivery(super::delivery::DeliveryRepositoryError),
 }
 macro_rules! from_error {
@@ -97,8 +107,10 @@ from_error!(super::delivery::DeliveryRepositoryError, Delivery);
 pub(crate) struct AcceptanceCanonicalResponse {
     bytes: Box<[u8]>,
     sha256: [u8; 32],
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "acceptance schema or domain field preserved for deserialization and protocol invariants"
+    )]
     binding_digest: [u8; 32],
 }
 impl AcceptanceCanonicalResponse {
@@ -129,8 +141,10 @@ impl AcceptanceCanonicalResponse {
     pub(crate) fn sha256(&self) -> &[u8; 32] {
         &self.sha256
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "acceptance staged protocol or integration-harness API"
+    )]
     fn validates(&self) -> bool {
         <[u8; 32]>::from(Sha256::digest(&self.bytes)) == self.sha256
             && self.binding_digest != [0; 32]
@@ -140,8 +154,10 @@ impl AcceptanceCanonicalResponse {
 pub(crate) struct AcceptanceTransactionOutcome {
     status: i32,
     response_bytes: Box<[u8]>,
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "acceptance schema or domain field preserved for deserialization and protocol invariants"
+    )]
     event_position: Option<i64>,
 }
 impl AcceptanceTransactionOutcome {
@@ -151,8 +167,10 @@ impl AcceptanceTransactionOutcome {
     pub(crate) fn response_bytes(&self) -> &[u8] {
         &self.response_bytes
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "acceptance staged protocol or integration-harness API"
+    )]
     pub(crate) fn event_position(&self) -> Option<i64> {
         self.event_position
     }

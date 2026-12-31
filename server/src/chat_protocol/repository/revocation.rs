@@ -98,6 +98,10 @@ impl From<RevocationDeviceViewError> for DeviceRevocationFacadeError {
 impl DeviceRevocationFacadeError {
     /// Once an executor/savepoint error makes the write outcome ambiguous, the
     /// caller must abandon or roll back its outer transaction.
+    #[expect(
+        dead_code,
+        reason = "revocation staged protocol or integration-harness API"
+    )]
     pub(crate) fn requires_outer_abort(&self) -> bool {
         matches!(self, Self::Execution(error) if error.requires_outer_abort())
     }
@@ -106,11 +110,19 @@ impl DeviceRevocationFacadeError {
 /// Canonical repository material for the sole `revokeDevice` output field.
 #[derive(Clone, Debug)]
 pub(crate) struct DeviceRevocationMaterial {
+    #[expect(
+        dead_code,
+        reason = "revocation schema or domain field preserved for deserialization and protocol invariants"
+    )]
     revocation_id: Uuid,
     accepted_at: DateTime<Utc>,
     device: DeviceDirectoryView,
 }
 
+#[expect(
+    dead_code,
+    reason = "revocation staged protocol or integration-harness API"
+)]
 impl DeviceRevocationMaterial {
     pub(crate) fn revocation_id(&self) -> Uuid {
         self.revocation_id
@@ -134,11 +146,19 @@ pub(crate) enum DeviceRevocationTransactionOutcome {
 }
 
 pub(crate) struct CompletedDeviceRevocationReplay {
+    #[expect(
+        dead_code,
+        reason = "revocation schema or domain field preserved for deserialization and protocol invariants"
+    )]
     material: DeviceRevocationMaterial,
     response: CompletedIdempotentResponse,
 }
 
 impl CompletedDeviceRevocationReplay {
+    #[expect(
+        dead_code,
+        reason = "revocation staged protocol or integration-harness API"
+    )]
     pub(crate) fn material(&self) -> &DeviceRevocationMaterial {
         &self.material
     }
@@ -164,6 +184,10 @@ pub(crate) struct PreparedDeviceRevocationMutation {
 }
 
 impl PreparedDeviceRevocationMutation {
+    #[expect(
+        dead_code,
+        reason = "revocation staged protocol or integration-harness API"
+    )]
     pub(crate) fn material(&self) -> &DeviceRevocationMaterial {
         &self.material
     }
@@ -231,6 +255,10 @@ impl PreparedDeviceRevocationApplication<'_, '_> {
         })
     }
 
+    #[expect(
+        dead_code,
+        reason = "revocation staged protocol or integration-harness API"
+    )]
     pub(crate) async fn rollback(self) -> Result<(), DeviceRevocationFacadeError> {
         self.prepared.rollback().await?;
         Ok(())
@@ -253,6 +281,10 @@ pub(crate) struct AppliedDeviceRevocationMutation {
 }
 
 impl AppliedDeviceRevocationMutation {
+    #[expect(
+        dead_code,
+        reason = "revocation staged protocol or integration-harness API"
+    )]
     pub(crate) fn material(&self) -> &DeviceRevocationMaterial {
         &self.material
     }
@@ -321,6 +353,10 @@ impl AppliedDeviceRevocationMutation {
 pub(crate) struct CompletedDeviceRevocationMutation {
     target_did: String,
     target_device_id: Uuid,
+    #[expect(
+        dead_code,
+        reason = "revocation schema or domain field preserved for deserialization and protocol invariants"
+    )]
     material: DeviceRevocationMaterial,
     status: i32,
     response_bytes: Vec<u8>,
@@ -331,6 +367,10 @@ impl CompletedDeviceRevocationMutation {
         (&self.target_did, self.target_device_id)
     }
 
+    #[expect(
+        dead_code,
+        reason = "revocation staged protocol or integration-harness API"
+    )]
     pub(crate) fn material(&self) -> &DeviceRevocationMaterial {
         &self.material
     }
@@ -1057,7 +1097,6 @@ async fn prepare_device_revocation_replay(
 
 /// Real-library compiler witness for the complete production-only G6 facade.
 #[cfg(feature = "chat-protocol-production-proof")]
-#[allow(dead_code)]
 fn production_g6_facade_typecheck() {
     let _ = prepare_device_revocation;
     let _ = PreparedDeviceRevocationMutation::prepare_application;

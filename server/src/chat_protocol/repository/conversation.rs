@@ -55,8 +55,13 @@ impl CanonicalConversationStateResponse {
 }
 
 /// Read one conversation state with the exact-device B-read authority.
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "conversation helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) async fn read_conversation_state_for_admission(
     pool: &sqlx::PgPool,
     admission: VerifiedReadAdmission,
@@ -308,8 +313,10 @@ const ACCOUNT_DELETED_ENTRY_KIND: &str = "blue.catbird.chat.defs#accountDeletedE
 /// Every `accountDeletedEntry` of `conversation_id` this DS holds, ascending seq, exactly
 /// as its sequencer signed it: sequenced here, or replicated to this group mirror or C33
 /// transport home. A plain `#accountDeletedEntry` ref carries no `$type`.
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "conversation staged protocol or integration-harness API"
+)]
 pub(crate) async fn load_account_deletions(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -468,8 +475,13 @@ fn append_canonical_array<T: serde::Serialize + serde::de::DeserializeOwned + Pa
     Ok(())
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "conversation helper exercised by unit or test-support suites"
+    )
+)]
 fn canonical_conversation_state_response(
     account_deletions: &[catbird_server::blue_catbird::chat::AccountDeletedEntry],
     state: &catbird_server::blue_catbird::chat::ConversationState,

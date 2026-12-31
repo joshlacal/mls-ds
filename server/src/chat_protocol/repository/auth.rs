@@ -27,8 +27,13 @@ use super::super::{
     validation::{BareDid, CanonicalUuidV4, KeyThumbprint, NumericDate},
 };
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "auth helper exercised by unit or test-support suites"
+    )
+)]
 const UNIQUE_VIOLATION: &str = "23505";
 
 #[derive(Debug, Error)]
@@ -84,21 +89,16 @@ pub(crate) struct ReplayAuditIds {
     auth_transaction: Option<Uuid>,
 }
 
+#[expect(dead_code, reason = "auth staged protocol or integration-harness API")]
 impl ReplayAuditIds {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn token(self) -> Uuid {
         self.token
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn proof(self) -> Uuid {
         self.proof
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn auth_transaction(self) -> Option<Uuid> {
         self.auth_transaction
     }
@@ -780,8 +780,7 @@ impl CanonicalOperationReservationGuard {
 /// from a repository-issued `BusinessAuthorityGuard`; no field constructor,
 /// clone, or loose-value reseal exists.
 #[derive(Debug)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(dead_code, reason = "auth staged protocol or integration-harness API")]
 pub(crate) struct G6BusinessAuthorityBinding {
     transaction_id: String,
     actor_did: String,
@@ -794,65 +793,46 @@ pub(crate) struct G6BusinessAuthorityBinding {
     domain_digest: [u8; 32],
 }
 
+#[expect(dead_code, reason = "auth staged protocol or integration-harness API")]
 impl G6BusinessAuthorityBinding {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn transaction_id(&self) -> &str {
         &self.transaction_id
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn actor_did(&self) -> &str {
         &self.actor_did
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn actor_device_id(&self) -> Uuid {
         self.actor_device_id
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn dpop_jkt(&self) -> Option<&str> {
         self.dpop_jkt.as_deref()
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn auth_generation(&self) -> i64 {
         self.auth_generation
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn key_id(&self) -> &str {
         &self.key_id
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn signing_public_key(&self) -> &[u8] {
         &self.signing_public_key
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn trusted_instant(&self) -> DateTime<Utc> {
         self.trusted_instant
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn domain_digest(&self) -> &[u8; 32] {
         &self.domain_digest
     }
 
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    // Retained for test-support / integration test harnesses.
-    #[allow(dead_code)]
     pub(crate) fn for_test(
         transaction_id: String,
         actor_did: String,
@@ -929,8 +909,7 @@ impl BusinessAuthorityGuard {
 
     /// Seal this already-locked authority for the G6 prelude without exposing
     /// any constructor that accepts caller-selected authority fields.
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "auth staged protocol or integration-harness API")]
     pub(crate) fn seal_g6_binding(&self) -> Option<G6BusinessAuthorityBinding> {
         if self.class != RepositoryAuthorityClass::ExistingDevice {
             return None;
@@ -967,8 +946,7 @@ impl BusinessAuthorityGuard {
 }
 
 #[allow(clippy::too_many_arguments)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(dead_code, reason = "auth staged protocol or integration-harness API")]
 fn g6_business_authority_digest(
     transaction_id: &str,
     actor_did: &str,
@@ -1523,8 +1501,13 @@ pub(crate) async fn test_recheck_business_authority(
     })
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "auth helper exercised by unit or test-support suites"
+    )
+)]
 pub(super) async fn reserve_canonical_operation(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
@@ -2576,8 +2559,13 @@ pub(crate) async fn test_arbitrate_business_idempotency(
     }
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "auth helper exercised by unit or test-support suites"
+    )
+)]
 async fn validate_completed_business_authority(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
@@ -2641,8 +2629,13 @@ async fn validate_completed_business_authority(
     }
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "auth helper exercised by unit or test-support suites"
+    )
+)]
 async fn validate_completed_self_revocation_authority(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
@@ -3291,8 +3284,13 @@ async fn erased_send_outcome(
 /// Loads exact completed material and validates the current or retained
 /// terminal authority before the response capability crosses the auth module.
 /// No repository sibling can observe response bytes from an unvalidated row.
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "auth helper exercised by unit or test-support suites"
+    )
+)]
 pub(super) async fn load_validated_completed_business_replay(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
@@ -3390,8 +3388,7 @@ pub(super) async fn load_validated_completed_replenishment_replay(
 /// transition post-state to hydrate, but the replay still uses the exact
 /// signed request material and the current actor identity lock before bytes
 /// are exposed.
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(dead_code, reason = "auth staged protocol or integration-harness API")]
 pub(super) async fn load_validated_completed_blob_replay(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &SignedOperationReplayAuthority,
@@ -3696,8 +3693,13 @@ async fn lock_existing_authority_with_dormancy(
     Ok(state)
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "auth helper exercised by unit or test-support suites"
+    )
+)]
 async fn lock_device_and_key(
     transaction: &mut Transaction<'_, Postgres>,
     subject: &str,
@@ -3880,8 +3882,13 @@ fn request_material_for_canonical(
     }))
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "auth helper exercised by unit or test-support suites"
+    )
+)]
 fn request_material_for_authority(
     authority: &VerifiedChatDeviceRequest,
 ) -> Result<RequestMaterial, AuthRepositoryError> {
@@ -4043,8 +4050,13 @@ fn locked_state_matches_receipt(
         && receipt.locked_signing_key_sha256() == Some(&signing_key_sha256)
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "auth helper exercised by unit or test-support suites"
+    )
+)]
 fn completion_status_is_valid(status: i32) -> bool {
     (200..=599).contains(&status)
 }
@@ -4146,8 +4158,13 @@ fn endpoint_accepts_kind(endpoint: &str, kind: SignedMutationKind) -> bool {
     }
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "auth helper exercised by unit or test-support suites"
+    )
+)]
 fn completion_jkts(authority: &VerifiedChatDeviceRequest) -> (Option<&str>, Option<&str>) {
     if authority.is_standard_service_auth() {
         return (None, None);
@@ -4172,8 +4189,13 @@ fn canonical_uuid(value: &CanonicalUuidV4) -> Uuid {
     Uuid::from_bytes(*value.as_bytes())
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "auth helper exercised by unit or test-support suites"
+    )
+)]
 fn is_unique_violation(error: &sqlx::Error) -> bool {
     matches!(
         error,
@@ -4182,7 +4204,6 @@ fn is_unique_violation(error: &sqlx::Error) -> bool {
 }
 
 // Compile-time trait bound assertion.
-#[allow(dead_code)]
 fn _assert_verified_mutation_is_not_clone(_: &VerifiedSignedMutation) {}
 
 #[cfg(test)]

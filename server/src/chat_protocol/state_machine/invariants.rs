@@ -101,7 +101,6 @@ pub(in crate::chat_protocol::state_machine) fn transition_metadata(
 /// Returns `None` when the transition body carries no metadata; the core leg
 /// treats that as a fail-closed linkage inconsistency when a durable metadata
 /// snapshot row nonetheless names the transition as its producer.
-#[allow(dead_code)] // wired by the G1b-2 aggregate.
 pub(crate) fn metadata_binding_of_transition(
     evidence: &TransitionEvidence,
 ) -> Option<MetadataSnapshotBinding> {
