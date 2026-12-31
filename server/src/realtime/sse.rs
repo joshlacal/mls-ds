@@ -1,10 +1,12 @@
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::{broadcast, mpsc, RwLock};
 use tracing::{debug, info, warn};
 
 use crate::realtime::cursor::CursorGenerator;
+
+const DEFAULT_EMIT_QUEUE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Event types for realtime streaming.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +70,7 @@ pub struct SseState {
     pub channels: Arc<RwLock<HashMap<String, broadcast::Sender<StreamEvent>>>>,
     pub buffer_size: usize,
     pub(crate) emit_queue: Arc<DashMap<String, mpsc::UnboundedSender<EmitJob>>>,
+    emit_queue_idle_timeout: Duration,
     spawner: std::sync::RwLock<Arc<dyn crate::sim_hooks::TaskSpawner>>,
 }
 
@@ -78,8 +81,15 @@ impl SseState {
             channels: Arc::new(RwLock::new(HashMap::new())),
             buffer_size,
             emit_queue: Arc::new(DashMap::new()),
+            emit_queue_idle_timeout: DEFAULT_EMIT_QUEUE_IDLE_TIMEOUT,
             spawner: std::sync::RwLock::new(Arc::new(crate::sim_hooks::TokioTaskSpawner)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.emit_queue_idle_timeout = timeout;
+        self
     }
 
     pub fn set_spawner(&self, spawner: Arc<dyn crate::sim_hooks::TaskSpawner>) {
@@ -109,64 +119,79 @@ impl SseState {
             .clone()
     }
 
-    fn enqueue_job(&self, convo_id: &str, job: EmitJob) {
+    fn enqueue_job(&self, convo_id: &str, mut job: EmitJob) {
         use dashmap::mapref::entry::Entry;
 
-        if let Some(existing) = self.emit_queue.get(convo_id) {
-            let sender = existing.value().clone();
-            drop(existing);
-            if sender.send(job).is_ok() {
-                return;
-            }
-            warn!(
-                convo = %crate::crypto::redact_for_log(convo_id),
-                "Per-convo emit queue consumer dropped; resetting slot"
-            );
-            self.emit_queue.remove(convo_id);
-            return;
-        }
-
-        let sender = match self.emit_queue.entry(convo_id.to_string()) {
-            Entry::Occupied(o) => o.get().clone(),
-            Entry::Vacant(v) => {
-                let (tx, rx) = mpsc::unbounded_channel::<EmitJob>();
-                let channels = self.channels.clone();
-                let buffer_size = self.buffer_size;
-                let queue_ref = self.emit_queue.clone();
-                let convo_id_owned = convo_id.to_string();
-                let spawner = self.spawner();
-                let queued = spawner.is_queued();
-                let fut = async move {
-                    if queued {
-                        flush_emit_queue_batch(
-                            channels,
-                            buffer_size,
-                            queue_ref,
-                            convo_id_owned,
-                            rx,
-                        )
-                        .await;
-                    } else {
-                        consume_emit_queue(channels, buffer_size, queue_ref, convo_id_owned, rx)
-                            .await;
+        for attempt in 0..2 {
+            let sender = if let Some(existing) = self.emit_queue.get(convo_id) {
+                existing.value().clone()
+            } else {
+                match self.emit_queue.entry(convo_id.to_string()) {
+                    Entry::Occupied(o) => o.get().clone(),
+                    Entry::Vacant(v) => {
+                        let (tx, rx) = mpsc::unbounded_channel::<EmitJob>();
+                        let weak_tx = tx.downgrade();
+                        let channels = self.channels.clone();
+                        let buffer_size = self.buffer_size;
+                        let queue_ref = self.emit_queue.clone();
+                        let convo_id_owned = convo_id.to_string();
+                        let idle_timeout = self.emit_queue_idle_timeout;
+                        let spawner = self.spawner();
+                        let queued = spawner.is_queued();
+                        let fut = async move {
+                            if queued {
+                                flush_emit_queue_batch(
+                                    channels,
+                                    buffer_size,
+                                    queue_ref,
+                                    convo_id_owned,
+                                    rx,
+                                )
+                                .await;
+                            } else {
+                                consume_emit_queue(
+                                    channels,
+                                    buffer_size,
+                                    queue_ref,
+                                    convo_id_owned,
+                                    weak_tx,
+                                    idle_timeout,
+                                    rx,
+                                )
+                                .await;
+                            }
+                        };
+                        let clock = crate::sim_hooks::active_scoped_clock()
+                            .unwrap_or_else(|| Arc::new(crate::sim_hooks::SystemDsClock));
+                        spawner.spawn_box(
+                            "sse.consume_emit_queue",
+                            Box::pin(crate::sim_hooks::scope_ds_clock(clock, fut)),
+                        );
+                        v.insert(tx).clone()
                     }
-                };
-                let clock = crate::sim_hooks::active_scoped_clock()
-                    .unwrap_or_else(|| Arc::new(crate::sim_hooks::SystemDsClock));
-                spawner.spawn_box(
-                    "sse.consume_emit_queue",
-                    Box::pin(crate::sim_hooks::scope_ds_clock(clock, fut)),
-                );
-                v.insert(tx).clone()
-            }
-        };
+                }
+            };
 
-        if sender.send(job).is_err() {
-            warn!(
-                convo = %crate::crypto::redact_for_log(convo_id),
-                "Per-convo emit queue consumer dropped; resetting slot"
-            );
-            self.emit_queue.remove(convo_id);
+            match sender.send(job) {
+                Ok(()) => return,
+                Err(mpsc::error::SendError(returned_job)) => {
+                    self.emit_queue
+                        .remove_if(convo_id, |_, stored| stored.same_channel(&sender));
+                    if attempt == 0 {
+                        debug!(
+                            convo = %crate::crypto::redact_for_log(convo_id),
+                            "Per-convo emit queue consumer exited; retrying enqueue"
+                        );
+                        job = returned_job;
+                        continue;
+                    }
+                    warn!(
+                        convo = %crate::crypto::redact_for_log(convo_id),
+                        "Per-convo emit queue consumer dropped; resetting slot"
+                    );
+                    return;
+                }
+            }
         }
     }
 
@@ -222,23 +247,51 @@ async fn consume_emit_queue(
     buffer_size: usize,
     queue_ref: Arc<DashMap<String, mpsc::UnboundedSender<EmitJob>>>,
     convo_id: String,
+    weak_tx: mpsc::WeakUnboundedSender<EmitJob>,
+    idle_timeout: Duration,
     mut rx: mpsc::UnboundedReceiver<EmitJob>,
 ) {
     let mut cached_tx: Option<broadcast::Sender<StreamEvent>> = None;
-    while let Some(job) = rx.recv().await {
-        let tx = match &cached_tx {
-            Some(tx) => tx,
-            None => {
-                let resolved =
-                    get_or_create_channel_sender(&channels, buffer_size, &convo_id).await;
-                cached_tx.insert(resolved)
+    loop {
+        match tokio::time::timeout(idle_timeout, rx.recv()).await {
+            Ok(Some(job)) => {
+                let tx = match &cached_tx {
+                    Some(tx) => tx,
+                    None => {
+                        let resolved =
+                            get_or_create_channel_sender(&channels, buffer_size, &convo_id).await;
+                        cached_tx.insert(resolved)
+                    }
+                };
+                let _ = tx.send(job.event);
             }
-        };
-
-        let _ = tx.send(job.event);
+            Ok(None) => break,
+            Err(_elapsed) => {
+                rx.close();
+                queue_ref.remove_if(&convo_id, |_, stored| {
+                    weak_tx.upgrade().is_some_and(|tx| stored.same_channel(&tx))
+                });
+                while let Ok(job) = rx.try_recv() {
+                    let tx = match &cached_tx {
+                        Some(tx) => tx,
+                        None => {
+                            let resolved =
+                                get_or_create_channel_sender(&channels, buffer_size, &convo_id)
+                                    .await;
+                            cached_tx.insert(resolved)
+                        }
+                    };
+                    let _ = tx.send(job.event);
+                }
+                break;
+            }
+        }
     }
 
-    queue_ref.remove(&convo_id);
+    queue_ref.remove_if(&convo_id, |_, stored| {
+        weak_tx.upgrade().is_some_and(|tx| stored.same_channel(&tx))
+    });
+    drop(cached_tx);
     info!(
         convo = %crate::crypto::redact_for_log(&convo_id),
         "per-convo emit queue consumer exited"
@@ -480,5 +533,85 @@ mod tests {
             let StreamEvent::CleanTypingEvent { typing_id, .. } = ev;
             assert_eq!(typing_id.as_str(), format!("compat-{}", i));
         }
+    }
+
+    #[tokio::test]
+    async fn idle_consumer_exits_and_prune_idle_channels_reclaims_both_maps() {
+        let state = Arc::new(SseState::new(16).with_idle_timeout(Duration::from_millis(25)));
+        let convo_id = "convo-idle-reap";
+        let tx = state.get_channel(convo_id).await;
+        let mut rx = tx.subscribe();
+        drop(tx);
+
+        state.enqueue(convo_id, make_test_typing_event(convo_id, "typing-reap-1"));
+        let received = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timed out waiting for typing event")
+            .expect("broadcast recv error");
+        let StreamEvent::CleanTypingEvent { typing_id, .. } = received;
+        assert_eq!(typing_id.as_str(), "typing-reap-1");
+        assert!(state.emit_queue.contains_key(convo_id));
+        assert!(state.channels.read().await.contains_key(convo_id));
+
+        drop(rx);
+
+        // Wait for the consumer to exit after its idle timeout.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while state.emit_queue.contains_key(convo_id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("emit_queue consumer should exit after idle timeout");
+
+        let pruned = state.prune_idle_channels().await;
+        assert_eq!(pruned, 1);
+        assert!(state.emit_queue.is_empty());
+        assert!(state.channels.read().await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn enqueue_retries_and_delivers_reliably_when_racing_with_consumer_idle_exit() {
+        let state = Arc::new(SseState::new(1024).with_idle_timeout(Duration::from_millis(2)));
+        let convo_id = "convo-race";
+        let tx = state.get_channel(convo_id).await;
+        let mut rx = tx.subscribe();
+        drop(tx);
+
+        let producers = 4usize;
+        let per_producer = 40usize;
+        let total = producers * per_producer;
+
+        let mut handles = Vec::with_capacity(producers);
+        for p in 0..producers {
+            let state = Arc::clone(&state);
+            handles.push(tokio::spawn(async move {
+                for i in 0..per_producer {
+                    let id = format!("p{p}-e{i}");
+                    state.enqueue(convo_id, make_test_typing_event(convo_id, &id));
+                    // Sleep across the 2ms idle boundary repeatedly to force races with exit.
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }));
+        }
+
+        let mut seen = std::collections::HashSet::with_capacity(total);
+        for _ in 0..total {
+            let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("timed out waiting for raced typing event")
+                .expect("broadcast recv error");
+            let StreamEvent::CleanTypingEvent { typing_id, .. } = ev;
+            assert!(
+                seen.insert(typing_id.as_str().to_owned()),
+                "duplicate typing_id received: {}",
+                typing_id.as_str()
+            );
+        }
+
+        for handle in handles {
+            handle.await.expect("producer task should succeed");
+        }
+        assert_eq!(seen.len(), total);
     }
 }
