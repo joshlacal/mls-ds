@@ -876,4 +876,216 @@ mod tests {
         );
         server.abort();
     }
+
+    #[tokio::test]
+    async fn webhook_client_pool_env_overrides_and_bounds() {
+        struct RestoreEnvVars(Vec<(&'static str, Option<String>)>);
+        impl Drop for RestoreEnvVars {
+            fn drop(&mut self) {
+                for (key, prev) in &self.0 {
+                    match prev {
+                        Some(val) => std::env::set_var(key, val),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+
+        let _env_guard = crate::auth::federation_fixture_tests::TEST_ENV_LOCK
+            .lock()
+            .await;
+        let _restore = RestoreEnvVars(vec![
+            (
+                "SPACE_HOST_WEBHOOK_CLIENT_POOL_CAPACITY",
+                std::env::var("SPACE_HOST_WEBHOOK_CLIENT_POOL_CAPACITY").ok(),
+            ),
+            (
+                "SPACE_HOST_WEBHOOK_CLIENT_POOL_TTL_SECS",
+                std::env::var("SPACE_HOST_WEBHOOK_CLIENT_POOL_TTL_SECS").ok(),
+            ),
+        ]);
+
+        // Unset -> existing 256 / 300s defaults.
+        std::env::remove_var("SPACE_HOST_WEBHOOK_CLIENT_POOL_CAPACITY");
+        std::env::remove_var("SPACE_HOST_WEBHOOK_CLIENT_POOL_TTL_SECS");
+        assert_eq!(
+            webhook_client_pool_max_capacity(),
+            DEFAULT_WEBHOOK_CLIENT_POOL_CAPACITY
+        );
+        assert_eq!(webhook_client_pool_max_capacity(), 256);
+        assert_eq!(
+            webhook_client_pool_ttl(),
+            Duration::from_secs(DEFAULT_WEBHOOK_CLIENT_POOL_TTL_SECS)
+        );
+        assert_eq!(webhook_client_pool_ttl(), Duration::from_secs(300));
+
+        // Valid positive overrides (including whitespace).
+        std::env::set_var("SPACE_HOST_WEBHOOK_CLIENT_POOL_CAPACITY", " 64 ");
+        std::env::set_var("SPACE_HOST_WEBHOOK_CLIENT_POOL_TTL_SECS", " 45 ");
+        assert_eq!(webhook_client_pool_max_capacity(), 64);
+        assert_eq!(webhook_client_pool_ttl(), Duration::from_secs(45));
+
+        // Zero or invalid values fall back to defaults.
+        for bad in ["0", "-10", "not-a-number", ""] {
+            std::env::set_var("SPACE_HOST_WEBHOOK_CLIENT_POOL_CAPACITY", bad);
+            std::env::set_var("SPACE_HOST_WEBHOOK_CLIENT_POOL_TTL_SECS", bad);
+            assert_eq!(
+                webhook_client_pool_max_capacity(),
+                256,
+                "invalid capacity override {bad:?} must fall back to 256"
+            );
+            assert_eq!(
+                webhook_client_pool_ttl(),
+                Duration::from_secs(300),
+                "invalid TTL override {bad:?} must fall back to 300s"
+            );
+        }
+
+        // Verify a bounded webhook cache honors capacity (LRU) and TTL eviction with per-host build counters.
+        let make_target = |host: &str, ip: &str| {
+            let effective_url = format!("https://{host}/xrpc/com.atproto.space.notifySpaceUpdate");
+            ValidatedGatewayTarget {
+                url: url::Url::parse(&effective_url).unwrap(),
+                host: host.to_string(),
+                pinned_addrs: vec![ip.parse().unwrap()],
+                effective_url,
+                is_test_override: false,
+            }
+        };
+
+        let bounded = PinnedHttpClientPool::new(2, Duration::from_secs(300));
+        let t1 = make_target("webhook-cap-1.example", "93.184.216.41:443");
+        let t2 = make_target("webhook-cap-2.example", "93.184.216.42:443");
+        let t3 = make_target("webhook-cap-3.example", "93.184.216.43:443");
+
+        let _ = bounded
+            .get_or_build_for_target(&t1, Some(SPACE_WEBHOOK_TIMEOUT), None)
+            .await
+            .unwrap();
+        let _ = bounded
+            .get_or_build_for_target(&t2, Some(SPACE_WEBHOOK_TIMEOUT), None)
+            .await
+            .unwrap();
+        bounded.run_pending_tasks().await;
+        // Touch t1 and flush moka maintenance so t2 becomes least-recently-used.
+        let _ = bounded
+            .get_or_build_for_target(&t1, Some(SPACE_WEBHOOK_TIMEOUT), None)
+            .await
+            .unwrap();
+        bounded.run_pending_tasks().await;
+        let _ = bounded
+            .get_or_build_for_target(&t3, Some(SPACE_WEBHOOK_TIMEOUT), None)
+            .await
+            .unwrap();
+        bounded.run_pending_tasks().await;
+        assert_eq!(bounded.entry_count(), 2);
+
+        // t2 was evicted, so fetching it again rebuilds and increments its per-host counter.
+        let _ = bounded
+            .get_or_build_for_target(&t2, Some(SPACE_WEBHOOK_TIMEOUT), None)
+            .await
+            .unwrap();
+        assert_eq!(bounded.build_count_for_host("webhook-cap-2.example"), 2);
+
+        let short_ttl = PinnedHttpClientPool::new(8, Duration::from_millis(40));
+        let ttl_target = make_target("webhook-ttl.example", "93.184.216.44:443");
+        let _ = short_ttl
+            .get_or_build_for_target(&ttl_target, Some(SPACE_WEBHOOK_TIMEOUT), None)
+            .await
+            .unwrap();
+        assert_eq!(short_ttl.build_count_for_host("webhook-ttl.example"), 1);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        short_ttl.run_pending_tasks().await;
+        let _ = short_ttl
+            .get_or_build_for_target(&ttl_target, Some(SPACE_WEBHOOK_TIMEOUT), None)
+            .await
+            .unwrap();
+        assert_eq!(short_ttl.build_count_for_host("webhook-ttl.example"), 2);
+    }
+
+    #[tokio::test]
+    async fn pinned_space_webhook_client_pool_is_isolated_from_shared_pool() {
+        let shared_pool = crate::net::ssrf::shared_pinned_http_client_pool();
+
+        // 1. Webhook build must not populate or touch the shared 512-client pool.
+        let host_a = "space-webhook-isolation-a.example";
+        let url_a = format!("https://{host_a}/xrpc/com.atproto.space.notifySpaceUpdate");
+        let target_a = ValidatedGatewayTarget {
+            url: url::Url::parse(&url_a).unwrap(),
+            host: host_a.to_string(),
+            pinned_addrs: vec!["93.184.216.51:443".parse().unwrap()],
+            effective_url: url_a,
+            is_test_override: false,
+        };
+
+        let webhook_before_a = pinned_webhook_client_pool_build_count(host_a);
+        let shared_before_a = shared_pool.build_count_for_host(host_a);
+
+        let _ = get_or_build_pinned_space_webhook_client(&target_a, SPACE_WEBHOOK_TIMEOUT)
+            .await
+            .expect("webhook client build");
+        assert_eq!(
+            pinned_webhook_client_pool_build_count(host_a),
+            webhook_before_a + 1
+        );
+        assert_eq!(
+            shared_pool.build_count_for_host(host_a),
+            shared_before_a,
+            "webhook client pool must stay isolated from shared_pinned_http_client_pool"
+        );
+
+        let _ = shared_pool
+            .get_or_build_for_target(&target_a, Some(SPACE_WEBHOOK_TIMEOUT), None)
+            .await
+            .expect("shared pool client build");
+        assert_eq!(
+            shared_pool.build_count_for_host(host_a),
+            shared_before_a + 1,
+            "shared pool must not hit entries from the separate webhook client pool"
+        );
+        assert_eq!(
+            pinned_webhook_client_pool_build_count(host_a),
+            webhook_before_a + 1
+        );
+
+        // 2. Shared pool build must not satisfy or increment the separate webhook client pool.
+        let host_b = "space-webhook-isolation-b.example";
+        let url_b = format!("https://{host_b}/xrpc/com.atproto.space.notifySpaceUpdate");
+        let target_b = ValidatedGatewayTarget {
+            url: url::Url::parse(&url_b).unwrap(),
+            host: host_b.to_string(),
+            pinned_addrs: vec!["93.184.216.52:443".parse().unwrap()],
+            effective_url: url_b,
+            is_test_override: false,
+        };
+
+        let webhook_before_b = pinned_webhook_client_pool_build_count(host_b);
+        let shared_before_b = shared_pool.build_count_for_host(host_b);
+
+        let _ = shared_pool
+            .get_or_build_for_target(&target_b, Some(SPACE_WEBHOOK_TIMEOUT), None)
+            .await
+            .expect("shared pool client build");
+        assert_eq!(
+            shared_pool.build_count_for_host(host_b),
+            shared_before_b + 1
+        );
+        assert_eq!(
+            pinned_webhook_client_pool_build_count(host_b),
+            webhook_before_b
+        );
+
+        let _ = get_or_build_pinned_space_webhook_client(&target_b, SPACE_WEBHOOK_TIMEOUT)
+            .await
+            .expect("webhook client build after shared pool");
+        assert_eq!(
+            pinned_webhook_client_pool_build_count(host_b),
+            webhook_before_b + 1,
+            "webhook pool must build independently even when shared pool already has the same target"
+        );
+        assert_eq!(
+            shared_pool.build_count_for_host(host_b),
+            shared_before_b + 1
+        );
+    }
 }
