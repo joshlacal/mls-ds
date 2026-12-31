@@ -3883,5 +3883,216 @@ class LintPolicyTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class BuildAndHealthCheckParityTests(unittest.TestCase):
+    DOCKERFILE = SERVER / "Dockerfile"
+    TOOLCHAIN = REPO / "rust-toolchain.toml"
+    HEALTH_CHECK = SCRIPTS / "health-check.sh"
+    SMOKE_TEST = SCRIPTS / "smoke-test.sh"
+
+    def test_dockerfile_rust_toolchain_matches_rust_toolchain_toml(self):
+        toolchain_match = re.search(
+            r'^channel\s*=\s*"([^"]+)"',
+            self.TOOLCHAIN.read_text(),
+            re.M,
+        )
+        self.assertIsNotNone(toolchain_match, "rust-toolchain.toml must pin a channel")
+        toolchain_version = toolchain_match.group(1)
+
+        dockerfile_match = re.search(
+            r"^FROM\s+rust:([0-9]+\.[0-9]+\.[0-9]+)-bookworm@sha256:([0-9a-f]{64})\s+AS\s+chef\s*$",
+            self.DOCKERFILE.read_text(),
+            re.M,
+        )
+        self.assertIsNotNone(
+            dockerfile_match,
+            "server/Dockerfile must pin rust:<version>-bookworm@sha256:<64-hex> AS chef",
+        )
+        self.assertEqual(
+            dockerfile_match.group(1),
+            toolchain_version,
+            "server/Dockerfile Rust version must match rust-toolchain.toml",
+        )
+
+    def test_health_check_and_smoke_test_share_server_port_default(self):
+        dockerfile_port = re.search(r"^ENV\s+SERVER_PORT=([0-9]+)\s*$", self.DOCKERFILE.read_text(), re.M)
+        self.assertIsNotNone(dockerfile_port, "server/Dockerfile must set ENV SERVER_PORT")
+        expected_port = dockerfile_port.group(1)
+        self.assertEqual(expected_port, "3001")
+
+        for script in (self.HEALTH_CHECK, self.SMOKE_TEST):
+            text = script.read_text()
+            self.assertNotIn("localhost:3000", text, f"{script.name} must not hardcode port 3000")
+            self.assertIn(
+                f'SERVER_PORT="${{SERVER_PORT:-{expected_port}}}"',
+                text,
+                f"{script.name} must default SERVER_PORT to {expected_port}",
+            )
+
+        makefile = (SERVER / "Makefile").read_text()
+        self.assertRegex(makefile, r'(?m)^health-check:\n\t\./scripts/health-check\.sh "\$\(URL\)"$')
+        self.assertNotIn("localhost:3000", makefile)
+
+        stub_curl = """#!/bin/sh
+printf 'curl %s\\n' "$*" >> "$STUB_LOG"
+with_status=0
+case "$*" in
+  *" -w "*) with_status=1 ;;
+esac
+case "$*" in
+  *"/invalid-endpoint"*)
+    [ "$with_status" -eq 1 ] && printf '\\n404'
+    ;;
+  *" -I "*)
+    printf 'HTTP/1.1 200 OK\\r\\naccess-control-allow-origin: *\\r\\nx-frame-options: DENY\\r\\n'
+    ;;
+  *"/health/ready"*)
+    printf '{"checks":{"database":true}}'
+    [ "$with_status" -eq 1 ] && printf '\\n200'
+    ;;
+  *"/health/live"*)
+    printf 'ok'
+    [ "$with_status" -eq 1 ] && printf '\\n200'
+    ;;
+  *"/health"*)
+    printf '{"status":"healthy","checks":{"database":"healthy"}}'
+    [ "$with_status" -eq 1 ] && printf '\\n200'
+    ;;
+  *)
+    printf 'ok'
+    [ "$with_status" -eq 1 ] && printf '\\n200'
+    ;;
+esac
+exit 0
+"""
+        for script in (self.HEALTH_CHECK, self.SMOKE_TEST):
+            for label, extra_env, args, expected_prefix in (
+                ("default", {}, [], f"http://localhost:{expected_port}"),
+                ("empty-arg", {}, [""], f"http://localhost:{expected_port}"),
+                ("env-override", {"SERVER_PORT": "4123"}, [], "http://localhost:4123"),
+                ("arg-override", {"SERVER_PORT": "4123"}, ["http://127.0.0.1:4567"], "http://127.0.0.1:4567"),
+            ):
+                with self.subTest(script=script.name, mode=label):
+                    with tempfile.TemporaryDirectory(prefix="mls-port-test-") as tmp:
+                        stubs = Path(tmp)
+                        curl_bin = stubs / "curl"
+                        curl_bin.write_text(stub_curl)
+                        curl_bin.chmod(0o755)
+                        log = stubs / "calls.log"
+                        log.touch()
+                        env = {
+                            "PATH": f"{stubs}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                            "STUB_LOG": str(log),
+                            "HEALTH_CHECK_MAX_RETRIES": "1",
+                            "HEALTH_CHECK_RETRY_DELAY": "0",
+                            **extra_env,
+                        }
+                        result = subprocess.run(
+                            ["bash", str(script), *args],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=30,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        calls = log.read_text()
+                        self.assertIn(f"{expected_prefix}/health/live", calls)
+                        self.assertIn(f"{expected_prefix}/health/ready", calls)
+                        self.assertIn(f"{expected_prefix}/health", calls)
+
+    def test_health_check_retries_transient_health_endpoint_failures_under_set_e(self):
+        stub_curl = """#!/bin/sh
+printf 'curl %s\\n' "$*" >> "$STUB_LOG"
+case "$*" in
+  *"/health/live"*)
+    printf 'ok'
+    exit 0
+    ;;
+  *"/health/ready"*)
+    printf '{"checks":{"database":true}}'
+    exit 0
+    ;;
+  *"/health"*)
+    count=0
+    if [ -f "$HEALTH_COUNT_FILE" ]; then
+      count=$(cat "$HEALTH_COUNT_FILE")
+    fi
+    count=$((count + 1))
+    printf '%s' "$count" > "$HEALTH_COUNT_FILE"
+    if [ "$count" -le "$FAIL_HEALTH_ATTEMPTS" ]; then
+      exit 22
+    fi
+    printf '{"status":"healthy"}'
+    exit 0
+    ;;
+esac
+exit 0
+"""
+        for label, fail_attempts, expected_rc in (
+            ("transient-recovery", "1", 0),
+            ("exhausted-retries", "2", 3),
+        ):
+            with self.subTest(mode=label):
+                with tempfile.TemporaryDirectory(prefix="mls-health-retry-") as tmp:
+                    stubs = Path(tmp)
+                    curl_bin = stubs / "curl"
+                    curl_bin.write_text(stub_curl)
+                    curl_bin.chmod(0o755)
+                    log = stubs / "calls.log"
+                    log.touch()
+                    count_file = stubs / "health.count"
+                    env = {
+                        "PATH": f"{stubs}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                        "STUB_LOG": str(log),
+                        "HEALTH_COUNT_FILE": str(count_file),
+                        "FAIL_HEALTH_ATTEMPTS": fail_attempts,
+                        "HEALTH_CHECK_MAX_RETRIES": "2",
+                        "HEALTH_CHECK_RETRY_DELAY": "0",
+                    }
+                    result = subprocess.run(
+                        ["bash", str(self.HEALTH_CHECK)],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(result.returncode, expected_rc, result.stdout + result.stderr)
+                    self.assertEqual(count_file.read_text().strip(), "2")
+
+    def test_health_check_rejects_malformed_retry_count(self):
+        stub_curl = """#!/bin/sh
+printf 'curl %s\\n' "$*" >> "$STUB_LOG"
+exit 0
+"""
+        for bad_count in ("0", "-1", "abc", "2 3", "01"):
+            with self.subTest(max_retries=bad_count):
+                with tempfile.TemporaryDirectory(prefix="mls-health-bad-count-") as tmp:
+                    stubs = Path(tmp)
+                    curl_bin = stubs / "curl"
+                    curl_bin.write_text(stub_curl)
+                    curl_bin.chmod(0o755)
+                    log = stubs / "calls.log"
+                    log.touch()
+                    env = {
+                        "PATH": f"{stubs}{os.pathsep}/usr/bin{os.pathsep}/bin",
+                        "STUB_LOG": str(log),
+                        "HEALTH_CHECK_MAX_RETRIES": bad_count,
+                        "HEALTH_CHECK_RETRY_DELAY": "0",
+                    }
+                    result = subprocess.run(
+                        ["bash", str(self.HEALTH_CHECK)],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn("HEALTH_CHECK_MAX_RETRIES", result.stderr)
+                    self.assertEqual(
+                        log.read_text(),
+                        "",
+                        "curl must not be called when HEALTH_CHECK_MAX_RETRIES is invalid",
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()
