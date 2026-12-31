@@ -6,7 +6,6 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
-    net::SocketAddr,
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -17,9 +16,8 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::SpaceHostRuntime;
-use crate::push_gateway::ssrf::{
-    build_pinned_http_client, validate_https_url_async, ValidatedGatewayTarget,
-};
+use crate::net::ssrf::{outbound_http_client_builder, PinnedHttpClientPool};
+use crate::push_gateway::ssrf::{validate_https_url_async, ValidatedGatewayTarget};
 
 const SPACE_WEBHOOK_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_WEBHOOK_CLIENT_POOL_CAPACITY: u64 = 256;
@@ -42,51 +40,8 @@ fn webhook_client_pool_ttl() -> Duration {
     Duration::from_secs(secs)
 }
 
-type PinnedWebhookClientKey = (String, Vec<SocketAddr>, Duration);
-
-struct PinnedWebhookClientCache {
-    cache: moka::future::Cache<PinnedWebhookClientKey, reqwest::Client>,
-    #[cfg(test)]
-    builds_by_host: dashmap::DashMap<String, u64>,
-}
-
-impl PinnedWebhookClientCache {
-    fn new(max_capacity: u64, ttl: Duration) -> Self {
-        Self {
-            cache: moka::future::Cache::builder()
-                .eviction_policy(moka::policy::EvictionPolicy::lru())
-                .max_capacity(max_capacity)
-                .time_to_live(ttl)
-                .build(),
-            #[cfg(test)]
-            builds_by_host: dashmap::DashMap::new(),
-        }
-    }
-
-    async fn get_or_build(
-        &self,
-        validated: &ValidatedGatewayTarget,
-        timeout: Duration,
-    ) -> Result<reqwest::Client, String> {
-        let mut sorted_addrs = validated.pinned_addrs.clone();
-        sorted_addrs.sort_unstable();
-        let key = (validated.host.clone(), sorted_addrs, timeout);
-        let target = validated.clone();
-        self.cache
-            .try_get_with(key, async move {
-                #[cfg(test)]
-                {
-                    *self.builds_by_host.entry(target.host.clone()).or_default() += 1;
-                }
-                build_pinned_http_client(&target, timeout).map_err(|e| e.to_string())
-            })
-            .await
-            .map_err(|err| err.to_string())
-    }
-}
-
-static SPACE_WEBHOOK_CLIENT_POOL: LazyLock<PinnedWebhookClientCache> = LazyLock::new(|| {
-    PinnedWebhookClientCache::new(
+static SPACE_WEBHOOK_CLIENT_POOL: LazyLock<PinnedHttpClientPool> = LazyLock::new(|| {
+    PinnedHttpClientPool::new(
         webhook_client_pool_max_capacity(),
         webhook_client_pool_ttl(),
     )
@@ -94,10 +49,7 @@ static SPACE_WEBHOOK_CLIENT_POOL: LazyLock<PinnedWebhookClientCache> = LazyLock:
 
 #[cfg(test)]
 fn pinned_webhook_client_pool_build_count(host: &str) -> u64 {
-    SPACE_WEBHOOK_CLIENT_POOL
-        .builds_by_host
-        .get(host)
-        .map_or(0, |count| *count)
+    SPACE_WEBHOOK_CLIENT_POOL.build_count_for_host(host)
 }
 
 fn fanout_concurrency(runtime: &SpaceHostRuntime) -> usize {
@@ -118,8 +70,9 @@ async fn get_or_build_pinned_space_webhook_client(
     timeout: Duration,
 ) -> Result<reqwest::Client, String> {
     SPACE_WEBHOOK_CLIENT_POOL
-        .get_or_build(validated, timeout)
+        .get_or_build_for_target(validated, Some(timeout), None)
         .await
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) async fn build_space_webhook_client(
@@ -131,9 +84,7 @@ pub(crate) async fn build_space_webhook_client(
             std::sync::OnceLock::new();
         let client = TEST_OVERRIDE_CLIENT
             .get_or_init(|| {
-                reqwest::Client::builder()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
+                outbound_http_client_builder()
                     .timeout(SPACE_WEBHOOK_TIMEOUT)
                     .build()
                     .expect("build test space notice HTTP client")
@@ -815,14 +766,16 @@ pub(crate) async fn fan_out_repo_removed_to_subscribers(
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
     use super::*;
 
     #[tokio::test]
     async fn pinned_space_webhook_client_ignores_env_proxies() {
         let host = "space-webhook-proxy-test.example";
-        crate::push_gateway::ssrf::test_support::assert_pinned_client_ignores_env_proxies(
+        crate::push_gateway::ssrf::test_support::assert_pinned_client_ignores_env_proxies_async(
             host,
-            |target_addr| {
+            |target_addr| async move {
                 let effective_url =
                     format!("https://{host}/xrpc/com.atproto.space.notifySpaceUpdate");
                 let validated = ValidatedGatewayTarget {
@@ -832,11 +785,9 @@ mod tests {
                     effective_url,
                     is_test_override: false,
                 };
-                futures::executor::block_on(get_or_build_pinned_space_webhook_client(
-                    &validated,
-                    SPACE_WEBHOOK_TIMEOUT,
-                ))
-                .expect("build pinned space webhook client")
+                get_or_build_pinned_space_webhook_client(&validated, SPACE_WEBHOOK_TIMEOUT)
+                    .await
+                    .expect("build pinned space webhook client")
             },
         )
         .await;
@@ -1002,77 +953,59 @@ mod tests {
             }
         };
 
-        let bounded = PinnedWebhookClientCache::new(2, Duration::from_secs(300));
+        let bounded = PinnedHttpClientPool::new(2, Duration::from_secs(300));
         let t1 = make_target("webhook-cap-1.example", "93.184.216.41:443");
         let t2 = make_target("webhook-cap-2.example", "93.184.216.42:443");
         let t3 = make_target("webhook-cap-3.example", "93.184.216.43:443");
 
         let _ = bounded
-            .get_or_build(&t1, SPACE_WEBHOOK_TIMEOUT)
+            .get_or_build_for_target(&t1, Some(SPACE_WEBHOOK_TIMEOUT), None)
             .await
             .unwrap();
         let _ = bounded
-            .get_or_build(&t2, SPACE_WEBHOOK_TIMEOUT)
+            .get_or_build_for_target(&t2, Some(SPACE_WEBHOOK_TIMEOUT), None)
             .await
             .unwrap();
-        bounded.cache.run_pending_tasks().await;
+        bounded.run_pending_tasks().await;
         // Touch t1 and flush moka maintenance so t2 becomes least-recently-used.
         let _ = bounded
-            .get_or_build(&t1, SPACE_WEBHOOK_TIMEOUT)
+            .get_or_build_for_target(&t1, Some(SPACE_WEBHOOK_TIMEOUT), None)
             .await
             .unwrap();
-        bounded.cache.run_pending_tasks().await;
+        bounded.run_pending_tasks().await;
         let _ = bounded
-            .get_or_build(&t3, SPACE_WEBHOOK_TIMEOUT)
+            .get_or_build_for_target(&t3, Some(SPACE_WEBHOOK_TIMEOUT), None)
             .await
             .unwrap();
-        bounded.cache.run_pending_tasks().await;
-        assert_eq!(bounded.cache.entry_count(), 2);
+        bounded.run_pending_tasks().await;
+        assert_eq!(bounded.entry_count(), 2);
 
         // t2 was evicted, so fetching it again rebuilds and increments its per-host counter.
         let _ = bounded
-            .get_or_build(&t2, SPACE_WEBHOOK_TIMEOUT)
+            .get_or_build_for_target(&t2, Some(SPACE_WEBHOOK_TIMEOUT), None)
             .await
             .unwrap();
-        assert_eq!(
-            bounded
-                .builds_by_host
-                .get("webhook-cap-2.example")
-                .map_or(0, |c| *c),
-            2
-        );
+        assert_eq!(bounded.build_count_for_host("webhook-cap-2.example"), 2);
 
-        let short_ttl = PinnedWebhookClientCache::new(8, Duration::from_millis(40));
+        let short_ttl = PinnedHttpClientPool::new(8, Duration::from_millis(40));
         let ttl_target = make_target("webhook-ttl.example", "93.184.216.44:443");
         let _ = short_ttl
-            .get_or_build(&ttl_target, SPACE_WEBHOOK_TIMEOUT)
+            .get_or_build_for_target(&ttl_target, Some(SPACE_WEBHOOK_TIMEOUT), None)
             .await
             .unwrap();
-        assert_eq!(
-            short_ttl
-                .builds_by_host
-                .get("webhook-ttl.example")
-                .map_or(0, |c| *c),
-            1
-        );
+        assert_eq!(short_ttl.build_count_for_host("webhook-ttl.example"), 1);
         tokio::time::sleep(Duration::from_millis(80)).await;
-        short_ttl.cache.run_pending_tasks().await;
+        short_ttl.run_pending_tasks().await;
         let _ = short_ttl
-            .get_or_build(&ttl_target, SPACE_WEBHOOK_TIMEOUT)
+            .get_or_build_for_target(&ttl_target, Some(SPACE_WEBHOOK_TIMEOUT), None)
             .await
             .unwrap();
-        assert_eq!(
-            short_ttl
-                .builds_by_host
-                .get("webhook-ttl.example")
-                .map_or(0, |c| *c),
-            2
-        );
+        assert_eq!(short_ttl.build_count_for_host("webhook-ttl.example"), 2);
     }
 
     #[tokio::test]
     async fn pinned_space_webhook_client_pool_is_isolated_from_shared_pool() {
-        let shared_pool = crate::push_gateway::ssrf::shared_pinned_http_client_pool();
+        let shared_pool = crate::net::ssrf::shared_pinned_http_client_pool();
 
         // 1. Webhook build must not populate or touch the shared 512-client pool.
         let host_a = "space-webhook-isolation-a.example";

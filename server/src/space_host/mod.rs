@@ -50,9 +50,8 @@ use sha2::{Digest as _, Sha256};
 use tokens::{ParsedToken, SpaceTokenClaims, SpaceTokenKind};
 
 use crate::{
-    push_gateway::ssrf::{
-        shared_pinned_http_client_pool, validate_https_url_async, ValidatedGatewayTarget,
-    },
+    net::ssrf::shared_pinned_http_client_pool,
+    push_gateway::ssrf::{validate_https_url_async, ValidatedGatewayTarget},
     storage::DbPool,
 };
 

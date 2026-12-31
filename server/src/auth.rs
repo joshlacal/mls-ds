@@ -810,16 +810,15 @@ impl AuthMiddleware {
                     http_client: reqwest::Client::builder()
                         .timeout(Duration::from_secs(10))
                         .redirect(reqwest::redirect::Policy::none())
+                        .no_proxy()
                         .build()
                         .unwrap_or_else(|_| reqwest::Client::new()),
                 })
                 .http_client
                 .clone()
         } else {
-            reqwest::Client::builder()
+            crate::net::ssrf::outbound_http_client_builder()
                 .timeout(Duration::from_secs(did_resolution_timeout_seconds))
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new())
         };
@@ -1493,7 +1492,7 @@ impl AuthMiddleware {
         host: &str,
         resolved_addrs: &[std::net::SocketAddr],
     ) -> Result<reqwest::Client, AuthError> {
-        crate::push_gateway::ssrf::shared_pinned_http_client_pool()
+        crate::net::ssrf::shared_pinned_http_client_pool()
             .get_or_build(
                 host,
                 resolved_addrs,
@@ -2094,7 +2093,7 @@ fn host_is_allowlisted(host: &str, allowlist: &[String]) -> bool {
 }
 
 fn ip_is_disallowed(ip: &std::net::IpAddr) -> bool {
-    !crate::push_gateway::ssrf::is_publicly_routable_ip(*ip)
+    !crate::net::ssrf::is_publicly_routable_ip(*ip)
 }
 
 fn kid_matches(vm_id: &str, kid: &str) -> bool {
