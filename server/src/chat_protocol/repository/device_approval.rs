@@ -62,14 +62,13 @@ pub(crate) enum DeviceApprovalFacadeError {
     Database(#[from] sqlx::Error),
 }
 
-#[allow(dead_code)]
 pub(crate) enum DeviceApprovalTransactionOutcome {
+    #[expect(
+        dead_code,
+        reason = "device_approval schema or domain field preserved for deserialization and protocol invariants"
+    )]
     First {
-        // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-        #[allow(dead_code)]
         target_did: String,
-        // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-        #[allow(dead_code)]
         target_device_id: Uuid,
         status: i32,
         response_bytes: Vec<u8>,
