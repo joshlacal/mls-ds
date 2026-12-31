@@ -319,6 +319,10 @@ impl ResetPrepareProbeForTest {
 
 #[derive(Debug)]
 pub(crate) enum ResetRepositoryError {
+    #[expect(
+        dead_code,
+        reason = "reset schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Database(sqlx::Error),
     ForeignTransaction,
     UnsupportedAuthority,
@@ -336,6 +340,10 @@ pub(crate) enum ResetRepositoryError {
     TrustedInstantMismatch,
     NonCanonicalOperation,
     NonCanonicalScope,
+    #[expect(
+        dead_code,
+        reason = "reset protocol error or state variant preserved for exhaustive mapping"
+    )]
     MissingPrincipal,
     MissingDevice,
     MissingDeviceKey,
@@ -434,11 +442,31 @@ pub(crate) enum ResetFacadeError {
     InvalidCanonicalMaterial,
     Repository(ResetRepositoryError),
     Prelude(PreludeError),
+    #[expect(
+        dead_code,
+        reason = "reset schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Primitive(AuthPrimitiveError),
     StateMachine(StateMachineError),
+    #[expect(
+        dead_code,
+        reason = "reset schema or domain field preserved for deserialization and protocol invariants"
+    )]
     ExecutionContext(ExecutionContextHydrationError),
+    #[expect(
+        dead_code,
+        reason = "reset schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Executor(ExecutorError),
+    #[expect(
+        dead_code,
+        reason = "reset schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Database(sqlx::Error),
+    #[expect(
+        dead_code,
+        reason = "reset schema or domain field preserved for deserialization and protocol invariants"
+    )]
     Delivery(super::delivery::DeliveryRepositoryError),
 }
 
@@ -658,6 +686,7 @@ pub(crate) struct AppliedResetOperation {
 }
 
 impl AppliedResetOperation {
+    #[expect(dead_code, reason = "reset staged protocol or integration-harness API")]
     pub(crate) fn response(&self) -> &ResetCanonicalResponse {
         &self.response
     }
@@ -1004,6 +1033,7 @@ pub(crate) struct LockedPendingResetRequestGuard {
     guard_digest: [u8; 32],
 }
 
+#[expect(dead_code, reason = "reset staged protocol or integration-harness API")]
 impl LockedPendingResetRequestGuard {
     pub(crate) fn reset_request_id(&self) -> Uuid {
         self.reset_request_id
@@ -1037,6 +1067,10 @@ impl LockedPendingResetRequestGuard {
 #[derive(Debug)]
 pub(crate) enum LockedResetRequestDisposition {
     Vacant,
+    #[expect(
+        dead_code,
+        reason = "reset protocol error or state variant preserved for exhaustive mapping"
+    )]
     Pending(LockedPendingResetRequestGuard),
     ExpiredReplacement(LockedPendingResetRequestGuard),
 }
@@ -1127,6 +1161,7 @@ pub(crate) struct LockedResetActivationAuthority {
 }
 
 impl LockedResetActivationAuthority {
+    #[expect(dead_code, reason = "reset staged protocol or integration-harness API")]
     pub(crate) fn request(&self) -> &LockedPendingResetRequestGuard {
         &self.request
     }
@@ -1180,6 +1215,13 @@ pub(crate) struct ExpiredResetReplacementProof {
     aggregate: LockedConversationStateGuard,
     transaction_id: Box<str>,
     trusted_instant: DateTime<Utc>,
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "reset struct field read by unit or test-support suites"
+        )
+    )]
     expired_request_id: Uuid,
     incoming_operation_id: Uuid,
     incoming_request_digest: [u8; 32],
@@ -1195,6 +1237,10 @@ pub(crate) struct ExpiredResetReplacementProof {
     admission_digest: [u8; 32],
 }
 
+#[expect(
+    dead_code,
+    reason = "reset replacement proof accessors preserved for audit and protocol invariants"
+)]
 impl ExpiredResetReplacementProof {
     pub(crate) fn expired_request_id(&self) -> Uuid {
         self.expired_request_id
@@ -1273,8 +1319,16 @@ impl ExpiredResetReplacementProof {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SealedResetTerminal {
     Unavailable,
-    Consumed { transition_id: Uuid },
-    Stale { transition_id: Uuid },
+    Consumed {
+        transition_id: Uuid,
+    },
+    #[expect(
+        dead_code,
+        reason = "reset protocol error or state variant preserved for exhaustive mapping"
+    )]
+    Stale {
+        transition_id: Uuid,
+    },
     Expired,
 }
 
@@ -1332,8 +1386,13 @@ struct PreparedResetAttempt {
     current_sequencer_term: i64,
 }
 
-// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "reset helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) async fn prepare_reset_request_authority(
     transaction: &mut Transaction<'_, Postgres>,
     prelude: PreparedBusinessPrelude,
@@ -1427,8 +1486,13 @@ pub(crate) async fn prepare_reset_request_authority_with_probe_for_test(
     finish_reset_request_authority(prepared)
 }
 
-// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "reset helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) async fn prepare_reset_activation_authority(
     transaction: &mut Transaction<'_, Postgres>,
     prelude: PreparedBusinessPrelude,
@@ -4218,6 +4282,10 @@ pub(super) mod test_support {
         authority.request
     }
 
+    #[cfg_attr(
+        all(test, not(feature = "test-support")),
+        expect(dead_code, reason = "reset staged protocol or integration-harness API")
+    )]
     pub(crate) fn authority_prior_for_test(
         authority: &LockedResetRequestAuthority,
     ) -> Option<PublicGroupSnapshotCoordinate> {

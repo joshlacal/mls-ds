@@ -118,6 +118,13 @@ pub(crate) enum SequentialDeviceRevocationError {
     #[error("device revocation savepoint release failed")]
     SavepointRelease(sqlx::Error),
     #[error("device revocation explicit savepoint rollback failed")]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "execution_context enum variant exercised by unit or test-support suites"
+        )
+    )]
     ExplicitRollback(sqlx::Error),
     #[error("device revocation operation and savepoint rollback both failed")]
     SavepointRollback {
@@ -129,6 +136,10 @@ pub(crate) enum SequentialDeviceRevocationError {
 impl SequentialDeviceRevocationError {
     /// Savepoint infrastructure failures require abandonment or rollback of the
     /// caller-owned outer transaction before it can be reused.
+    #[expect(
+        dead_code,
+        reason = "execution_context staged protocol or integration-harness API"
+    )]
     pub(crate) fn requires_outer_abort(&self) -> bool {
         matches!(
             self,
@@ -3312,6 +3323,13 @@ type DeviceRevocationCancellationHook = Box<
 impl PreparedDeviceRevocationBatchExecution<'_, '_> {
     /// Explicitly unwind the capsule savepoint before returning the borrowed
     /// outer transaction to its owner.
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "execution_context helper exercised by unit or test-support suites"
+        )
+    )]
     pub(crate) async fn rollback(self) -> Result<(), SequentialDeviceRevocationError> {
         self.savepoint
             .rollback()
@@ -3764,7 +3782,6 @@ pub(in crate::chat_protocol) fn run_welcome_terminal_context_family_semantic_pro
 /// the production batch planner; this witness is compiled in the real library
 /// configuration and keeps every opaque stage reachable as one typed path.
 #[cfg(feature = "chat-protocol-production-proof")]
-#[allow(dead_code)]
 fn g6_scope_bound_production_pipeline_typecheck() {
     let _ = super::core::prepare_g6_identity_scope;
     let _ = super::core::seal_g6_scope_authority;

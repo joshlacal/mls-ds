@@ -34,7 +34,7 @@ use openmls::prelude::{
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "chat-protocol-production-proof"))]
 use crate::chat_protocol::dpop::VerifiedChatDeviceRequest;
 use crate::chat_protocol::{
     dpop,
@@ -60,10 +60,45 @@ use crate::federation::receipt::{I13ControlReceiptInput, I13ReceiptSigner};
 #[cfg(any(test, feature = "chat-protocol-production-proof"))]
 use crate::chat_protocol::repository::auth::{authorize_signed_request, AuthorizationOutcome};
 
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 const NEST_ISSUER: &str = "did:web:recovery-proof.catbird.invalid";
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 const NEST_AUDIENCE: &str = "did:web:recovery-proof-client.catbird.invalid";
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 const NEST_KEY_ID: &str = "recovery-production-proof-nest";
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 const CHAT_INSTANCE: &str = "d9c68d9f-2cf3-45c2-8b5a-8fd599a3e940";
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 const EXTERNAL_BASE: &str = "https://recovery-proof.catbird.invalid";
 const CONTRACT_VECTORS: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -512,6 +547,13 @@ fn build_real_creation_entry(
     })
 }
 
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 pub(super) struct DurableRecoveryFixture {
     pub(super) identity: FixtureIdentity,
     pub(super) conversation_id: Uuid,
@@ -526,6 +568,13 @@ pub(super) struct DurableRecoveryFixture {
 /// acceptance, and Add-kind recovery fulfillment. The target Replace request
 /// itself is intentionally not opened here: the production runner must make,
 /// authorize, and commit that client request.
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 pub(super) struct DurableRecoveryFulfillmentFixture {
     pub(super) requester: FixtureIdentity,
     pub(super) fulfiller: FixtureIdentity,
@@ -2096,6 +2145,13 @@ fn build_available_key_package(
 /// production-validated available KeyPackage.  It intentionally does not open
 /// a Recovery request; callers must obtain the real DPoP/repository authority
 /// and take that path themselves.
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 pub(super) async fn seed_durable_recovery_fixture(
     pool: &PgPool,
     trusted_instant: &TrustedRequestInstant,
@@ -2109,6 +2165,13 @@ pub(super) async fn seed_durable_recovery_fixture(
 /// pre-existing immutable relationship fallback can be used honestly; it does
 /// not create relationship-policy rows, repository authorities, preludes, or
 /// completion material.
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 pub(super) async fn seed_durable_recovery_fixture_for_identity(
     pool: &PgPool,
     trusted_instant: &TrustedRequestInstant,
@@ -2117,6 +2180,13 @@ pub(super) async fn seed_durable_recovery_fixture_for_identity(
     seed_durable_recovery_fixture_with_pending(pool, trusted_instant, identity, None, false).await
 }
 
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 pub(super) async fn seed_durable_recovery_fixture_with_pending(
     pool: &PgPool,
     trusted_instant: &TrustedRequestInstant,
@@ -2260,6 +2330,13 @@ pub(super) async fn seed_durable_recovery_fixture_with_pending(
 /// persisted two-party RecoveryReservation/RecoveryFulfillment fallback pair;
 /// this helper deliberately neither manufactures nor copies relationship
 /// evidence, and never constructs a relationship authority.
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 pub(super) async fn seed_durable_recovery_fulfillment_fixture_for_identities(
     pool: &PgPool,
     trusted_instant: &TrustedRequestInstant,
@@ -2301,8 +2378,6 @@ pub(super) async fn seed_remote_home_recovery_fulfillment_fixture_for_identities
     .await
 }
 
-// Retained for test-support / integration test harnesses.
-#[allow(dead_code)]
 pub(super) struct DurableLeaflessGroupFixture {
     pub(super) admin: FixtureIdentity,
     pub(super) departing: Option<FixtureIdentity>,
@@ -2311,8 +2386,6 @@ pub(super) struct DurableLeaflessGroupFixture {
     pub(super) entry_count: i64,
 }
 
-// Retained for test-support / integration test harnesses.
-#[allow(dead_code)]
 pub(super) async fn seed_remote_home_leafless_group_fixture(
     pool: &PgPool,
     trusted_instant: &TrustedRequestInstant,
@@ -3007,6 +3080,13 @@ pub(super) async fn seed_remote_home_leafless_group_fixture(
     }
 }
 
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 pub(super) async fn seed_recovery_package_reuse_fixture(
     pool: &PgPool,
     trusted_instant: &TrustedRequestInstant,
@@ -3438,6 +3518,13 @@ async fn seed_two_member_fixture(
 /// One fresh, real cryptographic identity.  Database setup is intentionally
 /// separate: runners seed this exact public tuple in the gate DB before asking
 /// `authorize` to consume replay evidence.
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 pub(super) struct FixtureIdentity {
     pub(super) did: String,
     pub(super) device_id: Uuid,
@@ -3448,6 +3535,13 @@ pub(super) struct FixtureIdentity {
     proof_jkt: String,
 }
 
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 pub(super) struct SignedRecoveryEnvelope {
     pub(super) operation_id: Uuid,
     pub(super) raw_wrapper: Vec<u8>,
@@ -3548,6 +3642,13 @@ impl FixtureIdentity {
         self.signing_key.verifying_key().to_bytes()
     }
 
+    #[cfg_attr(
+        all(test, not(feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+        )
+    )]
     pub(super) fn dpop_jkt(&self) -> &str {
         &self.proof_jkt
     }
@@ -3603,6 +3704,13 @@ pub(super) async fn seed_identity(
 /// verifier, decode the exact canonical signed mutation, then have the real
 /// authorizer consume both replay identities and lock the stored device/key.
 #[cfg(any(test, feature = "chat-protocol-production-proof"))]
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 pub(super) async fn authorize(
     pool: &PgPool,
     identity: &FixtureIdentity,
@@ -3638,6 +3746,13 @@ pub(super) async fn authorize(
     }
 }
 
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 pub(super) async fn admit_entry_read(
     pool: &PgPool,
     identity: &FixtureIdentity,
@@ -3652,6 +3767,13 @@ pub(super) async fn admit_entry_read(
     .await
 }
 
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 pub(super) async fn admit_read(
     pool: &PgPool,
     identity: &FixtureIdentity,
@@ -3731,6 +3853,13 @@ pub(super) fn leaf_recovery_request(
     )
 }
 
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 pub(super) fn leaf_recovery_cancellation(
     identity: &FixtureIdentity,
     request_id: Uuid,
@@ -3904,6 +4033,13 @@ fn jwk_thumbprint(jwk: &Value) -> Result<String, String> {
     )))
 }
 
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 fn sign_jwt(header: Value, claims: Value, key: &P256SigningKey) -> Result<String, String> {
     let header = URL_SAFE_NO_PAD.encode(
         serde_json::to_vec(&header).map_err(|error| format!("serialize JWT header: {error}"))?,
@@ -3919,6 +4055,13 @@ fn sign_jwt(header: Value, claims: Value, key: &P256SigningKey) -> Result<String
     ))
 }
 
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 fn sign_dpop(
     key: &P256SigningKey,
     jwk: &Value,
@@ -3942,6 +4085,13 @@ fn sign_dpop(
 
 /// Fresh signed Creation input without any durable aggregate or authority.
 /// The facade must create and authorize every resulting row itself.
+#[cfg_attr(
+    all(test, not(feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "shared production_proof_fixture fixture helper used by a subset of test or proof suites"
+    )
+)]
 pub(super) fn creation_envelope(
     creator: &FixtureIdentity,
     conversation_id: Uuid,

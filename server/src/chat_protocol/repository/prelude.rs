@@ -49,8 +49,10 @@ pub(crate) enum PreludeError {
     #[error("a required device key row is missing")]
     MissingDeviceKey,
     #[error("the locked actor no longer matches request authority")]
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "prelude protocol error or state variant preserved for exhaustive mapping"
+    )]
     AuthorityBindingMismatch,
     #[error("operation ID is already bound to different immutable material")]
     OperationIdConflict,
@@ -558,9 +560,21 @@ pub(crate) fn endpoint_has_operation_claim(endpoint: &str) -> bool {
     )
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "prelude helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) enum OperationArbitration {
+    #[cfg_attr(
+        all(test, not(feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "prelude schema or domain field preserved for deserialization and protocol invariants"
+        )
+    )]
     Replay(ReplayCandidate),
     First(OperationReservationGuard),
 }
@@ -578,15 +592,19 @@ pub(crate) enum PreparedReplenishmentOperation {
 }
 
 #[allow(clippy::large_enum_variant)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "prelude staged protocol or integration-harness API"
+)]
 pub(crate) enum PreparedBlobOperation {
     First(PreparedBlobPrelude),
     Replay(CompletedIdempotentResponse),
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "prelude staged protocol or integration-harness API"
+)]
 pub(crate) struct PreparedBlobPrelude {
     authority: VerifiedChatDeviceRequest,
     business: PreparedBusinessPrelude,
@@ -621,8 +639,10 @@ pub(crate) struct OperationReplayGuard {
     binding: OperationClaimBinding,
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "prelude replay candidate fields preserved for idempotency arbitration"
+)]
 pub(crate) struct ReplayCandidate {
     transaction_id: String,
     binding: OperationClaimBinding,
@@ -1102,15 +1122,15 @@ impl PreparedTypingOperation {
     }
 }
 
+#[expect(
+    dead_code,
+    reason = "prelude staged protocol or integration-harness API"
+)]
 impl PreparedChatOperation {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn authority(&self) -> &VerifiedChatDeviceRequest {
         &self.authority
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn scope(&self) -> &ScopeBoundBusinessAuthority {
         &self.scope
     }
@@ -1242,8 +1262,10 @@ impl EnrollmentBootstrapEffectAuthority<'_> {
     pub(crate) fn trusted_instant(&self) -> DateTime<Utc> {
         self.scope.trusted_instant()
     }
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "prelude staged protocol or integration-harness API"
+    )]
     pub(crate) fn current_jkt(&self) -> Option<&str> {
         self.authority.dpop_jkt().map(|k| k.as_str())
     }
@@ -1519,8 +1541,10 @@ pub(in crate::chat_protocol::repository) enum RecoveryPreludePersistenceMode {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "prelude protocol error or state variant preserved for exhaustive mapping"
+)]
 pub(in crate::chat_protocol::repository) enum RecoveryPreludeClientExpiryError {
     CancellationConflict,
     RecoveryNotFound,
@@ -2385,8 +2409,13 @@ impl PreparedBusinessPrelude {
     }
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "prelude helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) async fn arbitrate_operation(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
@@ -2743,62 +2772,19 @@ pub(crate) async fn prepare_typing_admission(
     })
 }
 
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
-pub(crate) async fn prepare_blob_operation(
-    transaction: &mut Transaction<'_, Postgres>,
-    admission: auth::SignedOperationAdmission,
-    endpoint_nsid: &'static str,
-    mutation_kind: SignedMutationKind,
-) -> Result<PreparedBlobOperation, PreludeError> {
-    let prepared = prepare_signed_operation(transaction, admission).await?;
-    match prepared.into_state() {
-        PreparedSignedOperationState::Replay { authority, replay } => {
-            if authority.endpoint().as_str() != endpoint_nsid
-                || authority.mutation().kind() != mutation_kind
-            {
-                return Err(PreludeError::ClaimIntegrity);
-            }
-            validate_operation_replay_claim(transaction, &replay).await?;
-            auth::lock_signed_operation_replay_identity(transaction, &authority).await?;
-            let response = auth::load_validated_completed_blob_replay(transaction, &authority)
-                .await?
-                .ok_or(PreludeError::ClaimIntegrity)?;
-            Ok(PreparedBlobOperation::Replay(response))
-        }
-        PreparedSignedOperationState::First {
-            authority,
-            reservation,
-        } => {
-            if authority.endpoint().as_str() != endpoint_nsid
-                || authority.mutation().map(|value| value.kind()) != Some(mutation_kind)
-            {
-                return Err(PreludeError::ClaimIntegrity);
-            }
-            let business = prepare_actor_prelude(transaction, &authority, reservation).await?;
-            Ok(PreparedBlobOperation::First(PreparedBlobPrelude {
-                authority,
-                business,
-            }))
-        }
-    }
-}
-
+#[expect(
+    dead_code,
+    reason = "prelude staged protocol or integration-harness API"
+)]
 impl PreparedBlobPrelude {
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn authority(&self) -> &VerifiedChatDeviceRequest {
         &self.authority
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn scope_authority(&self) -> &ScopeBoundBusinessAuthority {
         self.business.scope_authority()
     }
 
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
     pub(crate) fn into_execution_parts(
         self,
     ) -> (
@@ -3125,22 +3111,6 @@ pub(crate) async fn prepare_identity_scope_prelude(
         authority: ScopeBoundBusinessAuthority { locked: business },
         operation,
     })
-}
-
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
-pub(crate) async fn validate_replay(
-    transaction: &mut Transaction<'_, Postgres>,
-    authority: &VerifiedChatDeviceRequest,
-    replay: ReplayCandidate,
-) -> Result<CompletedIdempotentResponse, PreludeError> {
-    let transaction_id: String = sqlx::query_scalar("SELECT txid_current()::text")
-        .fetch_one(&mut **transaction)
-        .await?;
-    if replay.transaction_id != transaction_id || !replay.binding.matches_authority(authority)? {
-        return Err(PreludeError::ForeignTransaction);
-    }
-    Ok(replay.response)
 }
 
 impl OperationClaimBinding {

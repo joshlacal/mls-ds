@@ -65,11 +65,6 @@ use sha2::{Digest, Sha256};
 
 use super::validation::CanonicalTimestamp;
 
-/// Version of the canonical chat JSON encoding frozen by Checkpoint C1.
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
-pub(crate) const CANONICAL_CHAT_JSON_VERSION: u16 = 1;
-
 const CHAT_NSID: &str = "blue.catbird.chat.defs";
 const TYPE_PREFIX: &str = "blue.catbird.chat.defs#";
 /// Hard pre-normalization transport cap: the largest closed projection is
@@ -105,8 +100,13 @@ impl CanonicalChatJsonV1 {
     }
 
     /// Lowercase hexadecimal SHA-256 of the canonical bytes.
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "read_projection helper exercised by unit or test-support suites"
+        )
+    )]
     pub(crate) fn sha256_hex(&self) -> String {
         let mut out = String::with_capacity(64);
         for byte in self.sha256 {
@@ -2924,8 +2924,13 @@ fn recovery_work_superseded_by_revocation_dto(
 /// Project the retained recovery-work source to the generated
 /// `RecoveryWorkView` union. The DTO status is derived from the closed
 /// terminal arm, so every arm is consistent with its status by construction.
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(any(test, feature = "test-support")),
+    expect(
+        dead_code,
+        reason = "read_projection helper exercised by unit or test-support suites"
+    )
+)]
 pub(crate) fn recovery_work(
     source: &RetainedRecoveryWorkProjectionSource,
 ) -> Result<chat_dto::RecoveryWorkView, ProjectionError> {

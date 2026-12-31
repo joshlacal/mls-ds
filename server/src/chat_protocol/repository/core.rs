@@ -113,8 +113,10 @@ impl AllocatedProjectionRevisionGuard {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-// Retained for test/feature-gated surfaces (tests, test-support, or sim).
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "core protocol error or state variant preserved for exhaustive mapping"
+)]
 pub(crate) enum LockedRecoveryPackageStatus {
     Available,
     Reserved,
@@ -626,8 +628,10 @@ pub(crate) enum WelcomeLockError {
     #[error("clean-chat Welcome immutable or terminal graph is inconsistent")]
     ReadSetMismatch,
     #[error("clean-chat Welcome locked row is out of domain")]
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "core protocol error or state variant preserved for exhaustive mapping"
+    )]
     OutOfDomain,
     #[error("clean-chat Welcome guard invariant was violated")]
     GuardInvariant,
@@ -1229,8 +1233,10 @@ impl LockedRevocationFanoutGuard {
     }
 
     #[cfg(test)]
-    // Retained for test-support / integration test harnesses.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        all(test, not(feature = "test-support")),
+        expect(dead_code, reason = "core staged protocol or integration-harness API")
+    )]
     pub(crate) fn for_test(
         transaction_id: String,
         target_did: String,
@@ -2341,8 +2347,10 @@ fn revocation_fanout_manifest_digest(
 #[derive(Debug, Error)]
 pub(crate) enum RevocationScopeHydrationError {
     #[error("revocation target device is absent")]
-    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "core protocol error or state variant preserved for exhaustive mapping"
+    )]
     TargetMissing,
     #[error("revocation scope contains an out-of-domain durable row")]
     OutOfDomain,
@@ -2732,8 +2740,10 @@ impl LockedConversationHeadGuard {
     }
 
     #[cfg(test)]
-    // Retained for test-support / integration test harnesses.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        all(test, not(feature = "test-support")),
+        expect(dead_code, reason = "core staged protocol or integration-harness API")
+    )]
     pub(crate) fn for_test(
         transaction_id: String,
         conversation_id: Uuid,
@@ -3042,8 +3052,10 @@ impl LockedConversationStateGuard {
         self.locked_snapshot_digest.as_ref()
     }
 
-    // Retained for test-support / integration test harnesses.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        all(test, not(feature = "test-support")),
+        expect(dead_code, reason = "core staged protocol or integration-harness API")
+    )]
     #[cfg(test)]
     pub(crate) fn for_test(
         state: ConversationState,
@@ -3262,8 +3274,10 @@ impl LockedRecoveryPackageGuard {
 
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    // Retained for test-support / integration test harnesses.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        all(test, not(feature = "test-support")),
+        expect(dead_code, reason = "core staged protocol or integration-harness API")
+    )]
     pub(crate) fn for_test(
         transaction_id: String,
         conversation_id: Uuid,
@@ -3335,8 +3349,6 @@ fn uuid_is_canonical_v4(value: Uuid) -> bool {
 // digest is accepted.
 // ===========================================================================
 
-// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
-#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum RecoveryPackageHydrationError {
     #[error("clean-chat recovery package is absent")]
@@ -3556,7 +3568,7 @@ fn validate_locked_recovery_package_artifact(
 /// Lock the deterministic first available KeyPackage for an exact active
 /// device/key generation. The existing conversation head is the serialization
 /// root and supplies the one trusted instant shared by sibling guards.
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn hydrate_locked_available_recovery_package(
     transaction: &mut Transaction<'_, Postgres>,
     head: &LockedConversationHeadGuard,
@@ -3587,7 +3599,7 @@ pub(crate) async fn hydrate_locked_available_recovery_package(
 /// request/reservation must bind the repository-derived successor rather than
 /// a caller-selected coordinate. The ordinary requestLeafRecovery loader above
 /// deliberately remains bound to the current locked head.
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn hydrate_locked_available_acceptance_package(
     transaction: &mut Transaction<'_, Postgres>,
     head: &LockedConversationHeadGuard,
@@ -3831,7 +3843,6 @@ async fn hydrate_locked_available_recovery_package_at_coordinate(
 /// Lock one exact active reservation and its reserved KeyPackage, then match
 /// every durable binding against independently re-verified recovery hydration
 /// under the same conversation-head lock.
-#[allow(dead_code)]
 pub(crate) async fn hydrate_locked_reserved_recovery_package(
     transaction: &mut Transaction<'_, Postgres>,
     head: &LockedConversationHeadGuard,
@@ -4061,10 +4072,9 @@ pub(crate) async fn hydrate_locked_reserved_recovery_package(
 // ===========================================================================
 
 /// Failure modes of [`hydrate_locked_conversation_head`].
-// `#[allow(dead_code)]` on the G2 additions until the H2 conversation handlers
+// `` on the G2 additions until the H2 conversation handlers
 // call the hydrator in (the "unused until wired" convention the H1 repository
 // modules use); the live-DB suite already exercises every arm.
-#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum ConversationHeadHydrationError {
     /// No live `chat.conversations` row (with its current `chat.generation_states`
@@ -4098,7 +4108,6 @@ pub(crate) enum ConversationHeadHydrationError {
 /// `HydrationAuthority` head-equality checks. `LockedConversationHeadGuard::from_locked_row`
 /// accepts any non-zero digest (it does not recompute one), so this function is
 /// the sole definition of the head witness's identity within a transaction.
-#[allow(dead_code)]
 fn conversation_head_guard_digest(
     transaction_id: &str,
     conversation_id: Uuid,
@@ -4154,7 +4163,6 @@ fn conversation_head_guard_digest(
 /// millisecond), shared with the entry `received_at` and every sibling guard so
 /// the planner's head/entry/authority equality checks hold; a sub-millisecond or
 /// otherwise non-canonical value fails guard construction with `GuardInvariant`.
-#[allow(dead_code)]
 pub(crate) async fn hydrate_locked_conversation_head(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -4251,8 +4259,6 @@ pub(crate) async fn hydrate_locked_conversation_head(
     .ok_or(ConversationHeadHydrationError::GuardInvariant)
 }
 
-// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
-#[allow(dead_code)]
 fn safe_protocol_u64(value: i64) -> Result<u64, ConversationHeadHydrationError> {
     u64::try_from(value)
         .ok()
@@ -4270,7 +4276,6 @@ fn safe_protocol_u64(value: i64) -> Result<u64, ConversationHeadHydrationError> 
 // ===========================================================================
 
 /// Failure modes of [`hydrate_locked_direct_conversation_lookup`].
-#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum DirectConversationLookupError {
     /// The two DIDs are not a canonical `did_low < did_high` bare-DID pair.
@@ -4307,7 +4312,6 @@ pub(crate) enum DirectConversationLookupError {
 ///
 /// `locked_at` is the caller's single canonical whole-ms trusted request instant
 /// (shared with the sibling guards and cross-checked in `plan_creation`).
-#[allow(dead_code)]
 pub(crate) async fn hydrate_locked_direct_conversation_lookup(
     transaction: &mut Transaction<'_, Postgres>,
     did_low: &str,
@@ -4452,7 +4456,6 @@ pub(crate) async fn hydrate_locked_direct_conversation_lookup(
 }
 
 /// Failure modes of [`hydrate_locked_creation_head`].
-#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum CreationHeadHydrationError {
     /// A `chat.conversations` row already exists for the proposed id — creation
@@ -4481,7 +4484,6 @@ pub(crate) enum CreationHeadHydrationError {
 /// creators before they reach the insert.
 ///
 /// `locked_at` is the caller's single canonical whole-ms trusted request instant.
-#[allow(dead_code)]
 pub(crate) async fn hydrate_locked_creation_head(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -4520,8 +4522,6 @@ pub(crate) async fn hydrate_locked_creation_head(
     .ok_or(CreationHeadHydrationError::GuardInvariant)
 }
 
-// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
-#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum InvitationQuotaHydrationError {
     #[error("clean-chat invitation quota scope is not canonical")]
@@ -4667,10 +4667,9 @@ fn quota_count(value: i64) -> Result<u64, InvitationQuotaHydrationError> {
 // ===========================================================================
 
 /// Failure modes of [`hydrate_locked_public_state`].
-// `#[allow(dead_code)]` until the H2 conversation handlers / the G1 aggregate
+// `` until the H2 conversation handlers / the G1 aggregate
 // call the hydrator (the "unused until wired" convention); the live-DB suite
 // exercises every arm.
-#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum PublicStateHydrationError {
     /// No live `chat.conversations` row (with its current `chat.generation_states`
@@ -4695,6 +4694,13 @@ pub(crate) enum PublicStateHydrationError {
     #[error("clean-chat public state does not match the already-locked head")]
     LockedHeadMismatch,
     #[error("clean-chat conversation head hydration failed: {0}")]
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "core enum variant exercised by unit or test-support suites"
+        )
+    )]
     Head(ConversationHeadHydrationError),
     /// The locked row-set did not satisfy the guard invariant (e.g. a
     /// caller-supplied `locked_at` that is not a whole millisecond, or an empty
@@ -4713,7 +4719,6 @@ pub(crate) enum PublicStateHydrationError {
 /// the SAME locked read. `seal_locked_public_state_hydration` accepts any
 /// non-zero digest (it does not recompute one), so this function is the sole
 /// definition of the public-state witness's identity within a transaction.
-#[allow(dead_code)]
 fn public_state_hydration_guard_digest(
     transaction_id: &str,
     coordinate: &PublicGroupSnapshotCoordinate,
@@ -4764,7 +4769,7 @@ fn public_state_hydration_guard_digest(
 /// `locked_at` is the caller's single canonical whole-ms trusted request instant,
 /// shared with the sibling head/authority guards; a sub-millisecond value fails
 /// guard construction with `GuardInvariant`.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn hydrate_locked_public_state(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -4786,7 +4791,6 @@ pub(crate) async fn hydrate_locked_public_state(
 /// No second `FOR UPDATE` is issued here. The caller's conversation-head guard
 /// is the sole serialization point; this query reads only its exact
 /// generation/state-version and proves it is executing in the same transaction.
-#[allow(dead_code)]
 pub(crate) async fn hydrate_public_state_under_locked_head(
     transaction: &mut Transaction<'_, Postgres>,
     head: &LockedConversationHeadGuard,
@@ -4934,8 +4938,6 @@ pub(crate) async fn hydrate_public_state_under_locked_head(
     .ok_or(PublicStateHydrationError::GuardInvariant)
 }
 
-// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
-#[allow(dead_code)]
 fn safe_public_state_u64(value: i64) -> Result<u64, PublicStateHydrationError> {
     u64::try_from(value)
         .ok()
@@ -4993,7 +4995,6 @@ pub(crate) enum ControlEvidenceLoadError {
 /// (`FOR UPDATE OF c` on `chat.conversations`) that pins the historical suffix, so
 /// a plain read is consistent. `authority` MUST be the read-time authority minted
 /// from that same locked head.
-#[allow(dead_code)]
 pub(crate) async fn load_historical_control_evidence(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &HistoricalRehydrationAuthority,
@@ -5597,7 +5598,6 @@ async fn historical_request_receipt_key(
 // ===========================================================================
 
 /// Failure modes of [`load_leaf_hydration_rows`].
-#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum LeafHydrationError {
     /// A stored `chat.member_devices` column fell outside the protocol domain
@@ -5636,7 +5636,6 @@ pub(crate) enum LeafHydrationError {
 /// No `FOR UPDATE`: the caller already holds the head lock (`FOR UPDATE OF c` on
 /// `chat.conversations`) that pins the current generation and its immutable
 /// `chat.member_devices` suffix, and `binding` was hydrated under that same lock.
-#[allow(dead_code)]
 pub(crate) async fn load_leaf_hydration_rows(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -5723,7 +5722,6 @@ pub(crate) async fn load_leaf_hydration_rows(
 // ===========================================================================
 
 /// Failure modes of [`load_participant_hydration_rows`].
-#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum ParticipantHydrationError {
     /// A stored `chat.participants` column fell outside the protocol domain (a
@@ -5903,7 +5901,6 @@ async fn hydrate_participant_row_prefetched(
 /// as the rest of the aggregate. No `FOR UPDATE`: the caller already holds the
 /// head lock (`FOR UPDATE OF c` on `chat.conversations`) that pins the current
 /// membership suffix, and `chat.entries` is append-only + immutable.
-#[allow(dead_code)]
 pub(crate) async fn load_participant_hydration_rows(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &HistoricalRehydrationAuthority,
@@ -5981,7 +5978,6 @@ pub(crate) async fn load_participant_hydration_rows(
 // ===========================================================================
 
 /// Failure modes of [`load_interval_hydration_rows`].
-#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum IntervalHydrationError {
     /// A stored `chat.application_intervals` column fell outside the protocol
@@ -6032,7 +6028,6 @@ impl From<ControlEvidenceLoadError> for IntervalHydrationError {
 /// as the rest of the aggregate. No `FOR UPDATE`: the caller already holds the
 /// head lock (`FOR UPDATE OF c` on `chat.conversations`) that pins the interval
 /// suffix, and `chat.entries` is append-only + immutable.
-#[allow(dead_code)]
 pub(crate) async fn load_interval_hydration_rows(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &HistoricalRehydrationAuthority,
@@ -6211,7 +6206,6 @@ fn interval_bytes32(value: Vec<u8>) -> Result<[u8; 32], IntervalHydrationError> 
 // ===========================================================================
 
 /// Failure modes of [`load_producer_transition_evidence`].
-#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum ProducerHydrationError {
     /// No conversation (or no current generation-state matching its
@@ -6260,7 +6254,6 @@ impl From<ControlEvidenceLoadError> for ProducerHydrationError {
 /// as the rest of the aggregate. No `FOR UPDATE`: the caller already holds the
 /// head lock (`FOR UPDATE OF c` on `chat.conversations`) that pins the current
 /// generation-state row and the immutable `chat.entries` suffix.
-#[allow(dead_code)]
 pub(crate) async fn load_producer_transition_evidence(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &HistoricalRehydrationAuthority,
@@ -6334,7 +6327,6 @@ pub(crate) async fn load_producer_transition_evidence(
 // ===========================================================================
 
 /// Failure modes of [`load_metadata_provenance`].
-#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum MetadataHydrationError {
     /// The current head, transition kind, lifecycle, or selected predecessor is
@@ -6396,7 +6388,10 @@ pub(crate) struct RetainedMetadataCandidate {
     pub(crate) transition_id: Uuid,
     pub(crate) generation: u64,
     pub(crate) seq: u64,
-    #[allow(dead_code)] // carried only to prove that selection never orders by time
+    #[expect(
+        dead_code,
+        reason = "core schema or domain field preserved for deserialization and protocol invariants"
+    )]
     pub(crate) accepted_at: DateTime<Utc>,
 }
 
@@ -6605,7 +6600,6 @@ struct RetainedMetadataHeadRow {
 /// head lock (`FOR UPDATE OF c` on `chat.conversations`) that pins the current
 /// generation-state and the immutable `chat.entries`/`chat.metadata_snapshots`
 /// suffix.
-#[allow(dead_code)]
 pub(crate) async fn load_metadata_provenance(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &HistoricalRehydrationAuthority,
@@ -6764,7 +6758,6 @@ fn metadata_positive_u64(value: i64) -> Result<u64, MetadataHydrationError> {
 // ===========================================================================
 
 /// Failure modes of [`load_recovery_work_hydration_rows`].
-#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum RecoveryHydrationError {
     /// A stored recovery/reservation column fell outside the protocol domain (a
@@ -6784,6 +6777,10 @@ pub(crate) enum RecoveryHydrationError {
     /// Reserved for a future closed-lexicon terminal status that has not yet
     /// acquired a reconstruction arm. Current schema statuses never select it.
     #[error("clean-chat recovery terminal status is unsupported")]
+    #[expect(
+        dead_code,
+        reason = "core protocol error or state variant preserved for exhaustive mapping"
+    )]
     UnsupportedTerminal,
     /// A status selected an incomplete, unrelated, or request/reservation-
     /// disagreeing terminal column arm.
@@ -7278,7 +7275,6 @@ pub(crate) fn recovery_signed_origin_authority_matches_durable(
 /// as the rest of the aggregate. No `FOR UPDATE`: the caller already holds the
 /// head lock (`FOR UPDATE OF c` on `chat.conversations`) that pins the current
 /// generation and the immutable `chat.entries` / projection suffix.
-#[allow(dead_code)]
 pub(crate) async fn load_recovery_work_hydration_rows(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &HistoricalRehydrationAuthority,
@@ -8300,8 +8296,6 @@ fn canonical_millis(value: DateTime<Utc>) -> String {
 // no timestamp or coordinate candidate search is permitted.
 // ===========================================================================
 
-// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
-#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum WelcomeHydrationError {
     #[error("clean-chat Welcome durable column is out of domain")]
@@ -8564,7 +8558,6 @@ struct LockedWelcomeTerminalRow {
 /// authenticated device/business authority and the conversation aggregate.
 /// The select takes only the delivery lock; it never performs candidate
 /// discovery or acquires a conversation lock after a delivery-first claim.
-#[allow(dead_code)]
 pub(crate) async fn lock_welcome_terminal(
     transaction: &mut Transaction<'_, Postgres>,
     aggregate: &LockedConversationStateGuard,
@@ -8880,7 +8873,6 @@ pub(crate) async fn lock_welcome_terminal(
 /// Load every Welcome for one conversation from its exact bundle/delivery row
 /// pair. Terminal dispositions are selected by their direct durable cause
 /// columns; pending rows require the complete disposition shape to be absent.
-#[allow(dead_code)]
 pub(crate) async fn load_welcome_hydration_rows(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &HistoricalRehydrationAuthority,
@@ -9296,8 +9288,6 @@ fn canonical_welcome_coordinate_matches(
 // the re-minted evidence; no digest-only trust or placeholder evidence exists.
 // ===========================================================================
 
-// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
-#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum WorkTerminalHydrationError {
     #[error("clean-chat terminal evidence is absent")]
@@ -9314,9 +9304,14 @@ pub(crate) enum WorkTerminalHydrationError {
     Database(#[from] sqlx::Error),
 }
 
-// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
-#[allow(dead_code)]
 pub(crate) enum WorkTerminalRequestSource<'a> {
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            dead_code,
+            reason = "core enum variant exercised by unit or test-support suites"
+        )
+    )]
     Control {
         request_digest: &'a [u8],
         signed_request_bytes: &'a [u8],
@@ -9331,8 +9326,6 @@ pub(crate) enum WorkTerminalRequestSource<'a> {
     },
 }
 
-// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
-#[allow(dead_code)]
 pub(crate) enum WorkTerminalLocator<'a> {
     Transition {
         transition_id: Uuid,
@@ -9388,7 +9381,6 @@ pub(crate) fn resolve_single_terminal_candidate<T>(
 /// For Expiry, the owning B-E loader remains responsible for selecting the
 /// persisted timestamp; this dispatcher validates and preserves that timestamp
 /// as the typed terminal arm. Callers never construct evidence directly.
-#[allow(dead_code)]
 pub(crate) async fn load_work_terminal_hydration_row(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &HistoricalRehydrationAuthority,
@@ -9700,7 +9692,6 @@ const LEAVE_REQUEST_ENTRY_KIND: &str = "blue.catbird.chat.defs#leaveRequestEntry
 
 /// Failure modes of [`load_reset_request_hydration_rows`] /
 /// [`load_leave_request_hydration_rows`].
-#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum ResetLeaveHydrationError {
     /// A stored reset/leave column fell outside the protocol domain (a DID/UUID
@@ -9742,6 +9733,10 @@ pub(crate) enum ResetLeaveHydrationError {
     /// `WorkTerminalHydrationRow` reconstruction is the NEXT-STEP follow-up. Fail
     /// closed until that arm is reconstructed + tested.
     #[error("clean-chat reset/leave terminal status is not yet reconstructed")]
+    #[expect(
+        dead_code,
+        reason = "core protocol error or state variant preserved for exhaustive mapping"
+    )]
     UnsupportedTerminal,
     #[error("clean-chat reset/leave hydration database error: {0}")]
     Database(#[from] sqlx::Error),
@@ -10101,7 +10096,6 @@ async fn load_control_request_terminal_by_digest(
 ///
 /// `authority` MUST be the read-time authority minted from the SAME locked head as
 /// the rest of the aggregate.
-#[allow(dead_code)]
 pub(crate) async fn load_reset_request_hydration_rows(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &HistoricalRehydrationAuthority,
@@ -10339,7 +10333,6 @@ pub(crate) async fn load_reset_request_hydration_rows(
 ///
 /// `authority` MUST be the read-time authority minted from the SAME locked head as
 /// the rest of the aggregate.
-#[allow(dead_code)]
 pub(crate) async fn load_leave_request_hydration_rows(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &HistoricalRehydrationAuthority,
@@ -10672,8 +10665,6 @@ pub(crate) fn require_terminal_timestamp(
 // timestamp search may substitute another close transition.
 // ===========================================================================
 
-// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
-#[allow(dead_code)]
 #[derive(Debug, Error)]
 pub(crate) enum TerminalProofHydrationError {
     #[error("clean-chat schedule terminal proof column is out of domain")]
@@ -10835,8 +10826,6 @@ pub(crate) fn canonicalize_terminal_proof_hydration_rows(
     Ok(rows)
 }
 
-// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
-#[allow(dead_code)]
 pub(crate) async fn load_terminal_proof_hydration_rows(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &HistoricalRehydrationAuthority,
@@ -11504,7 +11493,6 @@ pub(crate) async fn record_conversation_quarantine(
 ///
 /// The returned guard remains valid only while `transaction` remains open. This
 /// function never begins, commits, or rolls back a transaction.
-#[allow(dead_code)]
 pub(crate) async fn hydrate_locked_conversation_state(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
