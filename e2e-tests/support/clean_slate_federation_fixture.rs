@@ -65,13 +65,21 @@ use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
 fn is_clean_slate_dedicated_db(url: &str) -> bool {
-    let Some((port, name)) = url
-        .strip_prefix("postgresql://127.0.0.1:")
+    let Some(after_scheme) = url.strip_prefix("postgresql://") else {
+        return false;
+    };
+    let host_and_path = match after_scheme.split_once('@') {
+        Some((userinfo, rest)) if !userinfo.is_empty() && !userinfo.contains('/') => rest,
+        Some(_) => return false,
+        None => after_scheme,
+    };
+    let Some((port, name)) = host_and_path
+        .strip_prefix("127.0.0.1:")
         .and_then(|rest| rest.split_once('/'))
     else {
         return false;
     };
-    if !port.bytes().all(|b| b.is_ascii_digit()) {
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
     let Some(suffix) = name.strip_prefix("clean_slate_fed_") else {

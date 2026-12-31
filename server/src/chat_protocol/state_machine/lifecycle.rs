@@ -745,12 +745,16 @@ pub(in crate::chat_protocol::state_machine) fn historical_control_request_eviden
     )
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) struct PersistedDeviceRevocationRow {
     pub(in crate::chat_protocol::state_machine) accepted_at: CanonicalTimestamp,
     pub(in crate::chat_protocol::state_machine) durable_row_digest: [u8; 32],
 }
 
 impl PersistedDeviceRevocationRow {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn new(
         accepted_at: &str,
         durable_row_digest: [u8; 32],
@@ -794,6 +798,8 @@ pub(crate) enum WelcomeTerminalPlan {
     Planned(PlannedTransition),
     DueExpiry(PlannedTransition),
     Terminal {
+        // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+        #[allow(dead_code)]
         classification: LockedWelcomeTerminal,
         exact_replay: bool,
     },

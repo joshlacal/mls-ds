@@ -55,6 +55,8 @@ impl CanonicalConversationStateResponse {
 }
 
 /// Read one conversation state with the exact-device B-read authority.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) async fn read_conversation_state_for_admission(
     pool: &sqlx::PgPool,
     admission: VerifiedReadAdmission,
@@ -248,7 +250,7 @@ pub(super) async fn read_transport_home_conversation_state_in_tx(
     .await
     .map_err(map_inventory_error)?;
 
-    let mut state = conversation_state_view(&source).map_err(|error| {
+    let state = conversation_state_view(&source).map_err(|error| {
         tracing::error!(class = ?error.kind(), "remote conversation state projection failed");
         ConversationStateReadError::Invariant
     })?;
@@ -306,6 +308,8 @@ const ACCOUNT_DELETED_ENTRY_KIND: &str = "blue.catbird.chat.defs#accountDeletedE
 /// Every `accountDeletedEntry` of `conversation_id` this DS holds, ascending seq, exactly
 /// as its sequencer signed it: sequenced here, or replicated to this group mirror or C33
 /// transport home. A plain `#accountDeletedEntry` ref carries no `$type`.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) async fn load_account_deletions(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -464,6 +468,8 @@ fn append_canonical_array<T: serde::Serialize + serde::de::DeserializeOwned + Pa
     Ok(())
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 fn canonical_conversation_state_response(
     account_deletions: &[catbird_server::blue_catbird::chat::AccountDeletedEntry],
     state: &catbird_server::blue_catbird::chat::ConversationState,
@@ -703,7 +709,7 @@ fn reset_view(
     conversation_id: Uuid,
 ) -> Result<catbird_server::blue_catbird::chat::ResetRequestView, ConversationStateReadError> {
     Ok(catbird_server::blue_catbird::chat::ResetRequestView {
-        conversation_id: String::from(conversation_id.to_string()),
+        conversation_id: conversation_id.to_string(),
         expires_at: canonical_datetime(row.expires_at),
         new_sequencer_did: row
             .new_sequencer_did
@@ -721,9 +727,9 @@ fn reset_view(
         )?,
         reason: catbird_server::atproto_conv::open_enum(row.reason),
         requested_at: canonical_datetime(row.received_at),
-        requester_device_id: String::from(row.requester_device_id.to_string()),
+        requester_device_id: row.requester_device_id.to_string(),
         requester_did: requester_did(&row.requester_did)?,
-        reset_request_id: String::from(row.reset_request_id.to_string()),
+        reset_request_id: row.reset_request_id.to_string(),
         status: catbird_server::blue_catbird::chat::ResetRequestViewStatus::Pending,
         extra_data: None,
     })
@@ -734,9 +740,9 @@ fn leave_view(
     conversation_id: Uuid,
 ) -> Result<catbird_server::blue_catbird::chat::LeaveRequestView, ConversationStateReadError> {
     Ok(catbird_server::blue_catbird::chat::LeaveRequestView {
-        conversation_id: String::from(conversation_id.to_string()),
+        conversation_id: conversation_id.to_string(),
         expires_at: canonical_datetime(row.expires_at),
-        leave_request_id: String::from(row.leave_request_id.to_string()),
+        leave_request_id: row.leave_request_id.to_string(),
         prior: checked_prior(
             conversation_id,
             row.prior_generation,
@@ -747,7 +753,7 @@ fn leave_view(
             &row.prior_confirmation_tag,
         )?,
         requested_at: canonical_datetime(row.received_at),
-        requester_device_id: String::from(row.requester_device_id.to_string()),
+        requester_device_id: row.requester_device_id.to_string(),
         requester_did: requester_did(&row.requester_did)?,
         status: catbird_server::atproto_conv::open_enum("pending"),
         extra_data: None,

@@ -668,6 +668,8 @@ async fn execute(
 }
 
 #[cfg(test)]
+// Retained for test-support / integration test harnesses.
+#[allow(dead_code)]
 pub(crate) async fn execute_for_principal(
     pool: &DbPool,
     principal: crate::auth::VerifiedServicePrincipal,

@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::delivery::{self, DeliveredEntryRow, DeliveryRepositoryError};
 use crate::chat_protocol::{
     dpop::VerifiedReadAdmission,
-    read_authority::{self, EntryReadAuthority, ReadAuthorityError},
+    read_authority::{self, ReadAuthorityError},
     read_projection::encode_canonical_generated_chat_json_v1,
 };
 use crate::federation::receipt::{
@@ -151,6 +151,8 @@ impl CanonicalEntriesResponse {
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) async fn get_entries_for_admission(
     pool: &sqlx::PgPool,
     admission: VerifiedReadAdmission,
@@ -191,6 +193,9 @@ pub(crate) async fn get_entries_for_admission_with_options(
         EntryReadFacadeError::Invariant
     })?
     .into_attempt();
+    let schema_tables = catbird_server::db::chat_schema_table_presence(pool)
+        .await
+        .map_err(|_| EntryReadFacadeError::Storage)?;
     let mut transaction = pool
         .begin()
         .await
@@ -209,6 +214,7 @@ pub(crate) async fn get_entries_for_admission_with_options(
         read_local_state,
         deletions_after,
         pre_relayed_state_bytes,
+        schema_tables,
     )
     .await;
     let _ = transaction.rollback().await;
@@ -232,6 +238,7 @@ async fn read_entries_in_transaction(
     read_local_state: bool,
     deletions_after: Option<i64>,
     pre_relayed_state_bytes: Option<Vec<u8>>,
+    schema_tables: catbird_server::db::ChatSchemaTablePresence,
 ) -> Result<CanonicalEntriesResponse, EntryReadFacadeError> {
     let device = read_authority::lock_read_device_authority_once(transaction, attempt)
         .await
@@ -239,21 +246,15 @@ async fn read_entries_in_transaction(
             tracing::error!("lock_read_device_authority_once failed: {:?}", e);
             map_authority_error(e)
         })?;
-    let (convo_is_remote, has_group_grants, has_transport_inbox, has_remote_memberships): (
-        Option<bool>,
-        bool,
-        bool,
-        bool,
-    ) = sqlx::query_as(
-        "SELECT (SELECT is_remote FROM chat.conversations WHERE conversation_id = $1), \
-                to_regclass('chat.group_transport_entry_recipients') IS NOT NULL, \
-                to_regclass('chat.direct_request_transport_inbox') IS NOT NULL, \
-                to_regclass('chat.remote_group_memberships') IS NOT NULL",
-    )
-    .bind(conversation_id)
-    .fetch_one(&mut **transaction)
-    .await
-    .map_err(|_| EntryReadFacadeError::Storage)?;
+    let convo_is_remote: Option<bool> =
+        sqlx::query_scalar("SELECT is_remote FROM chat.conversations WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(|_| EntryReadFacadeError::Storage)?;
+    let has_group_grants = schema_tables.group_transport_entry_recipients;
+    let has_transport_inbox = schema_tables.direct_request_transport_inbox;
+    let has_remote_memberships = schema_tables.remote_group_memberships;
     let is_local_convo = convo_is_remote.is_some();
     let is_remote_convo = convo_is_remote.unwrap_or(false);
     // A remote group member only the home's index knows reads exactly its
@@ -261,7 +262,7 @@ async fn read_entries_in_transaction(
     // Note `remote_group_standing` inner-joins `chat.conversations` on `c.is_remote`,
     // so non-remote local conversations are guaranteed `Untracked` with zero query.
     let standing = if is_remote_convo && has_remote_memberships {
-        remote_group_standing_indexed(&mut **transaction, conversation_id, device.user_did())
+        remote_group_standing_indexed(transaction, conversation_id, device.user_did())
             .await
             .map_err(|_| EntryReadFacadeError::Storage)?
     } else {
@@ -274,14 +275,15 @@ async fn read_entries_in_transaction(
     if !is_local_convo || index_only {
         let actor_did = device.user_did().to_owned();
         let actor_device_uuid = device.device_id();
-        let inbox_opt: Option<(
+        type RowTuple277 = (
             String,
             String,
             Option<Uuid>,
             String,
             Uuid,
             chrono::DateTime<Utc>,
-        )> = if has_transport_inbox && !index_only {
+        );
+        let inbox_opt: Option<RowTuple277> = if has_transport_inbox && !index_only {
             sqlx::query_as(
                 "SELECT status, sender_did, sender_device_id, recipient_did, recipient_device_id, import_until \
                  FROM chat.direct_request_transport_inbox \
@@ -872,6 +874,8 @@ pub async fn entry_json_for_test(
 
 /// A just-applied control entry exactly as delivery serves it, including its
 /// sequencer receipt. Used before commit to prepare remote-home fan-out.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) async fn entry_for_fanout(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -1649,6 +1653,7 @@ pub(crate) async fn acknowledged_recovery_read_window(
     Ok(window)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn granted_recovery_page(
     pool: &sqlx::PgPool,
     window: RecoveryReadWindow,

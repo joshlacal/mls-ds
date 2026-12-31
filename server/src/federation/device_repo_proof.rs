@@ -8,10 +8,8 @@ use std::{
     time::Duration,
 };
 
-use p256::ecdsa::VerifyingKey as P256VerifyingKey;
 use petrel_crypto::{
-    ATProtoJWTVerificationKey as RepoVerifyingKey, ATProtoKeyCurve,
-    ATProtoSignatureVerificationOptions, PublicKey,
+    ATProtoJWTVerificationKey as RepoVerifyingKey, ATProtoSignatureVerificationOptions,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -85,10 +83,14 @@ fn target_endpoint_error(error: PushGatewaySsrfError) -> DeviceRepoProofError {
     }
 }
 
-pub(crate) fn p256_verification_key(key: &P256VerifyingKey) -> RepoVerifyingKey {
+#[cfg(test)]
+pub(crate) fn p256_verification_key(key: &p256::ecdsa::VerifyingKey) -> RepoVerifyingKey {
     let encoded = key.to_encoded_point(true);
-    let public_key = PublicKey::from_sec1(ATProtoKeyCurve::P256, encoded.as_bytes())
-        .expect("validated P-256 point");
+    let public_key = petrel_crypto::PublicKey::from_sec1(
+        petrel_crypto::ATProtoKeyCurve::P256,
+        encoded.as_bytes(),
+    )
+    .expect("validated P-256 point");
     RepoVerifyingKey::from_public_key(&public_key)
 }
 

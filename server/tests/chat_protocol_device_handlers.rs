@@ -1805,12 +1805,12 @@ async fn existing_device_read_handlers_expose_no_raw_admission_or_receipt_detail
         let end = facade[at..].find("\"#;").expect("lock statement end") + at;
         let statement = &facade[at..end];
         assert!(
-            statement.contains("FOR UPDATE"),
+            statement.contains("FOR SHARE"),
             "{label} lock must actually lock"
         );
         assert!(
-            !statement.contains("FOR UPDATE OF"),
-            "{label} lock must not be a joined `FOR UPDATE OF` — that is not proof of order"
+            !statement.contains("FOR SHARE OF") && !statement.contains("FOR UPDATE OF"),
+            "{label} lock must not be a joined `FOR SHARE OF` / `FOR UPDATE OF` — that is not proof of order"
         );
         assert!(
             !statement.contains("JOIN"),
@@ -2346,10 +2346,11 @@ async fn b4_device_sessions(
 /// `AuthRepositoryError::Database`; every semantic refusal COMMITS. So a request
 /// that reached `authorize_unsigned_request` leaves rows here even though its
 /// transaction produced no authority, while a request refused by
-/// `dpop::verify_ordinary_request_auth` — which runs before `pool.begin()` and
+/// `dpop::standard_service_auth_evidence` — which runs before `pool.begin()` and
 /// takes no pool — leaves none. Row ABSENCE elsewhere (a durable session, an
 /// inventory row) cannot make that distinction, because a rolled-back write is
 /// also absent; this counter can, because it is never rolled back.
+#[allow(dead_code)]
 async fn b4_consumed_replay_rows(pool: &DbPool) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM chat.dpop_replays")
         .fetch_one(pool)

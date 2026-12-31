@@ -20,6 +20,10 @@ mod context;
 mod conversation_state;
 mod create_conversation;
 mod delete_account_data;
+// device_views.rs is pinned by the reviewed clean-cutover SHA-256 surface check
+// in g7_entitlement_tests.rs, so narrow lint allows live on the module
+// declaration rather than modifying the reviewed file.
+#[allow(dead_code, clippy::useless_conversion)]
 mod device_views;
 mod direct_requests;
 pub(crate) mod dispatch;
@@ -56,7 +60,7 @@ pub use runtime::{ChatRuntime, WsCloseReason};
 pub use subscribe_events::{parse_query as parse_subscribe_events_query, SubscribeEventsQuery};
 
 pub(crate) use accept_conversation::execute_admitted as execute_federated_group_acceptance;
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 pub(crate) use acknowledge_entries::execute_for_principal as acknowledge_entries_for_principal;
 pub(crate) use conversation_state::execute_federated_read as execute_federated_conversation_state_read;
 pub(crate) use get_entries::{

@@ -9,9 +9,7 @@ use crate::chat_protocol::{
     transcript::{decode_canonical_signed_mutation, VerifiedMutationProjection},
     validation::{BareDid, CanonicalHttpMethod, CanonicalUuidV4, TrustedRequestInstant},
 };
-use base64::Engine as _;
 use chrono::{DateTime, Utc};
-use sha2::Digest as _;
 use sqlx::{Postgres, Transaction};
 
 #[path = "group_recovery_reads.rs"]
@@ -395,7 +393,8 @@ pub(crate) async fn stage_verified_remote_device(
                 "remote directory cannot rebind a locally enrolled device",
             ));
         }
-        let key: Option<(String, Vec<u8>, i64, Option<DateTime<Utc>>)> = sqlx::query_as(
+        type RowTuple402 = (String, Vec<u8>, i64, Option<DateTime<Utc>>);
+        let key: Option<RowTuple402> = sqlx::query_as(
             "SELECT key_id,signing_public_key,enrollment_auth_generation,revoked_at \
              FROM chat.device_keys WHERE user_did=$1 AND device_id=$2 \
              ORDER BY enrollment_auth_generation DESC LIMIT 1 FOR UPDATE",
@@ -631,7 +630,14 @@ async fn export_package(
             .map_err(RelayFailure::denied)?;
         }
     }
-    let candidate: Option<(Vec<u8>, Vec<u8>, DateTime<Utc>, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+    type RowTuple638 = (
+        Vec<u8>,
+        Vec<u8>,
+        DateTime<Utc>,
+        DateTime<Utc>,
+        DateTime<Utc>,
+    );
+    let candidate: Option<RowTuple638> = sqlx::query_as(
         "SELECT kp.key_package_ref,kp.wrapper_bytes,kp.created_at,kp.not_before,kp.not_after FROM chat.key_packages kp \
           LEFT JOIN chat.group_key_package_exports e USING(key_package_ref) \
          WHERE kp.owner_did=$1 AND kp.owner_device_id=$2 AND kp.owner_key_id=$3 \
@@ -981,6 +987,7 @@ pub(super) enum RelayFailure {
     /// step; retrying cannot change that.
     Denied(String),
     /// The authoritative sequencer has no such conversation.
+    #[allow(dead_code)]
     NotFound(String),
     /// A declared clean-chat protocol error the client must see.
     Protocol(ChatProtocolErrorCode),
@@ -995,6 +1002,7 @@ impl RelayFailure {
         Self::Denied(error.to_string())
     }
 
+    #[allow(dead_code)]
     fn not_found(error: impl std::fmt::Display) -> Self {
         Self::NotFound(error.to_string())
     }

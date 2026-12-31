@@ -1,7 +1,6 @@
-use super::model;
 use super::relationship_policy;
 use super::relationship_policy::*;
-use super::validation::{self, CanonicalTimestamp, TrustedRequestInstant};
+use super::validation::{self, TrustedRequestInstant};
 
 use async_trait::async_trait;
 use chrono::{SecondsFormat, TimeDelta, TimeZone, Utc};

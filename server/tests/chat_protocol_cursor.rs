@@ -1,3 +1,17 @@
+#![allow(
+    unused_imports,
+    unused_mut,
+    unused_variables,
+    clippy::cloned_ref_to_slice_refs,
+    clippy::items_after_test_module,
+    clippy::large_enum_variant,
+    clippy::manual_is_multiple_of,
+    clippy::needless_borrows_for_generic_args,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::unnecessary_unwrap
+)]
+
 mod common;
 
 pub use catbird_server::{
@@ -10,9 +24,7 @@ pub mod federation;
 #[path = "common/chat_protocol_harness.rs"]
 mod chat_protocol;
 
-mod repository {
-    pub(crate) use crate::chat_protocol::repository::*;
-}
+mod repository {}
 mod cursor {
     pub(crate) use crate::chat_protocol::cursor::*;
 }
@@ -22,8 +34,8 @@ mod validation {
 
 mod cursor_tests {
     use super::cursor::{
-        self, decode_capability_token, mint_capability_token, CapabilityToken, CursorCodec,
-        CursorCodecError, CursorSealer, DeviceCursorBinding, EventCursor, InventoryPageDomain,
+        self, decode_capability_token, mint_capability_token, CursorCodec, CursorCodecError,
+        CursorSealer, DeviceCursorBinding, EventCursor, InventoryPageDomain,
         InventorySessionBinding, OsSecureRandom, OwnDeviceCursorBinding, SealedCapability,
         SealerBinding, SealerError, SecureRandom, SecureRandomError,
     };
@@ -687,7 +699,8 @@ mod cursor_tests {
             .seal_successor(successor.as_bytes(), &binding, &mut random)
             .unwrap();
 
-        let variants: Vec<Box<dyn FnOnce(&mut PageSpec)>> = vec![
+        type PageSpecMutator = Box<dyn FnOnce(&mut PageSpec)>;
+        let variants: Vec<PageSpecMutator> = vec![
             Box::new(|spec| spec.domain = b"welcomes".to_vec()),
             Box::new(|spec| spec.endpoint_nsid = b"blue.catbird.mls.getInventoryRecovery".to_vec()),
             Box::new(|spec| spec.cursor_format_version = 2),
@@ -949,7 +962,8 @@ mod cursor_tests {
             "a page binding without the exact successor hash must not seal"
         );
 
-        let invalid_limits: Vec<(&str, Box<dyn FnOnce(&mut PageSpec)>)> = vec![
+        type PageSpecMutator = Box<dyn FnOnce(&mut PageSpec)>;
+        let invalid_limits: Vec<(&str, PageSpecMutator)> = vec![
             ("page_limit=0", Box::new(|s| s.page_limit = 0)),
             ("page_limit=101", Box::new(|s| s.page_limit = 101)),
             ("empty domain", Box::new(|s| s.domain.clear())),
@@ -1016,7 +1030,7 @@ mod cursor_tests {
             "standard-service admissions without a DPoP thumbprint must remain representable"
         );
 
-        let mut event = DeterministicRandom::new(1);
+        let event = DeterministicRandom::new(1);
         let bad_event = SealerBinding::for_event_cursor_receipt(
             Uuid::nil(),
             DID.as_bytes(),

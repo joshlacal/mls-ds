@@ -1,16 +1,4 @@
-// Mirror the surviving lib.rs crate-level allows for the bin target —
-// clippy treats them as separate compilation units. See lib.rs for the full
-// rationale (each entry has a concrete TODO(phase-2.5-cleanup-*) follow-up).
 #![forbid(unsafe_code)]
-#![allow(clippy::too_many_arguments)]
-#![allow(clippy::type_complexity)]
-#![allow(clippy::should_implement_trait)]
-#![allow(deprecated)]
-// `dead_code` remains load-bearing in the bin namespace because the bin and
-// library expose overlapping helpers while the bin calls only a subset.
-// TODO(phase-2.5-cleanup-bin-lib-dedup): collapse that overlap so this allow
-// can be retired.
-#![allow(dead_code)]
 
 #[cfg(debug_assertions)]
 use axum::routing::any;
@@ -37,8 +25,11 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use catbird_server::{
     auth, config, db, federation, handlers, health, metrics, middleware, realtime,
     request_body_limit, workers, CHAT_DIRECT_REQUEST_BODY_LIMIT_BYTES,
-    CHAT_KEY_PACKAGE_BATCH_BODY_LIMIT_BYTES, DEFAULT_REQUEST_BODY_LIMIT_BYTES,
-    SINGLE_MLS_ARTIFACT_BODY_LIMIT_BYTES,
+    DEFAULT_REQUEST_BODY_LIMIT_BYTES,
+};
+#[cfg(test)]
+use catbird_server::{
+    CHAT_KEY_PACKAGE_BATCH_BODY_LIMIT_BYTES, SINGLE_MLS_ARTIFACT_BODY_LIMIT_BYTES,
 };
 
 mod xrpc_proxy;
@@ -318,6 +309,8 @@ struct IngressBodyPolicy {
 }
 
 impl IngressBodyPolicy {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     fn new(budget: Arc<Semaphore>, read_idle_timeout: Duration) -> Self {
         Self {
             budget,
@@ -1097,7 +1090,7 @@ async fn main() -> anyhow::Result<()> {
             let auth_clone = auth.clone();
             let worker_shutdown = shutdown_token.child_token();
 
-            let auth_fn: Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync> =
+            let auth_fn: federation::queue::OutboundAuthSignFn =
                 Arc::new(move |target: &str, method: &str| {
                     auth_clone
                         .sign_request(target, method)
@@ -1117,7 +1110,7 @@ async fn main() -> anyhow::Result<()> {
             let reconcile_shutdown = shutdown_token.child_token();
             let reconcile_self_did = fed_config.self_did.clone();
             let auth_clone = auth.clone();
-            let reconcile_auth_fn: Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync> =
+            let reconcile_auth_fn: federation::queue::OutboundAuthSignFn =
                 Arc::new(move |target: &str, method: &str| {
                     auth_clone
                         .sign_request(target, method)

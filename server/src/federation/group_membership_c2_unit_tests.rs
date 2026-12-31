@@ -3,7 +3,6 @@
 use super::*;
 use crate::federation::bootstrap::RemotePrefixBootstrapError;
 use crate::federation::outbound::OutboundError;
-use axum::response::IntoResponse as _;
 
 fn c2_status_and_code(response: Response) -> (StatusCode, String) {
     let status = response.status();

@@ -29,9 +29,10 @@ COPY --from=petrel-catbird --exclude=target / /PetrelCatbird/rust/petrel-catbird
 
 COPY --from=planner /build/recipe.json recipe.json
 COPY .cargo .cargo
+ARG CARGO_LOCKED=--locked
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    cargo chef cook --release --locked --package catbird-server --recipe-path recipe.json
+    cargo chef cook --release ${CARGO_LOCKED} --package catbird-server --recipe-path recipe.json
 
 # ---------- builder ----------
 FROM cacher AS builder
@@ -42,10 +43,11 @@ COPY lexicon lexicon
 # server/Cargo.toml declares fixture bins under ../e2e-tests/support/;
 # cargo resolves every declared target path even when it is not built.
 COPY e2e-tests e2e-tests
+ARG CARGO_LOCKED=--locked
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=mls-ds-builder-target,target=/build/target,from=cacher,source=/build/target,sharing=locked \
-    cargo build --locked --release -p catbird-server \
+    cargo build ${CARGO_LOCKED} --release -p catbird-server \
     && mkdir -p /build/out \
     && cp /build/target/release/catbird-server /build/out/catbird-server
 
@@ -56,10 +58,11 @@ COPY Cargo.toml Cargo.lock ./
 COPY server server
 COPY lexicon lexicon
 COPY e2e-tests e2e-tests
+ARG CARGO_LOCKED=--locked
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=mls-ds-federation-target,target=/build/target,from=cacher,source=/build/target,sharing=locked \
-    cargo build --locked --release -p catbird-server --features test-support --bin federation_fixture --bin catbird-server \
+    cargo build ${CARGO_LOCKED} --release -p catbird-server --features test-support --bin federation_fixture --bin catbird-server \
     && mkdir -p /build/out \
     && cp /build/target/release/catbird-server /build/out/catbird-server \
     && cp /build/target/release/federation_fixture /build/out/federation_fixture

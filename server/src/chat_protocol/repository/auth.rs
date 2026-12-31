@@ -7,9 +7,9 @@
 // device binding can never be retried with the same proof material.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
-use sqlx::{FromRow, PgPool, Postgres, QueryBuilder, Transaction};
+use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use std::fmt;
 use thiserror::Error;
 use uuid::Uuid;
@@ -27,6 +27,8 @@ use super::super::{
     validation::{BareDid, CanonicalUuidV4, KeyThumbprint, NumericDate},
 };
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 const UNIQUE_VIOLATION: &str = "23505";
 
 #[derive(Debug, Error)]
@@ -59,6 +61,8 @@ pub(crate) enum AuthRepositoryError {
     MissingAcceptedRequestBytes,
     #[error("clean-chat endpoint does not accept this authorization shape")]
     UnsupportedAuthorizationShape,
+    #[error("clean-chat read-auth header signature failed verification")]
+    ReadProofInvalid,
     #[error("invalid clean-chat completion record")]
     InvalidCompletion,
     #[error(transparent)]
@@ -81,14 +85,20 @@ pub(crate) struct ReplayAuditIds {
 }
 
 impl ReplayAuditIds {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn token(self) -> Uuid {
         self.token
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn proof(self) -> Uuid {
         self.proof
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn auth_transaction(self) -> Option<Uuid> {
         self.auth_transaction
     }
@@ -339,6 +349,7 @@ pub(crate) fn creation_existing_device_receipt_for_test(
 }
 
 #[cfg(any(test, feature = "chat-protocol-production-proof"))]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum AuthorizationOutcome {
     FirstExecution(VerifiedChatDeviceRequest),
     CompletedReplay(CompletedIdempotentResponse),
@@ -576,7 +587,8 @@ pub(crate) async fn preflight_completed_response(
     admission: &SignedOperationAdmission,
 ) -> Result<Option<CompletedResponsePreflight>, AuthRepositoryError> {
     let operation_id = admission.operation_id()?;
-    let row: Option<(Vec<u8>, i32, Option<Vec<u8>>, Vec<u8>)> = sqlx::query_as(
+    type RowTuple517 = (Vec<u8>, i32, Option<Vec<u8>>, Vec<u8>);
+    let row: Option<RowTuple517> = sqlx::query_as(
         "SELECT request_digest, completed_status, response_bytes, response_sha256
            FROM chat.idempotency_records
           WHERE principal_did = $1 AND endpoint_nsid = $2 AND operation_id = $3",
@@ -768,6 +780,8 @@ impl CanonicalOperationReservationGuard {
 /// from a repository-issued `BusinessAuthorityGuard`; no field constructor,
 /// clone, or loose-value reseal exists.
 #[derive(Debug)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) struct G6BusinessAuthorityBinding {
     transaction_id: String,
     actor_did: String,
@@ -781,43 +795,64 @@ pub(crate) struct G6BusinessAuthorityBinding {
 }
 
 impl G6BusinessAuthorityBinding {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn transaction_id(&self) -> &str {
         &self.transaction_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn actor_did(&self) -> &str {
         &self.actor_did
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn actor_device_id(&self) -> Uuid {
         self.actor_device_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn dpop_jkt(&self) -> Option<&str> {
         self.dpop_jkt.as_deref()
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn auth_generation(&self) -> i64 {
         self.auth_generation
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn key_id(&self) -> &str {
         &self.key_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn signing_public_key(&self) -> &[u8] {
         &self.signing_public_key
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn trusted_instant(&self) -> DateTime<Utc> {
         self.trusted_instant
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn domain_digest(&self) -> &[u8; 32] {
         &self.domain_digest
     }
 
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    // Retained for test-support / integration test harnesses.
+    #[allow(dead_code)]
     pub(crate) fn for_test(
         transaction_id: String,
         actor_did: String,
@@ -894,6 +929,8 @@ impl BusinessAuthorityGuard {
 
     /// Seal this already-locked authority for the G6 prelude without exposing
     /// any constructor that accepts caller-selected authority fields.
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn seal_g6_binding(&self) -> Option<G6BusinessAuthorityBinding> {
         if self.class != RepositoryAuthorityClass::ExistingDevice {
             return None;
@@ -930,6 +967,8 @@ impl BusinessAuthorityGuard {
 }
 
 #[allow(clippy::too_many_arguments)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 fn g6_business_authority_digest(
     transaction_id: &str,
     actor_did: &str,
@@ -1017,11 +1056,18 @@ struct FirstSignedExecution {
     signing_public_key: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AuthorizedDeviceActivity {
+    pub(crate) is_active: bool,
+    pub(crate) is_dormant: bool,
+}
+
 #[derive(Debug, FromRow)]
 struct DeviceRow {
     status: String,
     dpop_jkt: Option<String>,
     auth_generation: i64,
+    dormant_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, FromRow)]
@@ -1034,10 +1080,12 @@ struct DeviceKeyRow {
 struct LockedDeviceAuthority {
     did: String,
     device_id: Uuid,
+    status: String,
     dpop_jkt: Option<String>,
     auth_generation: i64,
     key_id: String,
     signing_public_key: Vec<u8>,
+    is_dormant: bool,
 }
 
 /// Hand-written and deliberately empty of content.
@@ -1136,60 +1184,78 @@ pub(crate) struct TestBusinessIdempotencyGuard {
     signature: [u8; 64],
 }
 
-#[derive(Debug)]
-struct ReplayInsertRow {
-    replay_id: Uuid,
-    replay_namespace: &'static str,
-    issuer: Option<String>,
-    token_jti: Option<Uuid>,
-    jkt: Option<String>,
-    proof_jti_bytes: Option<Vec<u8>>,
-    auth_txn: Option<Uuid>,
-    token_hash: Option<Vec<u8>>,
-    proof_hash: Option<Vec<u8>>,
-    subject_did: Option<String>,
-    audience: Option<String>,
-    lxm: Option<String>,
-    device_id: Option<Uuid>,
-    chat_instance: Option<Uuid>,
-    htu: Option<String>,
-    htm: Option<String>,
-    key_id: Option<String>,
-    signing_key_sha256: Option<Vec<u8>>,
-    enrollment_transcript_sha256: Option<Vec<u8>>,
-    auth_time: Option<DateTime<Utc>>,
-    token_iat: Option<DateTime<Utc>>,
-    token_exp: Option<DateTime<Utc>>,
-    proof_iat: Option<DateTime<Utc>>,
-    consumed_at: DateTime<Utc>,
-    retain_until: DateTime<Utc>,
-}
-
 pub(crate) async fn authorize_unsigned_request(
     pool: &PgPool,
     pre_replay: PreReplayCryptographicVerification,
 ) -> Result<VerifiedChatDeviceRequest, AuthRepositoryError> {
+    let (authority, _) = authorize_unsigned_request_with_read_proof(pool, pre_replay, None).await?;
+    Ok(authority)
+}
+
+pub(crate) async fn authorize_unsigned_request_with_read_proof(
+    pool: &PgPool,
+    pre_replay: PreReplayCryptographicVerification,
+    read_proof: Option<&crate::chat_protocol::read_authority::ParsedChatReadProof>,
+) -> Result<(VerifiedChatDeviceRequest, AuthorizedDeviceActivity), AuthRepositoryError> {
     let unsupported_shape = endpoint_accepts_signed_mutation(pre_replay.endpoint().as_str())
         || pre_replay.enrollment_body().is_some();
+    let has_dormant_at = catbird_server::db::chat_schema_table_presence(pool)
+        .await?
+        .devices_dormant_at;
 
     let mut transaction = pool.begin().await?;
     let replay_ids = consume_replay_set(&mut transaction, &pre_replay).await?;
     let decision = if unsupported_shape {
         Err(AuthRepositoryError::UnsupportedAuthorizationShape)
     } else {
-        match lock_existing_authority(&mut transaction, &pre_replay).await {
-            Ok(state) => Ok(RepositoryAuthorityReceipt::existing(
-                replay_ids,
-                None,
-                &state,
-                RepositoryAuthorityClass::ExistingDevice,
-            )),
+        match lock_existing_authority_with_dormancy(&mut transaction, &pre_replay, has_dormant_at)
+            .await
+        {
+            Ok(state) => {
+                if let Some(proof) = read_proof {
+                    if proof
+                        .verify_with_signing_key(&state.signing_public_key)
+                        .is_err()
+                    {
+                        Err(AuthRepositoryError::ReadProofInvalid)
+                    } else {
+                        let activity = AuthorizedDeviceActivity {
+                            is_active: state.status == "active",
+                            is_dormant: state.is_dormant,
+                        };
+                        Ok((
+                            RepositoryAuthorityReceipt::existing(
+                                replay_ids,
+                                None,
+                                &state,
+                                RepositoryAuthorityClass::ExistingDevice,
+                            ),
+                            activity,
+                        ))
+                    }
+                } else {
+                    let activity = AuthorizedDeviceActivity {
+                        is_active: state.status == "active",
+                        is_dormant: state.is_dormant,
+                    };
+                    Ok((
+                        RepositoryAuthorityReceipt::existing(
+                            replay_ids,
+                            None,
+                            &state,
+                            RepositoryAuthorityClass::ExistingDevice,
+                        ),
+                        activity,
+                    ))
+                }
+            }
             Err(error) => Err(error),
         }
     };
-    let receipt = commit_semantic_decision(transaction, decision).await?;
-    Ok(dpop::mint_unsigned_repository_authority(
-        pre_replay, receipt,
+    let (receipt, activity) = commit_semantic_decision(transaction, decision).await?;
+    Ok((
+        dpop::mint_unsigned_repository_authority(pre_replay, receipt),
+        activity,
     ))
 }
 
@@ -1201,8 +1267,7 @@ pub(crate) async fn authorize_signed_request(
 ) -> Result<AuthorizationOutcome, AuthRepositoryError> {
     let unsupported_shape =
         !endpoint_accepts_kind(pre_replay.endpoint().as_str(), canonical.kind())
-            || pre_replay.enrollment_body().is_some()
-            || pre_replay.auth_transaction_replay().is_some();
+            || pre_replay.enrollment_body().is_some();
 
     let mut transaction = pool.begin().await?;
     let replay_ids = consume_replay_set(&mut transaction, &pre_replay).await?;
@@ -1235,9 +1300,7 @@ pub(crate) async fn authorize_enrollment_operation_only(
     pre_replay: PreReplayCryptographicVerification,
 ) -> Result<EnrollmentOperationAdmission, AuthRepositoryError> {
     let unsupported_shape = pre_replay.endpoint().as_str() != "blue.catbird.chat.enrollDevice"
-        || pre_replay.enrollment_body().is_none()
-        || (!pre_replay.is_standard_service_auth()
-            && pre_replay.auth_transaction_replay().is_none());
+        || pre_replay.enrollment_body().is_none();
     let mut transaction = pool.begin().await?;
     let replay_ids = consume_replay_set(&mut transaction, &pre_replay).await?;
     let decision = if unsupported_shape {
@@ -1267,11 +1330,23 @@ pub(crate) async fn authorize_signed_operation_only(
     pre_replay: PreReplayCryptographicVerification,
     canonical: CanonicalSignedMutation,
 ) -> Result<SignedOperationAdmission, AuthRepositoryError> {
+    authorize_signed_operation_only_with_activity(pool, pre_replay, canonical)
+        .await
+        .map(|(admission, _)| admission)
+}
+
+pub(crate) async fn authorize_signed_operation_only_with_activity(
+    pool: &PgPool,
+    pre_replay: PreReplayCryptographicVerification,
+    canonical: CanonicalSignedMutation,
+) -> Result<(SignedOperationAdmission, AuthorizedDeviceActivity), AuthRepositoryError> {
     let unsupported_shape = !endpoint_accepts_operation_only_signed_kind(
         pre_replay.endpoint().as_str(),
         canonical.kind(),
-    ) || pre_replay.enrollment_body().is_some()
-        || pre_replay.auth_transaction_replay().is_some();
+    ) || pre_replay.enrollment_body().is_some();
+    let has_dormant_at = catbird_server::db::chat_schema_table_presence(pool)
+        .await?
+        .devices_dormant_at;
     let mut transaction = pool.begin().await?;
     let replay_ids = consume_replay_set(&mut transaction, &pre_replay).await?;
     let decision = async {
@@ -1286,7 +1361,13 @@ pub(crate) async fn authorize_signed_operation_only(
         let generation = i64::try_from(canonical.auth_generation())
             .map_err(|_| AuthRepositoryError::AuthenticationGenerationMismatch)?;
         let exact_self_revocation = canonical_is_exact_self_target_revocation(&canonical)?;
-        let state = match lock_existing_authority(&mut transaction, &pre_replay).await {
+        let state = match lock_existing_authority_with_dormancy(
+            &mut transaction,
+            &pre_replay,
+            has_dormant_at,
+        )
+        .await
+        {
             Ok(state) => state,
             Err(AuthRepositoryError::DeviceRevoked) if exact_self_revocation => {
                 if !completed_request_material_matches_without_response(
@@ -1317,10 +1398,12 @@ pub(crate) async fn authorize_signed_operation_only(
                 LockedDeviceAuthority {
                     did: pre_replay.subject().as_str().to_owned(),
                     device_id: canonical_uuid(pre_replay.device_id()),
+                    status: "revoked".to_owned(),
                     dpop_jkt: pre_replay.dpop_jkt().map(|k| k.as_str().to_owned()),
                     auth_generation: generation,
                     key_id: canonical.key_id().as_str().to_owned(),
                     signing_public_key,
+                    is_dormant: false,
                 }
             }
             Err(error) => return Err(error),
@@ -1339,22 +1422,30 @@ pub(crate) async fn authorize_signed_operation_only(
             canonical.transcript_bytes(),
             canonical.signature(),
         )?;
+        let activity = AuthorizedDeviceActivity {
+            is_active: state.status == "active",
+            is_dormant: state.is_dormant,
+        };
         let receipt = RepositoryAuthorityReceipt::existing(
             replay_ids,
             Some(operation_id),
             &state,
             RepositoryAuthorityClass::ExistingDevice,
         );
-        Ok((receipt, state.signing_public_key))
+        Ok((receipt, state.signing_public_key, activity))
     }
     .await;
-    let (receipt, signing_public_key) = commit_semantic_decision(transaction, decision).await?;
-    Ok(SignedOperationAdmission {
-        pre_replay,
-        canonical,
-        signing_public_key,
-        receipt,
-    })
+    let (receipt, signing_public_key, activity) =
+        commit_semantic_decision(transaction, decision).await?;
+    Ok((
+        SignedOperationAdmission {
+            pre_replay,
+            canonical,
+            signing_public_key,
+            receipt,
+        },
+        activity,
+    ))
 }
 
 /// Consumes ordinary replay evidence and seals an exact replenishment request
@@ -1432,6 +1523,8 @@ pub(crate) async fn test_recheck_business_authority(
     })
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(super) async fn reserve_canonical_operation(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
@@ -2358,7 +2451,9 @@ pub(crate) async fn recheck_existing_business_authority_for_test(
         || device_bytes[6] >> 4 != 4
         || device_bytes[8] >> 6 != 2
         || trusted_instant.timestamp_millis() < 0
-        || trusted_instant.timestamp_subsec_nanos() % 1_000_000 != 0
+        || !trusted_instant
+            .timestamp_subsec_nanos()
+            .is_multiple_of(1_000_000)
     {
         return Err(AuthRepositoryError::RequestBindingMismatch);
     }
@@ -2367,7 +2462,7 @@ pub(crate) async fn recheck_existing_business_authority_for_test(
         .await?;
     let device: Option<DeviceRow> = sqlx::query_as(
         r#"
-        SELECT status,dpop_jkt,auth_generation
+        SELECT status,dpop_jkt,auth_generation,NULL::timestamptz AS dormant_at
           FROM chat.devices
          WHERE user_did=$1 AND device_id=$2
          FOR UPDATE
@@ -2389,7 +2484,8 @@ pub(crate) async fn recheck_existing_business_authority_for_test(
             return Err(AuthRepositoryError::RequestBindingMismatch);
         }
     }
-    let keys: Vec<(String, Vec<u8>, i64, Option<DateTime<Utc>>)> = sqlx::query_as(
+    type DeviceKeyRow = (String, Vec<u8>, i64, Option<DateTime<Utc>>);
+    let keys: Vec<DeviceKeyRow> = sqlx::query_as(
         r#"
         SELECT key_id,signing_public_key,enrollment_auth_generation,revoked_at
           FROM chat.device_keys
@@ -2480,14 +2576,16 @@ pub(crate) async fn test_arbitrate_business_idempotency(
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 async fn validate_completed_business_authority(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
 ) -> Result<(), AuthRepositoryError> {
-    if authority.endpoint().as_str() == "blue.catbird.chat.revokeDevice" {
-        if validate_completed_self_revocation_authority(transaction, authority).await? {
-            return Ok(());
-        }
+    if authority.endpoint().as_str() == "blue.catbird.chat.revokeDevice"
+        && validate_completed_self_revocation_authority(transaction, authority).await?
+    {
+        return Ok(());
     }
     let state = match lock_device_and_key(
         transaction,
@@ -2543,6 +2641,8 @@ async fn validate_completed_business_authority(
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 async fn validate_completed_self_revocation_authority(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
@@ -2842,18 +2942,6 @@ pub(super) async fn persist_enrollment_bootstrap_effects(
         Some(CanonicalValueRef::Bytes(value)) => value,
         _ => return Err(AuthRepositoryError::RequestBindingMismatch),
     };
-    if !authority.is_standard_service_auth() {
-        if mutation.key_id().as_str()
-            != authority
-                .pre_replay()
-                .enrollment()
-                .ok_or(AuthRepositoryError::UnsupportedAuthorizationShape)?
-                .key_id()
-                .as_str()
-        {
-            return Err(AuthRepositoryError::RequestBindingMismatch);
-        }
-    }
 
     let trusted_at = scope.trusted_instant();
     sqlx::query(
@@ -2948,6 +3036,7 @@ async fn arbitrate_signed(
     };
     let exact_self_revocation = canonical_is_exact_self_target_revocation(canonical)?;
 
+    #[allow(clippy::unnecessary_unwrap)]
     if exact_self_revocation && completed.is_some() {
         let material = material
             .as_ref()
@@ -3202,6 +3291,8 @@ async fn erased_send_outcome(
 /// Loads exact completed material and validates the current or retained
 /// terminal authority before the response capability crosses the auth module.
 /// No repository sibling can observe response bytes from an unvalidated row.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(super) async fn load_validated_completed_business_replay(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
@@ -3299,6 +3390,8 @@ pub(super) async fn load_validated_completed_replenishment_replay(
 /// transition post-state to hydrate, but the replay still uses the exact
 /// signed request material and the current actor identity lock before bytes
 /// are exposed.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(super) async fn load_validated_completed_blob_replay(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &SignedOperationReplayAuthority,
@@ -3578,12 +3671,21 @@ async fn lock_existing_authority(
     transaction: &mut Transaction<'_, Postgres>,
     pre_replay: &PreReplayCryptographicVerification,
 ) -> Result<LockedDeviceAuthority, AuthRepositoryError> {
+    lock_existing_authority_with_dormancy(transaction, pre_replay, false).await
+}
+
+async fn lock_existing_authority_with_dormancy(
+    transaction: &mut Transaction<'_, Postgres>,
+    pre_replay: &PreReplayCryptographicVerification,
+    has_dormant_at: bool,
+) -> Result<LockedDeviceAuthority, AuthRepositoryError> {
     let allow_pending = pre_replay.endpoint().as_str() == "blue.catbird.chat.getOwnDevices";
     let state = lock_device_and_key_with_pending_policy(
         transaction,
         pre_replay.subject().as_str(),
         canonical_uuid(pre_replay.device_id()),
         allow_pending,
+        has_dormant_at,
     )
     .await?;
     if !pre_replay.is_standard_service_auth()
@@ -3594,12 +3696,14 @@ async fn lock_existing_authority(
     Ok(state)
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 async fn lock_device_and_key(
     transaction: &mut Transaction<'_, Postgres>,
     subject: &str,
     device_id: Uuid,
 ) -> Result<LockedDeviceAuthority, AuthRepositoryError> {
-    lock_device_and_key_with_pending_policy(transaction, subject, device_id, false).await
+    lock_device_and_key_with_pending_policy(transaction, subject, device_id, false, false).await
 }
 
 async fn lock_enrolled_device_and_key(
@@ -3607,7 +3711,7 @@ async fn lock_enrolled_device_and_key(
     subject: &str,
     device_id: Uuid,
 ) -> Result<LockedDeviceAuthority, AuthRepositoryError> {
-    lock_device_and_key_with_pending_policy(transaction, subject, device_id, true).await
+    lock_device_and_key_with_pending_policy(transaction, subject, device_id, true, false).await
 }
 
 async fn lock_device_and_key_with_pending_policy(
@@ -3615,19 +3719,35 @@ async fn lock_device_and_key_with_pending_policy(
     subject: &str,
     device_id: Uuid,
     allow_pending_approval: bool,
+    has_dormant_at: bool,
 ) -> Result<LockedDeviceAuthority, AuthRepositoryError> {
-    let device: Option<DeviceRow> = sqlx::query_as(
-        r#"
-        SELECT status, dpop_jkt, auth_generation
-        FROM chat.devices
-        WHERE user_did = $1 AND device_id = $2
-        FOR UPDATE
-        "#,
-    )
-    .bind(subject)
-    .bind(device_id)
-    .fetch_optional(&mut **transaction)
-    .await?;
+    let device: Option<DeviceRow> = if has_dormant_at {
+        sqlx::query_as(
+            r#"
+            SELECT status, dpop_jkt, auth_generation, dormant_at
+            FROM chat.devices
+            WHERE user_did = $1 AND device_id = $2
+            FOR SHARE
+            "#,
+        )
+        .bind(subject)
+        .bind(device_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+    } else {
+        sqlx::query_as(
+            r#"
+            SELECT status, dpop_jkt, auth_generation, NULL::timestamptz AS dormant_at
+            FROM chat.devices
+            WHERE user_did = $1 AND device_id = $2
+            FOR SHARE
+            "#,
+        )
+        .bind(subject)
+        .bind(device_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+    };
     let device = device.ok_or(AuthRepositoryError::DeviceNotRegistered)?;
     match device.status.as_str() {
         "active" => {}
@@ -3642,7 +3762,7 @@ async fn lock_device_and_key_with_pending_policy(
         FROM chat.device_keys
         WHERE user_did = $1 AND device_id = $2 AND enrollment_auth_generation <= $3
         ORDER BY enrollment_auth_generation DESC LIMIT 1
-        FOR UPDATE
+        FOR SHARE
         "#,
     )
     .bind(subject)
@@ -3657,10 +3777,12 @@ async fn lock_device_and_key_with_pending_policy(
     Ok(LockedDeviceAuthority {
         did: subject.to_owned(),
         device_id,
+        status: device.status,
         dpop_jkt: device.dpop_jkt,
         auth_generation: device.auth_generation,
         key_id: key.key_id,
         signing_public_key: key.signing_public_key,
+        is_dormant: device.dormant_at.is_some(),
     })
 }
 
@@ -3681,219 +3803,40 @@ async fn consume_replay_set(
     transaction: &mut Transaction<'_, Postgres>,
     pre_replay: &PreReplayCryptographicVerification,
 ) -> Result<ReplayAuditIds, AuthRepositoryError> {
-    if let Some(standard) = pre_replay.standard_service_evidence() {
-        let admission_id = Uuid::new_v4();
-        let token_iat = numeric_datetime(standard.token_iat)?;
-        let token_exp = numeric_datetime(standard.token_exp)?;
-        let inserted = sqlx::query(
-            r#"
-            INSERT INTO chat.service_auth_admissions (
-                admission_id, issuer_did, endpoint_nsid, device_id,
-                jti_sha256, token_sha256, token_iat, token_exp, consumed_at
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-            ON CONFLICT (issuer_did, jti_sha256) DO NOTHING
-            "#,
-        )
-        .bind(admission_id)
-        .bind(standard.subject.as_str())
-        .bind(standard.endpoint.as_str())
-        .bind(canonical_uuid(&standard.device_id))
-        .bind(standard.jti_sha256.as_slice())
-        .bind(standard.token_sha256.as_slice())
-        .bind(token_iat)
-        .bind(token_exp)
-        .bind(standard.trusted_instant.datetime())
-        .execute(&mut **transaction)
-        .await?;
-        if inserted.rows_affected() != 1 {
-            return Err(AuthRepositoryError::ReplayDetected);
-        }
-        return Ok(ReplayAuditIds {
-            token: admission_id,
-            proof: Uuid::new_v4(),
-            auth_transaction: None,
-        });
-    }
-
-    let ids = ReplayAuditIds {
-        token: Uuid::new_v4(),
-        proof: Uuid::new_v4(),
-        auth_transaction: pre_replay.auth_transaction_replay().map(|_| Uuid::new_v4()),
-    };
-    let rows = replay_rows(pre_replay, ids)?;
-    let expected_rows = rows.len() as u64;
-    let mut query = QueryBuilder::<Postgres>::new(
-        r#"
-        INSERT INTO chat.dpop_replays (
-            replay_id, replay_namespace, issuer, token_jti, jkt,
-            proof_jti_bytes, auth_txn, token_hash, proof_hash, subject_did,
-            audience, lxm, device_id, chat_instance, htu, htm, key_id,
-            signing_key_sha256, enrollment_transcript_sha256, auth_time,
-            token_iat, token_exp, proof_iat, consumed_at, retain_until
-        )
-        "#,
-    );
-    query.push_values(rows.iter(), |mut values, row| {
-        values
-            .push_bind(row.replay_id)
-            .push_bind(row.replay_namespace)
-            .push_bind(row.issuer.as_deref())
-            .push_bind(row.token_jti)
-            .push_bind(row.jkt.as_deref())
-            .push_bind(row.proof_jti_bytes.as_deref())
-            .push_bind(row.auth_txn)
-            .push_bind(row.token_hash.as_deref())
-            .push_bind(row.proof_hash.as_deref())
-            .push_bind(row.subject_did.as_deref())
-            .push_bind(row.audience.as_deref())
-            .push_bind(row.lxm.as_deref())
-            .push_bind(row.device_id)
-            .push_bind(row.chat_instance)
-            .push_bind(row.htu.as_deref())
-            .push_bind(row.htm.as_deref())
-            .push_bind(row.key_id.as_deref())
-            .push_bind(row.signing_key_sha256.as_deref())
-            .push_bind(row.enrollment_transcript_sha256.as_deref())
-            .push_bind(row.auth_time)
-            .push_bind(row.token_iat)
-            .push_bind(row.token_exp)
-            .push_bind(row.proof_iat)
-            .push_bind(row.consumed_at)
-            .push_bind(row.retain_until);
-    });
-
-    match query.build().execute(&mut **transaction).await {
-        Ok(result) if result.rows_affected() == expected_rows => Ok(ids),
-        Ok(_) => Err(AuthRepositoryError::Database(sqlx::Error::RowNotFound)),
-        Err(error) if is_unique_violation(&error) => Err(AuthRepositoryError::ReplayDetected),
-        Err(error) => Err(AuthRepositoryError::Database(error)),
-    }
-}
-
-fn replay_rows(
-    pre_replay: &PreReplayCryptographicVerification,
-    ids: ReplayAuditIds,
-) -> Result<Vec<ReplayInsertRow>, AuthRepositoryError> {
-    let legacy = pre_replay
-        .legacy_dpop_evidence()
+    let standard = pre_replay
+        .standard_service_evidence()
         .ok_or(AuthRepositoryError::UnsupportedAuthorizationShape)?;
-    let consumed_at = legacy.trusted_instant.datetime();
-    let token_iat = numeric_datetime(legacy.token_iat)?;
-    let token_exp = numeric_datetime(legacy.token_exp)?;
-    let proof_iat = numeric_datetime(legacy.proof_iat)?;
-    let proof_retain_until = proof_iat
-        .checked_add_signed(Duration::seconds(120))
-        .ok_or_else(|| AuthPrimitiveError::invalid("proof retention overflow"))?;
-    let common_subject = legacy.subject.as_str().to_owned();
-    let common_audience = legacy.audience.clone();
-    let common_lxm = legacy.endpoint.as_str().to_owned();
-    let common_device = canonical_uuid(&legacy.device_id);
-    let common_instance = canonical_uuid(&legacy.chat_instance);
-    let common_jkt = legacy.dpop_jkt.as_str().to_owned();
-
-    let token = ReplayInsertRow {
-        replay_id: ids.token,
-        replay_namespace: "token",
-        issuer: Some(legacy.token_replay.issuer().to_owned()),
-        token_jti: Some(canonical_uuid(legacy.token_replay.jti())),
-        jkt: Some(common_jkt.clone()),
-        proof_jti_bytes: None,
-        auth_txn: None,
-        token_hash: Some(legacy.token_sha256.to_vec()),
-        proof_hash: None,
-        subject_did: Some(common_subject.clone()),
-        audience: Some(common_audience.clone()),
-        lxm: Some(common_lxm.clone()),
-        device_id: Some(common_device),
-        chat_instance: Some(common_instance),
-        htu: None,
-        htm: None,
-        key_id: None,
-        signing_key_sha256: None,
-        enrollment_transcript_sha256: None,
-        auth_time: None,
-        token_iat: Some(token_iat),
-        token_exp: Some(token_exp),
-        proof_iat: None,
-        consumed_at,
-        retain_until: token_exp,
-    };
-    let proof = ReplayInsertRow {
-        replay_id: ids.proof,
-        replay_namespace: "proof",
-        issuer: None,
-        token_jti: None,
-        jkt: Some(common_jkt.clone()),
-        proof_jti_bytes: Some(legacy.proof_replay.jti_bytes().to_vec()),
-        auth_txn: None,
-        token_hash: Some(legacy.token_sha256.to_vec()),
-        proof_hash: Some(legacy.proof_sha256.to_vec()),
-        subject_did: Some(common_subject.clone()),
-        audience: Some(common_audience.clone()),
-        lxm: Some(common_lxm.clone()),
-        device_id: Some(common_device),
-        chat_instance: Some(common_instance),
-        htu: Some(legacy.htu.clone()),
-        htm: Some(legacy.method.as_str().to_owned()),
-        key_id: None,
-        signing_key_sha256: None,
-        enrollment_transcript_sha256: None,
-        auth_time: None,
-        token_iat: None,
-        token_exp: None,
-        proof_iat: Some(proof_iat),
-        consumed_at,
-        retain_until: proof_retain_until,
-    };
-    let mut rows = vec![token, proof];
-
-    if let Some(auth_transaction) = legacy.auth_transaction_replay.as_ref() {
-        let enrollment = legacy
-            .enrollment
-            .as_ref()
-            .ok_or(AuthRepositoryError::UnsupportedAuthorizationShape)?;
-        let auth_time = numeric_datetime(enrollment.auth_time())?;
-        let auth_retain_until = [
-            token_exp,
-            proof_retain_until,
-            auth_time
-                .checked_add_signed(Duration::seconds(300))
-                .ok_or_else(|| AuthPrimitiveError::invalid("auth retention overflow"))?,
-        ]
-        .into_iter()
-        .max()
-        .expect("fixed non-empty retention set");
-        rows.push(ReplayInsertRow {
-            replay_id: ids
-                .auth_transaction
-                .expect("auth transaction replay ID is allocated with evidence"),
-            replay_namespace: "authTxn",
-            issuer: Some(auth_transaction.issuer().to_owned()),
-            token_jti: None,
-            jkt: Some(common_jkt),
-            proof_jti_bytes: None,
-            auth_txn: Some(canonical_uuid(auth_transaction.auth_txn())),
-            token_hash: Some(legacy.token_sha256.to_vec()),
-            proof_hash: Some(legacy.proof_sha256.to_vec()),
-            subject_did: Some(common_subject),
-            audience: Some(common_audience),
-            lxm: Some(common_lxm),
-            device_id: Some(common_device),
-            chat_instance: Some(common_instance),
-            htu: Some(legacy.htu.clone()),
-            htm: Some(legacy.method.as_str().to_owned()),
-            key_id: Some(enrollment.key_id().as_str().to_owned()),
-            signing_key_sha256: Some(enrollment.signing_key_sha256().to_vec()),
-            enrollment_transcript_sha256: Some(enrollment.enrollment_transcript_sha256().to_vec()),
-            auth_time: Some(auth_time),
-            token_iat: Some(token_iat),
-            token_exp: Some(token_exp),
-            proof_iat: Some(proof_iat),
-            consumed_at,
-            retain_until: auth_retain_until,
-        });
+    let admission_id = Uuid::new_v4();
+    let token_iat = numeric_datetime(standard.token_iat)?;
+    let token_exp = numeric_datetime(standard.token_exp)?;
+    let inserted = sqlx::query(
+        r#"
+        INSERT INTO chat.service_auth_admissions (
+            admission_id, issuer_did, endpoint_nsid, device_id,
+            jti_sha256, token_sha256, token_iat, token_exp, consumed_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+        ON CONFLICT (issuer_did, jti_sha256) DO NOTHING
+        "#,
+    )
+    .bind(admission_id)
+    .bind(standard.subject.as_str())
+    .bind(standard.endpoint.as_str())
+    .bind(canonical_uuid(&standard.device_id))
+    .bind(standard.jti_sha256.as_slice())
+    .bind(standard.token_sha256.as_slice())
+    .bind(token_iat)
+    .bind(token_exp)
+    .bind(standard.trusted_instant.datetime())
+    .execute(&mut **transaction)
+    .await?;
+    if inserted.rows_affected() != 1 {
+        return Err(AuthRepositoryError::ReplayDetected);
     }
-    Ok(rows)
+    Ok(ReplayAuditIds {
+        token: admission_id,
+        proof: Uuid::new_v4(),
+        auth_transaction: None,
+    })
 }
 
 async fn commit_semantic_decision<T>(
@@ -3937,6 +3880,8 @@ fn request_material_for_canonical(
     }))
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 fn request_material_for_authority(
     authority: &VerifiedChatDeviceRequest,
 ) -> Result<RequestMaterial, AuthRepositoryError> {
@@ -4032,7 +3977,7 @@ fn operation_id_from_canonical(
 ) -> Result<Uuid, AuthRepositoryError> {
     canonical
         .operation_id()
-        .map(|operation_id| canonical_uuid(operation_id))
+        .map(canonical_uuid)
         .map_err(AuthRepositoryError::Primitive)
 }
 
@@ -4098,6 +4043,8 @@ fn locked_state_matches_receipt(
         && receipt.locked_signing_key_sha256() == Some(&signing_key_sha256)
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 fn completion_status_is_valid(status: i32) -> bool {
     (200..=599).contains(&status)
 }
@@ -4199,6 +4146,8 @@ fn endpoint_accepts_kind(endpoint: &str, kind: SignedMutationKind) -> bool {
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 fn completion_jkts(authority: &VerifiedChatDeviceRequest) -> (Option<&str>, Option<&str>) {
     if authority.is_standard_service_auth() {
         return (None, None);
@@ -4223,6 +4172,8 @@ fn canonical_uuid(value: &CanonicalUuidV4) -> Uuid {
     Uuid::from_bytes(*value.as_bytes())
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 fn is_unique_violation(error: &sqlx::Error) -> bool {
     matches!(
         error,
@@ -4230,6 +4181,7 @@ fn is_unique_violation(error: &sqlx::Error) -> bool {
     )
 }
 
+// Compile-time trait bound assertion.
 #[allow(dead_code)]
 fn _assert_verified_mutation_is_not_clone(_: &VerifiedSignedMutation) {}
 
@@ -4495,10 +4447,12 @@ mod tests {
         let state = LockedDeviceAuthority {
             did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
             device_id: Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap(),
+            status: "active".to_owned(),
             dpop_jkt: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned()),
             auth_generation: 1,
             key_id: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA".to_owned(),
             signing_public_key: vec![7; 32],
+            is_dormant: false,
         };
         let receipt = RepositoryAuthorityReceipt::existing(
             ReplayAuditIds {

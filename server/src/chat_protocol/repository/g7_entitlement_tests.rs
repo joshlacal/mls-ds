@@ -1,18 +1,7 @@
 //! G7 Checkpoint P: direct production-hydration proof for the corpus-bound
 //! genuine signed Creation fixture.
 
-use crate::chat_protocol::cursor::*;
-use crate::chat_protocol::dpop::*;
-use crate::chat_protocol::model::*;
-use crate::chat_protocol::read_authority::*;
-use crate::chat_protocol::read_projection::*;
-use crate::chat_protocol::relationship_policy::*;
 use crate::chat_protocol::repository::*;
-use crate::chat_protocol::snapshot::*;
-use crate::chat_protocol::state_machine::*;
-use crate::chat_protocol::transcript::*;
-use crate::chat_protocol::validation::*;
-use crate::chat_protocol::wire::*;
 use crate::chat_protocol::*;
 use crate::common::{self, executor_seed};
 
@@ -533,8 +522,8 @@ mod chat_protocol {
             ControlRecipientFenceWitness, ConversationInventoryArm, ConversationInventoryAuthority,
             ConversationStateReadAuthority, CurrentConversationRelationshipWitness,
             EntryIntervalTerminalWitness, EntryIntervalWitness, EntryReadAuthority,
-            InventoryFenceWitness, LockedDurableInventoryFenceRow, LockedInventoryFenceRecord,
-            LockedReadDeviceAuthority, ReadAuthorityError, VerifiedInventoryFence,
+            InventoryFenceWitness, LockedInventoryFenceRecord, LockedReadDeviceAuthority,
+            ReadAuthorityError, VerifiedInventoryFence,
         };
         use chrono::{DateTime, Utc};
         use sqlx::{PgPool, Postgres, Transaction};
@@ -543,6 +532,8 @@ mod chat_protocol {
         /// The BREAD-05 precedence predicate, handed to the crate root: the
         /// gate pins the invitation/interval sequence boundary directly rather
         /// than seeding one graph per sequence relationship.
+        // Retained for test-support / integration test harnesses.
+        #[allow(dead_code)]
         pub fn finite_interval_takes_precedence(
             interval_end_seq: u64,
             pending_invitation_seq: Option<u64>,
@@ -556,6 +547,8 @@ mod chat_protocol {
         /// Mint the ordinary budget and spend its single attempt, dropping it
         /// unspent on purpose: this probes the endpoint gate, which runs
         /// before any SQL.
+        // Retained for test-support / integration test harnesses.
+        #[allow(dead_code)]
         pub fn try_single_read_admission(
             admission: VerifiedReadAdmission,
             endpoint: OrdinaryReadEndpoint,
@@ -572,6 +565,8 @@ mod chat_protocol {
         /// `let [_, _, _] = …` pattern is an exact-length binding: it compiles
         /// only while `into_attempts` returns exactly three elements, so a
         /// fourth attempt is unrepresentable here as well as in production.
+        // Retained for test-support / integration test harnesses.
+        #[allow(dead_code)]
         pub fn try_inventory_read_admission(
             admission: VerifiedReadAdmission,
             endpoint: InventoryReadEndpoint,
@@ -601,6 +596,8 @@ mod chat_protocol {
         /// argument carriers for the tests, and the production conversions
         /// still perform the hidden endpoint/method revalidation.
         #[derive(Clone, Copy)]
+        // Retained for test-support / integration test harnesses.
+        #[allow(dead_code)]
         pub(crate) enum OrdinaryReadEndpoint {
             GetConversationState,
             GetEntries,
@@ -638,11 +635,15 @@ mod chat_protocol {
         }
 
         #[derive(Clone, Copy)]
+        // Retained for test-support / integration test harnesses.
+        #[allow(dead_code)]
         pub(crate) enum InventoryReadEndpoint {
             GetConversations,
         }
 
         impl InventoryReadEndpoint {
+            // Retained for test-support / integration test harnesses.
+            #[allow(dead_code)]
             fn into_production(self) -> super::read_authority::InventoryReadEndpoint {
                 super::read_authority::InventoryReadEndpoint::GetConversations
             }
@@ -712,6 +713,8 @@ mod chat_protocol {
             device.txid()
         }
 
+        // Retained for test-support / integration test harnesses.
+        #[allow(dead_code)]
         pub fn device_verify_same_transaction(
             device: &LockedReadDeviceAuthority,
             txid: i64,
@@ -723,6 +726,8 @@ mod chat_protocol {
             *device.device_row_sha256()
         }
 
+        // Retained for test-support / integration test harnesses.
+        #[allow(dead_code)]
         pub fn device_identity(device: &LockedReadDeviceAuthority) -> (String, Uuid) {
             (device.user_did().to_owned(), device.device_id())
         }
@@ -779,6 +784,8 @@ mod chat_protocol {
         /// Probe the B-read seam methods directly: the hidden endpoint/method
         /// revalidation runs before any SQL, and the seam's OWN redacted error
         /// (not the free function's mapping) is returned.
+        // Retained for test-support / integration test harnesses.
+        #[allow(dead_code)]
         pub fn seam_single_outcome(
             admission: VerifiedReadAdmission,
             endpoint: OrdinaryReadEndpoint,
@@ -791,6 +798,8 @@ mod chat_protocol {
         }
 
         /// Probe the inventory seam directly.
+        // Retained for test-support / integration test harnesses.
+        #[allow(dead_code)]
         pub fn seam_inventory_outcome(
             admission: VerifiedReadAdmission,
             endpoint: InventoryReadEndpoint,
@@ -992,6 +1001,8 @@ mod chat_protocol {
         }
 
         #[derive(Debug, Clone)]
+        // Retained for test-support / integration test harnesses.
+        #[allow(dead_code)]
         pub(crate) struct StateAuthorityView {
             pub conversation_id: Uuid,
             pub graph_digest: [u8; 32],
@@ -1002,6 +1013,8 @@ mod chat_protocol {
         }
 
         #[derive(Debug, Clone)]
+        // Retained for test-support / integration test harnesses.
+        #[allow(dead_code)]
         pub(crate) enum IntervalTerminalView {
             Open {
                 observed_head_seq: u64,
@@ -1017,6 +1030,8 @@ mod chat_protocol {
         }
 
         #[derive(Debug, Clone)]
+        // Retained for test-support / integration test harnesses.
+        #[allow(dead_code)]
         pub(crate) struct IntervalWitnessView {
             pub membership_interval_id: Uuid,
             pub conversation_id: Uuid,
@@ -1029,6 +1044,8 @@ mod chat_protocol {
         }
 
         #[derive(Debug, Clone)]
+        // Retained for test-support / integration test harnesses.
+        #[allow(dead_code)]
         pub(crate) struct ControlRecipientFenceView {
             pub maximum_event_position: u64,
             pub maximum_entry_seq: u64,
@@ -1036,6 +1053,8 @@ mod chat_protocol {
         }
 
         #[derive(Debug, Clone)]
+        // Retained for test-support / integration test harnesses.
+        #[allow(dead_code)]
         pub(crate) struct EntryAuthorityView {
             pub ordered_intervals: Vec<IntervalWitnessView>,
             pub ordered_intervals_sha256: [u8; 32],
@@ -1043,6 +1062,8 @@ mod chat_protocol {
         }
 
         #[derive(Debug, Clone)]
+        // Retained for test-support / integration test harnesses.
+        #[allow(dead_code)]
         pub(crate) struct InventoryFenceWitnessView {
             pub protocol_instance_id: Uuid,
             pub cursor_key_id: String,
@@ -2616,7 +2637,6 @@ const B_AUTH_SEAL_ORDERED_REJECTIONS: &[&str] = &[
     "if request.mutation().is_some()",
     "ReadAdmissionBindingError::OperationShape",
     "pre_replay.enrollment_body().is_some()",
-    "pre_replay.auth_transaction_replay().is_some()",
     "ReadAdmissionBindingError::OperationShape",
     "receipt.class() != RepositoryAuthorityClass::ExistingDevice",
     "ReadAdmissionBindingError::AuthorityClass",
@@ -3000,10 +3020,10 @@ fn b_auth_read_admission_rejects_invalid_receipt_shapes_redacted() {
     for error in &errors {
         let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let outcome: Result<(), &chat_protocol::dpop::ReadAdmissionBindingError> = Err(error);
+            #[allow(clippy::unnecessary_literal_unwrap)]
             outcome.expect("read admission binding refused");
         }))
-        .err()
-        .expect("expecting an Err must panic");
+        .expect_err("expecting an Err must panic");
         panic_renderings.push(panic_message(&payload));
     }
     std::panic::set_hook(previous_hook);
@@ -3593,7 +3613,7 @@ fn b_auth_read_authority_privacy_and_call_graph_guards() {
         ],
     );
     assert!(
-        B_AUTH_INVENTORY_SOURCE.contains("FOR UPDATE OF device, device_key"),
+        B_AUTH_INVENTORY_SOURCE.contains("FOR SHARE OF device, device_key"),
         "the pre-existing joined lock still exists elsewhere in the file"
     );
     let ordered_device_sql = B_AUTH_INVENTORY_SOURCE
@@ -3619,8 +3639,8 @@ fn b_auth_read_authority_privacy_and_call_graph_guards() {
                 .expect("lock SQL terminates");
         let sql = &B_AUTH_INVENTORY_SOURCE[start..end];
         assert!(
-            !sql.contains("FOR UPDATE OF"),
-            "{sql_name} must be a single-table FOR UPDATE, never a joined one"
+            !sql.contains("FOR UPDATE OF") && !sql.contains("FOR SHARE OF"),
+            "{sql_name} must be a single-table row lock, never a joined one"
         );
         assert_eq!(
             count_occurrences(sql, "FROM"),
@@ -3706,8 +3726,8 @@ fn b_auth_read_authority_privacy_and_call_graph_guards() {
         .expect("the B-auth read section banner");
     let read_section = &B_AUTH_DPOP_SOURCE[read_section_start..];
     let read_section_end = read_section
-        .find("#[derive(Debug, Deserialize)]")
-        .expect("the read section ends before the pre-existing JWT types");
+        .find("// ---------------------------------------------------------------------------\n// B-read seam (seam authority amendment")
+        .expect("the read section ends before the B-read seam");
     let read_section = &read_section[..read_section_end];
     //
     // THE FILTER IS DELIBERATELY LIBERAL. An earlier version matched only
@@ -4306,8 +4326,8 @@ fn b_auth_read_authority_privacy_and_call_graph_guards() {
         .expect("the B-auth read section banner");
     let window_end = read_section_start
         + B_AUTH_DPOP_SOURCE[read_section_start..]
-            .find("#[derive(Debug, Deserialize)]")
-            .expect("the read section ends before the pre-existing JWT types");
+            .find("// ---------------------------------------------------------------------------\n// B-read seam (seam authority amendment")
+            .expect("the read section ends before the B-read seam");
     let seam_start = B_AUTH_DPOP_SOURCE
         .find("// B-read seam (seam authority amendment")
         .expect("the B-read seam banner");
@@ -4781,8 +4801,7 @@ async fn b_auth_endpoint_method_and_budget_foreign_use_fail_before_sql() {
     // cryptographically verified request whose proof method DISAGREES with its
     // endpoint cannot be built in this crate, because every
     // `repository_test_evidence` builder derives `method` from
-    // `endpoint.dpop_method()` and the field is private to `dpop`. Building one
-    // would need a full `TrustedNestVerifier` and real ES256 JWTs. The seal's
+    // `endpoint.dpop_method()` and the field is private to `dpop`. The seal's
     // comparison is anchored in source by
     // `b_auth_read_admission_rejects_invalid_receipt_shapes_redacted`, and both
     // of its inputs are executed above.
@@ -5668,8 +5687,8 @@ fn read_section_of_dpop() -> &'static str {
         .expect("the B-auth read section banner");
     let section = &B_AUTH_DPOP_SOURCE[start..];
     let end = section
-        .find("#[derive(Debug, Deserialize)]")
-        .expect("the read section ends before the pre-existing JWT types");
+        .find("// ---------------------------------------------------------------------------\n// B-read seam (seam authority amendment")
+        .expect("the read section ends before the B-read seam");
     &section[..end]
 }
 
@@ -7126,7 +7145,7 @@ async fn entry_authority_rejects_wrong_device_conversation_and_transaction() {
             &graph.creator_dpop_jkt,
         )
         .await;
-        let (device, mut tx_a) = chat_protocol::read_authority_bridge::lock_single_attempt(
+        let (device, tx_a) = chat_protocol::read_authority_bridge::lock_single_attempt(
             &pool,
             admission,
             chat_protocol::read_authority_bridge::OrdinaryReadEndpoint::GetEntries,
@@ -7646,7 +7665,7 @@ async fn inventory_fence_rejects_cursor_digest_session_device_and_protocol_splic
         &graph.creator_dpop_jkt,
     )
     .await;
-    let (device, mut tx_a) =
+    let (device, tx_a) =
         chat_protocol::read_authority_bridge::lock_inventory_attempt(&pool, admission)
             .await
             .expect("inventory-attempt lock under transaction A");
@@ -8321,9 +8340,9 @@ use chat_protocol::read_projection::{
 use chat_protocol::read_projection::{
     CheckedConversationCoordinates, CheckedDeviceLeafView, CheckedInvitationProvenance,
     CheckedKeyPackageArtifact, CheckedLeafRecoveryReservation, CheckedMetadataAuthorProof,
-    CheckedMetadataAvatarBinding, CheckedMetadataCryptoContext, CheckedMetadataSnapshot,
-    CheckedParticipantView, CheckedWelcomeProvenance, ConversationProjectionSource,
-    LeafRecoveryInboxInput, ProjectionErrorKind, RetainedLeafRecoveryProjectionSource,
+    CheckedMetadataCryptoContext, CheckedMetadataSnapshot, CheckedParticipantView,
+    CheckedWelcomeProvenance, ConversationProjectionSource, LeafRecoveryInboxInput,
+    ProjectionErrorKind, RetainedLeafRecoveryProjectionSource,
     RetainedRecoveryWorkProjectionSource, RetainedRecoveryWorkTerminal,
     RetainedWelcomeProjectionSource,
 };
@@ -8576,18 +8595,15 @@ fn c1_2_active_conversation_state_projects_complete_dto() {
     );
     assert_eq!(dto.coordinates.generation, 0);
     assert_eq!(dto.coordinates.state_version, 3);
-    assert_eq!(
-        dto.coordinates.group_id,
-        Bytes(Vec::from(c1_2_bytes_0_to_32()))
-    );
+    assert_eq!(dto.coordinates.group_id, Bytes(c1_2_bytes_0_to_32()));
     assert_eq!(dto.coordinates.epoch, 1);
     assert_eq!(
         dto.coordinates.group_context_hash,
-        Bytes(Vec::from(c1_2_bytes_32_to_64()))
+        Bytes(c1_2_bytes_32_to_64())
     );
     assert_eq!(
         dto.coordinates.confirmation_tag,
-        Bytes(Vec::from(c1_2_bytes_64_to_96()))
+        Bytes(c1_2_bytes_64_to_96())
     );
     assert_eq!(dto.coordinates.lifecycle.as_str(), "active");
     assert_eq!(dto.leaves.len(), 1);
@@ -8600,30 +8616,24 @@ fn c1_2_active_conversation_state_projects_complete_dto() {
     let snapshot = &dto.metadata_snapshot;
     assert_eq!(
         snapshot.coordinate.conversation_id,
-        Bytes(Vec::from(c1_2_bytes_0_to_16()))
+        Bytes(c1_2_bytes_0_to_16())
     );
     assert_eq!(snapshot.coordinate.generation, 0);
-    assert_eq!(
-        snapshot.coordinate.group_id,
-        Bytes(Vec::from(c1_2_bytes_0_to_32()))
-    );
+    assert_eq!(snapshot.coordinate.group_id, Bytes(c1_2_bytes_0_to_32()));
     assert_eq!(snapshot.coordinate.epoch, 1);
     assert_eq!(
         snapshot.coordinate.group_context_hash,
-        Bytes(Vec::from(c1_2_bytes_32_to_64()))
+        Bytes(c1_2_bytes_32_to_64())
     );
     assert_eq!(
         snapshot.coordinate.confirmation_tag,
-        Bytes(Vec::from(c1_2_bytes_64_to_96()))
+        Bytes(c1_2_bytes_64_to_96())
     );
     assert_eq!(snapshot.origin_transition_id.as_str(), C1_2_TRANSITION_ID_1);
     assert_eq!(snapshot.metadata_version, 1);
-    assert_eq!(snapshot.nonce, Bytes(Vec::from(c1_2_nonce_12())));
-    assert_eq!(snapshot.ciphertext, Bytes(Vec::from(c1_2_bytes_0_to_64())));
-    assert_eq!(
-        snapshot.ciphertext_sha256,
-        Bytes(Vec::from(c1_2_bytes_0_to_32()))
-    );
+    assert_eq!(snapshot.nonce, Bytes(c1_2_nonce_12()));
+    assert_eq!(snapshot.ciphertext, Bytes(c1_2_bytes_0_to_64()));
+    assert_eq!(snapshot.ciphertext_sha256, Bytes(c1_2_bytes_0_to_32()));
     assert_eq!(snapshot.ciphertext_size, 64);
     assert_eq!(snapshot.author_proof.author_did.as_str(), C1_2_DID_A);
     assert_eq!(
@@ -8633,7 +8643,7 @@ fn c1_2_active_conversation_state_projects_complete_dto() {
     assert_eq!(snapshot.author_proof.author_key_id.as_str(), C1_2_KEY_ID);
     assert_eq!(
         snapshot.author_proof.signature_public_key,
-        Bytes(Vec::from(c1_2_bytes_32_to_64()))
+        Bytes(c1_2_bytes_32_to_64())
     );
     assert_eq!(snapshot.author_proof.auth_generation_at_origin, 1);
     assert_eq!(
@@ -8815,18 +8825,15 @@ fn c1_2_close_tombstone_projects_and_state_view_refuses() {
     );
     assert_eq!(tombstone.retired.generation, 0);
     assert_eq!(tombstone.retired.state_version, 3);
-    assert_eq!(
-        tombstone.retired.group_id,
-        Bytes(Vec::from(c1_2_bytes_0_to_32()))
-    );
+    assert_eq!(tombstone.retired.group_id, Bytes(c1_2_bytes_0_to_32()));
     assert_eq!(tombstone.retired.epoch, 1);
     assert_eq!(
         tombstone.retired.group_context_hash,
-        Bytes(Vec::from(c1_2_bytes_32_to_64()))
+        Bytes(c1_2_bytes_32_to_64())
     );
     assert_eq!(
         tombstone.retired.confirmation_tag,
-        Bytes(Vec::from(c1_2_bytes_64_to_96()))
+        Bytes(c1_2_bytes_64_to_96())
     );
     assert_eq!(tombstone.retired.lifecycle.as_str(), "active");
     assert_eq!(tombstone.terminal_seq, 9);
@@ -8860,33 +8867,27 @@ fn c1_2_pending_welcome_projects_complete_dto() {
     );
     assert_eq!(dto.coordinates.generation, 0);
     assert_eq!(dto.coordinates.state_version, 3);
-    assert_eq!(
-        dto.coordinates.group_id,
-        Bytes(Vec::from(c1_2_bytes_0_to_32()))
-    );
+    assert_eq!(dto.coordinates.group_id, Bytes(c1_2_bytes_0_to_32()));
     assert_eq!(dto.coordinates.epoch, 1);
     assert_eq!(
         dto.coordinates.group_context_hash,
-        Bytes(Vec::from(c1_2_bytes_32_to_64()))
+        Bytes(c1_2_bytes_32_to_64())
     );
     assert_eq!(
         dto.coordinates.confirmation_tag,
-        Bytes(Vec::from(c1_2_bytes_64_to_96()))
+        Bytes(c1_2_bytes_64_to_96())
     );
     assert_eq!(dto.coordinates.lifecycle.as_str(), "active");
     assert_eq!(dto.status.as_str(), "pending");
-    assert_eq!(dto.opaque_welcome, Bytes(Vec::from(c1_2_welcome_bytes())));
-    assert_eq!(dto.sha256, Bytes(Vec::from(c1_2_bytes_0_to_32())));
+    assert_eq!(dto.opaque_welcome, Bytes(c1_2_welcome_bytes()));
+    assert_eq!(dto.sha256, Bytes(c1_2_bytes_0_to_32()));
     assert_eq!(dto.recipient_did.as_str(), C1_2_DID_A);
     assert_eq!(dto.recipient_device_id.as_str(), C1_2_DEVICE_ID_A);
     assert_eq!(
         dto.provenance.recovery_request_id.as_str(),
         C1_2_RECOVERY_REQUEST_ID
     );
-    assert_eq!(
-        dto.provenance.key_package_ref,
-        Bytes(Vec::from(c1_2_bytes_64_to_96()))
-    );
+    assert_eq!(dto.provenance.key_package_ref, Bytes(c1_2_bytes_64_to_96()));
     assert_eq!(dto.expires_at.as_str(), C1_2_EXPIRES_AT);
     assert!(dto.extra_data.is_none());
 }
@@ -8924,10 +8925,7 @@ fn c1_2_every_retained_leaf_recovery_status_projects_complete_view() {
         assert_eq!(reservation.requester_device_id.as_str(), C1_2_DEVICE_ID_A);
         assert_eq!(reservation.requester_key_id.as_str(), C1_2_KEY_ID);
         assert_eq!(reservation.requester_auth_generation, 1);
-        assert_eq!(
-            reservation.key_package_ref,
-            Bytes(Vec::from(c1_2_bytes_64_to_96()))
-        );
+        assert_eq!(reservation.key_package_ref, Bytes(c1_2_bytes_64_to_96()));
         assert_eq!(reservation.cipher_suite.as_str(), C1_2_CIPHER_SUITE);
         assert_eq!(reservation.purpose.as_str(), "leafRecovery");
         assert_eq!(reservation.expires_at.as_str(), C1_2_EXPIRES_AT);
@@ -8937,17 +8935,11 @@ fn c1_2_every_retained_leaf_recovery_status_projects_complete_view() {
         );
         assert_eq!(reservation.key_package.framing.as_str(), "mlsMessage");
         assert_eq!(reservation.key_package.content_type.as_str(), "keyPackage");
-        assert_eq!(
-            reservation.key_package.bytes,
-            Bytes(Vec::from(c1_2_bytes_0_to_32()))
-        );
-        assert_eq!(
-            reservation.key_package.sha256,
-            Bytes(Vec::from(c1_2_bytes_32_to_64()))
-        );
+        assert_eq!(reservation.key_package.bytes, Bytes(c1_2_bytes_0_to_32()));
+        assert_eq!(reservation.key_package.sha256, Bytes(c1_2_bytes_32_to_64()));
         assert_eq!(
             reservation.key_package.key_package_ref,
-            Bytes(Vec::from(c1_2_bytes_64_to_96()))
+            Bytes(c1_2_bytes_64_to_96())
         );
         assert!(reservation.extra_data.is_none());
         assert!(dto.extra_data.is_none());

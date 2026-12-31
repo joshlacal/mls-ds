@@ -68,6 +68,7 @@ pub mod invite_link;
 #[allow(dead_code)]
 #[path = "../../../server/src/chat_protocol/request_push.rs"]
 pub mod request_push;
+#[allow(unused_imports)]
 pub mod error {
     pub use catbird_server::chat_protocol::error::*;
 }
@@ -89,7 +90,7 @@ pub mod wire {
     pub use catbird_server::chat_protocol::wire::*;
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 #[path = "."]
 pub mod repository {
     #[path = "../../../server/src/chat_protocol/repository/acceptance.rs"]
@@ -110,6 +111,7 @@ pub mod repository {
     pub mod delivery;
     #[path = "../../../server/src/chat_protocol/repository/device_approval.rs"]
     pub mod device_approval;
+    #[allow(unused_imports, clippy::manual_is_multiple_of)]
     #[path = "../../../server/src/chat_protocol/repository/device_directory.rs"]
     pub mod device_directory;
     #[path = "../../../server/src/chat_protocol/repository/direct_request_lifecycle.rs"]

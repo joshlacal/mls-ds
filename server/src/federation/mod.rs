@@ -24,14 +24,10 @@ pub mod service_auth;
 pub mod transfer;
 
 pub use ack::*;
+#[cfg(not(any(test, feature = "test-support", feature = "sim")))]
+pub(crate) use bootstrap::RemotePrefixApplyOutcome;
 #[cfg(any(test, feature = "test-support", feature = "sim"))]
 pub use bootstrap::{
-    bootstrap_remote_mailbox_from_selector, compute_bootstrap_advisory_lock_key,
-    fetch_remote_prefix_admission, QuarantineReason, RemotePrefixApplyOutcome,
-    RemotePrefixBootstrapError, RemotePrefixBootstrapSelector, VerifiedRemotePrefixAdmission,
-};
-#[cfg(not(any(test, feature = "test-support", feature = "sim")))]
-pub(crate) use bootstrap::{
     bootstrap_remote_mailbox_from_selector, compute_bootstrap_advisory_lock_key,
     fetch_remote_prefix_admission, QuarantineReason, RemotePrefixApplyOutcome,
     RemotePrefixBootstrapError, RemotePrefixBootstrapSelector, VerifiedRemotePrefixAdmission,
@@ -60,6 +56,19 @@ pub enum FederationMode {
     OpenIntelligent,
 }
 
+impl std::str::FromStr for FederationMode {
+    type Err = std::convert::Infallible;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Ok(match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "disabled" => Self::Off,
+            "allowlist" => Self::Allowlist,
+            "open_intelligent" | "open-intelligent" | "open" => Self::OpenIntelligent,
+            _ => Self::Off,
+        })
+    }
+}
+
 impl FederationMode {
     pub fn try_from_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
@@ -70,18 +79,9 @@ impl FederationMode {
         }
     }
 
-    pub fn from_str(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "off" | "disabled" => Self::Off,
-            "allowlist" => Self::Allowlist,
-            "open_intelligent" | "open-intelligent" | "open" => Self::OpenIntelligent,
-            _ => Self::Off,
-        }
-    }
-
     pub fn from_env() -> Self {
         let raw = std::env::var("FEDERATION_MODE").unwrap_or_else(|_| "off".to_string());
-        Self::from_str(&raw)
+        raw.parse().unwrap_or(Self::Off)
     }
 
     pub fn runtime_override() -> Option<Self> {
@@ -281,24 +281,26 @@ mod tests {
 
     #[test]
     fn federation_mode_parsing_defaults_to_off() {
-        assert_eq!(FederationMode::from_str(""), FederationMode::Off);
-        assert_eq!(FederationMode::from_str("unknown"), FederationMode::Off);
-        assert_eq!(FederationMode::from_str("off"), FederationMode::Off);
+        use std::str::FromStr as _;
+        assert_eq!(FederationMode::from_str(""), Ok(FederationMode::Off));
+        assert_eq!(FederationMode::from_str("unknown"), Ok(FederationMode::Off));
+        assert_eq!(FederationMode::from_str("off"), Ok(FederationMode::Off));
     }
 
     #[test]
     fn federation_mode_parsing_supports_allowlist_and_open() {
+        use std::str::FromStr as _;
         assert_eq!(
             FederationMode::from_str("allowlist"),
-            FederationMode::Allowlist
+            Ok(FederationMode::Allowlist)
         );
         assert_eq!(
             FederationMode::from_str("open_intelligent"),
-            FederationMode::OpenIntelligent
+            Ok(FederationMode::OpenIntelligent)
         );
         assert_eq!(
             FederationMode::from_str("open"),
-            FederationMode::OpenIntelligent
+            Ok(FederationMode::OpenIntelligent)
         );
     }
 

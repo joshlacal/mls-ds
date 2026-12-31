@@ -1,6 +1,5 @@
 #![allow(dead_code)]
 
-use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use axum::{body::Body, extract::FromRef, http::Request, Router};
@@ -145,49 +144,47 @@ pub async fn seed_device(pool: &DbPool) -> Device {
     seed_read_device(pool).await.account
 }
 
-pub fn seed_read_device(pool: &DbPool) -> impl Future<Output = ReadDevice> + '_ {
-    async move {
-        let signing = random_p256();
-        let jwk = public_jwk(&signing);
-        let jkt = jwk_thumbprint(&jwk);
-        let did = random_did();
-        let device_id = Uuid::new_v4();
-        let read_key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
-        let key = read_key.verifying_key().to_bytes().to_vec();
-        let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
-            .fetch_one(pool)
-            .await
-            .expect("clock");
-        sqlx::query("INSERT INTO chat.principals(user_did,created_at) VALUES($1,$2)")
-            .bind(&did)
-            .bind(now)
-            .execute(pool)
-            .await
-            .expect("principal");
-        let key_id: String = sqlx::query_scalar("SELECT chat.ed25519_key_id($1)")
-            .bind(&key)
-            .fetch_one(pool)
-            .await
-            .expect("key id");
-        sqlx::query("INSERT INTO chat.devices(user_did,device_id,device_name,status,dpop_jkt,auth_generation,capabilities,created_at,updated_at) VALUES($1,$2,'http-test','active',$3,1,chat.protocol_capabilities(),$4,$4)").bind(&did).bind(device_id).bind(&jkt).bind(now).execute(pool).await.expect("device");
-        sqlx::query("INSERT INTO chat.device_keys(user_did,device_id,key_id,signing_public_key,enrollment_auth_generation,created_at) VALUES($1,$2,$3,$4,1,$5)").bind(&did).bind(device_id).bind(&key_id).bind(&key).bind(now).execute(pool).await.expect("device key");
+pub async fn seed_read_device(pool: &DbPool) -> ReadDevice {
+    let signing = random_p256();
+    let jwk = public_jwk(&signing);
+    let jkt = jwk_thumbprint(&jwk);
+    let did = random_did();
+    let device_id = Uuid::new_v4();
+    let read_key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
+    let key = read_key.verifying_key().to_bytes().to_vec();
+    let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(pool)
+        .await
+        .expect("clock");
+    sqlx::query("INSERT INTO chat.principals(user_did,created_at) VALUES($1,$2)")
+        .bind(&did)
+        .bind(now)
+        .execute(pool)
+        .await
+        .expect("principal");
+    let key_id: String = sqlx::query_scalar("SELECT chat.ed25519_key_id($1)")
+        .bind(&key)
+        .fetch_one(pool)
+        .await
+        .expect("key id");
+    sqlx::query("INSERT INTO chat.devices(user_did,device_id,device_name,status,dpop_jkt,auth_generation,capabilities,created_at,updated_at) VALUES($1,$2,'http-test','active',$3,1,chat.protocol_capabilities(),$4,$4)").bind(&did).bind(device_id).bind(&jkt).bind(now).execute(pool).await.expect("device");
+    sqlx::query("INSERT INTO chat.device_keys(user_did,device_id,key_id,signing_public_key,enrollment_auth_generation,created_at) VALUES($1,$2,$3,$4,1,$5)").bind(&did).bind(device_id).bind(&key_id).bind(&key).bind(now).execute(pool).await.expect("device key");
 
-        let device = Device {
-            did,
-            device_id,
-            signing,
-            jwk,
-            jkt,
-        };
-        cache_device_did(&device).await;
-        SEEDED_READ_KEYS
-            .lock()
-            .unwrap()
-            .insert(device.device_id, read_key.clone());
-        ReadDevice {
-            account: device,
-            key: read_key,
-        }
+    let device = Device {
+        did,
+        device_id,
+        signing,
+        jwk,
+        jkt,
+    };
+    cache_device_did(&device).await;
+    SEEDED_READ_KEYS
+        .lock()
+        .unwrap()
+        .insert(device.device_id, read_key.clone());
+    ReadDevice {
+        account: device,
+        key: read_key,
     }
 }
 
@@ -445,6 +442,7 @@ pub fn unsigned_request(device: &Device, nsid: &str, method: &str, query: &str) 
     request
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn unsigned_request_as(
     device: &Device,
     nsid: &str,
