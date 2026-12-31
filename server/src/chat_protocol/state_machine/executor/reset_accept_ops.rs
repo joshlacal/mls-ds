@@ -385,10 +385,6 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_reset_activ
         }
         _ => None,
     };
-    let generation_authority_fallback = crate::identity::service_did_base_opt();
-    let generation_authority = migration
-        .map(|(target_did, _)| target_did)
-        .or(generation_authority_fallback.as_deref());
     transition::insert_generation(
         transaction,
         &NewGeneration {
@@ -491,9 +487,9 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_reset_activ
         generation,
         state_version,
         epoch,
-        &coordinate.group_id().to_vec(),
-        &coordinate.group_context_hash().to_vec(),
-        &coordinate.confirmation_tag().to_vec(),
+        coordinate.group_id().as_ref(),
+        coordinate.group_context_hash().as_ref(),
+        coordinate.confirmation_tag().as_ref(),
         transition_id,
         seq_i64,
         applied_at,

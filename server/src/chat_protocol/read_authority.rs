@@ -92,7 +92,97 @@
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, Postgres, Transaction};
+use std::sync::atomic::{AtomicI64, Ordering};
 use uuid::Uuid;
+
+/// Monotonic non-zero transaction-identity generator for read transactions.
+/// Starts at `1 << 40` so transaction-local read identities remain disjoint from
+/// 32-bit PostgreSQL XIDs without eagerly calling `txid_current()`.
+static NEXT_READ_TX_ID: AtomicI64 = AtomicI64::new(1_i64 << 40);
+
+/// Return a stable identity for `tx` using a transaction-local PostgreSQL GUC
+/// (`set_config(..., true)`), avoiding the eager XID assignment of
+/// `txid_current()`.
+///
+/// The first call in a transaction binds a fresh monotonic `i64` to
+/// `catbird.read_tx_id` for the lifetime of `tx` only; subsequent calls in the
+/// same transaction return the exact same value, while any different
+/// transaction observes a distinct value.
+///
+/// Calling this helper alone leaves `pg_current_xact_id_if_assigned()` as
+/// `NULL`. Note that once a subsequent statement executes `SELECT ... FOR SHARE`
+/// on a real row (for example in `lock_read_device_authority_once`), PostgreSQL
+/// itself assigns a transaction XID to record the tuple lock.
+pub(in crate::chat_protocol) async fn current_read_transaction_id(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<i64, sqlx::Error> {
+    let candidate = NEXT_READ_TX_ID.fetch_add(1, Ordering::Relaxed);
+    let raw: String = sqlx::query_scalar(
+        "SELECT COALESCE(\
+            NULLIF(current_setting('catbird.read_tx_id', true), ''), \
+            set_config('catbird.read_tx_id', $1, true)\
+         )",
+    )
+    .bind(candidate.to_string())
+    .fetch_one(&mut **tx)
+    .await?;
+    raw.parse::<i64>()
+        .map_err(|e| sqlx::Error::Protocol(format!("invalid catbird.read_tx_id: {e}")))
+}
+
+/// Read the transaction-local identity previously bound to `tx` without
+/// allocating a new identity or calling `txid_current()`. Returns `Ok(None)` if
+/// `tx` never bound a read transaction identity.
+async fn peek_read_transaction_id(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<Option<i64>, ReadAuthorityError> {
+    let raw: Option<String> =
+        sqlx::query_scalar("SELECT NULLIF(current_setting('catbird.read_tx_id', true), '')")
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|_| ReadAuthorityError::Storage)?;
+    match raw {
+        Some(value) => value
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| ReadAuthorityError::Invariant),
+        None => Ok(None),
+    }
+}
+
+/// Purely parsed and claim-validated `catbird-chat-read` proof ready to be
+/// verified against the device's active Ed25519 signing key during admission
+/// without a separate database round-trip.
+pub(crate) struct ParsedChatReadProof {
+    pub(crate) device_uuid: Uuid,
+    transcript: Vec<u8>,
+    signature: [u8; 64],
+}
+
+impl ParsedChatReadProof {
+    pub(crate) fn new(device_uuid: Uuid, transcript: Vec<u8>, signature: [u8; 64]) -> Self {
+        Self {
+            device_uuid,
+            transcript,
+            signature,
+        }
+    }
+
+    pub(crate) fn verify_with_signing_key(
+        &self,
+        signing_public_key: &[u8],
+    ) -> Result<(), crate::chat_protocol::error::ChatProtocolErrorCode> {
+        if signing_public_key.len() != 32 {
+            return Err(crate::chat_protocol::error::ChatProtocolErrorCode::NotAuthorized);
+        }
+        crate::chat_protocol::transcript::verify_ed25519_strict(
+            signing_public_key,
+            &self.transcript,
+            &self.signature,
+        )
+        .map_err(|_| crate::chat_protocol::error::ChatProtocolErrorCode::NotAuthorized)
+    }
+}
 
 use crate::chat_protocol::{
     dpop::{
@@ -114,6 +204,8 @@ use crate::chat_protocol::{
 /// inventory is authoritative (`getSubscriptionTicket` and `publishTyping`
 /// are POST, everything else GET).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) enum OrdinaryReadEndpoint {
     GetConversationState,
     GetEntries,
@@ -149,11 +241,15 @@ impl OrdinaryReadEndpoint {
 /// no public/general endpoint enum can be converted into either budget without
 /// the corresponding exhaustive closed match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(in crate::chat_protocol) enum InventoryReadEndpoint {
     GetConversations,
 }
 
 impl InventoryReadEndpoint {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) const fn nsid(self) -> &'static str {
         "blue.catbird.chat.getConversations"
     }
@@ -212,6 +308,8 @@ pub(in crate::chat_protocol) struct SingleReadAdmission {
 /// attempt is unrepresentable because the field is a fixed-size array of
 /// exactly this length and no push/reset/mint operation exists. Deliberately
 /// non-`Clone`, non-`Copy`, non-`Debug`, non-serde.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(in crate::chat_protocol) struct InventoryReadAdmission {
     attempts: [ReadAdmissionAttempt; 3],
 }
@@ -223,6 +321,8 @@ impl SingleReadAdmission {
 }
 
 impl InventoryReadAdmission {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn into_attempts(self) -> [ReadAdmissionAttempt; 3] {
         self.attempts
     }
@@ -244,6 +344,8 @@ pub(in crate::chat_protocol) fn into_single_read_admission(
 /// Convert a sealed admission into the inventory budget against the exact
 /// closed inventory endpoint. The seam method validates the hidden
 /// endpoint/method binding and fails before SQL on any mismatch.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(in crate::chat_protocol) fn into_inventory_read_admission(
     admission: VerifiedReadAdmission,
     endpoint: InventoryReadEndpoint,
@@ -299,6 +401,8 @@ impl LockedReadDeviceAuthority {
     /// Checker, not a getter: the transaction identity never leaves the type.
     /// A guard minted under transaction A is terminal — never a retryable
     /// snapshot conflict — under transaction B.
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn verify_same_transaction(
         &self,
         txid: i64,
@@ -313,13 +417,13 @@ impl LockedReadDeviceAuthority {
 
 /// The exact requester `chat.devices` row. Deliberately a single-table
 /// statement: the device barrier must complete before the key statement is
-/// even issued, and a joined `FOR UPDATE OF device, device_key` is not proof
+/// even issued, and a joined `FOR SHARE OF device, device_key` is not proof
 /// of that order (BREAD-06).
 const LOCK_READ_DEVICE_SQL: &str = r#"
     SELECT user_did, device_id, status, dpop_jkt, auth_generation
       FROM chat.devices
      WHERE user_did = $1 AND device_id = $2
-     FOR UPDATE
+     FOR SHARE
 "#;
 
 /// The exact requester `chat.device_keys` row, in a SEPARATE statement issued
@@ -330,7 +434,7 @@ const LOCK_READ_DEVICE_KEY_SQL: &str = r#"
      WHERE user_did = $1 AND device_id = $2
        AND enrollment_auth_generation <= $3
      ORDER BY enrollment_auth_generation DESC LIMIT 1
-     FOR UPDATE
+     FOR SHARE
 "#;
 
 #[derive(FromRow)]
@@ -417,13 +521,10 @@ pub(in crate::chat_protocol) async fn lock_read_device_authority_once(
         (coordinates.did.to_owned(), coordinates.device_id)
     };
 
-    let transaction_id: String = sqlx::query_scalar("SELECT txid_current()::text")
-        .fetch_one(&mut **tx)
+    let txid = current_read_transaction_id(tx)
         .await
         .map_err(|_| ReadAuthorityError::Storage)?;
-    let txid: i64 = transaction_id
-        .parse()
-        .map_err(|_| ReadAuthorityError::Invariant)?;
+    let transaction_id = txid.to_string();
 
     // BARRIER 1 — the exact requester device row.
     let device: Option<LockedReadRequesterDeviceRow> = sqlx::query_as(LOCK_READ_DEVICE_SQL)
@@ -504,21 +605,16 @@ pub(in crate::chat_protocol) async fn lock_read_device_authority_once(
     })
 }
 
-/// Read the current `txid_current()` and refuse any authority minted under a
-/// different transaction. Every downstream authority runs this BEFORE any
-/// conversation existence, state, entry, inventory, or fence query.
+/// Read the current transaction-local read identity and refuse any authority
+/// minted under a different transaction. Every downstream authority runs this
+/// BEFORE any conversation existence, state, entry, inventory, or fence query.
 async fn assert_same_transaction(
     tx: &mut Transaction<'_, Postgres>,
     expected: i64,
 ) -> Result<(), ReadAuthorityError> {
-    let current: i64 = sqlx::query_scalar("SELECT txid_current()::bigint")
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|_| ReadAuthorityError::Storage)?;
-    if current == expected {
-        Ok(())
-    } else {
-        Err(ReadAuthorityError::Invariant)
+    match peek_read_transaction_id(tx).await? {
+        Some(current) if current == expected => Ok(()),
+        _ => Err(ReadAuthorityError::Invariant),
     }
 }
 
@@ -526,6 +622,8 @@ async fn assert_same_transaction(
 /// hydrated aggregate (head-pinned source reads). The aggregate's interval
 /// shape is ordered and open-last by hydration; selection here only picks the
 /// latest interval of each kind for the requesting exact device.
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 struct ExactDeviceIntervalFacts<'a> {
     /// The latest interval that is still open, if any.
     open: Option<&'a AccessInterval>,
@@ -682,21 +780,32 @@ fn interval_id(interval: &AccessInterval) -> Uuid {
 /// C1's projection and the entitlement tests can name them; all field
 /// accessors are `pub(in crate::chat_protocol)` (BREAD-08).
 #[derive(Debug)]
+// Variant names intentionally carry the `Current` prefix to distinguish live
+// membership witnesses from historical/retained relationship records.
+#[allow(clippy::enum_variant_names)]
 pub(crate) enum CurrentConversationRelationshipWitness {
     CurrentOpenLeaf {
         participant_period_id: Uuid,
         leaf_period_id: Uuid,
+        // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+        #[allow(dead_code)]
         open_membership_interval_id: Uuid,
     },
     CurrentActiveParticipant {
+        // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+        #[allow(dead_code)]
         participant_period_id: Uuid,
     },
     CurrentPendingParticipant {
+        // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+        #[allow(dead_code)]
         participant_period_id: Uuid,
     },
 }
 
 impl CurrentConversationRelationshipWitness {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn participant_period_id(&self) -> Uuid {
         match self {
             Self::CurrentOpenLeaf {
@@ -719,6 +828,8 @@ impl CurrentConversationRelationshipWitness {
         }
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn open_membership_interval_id(&self) -> Option<Uuid> {
         match self {
             Self::CurrentOpenLeaf {
@@ -733,6 +844,8 @@ impl CurrentConversationRelationshipWitness {
 /// The checked state authority for one conversation. `pub(crate)` per the
 /// frozen internal interfaces; every accessor is `pub(in crate::chat_protocol)`
 /// (BREAD-08).
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) struct ConversationStateReadAuthority {
     device: LockedReadDeviceAuthority,
     conversation: LockedConversationStateGuard,
@@ -747,10 +860,14 @@ impl ConversationStateReadAuthority {
         self.conversation_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn graph_digest(&self) -> &[u8; 32] {
         &self.graph_digest
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn snapshot_digest(&self) -> &[u8; 32] {
         &self.snapshot_digest
     }
@@ -981,6 +1098,8 @@ async fn authorize_conversation_state_with_locked(
 /// interfaces; every accessor is `pub(in crate::chat_protocol)` (BREAD-08).
 pub(crate) enum EntryIntervalTerminalWitness {
     Open {
+        // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+        #[allow(dead_code)]
         observed_head_seq: u64,
         row_sha256: [u8; 32],
     },
@@ -994,10 +1113,14 @@ pub(crate) enum EntryIntervalTerminalWitness {
 }
 
 impl EntryIntervalTerminalWitness {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn is_open(&self) -> bool {
         matches!(self, Self::Open { .. })
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn terminal_seq(&self) -> Option<u64> {
         match self {
             Self::Open { .. } => None,
@@ -1015,6 +1138,8 @@ impl EntryIntervalTerminalWitness {
 /// One exact-device application interval witness. `pub(crate)` per the frozen
 /// internal interfaces; every accessor is `pub(in crate::chat_protocol)`
 /// (BREAD-08).
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) struct EntryIntervalWitness {
     membership_interval_id: Uuid,
     conversation_id: Uuid,
@@ -1027,34 +1152,50 @@ pub(crate) struct EntryIntervalWitness {
 }
 
 impl EntryIntervalWitness {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn membership_interval_id(&self) -> Uuid {
         self.membership_interval_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn conversation_id(&self) -> Uuid {
         self.conversation_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn recipient_did(&self) -> &str {
         &self.recipient_did
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn recipient_device_id(&self) -> Uuid {
         self.recipient_device_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn start_seq(&self) -> u64 {
         self.start_seq
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn opening_transition_id(&self) -> Uuid {
         self.opening_transition_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn opening_outer_entry_fingerprint(&self) -> &[u8; 32] {
         &self.opening_outer_entry_fingerprint
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn terminal(&self) -> &EntryIntervalTerminalWitness {
         &self.terminal
     }
@@ -1063,6 +1204,8 @@ impl EntryIntervalWitness {
 /// The exact control-recipient set bound at the same locked head/fence.
 /// `pub(crate)` per the frozen internal interfaces; accessors are
 /// `pub(in crate::chat_protocol)` (BREAD-08).
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) struct ControlRecipientFenceWitness {
     maximum_event_position: u64,
     maximum_entry_seq: u64,
@@ -1070,14 +1213,20 @@ pub(crate) struct ControlRecipientFenceWitness {
 }
 
 impl ControlRecipientFenceWitness {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn maximum_event_position(&self) -> u64 {
         self.maximum_event_position
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn maximum_entry_seq(&self) -> u64 {
         self.maximum_entry_seq
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn ordered_recipient_rows_sha256(&self) -> &[u8; 32] {
         &self.ordered_recipient_rows_sha256
     }
@@ -1101,6 +1250,8 @@ impl EntryConversationReadAuthority {
 
 /// The checked entry authority. `pub(crate)` per the frozen internal
 /// interfaces; accessors are `pub(in crate::chat_protocol)` (BREAD-08).
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) struct EntryReadAuthority {
     conversation: EntryConversationReadAuthority,
     // Historical access is controls only, in this exact device's latest finite
@@ -1120,14 +1271,20 @@ impl EntryReadAuthority {
         self.terminal_control_interval
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn ordered_intervals(&self) -> &[EntryIntervalWitness] {
         &self.ordered_intervals
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn ordered_intervals_sha256(&self) -> &[u8; 32] {
         &self.ordered_intervals_sha256
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn control_recipient_fence(
         &self,
     ) -> &ControlRecipientFenceWitness {
@@ -1217,7 +1374,7 @@ fn interval_row_binding_digest(
     digest.update(row.recipient_device_id.as_bytes());
     digest.update(row.start_seq.to_be_bytes());
     digest.update(row.opening_transition_id.as_bytes());
-    digest.update(&opening_fingerprint);
+    digest.update(opening_fingerprint);
     match (
         &row.terminal_seq,
         &row.closing_transition_id,
@@ -1238,7 +1395,7 @@ fn interval_row_binding_digest(
                 .as_slice()
                 .try_into()
                 .map_err(|_| ReadAuthorityError::Invariant)?;
-            digest.update(&closing_fingerprint);
+            digest.update(closing_fingerprint);
             digest.update((closing_kind.len() as u64).to_be_bytes());
             digest.update(closing_kind.as_bytes());
         }
@@ -1683,26 +1840,38 @@ pub(crate) struct InventoryFenceWitness {
 }
 
 impl InventoryFenceWitness {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn protocol_instance_id(&self) -> Uuid {
         self.protocol_instance_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn cursor_key_id(&self) -> &str {
         &self.cursor_key_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn event_position(&self) -> u64 {
         self.event_position
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn event_cursor_sha256(&self) -> &[u8; 32] {
         &self.event_cursor_sha256
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn retained_floor(&self) -> u64 {
         self.retained_floor
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn captured_at(&self) -> DateTime<Utc> {
         self.captured_at
     }
@@ -1781,6 +1950,8 @@ pub(in crate::chat_protocol) async fn verify_inventory_fence(
 /// One per-conversation inventory authority. `pub(crate)` per the frozen
 /// internal interfaces; accessors are `pub(in crate::chat_protocol)`
 /// (BREAD-08).
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) struct ConversationInventoryAuthority {
     txid: i64,
     device_binding_sha256: [u8; 32],
@@ -1792,10 +1963,14 @@ pub(crate) struct ConversationInventoryAuthority {
 }
 
 impl ConversationInventoryAuthority {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn txid(&self) -> i64 {
         self.txid
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn device_binding_sha256(&self) -> &[u8; 32] {
         &self.device_binding_sha256
     }
@@ -1804,14 +1979,20 @@ impl ConversationInventoryAuthority {
         self.conversation_id
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn graph_digest(&self) -> &[u8; 32] {
         &self.graph_digest
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn snapshot_digest(&self) -> &[u8; 32] {
         &self.snapshot_digest
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn fence(&self) -> &InventoryFenceWitness {
         &self.fence
     }
@@ -1842,6 +2023,8 @@ pub(crate) enum ConversationInventoryArm {
 }
 
 impl ConversationInventoryArm {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn participant_period_id(&self) -> Option<Uuid> {
         match self {
             Self::State {
@@ -1851,6 +2034,8 @@ impl ConversationInventoryArm {
         }
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn membership_interval_id(&self) -> Option<Uuid> {
         match self {
             Self::Removal {
@@ -1861,6 +2046,8 @@ impl ConversationInventoryArm {
         }
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(in crate::chat_protocol) fn terminal_seq(&self) -> u64 {
         match self {
             Self::Removal { terminal_seq, .. } | Self::Close { terminal_seq, .. } => *terminal_seq,
@@ -2071,10 +2258,9 @@ async fn revalidate_fence_after_heads(
     }
 
     // The device lock and the fence remain the same transaction.
-    let current: i64 = sqlx::query_scalar("SELECT txid_current()::bigint")
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|_| ReadAuthorityError::Storage)?;
+    let current = peek_read_transaction_id(tx)
+        .await?
+        .ok_or(ReadAuthorityError::Invariant)?;
     fence.verify_same_transaction(current)
 }
 

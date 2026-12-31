@@ -1,3 +1,5 @@
+#![allow(clippy::unnecessary_map_or)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -175,7 +177,7 @@ fn module_mounts(file: &Path, source: &str) -> Vec<(PathBuf, bool)> {
             .all(|character| character.is_ascii_alphanumeric() || character == '_')
             || !visibility
                 .first()
-                .map_or(true, |token| token.starts_with("pub"))
+                .is_none_or(|token| token.starts_with("pub"))
         {
             continue;
         }

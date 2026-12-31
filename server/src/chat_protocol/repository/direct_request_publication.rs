@@ -152,6 +152,7 @@ pub(crate) async fn prefetch_publication_policy<T: PublicTransport>(
 
 /// Does not write a candidate conversation. Terminal decisions are durably
 /// recorded under the same operation lock as cancel; caller commits that result.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_publication<T: PublicTransport>(
     tx: &mut Transaction<'_, Postgres>,
     principal: &crate::auth::VerifiedServicePrincipal,

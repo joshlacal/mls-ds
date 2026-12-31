@@ -118,9 +118,9 @@ async fn get_entries(
     }
 }
 
-fn parse_query(
-    query: Option<&str>,
-) -> Result<(String, Uuid, u64, i64, bool, Option<i64>), ChatFailure> {
+type ParsedEntriesQuery = (String, Uuid, u64, i64, bool, Option<i64>);
+
+fn parse_query(query: Option<&str>) -> Result<ParsedEntriesQuery, ChatFailure> {
     let mut actor_device_id = None;
     let mut conversation_id = None;
     let mut after_seq = None;
@@ -289,6 +289,32 @@ pub(crate) fn facade_failure(error: EntryReadFacadeError) -> ChatFailure {
     }
 }
 
+pub(crate) async fn federated_recovery_read_window(
+    pool: &DbPool,
+    principal: crate::auth::VerifiedServicePrincipal,
+    device: Uuid,
+    conversation: Uuid,
+    sequencer: &str,
+    post_erasure: Option<(
+        crate::chat_protocol::repository::entry_read::PageRequest,
+        String,
+        i64,
+    )>,
+) -> Result<Response, ChatFailure> {
+    let admission =
+        context::admit_federated_read(pool, ENDPOINT, principal, &device.to_string()).await?;
+    let window = crate::chat_protocol::repository::entry_read::acknowledged_recovery_read_window(
+        pool,
+        admission,
+        conversation,
+        sequencer,
+        post_erasure,
+    )
+    .await
+    .map_err(facade_failure)?;
+    Ok(axum::Json(window).into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,30 +365,4 @@ mod tests {
         let query = format!("conversationId={}&afterSeq=0", convo);
         assert!(parse_query(Some(&query)).is_err());
     }
-}
-
-pub(crate) async fn federated_recovery_read_window(
-    pool: &DbPool,
-    principal: crate::auth::VerifiedServicePrincipal,
-    device: Uuid,
-    conversation: Uuid,
-    sequencer: &str,
-    post_erasure: Option<(
-        crate::chat_protocol::repository::entry_read::PageRequest,
-        String,
-        i64,
-    )>,
-) -> Result<Response, ChatFailure> {
-    let admission =
-        context::admit_federated_read(pool, ENDPOINT, principal, &device.to_string()).await?;
-    let window = crate::chat_protocol::repository::entry_read::acknowledged_recovery_read_window(
-        pool,
-        admission,
-        conversation,
-        sequencer,
-        post_erasure,
-    )
-    .await
-    .map_err(facade_failure)?;
-    Ok(axum::Json(window).into_response())
 }

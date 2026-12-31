@@ -1,0 +1,162 @@
+name: Sibling drift validation
+
+# Daily and manual read-only check against current sibling `main` HEADs.
+# Non-blocking on pull requests: runs only on schedule and workflow_dispatch.
+# Publishes a drift summary table to $GITHUB_STEP_SUMMARY and validates the
+# workspace against sibling `main` heads without writing branches or PRs.
+
+on:
+  schedule:
+    - cron: '33 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: sibling-repin-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_NET_RETRY: "10"
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  check:
+    name: Build and test against sibling main heads
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_USER: catbird
+          POSTGRES_DB: catbird
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Reclaim runner disk for Rust test artifacts
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h /
+
+      - name: Clone sibling main heads and publish drift summary
+        run: ./.github/scripts/clone-sibling-heads.sh
+
+      - name: Setup Rust
+        run: |
+          set -euo pipefail
+          rustup install
+          rustup show active-toolchain
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            server
+            e2e-tests
+          shared-key: sibling-repin
+          save-if: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
+
+      - name: Decide whether the lock files are enforced
+        run: |
+          for crate in server e2e-tests; do
+            name=$(echo "$crate" | tr 'a-z-' 'A-Z_')_LOCKED
+            if (cd "$crate" && cargo metadata --locked --format-version 1 > /dev/null); then
+              echo "${name}=--locked" >> "$GITHUB_ENV"
+            else
+              echo "::warning::${crate}: Cargo.lock no longer matches the sibling main heads; resolving dependencies afresh."
+              echo "${name}=" >> "$GITHUB_ENV"
+            fi
+          done
+
+      - name: Type-check every server target
+        working-directory: ./server
+        run: cargo check $SERVER_LOCKED --all-targets --features test-support,sim
+
+      - name: Type-check every end-to-end target
+        working-directory: ./e2e-tests
+        run: cargo check $E2E_TESTS_LOCKED --all-targets
+
+      - name: Install sqlx-cli
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: sqlx-cli@0.8.6
+
+      - name: Run migrations
+        working-directory: ./server
+        env:
+          DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
+          PGOPTIONS: "-c chat.operation_claim_activation_approved=handlers-and-legacy-apis-sealed"
+        run: sqlx migrate run
+
+      - name: Run tests
+        working-directory: ./server
+        env:
+          DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
+          TEST_DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
+        run: cargo test $SERVER_LOCKED --bins --features namespace-bluecatbird,server-bin
+
+      - name: Run integration tests
+        working-directory: ./server
+        env:
+          DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
+          TEST_DATABASE_URL: postgresql://catbird:test_password@localhost:5432/catbird
+        run: |
+          cargo test $SERVER_LOCKED --features namespace-bluecatbird,server-bin,test-support \
+            --test chat_protocol_signing_domain_vectors \
+            --test chat_protocol_error \
+            --test chat_protocol_route_inventory \
+            --test federation_fixture_auth_profile \
+            --test chat_protocol_generated_transition_compat
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to Container Registry (read-only cache)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build federation-test Docker image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./server/Dockerfile
+          target: federation-test
+          build-args: |
+            CARGO_LOCKED=${{ env.SERVER_LOCKED }}
+          build-contexts: |
+            petrel=../Petrel/rust
+            petrel-catbird=../PetrelCatbird/rust/petrel-catbird
+          tags: mls-ds-federation-test:ci
+          push: false
+          load: true
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}/mls-server:buildcache
+
+      - name: Run two-node federation lifecycle
+        working-directory: ./e2e-tests
+        env:
+          FEDERATION_TEST_IMAGE: mls-ds-federation-test:ci
+        run: cargo test $E2E_TESTS_LOCKED --test federation_two_node -- --ignored --test-threads=1

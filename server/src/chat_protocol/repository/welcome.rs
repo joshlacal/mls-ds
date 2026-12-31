@@ -485,6 +485,7 @@ struct LeafRecoveryViewRow {
 /// another union — the recovery-work objects are the concrete variants, not the
 /// `recoveryWorkView` union value.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum LeafRecoveryInboxItem {
     LeafRecovery(LeafRecoveryView),
     RecoveryWork(RecoveryWorkView),

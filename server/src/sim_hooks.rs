@@ -579,7 +579,7 @@ pub fn next_deterministic_tid_micros() -> Option<u64> {
     Some(
         counters
             .tid_micros
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
                 Some(now.max(last.saturating_add(1)))
             })
             .map(|last| now.max(last.saturating_add(1)))

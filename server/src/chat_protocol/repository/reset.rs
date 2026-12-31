@@ -671,6 +671,7 @@ impl AppliedResetOperation {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum ResetTransactionOutcome {
     First(AppliedResetOperation),
     Replay(CompletedIdempotentResponse),
@@ -892,7 +893,6 @@ struct ResetReplaySuccessorRow {
 
 /// Reset-owned, private-constructor replay proof. Prelude can inspect the
 /// complete binding but cannot mint one or substitute loose endpoint facts.
-
 pub(in crate::chat_protocol::repository) struct ResetReplayPostStateProof {
     transaction_id: Box<str>,
     operation_id: Uuid,
@@ -1332,6 +1332,7 @@ struct PreparedResetAttempt {
     current_sequencer_term: i64,
 }
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 pub(crate) async fn prepare_reset_request_authority(
     transaction: &mut Transaction<'_, Postgres>,
@@ -1426,6 +1427,7 @@ pub(crate) async fn prepare_reset_request_authority_with_probe_for_test(
     finish_reset_request_authority(prepared)
 }
 
+// Retained for test-support, feature-gated proof hooks, or integration test harnesses.
 #[allow(dead_code)]
 pub(crate) async fn prepare_reset_activation_authority(
     transaction: &mut Transaction<'_, Postgres>,
@@ -3378,6 +3380,7 @@ enum ResetAuthorityBinding {
     RecordedForDisposal,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn seal_pending_reset(
     row: PendingResetRow,
     transaction_id: &str,
@@ -3691,7 +3694,7 @@ fn uuid_v4(value: Uuid) -> bool {
 }
 
 fn whole_millis(value: DateTime<Utc>) -> bool {
-    value.timestamp_millis() >= 0 && value.timestamp_subsec_nanos() % 1_000_000 == 0
+    value.timestamp_millis() >= 0 && value.timestamp_subsec_nanos().is_multiple_of(1_000_000)
 }
 
 fn candidate_device_digest(
@@ -3869,6 +3872,7 @@ fn reset_immutable_row_digest(
     digest.finalize().into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn locked_pending_reset_digest(
     transaction_id: &str,
     trusted_instant: DateTime<Utc>,
@@ -4128,6 +4132,7 @@ pub(crate) async fn discover_control_scope_for_proof(
 }
 
 #[cfg(test)]
+#[allow(unused_imports)]
 pub(super) use test_support::*;
 
 #[cfg(test)]

@@ -189,11 +189,6 @@ pub(super) async fn execute_admitted(
                 .and_then(serde_json::Value::as_str)
                 .and_then(|s| uuid::Uuid::parse_str(s).ok())
                 .ok_or_else(|| ChatFailure::invariant(endpoint))?;
-            let gen = resp_val
-                .pointer("/result/entry/signedRequest/body/prior/generation")
-                .or_else(|| resp_val.pointer("/entry/generation"))
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(0);
             let first_event = outcome
                 .event_position
                 .ok_or_else(|| ChatFailure::invariant(endpoint))?;

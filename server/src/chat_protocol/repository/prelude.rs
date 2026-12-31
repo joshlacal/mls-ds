@@ -49,6 +49,8 @@ pub(crate) enum PreludeError {
     #[error("a required device key row is missing")]
     MissingDeviceKey,
     #[error("the locked actor no longer matches request authority")]
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     AuthorityBindingMismatch,
     #[error("operation ID is already bound to different immutable material")]
     OperationIdConflict,
@@ -502,6 +504,7 @@ impl OperationClaimBinding {
     }
 
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     fn for_test(
         operation_id: Uuid,
         principal_did: &str,
@@ -555,26 +558,35 @@ pub(crate) fn endpoint_has_operation_claim(endpoint: &str) -> bool {
     )
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) enum OperationArbitration {
     Replay(ReplayCandidate),
     First(OperationReservationGuard),
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PreparedEnrollmentOperation {
     First(PreparedEnrollmentBootstrapPrelude),
     Replay(CompletedIdempotentResponse),
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PreparedReplenishmentOperation {
     First(PreparedReplenishmentPrelude),
     Replay(CompletedIdempotentResponse),
 }
 
+#[allow(clippy::large_enum_variant)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) enum PreparedBlobOperation {
     First(PreparedBlobPrelude),
     Replay(CompletedIdempotentResponse),
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) struct PreparedBlobPrelude {
     authority: VerifiedChatDeviceRequest,
     business: PreparedBusinessPrelude,
@@ -609,6 +621,8 @@ pub(crate) struct OperationReplayGuard {
     binding: OperationClaimBinding,
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) struct ReplayCandidate {
     transaction_id: String,
     binding: OperationClaimBinding,
@@ -733,7 +747,6 @@ impl LockedSignedOperationReplayAuthority {
 /// replay. Every payload has a private constructor in the endpoint repository;
 /// sibling modules cannot implement an open proof contract or synthesize one
 /// from loose request facts.
-
 pub(in crate::chat_protocol::repository) enum SignedOperationReplayPostStateProof {
     ResetRequest(reset::ResetReplayPostStateProof),
     ResetActivation(reset::ResetReplayPostStateProof),
@@ -1090,10 +1103,14 @@ impl PreparedTypingOperation {
 }
 
 impl PreparedChatOperation {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn authority(&self) -> &VerifiedChatDeviceRequest {
         &self.authority
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn scope(&self) -> &ScopeBoundBusinessAuthority {
         &self.scope
     }
@@ -1109,6 +1126,7 @@ impl PreparedChatOperation {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PreparedChatAdmission {
     First(PreparedChatOperation),
     Replay(CompletedIdempotentResponse),
@@ -1224,6 +1242,8 @@ impl EnrollmentBootstrapEffectAuthority<'_> {
     pub(crate) fn trusted_instant(&self) -> DateTime<Utc> {
         self.scope.trusted_instant()
     }
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn current_jkt(&self) -> Option<&str> {
         self.authority.dpop_jkt().map(|k| k.as_str())
     }
@@ -1499,6 +1519,8 @@ pub(in crate::chat_protocol::repository) enum RecoveryPreludePersistenceMode {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(in crate::chat_protocol::repository) enum RecoveryPreludeClientExpiryError {
     CancellationConflict,
     RecoveryNotFound,
@@ -1663,6 +1685,7 @@ pub(crate) struct ReplenishmentCompletion {
 impl BootstrapCompletionGuard {
     /// Pure test seam for exercising the same sealed guard dimensions that the
     /// async completion validator re-derives before its first write.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn matches_test_material(
         &self,
         transaction_id: &str,
@@ -2362,6 +2385,8 @@ impl PreparedBusinessPrelude {
     }
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) async fn arbitrate_operation(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
@@ -2718,6 +2743,8 @@ pub(crate) async fn prepare_typing_admission(
     })
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) async fn prepare_blob_operation(
     transaction: &mut Transaction<'_, Postgres>,
     admission: auth::SignedOperationAdmission,
@@ -2758,14 +2785,20 @@ pub(crate) async fn prepare_blob_operation(
 }
 
 impl PreparedBlobPrelude {
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn authority(&self) -> &VerifiedChatDeviceRequest {
         &self.authority
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn scope_authority(&self) -> &ScopeBoundBusinessAuthority {
         self.business.scope_authority()
     }
 
+    // Retained for test/feature-gated surfaces (tests, test-support, or sim).
+    #[allow(dead_code)]
     pub(crate) fn into_execution_parts(
         self,
     ) -> (
@@ -3094,6 +3127,8 @@ pub(crate) async fn prepare_identity_scope_prelude(
     })
 }
 
+// Retained for test/feature-gated surfaces (tests, test-support, or sim).
+#[allow(dead_code)]
 pub(crate) async fn validate_replay(
     transaction: &mut Transaction<'_, Postgres>,
     authority: &VerifiedChatDeviceRequest,
@@ -3390,6 +3425,7 @@ async fn validate_bootstrap_completion(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bootstrap_completion_digest(
     transaction_id: &str,
     binding: &OperationClaimBinding,

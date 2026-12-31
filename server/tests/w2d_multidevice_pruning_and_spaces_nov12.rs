@@ -286,6 +286,7 @@ struct DeviceIdentity {
     dpop_jkt: String,
     device_signing: Ed25519SigningKey,
     device_id: Uuid,
+    #[allow(dead_code)]
     device_name: String,
     key_id: String,
     signing_key_hash: [u8; 32],

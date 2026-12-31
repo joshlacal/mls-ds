@@ -15,6 +15,7 @@ const NSID: &str = "blue.catbird.mlsDS.transferSequencer";
 #[serde(rename_all = "camelCase")]
 struct TransferSequencerInput {
     convo_id: String,
+    // Accepted on the wire for protocol schema compatibility.
     #[allow(dead_code)]
     current_epoch: Option<i32>,
     new_sequencer_term: u64,
