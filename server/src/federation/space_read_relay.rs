@@ -242,14 +242,13 @@ static SPACE_CREDENTIAL_KEY_CACHE: std::sync::LazyLock<
         .build()
 });
 
-static PINNED_SPACE_RELAY_CLIENTS: std::sync::LazyLock<
-    moka::sync::Cache<(String, Vec<SocketAddr>), reqwest::Client>,
-> = std::sync::LazyLock::new(|| {
-    moka::sync::Cache::builder()
-        .max_capacity(PINNED_SPACE_CLIENTS_MAX as u64)
-        .time_to_idle(PINNED_SPACE_CLIENTS_IDLE_TTL)
-        .build()
-});
+static PINNED_SPACE_RELAY_CLIENTS: std::sync::LazyLock<crate::net::ssrf::PinnedHttpClientPool> =
+    std::sync::LazyLock::new(|| {
+        crate::net::ssrf::PinnedHttpClientPool::new_with_idle_ttl(
+            PINNED_SPACE_CLIENTS_MAX as u64,
+            PINNED_SPACE_CLIENTS_IDLE_TTL,
+        )
+    });
 
 async fn validate_https_url_nonblocking(
     url: &str,
@@ -337,7 +336,7 @@ async fn resolve_ssrf_safe_space_endpoint_uncached(
             pinned_addrs: validated_plc.pinned_addrs,
             is_test_override: false,
         };
-        let plc_client = build_pinned_client(&plc_target)?;
+        let plc_client = build_pinned_client(&plc_target).await?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let doc_resp =
             send_reqwest_with_deadline(plc_client.get(&validated_plc.effective_url), deadline)
@@ -401,14 +400,15 @@ async fn resolve_ssrf_safe_space_endpoint_uncached(
     )))
 }
 
-fn build_pinned_client(target: &ResolvedRelayEndpoint) -> Result<reqwest::Client, SpaceRelayError> {
+async fn build_pinned_client(
+    target: &ResolvedRelayEndpoint,
+) -> Result<reqwest::Client, SpaceRelayError> {
     if target.is_test_override || target.pinned_addrs.is_empty() {
         static UNPINNED_SPACE_RELAY_CLIENT: std::sync::OnceLock<reqwest::Client> =
             std::sync::OnceLock::new();
         return Ok(UNPINNED_SPACE_RELAY_CLIENT
             .get_or_init(|| {
-                reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
+                crate::net::ssrf::outbound_http_client_builder()
                     .tcp_nodelay(true)
                     .pool_max_idle_per_host(32)
                     .connect_timeout(SPACE_RELAY_CONNECT_TIMEOUT)
@@ -418,23 +418,24 @@ fn build_pinned_client(target: &ResolvedRelayEndpoint) -> Result<reqwest::Client
             })
             .clone());
     }
-    let mut canonical_addrs = target.pinned_addrs.clone();
-    canonical_addrs.sort_unstable();
-    canonical_addrs.dedup();
-    let cache_key = (target.host.clone(), canonical_addrs.clone());
     PINNED_SPACE_RELAY_CLIENTS
-        .try_get_with(cache_key, || {
-            crate::push_gateway::ssrf::pinned_http_client_builder_with_timeouts(
-                &target.host,
-                &canonical_addrs,
-                SPACE_RELAY_CONNECT_TIMEOUT,
-                SPACE_READ_IDLE_CHUNK_TIMEOUT,
-                None,
-            )
-            .tcp_nodelay(true)
-            .pool_max_idle_per_host(32)
-            .build()
-        })
+        .get_or_try_build(
+            &target.host,
+            &target.pinned_addrs,
+            None,
+            None,
+            (),
+            |builder| {
+                builder
+                    .connect_timeout(SPACE_RELAY_CONNECT_TIMEOUT)
+                    .read_timeout(SPACE_READ_IDLE_CHUNK_TIMEOUT)
+                    .tcp_nodelay(true)
+                    .pool_max_idle_per_host(32)
+                    .build()
+            },
+        )
+        .await
+        .map(|client| client.as_ref().clone())
         .map_err(|e| SpaceRelayError::UpstreamUnavailable(e.to_string()))
 }
 
@@ -500,7 +501,7 @@ async fn resolve_space_credential_key_uncached(
         format!("{}/{}", plc_base.trim_end_matches('/'), authority_did)
     };
     let (document_url, client) = if target.is_test_override {
-        (document_url, build_pinned_client(&target)?)
+        (document_url, build_pinned_client(&target).await?)
     } else {
         let validated = validate_https_url_nonblocking(&document_url).await?;
         let document_target = ResolvedRelayEndpoint {
@@ -509,7 +510,7 @@ async fn resolve_space_credential_key_uncached(
             pinned_addrs: validated.pinned_addrs,
             is_test_override: false,
         };
-        let client = build_pinned_client(&document_target)?;
+        let client = build_pinned_client(&document_target).await?;
         (document_target.base_url, client)
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -645,7 +646,7 @@ pub async fn relay_space_credential_with_options(
     }
 
     let target = resolve_ssrf_safe_space_endpoint(authority_did).await?;
-    let client = build_pinned_client(&target)?;
+    let client = build_pinned_client(&target).await?;
 
     let url = format!(
         "{}/xrpc/com.atproto.space.authorizeSpaceSync",
@@ -2403,7 +2404,7 @@ async fn send_space_read_request(
     }
 
     let target = resolve_ssrf_safe_space_endpoint(target_did).await?;
-    let client = build_pinned_client(&target)?;
+    let client = build_pinned_client(&target).await?;
 
     let mut url = format!("{}/xrpc/{nsid}", target.base_url);
     if let Some(q) = query.filter(|s| !s.is_empty()) {
@@ -4256,16 +4257,18 @@ mod tests {
     #[tokio::test]
     async fn pinned_space_read_relay_client_ignores_env_proxies() {
         let host = "space-relay-proxy-test.example";
-        crate::push_gateway::ssrf::test_support::assert_pinned_client_ignores_env_proxies(
+        crate::push_gateway::ssrf::test_support::assert_pinned_client_ignores_env_proxies_async(
             host,
-            |target_addr| {
+            |target_addr| async move {
                 let target = ResolvedRelayEndpoint {
                     base_url: format!("https://{host}"),
                     host: host.to_string(),
                     pinned_addrs: vec![target_addr],
                     is_test_override: false,
                 };
-                build_pinned_client(&target).expect("build pinned space read relay client")
+                build_pinned_client(&target)
+                    .await
+                    .expect("build pinned space read relay client")
             },
         )
         .await;
@@ -4827,8 +4830,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pinned_space_relay_clients_stays_bounded_and_retains_hot_host() {
+    #[tokio::test]
+    async fn pinned_space_relay_clients_stays_bounded_and_retains_hot_host() {
         let hot_host = "hot-tenant.cache-bound.invalid".to_string();
         let hot_addrs: Vec<SocketAddr> = vec!["93.184.216.34:443".parse().unwrap()];
         let hot_target = ResolvedRelayEndpoint {
@@ -4837,25 +4840,37 @@ mod tests {
             pinned_addrs: hot_addrs.clone(),
             is_test_override: false,
         };
-        let hot_client = build_pinned_client(&hot_target).expect("build hot pinned client");
-        let hot_key = (hot_host, hot_addrs);
+        let hot_client = std::sync::Arc::new(
+            build_pinned_client(&hot_target)
+                .await
+                .expect("build hot pinned client"),
+        );
+        let hot_key = crate::net::ssrf::PinnedHttpClientKey::new(&hot_host, &hot_addrs, None, None);
 
         // Warm the TinyLFU frequency sketch for the hot host before flooding.
         for _ in 0..32 {
-            assert!(PINNED_SPACE_RELAY_CLIENTS.get(&hot_key).is_some());
+            assert!(PINNED_SPACE_RELAY_CLIENTS
+                .get_cached(&hot_key)
+                .await
+                .is_some());
         }
-        PINNED_SPACE_RELAY_CLIENTS.run_pending_tasks();
+        PINNED_SPACE_RELAY_CLIENTS.run_pending_tasks().await;
 
         for idx in 0..(PINNED_SPACE_CLIENTS_MAX + 512) {
             let octet_hi = ((idx >> 8) & 0xff) as u8;
             let octet_lo = (idx & 0xff) as u8;
             let addr: SocketAddr = SocketAddr::from(([198, 51, octet_hi, octet_lo], 443));
-            PINNED_SPACE_RELAY_CLIENTS.insert(
-                (format!("flood-{idx}.cache-bound.invalid"), vec![addr]),
-                hot_client.clone(),
+            let flood_key = crate::net::ssrf::PinnedHttpClientKey::new(
+                &format!("flood-{idx}.cache-bound.invalid"),
+                &[addr],
+                None,
+                None,
             );
+            PINNED_SPACE_RELAY_CLIENTS
+                .insert_for_test(flood_key, hot_client.clone())
+                .await;
         }
-        PINNED_SPACE_RELAY_CLIENTS.run_pending_tasks();
+        PINNED_SPACE_RELAY_CLIENTS.run_pending_tasks().await;
 
         assert!(
             PINNED_SPACE_RELAY_CLIENTS.entry_count() <= PINNED_SPACE_CLIENTS_MAX as u64,
@@ -4864,7 +4879,10 @@ mod tests {
             PINNED_SPACE_CLIENTS_MAX
         );
         assert!(
-            PINNED_SPACE_RELAY_CLIENTS.get(&hot_key).is_some(),
+            PINNED_SPACE_RELAY_CLIENTS
+                .get_cached(&hot_key)
+                .await
+                .is_some(),
             "frequently accessed hot host should remain cached under TinyLFU admission"
         );
     }
