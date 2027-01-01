@@ -3,13 +3,10 @@
 //! a foreign authority) and Carol (homed on `ds-b`: the same home). Each sends one message she
 //! never flushes, Bob removes both, and each removed device rescues the pre-kick messages it holds
 //! (its own send and the other's) into its owner mailbox. A fresh device per removed member
-//! restores with the recovery code and imports the conversation through its own home's real
-//! `relaySpaceCredential`:
-//! - the authority's signed denial, relayed byte for byte, is removal proof: the import restores
-//!   exactly the owner-rescued pre-kick messages;
-//! - the same refusal unsigned (missing denial), with a forged signature, with altered claims, or
-//!   replayed from an earlier request inside its 60 s window proves nothing: the import stays
-//!   `ArchiveRestorePending` and imports nothing.
+//! restores the account keys with the recovery code, then requests history through its home.
+//! The signed removal denial cannot certify the deletion inventory of an inaccessible
+//! conversation. The client must stop before importing messages. Other refusals keep
+//! recovery pending. Neither outcome makes the rescued copies visible on a fresh device.
 //!
 //! Each device's D1 firewall admits only its home DS and its PDS, so no device reaches the
 //! foreign authority. Every outcome is collected, so a run against the pre-change tuple lists
@@ -48,7 +45,7 @@ use catbird_mls::{
     groups::lifecycle::MemberRole,
     MLSError,
 };
-use labyrinth::records::nsid;
+use labyrinth::records::{nsid, OwnerBatch};
 use labyrinth::store::space::SpaceRef as BackupSpace;
 use native_spaces::{
     CleanSlateDsProcess, ClientTransport, DidDirectory, MemoryKeyStore, SpacesPds,
@@ -258,7 +255,7 @@ fn unsuccessful(transports: &[(&str, Arc<ClientTransport>)]) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn removed_members_restore_only_on_the_authoritys_signed_denial_relayed_by_either_home(
+async fn removed_members_keep_history_hidden_without_deletion_inventory_on_either_home(
 ) -> Result<()> {
     // ── topology: two homes, one PDS, the DID directory every resolveDid reads ──
     let ds_a = CleanSlateDsProcess::spawn(DS_A, S2S_SECRET).await?;
@@ -423,6 +420,7 @@ async fn removed_members_restore_only_on_the_authoritys_signed_denial_relayed_by
         })
         .await?;
     }
+    let pre_kick: BTreeSet<_> = sent.into_iter().collect();
     // Each removed device applies its removal (alice's arrives through ds-a) and rescues the
     // pre-kick messages it holds into its owner mailbox.
     for (client, did) in [(alice, ALICE), (carol, CAROL)] {
@@ -430,12 +428,17 @@ async fn removed_members_restore_only_on_the_authoritys_signed_denial_relayed_by
         loop {
             run(client, |c| c.sync()).await?;
             let removed = !members(client, &cid).await.is_ok_and(|m| m.contains(did));
-            if removed
-                && !pds
-                    .space_records(&mailbox(did), did, nsid::OWNER_BATCH)
-                    .is_empty()
-            {
-                break;
+            if removed {
+                let mut rescued = BTreeSet::new();
+                for (_, record) in pds.space_records(&mailbox(did), did, nsid::OWNER_BATCH) {
+                    let batch: OwnerBatch = serde_json::from_value(record)?;
+                    if batch.thread_id == cid {
+                        rescued.extend(batch.items.into_iter().map(|item| item.message_id));
+                    }
+                }
+                if pre_kick.is_subset(&rescued) {
+                    break;
+                }
             }
             anyhow::ensure!(
                 Instant::now() < deadline,
@@ -449,7 +452,6 @@ async fn removed_members_restore_only_on_the_authoritys_signed_denial_relayed_by
 
     // ── fresh devices: restore through each home's relay ──
     let mut violations = Vec::new();
-    let pre_kick: BTreeSet<String> = sent.iter().cloned().collect();
     for (label, did, key, home, code) in [
         ("alice-fresh", ALICE, &alice_key, &ds_a, &alice_code),
         ("carol-fresh", CAROL, &carol_key, &ds_b, &carol_code),
@@ -493,27 +495,19 @@ async fn removed_members_restore_only_on_the_authoritys_signed_denial_relayed_by
             };
             let imported = history(&fresh, &cid).await?;
             let refusals = relay.refusals.lock().unwrap().len() - before;
-            let ok = match (&outcome, mode) {
-                (Ok(n), Relay::Faithful) => {
-                    *n as usize == pre_kick.len()
-                        && imported.iter().cloned().collect::<BTreeSet<_>>() == pre_kick
+            // Match the pinned native client's removed-member contract. A
+            // signed denial establishes removal, not absence of deletions.
+            let expected_error = match (&outcome, mode) {
+                (Err(MLSError::InvalidState(code)), Relay::Faithful) => {
+                    code == "ArchiveDeletionInventoryUnavailable"
                 }
-                (Err(MLSError::InvalidState(code)), _) => {
-                    mode != Relay::Faithful
-                        && code == "ArchiveRestorePending"
-                        && imported.is_empty()
-                }
+                (Err(MLSError::ArchiveRestorePending), other) => other != Relay::Faithful,
                 _ => false,
             };
-            println!("{label} ({place}) {mode:?}: {outcome:?}, {refusals} relayed refusal(s), history {imported:?}");
-            if !ok || refusals == 0 {
+            if !expected_error || !imported.is_empty() || refusals == 0 {
                 violations.push(format!(
-                    "{label} ({place}) {mode:?}: got {outcome:?} with history {imported:?} after {refusals} relayed refusal(s); expected {}",
-                    if mode == Relay::Faithful {
-                        format!("Ok({}) restoring exactly the pre-kick messages {pre_kick:?}", pre_kick.len())
-                    } else {
-                        "ArchiveRestorePending with nothing imported".to_owned()
-                    }
+                    "{label} ({place}) {mode:?}: {outcome:?}, {refusals} relayed refusals, {} imported messages",
+                    imported.len()
                 ));
             }
         }

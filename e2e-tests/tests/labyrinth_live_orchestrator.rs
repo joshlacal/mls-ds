@@ -372,9 +372,31 @@ async fn labyrinth_backup_restore_import_and_revocation_against_live_mlsds() -> 
             .flat_map(|batch| batch.items)
             .map(|item| item.message_id)
             .collect();
+    // The initial membership changes also occupy sequence numbers. Require
+    // one canonical control marker for each actual sequencer entry, with no
+    // extra messages or markers from another conversation.
+    let controls = ds
+        .pool
+        .query(
+            "SELECT seq, entry_id::text FROM chat.entries \
+             WHERE conversation_id = $1::text::uuid \
+             AND entry_kind <> 'blue.catbird.chat.defs#applicationEntry'",
+            &[&cid],
+        )
+        .await?;
     anyhow::ensure!(
-        archived == BTreeSet::from([first.clone(), second.clone()]),
-        "alice's archived batch items {archived:?}"
+        controls.len() == 3,
+        "expected three opening control entries"
+    );
+    let mut expected = BTreeSet::from([first.clone(), second.clone()]);
+    for row in controls {
+        let seq: i64 = row.get(0);
+        let entry_id: String = row.get(1);
+        expected.insert(format!("ctrl-{seq}-{entry_id}"));
+    }
+    anyhow::ensure!(
+        archived == expected,
+        "the archive must contain both sends and all opening control markers"
     );
     let mek = mek_for(&pds, &space, ALICE, &first)?;
     let addressed: BTreeSet<&str> = mek.recipients.iter().map(|r| r.did.as_str()).collect();
