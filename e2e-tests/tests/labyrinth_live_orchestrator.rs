@@ -40,6 +40,10 @@
 //!    code and restores all four messages with the replacement. The revoked
 //!    tablet can no longer open the mailbox.
 //!
+//! A separate test replaces an approval-required invite link before use. It
+//! exercises join, approval, the first exchange of messages and recovery on a
+//! fresh guest device. Link publication in the browser is a separate concern.
+//!
 //! Requires `clean_slate_federation_fixture` in mls-ds/target/debug (built with
 //! `--features test-support`) and a loopback PostgreSQL instance whose role can
 //! create databases. Each run creates and drops its own database. Set
@@ -62,7 +66,10 @@ use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use anyhow::{Context as _, Result};
 use catbird_mls::{
-    client::{CatbirdMlsClient, CatbirdMlsClientConfig, REQUIRED_LABYRINTH_OAUTH_SCOPES},
+    client::{
+        CatbirdMlsClient, CatbirdMlsClientConfig, CreateInviteLinkInput, InviteLinkModeDto,
+        RedeemInviteLinkOutcomeDto, REQUIRED_LABYRINTH_OAUTH_SCOPES,
+    },
     MLSError,
 };
 use labyrinth::records::{nsid, Batch, Device, EpochMember, MekDistribution};
@@ -247,8 +254,17 @@ async fn epoch_head(ds: &CleanSlateDsProcess, did: &str, epoch: i64) -> Result<V
         .get(0))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn labyrinth_backup_restore_import_and_revocation_against_live_mlsds() -> Result<()> {
+struct EnrolledPhones {
+    phone: DeviceUnderTest,
+    bob: DeviceUnderTest,
+    root: tempfile::TempDir,
+    ds: CleanSlateDsProcess,
+    pds: SpacesPds,
+    alice_key: SigningKey,
+    bob_key: SigningKey,
+}
+
+async fn enrolled_phones() -> Result<EnrolledPhones> {
     // ── topology: the DS, the PDS both accounts live on, the DID directory ──
     let ds = CleanSlateDsProcess::spawn(DS_DID, S2S_SECRET).await?;
     let http = reqwest::Client::new();
@@ -273,11 +289,10 @@ async fn labyrinth_backup_restore_import_and_revocation_against_live_mlsds() -> 
             .await?;
     }
     let root = tempfile::tempdir()?;
-    let alice = |session| (ALICE, &alice_key, session);
     let phone = DeviceUnderTest::open(
         root.path(),
         "alice-phone",
-        alice("alice-phone-oauth"),
+        (ALICE, &alice_key, "alice-phone-oauth"),
         &ds,
         &pds,
     )
@@ -291,7 +306,7 @@ async fn labyrinth_backup_restore_import_and_revocation_against_live_mlsds() -> 
     )
     .await?;
 
-    // ── 1. enrollment turns backup on; the phone backs up a conversation ──
+    // ── enrollment turns backup on ──
     for (device, did) in [(&phone, ALICE), (&bob, BOB)] {
         let enrolled = device.run(|c| c.enroll_device(&scopes())).await?;
         anyhow::ensure!(
@@ -301,6 +316,30 @@ async fn labyrinth_backup_restore_import_and_revocation_against_live_mlsds() -> 
         );
         anyhow::ensure!(device.run(|c| c.labyrinth_status()).await?.backup_enabled);
     }
+    Ok(EnrolledPhones {
+        phone,
+        bob,
+        root,
+        ds,
+        pds,
+        alice_key,
+        bob_key,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn labyrinth_backup_restore_import_and_revocation_against_live_mlsds() -> Result<()> {
+    let EnrolledPhones {
+        phone,
+        bob,
+        root,
+        ds,
+        pds,
+        alice_key,
+        bob_key,
+    } = enrolled_phones().await?;
+    let alice = |session| (ALICE, &alice_key, session);
+    // ── 1. the phone backs up a conversation ──
     let cid = Uuid::new_v4().to_string();
     let created = {
         let cid = cid.clone();
@@ -715,7 +754,11 @@ async fn labyrinth_backup_restore_import_and_revocation_against_live_mlsds() -> 
         .partition(|(device, e)| expected(device, e));
     anyhow::ensure!(unexpected.is_empty(), "unexpected refusals: {unexpected:?}");
     println!("{} expected absence or retry responses", probes.len());
-    for device in [&phone, &bob, &bob_tablet, &tablet, &laptop] {
+    require_local_hosts(&[&phone, &bob, &bob_tablet, &tablet, &laptop])
+}
+
+fn require_local_hosts(devices: &[&DeviceUnderTest]) -> Result<()> {
+    for device in devices {
         anyhow::ensure!(
             device
                 .transport
@@ -727,4 +770,124 @@ async fn labyrinth_backup_restore_import_and_revocation_against_live_mlsds() -> 
         );
     }
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rotated_invite_approval_chat_and_guest_restore_against_live_mlsds() -> Result<()> {
+    let EnrolledPhones {
+        phone,
+        bob,
+        root,
+        ds,
+        pds,
+        bob_key,
+        ..
+    } = enrolled_phones().await?;
+    let group = phone
+        .run(|c| {
+            c.create_group(
+                &Uuid::new_v4().to_string(),
+                DS_DID,
+                vec![],
+                Some("Moderated".into()),
+                None,
+            )
+        })
+        .await?;
+    let cid = group.conversation_id;
+    let space = group.space_uri.context("missing group Space")?;
+    let input = |replace_invite_link_id| CreateInviteLinkInput {
+        conversation_id: cid.clone(),
+        mode: InviteLinkModeDto::ApprovalRequired,
+        allowed_dids: None,
+        max_uses: Some(5),
+        expires_at: None,
+        replace_invite_link_id,
+        preview_title: Some("Moderated".into()),
+        preview_description: None,
+        inviter_handle: None,
+    };
+    let first = input(None);
+    let original = phone.run(move |c| c.create_invite_link(first)).await?;
+    let replacement = input(Some(original.invite_link_id.clone()));
+    let rotated = phone
+        .run(move |c| c.create_invite_link(replacement))
+        .await?;
+    anyhow::ensure!(rotated.invite_link_id != original.invite_link_id);
+    let url = rotated.invite_url.context("missing replacement invite")?;
+    let redemption = bob.run(move |c| c.redeem_invite_link(&url)).await?;
+    anyhow::ensure!(
+        redemption.outcome == RedeemInviteLinkOutcomeDto::JoinRequested
+            && redemption.invite_link_id == rotated.invite_link_id
+            && redemption.conversation_id == cid,
+        "replacement did not request approval for the original group"
+    );
+    let request = redemption.join_request.context("missing guest request")?;
+    let approved = {
+        let target = cid.clone();
+        let pending = phone.run(move |c| c.list_join_requests(&target)).await?;
+        let [pending] = pending.as_slice() else {
+            anyhow::bail!("expected one pending guest request");
+        };
+        anyhow::ensure!(
+            pending.verified_redemption
+                && pending.requester_did == BOB
+                && pending.invite_link_id == rotated.invite_link_id
+                && pending.join_request_id == request.join_request_id,
+            "pending request did not identify the guest and replacement link"
+        );
+        let cid = cid.clone();
+        phone
+            .run(move |c| c.resolve_join_request(&cid, &request.join_request_id, true))
+            .await?
+    };
+    anyhow::ensure!(approved.approved && approved.fulfilled_welcome);
+    bob.run(|c| c.sync()).await?;
+
+    let code = bob.run(|c| c.setup_recovery_code()).await?;
+    let guest = bob.send(&cid, "first guest message").await?;
+    phone.run(|c| c.sync()).await?;
+    let reply = phone.send(&cid, "first host reply").await?;
+    bob.run(|c| c.sync()).await?;
+    let expected = |guest_view: bool| {
+        [
+            (
+                guest.clone(),
+                BOB.to_owned(),
+                "first guest message".to_owned(),
+                guest_view,
+            ),
+            (
+                reply.clone(),
+                ALICE.to_owned(),
+                "first host reply".to_owned(),
+                !guest_view,
+            ),
+        ]
+    };
+    for (device, did, id) in [(&bob, BOB, &guest), (&phone, ALICE, &reply)] {
+        anyhow::ensure!(
+            device.history(&cid).await? == expected(did == BOB),
+            "{} did not receive the first exchange in order",
+            device.label
+        );
+        anyhow::ensure!(device.flush().await? > 0);
+        anyhow::ensure!(device.queued(&cid).await?.is_empty());
+        mek_for(&pds, &space, did, id)?;
+        assert_authority_notified(&ds, &pds, &space, did).await?;
+    }
+
+    let tablet = DeviceUnderTest::open(
+        root.path(),
+        "bob-tablet",
+        (BOB, &bob_key, "bob-tablet-oauth"),
+        &ds,
+        &pds,
+    )
+    .await?;
+    anyhow::ensure!(tablet.restore(&code, &cid).await? == 2);
+    anyhow::ensure!(tablet.history(&cid).await? == expected(true));
+    anyhow::ensure!(tablet.import(&cid).await? == 0);
+    anyhow::ensure!(tablet.history(&cid).await? == expected(true));
+    require_local_hosts(&[&phone, &bob, &tablet])
 }
