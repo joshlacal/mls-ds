@@ -97,14 +97,14 @@ impl DeviceUnderTest {
         ds: &CleanSlateDsProcess,
         pds: &SpacesPds,
     ) -> Result<Self> {
-        let transport = Arc::new(pds.client_transport(&ds.base_url));
+        let transport = Arc::new(pds.client_transport_for_home(ds));
         transport.set_account(did, key.clone(), DS_DID, &pds.base_url, pds_session);
         let config = CatbirdMlsClientConfig {
             storage_root: root.join(label).to_string_lossy().into(),
             account_did: did.into(),
             device_id: Uuid::new_v4().to_string(),
             home_ds_did: DS_DID.into(),
-            home_ds_endpoint: ds.base_url.clone(),
+            home_ds_endpoint: ds.advertised_url(),
             pds_endpoint: pds.advertised_url(),
         };
         let platform = transport.clone();
