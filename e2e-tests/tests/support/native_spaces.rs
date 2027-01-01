@@ -59,6 +59,9 @@ use catbird_mls::{
     MLSError,
 };
 use chrono::Utc;
+use labyrinth::store::space::{
+    CONVERSATION_SPACE_TYPE as CONVERSATION, MAILBOX_SPACE_TYPE as MAILBOX,
+};
 use p256::{
     ecdsa::{signature::Signer as _, Signature, SigningKey, VerifyingKey},
     pkcs8::{EncodePrivateKey as _, LineEnding},
@@ -77,9 +80,6 @@ use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use tokio_postgres::{Client as PgClient, NoTls};
 use uuid::Uuid;
-
-const MAILBOX: &str = "blue.catbird.labyrinth.mailbox";
-const CONVERSATION: &str = "blue.catbird.labyrinth.conversation";
 
 // ---------------------------------------------------------------------------
 // Keys and service auth
