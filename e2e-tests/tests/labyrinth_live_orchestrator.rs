@@ -66,6 +66,7 @@ use catbird_mls::{
     MLSError,
 };
 use labyrinth::records::{nsid, Batch, Device, EpochMember, MekDistribution};
+use labyrinth::store::space::SpaceRef as BackupSpace;
 use native_spaces::{
     assert_authority_notified, CleanSlateDsProcess, ClientTransport, DidDirectory, MemoryKeyStore,
     SpacesPds,
@@ -96,14 +97,14 @@ impl DeviceUnderTest {
         ds: &CleanSlateDsProcess,
         pds: &SpacesPds,
     ) -> Result<Self> {
-        let transport = Arc::new(pds.client_transport(&ds.base_url));
+        let transport = Arc::new(pds.client_transport_for_home(ds));
         transport.set_account(did, key.clone(), DS_DID, &pds.base_url, pds_session);
         let config = CatbirdMlsClientConfig {
             storage_root: root.join(label).to_string_lossy().into(),
             account_did: did.into(),
             device_id: Uuid::new_v4().to_string(),
             home_ds_did: DS_DID.into(),
-            home_ds_endpoint: ds.base_url.clone(),
+            home_ds_endpoint: ds.advertised_url(),
             pds_endpoint: pds.advertised_url(),
         };
         let platform = transport.clone();
@@ -196,7 +197,7 @@ fn scopes() -> Vec<String> {
 }
 
 fn mailbox(did: &str) -> String {
-    format!("at:space/{did}/blue.catbird.labyrinth.mailbox/self")
+    BackupSpace::mailbox(did).to_string()
 }
 
 fn decode<T: serde::de::DeserializeOwned>(records: Vec<(String, Value)>) -> Result<Vec<T>> {
@@ -238,7 +239,7 @@ async fn epoch_head(ds: &CleanSlateDsProcess, did: &str, epoch: i64) -> Result<V
     Ok(ds
         .pool
         .query_one(
-            "SELECT epoch_head FROM labyrinth.epoch_heads WHERE did = $1 AND epoch_number = $2",
+            "SELECT epoch_head FROM partridge.epoch_heads WHERE did = $1 AND epoch_number = $2",
             &[&did, &epoch],
         )
         .await
@@ -295,7 +296,7 @@ async fn labyrinth_backup_restore_import_and_revocation_against_live_mlsds() -> 
         let enrolled = device.run(|c| c.enroll_device(&scopes())).await?;
         anyhow::ensure!(
             enrolled.labyrinth_backup_enabled && enrolled.mailbox_space_uri == mailbox(did),
-            "{}: enrollment receipt {enrolled:?}",
+            "{}: backup not enabled or enrollment returned the wrong mailbox Space",
             device.label
         );
         anyhow::ensure!(device.run(|c| c.labyrinth_status()).await?.backup_enabled);
@@ -320,7 +321,7 @@ async fn labyrinth_backup_restore_import_and_revocation_against_live_mlsds() -> 
         .clone()
         .context("a live group pins its conversation Space")?;
     anyhow::ensure!(
-        space == format!("at:space/{DS_DID}/blue.catbird.labyrinth.conversation/{cid}-0"),
+        space == BackupSpace::conversation(DS_DID, &format!("{cid}-0")).to_string(),
         "conversation Space {space}"
     );
     // Bob accepts the invitation, the phone fulfils his leaf recovery, and Bob
@@ -371,9 +372,31 @@ async fn labyrinth_backup_restore_import_and_revocation_against_live_mlsds() -> 
             .flat_map(|batch| batch.items)
             .map(|item| item.message_id)
             .collect();
+    // The initial membership changes also occupy sequence numbers. Require
+    // one canonical control marker for each actual sequencer entry, with no
+    // extra messages or markers from another conversation.
+    let controls = ds
+        .pool
+        .query(
+            "SELECT seq, entry_id::text FROM chat.entries \
+             WHERE conversation_id = $1::text::uuid \
+             AND entry_kind <> 'blue.catbird.chat.defs#applicationEntry'",
+            &[&cid],
+        )
+        .await?;
     anyhow::ensure!(
-        archived == BTreeSet::from([first.clone(), second.clone()]),
-        "alice's archived batch items {archived:?}"
+        controls.len() == 3,
+        "expected three opening control entries"
+    );
+    let mut expected = BTreeSet::from([first.clone(), second.clone()]);
+    for row in controls {
+        let seq: i64 = row.get(0);
+        let entry_id: String = row.get(1);
+        expected.insert(format!("ctrl-{seq}-{entry_id}"));
+    }
+    anyhow::ensure!(
+        archived == expected,
+        "the archive must contain both sends and all opening control markers"
     );
     let mek = mek_for(&pds, &space, ALICE, &first)?;
     let addressed: BTreeSet<&str> = mek.recipients.iter().map(|r| r.did.as_str()).collect();
@@ -660,12 +683,12 @@ async fn labyrinth_backup_restore_import_and_revocation_against_live_mlsds() -> 
             ("GET", Some("com.atproto.space.getSpace"), 400, Some("InvalidRequest")) => {
                 !e.url.contains('?')
             }
-            ("GET", Some("blue.catbird.labyrinth.getEpochHead"), 404, Some("EpochNotFound")) => {
+            ("GET", Some("blue.catbird.partridge.getEpochHead"), 404, Some("EpochNotFound")) => {
                 matches!(device, "alice-phone" | "bob-phone")
             }
             (
                 "POST",
-                Some("blue.catbird.labyrinth.deleteRecoveryShare"),
+                Some("blue.catbird.partridge.deleteRecoveryShare"),
                 404,
                 Some("RecoveryShareNotFound"),
             ) => device == "alice-phone",

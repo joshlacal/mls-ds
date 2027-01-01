@@ -1,7 +1,7 @@
 //! The verifying `EpochPublic` head directory and MLS device views (`Gate 6`, `L-F01`).
 
 use chrono::{DateTime, Utc};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use super::{advisory_lock, PageReq};
@@ -365,40 +365,39 @@ pub async fn get_head(
     did: &str,
     n: Option<u64>,
 ) -> LabyrinthResult<Option<EpochHeadLookup>> {
-    let row: Option<(i64, String, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT epoch_number, epoch_public::text, received_at FROM partridge.epoch_heads \
-          WHERE did = $1 AND ($2::bigint IS NULL OR epoch_number = $2) \
-          ORDER BY epoch_number DESC LIMIT 1",
-    )
-    .bind(did)
-    .bind(n.map(|n| n as i64))
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some((target_seq, text, received_at)) = row else {
-        return Ok(None);
-    };
-    let epoch = super::stored_json(&text)?;
-
-    let mut chain_rows: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT epoch_number, epoch_public::text FROM partridge.epoch_heads \
+    // Read the head and proof in one snapshot using the (did, epoch_number)
+    // index. An unbounded read takes the latest epoch, but a missing explicit
+    // epoch must never fall back to an older one.
+    let ceiling = n.map_or(i64::MAX, |number| number as i64);
+    let rows = sqlx::query(
+        "SELECT epoch_number, epoch_public::text AS epoch_text, received_at \
+           FROM partridge.epoch_heads \
           WHERE did = $1 AND epoch_number <= $2 \
-          ORDER BY epoch_number DESC LIMIT $3",
+            AND ($3 OR EXISTS ( \
+                SELECT 1 FROM partridge.epoch_heads WHERE did = $1 AND epoch_number = $2 \
+            )) ORDER BY epoch_number DESC LIMIT $4",
     )
     .bind(did)
-    .bind(target_seq)
+    .bind(ceiling)
+    .bind(n.is_none())
     .bind(MAX_CHAIN_HEADERS)
     .fetch_all(&mut *conn)
     .await?;
-    chain_rows.reverse();
-
-    let floor_seq = chain_rows
-        .first()
-        .map(|(seq, _)| u64::try_from(*seq).unwrap_or(0))
-        .unwrap_or(target_seq.max(0) as u64);
-    let mut chain = Vec::with_capacity(chain_rows.len());
-    for (_, item_text) in chain_rows {
-        chain.push(super::stored_json(&item_text)?);
+    let Some((head, history)) = rows.split_first() else {
+        return Ok(None);
+    };
+    let received_at = head.try_get("received_at")?;
+    let epoch = super::stored_json(head.try_get("epoch_text")?)?;
+    let floor_seq = history
+        .last()
+        .unwrap_or(head)
+        .try_get::<i64, _>("epoch_number")?
+        .max(0) as u64;
+    let mut chain = Vec::with_capacity(rows.len());
+    for row in history.iter().rev() {
+        chain.push(super::stored_json(row.try_get("epoch_text")?)?);
     }
+    chain.push(epoch.clone());
 
     Ok(Some(EpochHeadLookup {
         epoch,

@@ -59,6 +59,9 @@ use catbird_mls::{
     MLSError,
 };
 use chrono::Utc;
+use labyrinth::store::space::{
+    CONVERSATION_SPACE_TYPE as CONVERSATION, MAILBOX_SPACE_TYPE as MAILBOX,
+};
 use p256::{
     ecdsa::{signature::Signer as _, Signature, SigningKey, VerifyingKey},
     pkcs8::{EncodePrivateKey as _, LineEnding},
@@ -77,9 +80,6 @@ use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use tokio_postgres::{Client as PgClient, NoTls};
 use uuid::Uuid;
-
-const MAILBOX: &str = "blue.catbird.labyrinth.mailbox";
-const CONVERSATION: &str = "blue.catbird.labyrinth.conversation";
 
 // ---------------------------------------------------------------------------
 // Keys and service auth
@@ -287,6 +287,17 @@ impl SpacesPds {
             .strip_prefix("did:web:")
             .map(|host| format!("https://{host}"))
             .unwrap_or_else(|| self.base_url.replacen("http://", "https://", 1))
+    }
+
+    /// Keep both advertised origins in the client config so a fresh device can
+    /// resolve the home service's own DID through the independent directory.
+    /// Only their loopback listeners are admitted by the transport.
+    pub fn client_transport_for_home(&self, home: &CleanSlateDsProcess) -> ClientTransport {
+        let mut transport = self.client_transport(&home.base_url);
+        transport
+            .origin_rewrites
+            .push((home.advertised_url(), home.base_url.clone()));
+        transport
     }
 
     pub fn client_transport(&self, home_ds: &str) -> ClientTransport {
@@ -1824,6 +1835,14 @@ pub struct CleanSlateDsProcess {
 }
 
 impl CleanSlateDsProcess {
+    pub fn advertised_url(&self) -> String {
+        let host = self
+            .service_did
+            .strip_prefix("did:web:")
+            .expect("fixture home service must have a did:web origin");
+        format!("https://{host}")
+    }
+
     pub async fn spawn(service_did: &str, s2s_secret: &[u8]) -> Result<Self> {
         let mut database_url = url::Url::parse(&pg_admin_url())?;
         let admin = pg_connect(database_url.as_str())

@@ -333,6 +333,8 @@ async fn head_chain_accepts_crate_vectors_in_order_and_serves_them() {
         .query("getEpochHead", &[("did", v.did.clone())])
         .await;
     assert_eq!(latest.ok()["epoch"], v.chain[2]);
+    assert_eq!(latest.json["chain"], json!(v.chain));
+    assert_eq!(latest.json["floorSeq"], 0);
     assert!(latest.json["receivedAt"].as_str().unwrap().ends_with('Z'));
     let first = reader
         .query(
@@ -341,6 +343,16 @@ async fn head_chain_accepts_crate_vectors_in_order_and_serves_them() {
         )
         .await;
     assert_eq!(first.ok()["epoch"], v.chain[0]);
+    assert_eq!(first.json["chain"], json!([v.chain[0]]));
+    let middle = reader
+        .query(
+            "getEpochHead",
+            &[("did", v.did.clone()), ("epochNumber", "1".into())],
+        )
+        .await;
+    assert_eq!(middle.ok()["epoch"], v.chain[1]);
+    assert_eq!(middle.json["chain"], json!(&v.chain[..2]));
+    assert_eq!(middle.json["floorSeq"], 0);
     reader
         .query(
             "getEpochHead",
@@ -723,6 +735,12 @@ async fn a_space_hosted_account_deletes_its_data_and_advances_floor() {
         )
         .await
         .ok();
+    let latest = other
+        .query("getEpochHead", &[("did", alice.did.clone())])
+        .await;
+    assert_eq!(latest.ok()["epoch"], restarted);
+    assert_eq!(latest.json["chain"], json!([restarted]));
+    assert_eq!(latest.json["floorSeq"], 1);
 }
 
 // ---------------------------------------------------------------------------
