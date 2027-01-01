@@ -133,7 +133,7 @@ jobs:
           mkdir -p out
           cp mls-ds/archive-indexer/target/release/archive-indexer out/archive-indexer
           sha=$(sha256sum out/archive-indexer | cut -d' ' -f1)
-          glibc=$(ldd --version | head -n1 | awk '{print $NF}')
+          glibc=$(ldd --version | awk 'NR == 1 {print $NF}')
           rustc_ver=$(rustc --version)
           petrel=$(jq -r '.Petrel' mls-ds/.github/sibling-pins.json)
           overlay=$(jq -r '.PetrelCatbird' mls-ds/.github/sibling-pins.json)

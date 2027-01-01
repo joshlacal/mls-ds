@@ -49,7 +49,7 @@ jobs:
         run: cargo-deny check
 
       - name: Run cargo-deny policy check (archive-indexer)
-        run: cargo-deny --manifest-path archive-indexer/Cargo.toml check --config "${GITHUB_WORKSPACE}/deny.toml"
+        run: cargo-deny --manifest-path archive-indexer/Cargo.toml --config deny.toml check
 
       - name: Install verified osv-scanner
         run: |
