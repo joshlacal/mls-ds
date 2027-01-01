@@ -104,7 +104,7 @@ impl DeviceUnderTest {
             device_id: Uuid::new_v4().to_string(),
             home_ds_did: DS_DID.into(),
             home_ds_endpoint: ds.base_url.clone(),
-            pds_endpoint: pds.base_url.clone(),
+            pds_endpoint: pds.advertised_url(),
         };
         let platform = transport.clone();
         let client = tokio::task::spawn_blocking(move || {

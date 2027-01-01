@@ -185,7 +185,7 @@ impl Net {
             device_id: device_id.clone(),
             home_ds_did: DS_DID.into(),
             home_ds_endpoint: self.ds.base_url.clone(),
-            pds_endpoint: self.pds.base_url.clone(),
+            pds_endpoint: self.pds.advertised_url(),
         };
         let (keystore, platform) = (
             keys.clone(),

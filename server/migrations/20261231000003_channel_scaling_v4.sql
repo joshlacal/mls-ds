@@ -1823,9 +1823,13 @@ $$;
 CREATE OR REPLACE FUNCTION chat.assert_welcome_mapping(target_welcome UUID)
 RETURNS void
 LANGUAGE plpgsql
+-- The mapping check joins seven tables by key. Keep the written join order: searching
+-- for another one costs hundreds of milliseconds per call and finds nothing better.
+SET join_collapse_limit = 1
 AS $$
 DECLARE
     bundle_conversation UUID;
+    conversation_kind TEXT;
 BEGIN
     SELECT conversation_id INTO bundle_conversation
       FROM chat.welcome_bundles
@@ -1838,15 +1842,14 @@ BEGIN
         RETURN;
     END IF;
 
-    PERFORM 1 FROM chat.conversations
+    SELECT kind INTO conversation_kind
+      FROM chat.conversations
      WHERE conversation_id = bundle_conversation
      FOR UPDATE;
 
     IF NOT EXISTS (
         SELECT 1
           FROM chat.welcome_bundles bundle
-          JOIN chat.conversations conversation
-            ON conversation.conversation_id = bundle.conversation_id
           JOIN chat.welcome_deliveries delivery
             ON delivery.welcome_id = bundle.welcome_id
           JOIN chat.leaf_recovery_requests request
@@ -1889,10 +1892,10 @@ BEGIN
            AND request.conversation_id = bundle.conversation_id
            AND request.generation = transition.prior_generation
            AND (
-                ((request.recovery_kind = 'joinAdd' OR conversation.kind = 'channel')
+                ((request.recovery_kind = 'joinAdd' OR conversation_kind = 'channel')
                  AND transition.prior_state_version >= request.bound_state_version)
                 OR (request.recovery_kind <> 'joinAdd'
-                    AND conversation.kind <> 'channel'
+                    AND conversation_kind <> 'channel'
                     AND transition.prior_state_version = request.bound_state_version)
            )
            AND request.status = 'fulfilled'
@@ -1921,12 +1924,12 @@ BEGIN
            AND package.terminal_at = transition.accepted_at
            AND transition.accepted_at < package.not_after
            AND (
-                (conversation.kind = 'channel'
+                (conversation_kind = 'channel'
                  AND delivery.expires_at = LEAST(
                      package.not_after,
                      transition.accepted_at + INTERVAL '24 hours'
                  ))
-                OR (conversation.kind <> 'channel'
+                OR (conversation_kind <> 'channel'
                     AND delivery.expires_at = package.not_after)
            )
            AND bundle.created_at = transition.accepted_at
