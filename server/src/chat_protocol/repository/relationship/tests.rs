@@ -977,7 +977,6 @@ async fn traffic_fallback(
 }
 
 #[tokio::test]
-#[ignore = "root fresh-database authorization required"]
 async fn relationship_snapshot_is_atomic_and_hydrates_after_pool_restart() {
     let (pool, database) =
         crate::common::fresh_db::fresh_clean_protocol_db("chat_freshdb_", 4).await;
@@ -1085,7 +1084,6 @@ async fn relationship_snapshot_is_atomic_and_hydrates_after_pool_restart() {
 }
 
 #[tokio::test]
-#[ignore = "root fresh-database authorization required"]
 async fn failed_child_insert_leaves_no_partial_projection() {
     let pool = crate::common::chat_protocol::setup_chat_protocol_db(2).await;
     let (_authority, _request, _trusted_now, mut persisted) = relationship_fallback(&pool).await;
@@ -1114,7 +1112,6 @@ async fn failed_child_insert_leaves_no_partial_projection() {
 }
 
 #[tokio::test]
-#[ignore = "root fresh-database authorization required"]
 async fn traffic_fallback_hydrates_exact_scope_and_freshness_after_restart() {
     let (pool, database) =
         crate::common::fresh_db::fresh_clean_protocol_db("chat_freshdb_", 4).await;
@@ -1313,9 +1310,10 @@ async fn traffic_fallback_hydrates_exact_scope_and_freshness_after_restart() {
 }
 
 #[tokio::test]
-#[ignore = "root fresh-database authorization required"]
 async fn missing_traffic_fallback_recollection_preserves_block_denial() {
-    let pool = crate::common::chat_protocol::setup_chat_protocol_db(2).await;
+    // Allocation rows are permanent, so the zero counts below need a private database.
+    let (pool, _database) =
+        crate::common::fresh_db::fresh_clean_protocol_db("chat_freshdb_", 2).await;
     let members = roster(2);
     persist_principal_read_set(&pool, &members).await;
     let authority = blocked_authority();
@@ -1402,7 +1400,6 @@ async fn missing_traffic_fallback_recollection_preserves_block_denial() {
 }
 
 #[tokio::test]
-#[ignore = "root fresh-database authorization required"]
 async fn zero_call_traffic_fallback_hydrates_after_restart() {
     let (pool, database) =
         crate::common::fresh_db::fresh_clean_protocol_db("chat_freshdb_", 2).await;
@@ -1450,7 +1447,6 @@ async fn zero_call_traffic_fallback_hydrates_after_restart() {
 }
 
 #[tokio::test]
-#[ignore = "root fresh-database authorization required"]
 async fn sequence_is_unique_across_concurrency_restarts_and_rollback_gaps() {
     let (pool, database) =
         crate::common::fresh_db::fresh_clean_protocol_db("chat_freshdb_", 8).await;
@@ -1531,7 +1527,6 @@ async fn sequence_is_unique_across_concurrency_restarts_and_rollback_gaps() {
 }
 
 #[tokio::test]
-#[ignore = "root fresh-database authorization required"]
 async fn burned_unused_revision_below_high_water_cannot_be_persisted() {
     let pool = crate::common::chat_protocol::setup_chat_protocol_db(2).await;
 

@@ -801,7 +801,6 @@ mod tests {
 
     #[cfg(feature = "test-support")]
     #[sqlx::test]
-    #[ignore = "requires a disposable PostgreSQL test instance"]
     async fn direct_membership_updates_respect_sequencer_order(pool: DbPool) {
         let conversation = Uuid::new_v4();
         let sequencer = "did:web:sequencer.example.com";

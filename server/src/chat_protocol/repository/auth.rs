@@ -2825,6 +2825,20 @@ pub(crate) async fn test_record_completed_idempotency(
     }
     let (historical_jkt, current_jkt) = completion_jkts(authority);
     let response_sha256: [u8; 32] = Sha256::digest(response_bytes).into();
+    crate::common::fresh_db::insert_operation_claim(
+        transaction,
+        crate::common::fresh_db::OperationClaimSeed {
+            operation_id,
+            principal_did: authority.subject().as_str(),
+            endpoint_nsid: endpoint,
+            mutation_kind: mutation.kind().type_id(),
+            request_digest: mutation.request_digest(),
+            accepted_request_bytes,
+            signature: mutation.signature(),
+            claimed_at: authority.trusted_instant().datetime(),
+        },
+    )
+    .await;
 
     let result = sqlx::query(
         r#"
