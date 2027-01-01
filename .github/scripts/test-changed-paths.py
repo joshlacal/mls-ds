@@ -363,7 +363,7 @@ class WorkflowRequiredJobsFixtureTests(unittest.TestCase):
             "db-integration-tests": {
                 "name": "DB-gated regression suites (--include-ignored)",
                 "worker_id": "db-integration-tests-run",
-                "worker_name": "DB-gated regression suites (code changes)",
+                "worker_name": "DB-gated regression suites (code changes, ${{ matrix.suite }})",
             },
         }
 

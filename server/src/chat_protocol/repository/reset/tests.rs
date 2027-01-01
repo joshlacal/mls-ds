@@ -1,12 +1,12 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{postgres::PgPoolOptions, Acquire, PgPool, Postgres, Transaction};
-use tokio::sync::{Mutex, Notify};
+use sqlx::{Acquire, PgPool, Postgres, Transaction};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::chat_protocol::{
@@ -38,6 +38,7 @@ use crate::chat_protocol::{
         ValidatedChatNsid,
     },
 };
+use crate::common;
 
 const ALICE_DID: &str = "did:plc:alicefixtureaaaaaaaaaaaa";
 const ALICE_DEVICE: &str = "2f93a82d-b061-4c75-8f61-57f23146b910";
@@ -106,16 +107,18 @@ fn pure_reset_fixture() -> ResetFixture {
     }
 }
 
+/// A private database holding one hydratable conversation administered by ALICE.
 async fn pool() -> PgPool {
-    let url = std::env::var("TEST_DATABASE_URL")
-        .expect("TEST_DATABASE_URL must explicitly name the dedicated clean-chat database");
-    crate::common::chat_protocol::validate_chat_protocol_database_url(Some(&url))
-        .expect("unsafe clean-chat Reset repository test database");
-    PgPoolOptions::new()
-        .max_connections(8)
-        .connect(&url)
-        .await
-        .expect("connect without creating, migrating, or cleaning")
+    let pool = common::fresh_db::current_protocol_pool(8).await;
+    common::executor_seed::seed_hydratable_genuine_creation_graph(&pool, Uuid::new_v4()).await;
+    pool
+}
+
+/// As `pool`, with a second member whose Welcome is still pending.
+async fn pool_with_pending_welcome() -> PgPool {
+    let pool = common::fresh_db::current_protocol_pool(8).await;
+    super::conversation_substrate_tests::seed_corpus_graph_with_pending_welcome(&pool).await;
+    pool
 }
 
 async fn trusted_now(tx: &mut Transaction<'_, Postgres>) -> DateTime<Utc> {
@@ -1092,17 +1095,15 @@ fn reset_activation_authority_owns_terminal_recovery_packages() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the ALICE reset fixture corpus"]
 async fn reset_scope_locks_full_canonical_device_key_union_before_head() {
     let _serial = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
-    let pool = pool().await;
+    let pool = pool_with_pending_welcome().await;
     let mut contender = pool.begin().await.unwrap();
     let f = fixture(&mut contender, true).await;
     let conversation_id = f.conversation_id;
     let at = trusted_now(&mut contender).await;
     let id = Uuid::new_v4();
     let request = signed_reset(&f, SignedMutationKind::ResetRequest, id, id, &f.prior(), at);
-    let prepared_prelude = prelude(&mut contender, &f, at, &request).await;
     let blocked_identity: (String, Uuid) = sqlx::query_as(
         "SELECT wd.recipient_did,wd.recipient_device_id FROM chat.welcome_bundles wb \
          JOIN chat.welcome_deliveries wd USING(welcome_id) \
@@ -1117,6 +1118,22 @@ async fn reset_scope_locks_full_canonical_device_key_union_before_head() {
         (f.actor_did.clone(), f.actor_device_id),
         "lock-order witness requires a non-actor retained Welcome recipient"
     );
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM chat.conversations WHERE conversation_id=$1 FOR UPDATE")
+        .bind(conversation_id)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let prepared_prelude = prelude_queued_on_head(
+        &pool,
+        blocker,
+        &mut contender,
+        &f,
+        at,
+        &request,
+        Some(&blocked_identity),
+    )
+    .await;
     let scope = reset::scope_rows_for_test(&prepared_prelude);
     assert!(
         scope.windows(2).all(|pair| pair[0] < pair[1]),
@@ -1155,75 +1172,34 @@ async fn reset_scope_locks_full_canonical_device_key_union_before_head() {
             .await
             .unwrap();
 
-    let reached = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let mut probe =
-        reset::ResetPrepareProbeForTest::pause_before_head(reached.clone(), release.clone());
-    let prepare = tokio::spawn(async move {
-        let result = reset::prepare_reset_request_authority_with_probe_for_test(
-            &mut contender,
-            prepared_prelude,
-            &request,
-            &mut probe,
-        )
-        .await;
-        let after: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM chat.reset_requests WHERE conversation_id=$1")
-                .bind(conversation_id)
-                .fetch_one(&mut *contender)
-                .await
-                .unwrap();
-        contender.rollback().await.unwrap();
-        (result, after, probe.attempts())
-    });
-    reached.notified().await;
-
-    let mut device_observer = pool.begin().await.unwrap();
-    let device_error = sqlx::query_scalar::<_, i32>(
-        "SELECT 1 FROM chat.devices WHERE user_did=$1 AND device_id=$2 FOR UPDATE NOWAIT",
+    let mut probe = reset::ResetPrepareProbeForTest::default();
+    let result = reset::prepare_reset_request_authority_with_probe_for_test(
+        &mut contender,
+        prepared_prelude,
+        &request,
+        &mut probe,
     )
-    .bind(&blocked_identity.0)
-    .bind(blocked_identity.1)
-    .fetch_one(&mut *device_observer)
-    .await
-    .unwrap_err();
-    assert!(
-        device_error
-            .as_database_error()
-            .and_then(|error| error.code())
-            .is_some_and(|code| code == "55P03"),
-        "canonical candidate device was not locked before the head"
-    );
-    device_observer.rollback().await.unwrap();
-
-    let mut head_observer = pool.begin().await.unwrap();
-    let locked_head: Option<Uuid> = sqlx::query_scalar(
-        "SELECT conversation_id FROM chat.conversations \
-         WHERE conversation_id=$1 FOR UPDATE NOWAIT",
-    )
-    .bind(conversation_id)
-    .fetch_optional(&mut *head_observer)
-    .await
-    .unwrap();
-    assert_eq!(locked_head, Some(conversation_id));
-    head_observer.rollback().await.unwrap();
-    release.notify_one();
-
-    let (result, after, attempts) = prepare.await.unwrap();
+    .await;
+    let after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM chat.reset_requests WHERE conversation_id=$1")
+            .bind(conversation_id)
+            .fetch_one(&mut *contender)
+            .await
+            .unwrap();
+    contender.rollback().await.unwrap();
     let prepared = result.unwrap();
     assert!(matches!(
         prepared.disposition(),
         LockedResetRequestDisposition::Vacant
     ));
-    assert_eq!(attempts, 1);
+    assert_eq!(probe.attempts(), 1);
     assert_eq!(before, after);
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the ALICE reset fixture corpus"]
 async fn reset_scope_includes_exact_pending_welcome_recipient() {
     let _serial = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
-    let pool = pool().await;
+    let pool = pool_with_pending_welcome().await;
     let mut tx = pool.begin().await.unwrap();
     let f = fixture(&mut tx, true).await;
     let at = trusted_now(&mut tx).await;
@@ -1258,8 +1234,7 @@ async fn reset_scope_includes_exact_pending_welcome_recipient() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the ALICE reset fixture corpus"]
-async fn reset_head_nowait_contention_retries_without_writes() {
+async fn reset_waits_for_a_held_head_then_proceeds() {
     let _serial = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
     let pool = pool().await;
     let mut blocker = pool.begin().await.unwrap();
@@ -1271,32 +1246,90 @@ async fn reset_head_nowait_contention_retries_without_writes() {
         .unwrap();
     let mut contender = pool.begin().await.unwrap();
     let at = trusted_now(&mut contender).await;
+    let before = durable_snapshot(&mut contender, f.conversation_id).await;
     let id = Uuid::new_v4();
     let request = signed_reset(&f, SignedMutationKind::ResetRequest, id, id, &f.prior(), at);
-    let prepared_prelude = prelude(&mut contender, &f, at, &request).await;
-    let before: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM chat.reset_requests WHERE conversation_id=$1")
-            .bind(f.conversation_id)
-            .fetch_one(&mut *contender)
-            .await
-            .unwrap();
-    assert_error(
-        reset::prepare_reset_request_authority(&mut contender, prepared_prelude, &request).await,
-        |error| matches!(error, ResetRepositoryError::RetryExhausted),
+
+    let prepared_prelude =
+        prelude_queued_on_head(&pool, blocker, &mut contender, &f, at, &request, None).await;
+    let _ = reset::prepare_reset_request_authority(&mut contender, prepared_prelude, &request)
+        .await
+        .expect("reset proceeds once the head is free");
+    assert_eq!(
+        before,
+        durable_snapshot(&mut contender, f.conversation_id).await
     );
-    let after: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM chat.reset_requests WHERE conversation_id=$1")
-            .bind(f.conversation_id)
-            .fetch_one(&mut *contender)
-            .await
-            .unwrap();
-    assert_eq!(before, after);
     contender.rollback().await.unwrap();
+}
+
+/// Run the prelude while `blocker` holds the head, then release it.
+///
+/// The consent check locks the head before the reset takes its own NOWAIT lock,
+/// so a second writer queues there instead of failing. While it queues, `device`
+/// must already be locked: every device lock precedes the head lock.
+async fn prelude_queued_on_head(
+    pool: &PgPool,
+    mut blocker: Transaction<'_, Postgres>,
+    contender: &mut Transaction<'_, Postgres>,
+    f: &ResetFixture,
+    at: DateTime<Utc>,
+    request: &VerifiedSignedMutation,
+    device: Option<&(String, Uuid)>,
+) -> PreparedBusinessPrelude {
+    let blocker_pid = backend_pid(&mut blocker).await;
+    let contender_pid = backend_pid(contender).await;
+    let mut waiting = std::pin::pin!(prelude(contender, f, at, request));
+    let queued = async {
+        loop {
+            let blocked: bool = sqlx::query_scalar("SELECT $1 = ANY(pg_blocking_pids($2))")
+                .bind(blocker_pid)
+                .bind(contender_pid)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            if blocked {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::select! {
+            _ = &mut waiting => panic!("reset did not wait for the held head"),
+            () = queued => {}
+        }
+    })
+    .await
+    .expect("reset queues on the held head");
+    if let Some((did, device_id)) = device {
+        let error = sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM chat.devices WHERE user_did=$1 AND device_id=$2 FOR UPDATE NOWAIT",
+        )
+        .bind(did)
+        .bind(device_id)
+        .fetch_one(pool)
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .as_database_error()
+                .and_then(|error| error.code())
+                .is_some_and(|code| code == "55P03"),
+            "canonical candidate device was not locked before the head: {error:?}"
+        );
+    }
     blocker.rollback().await.unwrap();
+    waiting.await
+}
+
+async fn backend_pid(transaction: &mut Transaction<'_, Postgres>) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut **transaction)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the ALICE reset fixture corpus"]
 async fn reset_scope_drift_is_explicit_outer_transaction_retry_outcome() {
     let _serial = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
     let pool = pool().await;
@@ -1326,7 +1359,6 @@ async fn reset_scope_drift_is_explicit_outer_transaction_retry_outcome() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the ALICE reset fixture corpus"]
 async fn pending_reset_guard_binds_every_immutable_column() {
     let _serial = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
     let pool = pool().await;
@@ -1346,7 +1378,6 @@ async fn pending_reset_guard_binds_every_immutable_column() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the ALICE reset fixture corpus"]
 async fn reset_activation_rejects_retained_pending_row_with_foreign_signed_semantics() {
     let _serial = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
     let pool = pool().await;
@@ -1426,7 +1457,6 @@ async fn reset_activation_rejects_retained_pending_row_with_foreign_signed_seman
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the ALICE reset fixture corpus"]
 async fn reset_activation_rejects_retained_pending_row_with_corrupt_signature() {
     let _serial = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
     let pool = pool().await;
@@ -1512,7 +1542,6 @@ async fn reset_activation_rejects_retained_pending_row_with_corrupt_signature() 
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the ALICE reset fixture corpus"]
 async fn sealed_reset_admission_rejects_alternate_wrapper_with_same_transcript() {
     let _serial = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
     let pool = pool().await;
@@ -1584,7 +1613,6 @@ async fn sealed_reset_admission_rejects_alternate_wrapper_with_same_transcript()
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the ALICE reset fixture corpus"]
 async fn pending_reset_guard_rejects_foreign_transaction_and_time() {
     let _serial = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
     let pool = pool().await;
@@ -1610,7 +1638,6 @@ async fn pending_reset_guard_rejects_foreign_transaction_and_time() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the ALICE reset fixture corpus"]
 async fn reset_terminal_cas_rejects_each_expected_column_drift() {
     let _serial = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
     let pool = pool().await;
@@ -1639,7 +1666,6 @@ async fn reset_terminal_cas_rejects_each_expected_column_drift() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the ALICE reset fixture corpus"]
 async fn reset_activation_requires_exact_pending_id_and_prior() {
     let _serial = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
     let pool = pool().await;
@@ -1695,7 +1721,6 @@ async fn reset_activation_requires_exact_pending_id_and_prior() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the ALICE reset fixture corpus"]
 async fn reset_activation_rejects_at_exact_expiry_boundary() {
     let _serial = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
     let pool = pool().await;
@@ -1733,7 +1758,6 @@ async fn reset_activation_rejects_at_exact_expiry_boundary() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the ALICE reset fixture corpus"]
 async fn expired_pending_reset_can_be_replaced_at_exact_boundary() {
     let _serial = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
     let pool = pool().await;
@@ -1783,7 +1807,6 @@ async fn expired_pending_reset_can_be_replaced_at_exact_boundary() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the ALICE reset fixture corpus"]
 async fn unexpired_pending_reset_blocks_replacement() {
     let _serial = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
     let pool = pool().await;
@@ -1818,7 +1841,6 @@ async fn unexpired_pending_reset_blocks_replacement() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the ALICE reset fixture corpus"]
 async fn replacement_and_activation_have_exactly_one_locked_winner() {
     let _serial = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
     let pool = pool().await;
@@ -1859,7 +1881,6 @@ async fn replacement_and_activation_have_exactly_one_locked_winner() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the ALICE reset fixture corpus"]
 async fn terminal_operation_id_reuse_is_rejected_before_insert() {
     let _serial = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
     let pool = pool().await;
@@ -1908,7 +1929,6 @@ async fn terminal_operation_id_reuse_is_rejected_before_insert() {
 }
 
 #[tokio::test]
-#[ignore = "requires the dedicated gate database seeded with the ALICE reset fixture corpus"]
 async fn reset_repository_failure_leaves_head_request_and_events_unchanged() {
     let _serial = SERIAL.get_or_init(|| Mutex::new(())).lock().await;
     let pool = pool().await;

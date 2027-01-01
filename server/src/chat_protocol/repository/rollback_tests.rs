@@ -44,7 +44,7 @@
 //! Run with:
 //!   CHAT_OPERATION_CLAIM_ACTIVATION_APPROVED=handlers-and-legacy-apis-sealed \
 //!   TEST_DATABASE_URL=postgres://localhost/catbird_chat_protocol_test_20260722 \
-//!   cargo test --test chat_protocol_rollback -- --include-ignored --test-threads=1
+//!   cargo test --features test-support --lib rollback_tests -- --test-threads=1
 
 #![allow(dead_code)]
 
