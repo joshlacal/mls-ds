@@ -280,6 +280,15 @@ impl SpacesPds {
         }
     }
 
+    /// The public HTTPS origin that accounts here advertise, and that clients must be
+    /// configured with. [`Self::client_transport`] maps it back to this loopback listener.
+    pub fn advertised_url(&self) -> String {
+        self.pds_did
+            .strip_prefix("did:web:")
+            .map(|host| format!("https://{host}"))
+            .unwrap_or_else(|| self.base_url.replacen("http://", "https://", 1))
+    }
+
     pub fn client_transport(&self, home_ds: &str) -> ClientTransport {
         let mut rewrites = Vec::new();
         if let Some(host) = self.pds_did.strip_prefix("did:web:") {
@@ -299,11 +308,7 @@ impl SpacesPds {
         let kem = <SecretKey as p256::elliptic_curve::Generate>::generate();
         let kem_did_key = did_key(&kem.public_key());
         let multikey = |did_key: &str| did_key.trim_start_matches("did:key:").to_owned();
-        let advertised_pds = self
-            .pds_did
-            .strip_prefix("did:web:")
-            .map(|host| format!("https://{host}"))
-            .unwrap_or_else(|| self.base_url.replacen("http://", "https://", 1));
+        let advertised_pds = self.advertised_url();
         self.inner.directory.publish(
             did,
             json!({

@@ -16,6 +16,7 @@ use crate::storage::DbPool;
 mod accept_conversation;
 mod acknowledge_entries;
 mod approve_device;
+mod channel_push;
 mod context;
 mod conversation_state;
 mod create_conversation;
@@ -30,10 +31,13 @@ pub(crate) mod dispatch;
 mod enroll_device;
 mod errors;
 pub(crate) mod expiry_worker;
+mod get_channel_archive_token;
+mod get_conversation_roster;
 mod get_device_key;
 mod get_devices;
 mod get_entries;
 mod get_own_devices;
+mod get_ratchet_tree;
 mod inventory;
 mod invite_links;
 mod leave;
@@ -63,10 +67,15 @@ pub use subscribe_events::{parse_query as parse_subscribe_events_query, Subscrib
 pub(crate) use accept_conversation::execute_admitted as execute_federated_group_acceptance;
 #[cfg(all(test, feature = "test-support"))]
 pub(crate) use acknowledge_entries::execute_for_principal as acknowledge_entries_for_principal;
+pub(crate) use context::authorize_channel_join_if_channel as authorize_relayed_channel_join;
+pub(crate) use context::authorize_channel_send_if_channel as authorize_relayed_channel_send;
 pub(crate) use conversation_state::execute_federated_read as execute_federated_conversation_state_read;
+pub(crate) use get_channel_archive_token::execute_federated_read as execute_federated_channel_archive_token_read;
+pub(crate) use get_conversation_roster::execute_federated_read as execute_federated_conversation_roster_read;
 pub(crate) use get_entries::{
     facade_failure as entries_read_failure, federated_recovery_read_window,
 };
+pub(crate) use get_ratchet_tree::execute_federated_read as execute_federated_ratchet_tree_read;
 pub(crate) use invite_links::{
     execute_federated_invite_link, execute_federated_list_invite_links,
     execute_federated_list_join_requests,
@@ -89,6 +98,7 @@ pub(crate) fn federated_completed_response(
         .unwrap_or_else(IntoResponse::into_response)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_federated_lifecycle(
     pool: &DbPool,
     runtime: &ChatRuntime,
@@ -96,21 +106,42 @@ pub(crate) async fn execute_federated_lifecycle(
     admission: crate::chat_protocol::repository::auth::SignedOperationAdmission,
     body: &[u8],
     relay_home: Option<&str>,
+    channel_join_preauthorized: bool,
 ) -> Response {
     let result = match endpoint {
         ChatEndpoint::RequestLeave
         | ChatEndpoint::CancelLeave
         | ChatEndpoint::CloseConversation => {
-            leave::execute_admitted(pool, runtime, endpoint, admission, body, relay_home).await
+            crate::chat_protocol::box_fut(|| {
+                leave::execute_admitted(pool, runtime, endpoint, admission, body, relay_home)
+            })
+            .await
         }
         ChatEndpoint::RequestReset | ChatEndpoint::ActivateReset => {
-            reset::execute_admitted(pool, runtime, endpoint, admission, body, relay_home).await
+            crate::chat_protocol::box_fut(|| {
+                reset::execute_admitted(pool, runtime, endpoint, admission, body, relay_home)
+            })
+            .await
         }
         ChatEndpoint::RequestLeafRecovery | ChatEndpoint::CancelLeafRecovery => {
-            recovery::execute_admitted(pool, runtime, endpoint, admission, relay_home).await
+            crate::chat_protocol::box_fut(|| {
+                recovery::execute_admitted(
+                    pool,
+                    runtime,
+                    endpoint,
+                    admission,
+                    body,
+                    relay_home,
+                    channel_join_preauthorized,
+                )
+            })
+            .await
         }
         ChatEndpoint::SubmitTransition => {
-            submit_transition::execute_admitted(pool, runtime, admission, body, relay_home).await
+            crate::chat_protocol::box_fut(|| {
+                submit_transition::execute_admitted(pool, runtime, admission, body, relay_home)
+            })
+            .await
         }
         _ => Err(ChatFailure::invariant(endpoint)),
     };
@@ -295,6 +326,9 @@ fn is_implemented(endpoint: ChatEndpoint) -> bool {
             | ChatEndpoint::GetSubscriptionTicket
             | ChatEndpoint::SubscribeEvents
             | ChatEndpoint::GetConversationState
+            | ChatEndpoint::GetConversationRoster
+            | ChatEndpoint::GetRatchetTree
+            | ChatEndpoint::GetChannelArchiveToken
             | ChatEndpoint::RequestReset
             | ChatEndpoint::ActivateReset
             | ChatEndpoint::ApproveDevice
@@ -371,6 +405,14 @@ where
             spost(register_push_gateway::handle).layer(DefaultBodyLimit::max(65_536)),
         )
         .route(
+            "/xrpc/blue.catbird.chat.setConversationPushLevel",
+            spost(channel_push::handle_set).layer(DefaultBodyLimit::max(16_384)),
+        )
+        .route(
+            "/xrpc/blue.catbird.chat.getConversationPushLevel",
+            sget(channel_push::handle_get),
+        )
+        .route(
             &xrpc_path(ChatEndpoint::RelaySpaceCredential),
             spost(space_relay::handle_credential).layer(DefaultBodyLimit::max(65_536)),
         )
@@ -385,6 +427,18 @@ where
         .route(
             &xrpc_path(ChatEndpoint::GetConversationState),
             sget(conversation_state::handle),
+        )
+        .route(
+            &xrpc_path(ChatEndpoint::GetConversationRoster),
+            sget(get_conversation_roster::handle),
+        )
+        .route(
+            &xrpc_path(ChatEndpoint::GetRatchetTree),
+            sget(get_ratchet_tree::handle),
+        )
+        .route(
+            &xrpc_path(ChatEndpoint::GetChannelArchiveToken),
+            sget(get_channel_archive_token::handle),
         )
         .route(
             &xrpc_path(ChatEndpoint::RequestReset),
@@ -580,6 +634,14 @@ fn uses_http_get(endpoint: ChatEndpoint) -> bool {
 }
 
 fn not_implemented(endpoint: ChatEndpoint, runtime: &ChatRuntime) -> Response {
+    if endpoint == ChatEndpoint::RequestWorkspaceAdmission && !runtime.cutover_enabled() {
+        return ChatFailure::protocol(
+            endpoint,
+            crate::chat_protocol::error::ChatProtocolErrorCode::AdmissionUnavailable,
+        )
+        .with_status(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+        .into_response();
+    }
     match context::require_cutover(runtime, endpoint) {
         Err(failure) => failure.into_response(),
         Ok(()) => ChatFailure::invariant(endpoint).into_response(),

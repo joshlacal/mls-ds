@@ -141,6 +141,16 @@ pub const DISPOSABLE_PREFIXES: &[&str] = &[
     "chat_receipts_",
     // `tests/chat_protocol_invite_links.rs`
     "chat_invite_links_",
+    // `tests/chat_protocol_channel_phase1.rs`
+    "chat_channel_p1_",
+    // `tests/chat_protocol_channel_events_w2.rs`
+    "chat_channel_w2_",
+    // `tests/chat_protocol_channel_phase2_tree.rs`
+    "chat_channel_p2t_",
+    // `tests/chat_protocol_channel_archive_token.rs`
+    "chat_channel_w3_",
+    // `tests/chat_protocol_channel_od1c.rs`
+    "chat_channel_w4_",
     // `src/federation/group_membership.rs` (`reenrollment_tests`)
     "chat_remote_reenroll_",
     "chat_remote_export_",

@@ -6,7 +6,7 @@ use uuid::Uuid;
 use sqlx::Acquire;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use super::super::public_state::encode_public_tree_summary;
+use super::super::public_state::encode_public_tree_summary_for_kind;
 use super::super::repository::delivery::{
     self as delivery, AppendEntry, ApplicationIntervalClose, DeliveryRepositoryError,
     EntryEntitlementKind, EntryRecipient, EventEntitlementKind, EventKind, EventRecipient,

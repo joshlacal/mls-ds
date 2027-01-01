@@ -141,7 +141,8 @@ pub(crate) fn plan_leaf_recovery_fulfillment_inner(
     if request.status != RecoveryRequestStatus::Open {
         return Err(StateMachineError::LeafRecoveryNotFound);
     }
-    if !recovery_coordinate_matches_prior(
+    if !recovery_coordinate_matches_prior_for_kind(
+        prior.kind,
         request.kind,
         &request.bound_coordinate,
         &prior.coordinate,
@@ -220,10 +221,15 @@ pub(crate) fn plan_leaf_recovery_fulfillment_inner(
     verify_commit_actor(prior, &command.actor, &command.commit)?;
     let welcome_bytes = command.welcome.wire_bytes().to_vec();
     let welcome_sha256: [u8; 32] = Sha256::digest(&welcome_bytes).into();
-    let welcome_expires_at = reservation.package_not_after;
+    let welcome_expires_at = expected_welcome_expires_at(
+        prior.kind,
+        command.transition.received_at,
+        reservation.package_not_after,
+    )?;
 
     let mut state = prior.clone();
     let mut effects = TransitionEffects::new(PlanKind::Commit);
+    effects.exported_ratchet_tree = command.commit.exported_ratchet_tree().map(|b| b.to_vec());
     if request.kind == LeafRecoveryKind::Replace {
         close_open_interval(
             &mut state.intervals,
@@ -333,7 +339,15 @@ pub(in crate::chat_protocol::state_machine) fn plan_commit_inner(
             let actor = prior
                 .participant(command.actor.principal())
                 .ok_or(StateMachineError::NotParticipant)?;
-            if actor.status != ParticipantStatus::Active || actor.role != ParticipantRole::Admin {
+            let target = prior
+                .participant(leaf.device.principal())
+                .ok_or(StateMachineError::NotParticipant)?;
+            let moderator_allowed = prior.kind == ConversationKind::Channel
+                && actor.role == ParticipantRole::Moderator
+                && target.role != ParticipantRole::Admin;
+            if actor.status != ParticipantStatus::Active
+                || (actor.role != ParticipantRole::Admin && !moderator_allowed)
+            {
                 return Err(StateMachineError::AdminRequired);
             }
         }
@@ -365,6 +379,7 @@ pub(in crate::chat_protocol::state_machine) fn plan_commit_inner(
         return Err(StateMachineError::InvariantViolation);
     }
     let mut effects = TransitionEffects::new(PlanKind::Commit);
+    effects.exported_ratchet_tree = command.commit.exported_ratchet_tree().map(|b| b.to_vec());
     effects.closed_intervals = removed_devices;
     effects.superseded_recovery_requests = resolve_prior_bound_work(
         &mut state,
@@ -402,7 +417,10 @@ pub(in crate::chat_protocol::state_machine) fn verify_commit_actor(
     if sender.leaf_index() != actor_leaf.leaf_index
         || sender.basic_credential() != actor_leaf.basic_credential
         || sender.signature_key() != actor_leaf.signature_key
-        || sender.prior_encryption_key() != actor_leaf.encryption_key
+        || !crate::chat_protocol::snapshot::encryption_key_commitment_matches(
+            &actor_leaf.encryption_key,
+            sender.prior_encryption_key(),
+        )
     {
         return Err(StateMachineError::InvalidCommitEffects);
     }
@@ -454,7 +472,10 @@ pub(in crate::chat_protocol::state_machine) fn materialize_next_leaves(
             expected.leaf_index == actual.leaf_index()
                 && expected.basic_credential == actual.basic_credential()
                 && expected.signature_key == actual.signature_key()
-                && expected.encryption_key == actual.encryption_key()
+                && crate::chat_protocol::snapshot::encryption_key_commitment_matches(
+                    &expected.encryption_key,
+                    actual.encryption_key(),
+                )
         })
     {
         return Err(StateMachineError::InvalidCommitEffects);
@@ -492,7 +513,11 @@ pub(in crate::chat_protocol::state_machine) fn plan_reset_request_inner(
     if !participant.is_active() {
         return Err(StateMachineError::NotMember);
     }
-    if prior.kind == ConversationKind::Group && participant.role != ParticipantRole::Admin {
+    if matches!(
+        prior.kind,
+        ConversationKind::Group | ConversationKind::Channel
+    ) && participant.role != ParticipantRole::Admin
+    {
         return Err(StateMachineError::AdminRequired);
     }
     if prior
@@ -836,7 +861,11 @@ pub(in crate::chat_protocol::state_machine) fn plan_leave_cancellation_inner(
         .ok_or(StateMachineError::LeaveRequestNotFound)?;
     let request = &prior.leave_requests[index];
     if request.requester.principal() != command.actor.principal()
-        || request.bound_coordinate != prior.coordinate
+        || !leave_coordinate_matches_prior_for_kind(
+            prior.kind,
+            &request.bound_coordinate,
+            &prior.coordinate,
+        )
     {
         return Err(StateMachineError::LeaveRequestNotFound);
     }

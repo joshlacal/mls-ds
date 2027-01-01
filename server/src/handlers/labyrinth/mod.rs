@@ -193,6 +193,21 @@ mod tests {
         for name in QUERIES {
             assert!(served.insert(((*name).to_owned(), "query".to_owned())));
         }
+        // Partridge v2 channel archive endpoints are served by the standalone
+        // `archive-indexer` sidecar (`archive.catbird.blue`), not by `mls-ds`.
+        for indexer_endpoint in [
+            ("getChannelArchivePage".to_owned(), "query".to_owned()),
+            ("putChannelArchiveBatch".to_owned(), "procedure".to_owned()),
+        ] {
+            assert!(
+                lexicon.remove(&indexer_endpoint),
+                "expected standalone archive-indexer endpoint in lexicon dir: {indexer_endpoint:?}"
+            );
+            assert!(
+                !served.contains(&indexer_endpoint),
+                "archive-indexer endpoint must not be served by mls-ds: {indexer_endpoint:?}"
+            );
+        }
         assert_eq!(served, lexicon);
         assert_eq!(served.len(), 13);
     }

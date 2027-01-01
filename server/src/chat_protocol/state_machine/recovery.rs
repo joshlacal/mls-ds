@@ -1,4 +1,5 @@
 #![allow(unused_imports)]
+use super::direct_requests::channel_recovery_policy_exempt_digest;
 use super::*;
 
 impl HydrationAuthority {
@@ -319,15 +320,27 @@ impl HydrationAuthority {
             return Err(StateMachineError::InvalidHydrationAuthority);
         }
         let authority = transition.clone();
-        let commit = process_commit(
-            prior.public_state(),
-            &commit_bytes,
-            &aad,
-            next,
-            trusted_unix_millis_to_seconds(transition.received_at.unix_millis())
-                .ok_or(StateMachineError::InvalidServerTime)?,
-            MAX_PARTICIPANTS,
-        )?;
+        let now_unix_seconds = trusted_unix_millis_to_seconds(transition.received_at.unix_millis())
+            .ok_or(StateMachineError::InvalidServerTime)?;
+        let commit = if prior.kind == ConversationKind::Channel {
+            process_channel_commit(
+                prior.public_state(),
+                &commit_bytes,
+                &aad,
+                next,
+                now_unix_seconds,
+                max_leaves_for_kind(ConversationKind::Channel),
+            )?
+        } else {
+            process_commit(
+                prior.public_state(),
+                &commit_bytes,
+                &aad,
+                next,
+                now_unix_seconds,
+                max_leaves_for_kind(prior.kind),
+            )?
+        };
         let plan = plan_commit_inner(
             prior,
             CommitCommand {
@@ -361,9 +374,9 @@ impl HydrationAuthority {
         target_registration: &LockedRegistrationProjection,
         reserved_package: LockedRecoveryPackageGuard,
         terminal_packages: Vec<LockedRecoveryPackageGuard>,
-        relationship: &RelationshipProjection,
+        relationship: Option<&RelationshipProjection>,
         relationship_authority: &RelationshipAuthority<T>,
-        relationship_decision: &LockedRelationshipDecisionGuard,
+        relationship_decision: Option<&LockedRelationshipDecisionGuard>,
         trusted_now: &TrustedRequestInstant,
     ) -> Result<PlannedTransition, StateMachineError> {
         self.require_same_locked_conversation(locked)?;
@@ -409,15 +422,27 @@ impl HydrationAuthority {
         {
             return Err(StateMachineError::InvalidHydrationAuthority);
         }
-        let commit = process_commit(
-            prior.public_state(),
-            &commit_bytes,
-            &aad,
-            next,
-            trusted_unix_millis_to_seconds(transition.received_at.unix_millis())
-                .ok_or(StateMachineError::InvalidServerTime)?,
-            MAX_PARTICIPANTS,
-        )?;
+        let now_unix_seconds = trusted_unix_millis_to_seconds(transition.received_at.unix_millis())
+            .ok_or(StateMachineError::InvalidServerTime)?;
+        let commit = if prior.kind == ConversationKind::Channel {
+            process_channel_commit(
+                prior.public_state(),
+                &commit_bytes,
+                &aad,
+                next,
+                now_unix_seconds,
+                max_leaves_for_kind(ConversationKind::Channel),
+            )?
+        } else {
+            process_commit(
+                prior.public_state(),
+                &commit_bytes,
+                &aad,
+                next,
+                now_unix_seconds,
+                max_leaves_for_kind(prior.kind),
+            )?
+        };
         let signed_welcome = match transition.body_binding.as_ref() {
             Some(TransitionBodyBinding::LeafRecoveryFulfillment { manifest, .. }) => manifest
                 .welcome
@@ -443,26 +468,40 @@ impl HydrationAuthority {
                 welcome,
             },
         )?;
-        let roster = plan
-            .state
-            .participants
-            .iter()
-            .map(|participant| {
-                String::from_utf8(participant.principal.as_bytes().to_vec())
-                    .map_err(|_| StateMachineError::InvalidPolicyAuthority)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        consume_locked_recovery_projection(
-            relationship,
-            relationship_decision,
-            locked,
-            actor_registration,
-            ProjectionOperationScope::RecoveryFulfillment,
-            &roster,
-            relationship_authority,
-        )
-        .map_err(relationship_consumption_error)?;
-        plan.effects.policy_evidence_digest = Some(relationship.evidence_digest());
+        let policy_digest = if prior.kind == ConversationKind::Channel {
+            // Channels (§6.1) skip pairwise Bluesky block checks on self-initiated join/recovery fulfillment.
+            channel_recovery_policy_exempt_digest(
+                prior.coordinate.conversation_id(),
+                ProjectionOperationScope::RecoveryFulfillment,
+            )
+        } else {
+            let (Some(relationship), Some(relationship_decision)) =
+                (relationship, relationship_decision)
+            else {
+                return Err(StateMachineError::InvalidPolicyAuthority);
+            };
+            let roster = plan
+                .state
+                .participants
+                .iter()
+                .map(|participant| {
+                    String::from_utf8(participant.principal.as_bytes().to_vec())
+                        .map_err(|_| StateMachineError::InvalidPolicyAuthority)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            consume_locked_recovery_projection(
+                relationship,
+                relationship_decision,
+                locked,
+                actor_registration,
+                ProjectionOperationScope::RecoveryFulfillment,
+                &roster,
+                relationship_authority,
+            )
+            .map_err(relationship_consumption_error)?;
+            relationship.evidence_digest()
+        };
+        plan.effects.policy_evidence_digest = Some(policy_digest);
         plan.bind_transition_authority(
             authority,
             head,
@@ -503,15 +542,27 @@ impl HydrationAuthority {
         let request = prior
             .leave_request(&request_id)
             .ok_or(StateMachineError::LeaveRequestNotFound)?;
-        let commit = process_commit(
-            prior.public_state(),
-            &commit_bytes,
-            &aad,
-            next,
-            trusted_unix_millis_to_seconds(transition.received_at.unix_millis())
-                .ok_or(StateMachineError::InvalidServerTime)?,
-            MAX_PARTICIPANTS,
-        )?;
+        let now_unix_seconds = trusted_unix_millis_to_seconds(transition.received_at.unix_millis())
+            .ok_or(StateMachineError::InvalidServerTime)?;
+        let commit = if prior.kind == ConversationKind::Channel {
+            process_channel_commit(
+                prior.public_state(),
+                &commit_bytes,
+                &aad,
+                next,
+                now_unix_seconds,
+                max_leaves_for_kind(ConversationKind::Channel),
+            )?
+        } else {
+            process_commit(
+                prior.public_state(),
+                &commit_bytes,
+                &aad,
+                next,
+                now_unix_seconds,
+                max_leaves_for_kind(prior.kind),
+            )?
+        };
         let authority = transition.clone();
         let plan = plan_leave_fulfillment_inner(
             prior,
@@ -572,7 +623,7 @@ impl HydrationAuthority {
                 .ok_or(StateMachineError::InvalidServerTime)?,
                 max_wire_bytes: MAX_GROUP_INFO_WIRE_BYTES,
                 max_ratchet_tree_bytes: MAX_GROUP_INFO_WIRE_BYTES,
-                max_members: MAX_PARTICIPANTS,
+                max_members: max_participants_for_kind(prior.kind),
             },
         )?;
         let plan = plan_reset_activation_inner(

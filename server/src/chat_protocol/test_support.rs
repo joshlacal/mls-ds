@@ -3479,6 +3479,25 @@ pub fn sign_group_creation_for_test(
     actor_key_id: &str,
     actor_seed: [u8; 32],
 ) -> Result<serde_json::Value, String> {
+    sign_conversation_creation_for_test(
+        "group",
+        conversation_id,
+        actor_did,
+        actor_device_id,
+        actor_key_id,
+        actor_seed,
+    )
+}
+
+/// A genuinely signed single-admin `createConversation` wrapper for `"group"` or `"channel"`.
+pub fn sign_conversation_creation_for_test(
+    conversation_kind: &str,
+    conversation_id: uuid::Uuid,
+    actor_did: &str,
+    actor_device_id: uuid::Uuid,
+    actor_key_id: &str,
+    actor_seed: [u8; 32],
+) -> Result<serde_json::Value, String> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use chrono::SecondsFormat;
     use sha2::{Digest as _, Sha256};
@@ -3500,7 +3519,7 @@ pub fn sign_group_creation_for_test(
         "signatureDomain": "CATBIRD-CHAT-CREATE\u{0000}",
         "conversationId": conversation_id,
         "transitionId": transition_id,
-        "conversationKind": "group",
+        "conversationKind": conversation_kind,
         "absence": true,
         "actorDid": actor_did,
         "actorDeviceId": actor_device_id,

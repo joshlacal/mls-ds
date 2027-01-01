@@ -220,22 +220,53 @@ async fn require_locked_application_audience(
     tx: &mut Transaction<'_, Postgres>,
     coordinate: Coordinate,
     seq: u64,
+    kind: &str,
     scope: &ScopeBoundBusinessAuthority,
 ) -> Result<(), MessageDeliveryError> {
     let seq = i64::try_from(seq).map_err(|_| MessageDeliveryError::Invariant)?;
+    if kind == "channel" {
+        // Channels write a single channel-scoped event row without per-recipient
+        // fan-out or audience device locks. Verify only that the sender holds a
+        // covering interval at `seq` and is locked in the pre-head scope.
+        let sender_covered: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chat.application_intervals \
+              WHERE conversation_id=$1 AND generation=$2 \
+                AND recipient_did=$3 AND recipient_device_id=$4 \
+                AND start_seq<=$5 AND (terminal_seq IS NULL OR terminal_seq>=$5))",
+        )
+        .bind(coordinate.conversation_id)
+        .bind(coordinate.generation)
+        .bind(scope.actor_did())
+        .bind(scope.actor_device_id())
+        .bind(seq)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !sender_covered {
+            return Err(MessageDeliveryError::DeviceNotLeaf);
+        }
+        let sender_locked = scope.devices().iter().any(|locked| {
+            locked.user_did() == scope.actor_did() && locked.device_id() == scope.actor_device_id()
+        });
+        if !sender_locked {
+            return Err(MessageDeliveryError::InvalidCoordinates);
+        }
+        return Ok(());
+    }
+    let max_leaves: i64 = 100;
     let audience: Vec<(String, Uuid)> = sqlx::query_as(
         "SELECT recipient_did,recipient_device_id FROM chat.application_intervals \
          WHERE conversation_id=$1 AND generation=$2 AND start_seq<=$3 \
            AND (terminal_seq IS NULL OR terminal_seq>=$3) \
-         ORDER BY convert_to(recipient_did,'UTF8'),uuid_send(recipient_device_id) LIMIT 101",
+         ORDER BY convert_to(recipient_did,'UTF8'),uuid_send(recipient_device_id) LIMIT $4",
     )
     .bind(coordinate.conversation_id)
     .bind(coordinate.generation)
     .bind(seq)
+    .bind(max_leaves + 1)
     .fetch_all(&mut **tx)
     .await?;
     if audience.is_empty()
-        || audience.len() > 100
+        || (audience.len() as i64) > max_leaves
         || audience.windows(2).any(|pair| pair[0] == pair[1])
     {
         return Err(MessageDeliveryError::InvalidCoordinates);
@@ -293,7 +324,7 @@ async fn require_recipient_ready(
         "SELECT EXISTS(SELECT 1 FROM chat.participants actor_p \
           WHERE actor_p.conversation_id=$1 AND actor_p.user_did=$3 \
             AND actor_p.current_membership AND actor_p.status='active' AND \
-                (actor_p.role IN ('member','admin')) AND \
+                (actor_p.role IN ('member','moderator','admin')) AND \
             EXISTS (SELECT 1 FROM chat.application_intervals i \
               JOIN chat.participants recipient_p ON recipient_p.conversation_id=i.conversation_id \
                 AND recipient_p.user_did=i.recipient_did \
@@ -349,6 +380,10 @@ async fn require_relationship_policy<T: PublicTransport>(
     relationship_authority: &RelationshipAuthority<T>,
     traffic_prefetch: TrafficPrefetch,
 ) -> Result<(), MessageDeliveryError> {
+    if head.kind == "channel" {
+        // Channels (§6.1) skip pairwise Bluesky block checks on message send & typing.
+        return Ok(());
+    }
     require_traffic_policy(
         tx,
         head.coordinate.conversation_id,
@@ -669,10 +704,11 @@ pub(crate) async fn send_with_receipt_signer<T: PublicTransport>(
         require_current_leaf(tx, head.coordinate, scope).await?;
         // A replica cannot allocate an authoritative group sequence. Its ordinary
         // federation outbox is intentionally disabled, so fail before any append.
-        if head.kind == "group" && head.is_remote {
+        if matches!(head.kind.as_str(), "group" | "channel") && head.is_remote {
             return Err(MessageDeliveryError::NotAuthorized);
         }
-        require_locked_application_audience(tx, head.coordinate, head.next_seq, scope).await?;
+        require_locked_application_audience(tx, head.coordinate, head.next_seq, &head.kind, scope)
+            .await?;
         require_recipient_ready(tx, head.coordinate, scope, &head).await?;
         require_relationship_policy(tx, scope, &head, relationship_authority, traffic_prefetch)
             .await?;
@@ -846,7 +882,7 @@ pub(crate) async fn send_with_receipt_signer<T: PublicTransport>(
     // A group's remote homes receive every entry, application ones included,
     // through the ordered `deliverGroupEntry` stream its handler queues; only
     // direct conversations replicate applications through `deliverMessage`.
-    if !head.is_remote && head.kind != "group" {
+    if !head.is_remote && head.kind == "direct" {
         let _ =
             crate::chat_protocol::repository::federation::enqueue_clean_federation_message_jobs(
                 tx,

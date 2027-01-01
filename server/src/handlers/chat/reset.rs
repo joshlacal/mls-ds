@@ -33,9 +33,11 @@ pub(super) async fn handle_request(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle(&pool, &runtime, ChatEndpoint::RequestReset, &headers, &body)
-        .await
-        .unwrap_or_else(IntoResponse::into_response)
+    crate::chat_protocol::box_fut(|| {
+        handle(&pool, &runtime, ChatEndpoint::RequestReset, &headers, &body)
+    })
+    .await
+    .unwrap_or_else(IntoResponse::into_response)
 }
 
 pub(super) async fn handle_activation(
@@ -44,13 +46,15 @@ pub(super) async fn handle_activation(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    handle(
-        &pool,
-        &runtime,
-        ChatEndpoint::ActivateReset,
-        &headers,
-        &body,
-    )
+    crate::chat_protocol::box_fut(|| {
+        handle(
+            &pool,
+            &runtime,
+            ChatEndpoint::ActivateReset,
+            &headers,
+            &body,
+        )
+    })
     .await
     .unwrap_or_else(IntoResponse::into_response)
 }
@@ -62,21 +66,31 @@ async fn handle(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response, ChatFailure> {
-    let admission =
-        context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?;
-    if let Some(response) =
-        context::try_relay_remote_lifecycle(pool, runtime, endpoint, &admission, body).await?
+    let admission = crate::chat_protocol::box_fut(|| {
+        context::admit_signed_operation_only(pool, runtime, endpoint, headers, body)
+    })
+    .await?;
+    if let Some(response) = crate::chat_protocol::box_fut(|| {
+        context::try_relay_remote_lifecycle(pool, runtime, endpoint, &admission, body)
+    })
+    .await?
     {
         return Ok(response);
     }
-    context::refuse_remote_sequencing_with_self_ds(
-        pool,
-        endpoint,
-        &admission,
-        runtime.self_ds_did().as_deref(),
-    )
+    let self_ds = runtime.self_ds_did();
+    crate::chat_protocol::box_fut(|| {
+        context::refuse_remote_sequencing_with_self_ds(
+            pool,
+            endpoint,
+            &admission,
+            self_ds.as_deref(),
+        )
+    })
     .await?;
-    execute_admitted(pool, runtime, endpoint, admission, body, None).await
+    crate::chat_protocol::box_fut(|| {
+        execute_admitted(pool, runtime, endpoint, admission, body, None)
+    })
+    .await
 }
 
 pub(super) async fn execute_admitted(
@@ -317,6 +331,9 @@ fn reset_failure(endpoint: ChatEndpoint, error: ResetFacadeError) -> ChatFailure
             if endpoint == ChatEndpoint::ActivateReset =>
         {
             ChatFailure::protocol(endpoint, C::ResetRequestStale)
+        }
+        E::StateMachine(S::InvalidTransition | S::ResetSuccessorMismatch) => {
+            ChatFailure::protocol(endpoint, C::InvalidRequest)
         }
         error @ (E::MissingMutation
         | E::UnsupportedMutation

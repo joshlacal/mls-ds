@@ -31,7 +31,7 @@ pub(super) async fn handle(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    send(&pool, &runtime, &headers, &body)
+    crate::chat_protocol::box_fut(|| send(&pool, &runtime, &headers, &body))
         .await
         .unwrap_or_else(IntoResponse::into_response)
 }
@@ -87,8 +87,10 @@ async fn send(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response, ChatFailure> {
-    let admission =
-        context::admit_signed_operation_only(pool, runtime, ENDPOINT, headers, body).await?;
+    let admission = crate::chat_protocol::box_fut(|| {
+        context::admit_signed_operation_only(pool, runtime, ENDPOINT, headers, body)
+    })
+    .await?;
     let body_json: Option<serde_json::Value> = serde_json::from_slice(body).ok();
     let signed_req = body_json
         .as_ref()
@@ -167,6 +169,9 @@ async fn send(
         _ => None,
     };
 
+    let delegation_token =
+        crate::chat_protocol::channel_auth::extract_delegation_token(body_json.as_ref());
+
     let mut known_convo_routing: Option<(String, bool)> = None;
     if let Some(convo_id) = convo_id_from_body {
         let local_convo: Option<(String, bool, Option<String>)> = sqlx::query_as(
@@ -182,11 +187,11 @@ async fn send(
         if let Some((kind, true, Some(seq_ds))) = &local_convo {
             // Only its sequencer sequences a remote group: a closed gate decided
             // nothing, and never falls through to the local path.
-            if kind == "group" {
+            if matches!(kind.as_str(), "group" | "channel") {
                 crate::federation::peer_policy::ensure_federation_open()
                     .map_err(|error| GroupRelayError::from_local(error).into_failure(ENDPOINT))?;
             }
-            if kind == "group" && runtime.resolver().is_some() {
+            if matches!(kind.as_str(), "group" | "channel") && runtime.resolver().is_some() {
                 let secret = crate::federation::group_relay::configured_group_relay_hmac_secret();
                 let can_authenticate_s2s = secret.is_some()
                     || crate::federation::canonical_relay::configured_s2s_signing_key_pem().is_ok();
@@ -218,35 +223,39 @@ async fn send(
                         .map_err(|error| {
                             GroupRelayError::from_local(error).into_failure(ENDPOINT)
                         })?;
-                    let out =
-                        match crate::federation::group_relay::relay_group_mutation_to_sequencer(
+                    let self_did = crate::identity::service_did();
+                    let relay_req = crate::federation::group_relay::RelayGroupMutationRequest {
+                        conversation_id: convo_id,
+                        endpoint: "blue.catbird.chat.sendMessage".to_string(),
+                        actor_did: actor_did.to_string(),
+                        actor_device_id: actor_device_uuid,
+                        signed_request: signed_req.clone(),
+                        signed_request_bytes: None,
+                        delegation_token: delegation_token.clone(),
+                    };
+                    let out = match crate::chat_protocol::box_fut(|| {
+                        crate::federation::group_relay::relay_group_mutation_to_sequencer(
                             &dest,
-                            &crate::identity::service_did(),
+                            &self_did,
                             seq_ds,
                             secret_bytes,
-                            &crate::federation::group_relay::RelayGroupMutationRequest {
-                                conversation_id: convo_id,
-                                endpoint: "blue.catbird.chat.sendMessage".to_string(),
-                                actor_did: actor_did.to_string(),
-                                actor_device_id: actor_device_uuid,
-                                signed_request: signed_req.clone(),
-                                signed_request_bytes: None,
-                            },
+                            &relay_req,
                         )
-                        .await
-                        {
-                            Ok(out) => out,
-                            Err(error) => {
-                                // Only invalidate the cached destination on transport failures;
-                                // HTTP 5xx/429 responses (e.g. quarantine or relationship outages)
-                                // came from a reachable sequencer and must not mutate `ds_endpoints`.
-                                if error.is_destination_transport_failure() {
-                                    resolver.invalidate_ds_destination(seq_ds).await;
-                                }
-                                tracing::warn!(?error, "relayed group sendMessage failed");
-                                return Err(error.into_failure(ENDPOINT));
+                    })
+                    .await
+                    {
+                        Ok(out) => out,
+                        Err(error) => {
+                            // Only invalidate the cached destination on transport failures;
+                            // HTTP 5xx/429 responses (e.g. quarantine or relationship outages)
+                            // came from a reachable sequencer and must not mutate `ds_endpoints`.
+                            if error.is_destination_transport_failure() {
+                                resolver.invalidate_ds_destination(seq_ds).await;
                             }
-                        };
+                            tracing::warn!(?error, "relayed group sendMessage failed");
+                            return Err(error.into_failure(ENDPOINT));
+                        }
+                    };
                     let mut entry = out.entry;
                     if let Some(obj) = entry.as_object_mut() {
                         obj.remove("$type");
@@ -263,9 +272,17 @@ async fn send(
                         outcome["acknowledgedSeq"] = serde_json::json!(acked_seq);
                         outcome["prunedCount"] = serde_json::json!(pruned_count);
                     }
+                    let stale_allow = out.workspace_host_stale_allow == Some(true);
+                    if stale_allow {
+                        outcome["workspaceHostStaleAllow"] = serde_json::json!(true);
+                    }
                     let response_bytes = serde_json::to_vec(&outcome)
                         .map_err(|_| ChatFailure::invariant(ENDPOINT))?;
-                    return context::canonical_json_response(ENDPOINT, 200, response_bytes);
+                    let mut resp = context::canonical_json_response(ENDPOINT, 200, response_bytes)?;
+                    if stale_allow {
+                        attach_workspace_host_stale_allow_headers(&mut resp);
+                    }
+                    return Ok(resp);
                 }
             }
         }
@@ -514,13 +531,31 @@ async fn send(
         let prefetch_conversation_id = (!completed_preflight)
             .then(|| current_admission.conversation_id().ok())
             .flatten();
+        let channel_auth_decision = if let Some(conversation_id) = prefetch_conversation_id {
+            crate::chat_protocol::box_fut(|| {
+                context::authorize_channel_send_if_channel(
+                    pool,
+                    runtime,
+                    ENDPOINT,
+                    conversation_id,
+                    current_admission.subject(),
+                    current_admission.device_id(),
+                    delegation_token.clone(),
+                )
+            })
+            .await?
+        } else {
+            crate::chat_protocol::channel_auth::ChannelAuthDecision { stale_allow: false }
+        };
         let traffic_prefetch = if let Some(conversation_id) = prefetch_conversation_id {
-            crate::chat_protocol::repository::relationship::prefetch_conversation_traffic_projection(
-                pool,
-                conversation_id,
-                current_admission.subject(),
-                runtime.relationship_authority().as_ref(),
-            )
+            crate::chat_protocol::box_fut(|| {
+                crate::chat_protocol::repository::relationship::prefetch_conversation_traffic_projection(
+                    pool,
+                    conversation_id,
+                    current_admission.subject(),
+                    runtime.relationship_authority().as_ref(),
+                )
+            })
             .await
         } else {
             Ok(None)
@@ -529,9 +564,11 @@ async fn send(
             .begin()
             .await
             .map_err(|_| ChatFailure::storage(ENDPOINT))?;
-        let prepared = prelude::prepare_chat_admission(&mut tx, current_admission)
-            .await
-            .map_err(|e| context::operation_prelude_failure(ENDPOINT, e))?;
+        let prepared = crate::chat_protocol::box_fut(|| {
+            prelude::prepare_chat_admission(&mut tx, current_admission)
+        })
+        .await
+        .map_err(|e| context::operation_prelude_failure(ENDPOINT, e))?;
         match prepared {
             PreparedChatAdmission::Replay(replay) => {
                 let replay_bytes = replay.response_bytes().to_vec();
@@ -593,8 +630,8 @@ async fn send(
                 let scope_key_id = scope.actor_key_id().map(str::to_owned);
                 let scope_auth_gen = scope.actor_auth_generation();
                 let scope_pubkey = scope.actor_signing_public_key().map(|k| k.to_vec());
-                let (response_bytes, event_position) =
-                    match message_delivery::send_with_receipt_signer(
+                let (response_bytes, event_position) = match crate::chat_protocol::box_fut(|| {
+                    message_delivery::send_with_receipt_signer(
                         &mut tx,
                         &authority,
                         &scope,
@@ -602,27 +639,30 @@ async fn send(
                         runtime.i13_receipt_signer(),
                         traffic_prefetch,
                     )
-                    .await
-                    {
-                        Ok(res) => res,
-                        Err(MessageDeliveryError::StaleRelationshipProjection) if attempt == 0 => {
-                            let _ = tx.rollback().await;
-                            continue;
-                        }
-                        Err(e) => {
-                            tracing::error!("message_delivery::send error: {:?}", e);
-                            return Err(map_failure(e));
-                        }
-                    };
-                prelude::complete_operation(
-                    &mut tx,
-                    &authority,
-                    scope,
-                    completion,
-                    200,
-                    &response_bytes,
-                    event_position,
-                )
+                })
+                .await
+                {
+                    Ok(res) => res,
+                    Err(MessageDeliveryError::StaleRelationshipProjection) if attempt == 0 => {
+                        let _ = tx.rollback().await;
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::error!("message_delivery::send error: {:?}", e);
+                        return Err(map_failure(e));
+                    }
+                };
+                crate::chat_protocol::box_fut(|| {
+                    prelude::complete_operation(
+                        &mut tx,
+                        &authority,
+                        scope,
+                        completion,
+                        200,
+                        &response_bytes,
+                        event_position,
+                    )
+                })
                 .await
                 .map_err(|e| {
                     tracing::error!("complete_operation error: {:?}", e);
@@ -701,14 +741,23 @@ async fn send(
                 )
                 .await?;
 
-                if let Some((acked_seq, pruned_count)) = piggybacked_outcome {
+                if piggybacked_outcome.is_some() || channel_auth_decision.stale_allow {
                     let mut out_val =
                         response_value.ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
-                    out_val["acknowledgedSeq"] = serde_json::json!(acked_seq);
-                    out_val["prunedCount"] = serde_json::json!(pruned_count);
+                    if let Some((acked_seq, pruned_count)) = piggybacked_outcome {
+                        out_val["acknowledgedSeq"] = serde_json::json!(acked_seq);
+                        out_val["prunedCount"] = serde_json::json!(pruned_count);
+                    }
+                    if channel_auth_decision.stale_allow {
+                        out_val["workspaceHostStaleAllow"] = serde_json::json!(true);
+                    }
                     let out_bytes = serde_json::to_vec(&out_val)
                         .map_err(|_| ChatFailure::invariant(ENDPOINT))?;
-                    return context::canonical_json_response(ENDPOINT, 200, out_bytes);
+                    let mut resp = context::canonical_json_response(ENDPOINT, 200, out_bytes)?;
+                    if channel_auth_decision.stale_allow {
+                        attach_workspace_host_stale_allow_headers(&mut resp);
+                    }
+                    return Ok(resp);
                 }
 
                 return context::canonical_json_response(ENDPOINT, 200, response_bytes);
@@ -721,6 +770,20 @@ async fn send(
     ))
 }
 
+fn attach_workspace_host_stale_allow_headers(resp: &mut Response) {
+    let headers = resp.headers_mut();
+    headers.insert(
+        axum::http::header::HeaderName::from_static("x-catbird-workspace-host-stale-allow"),
+        axum::http::HeaderValue::from_static("true"),
+    );
+    headers.append(
+        axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        axum::http::HeaderValue::from_static(
+            crate::chat_protocol::channel_auth::WORKSPACE_HOST_STALE_ALLOW_HEADER,
+        ),
+    );
+}
+
 async fn deliver_message_entry_to_remote_peers(
     pool: &DbPool,
     actor_did: &str,
@@ -728,7 +791,7 @@ async fn deliver_message_entry_to_remote_peers(
     parsed_response: Option<&serde_json::Value>,
     known_routing: Option<(&str, bool)>,
 ) -> Result<(), ChatFailure> {
-    if matches!(known_routing, Some(("group", false))) {
+    if matches!(known_routing, Some(("group" | "channel", false))) {
         return Ok(());
     }
     let owned_response;
@@ -768,8 +831,8 @@ async fn deliver_message_entry_to_remote_peers(
     match routing {
         // Only the local sequencer enqueues ordinary group delivery. Apply the
         // same authority rule to completed replay before reporting success.
-        Some(("group", false)) => return Ok(()),
-        Some(("group", true)) => {
+        Some(("group" | "channel", false)) => return Ok(()),
+        Some(("group" | "channel", true)) => {
             return Err(ChatFailure::protocol(
                 ENDPOINT,
                 ChatProtocolErrorCode::NotAuthorized,

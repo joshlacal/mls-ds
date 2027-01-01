@@ -79,6 +79,7 @@ const PENDING_LEAF_RECOVERIES_SQL: &str = r#"
            AND request.generation = state.generation
            AND (
              request.recovery_kind = 'joinAdd'
+             OR conversation.kind = 'channel'
              OR (
                request.bound_state_version = state.state_version
                AND request.bound_group_id = state.group_id
@@ -305,12 +306,9 @@ fn project_recovery(
     )
     .map_err(|_| ConversationStateReadError::Invariant)?;
     if row.recovery_kind == "joinAdd" {
-        let invite_link_id = row
-            .invite_link_id
-            .ok_or(ConversationStateReadError::Invariant)?;
         source = source
             .with_join_add_context(
-                Some(invite_link_id.to_string()),
+                row.invite_link_id.map(|id| id.to_string()),
                 row.join_request_id.map(|id| id.to_string()),
             )
             .map_err(|_| ConversationStateReadError::Invariant)?;

@@ -100,15 +100,16 @@ const CANONICAL_SOURCE_LEXICON_REVISION: &str = "517014dc51bab44dc5e6db959269205
 const CANONICAL_SOURCE_CORPUS_REVISION: &str = "e3356fd4f3349de1d647e3558964d08449c03b13";
 const CANONICAL_SOURCE_LEXICON_SHA256: &str =
     "835474a7bfe8da271e7d0730108b54929b3c77b687240746105f19218b92a927";
-// The server mirror was synced to the Workstream C P2-5a lexicon
-// (optional `newSequencerDid` / `newSequencerTerm` on reset schemas). These are
+// The server mirror was synced to the Atmosphere Groups Wave 0 lexicon
+// (`conversationKind = "channel"`, `memberRole = "moderator"`, optional
+// `delegationToken`, and channel scaling/OD-1C additive definitions). These are
 // the sibling commits the mirror matches byte for byte:
-// PetrelCatbird 7b1cdaf2 and catbird-atproto bdbe34c1. The frozen
+// PetrelCatbird 33807be7 and catbird-atproto 50cef844. The frozen
 // eleven-case fixture and its CANONICAL_* pins above are unchanged.
-const CURRENT_SOURCE_LEXICON_REVISION: &str = "51143a7354ce59a831a36bddab5e0fc56e2bcb23";
-const CURRENT_SOURCE_CORPUS_REVISION: &str = "e39b06bdb7f8cb139dd7ebf9c47de6049d1c11df";
+const CURRENT_SOURCE_LEXICON_REVISION: &str = "33807be74870be675a5a9ab106bb01199f512498";
+const CURRENT_SOURCE_CORPUS_REVISION: &str = "50cef8447a46bbd53d78ee069868c7672f964950";
 const CURRENT_SOURCE_LEXICON_SHA256: &str =
-    "ccdd7273df3b71187cb82b7f2ca3db3f92be6289fa5fddfdfd4163cf8097c55b";
+    "9a3511ca41697819b6000db23e674584375e180708f49f458f7269519f1a44b4";
 
 /// A fixed, test-only Ed25519 seed. It is not the RFC 8032 seed the existing
 /// `signedMutator` vector uses, so a case cross-wired between the two fixtures
@@ -523,6 +524,8 @@ fn every_signing_domain_now_has_a_server_vector() {
         "leafRecoveryRequestBody",
         "leafRecoveryCancellationBody",
         "leafRecoveryFulfillmentBody",
+        "batchMembershipFulfillmentBody",
+        "setWorkspaceBindingBody",
         "conversationCloseBody",
         "leaveRequestBody",
         "zeroLeafLeaveBody",
@@ -551,9 +554,10 @@ fn every_signing_domain_now_has_a_server_vector() {
         .collect();
     let unpinned = unpinned_body_names();
     // Fifteen control domains before invite links, plus the four invite-link
-    // control domains. The two join-request kinds with no control entry are
-    // the remaining two of the six the invite-link fixture pins.
-    assert_eq!(control.len(), 19);
+    // control domains, Phase 2 `batchMembershipFulfillmentBody`, and Phase 4
+    // `setWorkspaceBindingBody`. The two join-request kinds with no control
+    // entry are the remaining two of the six the invite-link fixture pins.
+    assert_eq!(control.len(), 21);
     assert_eq!(unpinned.len(), 11);
     let invite_link = invite_link_vectors::invite_link_fixture_body_names();
     assert_eq!(invite_link.len(), 6);
@@ -604,6 +608,16 @@ fn every_signing_domain_now_has_a_server_vector() {
         "no invite-link domain may be pinned by two fixtures"
     );
     fixture_kinds.extend(invite_link);
+    assert_eq!(
+        SignedMutationKind::BatchMembershipFulfillment.domain(),
+        b"CATBIRD-CHAT-BATCH-MEMBERSHIP-FULFILL\0"
+    );
+    fixture_kinds.insert("batchMembershipFulfillmentBody".to_owned());
+    assert_eq!(
+        SignedMutationKind::SetWorkspaceBinding.domain(),
+        b"CATBIRD-CHAT-SET-WORKSPACE-BINDING\0"
+    );
+    fixture_kinds.insert("setWorkspaceBindingBody".to_owned());
     assert_eq!(
         fixture_kinds,
         expected.iter().map(|name| (*name).to_owned()).collect(),

@@ -779,6 +779,12 @@ pub(crate) fn classify_invitation(
             .authority
             .as_ref()
             .is_some_and(|a| a.kind == SignedMutationKind::InviteLinkCreate && a.actor == inviter),
+        Some(TransitionBodyBinding::InviteLinkRedemption { .. }) => evidence.authority.as_ref().is_some_and(
+            |a| a.kind == SignedMutationKind::InviteLinkRedemption && a.actor == inviter,
+        ),
+        Some(TransitionBodyBinding::JoinRequestApproved { .. }) => evidence.authority.as_ref().is_some_and(
+            |a| a.kind == SignedMutationKind::JoinRequestApprove && a.actor == inviter,
+        ),
         _ => false,
     };
     if !records_invitation {

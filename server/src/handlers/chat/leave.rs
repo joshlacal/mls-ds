@@ -31,9 +31,11 @@ pub(super) async fn handle_request(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    execute(&pool, &runtime, ChatEndpoint::RequestLeave, &headers, &body)
-        .await
-        .unwrap_or_else(IntoResponse::into_response)
+    crate::chat_protocol::box_fut(|| {
+        execute(&pool, &runtime, ChatEndpoint::RequestLeave, &headers, &body)
+    })
+    .await
+    .unwrap_or_else(IntoResponse::into_response)
 }
 
 pub(super) async fn handle_cancellation(
@@ -42,9 +44,11 @@ pub(super) async fn handle_cancellation(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    execute(&pool, &runtime, ChatEndpoint::CancelLeave, &headers, &body)
-        .await
-        .unwrap_or_else(IntoResponse::into_response)
+    crate::chat_protocol::box_fut(|| {
+        execute(&pool, &runtime, ChatEndpoint::CancelLeave, &headers, &body)
+    })
+    .await
+    .unwrap_or_else(IntoResponse::into_response)
 }
 
 pub(super) async fn handle_close(
@@ -53,13 +57,15 @@ pub(super) async fn handle_close(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    execute(
-        &pool,
-        &runtime,
-        ChatEndpoint::CloseConversation,
-        &headers,
-        &body,
-    )
+    crate::chat_protocol::box_fut(|| {
+        execute(
+            &pool,
+            &runtime,
+            ChatEndpoint::CloseConversation,
+            &headers,
+            &body,
+        )
+    })
     .await
     .unwrap_or_else(IntoResponse::into_response)
 }
@@ -71,15 +77,23 @@ async fn execute(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response, ChatFailure> {
-    let admission =
-        context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?;
-    if let Some(response) =
-        context::try_relay_remote_lifecycle(pool, runtime, endpoint, &admission, body).await?
+    let admission = crate::chat_protocol::box_fut(|| {
+        context::admit_signed_operation_only(pool, runtime, endpoint, headers, body)
+    })
+    .await?;
+    if let Some(response) = crate::chat_protocol::box_fut(|| {
+        context::try_relay_remote_lifecycle(pool, runtime, endpoint, &admission, body)
+    })
+    .await?
     {
         return Ok(response);
     }
-    context::refuse_remote_sequencing(pool, endpoint, &admission).await?;
-    execute_admitted(pool, runtime, endpoint, admission, body, None).await
+    crate::chat_protocol::box_fut(|| context::refuse_remote_sequencing(pool, endpoint, &admission))
+        .await?;
+    crate::chat_protocol::box_fut(|| {
+        execute_admitted(pool, runtime, endpoint, admission, body, None)
+    })
+    .await
 }
 
 pub(super) async fn execute_admitted(
@@ -207,7 +221,7 @@ pub(super) async fn execute_admitted(
                 .pointer("/signedRequest/body/conversationKind")
                 .and_then(serde_json::Value::as_str)
             {
-                Some("group") => {
+                Some("group" | "channel") => {
                     if let Some(fanout) = prepared_group_fanout.as_mut() {
                         let signer = runtime.i13_receipt_signer().ok_or_else(|| {
                             tracing::error!(

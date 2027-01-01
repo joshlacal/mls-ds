@@ -68,6 +68,7 @@ pub(in crate::chat_protocol::state_machine::executor) fn repo_participant_role(
 ) -> RepoParticipantRole {
     match role {
         ParticipantRole::Member => RepoParticipantRole::Member,
+        ParticipantRole::Moderator => RepoParticipantRole::Moderator,
         ParticipantRole::Admin => RepoParticipantRole::Admin,
     }
 }
@@ -531,7 +532,11 @@ pub(in crate::chat_protocol::state_machine::executor) fn classify_prior_bound_st
         };
         if !leave_request_identity_is_unchanged(before, after)
             || before.status != LeaveRequestStatus::Pending
-            || before.bound_coordinate != *prior
+            || !crate::chat_protocol::state_machine::leave_coordinate_matches_prior_for_kind(
+                plan.state().kind,
+                &before.bound_coordinate,
+                prior,
+            )
             || !exact_terminal
         {
             return Err(ExecutorError::InconsistentPlan(
@@ -555,7 +560,11 @@ pub(in crate::chat_protocol::state_machine::executor) fn classify_prior_bound_st
         };
         if !welcome_identity_is_unchanged(before, after)
             || before.status != WelcomeStatus::Pending
-            || before.coordinate != *prior
+            || !crate::chat_protocol::state_machine::welcome_coordinate_matches_prior_for_kind(
+                plan.state().kind,
+                &before.coordinate,
+                prior,
+            )
             || !exact_terminal
             || !welcome_ids.insert(after.welcome_id)
         {

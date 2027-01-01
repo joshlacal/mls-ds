@@ -46,8 +46,9 @@ use crate::{
 mod membership;
 pub(crate) use membership::{
     active_device_key, recovery_window_for_home, stage_remote_group_participants,
-    stage_verified_remote_device, try_relay_group_state_page, try_relay_home_group_operation,
-    try_relay_index_only_welcome, try_relay_recovery_entries,
+    stage_verified_remote_device, try_relay_group_channel_archive_token,
+    try_relay_group_ratchet_tree, try_relay_group_roster, try_relay_group_state_page,
+    try_relay_home_group_operation, try_relay_index_only_welcome, try_relay_recovery_entries,
 };
 #[cfg(feature = "compat-servers")]
 pub(crate) use membership::{try_relay_labyrinth_directory, try_relay_labyrinth_member_devices};
@@ -91,11 +92,11 @@ pub use entry_ack_relay::{
 type HmacSha256 = Hmac<Sha256>;
 
 #[cfg(any(test, feature = "test-support"))]
-const S2S_CALLER_DID_HEADER: &str = "x-catbird-s2s-caller-did";
+pub const S2S_CALLER_DID_HEADER: &str = "x-catbird-s2s-caller-did";
 #[cfg(any(test, feature = "test-support"))]
-const S2S_TARGET_DID_HEADER: &str = "x-catbird-s2s-target-did";
+pub const S2S_TARGET_DID_HEADER: &str = "x-catbird-s2s-target-did";
 #[cfg(any(test, feature = "test-support"))]
-const S2S_MAC_HEADER: &str = "x-catbird-s2s-mac";
+pub const S2S_MAC_HEADER: &str = "x-catbird-s2s-mac";
 
 /// Relay fan-out and push wakes are awaited inline within the request's clock scope.
 #[derive(Clone)]
@@ -257,6 +258,10 @@ pub struct RelayGroupMutationRequest {
     /// Exact member-supplied JSON bytes, base64-encoded for the S2S envelope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_request_bytes: Option<String>,
+    /// Optional OD-1C workspace delegation token JWT forwarded from the member's
+    /// home DS to the channel's authoritative sequencer DS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,6 +272,10 @@ pub struct RelayGroupMutationOutput {
     pub coordinates: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub welcomes: Option<Value>,
+    /// `Some(true)` when the sequencer accepted a channel `sendMessage` under
+    /// OD-1C Policy B 15-min workspace-host outage grace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_host_stale_allow: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -282,6 +291,21 @@ pub struct DeliverGroupEntryRequest {
     pub close_authority: Option<super::receipt::TerminalCloseAuthority>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migration_reset_request_entry: Option<Value>,
+    /// `D1` channel-events-v1 broadcast flag: when `Some(true)`, the receiving
+    /// remote DS stores the transport entry with `channel_broadcast = TRUE`,
+    /// writes zero `group_transport_entry_recipients` and zero `event_recipients`,
+    /// emits one `chat.channel_events` row, and fans out local pushes by
+    /// interval + push subscription level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_broadcast: Option<bool>,
+    /// Total active leaf count on the sequencer, used by remote homes to strip
+    /// inline ciphertext (>100 leaves -> content-free wake, Spec §6.6 item 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_leaf_count: Option<i64>,
+    /// Total active member count on the sequencer, used by remote homes to apply
+    /// the >50 member `mentions` default push level (Spec §6.6 item 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_member_count: Option<i64>,
 }
 
 #[derive(Clone, Copy)]
@@ -354,6 +378,17 @@ pub fn configured_group_relay_hmac_secret() -> Option<String> {
 #[cfg(any(test, feature = "test-support"))]
 fn nonempty_group_relay_secret(secret: String) -> Option<String> {
     (!secret.is_empty()).then_some(secret)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn compute_s2s_mac_for_test(
+    secret: &[u8],
+    caller_did: &str,
+    target_did: &str,
+    lxm: &str,
+    body: &[u8],
+) -> String {
+    compute_s2s_mac(secret, caller_did, target_did, lxm, body)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -571,6 +606,9 @@ pub enum GroupRelayError {
     /// The sequencer answered with a declared clean-chat protocol error, or
     /// the route to it is permanently refused here (`NotAuthorized`).
     Rejected(crate::chat_protocol::error::ChatProtocolErrorCode),
+    /// The sequencer answered HTTP 429 `RateLimited` (e.g. OD-1C workspace-host
+    /// 429 or per-caller redemption cap), carrying the `Retry-After` hint in seconds.
+    RateLimited { retry_after_secs: u64 },
     /// The gate, the sequencer or its route could not answer now.
     Unavailable(String),
     /// This DS's own store or configuration failed.
@@ -589,6 +627,35 @@ impl GroupRelayError {
                 .filter(|_| (400..500).contains(&status))
                 .unwrap_or(crate::chat_protocol::error::ChatProtocolErrorCode::InvalidRequest),
         )
+    }
+
+    /// Classify a non-success sequencer answer while preserving explicit
+    /// `429 RateLimited` + `Retry-After` responses from the sequencer (e.g. OD-1C
+    /// workspace-host `429` or per-caller budget enforcement).
+    pub(super) fn from_response_with_retry_after(
+        status: u16,
+        retry_after_secs: Option<u64>,
+        body: &[u8],
+    ) -> Self {
+        if status == 429
+            && remote_protocol_code(body)
+                == Some(crate::chat_protocol::error::ChatProtocolErrorCode::RateLimited)
+        {
+            return Self::RateLimited {
+                retry_after_secs: retry_after_secs.unwrap_or(5).max(1),
+            };
+        }
+        Self::from_response(status, body)
+    }
+
+    /// Parse a positive integer `Retry-After` header (in seconds) from a reqwest
+    /// response header map.
+    pub(super) fn parse_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+        headers
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&secs| secs > 0)
     }
 
     /// A failure on this side of the relay. `Database` is matched before
@@ -623,6 +690,11 @@ impl GroupRelayError {
         use crate::handlers::chat::ChatFailure;
         match self {
             Self::Rejected(code) => ChatFailure::protocol(endpoint, code),
+            Self::RateLimited { retry_after_secs } => ChatFailure::rate_limited(
+                endpoint,
+                std::num::NonZeroU64::new(retry_after_secs.max(1))
+                    .unwrap_or(std::num::NonZeroU64::MIN),
+            ),
             Self::Unavailable(error) => {
                 tracing::error!(
                     endpoint = endpoint.nsid(),
@@ -733,6 +805,7 @@ async fn relay_group_mutation_bytes_to_sequencer(
         .await
         .map_err(|e| unavailable(format!("relayGroupMutation POST failed: {e}")))?;
     let status = resp.status();
+    let retry_after_secs = GroupRelayError::parse_retry_after_header(resp.headers());
     let limit = if status.is_success() {
         RELAY_GROUP_MUTATION_RESPONSE_MAX_BYTES
     } else {
@@ -742,7 +815,11 @@ async fn relay_group_mutation_bytes_to_sequencer(
         .await
         .map_err(|e| unavailable(e.to_string()))?;
     if !status.is_success() {
-        return Err(GroupRelayError::from_response(status.as_u16(), &resp_bytes));
+        return Err(GroupRelayError::from_response_with_retry_after(
+            status.as_u16(),
+            retry_after_secs,
+            &resp_bytes,
+        ));
     }
     Ok(resp_bytes.to_vec())
 }
@@ -780,6 +857,10 @@ pub(crate) async fn relay_remote_group_submit_transition(
     {
         return Ok(None);
     }
+    let delegation_token = serde_json::from_slice::<Value>(body)
+        .ok()
+        .as_ref()
+        .and_then(|v| crate::chat_protocol::channel_auth::extract_delegation_token(Some(v)));
     let out = relay_remote_signed_operation(
         resolver,
         &sequencer,
@@ -789,6 +870,7 @@ pub(crate) async fn relay_remote_group_submit_transition(
         conversation_id,
         signed_req.clone(),
         exact_bytes,
+        delegation_token,
     )
     .await?;
     let out: RelayGroupMutationOutput = serde_json::from_slice(&out)
@@ -859,6 +941,7 @@ pub(crate) async fn relay_remote_lifecycle_operation(
     operation_id: Uuid,
     conversation_id: Uuid,
     signed_request_bytes: Vec<u8>,
+    delegation_token: Option<String>,
 ) -> Result<Option<Vec<u8>>, GroupRelayError> {
     let signed_request: Value = serde_json::from_slice(&signed_request_bytes)
         .map_err(|error| GroupRelayError::Internal(error.to_string()))?;
@@ -877,6 +960,7 @@ pub(crate) async fn relay_remote_lifecycle_operation(
         conversation_id,
         signed_request.clone(),
         signed_request_bytes,
+        delegation_token,
     )
     .await?;
     retain_remote_lifecycle_result(
@@ -911,6 +995,7 @@ pub(crate) async fn relay_remote_lifecycle_operation_to_target(
     conversation_id: Uuid,
     target_ds: &str,
     signed_request_bytes: Vec<u8>,
+    delegation_token: Option<String>,
 ) -> Result<Option<Vec<u8>>, GroupRelayError> {
     let signed_request: Value = serde_json::from_slice(&signed_request_bytes)
         .map_err(|error| GroupRelayError::Internal(error.to_string()))?;
@@ -979,6 +1064,7 @@ pub(crate) async fn relay_remote_lifecycle_operation_to_target(
         conversation_id,
         signed_request.clone(),
         signed_request_bytes,
+        delegation_token,
     )
     .await?;
     retain_remote_lifecycle_result(
@@ -1213,6 +1299,7 @@ async fn relay_remote_signed_operation(
     conversation_id: Uuid,
     signed_request: Value,
     signed_request_bytes: Vec<u8>,
+    delegation_token: Option<String>,
 ) -> Result<Vec<u8>, GroupRelayError> {
     super::peer_policy::ensure_federation_open().map_err(GroupRelayError::from_local)?;
     let secret = configured_group_relay_hmac_secret();
@@ -1236,6 +1323,7 @@ async fn relay_remote_signed_operation(
         actor_device_id,
         signed_request,
         signed_request_bytes: Some(STANDARD.encode(signed_request_bytes)),
+        delegation_token,
     };
     let secret = secret.as_deref().map(str::as_bytes).unwrap_or(&[]);
     let caller_did = if resolver.self_did().is_empty() {
@@ -1261,7 +1349,7 @@ async fn remote_sequence_target(
     .await
     .map_err(|error| GroupRelayError::Internal(error.to_string()))?;
     if let Some((kind, true, Some(sequencer))) = local_conversation {
-        if kind == "group" {
+        if matches!(kind.as_str(), "group" | "channel") {
             return Ok(Some((sequencer, false)));
         }
     }
@@ -1476,7 +1564,10 @@ async fn handle_relay_group_mutation(
             | "blue.catbird.chat.acknowledgeWelcome"
             | "blue.catbird.chat.rejectWelcome"
     ) {
-        return membership::relay_membership(&state, &caller_ds, &req).await;
+        return crate::chat_protocol::box_fut(|| {
+            membership::relay_membership(&state, &caller_ds, &req)
+        })
+        .await;
     }
     let lifecycle = matches!(
         req.endpoint.as_str(),
@@ -1488,20 +1579,34 @@ async fn handle_relay_group_mutation(
             | "blue.catbird.chat.requestLeafRecovery"
             | "blue.catbird.chat.cancelLeafRecovery"
     ) || (req.endpoint == "blue.catbird.chat.submitTransition"
-        && req
-            .signed_request
-            .pointer("/body/$type")
-            .and_then(Value::as_str)
-            == Some("blue.catbird.chat.defs#leafRecoveryFulfillmentBody"));
+        && matches!(
+            req.signed_request
+                .pointer("/body/$type")
+                .and_then(Value::as_str),
+            Some(
+                "blue.catbird.chat.defs#leafRecoveryFulfillmentBody"
+                    | "blue.catbird.chat.defs#batchMembershipFulfillmentBody"
+                    | "blue.catbird.chat.defs#setWorkspaceBindingBody"
+            )
+        ));
     if lifecycle {
-        return sequence_relayed_lifecycle(&state, &caller_ds, &req).await;
+        return crate::chat_protocol::box_fut(|| {
+            sequence_relayed_lifecycle(&state, &caller_ds, &req)
+        })
+        .await;
     }
     let result = match req.endpoint.as_str() {
         "blue.catbird.chat.sendMessage" => {
-            sequence_relayed_group_application_send(&state, &caller_ds, &req).await
+            crate::chat_protocol::box_fut(|| {
+                sequence_relayed_group_application_send(&state, &caller_ds, &req)
+            })
+            .await
         }
         "blue.catbird.chat.submitTransition" => {
-            sequence_relayed_group_submit_transition(&state, &caller_ds, &req).await
+            crate::chat_protocol::box_fut(|| {
+                sequence_relayed_group_submit_transition(&state, &caller_ds, &req)
+            })
+            .await
         }
         _ => Err(s2s_err(
             StatusCode::BAD_REQUEST,
@@ -1974,7 +2079,7 @@ async fn sequence_relayed_lifecycle(
             "actor is not a current participant",
         );
     };
-    let c33_home = if kind == "group" {
+    let c33_home = if matches!(kind.as_str(), "group" | "channel") {
         if !participant_home
             .as_deref()
             .is_some_and(|home| crate::identity::dids_equivalent(home, caller_ds))
@@ -2144,6 +2249,25 @@ async fn sequence_relayed_lifecycle(
             "unsupported conversation kind",
         );
     };
+    let mut channel_join_preauthorized = false;
+    if endpoint == crate::chat_protocol::error::ChatEndpoint::RequestLeafRecovery
+        && kind == "channel"
+    {
+        if let Err(failure) = crate::handlers::chat::authorize_relayed_channel_join(
+            &state.pool,
+            runtime,
+            endpoint,
+            request.conversation_id,
+            &request.actor_did,
+            request.actor_device_id,
+            request.delegation_token.clone(),
+        )
+        .await
+        {
+            return failure.into_response();
+        }
+        channel_join_preauthorized = true;
+    }
     if let Some((key_id, generation, digest)) = recovery_authority {
         let recovery_home_did = match super::canonical_relay::pinned_direct_home_ds(
             &state.pool,
@@ -2155,15 +2279,20 @@ async fn sequence_relayed_lifecycle(
         {
             Ok(Some(pinned_home)) => pinned_home,
             Ok(None) => {
-                let resolver = super::resolver::DsResolver::new(
-                    state.pool.clone(),
-                    super::resolver::build_resolver_http_client(),
-                    state.self_did.clone(),
-                    crate::identity::self_endpoint(),
-                    None,
-                    300,
-                );
-                match resolver.resolve_authoritative_ds(&request.actor_did).await {
+                let resolved = if let Some(resolver) = runtime.resolver() {
+                    resolver.resolve_authoritative_ds(&request.actor_did).await
+                } else {
+                    let resolver = super::resolver::DsResolver::new(
+                        state.pool.clone(),
+                        super::resolver::build_resolver_http_client(),
+                        state.self_did.clone(),
+                        crate::identity::self_endpoint(),
+                        None,
+                        300,
+                    );
+                    resolver.resolve_authoritative_ds(&request.actor_did).await
+                };
+                match resolved {
                     Ok(home) => home.did,
                     Err(error) => {
                         return membership::RelayFailure::federation(error).into_response()
@@ -2194,6 +2323,21 @@ async fn sequence_relayed_lifecycle(
     }
     let mut body = b"{\"signedRequest\":".to_vec();
     body.extend_from_slice(&signed_bytes);
+    if let Some(ref jwt) = request.delegation_token {
+        let jwt_json = match serde_json::to_vec(jwt) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return s2s_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "InternalServerError",
+                    error.to_string(),
+                )
+            }
+        };
+        body.extend_from_slice(b",\"delegationToken\":{\"jwt\":");
+        body.extend_from_slice(&jwt_json);
+        body.push(b'}');
+    }
     body.push(b'}');
     crate::handlers::chat::execute_federated_lifecycle(
         &state.pool,
@@ -2202,6 +2346,7 @@ async fn sequence_relayed_lifecycle(
         admission,
         &body,
         c33_home.as_deref(),
+        channel_join_preauthorized,
     )
     .await
 }
@@ -2248,6 +2393,7 @@ async fn sequence_relayed_group_submit_transition(
                     error.to_string(),
                 )
             })?;
+    let is_local_channel = matches!(&conversation, Some((kind, false)) if kind == "channel");
     let c33_control_home = match conversation {
         Some((kind, false)) if kind == "direct" => {
             if crate::identity::dids_equivalent(caller_ds, &state.self_did) {
@@ -2335,7 +2481,7 @@ async fn sequence_relayed_group_submit_transition(
             }
             (!peer.as_ref().is_some_and(|peer| peer.deleted)).then_some(caller_ds)
         }
-        Some((kind, false)) if kind == "group" => None,
+        Some((kind, false)) if matches!(kind.as_str(), "group" | "channel") => None,
         Some((kind, _)) if kind == "direct" => {
             return Err(s2s_err(
                 StatusCode::FORBIDDEN,
@@ -2374,6 +2520,75 @@ async fn sequence_relayed_group_submit_transition(
         })?,
         Err(_) => false,
     };
+    if !has_existing_claim && is_local_channel {
+        let key_id = canonical.key_id().as_str();
+        let active_caller: Option<(Option<String>, Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT p.ds_did, k.signing_public_key, d.auth_generation \
+               FROM chat.conversations c \
+               JOIN chat.participants p \
+                 ON p.conversation_id = c.conversation_id \
+                AND p.user_did = $2 \
+                AND p.current_membership \
+                AND p.status = 'active' \
+               JOIN chat.devices d \
+                 ON d.user_did = p.user_did \
+                AND d.device_id = $3 \
+               JOIN chat.device_keys k \
+                 ON k.user_did = d.user_did \
+                AND k.device_id = d.device_id \
+              WHERE c.conversation_id = $1 \
+                AND c.lifecycle = 'active' \
+                AND d.status = 'active' \
+                AND d.revoked_at IS NULL \
+                AND k.key_id = $4 \
+                AND k.revoked_at IS NULL \
+                AND k.enrollment_auth_generation <= d.auth_generation \
+                AND NOT EXISTS (SELECT 1 FROM chat.device_keys newer \
+                     WHERE newer.user_did = d.user_did AND newer.device_id = d.device_id \
+                       AND newer.enrollment_auth_generation <= d.auth_generation \
+                       AND newer.enrollment_auth_generation > k.enrollment_auth_generation)",
+        )
+        .bind(req.conversation_id)
+        .bind(body_actor)
+        .bind(req.actor_device_id)
+        .bind(key_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|e| {
+            s2s_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                e.to_string(),
+            )
+        })?;
+        let caller_verified = active_caller.is_some_and(|(home, pubkey, auth_gen)| {
+            home.as_deref()
+                .is_some_and(|h| crate::identity::dids_equivalent(h, caller_ds))
+                && crate::chat_protocol::transcript::decode_and_verify_signed_mutation(
+                    &signed_bytes,
+                    &pubkey,
+                )
+                .is_ok_and(|verified| verified.auth_generation() == auth_gen as u64)
+        });
+        // Sequencing a channel mutation without the workspace check would let a
+        // peer act for a member homed here, so an unverified caller stops here.
+        if !caller_verified {
+            return Err(s2s_err(
+                StatusCode::FORBIDDEN,
+                "NotAuthorized",
+                "caller is not the verified home of the channel transition's actor",
+            ));
+        }
+        let _ = authorize_relayed_channel_mutation(
+            state,
+            crate::chat_protocol::error::ChatEndpoint::SubmitTransition,
+            req.conversation_id,
+            body_actor,
+            req.actor_device_id,
+            req.delegation_token.clone(),
+        )
+        .await?;
+    }
     let routing_intent = if !has_existing_claim && !add_principals.is_empty() {
         let http = super::resolver::build_resolver_http_client();
         let resolver = super::resolver::DsResolver::new(
@@ -2568,6 +2783,7 @@ async fn sequence_relayed_group_submit_transition(
         entry: out_val["entry"].clone(),
         coordinates: out_val.get("coordinates").cloned(),
         welcomes: out_val.get("welcomes").cloned(),
+        workspace_host_stale_allow: None,
     })
 }
 
@@ -2596,13 +2812,76 @@ fn relayed_traffic_failure(
     s2s_err(status, code, code)
 }
 
-/// Lock-free precheck confirming a relayed group application send is a genuinely
-/// new, caller-home-authorized, validly signed send before performing outbound
-/// relationship prefetch. Replays, conflicts, unauthorized callers, and invalid
-/// signatures skip prefetch so they neither invoke external sources nor persist
-/// relationship snapshots before the locked transaction rejects or replays them.
+/// Pre-tx classification for a relayed group/channel application send.
+enum RelayedSendPreflight {
+    /// Replay, non-member, invalid signature, or caller-home mismatch: skip all
+    /// outbound calls and let the locked transaction replay or reject cleanly.
+    Skip,
+    /// Active `group` send: prefetch pairwise traffic relationship projection.
+    GroupPrefetch,
+    /// Active `channel` send: skip pairwise traffic checks, enforce OD-1C channel
+    /// membership authorization pre-tx (`O3`).
+    ChannelAuthorize,
+}
+
+/// Enforce `ChannelMembershipAuthorizer::authorize_send` pre-tx on a relayed
+/// `channel` mutation (`sendMessage` or `submitTransition`). Fails closed with
+/// `503 ServiceUnavailable` if `state.chat_runtime` is absent on a workspace-bound
+/// channel so no misconfigured sequencer can bypass OD-1C.
+#[allow(clippy::result_large_err)]
+async fn authorize_relayed_channel_mutation(
+    state: &GroupRelayState,
+    endpoint: crate::chat_protocol::error::ChatEndpoint,
+    conversation_id: Uuid,
+    actor_did: &str,
+    actor_device_id: Uuid,
+    delegation_token: Option<String>,
+) -> Result<bool, Response> {
+    if let Some(runtime) = state.chat_runtime.as_deref() {
+        let decision = crate::handlers::chat::authorize_relayed_channel_send(
+            &state.pool,
+            runtime,
+            endpoint,
+            conversation_id,
+            actor_did,
+            actor_device_id,
+            delegation_token,
+        )
+        .await
+        .map_err(IntoResponse::into_response)?;
+        return Ok(decision.stale_allow);
+    }
+    let binding =
+        crate::chat_protocol::repository::workspace_binding::load_channel_workspace_binding(
+            &state.pool,
+            conversation_id,
+        )
+        .await
+        .map_err(|e| {
+            s2s_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalServerError",
+                e.to_string(),
+            )
+        })?;
+    if binding.is_some() {
+        return Err(s2s_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ServiceUnavailable",
+            "sequencer channel authorizer runtime is unavailable",
+        ));
+    }
+    Ok(false)
+}
+
+/// Lock-free precheck confirming a relayed group/channel application send is a
+/// genuinely new, caller-home-authorized, validly signed send before performing
+/// outbound relationship prefetch (groups) or OD-1C authorization (channels).
+/// Replays, conflicts, unauthorized callers, and invalid signatures return `Skip`
+/// so they neither invoke external sources nor persist snapshots before the locked
+/// transaction rejects or replays them.
 #[allow(clippy::result_large_err, clippy::too_many_arguments)]
-async fn should_prefetch_relayed_group_application_send(
+async fn preflight_relayed_group_application_send(
     pool: &DbPool,
     caller_ds: &str,
     conversation_id: Uuid,
@@ -2611,7 +2890,7 @@ async fn should_prefetch_relayed_group_application_send(
     key_id: &str,
     message_id: Uuid,
     signed_request: &Value,
-) -> Result<bool, Response> {
+) -> Result<RelayedSendPreflight, Response> {
     let existing_send: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM chat.message_sends WHERE conversation_id = $1 AND message_id = $2)",
     )
@@ -2627,7 +2906,7 @@ async fn should_prefetch_relayed_group_application_send(
         )
     })?;
     if existing_send {
-        return Ok(false);
+        return Ok(RelayedSendPreflight::Skip);
     }
     type RelayedSendAuthRow = (bool, String, String, Option<String>, Vec<u8>, i64);
     let auth_row: Option<RelayedSendAuthRow> = sqlx::query_as(
@@ -2666,31 +2945,39 @@ async fn should_prefetch_relayed_group_application_send(
     let Some((is_remote, lifecycle, kind, actor_home, signing_public_key, auth_generation)) =
         auth_row
     else {
-        return Ok(false);
+        return Ok(RelayedSendPreflight::Skip);
     };
     if is_remote
         || lifecycle != "active"
-        || kind != "group"
+        || !matches!(kind.as_str(), "group" | "channel")
         || actor_home
             .as_deref()
             .is_none_or(|home| !crate::identity::dids_equivalent(home, caller_ds))
     {
-        return Ok(false);
+        return Ok(RelayedSendPreflight::Skip);
     }
     let Ok(signed_bytes) = serde_json::to_vec(signed_request) else {
-        return Ok(false);
+        return Ok(RelayedSendPreflight::Skip);
     };
     let Ok(verified) = crate::chat_protocol::transcript::decode_and_verify_signed_mutation(
         &signed_bytes,
         &signing_public_key,
     ) else {
-        return Ok(false);
+        return Ok(RelayedSendPreflight::Skip);
     };
-    Ok(verified.auth_generation() == auth_generation as u64
-        && matches!(
+    if verified.auth_generation() != auth_generation as u64
+        || !matches!(
             verified.projection(),
             crate::chat_protocol::transcript::VerifiedMutationProjection::ApplicationSend(_)
-        ))
+        )
+    {
+        return Ok(RelayedSendPreflight::Skip);
+    }
+    Ok(if kind == "channel" {
+        RelayedSendPreflight::ChannelAuthorize
+    } else {
+        RelayedSendPreflight::GroupPrefetch
+    })
 }
 
 #[allow(clippy::result_large_err)]
@@ -2748,7 +3035,7 @@ async fn sequence_relayed_group_application_send(
         )
     })?;
     for attempt in 0..2 {
-        let should_prefetch = should_prefetch_relayed_group_application_send(
+        let preflight = preflight_relayed_group_application_send(
             &state.pool,
             caller_ds,
             conversation_id,
@@ -2760,7 +3047,21 @@ async fn sequence_relayed_group_application_send(
         )
         .await?;
 
-        let traffic_prefetch = if should_prefetch {
+        let channel_stale_allow = if matches!(preflight, RelayedSendPreflight::ChannelAuthorize) {
+            authorize_relayed_channel_mutation(
+                state,
+                crate::chat_protocol::error::ChatEndpoint::SendMessage,
+                conversation_id,
+                actor_did,
+                actor_device_id,
+                req.delegation_token.clone(),
+            )
+            .await?
+        } else {
+            false
+        };
+
+        let traffic_prefetch = if matches!(preflight, RelayedSendPreflight::GroupPrefetch) {
             crate::chat_protocol::repository::relationship::prefetch_conversation_traffic_projection(
                 &state.pool,
                 conversation_id,
@@ -2814,7 +3115,7 @@ async fn sequence_relayed_group_application_send(
         let is_remote: bool = head_row.try_get("is_remote").unwrap_or(true);
         let lifecycle: String = head_row.try_get("lifecycle").unwrap_or_default();
         let kind: String = head_row.try_get("kind").unwrap_or_default();
-        if is_remote || lifecycle != "active" || kind != "group" {
+        if is_remote || lifecycle != "active" || !matches!(kind.as_str(), "group" | "channel") {
             return Err(s2s_err(
                 StatusCode::UNAUTHORIZED,
                 "NotAuthorized",
@@ -3005,6 +3306,7 @@ async fn sequence_relayed_group_application_send(
                         entry,
                         coordinates: None,
                         welcomes: None,
+                        workspace_host_stale_allow: None,
                     });
                 };
                 let resp_val: Value = serde_json::from_slice(&outcome_bytes).map_err(|e| {
@@ -3035,6 +3337,7 @@ async fn sequence_relayed_group_application_send(
                     entry: replay_entry,
                     coordinates: None,
                     welcomes: None,
+                    workspace_host_stale_allow: None,
                 });
             }
         }
@@ -3138,29 +3441,32 @@ async fn sequence_relayed_group_application_send(
         // The traffic relationship check a local send runs, for the actor this
         // verified signature and home binding admitted, under this transaction's
         // head and device locks; nothing is written before it passes.
-        use crate::chat_protocol::repository::message_delivery::{
-            require_relayed_traffic_policy, MessageDeliveryError,
-        };
-        match require_relayed_traffic_policy(
-            &mut tx,
-            conversation_id,
-            caller_ds,
-            &verified,
-            message_id,
-            entry_id,
-            &signed_bytes,
-            trusted_now,
-            relationship_authority.as_ref(),
-            traffic_prefetch,
-        )
-        .await
-        {
-            Ok(()) => {}
-            Err(MessageDeliveryError::StaleRelationshipProjection) if attempt == 0 => {
-                let _ = tx.rollback().await;
-                continue;
+        // Channels (§6.1) skip pairwise traffic relationship checks.
+        if kind != "channel" {
+            use crate::chat_protocol::repository::message_delivery::{
+                require_relayed_traffic_policy, MessageDeliveryError,
+            };
+            match require_relayed_traffic_policy(
+                &mut tx,
+                conversation_id,
+                caller_ds,
+                &verified,
+                message_id,
+                entry_id,
+                &signed_bytes,
+                trusted_now,
+                relationship_authority.as_ref(),
+                traffic_prefetch,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(MessageDeliveryError::StaleRelationshipProjection) if attempt == 0 => {
+                    let _ = tx.rollback().await;
+                    continue;
+                }
+                Err(error) => return Err(relayed_traffic_failure(error)),
             }
-            Err(error) => return Err(relayed_traffic_failure(error)),
         }
 
         let archive = crate::chat_protocol::transcript::verify_application_archive_attestation(
@@ -3352,7 +3658,7 @@ async fn sequence_relayed_group_application_send(
         let _ = crate::chat_protocol::repository::message_event::append_message_available_event(
             &mut tx,
             conversation_id,
-            0,
+            head_generation,
             seq,
             trusted_now,
         )
@@ -3392,6 +3698,7 @@ async fn sequence_relayed_group_application_send(
             entry: entry_json,
             coordinates: None,
             welcomes: None,
+            workspace_host_stale_allow: channel_stale_allow.then_some(true),
         });
     }
     Err(s2s_err(
@@ -3622,7 +3929,7 @@ async fn handle_deliver_group_entry(
     let route: Result<(bool, bool), sqlx::Error> = sqlx::query_as(
         "SELECT EXISTS(SELECT 1 FROM chat.conversations WHERE conversation_id = $1), \
                 EXISTS(SELECT 1 FROM chat.conversations \
-                        WHERE conversation_id = $1 AND kind = 'group' AND is_remote \
+                        WHERE conversation_id = $1 AND kind IN ('group', 'channel') AND is_remote \
                           AND sequencer_ds = $2)",
     )
     .bind(req.conversation_id)
@@ -3670,6 +3977,9 @@ async fn handle_deliver_group_entry(
         Err(response) => return response,
     };
 
+    let is_channel_broadcast = req.channel_broadcast == Some(true);
+    let is_application_entry = entry_type == Some("blue.catbird.chat.defs#applicationEntry")
+        || body_type == Some("blue.catbird.chat.defs#applicationSendBody");
     let persist = async {
         let mut tx = state.pool.begin().await?;
         // Close and invite approval use the same ordering fence before they
@@ -3683,45 +3993,60 @@ async fn handle_deliver_group_entry(
         // grants and Welcome markers below reference local device rows (their
         // foreign keys take `FOR KEY SHARE`), so take those locks first, in
         // canonical order, or a reader holding one deadlocks on this head.
-        let (dids, devices): (Vec<String>, Vec<Uuid>) = req
-            .recipient_devices
-            .iter()
-            .cloned()
-            .chain(evidence.iter().flat_map(|e| e.welcome_devices()))
-            .unzip();
-        sqlx::query(
-            "SELECT 1 FROM chat.devices d \
-               JOIN unnest($1::text[], $2::uuid[]) AS r(user_did, device_id) \
-                 USING (user_did, device_id) \
-              ORDER BY convert_to(d.user_did, 'UTF8'), uuid_send(d.device_id) \
-                FOR KEY SHARE OF d",
-        )
-        .bind(&dids)
-        .bind(&devices)
-        .fetch_all(&mut *tx)
-        .await?;
-        let routed: Option<i32> = sqlx::query_scalar(
-            "SELECT 1 FROM chat.conversations \
-              WHERE conversation_id = $1 AND kind = 'group' AND is_remote AND sequencer_ds = $2 \
+        // For `channel_broadcast`, skip per-recipient device locking (zero
+        // per-recipient grants are written); only lock Welcome marker targets.
+        let (dids, devices): (Vec<String>, Vec<Uuid>) = if is_channel_broadcast {
+            evidence
+                .iter()
+                .flat_map(|e| e.welcome_devices())
+                .unzip()
+        } else {
+            req.recipient_devices
+                .iter()
+                .cloned()
+                .chain(evidence.iter().flat_map(|e| e.welcome_devices()))
+                .unzip()
+        };
+        if !dids.is_empty() {
+            sqlx::query(
+                "SELECT 1 FROM chat.devices d \
+                   JOIN unnest($1::text[], $2::uuid[]) AS r(user_did, device_id) \
+                     USING (user_did, device_id) \
+                  ORDER BY convert_to(d.user_did, 'UTF8'), uuid_send(d.device_id) \
+                    FOR KEY SHARE OF d",
+            )
+            .bind(&dids)
+            .bind(&devices)
+            .fetch_all(&mut *tx)
+            .await?;
+        }
+        let routed_kind: Option<String> = sqlx::query_scalar(
+            "SELECT kind FROM chat.conversations \
+              WHERE conversation_id = $1 AND kind IN ('group', 'channel') AND is_remote AND sequencer_ds = $2 \
               FOR UPDATE",
         )
         .bind(req.conversation_id)
         .bind(&sequencer_ds)
         .fetch_optional(&mut *tx)
         .await?;
-        if routed.is_none() {
+        let Some(routed_kind) = routed_kind else {
             return Err(sqlx::Error::Protocol("remote group authority changed".into()));
-        }
-        use crate::chat_protocol::repository::delivery::{
-            insert_transport_entry, TransportEntryInsert,
         };
-        let inserted = match insert_transport_entry(
+        let effective_channel_broadcast = is_channel_broadcast && routed_kind == "channel";
+        use crate::chat_protocol::repository::delivery::{
+            append_channel_message_available_event, append_event, enqueue_outbox,
+            insert_channel_event, insert_transport_entry_with_broadcast, EventKind, NewEvent,
+            OutboxWorkKind, TransportEntryInsert,
+        };
+        let now = crate::sim_hooks::current_utc();
+        let inserted = match insert_transport_entry_with_broadcast(
             &mut tx,
             req.conversation_id,
             seq,
             entry_id,
             &entry_bytes,
-            crate::sim_hooks::current_utc(),
+            now,
+            effective_channel_broadcast,
         )
         .await?
         {
@@ -3737,38 +4062,100 @@ async fn handle_deliver_group_entry(
                 req.conversation_id,
                 &sequencer_ds,
                 evidence,
-                crate::sim_hooks::current_utc(),
+                now,
             )
             .await?;
         }
         if inserted {
-            // The sequencer's frozen audience, limited to active local devices
-            // of members this home knows: a clean-graph leaf or a pending or
-            // active index member. A removed account is granted nothing.
-            let (dids, devices): (Vec<_>, Vec<_>) =
-                req.recipient_devices.iter().cloned().unzip();
-            sqlx::query(
-                "INSERT INTO chat.group_transport_entry_recipients (conversation_id, seq, user_did, device_id) \
-                 SELECT DISTINCT $1, $2, d.user_did, d.device_id \
-                   FROM unnest($3::text[], $4::uuid[]) AS r(user_did, device_id) \
-                   JOIN chat.devices d USING (user_did, device_id) \
-                  WHERE d.status = 'active' AND d.revoked_at IS NULL \
-                    AND (EXISTS(SELECT 1 FROM chat.member_devices m \
-                              WHERE m.conversation_id = $1 AND m.user_did = d.user_did \
-                                AND m.device_id = d.device_id) \
-                         OR EXISTS(SELECT 1 FROM chat.remote_group_memberships rm \
-                              WHERE rm.conversation_id = $1 AND rm.user_did = d.user_did \
-                                AND rm.status IN ('pending', 'active'))) \
-                    AND NOT EXISTS(SELECT 1 FROM chat.remote_group_memberships rm \
-                         WHERE rm.conversation_id = $1 AND rm.user_did = d.user_did \
-                           AND rm.status = 'removed')",
-            )
-            .bind(req.conversation_id)
-            .bind(seq)
-            .bind(&dids)
-            .bind(&devices)
-            .execute(&mut *tx)
-            .await?;
+            if effective_channel_broadcast {
+                // D1 channel broadcast: zero `group_transport_entry_recipients`
+                // and zero `event_recipients`; append 1 `chat.channel_events` row.
+                if is_application_entry {
+                    append_channel_message_available_event(
+                        &mut tx,
+                        req.conversation_id,
+                        req.generation,
+                        seq as u64,
+                        now,
+                    )
+                    .await
+                    .map_err(|err| sqlx::Error::Protocol(format!("{err:?}")))?;
+                } else {
+                    let protocol_instance_id: Uuid = sqlx::query_scalar(
+                        "SELECT protocol_instance_id FROM chat.protocol_instances WHERE singleton FOR SHARE",
+                    )
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    let payload_bytes = format!(
+                        r#"{{"$type":"blue.catbird.chat.defs#conversationChangedEvent","conversationId":"{}"}}"#,
+                        req.conversation_id.hyphenated()
+                    )
+                    .into_bytes();
+                    crate::chat_protocol::repository::delivery::acquire_channel_event_order_lock(
+                        &mut tx,
+                    )
+                    .await?;
+                    let event_position = append_event(
+                        &mut tx,
+                        &NewEvent {
+                            event_id: Uuid::new_v4(),
+                            event_kind: EventKind::ConversationChanged,
+                            payload_bytes,
+                            created_at: now,
+                            protocol_instance_id,
+                        },
+                    )
+                    .await
+                    .map_err(|err| sqlx::Error::Protocol(format!("{err:?}")))?;
+                    insert_channel_event(
+                        &mut tx,
+                        req.conversation_id,
+                        event_position,
+                        req.generation,
+                        Some(seq),
+                        now,
+                    )
+                    .await
+                    .map_err(|err| sqlx::Error::Protocol(format!("{err:?}")))?;
+                    enqueue_outbox(
+                        &mut tx,
+                        Uuid::new_v4(),
+                        event_position,
+                        OutboxWorkKind::Stream,
+                        now,
+                    )
+                    .await
+                    .map_err(|err| sqlx::Error::Protocol(format!("{err:?}")))?;
+                }
+            } else {
+                // The sequencer's frozen audience, limited to active local devices
+                // of members this home knows: a clean-graph leaf or a pending or
+                // active index member. A removed account is granted nothing.
+                let (dids, devices): (Vec<_>, Vec<_>) =
+                    req.recipient_devices.iter().cloned().unzip();
+                sqlx::query(
+                    "INSERT INTO chat.group_transport_entry_recipients (conversation_id, seq, user_did, device_id) \
+                     SELECT DISTINCT $1, $2, d.user_did, d.device_id \
+                       FROM unnest($3::text[], $4::uuid[]) AS r(user_did, device_id) \
+                       JOIN chat.devices d USING (user_did, device_id) \
+                      WHERE d.status = 'active' AND d.revoked_at IS NULL \
+                        AND (EXISTS(SELECT 1 FROM chat.member_devices m \
+                                  WHERE m.conversation_id = $1 AND m.user_did = d.user_did \
+                                    AND m.device_id = d.device_id) \
+                             OR EXISTS(SELECT 1 FROM chat.remote_group_memberships rm \
+                                  WHERE rm.conversation_id = $1 AND rm.user_did = d.user_did \
+                                    AND rm.status IN ('pending', 'active'))) \
+                        AND NOT EXISTS(SELECT 1 FROM chat.remote_group_memberships rm \
+                             WHERE rm.conversation_id = $1 AND rm.user_did = d.user_did \
+                               AND rm.status = 'removed')",
+                )
+                .bind(req.conversation_id)
+                .bind(seq)
+                .bind(&dids)
+                .bind(&devices)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
         if body_type == Some("blue.catbird.chat.defs#leafRecoveryFulfillmentBody") {
             if let Some(request_id) = req
@@ -3784,6 +4171,27 @@ async fn handle_deliver_group_entry(
                 .bind(request_id)
                 .execute(&mut *tx)
                 .await?;
+            }
+        } else if body_type == Some("blue.catbird.chat.defs#batchMembershipFulfillmentBody") {
+            if let Some(ids) = req
+                .entry
+                .pointer("/signedRequest/body/manifest/recoveryRequestIds")
+                .and_then(Value::as_array)
+            {
+                let request_ids: Vec<Uuid> = ids
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(|value| Uuid::parse_str(value).ok())
+                    .collect();
+                if !request_ids.is_empty() {
+                    sqlx::query(
+                        "DELETE FROM chat.remote_lifecycle_recovery_bindings \
+                         WHERE recovery_request_id = ANY($1::uuid[])",
+                    )
+                    .bind(&request_ids)
+                    .execute(&mut *tx)
+                    .await?;
+                }
             }
         }
         tx.commit().await
@@ -3832,15 +4240,89 @@ async fn handle_deliver_group_entry(
                     .and_then(Value::as_str)
             })
             .flatten();
-        let wake_recipients: Vec<(String, Uuid)> = if let Some(redeemer) = redeemer_did {
-            req.recipient_devices
-                .iter()
-                .filter(|(did, _)| did != redeemer)
-                .cloned()
-                .collect()
-        } else {
-            req.recipient_devices.clone()
-        };
+        let sender_did = req
+            .entry
+            .pointer("/signedRequest/body/actorDid")
+            .or_else(|| req.entry.get("actorDid"))
+            .or_else(|| req.entry.get("senderDid"))
+            .and_then(Value::as_str);
+        let sender_device_id = req
+            .entry
+            .pointer("/signedRequest/body/actorDeviceId")
+            .or_else(|| req.entry.get("actorDeviceId"))
+            .or_else(|| req.entry.get("senderDeviceId"))
+            .and_then(Value::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok());
+        let (wake_recipients, effective_ct): (Vec<(String, Uuid)>, Option<Vec<u8>>) =
+            if is_channel_broadcast {
+                let default_level = crate::push_gateway::client::default_channel_push_level(
+                    req.channel_member_count.unwrap_or(0),
+                )
+                .as_str();
+                let local_channel_targets: Vec<(String, Uuid)> = sqlx::query_as(
+                    "SELECT DISTINCT d.user_did, d.device_id \
+                       FROM chat.devices d \
+                       JOIN chat.push_gateway_bindings b \
+                         ON b.user_did = d.user_did AND b.device_id = d.device_id \
+                       LEFT JOIN chat.channel_push_subscriptions sub \
+                         ON sub.user_did = d.user_did \
+                        AND sub.device_id = d.device_id \
+                        AND sub.conversation_id = $1 \
+                      WHERE d.status = 'active' AND d.revoked_at IS NULL \
+                        AND COALESCE(sub.level, $2) = 'all' \
+                        AND (EXISTS(SELECT 1 FROM chat.application_intervals ai \
+                                     WHERE ai.conversation_id = $1 AND ai.generation = $3 \
+                                       AND ai.recipient_did = d.user_did \
+                                       AND ai.recipient_device_id = d.device_id \
+                                       AND ai.start_seq <= $4 \
+                                       AND (ai.terminal_seq IS NULL OR $4 <= ai.terminal_seq)) \
+                             OR EXISTS(SELECT 1 FROM chat.remote_group_memberships rm \
+                                        WHERE rm.conversation_id = $1 \
+                                          AND rm.user_did = d.user_did \
+                                          AND rm.status = 'active')) \
+                        AND NOT EXISTS(SELECT 1 FROM chat.remote_group_memberships rm \
+                                        WHERE rm.conversation_id = $1 \
+                                          AND rm.user_did = d.user_did \
+                                          AND rm.status = 'removed') \
+                        AND NOT ($5::text IS NOT NULL AND $6::uuid IS NOT NULL \
+                                 AND d.user_did = $5 AND d.device_id = $6) \
+                      ORDER BY 1, 2",
+                )
+                .bind(req.conversation_id)
+                .bind(default_level)
+                .bind(req.generation)
+                .bind(seq)
+                .bind(sender_did)
+                .bind(sender_device_id)
+                .fetch_all(&state.pool)
+                .await
+                .unwrap_or_default();
+                let filtered = if let Some(redeemer) = redeemer_did {
+                    local_channel_targets
+                        .into_iter()
+                        .filter(|(did, _)| did != redeemer)
+                        .collect()
+                } else {
+                    local_channel_targets
+                };
+                let stripped_ct = crate::push_gateway::client::channel_wake_ciphertext(
+                    "channel",
+                    req.channel_leaf_count.unwrap_or(0),
+                    ct,
+                );
+                (filtered, stripped_ct)
+            } else {
+                let recipients = if let Some(redeemer) = redeemer_did {
+                    req.recipient_devices
+                        .iter()
+                        .filter(|(did, _)| did != redeemer)
+                        .cloned()
+                        .collect()
+                } else {
+                    req.recipient_devices.clone()
+                };
+                (recipients, ct)
+            };
         let _ = push_client
             .dispatch_for_local_recipients(
                 &state.pool,
@@ -3857,7 +4339,7 @@ async fn handle_deliver_group_entry(
                     generation: req.generation,
                     seq,
                     epoch,
-                    ciphertext: ct,
+                    ciphertext: effective_ct,
                 },
             )
             .await;
@@ -4186,7 +4668,8 @@ async fn verify_and_apply_remote_sequencer_migration(
     };
     match participant {
         Some((status, role))
-            if status == "active" && (local_kind != "group" || role == "admin") => {}
+            if status == "active"
+                && (!matches!(local_kind.as_str(), "group" | "channel") || role == "admin") => {}
         _ => {
             return s2s_err(
                 StatusCode::FORBIDDEN,
@@ -4767,7 +5250,7 @@ async fn verify_and_wipe_remote_closed_conversation(
         300,
     );
     let proof_check: Result<(), Response> = async {
-        if conversation_kind != "group" {
+        if !matches!(conversation_kind, "group" | "channel") {
             return Ok(());
         }
         let proof = req.close_authority.as_ref().ok_or_else(|| {
@@ -5117,6 +5600,41 @@ async fn verify_and_wipe_remote_closed_conversation(
         .await
         .map_err(storage)?
     };
+    let audience: Vec<(String, Uuid)> = if conversation_kind == "channel"
+        && req.channel_broadcast == Some(true)
+        && audience.is_empty()
+    {
+        let default_level = crate::push_gateway::client::default_channel_push_level(
+            req.channel_member_count.unwrap_or(0),
+        )
+        .as_str();
+        sqlx::query_as(
+            "SELECT DISTINCT d.user_did, d.device_id \
+                   FROM chat.devices d \
+                   LEFT JOIN chat.channel_push_subscriptions sub \
+                     ON sub.user_did = d.user_did \
+                    AND sub.device_id = d.device_id \
+                    AND sub.conversation_id = $1 \
+                  WHERE d.status = 'active' AND d.revoked_at IS NULL \
+                    AND COALESCE(sub.level, $2) = 'all' \
+                    AND (EXISTS(SELECT 1 FROM chat.application_intervals ai \
+                                 WHERE ai.conversation_id = $1 \
+                                   AND ai.recipient_did = d.user_did \
+                                   AND ai.recipient_device_id = d.device_id) \
+                         OR EXISTS(SELECT 1 FROM chat.remote_group_memberships rm \
+                                    WHERE rm.conversation_id = $1 \
+                                      AND rm.user_did = d.user_did \
+                                      AND rm.status IN ('pending', 'active'))) \
+                  ORDER BY 1, 2",
+        )
+        .bind(req.conversation_id)
+        .bind(default_level)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(storage)?
+    } else {
+        audience
+    };
     let proof_bytes = req
         .close_authority
         .as_ref()
@@ -5282,6 +5800,7 @@ mod tests {
             actor_device_id: Uuid::new_v4(),
             signed_request: json!({}),
             signed_request_bytes: None,
+            delegation_token: None,
         };
         let relay = |path: &str| {
             let destination = ValidatedRemoteDestination {

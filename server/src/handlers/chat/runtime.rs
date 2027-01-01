@@ -10,6 +10,9 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::chat_protocol::channel_auth::{
+    od1c::Od1cDelegationAuthorizer, ChannelMembershipAuthorizer, ServerBlindAuthorizer,
+};
 use crate::chat_protocol::repository::relationship::load_fixed_relationship_authority_startup_guard;
 use crate::chat_protocol::{relationship_policy::ProductionRelationshipAuthority, CursorSealer};
 #[cfg(feature = "compat-servers")]
@@ -49,6 +52,17 @@ struct PreviewRateLimiterState {
 const DEFAULT_PREVIEW_RATE_LIMIT_PER_MIN: u32 = 30;
 const PREVIEW_RATE_WINDOW_SECS: i64 = 60;
 const PREVIEW_RATE_MAX_TRACKED_IPS: usize = 16_384;
+/// Default bounded concurrency for large-channel (>100 leaf) MLS commit
+/// verification, keeping peak heap bounded (~120-200 MiB under 4 concurrent
+/// 1,000-leaf commits per `2026-12-28-phase2-server-cost-measurements.md`).
+pub const DEFAULT_MAX_CONCURRENT_LARGE_COMMITS: usize = 4;
+/// Leaf-count threshold above which channel commit verification acquires a
+/// permit from `ChatRuntime::large_commit_semaphore`.
+pub const LARGE_COMMIT_LEAF_THRESHOLD: usize = 100;
+
+/// Default Archive Indexer DID placed into `aud` of channel archive tokens
+/// when `archiveIndexerDid` is omitted (`blue.catbird.chat.getChannelArchiveToken`).
+pub const DEFAULT_ARCHIVE_INDEXER_DID: &str = "did:web:archive.catbird.blue";
 
 /// Shared, immutable clean-chat runtime, stored in `AppState` and extracted by
 /// every chat handler as `State<Arc<ChatRuntime>>`.
@@ -60,12 +74,15 @@ pub struct ChatRuntime {
     >,
     i13_receipt_signer: Option<Arc<crate::federation::receipt::I13ReceiptSigner>>,
     device_dispatch: Arc<DeviceDispatchHub>,
+    archive_indexer_did: String,
     preview_rate_limiter: Arc<std::sync::Mutex<PreviewRateLimiterState>>,
     preview_rate_limit_per_min: u32,
+    large_commit_semaphore: Arc<tokio::sync::Semaphore>,
     activate_reset_rate_limit: crate::chat_protocol::repository::reset::ActivateResetRateLimit,
     request_push_enabled: bool,
     requests_ready: std::sync::atomic::AtomicBool,
     relationship_authority: Arc<ProductionRelationshipAuthority>,
+    channel_authorizer: Arc<dyn ChannelMembershipAuthorizer>,
     sse_state: Arc<SseState>,
     cursor_sealer: Option<CursorSealer>,
     #[cfg(feature = "compat-servers")]
@@ -92,6 +109,7 @@ impl fmt::Debug for ChatRuntime {
         debug
             .field("cutover_enabled", &self.cutover_enabled)
             .field("relationship_authority", &"fixed-production-authority")
+            .field("channel_authorizer", &self.channel_authorizer.mode_name())
             .field("request_push_enabled", &self.request_push_enabled)
             .field(
                 "i13_receipt_signer_configured",
@@ -227,8 +245,18 @@ impl ChatRuntime {
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_PREVIEW_RATE_LIMIT_PER_MIN);
+        let max_concurrent_large_commits = std::env::var("CHAT_MAX_CONCURRENT_LARGE_COMMITS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_LARGE_COMMITS);
         let activate_reset_rate_limit =
             crate::chat_protocol::repository::reset::ActivateResetRateLimit::from_env();
+        let archive_indexer_did = std::env::var("CHAT_ARCHIVE_INDEXER_DID")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_ARCHIVE_INDEXER_DID.to_owned());
         Ok(Self {
             cutover_enabled,
             request_producers_enabled,
@@ -236,14 +264,19 @@ impl ChatRuntime {
             // Only startup's validated signer issues receipts (`from_env_with_federation`).
             i13_receipt_signer: None,
             device_dispatch: Arc::new(DeviceDispatchHub::new()),
+            archive_indexer_did,
             preview_rate_limiter: Arc::new(std::sync::Mutex::new(
                 PreviewRateLimiterState::default(),
             )),
             preview_rate_limit_per_min,
+            large_commit_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                max_concurrent_large_commits,
+            )),
             activate_reset_rate_limit,
             request_push_enabled,
             requests_ready: std::sync::atomic::AtomicBool::new(false),
             relationship_authority,
+            channel_authorizer: build_channel_authorizer_from_env()?,
             sse_state,
             cursor_sealer,
             #[cfg(feature = "compat-servers")]
@@ -270,6 +303,18 @@ impl ChatRuntime {
         self
     }
 
+    pub fn with_channel_authorizer(
+        mut self,
+        authorizer: Arc<dyn ChannelMembershipAuthorizer>,
+    ) -> Self {
+        self.channel_authorizer = authorizer;
+        self
+    }
+
+    pub fn channel_authorizer(&self) -> &Arc<dyn ChannelMembershipAuthorizer> {
+        &self.channel_authorizer
+    }
+
     pub fn with_activate_reset_rate_limit(
         mut self,
         policy: crate::chat_protocol::repository::reset::ActivateResetRateLimit,
@@ -282,6 +327,23 @@ impl ChatRuntime {
         &self,
     ) -> crate::chat_protocol::repository::reset::ActivateResetRateLimit {
         self.activate_reset_rate_limit
+    }
+
+    pub fn with_max_concurrent_large_commits(mut self, permits: usize) -> Self {
+        let permits = permits.max(1);
+        self.large_commit_semaphore = Arc::new(tokio::sync::Semaphore::new(permits));
+        self
+    }
+
+    pub fn large_commit_semaphore(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.large_commit_semaphore
+    }
+
+    pub async fn acquire_large_commit_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.large_commit_semaphore)
+            .acquire_owned()
+            .await
+            .ok()
     }
 
     pub fn clock(&self) -> &Arc<dyn crate::sim_hooks::DsClock> {
@@ -399,6 +461,20 @@ impl ChatRuntime {
         self.relationship_authority = Arc::new(
             ProductionRelationshipAuthority::sim_fault(fault)
                 .map_err(|e| format!("sim relationship authority rejected: {e:?}"))?,
+        );
+        Ok(self)
+    }
+
+    /// Deterministic offline relationship authority backed by explicit test
+    /// block/declaration rules and call counters. Absent from production builds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_sim_relationship_rules(
+        mut self,
+        rules: Arc<crate::chat_protocol::relationship_policy::SimRelationshipRules>,
+    ) -> Result<Self, String> {
+        self.relationship_authority = Arc::new(
+            ProductionRelationshipAuthority::sim_rules(rules)
+                .map_err(|e| format!("sim relationship rules rejected: {e:?}"))?,
         );
         Ok(self)
     }
@@ -684,6 +760,15 @@ impl ChatRuntime {
 
     pub fn i13_receipt_signer(&self) -> Option<&crate::federation::receipt::I13ReceiptSigner> {
         self.i13_receipt_signer.as_deref()
+    }
+
+    pub fn with_archive_indexer_did(mut self, archive_indexer_did: String) -> Self {
+        self.archive_indexer_did = archive_indexer_did;
+        self
+    }
+
+    pub fn archive_indexer_did(&self) -> &str {
+        &self.archive_indexer_did
     }
 
     /// Canonical bare DID of this delivery service (`resolver.self_did()` →
@@ -1292,6 +1377,19 @@ mod tests {
         }
     }
 }
+
+fn build_channel_authorizer_from_env() -> Result<Arc<dyn ChannelMembershipAuthorizer>, String> {
+    let raw = std::env::var("CHAT_CHANNEL_AUTH_MODE").unwrap_or_default();
+    let mode = raw.trim().to_ascii_lowercase();
+    match mode.as_str() {
+        "" | "od1a" | "1a" | "server-blind" => Ok(Arc::new(ServerBlindAuthorizer)),
+        "od1c" | "1c" | "delegation" => Ok(Arc::new(Od1cDelegationAuthorizer::from_env()?)),
+        other => Err(format!(
+            "unknown CHAT_CHANNEL_AUTH_MODE '{other}' (expected 'od1a' or 'od1c')"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod ws_lifecycle_tests {
     use super::*;

@@ -69,6 +69,9 @@ pub mod invite_link;
 #[path = "../../../server/src/chat_protocol/request_push.rs"]
 pub mod request_push;
 #[allow(unused_imports)]
+pub mod channel_auth {
+    pub use catbird_server::chat_protocol::channel_auth::*;
+}
 pub mod error {
     pub use catbird_server::chat_protocol::error::*;
 }
@@ -76,6 +79,18 @@ pub mod error {
 #[allow(dead_code)]
 pub fn is_bare_did(value: &str) -> bool {
     catbird_server::chat_protocol::is_bare_did(value)
+}
+
+#[allow(dead_code)]
+#[inline(never)]
+pub(crate) fn box_fut<'a, O, F, Fut>(
+    make: F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = O> + Send + 'a>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = O> + Send + 'a,
+{
+    Box::pin(make())
 }
 pub mod snapshot {
     pub use catbird_server::chat_protocol::snapshot::*;
@@ -97,6 +112,8 @@ pub mod repository {
     pub mod acceptance;
     #[path = "../../../server/src/chat_protocol/repository/auth.rs"]
     pub mod auth;
+    #[path = "../../../server/src/chat_protocol/repository/batch_fulfillment.rs"]
+    pub mod batch_fulfillment;
     #[path = "../../../server/src/chat_protocol/repository/close_terminal.rs"]
     pub mod close_terminal;
     #[path = "../../../server/src/chat_protocol/repository/conversation.rs"]
@@ -146,10 +163,14 @@ pub mod repository {
     pub mod message_event;
     #[path = "../../../server/src/chat_protocol/repository/prelude.rs"]
     pub mod prelude;
+    #[path = "../../../server/src/chat_protocol/repository/ratchet_tree.rs"]
+    pub mod ratchet_tree;
     #[path = "../../../server/src/chat_protocol/repository/recovery.rs"]
     pub mod recovery;
     #[path = "../../../server/src/chat_protocol/repository/relationship.rs"]
     pub mod relationship;
+    #[path = "../../../server/src/chat_protocol/repository/roster.rs"]
+    pub mod roster;
     pub mod remote_prefix {
         use sha2::{Digest, Sha256};
         use uuid::Uuid;
@@ -215,6 +236,8 @@ pub mod repository {
     pub mod welcome;
     #[path = "../../../server/src/chat_protocol/repository/welcome_terminal.rs"]
     pub mod welcome_terminal;
+    #[path = "../../../server/src/chat_protocol/repository/workspace_binding.rs"]
+    pub mod workspace_binding;
     pub mod federation {
         use catbird_server::blue_catbird::chat::ConversationCoordinates;
         use catbird_server::blue_catbird::mls_ds::submit_commit::Input as SubmitCommit;

@@ -1119,7 +1119,9 @@ const LIFECYCLE_ACTIVE: &str = "active";
 const LIFECYCLE_SUPERSEDED: &str = "superseded";
 const CONVERSATION_KIND_DIRECT: &str = "direct";
 const CONVERSATION_KIND_GROUP: &str = "group";
+const CONVERSATION_KIND_CHANNEL: &str = "channel";
 const MEMBER_ROLE_ADMIN: &str = "admin";
+const MEMBER_ROLE_MODERATOR: &str = "moderator";
 const MEMBER_ROLE_MEMBER: &str = "member";
 const PARTICIPANT_STATUS_PENDING: &str = "pending";
 const PARTICIPANT_STATUS_ACTIVE: &str = "active";
@@ -1438,7 +1440,7 @@ impl CheckedParticipantView {
     ) -> Result<Self, ProjectionError> {
         let checked_role = checked_enum(
             role,
-            &[MEMBER_ROLE_ADMIN, MEMBER_ROLE_MEMBER],
+            &[MEMBER_ROLE_ADMIN, MEMBER_ROLE_MODERATOR, MEMBER_ROLE_MEMBER],
             "participant.role",
         )?;
         let checked_status = checked_enum(
@@ -1814,6 +1816,11 @@ pub(crate) struct CheckedConversationState {
     sequencer_did: Did,
     sequencer_term: i64,
     snapshot_seq: i64,
+    member_count: Option<i64>,
+    leaf_count: Option<i64>,
+    roster_version: Option<i64>,
+    roster_truncated: Option<bool>,
+    workspace_binding: Option<chat_dto::WorkspaceBinding>,
 }
 
 pub(crate) struct CheckedConversationRemoval {
@@ -1856,6 +1863,82 @@ impl ConversationProjectionSource {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_roster_metadata(
+        mut self,
+        member_count: i64,
+        leaf_count: i64,
+        roster_version: i64,
+        roster_truncated: bool,
+    ) -> Result<Self, ProjectionError> {
+        let Self::State(state) = &mut self else {
+            return Err(source_inconsistency(
+                "rosterVersion",
+                "roster metadata requires conversation state",
+            ));
+        };
+        checked_sequence(member_count, 0, "memberCount")?;
+        checked_sequence(leaf_count, 0, "leafCount")?;
+        checked_sequence(roster_version, 0, "rosterVersion")?;
+        state.member_count = Some(member_count);
+        state.leaf_count = Some(leaf_count);
+        state.roster_version = Some(roster_version);
+        state.roster_truncated = roster_truncated.then_some(true);
+        Ok(self)
+    }
+
+    pub(crate) fn with_workspace_binding(
+        mut self,
+        binding: &catbird_server::chat_protocol::channel_auth::ChannelWorkspaceBinding,
+    ) -> Result<Self, ProjectionError> {
+        let Self::State(state) = &mut self else {
+            return Err(source_inconsistency(
+                "workspaceBinding",
+                "workspace binding requires conversation state",
+            ));
+        };
+        if state.conversation_kind.as_str() != CONVERSATION_KIND_CHANNEL {
+            return Err(source_inconsistency(
+                "workspaceBinding",
+                "workspace binding requires channel conversation",
+            ));
+        }
+        let mut obj = serde_json::Map::new();
+        obj.insert("groupDid".to_owned(), serde_json::json!(binding.group_did));
+        obj.insert(
+            "channelSpaceUri".to_owned(),
+            serde_json::json!(binding.channel_space_uri),
+        );
+        obj.insert(
+            "channelRkey".to_owned(),
+            serde_json::json!(binding.channel_rkey),
+        );
+        if let Some(ref mode) = binding.channel_mode {
+            obj.insert("channelMode".to_owned(), serde_json::json!(mode));
+        }
+        if let Some(ref hist) = binding.history_policy {
+            obj.insert("historyPolicy".to_owned(), serde_json::json!(hist));
+        }
+        if let Some(ref post) = binding.post_policy {
+            obj.insert("postPolicy".to_owned(), serde_json::json!(post));
+        }
+        if let Some(pred) = binding.predecessor_conversation_id {
+            obj.insert(
+                "predecessorConversationId".to_owned(),
+                serde_json::json!(pred.hyphenated().to_string()),
+            );
+        }
+        let dto: chat_dto::WorkspaceBinding =
+            serde_json::from_value(serde_json::Value::Object(obj)).map_err(|_| {
+                source_inconsistency(
+                    "workspaceBinding",
+                    "workspace binding does not match generated DTO",
+                )
+            })?;
+        state.workspace_binding = Some(dto);
+        Ok(self)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn state(
         cipher_suite: &str,
         conversation_kind: &str,
@@ -1870,7 +1953,11 @@ impl ConversationProjectionSource {
         let checked_cipher_suite = checked_enum(cipher_suite, &[CIPHER_SUITE_V1], "cipherSuite")?;
         let checked_conversation_kind = checked_enum(
             conversation_kind,
-            &[CONVERSATION_KIND_DIRECT, CONVERSATION_KIND_GROUP],
+            &[
+                CONVERSATION_KIND_DIRECT,
+                CONVERSATION_KIND_GROUP,
+                CONVERSATION_KIND_CHANNEL,
+            ],
             "conversationKind",
         )?;
         checked_sequence(sequencer_term, 0, "sequencerTerm")?;
@@ -1907,6 +1994,11 @@ impl ConversationProjectionSource {
             sequencer_did,
             sequencer_term,
             snapshot_seq,
+            member_count: None,
+            leaf_count: None,
+            roster_version: None,
+            roster_truncated: None,
+            workspace_binding: None,
         }))
     }
 
@@ -1947,7 +2039,11 @@ impl ConversationProjectionSource {
         checked_nonempty(conversation_id, "close.conversationId")?;
         let checked_conversation_kind = checked_enum(
             conversation_kind,
-            &[CONVERSATION_KIND_DIRECT, CONVERSATION_KIND_GROUP],
+            &[
+                CONVERSATION_KIND_DIRECT,
+                CONVERSATION_KIND_GROUP,
+                CONVERSATION_KIND_CHANNEL,
+            ],
             "close.conversationKind",
         )?;
         checked_sequence(terminal_seq, 1, "close.terminalSeq")?;
@@ -1987,6 +2083,8 @@ pub(crate) struct RetainedWelcomeProjectionSource {
     recipient_device_id: String,
     provenance: CheckedWelcomeProvenance,
     expires_at: chat_dto::CanonicalDatetime,
+    shared_encrypted_group_info_sha256: Option<Bytes>,
+    encrypted_group_secrets_sha256: Option<Bytes>,
 }
 
 impl RetainedWelcomeProjectionSource {
@@ -2039,7 +2137,30 @@ impl RetainedWelcomeProjectionSource {
             recipient_device_id: String::from(recipient_device_id),
             provenance,
             expires_at,
+            shared_encrypted_group_info_sha256: None,
+            encrypted_group_secrets_sha256: None,
         })
+    }
+
+    pub(crate) fn with_batch_hashes(
+        mut self,
+        shared_encrypted_group_info_sha256: &[u8],
+        encrypted_group_secrets_sha256: &[u8],
+    ) -> Result<Self, ProjectionError> {
+        checked_exact_bytes(
+            shared_encrypted_group_info_sha256,
+            EXACT_SHA256_BYTES,
+            "welcome.sharedEncryptedGroupInfoSha256",
+        )?;
+        checked_exact_bytes(
+            encrypted_group_secrets_sha256,
+            EXACT_SHA256_BYTES,
+            "welcome.encryptedGroupSecretsSha256",
+        )?;
+        self.shared_encrypted_group_info_sha256 =
+            Some(Bytes(shared_encrypted_group_info_sha256.to_vec()));
+        self.encrypted_group_secrets_sha256 = Some(Bytes(encrypted_group_secrets_sha256.to_vec()));
+        Ok(self)
     }
 }
 
@@ -2202,17 +2323,13 @@ impl RetainedLeafRecoveryProjectionSource {
         join_request_id: Option<String>,
     ) -> Result<Self, ProjectionError> {
         if self.recovery_kind.as_str() == LEAF_RECOVERY_KIND_JOIN_ADD {
-            let link_id = invite_link_id.ok_or_else(|| {
-                source_inconsistency(
-                    "leafRecovery.inviteLinkId",
-                    "joinAdd recovery must carry inviteLinkId",
-                )
-            })?;
-            checked_nonempty(&link_id, "leafRecovery.inviteLinkId")?;
+            if let Some(ref link_id) = invite_link_id {
+                checked_nonempty(link_id, "leafRecovery.inviteLinkId")?;
+            }
             if let Some(ref req_id) = join_request_id {
                 checked_nonempty(req_id, "leafRecovery.joinRequestId")?;
             }
-            self.invite_link_id = Some(link_id);
+            self.invite_link_id = invite_link_id;
             self.join_request_id = join_request_id;
         } else if invite_link_id.is_some() || join_request_id.is_some() {
             return Err(source_inconsistency(
@@ -2522,6 +2639,7 @@ pub(crate) fn conversation_state_view(
         cipher_suite: state.cipher_suite.clone(),
         conversation_kind: state.conversation_kind.clone(),
         coordinates: conversation_coordinates_dto(&state.coordinates),
+        leaf_count: state.leaf_count,
         leaves: state
             .leaves
             .iter()
@@ -2535,6 +2653,7 @@ pub(crate) fn conversation_state_view(
                 extra_data: None,
             })
             .collect(),
+        member_count: state.member_count,
         metadata_snapshot: Box::new(chat_dto::MetadataSnapshot {
             coordinate: chat_dto::MetadataCryptoContext {
                 conversation_id: state.metadata_snapshot.coordinate.conversation_id.clone(),
@@ -2623,9 +2742,12 @@ pub(crate) fn conversation_state_view(
                 extra_data: None,
             })
             .collect(),
+        roster_truncated: state.roster_truncated,
+        roster_version: state.roster_version,
         sequencer_did: Some(state.sequencer_did.clone()),
         sequencer_term: Some(state.sequencer_term),
         snapshot_seq: state.snapshot_seq,
+        workspace_binding: state.workspace_binding.clone().map(Box::new),
         extra_data: None,
     })
 }
@@ -2687,6 +2809,7 @@ pub(crate) fn welcome_view(
     Ok(chat_dto::WelcomeView {
         conversation_id: source.conversation_id.clone(),
         coordinates: conversation_coordinates_dto(&source.coordinates),
+        encrypted_group_secrets_sha256: source.encrypted_group_secrets_sha256.clone(),
         expires_at: source.expires_at.clone(),
         opaque_welcome: source.opaque_welcome.clone(),
         provenance: chat_dto::RecoveryWelcomeProvenance {
@@ -2697,6 +2820,7 @@ pub(crate) fn welcome_view(
         recipient_device_id: source.recipient_device_id.clone(),
         recipient_did: source.recipient_did.clone(),
         sha256: source.sha256.clone(),
+        shared_encrypted_group_info_sha256: source.shared_encrypted_group_info_sha256.clone(),
         status: source.status.clone(),
         transition_seq: source.transition_seq,
         welcome_id: source.welcome_id.clone(),

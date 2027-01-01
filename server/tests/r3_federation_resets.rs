@@ -1446,6 +1446,7 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
             actor_device_id: fixture.recipient_device_id,
             signed_request: invalid_signature,
             signed_request_bytes: Some(STANDARD.encode(invalid_bytes)),
+            delegation_token: None,
         },
     )
     .await
@@ -1481,6 +1482,7 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
             actor_device_id: outsider_device,
             signed_request: outsider,
             signed_request_bytes: Some(STANDARD.encode(outsider_bytes)),
+            delegation_token: None,
         },
     )
     .await
@@ -1505,6 +1507,7 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
             actor_device_id: fixture.recipient_device_id,
             signed_request: mismatched_envelope,
             signed_request_bytes: Some(STANDARD.encode(&exact_leave_bytes)),
+            delegation_token: None,
         },
     )
     .await
@@ -1538,6 +1541,7 @@ async fn run_remote_lifecycle_relay_control(operation: RemoteLifecycleControl) {
             actor_device_id: fixture.recipient_device_id,
             signed_request: leave.clone(),
             signed_request_bytes: Some(STANDARD.encode(exact_leave_bytes)),
+            delegation_token: None,
         },
     )
     .await

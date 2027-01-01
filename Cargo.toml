@@ -1,7 +1,9 @@
 [workspace]
 default-members = ["server"]
 members = ["server"]
-exclude = ["e2e-tests", "e2e-birdaemon"]
+# archive-indexer keeps its own lockfile because it builds SQLite. sqlx 0.8.6
+# would hold it to a bundled copy with a known flaw (RUSTSEC-2026-0459).
+exclude = ["archive-indexer", "e2e-tests", "e2e-birdaemon"]
 resolver = "2"
 
 [workspace.package]

@@ -277,29 +277,41 @@ pub(in crate::chat_protocol::state_machine::executor) fn preflight_metadata_tran
         ));
     }
 
-    let expected_entry_devices = hydration
-        .leaves
-        .iter()
-        .map(|leaf| leaf.device.clone())
-        .collect::<BTreeSet<_>>();
-    let entry_devices = ctx
-        .entry_recipients
-        .iter()
-        .map(|(device, entitlement)| {
-            if *entitlement != EntryEntitlementKind::Control {
-                return Err(ExecutorError::InconsistentPlan(
-                    "metadata entry recipient has the wrong entitlement",
-                ));
-            }
-            Ok(device.clone())
-        })
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    if entry_devices != expected_entry_devices || entry_devices.len() != ctx.entry_recipients.len()
-    {
-        return Err(ExecutorError::InconsistentPlan(
-            "metadata entry audience is not complete/bijective",
-        ));
-    }
+    let is_channel = hydration.kind == ConversationKind::Channel;
+    let entry_devices = if is_channel {
+        if !ctx.entry_recipients.is_empty() {
+            return Err(ExecutorError::InconsistentPlan(
+                "channel metadata entry must have empty entry_recipients",
+            ));
+        }
+        BTreeSet::new()
+    } else {
+        let expected_entry_devices = hydration
+            .leaves
+            .iter()
+            .map(|leaf| leaf.device.clone())
+            .collect::<BTreeSet<_>>();
+        let entry_devices = ctx
+            .entry_recipients
+            .iter()
+            .map(|(device, entitlement)| {
+                if *entitlement != EntryEntitlementKind::Control {
+                    return Err(ExecutorError::InconsistentPlan(
+                        "metadata entry recipient has the wrong entitlement",
+                    ));
+                }
+                Ok(device.clone())
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        if entry_devices != expected_entry_devices
+            || entry_devices.len() != ctx.entry_recipients.len()
+        {
+            return Err(ExecutorError::InconsistentPlan(
+                "metadata entry audience is not complete/bijective",
+            ));
+        }
+        entry_devices
+    };
     let mut disposition_devices = BTreeSet::new();
     for input in &ctx.welcome_dispositions {
         let welcome = effects

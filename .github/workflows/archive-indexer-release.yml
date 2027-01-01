@@ -1,0 +1,292 @@
+name: Release archive-indexer
+
+# Builds and tests the standalone Partridge v2 ciphertext-only Channel Archive
+# Indexer sidecar (`archive-indexer`, archive.catbird.blue) Linux x86_64 binary
+# from the sibling commits pinned in `.github/sibling-pins.json`.
+#
+# Pull requests run tests and the release build with read-only permissions.
+# Only pushes to `main` (or manual dispatch on `main`) attach signed build
+# provenance attestations and publish a FROM-scratch carrier image to GHCR for
+# `catbird-deploy archive-indexer <sha>` to extract and verify before install.
+
+on:
+  pull_request:
+    paths:
+      - 'archive-indexer/**'
+      - 'rust-toolchain.toml'
+      - '.github/sibling-pins.json'
+      - '.github/scripts/checkout-siblings.sh'
+      - '.github/workflows/archive-indexer-release.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'archive-indexer/**'
+      - 'rust-toolchain.toml'
+      - '.github/sibling-pins.json'
+      - '.github/scripts/checkout-siblings.sh'
+      - '.github/workflows/archive-indexer-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: archive-indexer-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10"
+  CARGO_INCREMENTAL: "0"
+  IMAGE: ghcr.io/joshlacal/mls-ds/archive-indexer
+
+jobs:
+  test:
+    name: archive-indexer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - name: Checkout mls-ds
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: mls-ds
+          persist-credentials: false
+
+      - name: Check out pinned sibling repositories
+        run: ./mls-ds/.github/scripts/checkout-siblings.sh --all
+
+      - name: Check Rust toolchain parity
+        working-directory: mls-ds
+        run: |
+          set -euo pipefail
+          toolchain=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)
+          test -n "$toolchain"
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt --component clippy
+          rustup default "$toolchain"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: mls-ds/archive-indexer
+          key: archive-indexer-test
+
+      - name: Check formatting
+        working-directory: mls-ds/archive-indexer
+        run: cargo fmt -- --check
+
+      - name: Clippy
+        working-directory: mls-ds/archive-indexer
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run archive-indexer tests
+        working-directory: mls-ds/archive-indexer
+        run: cargo test --locked
+
+  build:
+    name: Build archive-indexer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Debian bookworm (glibc 2.36, OpenSSL 3.0) matches nest's carrier build
+    # environment and runs cleanly on Debian 13 production hosts.
+    container: rust:1.97.1-bookworm
+    # Container jobs default to sh, which has no pipefail.
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends jq python3
+
+      - name: Checkout mls-ds
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: mls-ds
+          persist-credentials: false
+
+      - name: Check out pinned sibling repositories
+        run: ./mls-ds/.github/scripts/checkout-siblings.sh --all
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: mls-ds/archive-indexer
+          key: archive-indexer-release
+
+      - name: Build release binary
+        working-directory: mls-ds/archive-indexer
+        run: cargo build --release --locked --bin archive-indexer
+
+      - name: Write release manifest
+        env:
+          REPOSITORY: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          SERVER_URL: ${{ github.server_url }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp mls-ds/archive-indexer/target/release/archive-indexer out/archive-indexer
+          sha=$(sha256sum out/archive-indexer | cut -d' ' -f1)
+          glibc=$(ldd --version | awk 'NR == 1 {print $NF}')
+          rustc_ver=$(rustc --version)
+          petrel=$(jq -r '.Petrel' mls-ds/.github/sibling-pins.json)
+          overlay=$(jq -r '.PetrelCatbird' mls-ds/.github/sibling-pins.json)
+          labyrinth=$(jq -r '.labyrinth' mls-ds/.github/sibling-pins.json)
+          jq -n \
+            --arg service "archive-indexer" \
+            --arg repository "$REPOSITORY" \
+            --arg commit "$COMMIT_SHA" \
+            --arg binary "archive-indexer" \
+            --arg binary_sha256 "$sha" \
+            --arg petrel_commit "$petrel" \
+            --arg petrel_catbird_commit "$overlay" \
+            --arg labyrinth_commit "$labyrinth" \
+            --arg rustc "$rustc_ver" \
+            --arg built_against_glibc "$glibc" \
+            --arg migrations "SQLite schema initialized automatically under /var/lib/catbird-archive-indexer (no shared Postgres DB)" \
+            --arg run "${SERVER_URL}/${REPOSITORY}/actions/runs/${RUN_ID}" \
+            '{
+              schema: 1,
+              service: $service,
+              repository: $repository,
+              commit: $commit,
+              binary: $binary,
+              binary_sha256: $binary_sha256,
+              petrel_commit: $petrel_commit,
+              petrel_catbird_commit: $petrel_catbird_commit,
+              labyrinth_commit: $labyrinth_commit,
+              rustc: $rustc,
+              built_against_glibc: $built_against_glibc,
+              newest_migration: null,
+              migrations: $migrations,
+              run: $run
+            }' > out/release-manifest.json
+          cat out/release-manifest.json
+          ldd out/archive-indexer
+
+      - name: Upload binary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-archive-indexer
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Attest and publish archive-indexer
+    needs: [test, build]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-archive-indexer
+          path: out
+
+      - name: Check manifest matches binary
+        run: |
+          set -euo pipefail
+          want=$(jq -r .binary_sha256 out/release-manifest.json)
+          got=$(sha256sum out/archive-indexer | cut -d' ' -f1)
+          test "$want" = "$got"
+          chmod 0755 out/archive-indexer
+
+      - name: Attest binary provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/archive-indexer
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # A FROM-scratch image is only a carrier: the host extracts the binary
+      # with `docker create` + `docker cp` and runs it natively under systemd.
+      - name: Write carrier Dockerfile
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          printf 'FROM scratch\nCOPY archive-indexer /archive-indexer\nCOPY release-manifest.json /release-manifest.json\n' > out/Dockerfile
+          short=$(printf '%s' "$COMMIT_SHA" | cut -c1-8)
+          echo "TAGS=${IMAGE}:main-${short},${IMAGE}:sha-${COMMIT_SHA}" >> "$GITHUB_ENV"
+
+      - name: Push carrier image
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: out
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ env.TAGS }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Attest image provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Summary
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### ${IMAGE}"
+            echo
+            echo "\`${IMAGE}@${DIGEST}\`"
+            echo
+            echo "binary sha256 \`$(jq -r .binary_sha256 out/release-manifest.json)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release-gate:
+    name: Archive indexer release gate
+    needs: [test, build, publish]
+    if: always() && !cancelled()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify required jobs succeeded or were skipped
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+        run: |
+          set -euo pipefail
+          echo "test=${TEST_RESULT} build=${BUILD_RESULT} publish=${PUBLISH_RESULT}"
+          if [ "$TEST_RESULT" != "success" ] && [ "$TEST_RESULT" != "skipped" ]; then
+            echo "test job did not succeed: $TEST_RESULT" >&2
+            exit 1
+          fi
+          if [ "$BUILD_RESULT" != "success" ] && [ "$BUILD_RESULT" != "skipped" ]; then
+            echo "build job did not succeed: $BUILD_RESULT" >&2
+            exit 1
+          fi
+          if [ "$PUBLISH_RESULT" != "success" ] && [ "$PUBLISH_RESULT" != "skipped" ]; then
+            echo "publish job did not succeed: $PUBLISH_RESULT" >&2
+            exit 1
+          fi

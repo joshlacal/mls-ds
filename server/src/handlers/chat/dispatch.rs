@@ -67,6 +67,7 @@ impl WsCloseReason {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct DeviceWakeState {
     pub(crate) target_position: i64,
+    pub(crate) channel_target_position: i64,
     pub(crate) typing_version: u64,
 }
 
@@ -75,8 +76,21 @@ struct ConnectionSlot {
     cancel_tx: tokio::sync::watch::Sender<Option<WsCloseReason>>,
     wake_tx: tokio::sync::watch::Sender<DeviceWakeState>,
     scan_position: Arc<AtomicI64>,
+    channel_scan_position: Arc<AtomicI64>,
+    /// Highest channel position the coordinator has already checked for this device. The socket
+    /// itself never reads it, so events in other channels cannot move its own position.
+    channel_examined_position: AtomicI64,
     stream_bound: Arc<AtomicBool>,
     fence_binding: Arc<Mutex<Option<(Uuid, String)>>>,
+}
+
+impl ConnectionSlot {
+    fn channel_high_water(&self) -> i64 {
+        self.channel_scan_position
+            .load(Ordering::Acquire)
+            .max(self.wake_tx.borrow().channel_target_position)
+            .max(self.channel_examined_position.load(Ordering::Acquire))
+    }
 }
 
 #[derive(Default)]
@@ -96,6 +110,7 @@ pub struct WsSlotGuard {
     cancel_rx: tokio::sync::watch::Receiver<Option<WsCloseReason>>,
     wake_rx: tokio::sync::watch::Receiver<DeviceWakeState>,
     scan_position: Arc<AtomicI64>,
+    channel_scan_position: Arc<AtomicI64>,
     stream_bound: Arc<AtomicBool>,
     fence_binding: Arc<Mutex<Option<(Uuid, String)>>>,
 }
@@ -126,13 +141,26 @@ impl WsSlotGuard {
         cursor_key_id: String,
     ) {
         self.scan_position.store(scan_position, Ordering::Release);
+        self.channel_scan_position
+            .store(scan_position, Ordering::Release);
         self.stream_bound.store(true, Ordering::Release);
         *self.fence_binding.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((protocol_instance_id, cursor_key_id));
     }
 
+    #[allow(dead_code)]
     pub(crate) fn set_scan_position(&self, scan_position: i64) {
         self.scan_position.store(scan_position, Ordering::Release);
+        self.channel_scan_position
+            .store(scan_position, Ordering::Release);
+        self.stream_bound.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn set_scan_positions(&self, direct_scan_position: i64, channel_scan_position: i64) {
+        self.scan_position
+            .store(direct_scan_position, Ordering::Release);
+        self.channel_scan_position
+            .store(channel_scan_position, Ordering::Release);
         self.stream_bound.store(true, Ordering::Release);
     }
 
@@ -239,6 +267,7 @@ impl DeviceDispatchHub {
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
         let (wake_tx, wake_rx) = tokio::sync::watch::channel(DeviceWakeState::default());
         let scan_position = Arc::new(AtomicI64::new(0));
+        let channel_scan_position = Arc::new(AtomicI64::new(0));
         let stream_bound = Arc::new(AtomicBool::new(false));
         let fence_binding = Arc::new(Mutex::new(None));
         guard
@@ -250,6 +279,8 @@ impl DeviceDispatchHub {
                 cancel_tx,
                 wake_tx,
                 scan_position: Arc::clone(&scan_position),
+                channel_scan_position: Arc::clone(&channel_scan_position),
+                channel_examined_position: AtomicI64::new(0),
                 stream_bound: Arc::clone(&stream_bound),
                 fence_binding: Arc::clone(&fence_binding),
             });
@@ -261,6 +292,7 @@ impl DeviceDispatchHub {
             cancel_rx,
             wake_rx,
             scan_position,
+            channel_scan_position,
             stream_bound,
             fence_binding,
         })
@@ -286,11 +318,23 @@ impl DeviceDispatchHub {
 
     /// Route a durable event wakeup (and optional typing-membership refresh)
     /// exclusively to active WebSocket connections for `(did, device_id)`.
+    #[allow(dead_code)]
     pub(crate) fn notify_device_event(
         &self,
         did: &str,
         device_id: Uuid,
         event_position: i64,
+        typing_dirty: bool,
+    ) -> usize {
+        self.notify_device_events_split(did, device_id, event_position, 0, typing_dirty)
+    }
+
+    pub(crate) fn notify_device_events_split(
+        &self,
+        did: &str,
+        device_id: Uuid,
+        direct_event_position: i64,
+        channel_event_position: i64,
         typing_dirty: bool,
     ) -> usize {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -300,8 +344,12 @@ impl DeviceDispatchHub {
         for slot in entries {
             slot.wake_tx.send_if_modified(|state| {
                 let mut changed = false;
-                if event_position > state.target_position {
-                    state.target_position = event_position;
+                if direct_event_position > state.target_position {
+                    state.target_position = direct_event_position;
+                    changed = true;
+                }
+                if channel_event_position > state.channel_target_position {
+                    state.channel_target_position = channel_event_position;
                     changed = true;
                 }
                 if typing_dirty {
@@ -348,7 +396,11 @@ impl DeviceDispatchHub {
                     Some(fence) => {
                         protocol_instance_id != fence.protocol_instance_id
                             || cursor_key_id != fence.cursor_key_id
-                            || slot.scan_position.load(Ordering::Acquire) < fence.retained_floor
+                            || slot
+                                .scan_position
+                                .load(Ordering::Acquire)
+                                .min(slot.channel_scan_position.load(Ordering::Acquire))
+                                < fence.retained_floor
                     }
                 };
                 if should_evict {
@@ -401,28 +453,67 @@ impl DeviceDispatchHub {
     /// so an already-notified position is not re-scanned while the socket drains it.
     /// Across multiple bound sockets for the same device, the minimum high-water mark
     /// is used so slower sockets never miss events.
+    #[cfg(test)]
     pub(crate) fn connected_device_cursors(&self) -> Vec<(String, Uuid, i64)> {
+        self.connected_device_cursors_split()
+            .into_iter()
+            .map(|(did, dev, direct, _channel)| (did, dev, direct))
+            .collect()
+    }
+
+    pub(crate) fn connected_device_cursors_split(&self) -> Vec<(String, Uuid, i64, i64)> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut cursors = Vec::with_capacity(guard.per_device.len());
         for ((did, device_id), slots) in &guard.per_device {
-            let mut min_high_water: Option<i64> = None;
+            let mut min_direct: Option<i64> = None;
+            let mut min_channel: Option<i64> = None;
             for slot in slots {
                 if !slot.stream_bound.load(Ordering::Acquire) {
                     continue;
                 }
-                let scan_pos = slot.scan_position.load(Ordering::Acquire);
-                let wake_pos = slot.wake_tx.borrow().target_position;
-                let high_water = scan_pos.max(wake_pos);
-                min_high_water = Some(match min_high_water {
-                    Some(current) => current.min(high_water),
-                    None => high_water,
+                let wake = *slot.wake_tx.borrow();
+                let direct_hw = slot
+                    .scan_position
+                    .load(Ordering::Acquire)
+                    .max(wake.target_position);
+                let channel_hw = slot.channel_high_water();
+                min_direct = Some(match min_direct {
+                    Some(current) => current.min(direct_hw),
+                    None => direct_hw,
+                });
+                min_channel = Some(match min_channel {
+                    Some(current) => current.min(channel_hw),
+                    None => channel_hw,
                 });
             }
-            if let Some(after_position) = min_high_water {
-                cursors.push((did.clone(), *device_id, after_position));
+            if let (Some(d), Some(c)) = (min_direct, min_channel) {
+                cursors.push((did.clone(), *device_id, d, c));
             }
         }
         cursors
+    }
+
+    /// Record that every channel event up to `floor` was checked for the devices in `scanned`,
+    /// so the next scan starts there instead of re-reading other channels' events.
+    fn raise_channel_examined(&self, scanned: &[(String, Uuid, i64, i64)], floor: i64) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (did, device_id, _, after_channel) in scanned {
+            if floor <= *after_channel {
+                continue;
+            }
+            let Some(slots) = guard.per_device.get(&(did.clone(), *device_id)) else {
+                continue;
+            };
+            for slot in slots {
+                // A socket bound after the scan may start below what the scan covered.
+                if slot.stream_bound.load(Ordering::Acquire)
+                    && slot.channel_high_water() >= *after_channel
+                {
+                    slot.channel_examined_position
+                        .fetch_max(floor, Ordering::AcqRel);
+                }
+            }
+        }
     }
 
     pub(crate) fn connected_devices(&self) -> Vec<(String, Uuid)> {
@@ -486,43 +577,173 @@ async fn dispatch_new_events(
     hub: &DeviceDispatchHub,
     conn: &mut PgConnection,
 ) -> Result<(), sqlx::Error> {
-    let device_cursors = hub.connected_device_cursors();
+    let device_cursors = hub.connected_device_cursors_split();
     if device_cursors.is_empty() {
         return Ok(());
     }
 
-    for chunk in device_cursors.chunks(DISPATCH_DEVICE_BATCH_SIZE) {
-        let user_dids: Vec<&str> = chunk.iter().map(|(did, _, _)| did.as_str()).collect();
-        let device_ids: Vec<Uuid> = chunk.iter().map(|(_, device_id, _)| *device_id).collect();
-        let after_positions: Vec<i64> = chunk.iter().map(|(_, _, pos)| *pos).collect();
+    let has_channel_events: bool = sqlx::query_scalar(
+        "SELECT to_regclass('chat.channel_events') IS NOT NULL \
+            AND to_regclass('chat.channel_close_memberships') IS NOT NULL",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
 
-        let updates: Vec<(String, Uuid, i64, bool)> = sqlx::query_as(
-            r#"SELECT u.user_did,
-                      u.device_id,
-                      agg.max_event_position,
-                      agg.typing_dirty
-                 FROM unnest($1::text[], $2::uuid[], $3::bigint[])
-                      AS u(user_did, device_id, after_position)
-                CROSS JOIN LATERAL (
-                      SELECT max(r.event_position) AS max_event_position,
-                             coalesce(bool_or(e.event_kind = ANY($4::text[])), false) AS typing_dirty
-                        FROM chat.event_recipients r
-                        JOIN chat.events e ON e.event_position = r.event_position
-                       WHERE r.user_did = u.user_did
-                         AND r.device_id = u.device_id
-                         AND r.event_position > u.after_position
-                ) agg
-                WHERE agg.max_event_position IS NOT NULL"#,
+    // Channel positions commit in order, so everything up to this floor is visible to the scans
+    // below. The delay leaves room for a membership row that arrives after the event it covers.
+    let channel_floor: Option<i64> = if has_channel_events {
+        sqlx::query_scalar(
+            "SELECT event_position FROM chat.channel_events \
+              WHERE created_at <= clock_timestamp() - interval '60 seconds' \
+              ORDER BY event_position DESC LIMIT 1",
         )
-        .bind(&user_dids)
-        .bind(&device_ids)
-        .bind(&after_positions)
-        .bind(TYPING_AFFECTING_EVENT_KINDS)
-        .fetch_all(&mut *conn)
-        .await?;
+        .fetch_optional(&mut *conn)
+        .await?
+    } else {
+        None
+    };
 
-        for (user_did, device_id, max_event_position, typing_dirty) in updates {
-            hub.notify_device_event(&user_did, device_id, max_event_position, typing_dirty);
+    let sql = if has_channel_events {
+        r#"SELECT u.user_did,
+                  u.device_id,
+                  agg.max_direct_position,
+                  agg.max_channel_position,
+                  agg.typing_dirty
+             FROM unnest($1::text[], $2::uuid[], $3::bigint[], $4::bigint[])
+                  AS u(user_did, device_id, after_direct_position, after_channel_position)
+            CROSS JOIN LATERAL (
+                  SELECT max(CASE WHEN NOT ev.is_channel THEN ev.event_position END) AS max_direct_position,
+                         max(CASE WHEN ev.is_channel THEN ev.event_position END) AS max_channel_position,
+                         coalesce(bool_or(ev.event_kind = ANY($5::text[])), false) AS typing_dirty
+                    FROM (
+                        SELECT r.event_position, e.event_kind, FALSE AS is_channel
+                          FROM chat.event_recipients r
+                          JOIN chat.events e ON e.event_position = r.event_position
+                         WHERE r.user_did = u.user_did
+                           AND r.device_id = u.device_id
+                           AND r.event_position > u.after_direct_position
+                        UNION ALL
+                        SELECT ce.event_position, e.event_kind, TRUE AS is_channel
+                          FROM chat.channel_events ce
+                          JOIN chat.events e ON e.event_position = ce.event_position
+                         WHERE ce.event_position > u.after_channel_position
+                           AND (
+                               EXISTS (
+                                   SELECT 1
+                                     FROM chat.application_intervals ai
+                                    WHERE ai.conversation_id = ce.conversation_id
+                                      AND ai.recipient_did = u.user_did
+                                      AND ai.recipient_device_id = u.device_id
+                                      AND (
+                                          (e.event_kind = 'messageAvailable'
+                                              AND ai.generation = ce.generation
+                                              AND ce.entry_seq IS NOT NULL
+                                              AND ai.start_seq <= ce.entry_seq
+                                              AND (ai.terminal_seq IS NULL OR ce.entry_seq <= ai.terminal_seq))
+                                          OR (e.event_kind <> 'messageAvailable'
+                                              AND ((ce.entry_seq IS NULL AND ai.terminal_seq IS NULL)
+                                                  OR (ce.entry_seq IS NOT NULL
+                                                      AND ai.start_seq <= ce.entry_seq
+                                                      AND (ai.terminal_seq IS NULL OR ce.entry_seq <= ai.terminal_seq))))
+                                      )
+                               )
+                               OR (e.event_kind <> 'messageAvailable' AND (
+                                   EXISTS (
+                                       SELECT 1
+                                         FROM chat.application_schedule_terminal_proofs tp
+                                        WHERE tp.conversation_id = ce.conversation_id
+                                          AND tp.recipient_did = u.user_did
+                                          AND tp.recipient_device_id = u.device_id
+                                          AND ce.entry_seq IS NOT NULL
+                                          AND ce.entry_seq <= tp.terminal_seq
+                                   )
+                                   OR EXISTS (
+                                       SELECT 1
+                                         FROM chat.participants p
+                                        WHERE p.conversation_id = ce.conversation_id
+                                          AND p.user_did = u.user_did
+                                          AND p.current_membership
+                                          AND e.created_at >= p.created_at
+                                   )
+                               ))
+                               OR EXISTS (
+                                   SELECT 1
+                                     FROM chat.conversations rc
+                                     JOIN chat.remote_group_memberships rm
+                                       ON rm.conversation_id = rc.conversation_id
+                                    WHERE rc.conversation_id = ce.conversation_id
+                                      AND rc.kind = 'channel'
+                                      AND rc.is_remote
+                                      AND rm.user_did = u.user_did
+                                      AND rm.status = 'active'
+                                      AND (
+                                          e.event_kind <> 'messageAvailable'
+                                          OR ce.entry_seq IS NULL
+                                          OR ce.entry_seq >= rm.evidence_seq
+                                      )
+                               )
+                           )
+                        UNION ALL
+                        SELECT ccm.event_position, e.event_kind, TRUE AS is_channel
+                          FROM chat.channel_close_memberships ccm
+                          JOIN chat.events e ON e.event_position = ccm.event_position
+                         WHERE ccm.user_did = u.user_did
+                           AND ccm.device_id = u.device_id
+                           AND ccm.event_position > u.after_channel_position
+                           AND e.event_kind = 'conversationClosed'
+                    ) ev
+            ) agg
+            WHERE agg.max_direct_position IS NOT NULL OR agg.max_channel_position IS NOT NULL"#
+    } else {
+        r#"SELECT u.user_did,
+                  u.device_id,
+                  agg.max_direct_position,
+                  NULL::bigint AS max_channel_position,
+                  agg.typing_dirty
+             FROM unnest($1::text[], $2::uuid[], $3::bigint[], $4::bigint[])
+                  AS u(user_did, device_id, after_direct_position, after_channel_position)
+            CROSS JOIN LATERAL (
+                  SELECT max(r.event_position) AS max_direct_position,
+                         coalesce(bool_or(e.event_kind = ANY($5::text[])), false) AS typing_dirty
+                    FROM chat.event_recipients r
+                    JOIN chat.events e ON e.event_position = r.event_position
+                   WHERE r.user_did = u.user_did
+                     AND r.device_id = u.device_id
+                     AND r.event_position > u.after_direct_position
+            ) agg
+            WHERE agg.max_direct_position IS NOT NULL"#
+    };
+
+    for chunk in device_cursors.chunks(DISPATCH_DEVICE_BATCH_SIZE) {
+        let user_dids: Vec<&str> = chunk.iter().map(|(did, _, _, _)| did.as_str()).collect();
+        let device_ids: Vec<Uuid> = chunk
+            .iter()
+            .map(|(_, device_id, _, _)| *device_id)
+            .collect();
+        let after_direct: Vec<i64> = chunk.iter().map(|(_, _, d, _)| *d).collect();
+        let after_channel: Vec<i64> = chunk.iter().map(|(_, _, _, c)| *c).collect();
+
+        type DispatchUpdateRow = (String, Uuid, Option<i64>, Option<i64>, bool);
+        let updates: Vec<DispatchUpdateRow> = sqlx::query_as(sql)
+            .bind(&user_dids)
+            .bind(&device_ids)
+            .bind(&after_direct)
+            .bind(&after_channel)
+            .bind(TYPING_AFFECTING_EVENT_KINDS)
+            .fetch_all(&mut *conn)
+            .await?;
+
+        for (user_did, device_id, max_direct, max_channel, typing_dirty) in updates {
+            hub.notify_device_events_split(
+                &user_did,
+                device_id,
+                max_direct.unwrap_or(0),
+                max_channel.unwrap_or(0),
+                typing_dirty,
+            );
+        }
+        if let Some(floor) = channel_floor {
+            hub.raise_channel_examined(chunk, floor);
         }
     }
 
@@ -764,5 +985,62 @@ mod tests {
         drop(guard_fast);
         drop(guard_slow);
         assert!(hub.connected_device_cursors().is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_and_channel_cursors_advance_independently() {
+        let hub = Arc::new(DeviceDispatchHub::new());
+        let did = "did:plc:splitcursordeviceaaaaaaa";
+        let dev = Uuid::new_v4();
+        let pid = Uuid::new_v4();
+        let guard = hub.acquire_ws_slot(did, dev).unwrap();
+        guard.bind_stream(50, pid, "k1".to_owned());
+
+        // Direct event at 120 must NOT advance channel cursor past 50.
+        hub.notify_device_events_split(did, dev, 120, 0, false);
+        assert_eq!(
+            hub.connected_device_cursors_split(),
+            vec![(did.to_owned(), dev, 120, 50)]
+        );
+        guard.set_scan_positions(120, 50);
+        assert_eq!(
+            hub.connected_device_cursors_split(),
+            vec![(did.to_owned(), dev, 120, 50)]
+        );
+
+        // Delayed channel event at 80 is still strictly > 50 and surfaces independently.
+        hub.notify_device_events_split(did, dev, 0, 80, false);
+        assert_eq!(
+            hub.connected_device_cursors_split(),
+            vec![(did.to_owned(), dev, 120, 80)]
+        );
+    }
+
+    #[tokio::test]
+    async fn checked_channel_positions_advance_without_moving_the_socket() {
+        let hub = Arc::new(DeviceDispatchHub::new());
+        let did = "did:plc:examinedchanneldeviceaaa";
+        let dev = Uuid::new_v4();
+        let pid = Uuid::new_v4();
+        let guard = hub.acquire_ws_slot(did, dev).unwrap();
+        guard.bind_stream(50, pid, "k1".to_owned());
+
+        let scanned = hub.connected_device_cursors_split();
+        hub.raise_channel_examined(&scanned, 900);
+        assert_eq!(
+            hub.connected_device_cursors_split(),
+            vec![(did.to_owned(), dev, 50, 900)]
+        );
+        assert_eq!(guard.channel_scan_position.load(Ordering::Acquire), 50);
+
+        // A second socket that starts below the scanned range still gets its own scan.
+        let scanned = hub.connected_device_cursors_split();
+        let late = hub.acquire_ws_slot(did, dev).unwrap();
+        late.bind_stream(20, pid, "k1".to_owned());
+        hub.raise_channel_examined(&scanned, 950);
+        assert_eq!(
+            hub.connected_device_cursors_split(),
+            vec![(did.to_owned(), dev, 20, 20)]
+        );
     }
 }

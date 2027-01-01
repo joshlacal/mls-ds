@@ -409,6 +409,9 @@ async fn c2_remote_home_refusal_keeps_only_declared_identifier_shapes() {
         entry: json!({}),
         close_authority: None,
         migration_reset_request_entry: None,
+        channel_broadcast: None,
+        channel_leaf_count: None,
+        channel_member_count: None,
     };
     deliver_group_entry_to_remote_home(&destination("ok"), SOURCE, HOME, SECRET, &request)
         .await
@@ -504,6 +507,9 @@ async fn c2_account_deletion_binds_both_conversation_and_sequencer() {
         entry: deletion.entry(&authority),
         close_authority: None,
         migration_reset_request_entry: None,
+        channel_broadcast: None,
+        channel_leaf_count: None,
+        channel_member_count: None,
     };
     let state = GroupRelayState::for_test(
         c2_lazy_pool("c2_deletion_binding"),
@@ -583,6 +589,7 @@ async fn c2_relayed_lifecycle_binds_exact_bytes_and_actor_device_before_admissio
                 actor_device_id: device,
                 signed_request,
                 signed_request_bytes: bytes,
+                delegation_token: None,
             }
         };
     let encoded = Some(STANDARD.encode(&bytes));

@@ -205,7 +205,7 @@ async fn open(
         device_id: Uuid::new_v4().to_string(),
         home_ds_did: home.service_did.clone(),
         home_ds_endpoint: home.base_url.clone(),
-        pds_endpoint: pds.base_url.clone(),
+        pds_endpoint: pds.advertised_url(),
     };
     Ok(tokio::task::spawn_blocking(move || {
         CatbirdMlsClient::open(config, Arc::new(MemoryKeyStore::new()), platform, None)

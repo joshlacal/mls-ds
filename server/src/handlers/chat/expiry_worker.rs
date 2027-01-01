@@ -217,6 +217,19 @@ pub async fn run_chat_expiry_sweeper(pool: DbPool, runtime: Arc<ChatRuntime>) {
             Ok(_) => {}
             Err(error) => tracing::warn!(%error, "application payload ceiling pruning failed"),
         }
+        match crate::chat_protocol::repository::expiry_sweep::prune_expired_epoch_ratchet_trees(
+            &pool,
+            now,
+            config.batch,
+        )
+        .await
+        {
+            Ok(pruned) if pruned > 0 => {
+                tracing::info!(pruned, "pruned expired epoch ratchet trees")
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "epoch ratchet tree pruning failed"),
+        }
         let _ = runtime.sse_state().prune_idle_channels().await;
         if counts.had_errors() {
             tracing::warn!(
@@ -411,6 +424,34 @@ pub(crate) async fn run_sweep_cycle_with_did(
         }
         Ok(_) => {}
         Err(error) => tracing::warn!(?error, "invite link expiry sweep failed"),
+    }
+
+    match crate::chat_protocol::repository::invite_links::cancel_join_requests_on_ended_links(
+        pool,
+        sequencer_did,
+        now,
+        config.batch,
+    )
+    .await
+    {
+        Ok(notifications) if !notifications.is_empty() => {
+            tracing::info!(
+                cancelled = notifications.len(),
+                "cancelled join requests left on ended invite links"
+            );
+            if let Some(runtime) = runtime {
+                super::invite_links::dispatch_join_request_events(
+                    pool,
+                    runtime,
+                    sequencer_did,
+                    notifications,
+                    None,
+                );
+                runtime.notify_events();
+            }
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(?error, "ended invite link join request sweep failed"),
     }
 
     match crate::chat_protocol::repository::invite_links::expire_due_join_requests(

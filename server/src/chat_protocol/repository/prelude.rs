@@ -191,6 +191,36 @@ pub(crate) async fn discover_conversation_event_lock_scope(
     {
         return Err(PreludeError::CanonicalScope);
     }
+    let conversation_kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM chat.conversations WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    if conversation_kind.as_deref() == Some("channel") {
+        // Channels write channel-scoped events (zero per-recipient event_recipients
+        // rows) so only explicit seed/prospective principals and exact pending
+        // Welcome recipient devices require pre-head locks.
+        let pending_welcome_devices: Vec<(String, Uuid)> = sqlx::query_as(
+            r#"
+            SELECT wd.recipient_did, wd.recipient_device_id
+              FROM chat.welcome_bundles wb
+              JOIN chat.welcome_deliveries wd ON wd.welcome_id = wb.welcome_id
+             WHERE wb.conversation_id = $1 AND wd.status = 'pending'
+             ORDER BY convert_to(wd.recipient_did, 'UTF8'), uuid_send(wd.recipient_device_id)
+            "#,
+        )
+        .bind(conversation_id)
+        .fetch_all(&mut **transaction)
+        .await?;
+        let mut devices = seed.devices().to_vec();
+        let mut principals = seed.principals().to_vec();
+        principals.extend(prospective_principals.iter().cloned());
+        for (did, id) in pending_welcome_devices {
+            principals.push(did.clone());
+            devices.push(CanonicalDeviceIdentity::new(did, id));
+        }
+        return CanonicalLockScope::new(principals, devices);
+    }
     let audience_principals: Vec<String> = sqlx::query_scalar(
         r#"
         SELECT user_did FROM chat.participants WHERE conversation_id=$1 AND current_membership
@@ -1040,6 +1070,8 @@ impl SignedOperationReplayPostStateProof {
                             | SignedMutationKind::PolicyTransition
                             | SignedMutationKind::MetadataTransition
                             | SignedMutationKind::LeaveCommitFulfillment
+                            | SignedMutationKind::BatchMembershipFulfillment
+                            | SignedMutationKind::SetWorkspaceBinding
                     )
             }
             Self::Creation(proof) => {
@@ -2654,6 +2686,20 @@ async fn application_send_lock_scope(
     };
     let actor_did = authority.subject().as_str();
     let actor_device_id = Uuid::from_bytes(*authority.device_id().as_bytes());
+    let conversation_kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM chat.conversations WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    if conversation_kind.as_deref() == Some("channel") {
+        // Channel sends write 1 channel-scoped event row (zero event_recipients),
+        // so only the sender's own principal and device row need pre-head locks;
+        // never lock the channel audience or enforce the 100-leaf group cap.
+        return CanonicalLockScope::new(
+            vec![actor_did.to_owned()],
+            vec![CanonicalDeviceIdentity::new(actor_did, actor_device_id)],
+        );
+    }
     // The state machine allows at most 100 simultaneous leaves. One extra row
     // detects an invalid/oversized scope without allocating an unbounded list.
     // Require a candidate sender interval before selecting any peer identity.

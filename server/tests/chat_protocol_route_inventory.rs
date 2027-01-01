@@ -106,6 +106,9 @@ fn is_get(endpoint: ChatEndpoint) -> bool {
             | ChatEndpoint::GetLeafRecoveryInbox
             | ChatEndpoint::GetOwnDevices
             | ChatEndpoint::GetPendingWelcomes
+            | ChatEndpoint::GetRatchetTree
+            | ChatEndpoint::GetConversationRoster
+            | ChatEndpoint::GetChannelArchiveToken
             | ChatEndpoint::ListInviteLinks
             | ChatEndpoint::ListJoinRequests
             | ChatEndpoint::ListOwnJoinRequests
@@ -140,6 +143,9 @@ async fn every_clean_endpoint_is_registered_and_cutover_gated() {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "FederationRelayUnavailable",
             ),
+            ChatEndpoint::RequestWorkspaceAdmission => {
+                (StatusCode::SERVICE_UNAVAILABLE, "AdmissionUnavailable")
+            }
             _ => (StatusCode::BAD_REQUEST, "CutoverRequired"),
         };
         assert_eq!(
