@@ -1,6 +1,6 @@
 //! `blue.catbird.chat.subscribeEvents` ticket-only WebSocket compositor.
 
-use std::{num::NonZeroU64, sync::Arc, time::Duration};
+use std::{collections::HashMap, num::NonZeroU64, sync::Arc, time::Duration};
 
 use crate::blue_catbird::chat::SubscriptionMessage;
 use axum::{
@@ -24,8 +24,10 @@ use crate::{
         error::{ChatEndpoint, ChatProtocolErrorCode},
         repository::{
             subscription::{
-                device_replay_high_water, ensure_initial_receipt, materialize_envelopes_batch,
-                visible_events_with_fence,
+                device_replay_high_water, ensure_initial_receipt, flush_channel_device_cursors,
+                materialize_channel_envelope, materialize_envelopes_batch_with_durable_predecessor,
+                visible_events_with_fence, DeviceReplayHighWater,
+                CHANNEL_CURSOR_FLUSH_BATCH_THRESHOLD, CHANNEL_CURSOR_FLUSH_INTERVAL,
             },
             ticket::{
                 consume_subscription_ticket, ticket_hash, ConsumedTicket, TicketRepositoryError,
@@ -235,7 +237,14 @@ async fn authorize(
     pool: &DbPool,
     runtime: &ChatRuntime,
     query: &SubscribeEventsQuery,
-) -> Result<(ConsumedTicket, i64, super::runtime::WsSlotGuard), ChatFailure> {
+) -> Result<
+    (
+        ConsumedTicket,
+        DeviceReplayHighWater,
+        super::runtime::WsSlotGuard,
+    ),
+    ChatFailure,
+> {
     context::require_cutover(runtime, ENDPOINT)?;
     runtime
         .cursor_sealer()
@@ -271,6 +280,7 @@ async fn authorize(
         &mut transaction,
         &ticket,
         ticket.event_position,
+        ticket.event_position,
         cached_fence.as_ref(),
     )
     .await
@@ -301,43 +311,90 @@ async fn stream(
     runtime: Arc<ChatRuntime>,
     ticket: ConsumedTicket,
     initial_cursor: String,
-    replay_through: i64,
+    replay_through: DeviceReplayHighWater,
     mut ws_guard: super::runtime::WsSlotGuard,
 ) {
-    let Some(sealer) = runtime.cursor_sealer() else {
-        send_close_frame(&mut socket, close_code::ERROR, "InternalError").await;
-        return;
-    };
-    let mut scan_position = ticket.event_position;
-    let mut previous_cursor = initial_cursor;
-    let mut previous_hash = ticket.event_cursor_hash;
+    let mut pending_channel_cursors: HashMap<uuid::Uuid, (i64, Option<i64>)> = HashMap::new();
+    let mut pending_channel_event_count: usize = 0;
 
-    ws_guard.bind_stream(
-        scan_position,
-        ticket.protocol_instance_id,
-        ticket.cursor_key_id.clone(),
-    );
-
-    // Replay to the transaction-frozen high-water first. New commits can race
-    // this phase safely: they are strictly above `replay_through` and are read
-    // by the immediate post-replay reconciliation pass below.
-    if let Err(err) = send_through(
+    stream_inner(
         &mut socket,
         &pool,
         &runtime,
         &ticket,
+        initial_cursor,
+        replay_through,
+        &mut ws_guard,
+        &mut pending_channel_cursors,
+        &mut pending_channel_event_count,
+    )
+    .await;
+
+    // Flush any remaining in-memory channel cursor progress on every exit path
+    // (normal close, disconnect, error, or revocation).
+    if !pending_channel_cursors.is_empty() {
+        let _ = flush_channel_device_cursors(&pool, &ticket, &mut pending_channel_cursors).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_inner(
+    socket: &mut WebSocket,
+    pool: &DbPool,
+    runtime: &Arc<ChatRuntime>,
+    ticket: &ConsumedTicket,
+    initial_cursor: String,
+    replay_through: DeviceReplayHighWater,
+    ws_guard: &mut super::runtime::WsSlotGuard,
+    pending_channel_cursors: &mut HashMap<uuid::Uuid, (i64, Option<i64>)>,
+    pending_channel_event_count: &mut usize,
+) {
+    let Some(sealer) = runtime.cursor_sealer() else {
+        send_close_frame(socket, close_code::ERROR, "InternalError").await;
+        return;
+    };
+    let mut direct_scan_position = ticket.event_position;
+    let mut channel_scan_position = ticket.event_position;
+    let mut previous_cursor = initial_cursor.clone();
+    // Track the durable `chat.event_cursor_receipts` predecessor cursor & hash
+    // separately from the wire `previous_cursor`: channel events advance
+    // `previous_cursor` deterministically in memory without inserting receipt
+    // rows, while non-channel (`direct`/`group`) receipts chain and seal over
+    // `last_receipt_cursor` / `last_receipt_cursor_hash` so same-session
+    // reconnects replay cleanly even if an intervening channel event vanishes.
+    let mut last_receipt_cursor = initial_cursor;
+    let mut last_receipt_cursor_hash = ticket.event_cursor_hash;
+
+    ws_guard.bind_stream(
+        direct_scan_position,
+        ticket.protocol_instance_id,
+        ticket.cursor_key_id.clone(),
+    );
+
+    // Replay to the transaction-frozen high-waters first. New commits can race
+    // this phase safely: they are strictly above `replay_through` and are read
+    // by the immediate post-replay reconciliation pass below.
+    if let Err(err) = send_through(
+        socket,
+        pool,
+        runtime,
+        ticket,
         sealer,
-        &ws_guard,
-        &mut scan_position,
+        ws_guard,
+        &mut direct_scan_position,
+        &mut channel_scan_position,
         &mut previous_cursor,
-        &mut previous_hash,
+        &mut last_receipt_cursor,
+        &mut last_receipt_cursor_hash,
+        pending_channel_cursors,
+        pending_channel_event_count,
         replay_through,
         true,
     )
     .await
     {
         if let StreamCloseError::CloseFrame(code, reason) = err {
-            send_close_frame(&mut socket, code, reason).await;
+            send_close_frame(socket, code, reason).await;
         }
         return;
     }
@@ -348,15 +405,16 @@ async fn stream(
         let mut transaction = match pool.begin().await {
             Ok(transaction) => transaction,
             Err(_) => {
-                send_close_frame(&mut socket, close_code::ERROR, "StorageError").await;
+                send_close_frame(socket, close_code::ERROR, "StorageError").await;
                 return;
             }
         };
         let cached_fence = runtime.cached_protocol_fence();
         let through = match device_replay_high_water(
             &mut transaction,
-            &ticket,
-            scan_position,
+            ticket,
+            direct_scan_position,
+            channel_scan_position,
             cached_fence.as_ref(),
         )
         .await
@@ -364,32 +422,36 @@ async fn stream(
             Ok(value) => value,
             Err(error) => {
                 let (code, reason) = ticket_error_close_code_and_reason(&error);
-                send_close_frame(&mut socket, code, reason).await;
+                send_close_frame(socket, code, reason).await;
                 return;
             }
         };
         if transaction.commit().await.is_err() {
-            send_close_frame(&mut socket, close_code::ERROR, "StorageError").await;
+            send_close_frame(socket, close_code::ERROR, "StorageError").await;
             return;
         }
-        if through > scan_position {
+        if through.direct > direct_scan_position || through.channel > channel_scan_position {
             if let Err(err) = send_through(
-                &mut socket,
-                &pool,
-                &runtime,
-                &ticket,
+                socket,
+                pool,
+                runtime,
+                ticket,
                 sealer,
-                &ws_guard,
-                &mut scan_position,
+                ws_guard,
+                &mut direct_scan_position,
+                &mut channel_scan_position,
                 &mut previous_cursor,
-                &mut previous_hash,
+                &mut last_receipt_cursor,
+                &mut last_receipt_cursor_hash,
+                pending_channel_cursors,
+                pending_channel_event_count,
                 through,
                 true,
             )
             .await
             {
                 if let StreamCloseError::CloseFrame(code, reason) = err {
-                    send_close_frame(&mut socket, code, reason).await;
+                    send_close_frame(socket, code, reason).await;
                 }
                 return;
             }
@@ -397,16 +459,17 @@ async fn stream(
     }
 
     let mut typing_streams: StreamMap<String, BroadcastStream<StreamEvent>> = StreamMap::new();
-    if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_streams)
+    if refresh_typing_receivers(pool, runtime, ticket, &mut typing_streams)
         .await
         .is_err()
     {
-        send_close_frame(&mut socket, close_code::ERROR, "StorageError").await;
+        send_close_frame(socket, close_code::ERROR, "StorageError").await;
         return;
     }
     let mut last_typing_version = ws_guard.current_wake_state().typing_version;
 
-    // Keep one transport heartbeat timer and one coarse safety-net reconciliation timer.
+    // Keep one transport heartbeat timer, one coarse safety-net reconciliation
+    // timer, and one periodic channel cursor flush timer.
     let mut heartbeat = tokio::time::interval_at(
         tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
         HEARTBEAT_INTERVAL,
@@ -420,12 +483,18 @@ async fn stream(
     );
     safety_reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut channel_cursor_flush = tokio::time::interval_at(
+        tokio::time::Instant::now() + CHANNEL_CURSOR_FLUSH_INTERVAL,
+        CHANNEL_CURSOR_FLUSH_INTERVAL,
+    );
+    channel_cursor_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     let mut frame_window = tokio::time::Instant::now();
     let mut frames_in_window = 0;
 
     let now = crate::sim_hooks::current_utc();
     if now >= ticket.expires_at {
-        send_close_frame(&mut socket, CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired").await;
+        send_close_frame(socket, CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired").await;
         return;
     }
     let until_expiry = (ticket.expires_at - now).to_std().unwrap_or(Duration::ZERO);
@@ -434,7 +503,7 @@ async fn stream(
 
     loop {
         if crate::sim_hooks::current_utc() >= ticket.expires_at {
-            send_close_frame(&mut socket, CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired").await;
+            send_close_frame(socket, CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired").await;
             return;
         }
 
@@ -444,39 +513,49 @@ async fn stream(
                 match signal {
                     super::dispatch::WsSignal::Cancelled(reason) => {
                         let (code, reason_text) = reason.close_code_and_reason();
-                        send_close_frame(&mut socket, code, reason_text).await;
+                        send_close_frame(socket, code, reason_text).await;
                         return;
                     }
                     super::dispatch::WsSignal::Wakeup(wake) => {
-                        if wake.target_position > scan_position {
+                        let through = DeviceReplayHighWater {
+                            direct: wake.target_position.max(direct_scan_position),
+                            channel: wake.channel_target_position.max(channel_scan_position),
+                        };
+                        if through.direct > direct_scan_position
+                            || through.channel > channel_scan_position
+                        {
                             if let Err(err) = send_through(
-                                &mut socket,
-                                &pool,
-                                &runtime,
-                                &ticket,
+                                socket,
+                                pool,
+                                runtime,
+                                ticket,
                                 sealer,
-                                &ws_guard,
-                                &mut scan_position,
+                                ws_guard,
+                                &mut direct_scan_position,
+                                &mut channel_scan_position,
                                 &mut previous_cursor,
-                                &mut previous_hash,
-                                wake.target_position,
+                                &mut last_receipt_cursor,
+                                &mut last_receipt_cursor_hash,
+                                pending_channel_cursors,
+                                pending_channel_event_count,
+                                through,
                                 true,
                             )
                             .await
                             {
                                 if let StreamCloseError::CloseFrame(code, reason) = err {
-                                    send_close_frame(&mut socket, code, reason).await;
+                                    send_close_frame(socket, code, reason).await;
                                 }
                                 return;
                             }
                         }
                         if wake.typing_version != last_typing_version {
                             last_typing_version = wake.typing_version;
-                            if refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_streams)
+                            if refresh_typing_receivers(pool, runtime, ticket, &mut typing_streams)
                                 .await
                                 .is_err()
                             {
-                                send_close_frame(&mut socket, close_code::ERROR, "StorageError").await;
+                                send_close_frame(socket, close_code::ERROR, "StorageError").await;
                                 return;
                             }
                         }
@@ -484,7 +563,7 @@ async fn stream(
                 }
             }
             _ = &mut ticket_expiry => {
-                send_close_frame(&mut socket, CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired").await;
+                send_close_frame(socket, CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired").await;
                 return;
             }
             _ = safety_reconcile.tick() => {
@@ -493,48 +572,52 @@ async fn stream(
                 // any durable events or typing membership changes independently
                 // of `typing_version` wakeups.
                 let reconcile_result = run_safety_reconcile_pass(
-                    scan_position,
-                    |current_scan_position| {
-                        let pool = &pool;
-                        let ticket = &ticket;
-                        async move {
-                            let mut transaction = pool.begin().await.map_err(|_| {
-                                StreamCloseError::CloseFrame(close_code::ERROR, "StorageError")
-                            })?;
-                            let through = device_replay_high_water(
-                                &mut transaction,
-                                ticket,
-                                current_scan_position,
-                                None,
-                            )
-                            .await
-                            .map_err(|error| {
-                                let (code, reason) = ticket_error_close_code_and_reason(&error);
-                                StreamCloseError::CloseFrame(code, reason)
-                            })?;
-                            transaction.commit().await.map_err(|_| {
-                                StreamCloseError::CloseFrame(close_code::ERROR, "StorageError")
-                            })?;
-                            Ok(through)
-                        }
+                    DeviceReplayHighWater {
+                        direct: direct_scan_position,
+                        channel: channel_scan_position,
+                    },
+                    |current: DeviceReplayHighWater| async move {
+                        let mut transaction = pool.begin().await.map_err(|_| {
+                            StreamCloseError::CloseFrame(close_code::ERROR, "StorageError")
+                        })?;
+                        let through = device_replay_high_water(
+                            &mut transaction,
+                            ticket,
+                            current.direct,
+                            current.channel,
+                            None,
+                        )
+                        .await
+                        .map_err(|error| {
+                            let (code, reason) = ticket_error_close_code_and_reason(&error);
+                            StreamCloseError::CloseFrame(code, reason)
+                        })?;
+                        transaction.commit().await.map_err(|_| {
+                            StreamCloseError::CloseFrame(close_code::ERROR, "StorageError")
+                        })?;
+                        Ok(through)
                     },
                     |through| {
                         send_through(
-                            &mut socket,
-                            &pool,
-                            &runtime,
-                            &ticket,
+                            socket,
+                            pool,
+                            runtime,
+                            ticket,
                             sealer,
-                            &ws_guard,
-                            &mut scan_position,
+                            ws_guard,
+                            &mut direct_scan_position,
+                            &mut channel_scan_position,
                             &mut previous_cursor,
-                            &mut previous_hash,
+                            &mut last_receipt_cursor,
+                            &mut last_receipt_cursor_hash,
+                            pending_channel_cursors,
+                            pending_channel_event_count,
                             through,
                             false,
                         )
                     },
                     || async {
-                        refresh_typing_receivers(&pool, &runtime, &ticket, &mut typing_streams)
+                        refresh_typing_receivers(pool, runtime, ticket, &mut typing_streams)
                             .await
                             .map_err(|_| {
                                 StreamCloseError::CloseFrame(close_code::ERROR, "StorageError")
@@ -544,7 +627,7 @@ async fn stream(
                 .await;
                 if let Err(err) = reconcile_result {
                     if let StreamCloseError::CloseFrame(code, reason) = err {
-                        send_close_frame(&mut socket, code, reason).await;
+                        send_close_frame(socket, code, reason).await;
                     }
                     return;
                 }
@@ -562,24 +645,30 @@ async fn stream(
                     }
                 };
                 if crate::sim_hooks::current_utc() >= ticket.expires_at {
-                    send_close_frame(&mut socket, CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired").await;
+                    send_close_frame(socket, CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired").await;
                     return;
                 }
                 match event {
                     event @ StreamEvent::CleanTypingEvent { .. } => {
                         let Some(typing) = event.clean_typing_payload() else {
-                            send_close_frame(&mut socket, close_code::ERROR, "EncodingError").await;
+                            send_close_frame(socket, close_code::ERROR, "EncodingError").await;
                             return;
                         };
                         let message = SubscriptionMessage::TypingEvent(Box::new(typing));
                         let Ok(frame) = encode_subscription_frame(&message) else {
-                            send_close_frame(&mut socket, close_code::ERROR, "EncodingError").await;
+                            send_close_frame(socket, close_code::ERROR, "EncodingError").await;
                             return;
                         };
                         if socket.send(Message::Binary(frame.into())).await.is_err() {
                             return;
                         }
                     }
+                }
+            }
+            _ = channel_cursor_flush.tick() => {
+                if !pending_channel_cursors.is_empty() {
+                    let _ = flush_channel_device_cursors(pool, ticket, pending_channel_cursors).await;
+                    *pending_channel_event_count = 0;
                 }
             }
             _ = heartbeat.tick() => {
@@ -590,7 +679,7 @@ async fn stream(
             incoming = socket.next() => {
                 let Some(Ok(frame)) = incoming else { return };
                 if !admit_inbound_frame(&mut frame_window, &mut frames_in_window, tokio::time::Instant::now()) {
-                    send_close_frame(&mut socket, close_code::POLICY, "InboundFrameRateExceeded").await;
+                    send_close_frame(socket, close_code::POLICY, "InboundFrameRateExceeded").await;
                     return;
                 }
                 match frame {
@@ -630,21 +719,21 @@ async fn run_safety_reconcile_pass<
     RefreshF,
     RefreshFut,
 >(
-    scan_position: i64,
+    scan_position: DeviceReplayHighWater,
     fetch_high_water: HighWaterF,
     drain_through: DrainF,
     refresh_membership: RefreshF,
 ) -> Result<(), E>
 where
-    HighWaterF: FnOnce(i64) -> HighWaterFut,
-    HighWaterFut: std::future::Future<Output = Result<i64, E>>,
-    DrainF: FnOnce(i64) -> DrainFut,
+    HighWaterF: FnOnce(DeviceReplayHighWater) -> HighWaterFut,
+    HighWaterFut: std::future::Future<Output = Result<DeviceReplayHighWater, E>>,
+    DrainF: FnOnce(DeviceReplayHighWater) -> DrainFut,
     DrainFut: std::future::Future<Output = Result<(), E>>,
     RefreshF: FnOnce() -> RefreshFut,
     RefreshFut: std::future::Future<Output = Result<(), E>>,
 {
     let through = fetch_high_water(scan_position).await?;
-    if through > scan_position {
+    if through.direct > scan_position.direct || through.channel > scan_position.channel {
         drain_through(through).await?;
     }
     refresh_membership().await
@@ -708,13 +797,17 @@ async fn send_through(
     ticket: &ConsumedTicket,
     sealer: &crate::chat_protocol::CursorSealer,
     ws_guard: &super::runtime::WsSlotGuard,
-    scan_position: &mut i64,
+    direct_scan_position: &mut i64,
+    channel_scan_position: &mut i64,
     previous_cursor: &mut String,
-    previous_hash: &mut [u8; 32],
-    through_position: i64,
+    last_receipt_cursor: &mut String,
+    last_receipt_cursor_hash: &mut [u8; 32],
+    pending_channel_cursors: &mut HashMap<uuid::Uuid, (i64, Option<i64>)>,
+    pending_channel_event_count: &mut usize,
+    through: DeviceReplayHighWater,
     use_cached_fence: bool,
 ) -> Result<(), StreamCloseError> {
-    while *scan_position < through_position {
+    while *direct_scan_position < through.direct || *channel_scan_position < through.channel {
         let mut transaction = pool
             .begin()
             .await
@@ -727,8 +820,10 @@ async fn send_through(
         let events = visible_events_with_fence(
             &mut transaction,
             ticket,
-            *scan_position,
-            through_position,
+            *direct_scan_position,
+            *channel_scan_position,
+            through.direct,
+            through.channel,
             BATCH_SIZE,
             cached_fence.as_ref(),
         )
@@ -742,53 +837,129 @@ async fn send_through(
                 .commit()
                 .await
                 .map_err(|_| StreamCloseError::CloseFrame(close_code::ERROR, "StorageError"))?;
-            *scan_position = through_position;
-            ws_guard.set_scan_position(*scan_position);
+            // Direct recipient rows are serialized per device, so advancing
+            // `direct_scan_position` on an empty batch is safe. Never blindly
+            // advance `channel_scan_position` to `through.channel` so an
+            // in-flight lower-positioned channel event is never skipped.
+            *direct_scan_position = through.direct;
+            ws_guard.set_scan_positions(*direct_scan_position, *channel_scan_position);
             break;
         }
 
-        let batch_last_position = events
-            .last()
+        let batch_last_direct = events
+            .iter()
+            .filter(|event| !event.is_channel_event)
             .map(|event| event.event_position)
-            .unwrap_or(*scan_position);
-        let materialized = materialize_envelopes_batch(
-            &mut transaction,
-            ticket,
-            events,
-            previous_cursor,
-            *previous_hash,
-            sealer,
-        )
-        .await
-        .map_err(|error| {
-            let (code, reason) = ticket_error_close_code_and_reason(&error);
-            StreamCloseError::CloseFrame(code, reason)
-        })?;
-
-        let mut frames = Vec::with_capacity(materialized.len());
+            .max();
+        let batch_last_channel = events
+            .iter()
+            .filter(|event| event.is_channel_event)
+            .map(|event| event.event_position)
+            .max();
+        let mut frames = Vec::with_capacity(events.len());
+        let mut batch_channel_updates: Vec<(uuid::Uuid, i64, Option<i64>)> = Vec::new();
         let mut next_cursor = previous_cursor.clone();
-        let mut next_hash = *previous_hash;
-        for (message, cursor, cursor_hash) in materialized {
-            let frame = encode_subscription_frame(&message)
-                .map_err(|()| StreamCloseError::CloseFrame(close_code::ERROR, "EncodingError"))?;
-            next_cursor = cursor;
-            next_hash = cursor_hash;
-            frames.push(frame);
+        let mut next_receipt_cursor = last_receipt_cursor.clone();
+        let mut next_receipt_hash = *last_receipt_cursor_hash;
+
+        // Partition `events` into contiguous runs of channel vs non-channel
+        // events so durable non-channel runs keep batch materialization
+        // (one `inventory_sessions FOR UPDATE` lock + one receipt query/insert
+        // per run) while channel events materialize purely in memory with zero
+        // receipt rows and zero session locks.
+        let mut events_iter = events.into_iter().peekable();
+        while let Some(first) = events_iter.next() {
+            if first.is_channel_event {
+                let mut channel_run = vec![first];
+                while events_iter.peek().is_some_and(|e| e.is_channel_event) {
+                    channel_run.push(events_iter.next().expect("peeked Some"));
+                }
+                for event in channel_run {
+                    let channel_conv = event.channel_conversation_id;
+                    let ev_pos = event.event_position;
+                    let ev_seq = event.channel_entry_seq;
+                    let (message, cursor) =
+                        materialize_channel_envelope(ticket, event, &next_cursor).map_err(
+                            |error| {
+                                let (code, reason) = ticket_error_close_code_and_reason(&error);
+                                StreamCloseError::CloseFrame(code, reason)
+                            },
+                        )?;
+                    let frame = encode_subscription_frame(&message).map_err(|()| {
+                        StreamCloseError::CloseFrame(close_code::ERROR, "EncodingError")
+                    })?;
+                    next_cursor = cursor;
+                    if let Some(cid) = channel_conv {
+                        batch_channel_updates.push((cid, ev_pos, ev_seq));
+                    }
+                    frames.push(frame);
+                }
+            } else {
+                let mut durable_run = vec![first];
+                while events_iter.peek().is_some_and(|e| !e.is_channel_event) {
+                    durable_run.push(events_iter.next().expect("peeked Some"));
+                }
+                let materialized = materialize_envelopes_batch_with_durable_predecessor(
+                    &mut transaction,
+                    ticket,
+                    durable_run,
+                    &next_cursor,
+                    &next_receipt_cursor,
+                    next_receipt_hash,
+                    sealer,
+                )
+                .await
+                .map_err(|error| {
+                    let (code, reason) = ticket_error_close_code_and_reason(&error);
+                    StreamCloseError::CloseFrame(code, reason)
+                })?;
+                for (message, cursor, cursor_hash) in materialized {
+                    let frame = encode_subscription_frame(&message).map_err(|()| {
+                        StreamCloseError::CloseFrame(close_code::ERROR, "EncodingError")
+                    })?;
+                    next_cursor = cursor.clone();
+                    next_receipt_cursor = cursor;
+                    next_receipt_hash = cursor_hash;
+                    frames.push(frame);
+                }
+            }
         }
         transaction
             .commit()
             .await
             .map_err(|_| StreamCloseError::CloseFrame(close_code::ERROR, "StorageError"))?;
-        *scan_position = batch_last_position;
+        if let Some(pos) = batch_last_direct {
+            *direct_scan_position = (*direct_scan_position).max(pos);
+        }
+        if let Some(pos) = batch_last_channel {
+            *channel_scan_position = (*channel_scan_position).max(pos);
+        }
         *previous_cursor = next_cursor;
-        *previous_hash = next_hash;
-        ws_guard.set_scan_position(*scan_position);
+        *last_receipt_cursor = next_receipt_cursor;
+        *last_receipt_cursor_hash = next_receipt_hash;
+        ws_guard.set_scan_positions(*direct_scan_position, *channel_scan_position);
         // Receipt commit precedes each frame. A lost response is replayed from
         // the sealed receipt; the client never observes an uncommitted cursor.
         for frame in frames {
             if socket.send(Message::Binary(frame.into())).await.is_err() {
                 return Err(StreamCloseError::TransportClosed);
             }
+        }
+        for (cid, ev_pos, ev_seq) in batch_channel_updates {
+            let entry = pending_channel_cursors
+                .entry(cid)
+                .or_insert((ev_pos, ev_seq));
+            if ev_pos > entry.0 {
+                entry.0 = ev_pos;
+            }
+            if let Some(seq) = ev_seq {
+                entry.1 = Some(entry.1.map_or(seq, |prev| prev.max(seq)));
+            }
+            *pending_channel_event_count += 1;
+        }
+        if *pending_channel_event_count >= CHANNEL_CURSOR_FLUSH_BATCH_THRESHOLD {
+            let _ = flush_channel_device_cursors(pool, ticket, pending_channel_cursors).await;
+            *pending_channel_event_count = 0;
         }
     }
     Ok(())
@@ -958,9 +1129,19 @@ mod frame_tests {
 
         let mut drained = Vec::new();
         run_safety_reconcile_pass::<(), _, _, _, _, _, _>(
-            scan_position,
-            |current_scan| async move { Ok(*durable_events.last().unwrap_or(&current_scan)) },
+            DeviceReplayHighWater {
+                direct: scan_position,
+                channel: 5,
+            },
+            |current| async move {
+                Ok(DeviceReplayHighWater {
+                    direct: *durable_events.last().unwrap_or(&current.direct),
+                    channel: current.channel,
+                })
+            },
             |through| {
+                assert_eq!(through.channel, 5);
+                let through = through.direct;
                 let pending: Vec<i64> = durable_events
                     .iter()
                     .copied()

@@ -1,0 +1,15 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.chat.channels",
+  "defs": {
+    "main": {
+      "type": "space",
+      "key": "any",
+      "title": "Catbird Workspace Channels",
+      "description": "Role-scoped Atmosphere Group Space holding encrypted channel directory records (e.g. skey 'default' for member-visible channels and unlisted TID Spaces for private/role-gated channels).",
+      "collections": [
+        "blue.catbird.chat.channel"
+      ]
+    }
+  }
+}

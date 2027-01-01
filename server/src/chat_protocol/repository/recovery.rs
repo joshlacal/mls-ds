@@ -52,7 +52,7 @@ use super::{
     prelude::{
         canonical_operation_lock_key, CanonicalDeviceIdentity, CanonicalLockScope,
         LockedSignedOperationReplayAuthority, OperationCompletionGuard, OperationReplayGuard,
-        PreludeError, PreparedBusinessPrelude, PreparedSignedOperation,
+        OperationReservationGuard, PreludeError, PreparedBusinessPrelude, PreparedSignedOperation,
         PreparedSignedOperationState, RecoveryOperationEndpoint,
         RecoveryPreludeAggregatePlanBinding, RecoveryPreludeClientExpiryError,
         RecoveryPreludePersistenceMode, RecoveryPreludePlanBinding, RecoveryPreludePlanKind,
@@ -1859,8 +1859,8 @@ pub(crate) struct RecoveryRequestPlanInput {
     reservation: NewReservation,
     package: RecoveryPackageRow,
     execution_package: LockedRecoveryPackageGuard,
-    relationship: RelationshipProjection,
-    relationship_decision: LockedRelationshipDecisionGuard,
+    relationship: Option<RelationshipProjection>,
+    relationship_decision: Option<LockedRelationshipDecisionGuard>,
     trusted_request_instant: TrustedRequestInstant,
 }
 
@@ -1883,8 +1883,8 @@ pub(crate) struct RecoveryFulfillmentPlanInput {
     reservation: NewReservation,
     package: RecoveryPackageRow,
     execution_package: LockedRecoveryPackageGuard,
-    relationship: RelationshipProjection,
-    relationship_decision: LockedRelationshipDecisionGuard,
+    relationship: Option<RelationshipProjection>,
+    relationship_decision: Option<LockedRelationshipDecisionGuard>,
     transition_id: Uuid,
     trusted_request_instant: TrustedRequestInstant,
 }
@@ -1894,8 +1894,8 @@ pub(in crate::chat_protocol) struct RecoveryRequestPlannerParts {
     pub(in crate::chat_protocol) mutation: VerifiedSignedMutation,
     pub(in crate::chat_protocol) prelude: PreparedBusinessPrelude,
     pub(in crate::chat_protocol) execution_package: LockedRecoveryPackageGuard,
-    pub(in crate::chat_protocol) relationship: RelationshipProjection,
-    pub(in crate::chat_protocol) relationship_decision: LockedRelationshipDecisionGuard,
+    pub(in crate::chat_protocol) relationship: Option<RelationshipProjection>,
+    pub(in crate::chat_protocol) relationship_decision: Option<LockedRelationshipDecisionGuard>,
     pub(in crate::chat_protocol) trusted_request_instant: TrustedRequestInstant,
     pub(in crate::chat_protocol) persistence_witness: RecoveryPersistenceWitness,
 }
@@ -1915,8 +1915,8 @@ pub(in crate::chat_protocol) struct RecoveryFulfillmentPlannerParts {
     pub(in crate::chat_protocol) prelude: PreparedBusinessPrelude,
     pub(in crate::chat_protocol) execution_package: LockedRecoveryPackageGuard,
     pub(in crate::chat_protocol) terminal_packages: Vec<LockedRecoveryPackageGuard>,
-    pub(in crate::chat_protocol) relationship: RelationshipProjection,
-    pub(in crate::chat_protocol) relationship_decision: LockedRelationshipDecisionGuard,
+    pub(in crate::chat_protocol) relationship: Option<RelationshipProjection>,
+    pub(in crate::chat_protocol) relationship_decision: Option<LockedRelationshipDecisionGuard>,
     pub(in crate::chat_protocol) transition_id: Uuid,
     pub(in crate::chat_protocol) trusted_request_instant: TrustedRequestInstant,
     pub(in crate::chat_protocol) persistence_witness: RecoveryPersistenceWitness,
@@ -2370,8 +2370,10 @@ fn leaf_recovery_response_from_rows(
     } = request.recovery_kind
     {
         response["recovery"]["boundGeneration"] = serde_json::json!(request.generation);
-        response["recovery"]["inviteLinkId"] =
-            serde_json::json!(invite_link_id.hyphenated().to_string());
+        if let Some(invite_link_id) = invite_link_id {
+            response["recovery"]["inviteLinkId"] =
+                serde_json::json!(invite_link_id.hyphenated().to_string());
+        }
         if let Some(join_request_id) = join_request_id {
             response["recovery"]["joinRequestId"] =
                 serde_json::json!(join_request_id.hyphenated().to_string());
@@ -2715,13 +2717,16 @@ impl PreparedRecoveryMutation {
         let Self { graph, completion } = self;
         let material = graph.material();
         let mut graph = graph;
-        let prepared = prepare_recovery_execution(
-            transaction,
-            &graph,
-            &graph.persistence_witness.event_lock_scope,
-        )
+        let prepared = crate::chat_protocol::box_fut(|| {
+            prepare_recovery_execution(
+                transaction,
+                &graph,
+                &graph.persistence_witness.event_lock_scope,
+            )
+        })
         .await?;
-        let applied = apply_prepared_recovery_execution(prepared).await?;
+        let applied =
+            crate::chat_protocol::box_fut(|| apply_prepared_recovery_execution(prepared)).await?;
         if let Some((conversation_id, seq, receipt_bytes)) = graph.sequencer_receipt.take() {
             super::delivery::set_entry_sequencer_receipt(
                 transaction,
@@ -3012,132 +3017,243 @@ pub(crate) async fn execute_prepared_recovery<T: PublicTransport>(
 ) -> Result<RecoveryTransactionOutcome, RecoveryRepositoryError> {
     let (authority, reservation) = match prepared.into_state() {
         PreparedSignedOperationState::Replay { authority, replay } => {
-            return Ok(RecoveryTransactionOutcome::from_replay(
-                validate_recovery_operation_replay(transaction, authority, replay).await?,
-            ));
+            return crate::chat_protocol::box_fut(|| {
+                execute_prepared_recovery_replay(transaction, authority, replay)
+            })
+            .await;
         }
         PreparedSignedOperationState::First {
             authority,
             reservation,
         } => (authority, reservation),
     };
+    let mutation_kind = authority
+        .mutation()
+        .ok_or(RecoveryRepositoryError::UnsupportedAuthority)?
+        .kind();
+    match mutation_kind {
+        SignedMutationKind::LeafRecoveryRequest => {
+            crate::chat_protocol::box_fut(|| {
+                execute_prepared_recovery_request(
+                    transaction,
+                    authority,
+                    reservation,
+                    relationship_authority,
+                    i13_signer,
+                    prefetched,
+                )
+            })
+            .await
+        }
+        SignedMutationKind::LeafRecoveryCancellation => {
+            crate::chat_protocol::box_fut(|| {
+                execute_prepared_recovery_cancellation(
+                    transaction,
+                    authority,
+                    reservation,
+                    i13_signer,
+                )
+            })
+            .await
+        }
+        SignedMutationKind::LeafRecoveryFulfillment => {
+            crate::chat_protocol::box_fut(|| {
+                execute_prepared_recovery_fulfillment(
+                    transaction,
+                    authority,
+                    reservation,
+                    relationship_authority,
+                    i13_signer,
+                    prefetched,
+                )
+            })
+            .await
+        }
+        _ => Err(RecoveryRepositoryError::UnsupportedAuthority),
+    }
+}
+
+async fn execute_prepared_recovery_replay(
+    transaction: &mut Transaction<'_, Postgres>,
+    authority: SignedOperationReplayAuthority,
+    replay: OperationReplayGuard,
+) -> Result<RecoveryTransactionOutcome, RecoveryRepositoryError> {
+    Ok(RecoveryTransactionOutcome::from_replay(
+        crate::chat_protocol::box_fut(|| {
+            validate_recovery_operation_replay(transaction, authority, replay)
+        })
+        .await?,
+    ))
+}
+
+async fn execute_prepared_recovery_request<T: PublicTransport>(
+    transaction: &mut Transaction<'_, Postgres>,
+    authority: VerifiedChatDeviceRequest,
+    reservation: OperationReservationGuard,
+    relationship_authority: &RelationshipAuthority<T>,
+    i13_signer: Option<&I13ReceiptSigner>,
+    prefetched: TransitionPrefetch,
+) -> Result<RecoveryTransactionOutcome, RecoveryRepositoryError> {
     let trusted = authority.trusted_instant().clone();
     let mutation = authority
         .mutation()
         .ok_or(RecoveryRepositoryError::UnsupportedAuthority)?;
-    match mutation.projection() {
-        VerifiedMutationProjection::LeafRecoveryRequest(_) => {
-            let scope = discover_recovery_event_scope(transaction, &authority, mutation).await?;
-            let prelude = super::prelude::prepare_identity_scope_prelude(
-                transaction,
-                &authority,
-                reservation,
-                scope,
-            )
-            .await?;
-            let domain = prepare_recovery_request_authority(transaction, prelude, mutation).await?;
-            let input = domain
-                .into_plan_input(transaction, relationship_authority, &trusted, prefetched)
-                .await?;
-            let applied = plan_recovery_request(input, relationship_authority, i13_signer)?
-                .apply(transaction)
-                .await?;
-            complete_applied_recovery(
-                transaction,
-                &authority,
-                RecoveryOperationEndpoint::RequestLeafRecovery,
-                applied,
-            )
+    let scope = crate::chat_protocol::box_fut(|| {
+        discover_recovery_event_scope(transaction, &authority, mutation)
+    })
+    .await?;
+    let prelude = crate::chat_protocol::box_fut(|| {
+        super::prelude::prepare_identity_scope_prelude(transaction, &authority, reservation, scope)
+    })
+    .await?;
+    let domain = crate::chat_protocol::box_fut(|| {
+        prepare_recovery_request_authority(transaction, prelude, mutation)
+    })
+    .await?;
+    let input = crate::chat_protocol::box_fut(|| {
+        domain.into_plan_input(transaction, relationship_authority, &trusted, prefetched)
+    })
+    .await?;
+    let prepared_mutation = plan_recovery_request(input, relationship_authority, i13_signer)?;
+    let applied = crate::chat_protocol::box_fut(|| prepared_mutation.apply(transaction)).await?;
+    crate::chat_protocol::box_fut(|| {
+        complete_applied_recovery(
+            transaction,
+            &authority,
+            RecoveryOperationEndpoint::RequestLeafRecovery,
+            applied,
+        )
+    })
+    .await
+}
+
+async fn execute_prepared_recovery_cancellation(
+    transaction: &mut Transaction<'_, Postgres>,
+    authority: VerifiedChatDeviceRequest,
+    reservation: OperationReservationGuard,
+    i13_signer: Option<&I13ReceiptSigner>,
+) -> Result<RecoveryTransactionOutcome, RecoveryRepositoryError> {
+    let trusted = authority.trusted_instant().clone();
+    let mutation = authority
+        .mutation()
+        .ok_or(RecoveryRepositoryError::UnsupportedAuthority)?;
+    let scope = crate::chat_protocol::box_fut(|| {
+        discover_recovery_event_scope(transaction, &authority, mutation)
+    })
+    .await?;
+    let prelude = crate::chat_protocol::box_fut(|| {
+        super::prelude::prepare_identity_scope_prelude(transaction, &authority, reservation, scope)
+    })
+    .await?;
+    match crate::chat_protocol::box_fut(|| {
+        prepare_recovery_cancellation_authority(transaction, prelude, mutation)
+    })
+    .await?
+    {
+        RecoveryCancellationRead::Execute(domain) => {
+            let prepared_mutation =
+                plan_recovery_cancellation(domain.into_plan_input(&trusted)?, i13_signer)?;
+            let applied =
+                crate::chat_protocol::box_fut(|| prepared_mutation.apply(transaction)).await?;
+            crate::chat_protocol::box_fut(|| {
+                complete_applied_recovery(
+                    transaction,
+                    &authority,
+                    RecoveryOperationEndpoint::CancelLeafRecovery,
+                    applied,
+                )
+            })
             .await
         }
-        VerifiedMutationProjection::LeafRecoveryCancellation(_) => {
-            let scope = discover_recovery_event_scope(transaction, &authority, mutation).await?;
-            let prelude = super::prelude::prepare_identity_scope_prelude(
-                transaction,
-                &authority,
-                reservation,
-                scope,
-            )
-            .await?;
-            match prepare_recovery_cancellation_authority(transaction, prelude, mutation).await? {
-                RecoveryCancellationRead::Execute(domain) => {
-                    let applied =
-                        plan_recovery_cancellation(domain.into_plan_input(&trusted)?, i13_signer)?
-                            .apply(transaction)
-                            .await?;
-                    complete_applied_recovery(
-                        transaction,
-                        &authority,
-                        RecoveryOperationEndpoint::CancelLeafRecovery,
-                        applied,
-                    )
-                    .await
-                }
-                RecoveryCancellationRead::DueForExpiry(due) => {
-                    let applied = plan_client_recovery_expiry(due.into_plan_input(&trusted)?)?
-                        .apply(transaction)
-                        .await?;
-                    complete_applied_recovery(
-                        transaction,
-                        &authority,
-                        RecoveryOperationEndpoint::CancelLeafRecovery,
-                        applied,
-                    )
-                    .await
-                }
-                RecoveryCancellationRead::Classified(retained) => {
-                    let (prelude, error) = retained.into_classified_outcome().into_parts();
-                    complete_classified_recovery(transaction, &authority, prelude, error).await
-                }
-            }
+        RecoveryCancellationRead::DueForExpiry(due) => {
+            let prepared_mutation = plan_client_recovery_expiry(due.into_plan_input(&trusted)?)?;
+            let applied =
+                crate::chat_protocol::box_fut(|| prepared_mutation.apply(transaction)).await?;
+            crate::chat_protocol::box_fut(|| {
+                complete_applied_recovery(
+                    transaction,
+                    &authority,
+                    RecoveryOperationEndpoint::CancelLeafRecovery,
+                    applied,
+                )
+            })
+            .await
         }
-        VerifiedMutationProjection::LeafRecoveryFulfillment(_) => {
-            let scope =
-                discover_recovery_fulfillment_terminal_scope(transaction, &authority, mutation)
-                    .await?;
-            let prelude = super::prelude::prepare_identity_scope_prelude(
-                transaction,
-                &authority,
-                reservation,
-                scope,
-            )
-            .await?;
-            match prepare_recovery_fulfillment_authority(transaction, prelude, mutation).await? {
-                RecoveryFulfillmentRead::Execute(domain) => {
-                    let input = domain
-                        .into_plan_input(transaction, relationship_authority, &trusted, prefetched)
-                        .await?;
-                    let applied =
-                        plan_recovery_fulfillment(input, relationship_authority, i13_signer)?
-                            .apply(transaction)
-                            .await?;
-                    complete_applied_recovery(
-                        transaction,
-                        &authority,
-                        RecoveryOperationEndpoint::SubmitRecoveryFulfillment,
-                        applied,
-                    )
-                    .await
-                }
-                RecoveryFulfillmentRead::DueForExpiry(due) => {
-                    let applied = plan_client_recovery_expiry(due.into_plan_input(&trusted)?)?
-                        .apply(transaction)
-                        .await?;
-                    complete_applied_recovery(
-                        transaction,
-                        &authority,
-                        RecoveryOperationEndpoint::SubmitRecoveryFulfillment,
-                        applied,
-                    )
-                    .await
-                }
-                RecoveryFulfillmentRead::Classified(retained) => {
-                    let (prelude, error) = retained.into_classified_outcome().into_parts();
-                    complete_classified_recovery(transaction, &authority, prelude, error).await
-                }
-            }
+        RecoveryCancellationRead::Classified(retained) => {
+            let (prelude, error) = retained.into_classified_outcome().into_parts();
+            crate::chat_protocol::box_fut(|| {
+                complete_classified_recovery(transaction, &authority, prelude, error)
+            })
+            .await
         }
-        _ => Err(RecoveryRepositoryError::UnsupportedAuthority),
+    }
+}
+
+async fn execute_prepared_recovery_fulfillment<T: PublicTransport>(
+    transaction: &mut Transaction<'_, Postgres>,
+    authority: VerifiedChatDeviceRequest,
+    reservation: OperationReservationGuard,
+    relationship_authority: &RelationshipAuthority<T>,
+    i13_signer: Option<&I13ReceiptSigner>,
+    prefetched: TransitionPrefetch,
+) -> Result<RecoveryTransactionOutcome, RecoveryRepositoryError> {
+    let trusted = authority.trusted_instant().clone();
+    let mutation = authority
+        .mutation()
+        .ok_or(RecoveryRepositoryError::UnsupportedAuthority)?;
+    let scope = crate::chat_protocol::box_fut(|| {
+        discover_recovery_fulfillment_terminal_scope(transaction, &authority, mutation)
+    })
+    .await?;
+    let prelude = crate::chat_protocol::box_fut(|| {
+        super::prelude::prepare_identity_scope_prelude(transaction, &authority, reservation, scope)
+    })
+    .await?;
+    match crate::chat_protocol::box_fut(|| {
+        prepare_recovery_fulfillment_authority(transaction, prelude, mutation)
+    })
+    .await?
+    {
+        RecoveryFulfillmentRead::Execute(domain) => {
+            let input = crate::chat_protocol::box_fut(|| {
+                domain.into_plan_input(transaction, relationship_authority, &trusted, prefetched)
+            })
+            .await?;
+            let prepared_mutation =
+                plan_recovery_fulfillment(input, relationship_authority, i13_signer)?;
+            let applied =
+                crate::chat_protocol::box_fut(|| prepared_mutation.apply(transaction)).await?;
+            crate::chat_protocol::box_fut(|| {
+                complete_applied_recovery(
+                    transaction,
+                    &authority,
+                    RecoveryOperationEndpoint::SubmitRecoveryFulfillment,
+                    applied,
+                )
+            })
+            .await
+        }
+        RecoveryFulfillmentRead::DueForExpiry(due) => {
+            let prepared_mutation = plan_client_recovery_expiry(due.into_plan_input(&trusted)?)?;
+            let applied =
+                crate::chat_protocol::box_fut(|| prepared_mutation.apply(transaction)).await?;
+            crate::chat_protocol::box_fut(|| {
+                complete_applied_recovery(
+                    transaction,
+                    &authority,
+                    RecoveryOperationEndpoint::SubmitRecoveryFulfillment,
+                    applied,
+                )
+            })
+            .await
+        }
+        RecoveryFulfillmentRead::Classified(retained) => {
+            let (prelude, error) = retained.into_classified_outcome().into_parts();
+            crate::chat_protocol::box_fut(|| {
+                complete_classified_recovery(transaction, &authority, prelude, error)
+            })
+            .await
+        }
     }
 }
 
@@ -4485,18 +4601,25 @@ impl RecoveryRequestAuthority {
         let hydration = HydrationAuthority::from_locked_conversation(&self.context.aggregate)?;
         let registration = hydration
             .locked_registration_from_scope_authority(self.context.prelude.scope_authority())?;
-        let decision_scope = seal_recovery_fallback_scope(
-            &self.context.aggregate,
-            &registration,
-            ProjectionOperationScope::RecoveryReservation,
-        )?;
-        let (relationship, relationship_decision) = load_transition_projection(
-            transaction,
-            decision_scope,
-            relationship_authority,
-            prefetched,
-        )
-        .await?;
+        let (relationship, relationship_decision) = if self.context.aggregate.state().kind()
+            == crate::chat_protocol::state_machine::ConversationKind::Channel
+        {
+            (None, None)
+        } else {
+            let decision_scope = seal_recovery_fallback_scope(
+                &self.context.aggregate,
+                &registration,
+                ProjectionOperationScope::RecoveryReservation,
+            )?;
+            let (relationship, relationship_decision) = load_transition_projection(
+                transaction,
+                decision_scope,
+                relationship_authority,
+                prefetched,
+            )
+            .await?;
+            (Some(relationship), Some(relationship_decision))
+        };
         Ok(RecoveryRequestPlanInput {
             context: self.context,
             request: self.request,
@@ -4635,18 +4758,25 @@ impl RecoveryFulfillmentAuthority {
         let hydration = HydrationAuthority::from_locked_conversation(&self.context.aggregate)?;
         let registration = hydration
             .locked_registration_from_scope_authority(self.context.prelude.scope_authority())?;
-        let decision_scope = seal_recovery_fallback_scope(
-            &self.context.aggregate,
-            &registration,
-            ProjectionOperationScope::RecoveryFulfillment,
-        )?;
-        let (relationship, relationship_decision) = load_transition_projection(
-            transaction,
-            decision_scope,
-            relationship_authority,
-            prefetched,
-        )
-        .await?;
+        let (relationship, relationship_decision) = if self.context.aggregate.state().kind()
+            == crate::chat_protocol::state_machine::ConversationKind::Channel
+        {
+            (None, None)
+        } else {
+            let decision_scope = seal_recovery_fallback_scope(
+                &self.context.aggregate,
+                &registration,
+                ProjectionOperationScope::RecoveryFulfillment,
+            )?;
+            let (relationship, relationship_decision) = load_transition_projection(
+                transaction,
+                decision_scope,
+                relationship_authority,
+                prefetched,
+            )
+            .await?;
+            (Some(relationship), Some(relationship_decision))
+        };
         Ok(RecoveryFulfillmentPlanInput {
             context: self.context,
             request: self.request,
@@ -5891,8 +6021,10 @@ pub(crate) async fn prepare_recovery_cancellation_authority(
             mutation,
         )
         .map_err(|_| RecoveryRepositoryError::NonCanonicalOperation)?;
-    let context =
-        prepare_client_terminal_context(transaction, prelude, mutation, request_id).await?;
+    let context = crate::chat_protocol::box_fut(|| {
+        prepare_client_terminal_context(transaction, prelude, mutation, request_id)
+    })
+    .await?;
     if !cancellation_actor_matches_requester(
         &context.context.actor_did,
         context.context.actor_device_id,
@@ -5954,8 +6086,10 @@ pub(crate) async fn prepare_recovery_fulfillment_authority(
             mutation,
         )
         .map_err(|_| RecoveryRepositoryError::NonCanonicalOperation)?;
-    let context =
-        prepare_client_terminal_context(transaction, prelude, mutation, request_id).await?;
+    let context = crate::chat_protocol::box_fut(|| {
+        prepare_client_terminal_context(transaction, prelude, mutation, request_id)
+    })
+    .await?;
     require_request_coordinate(&context.request, &coordinate)?;
     if context.context.actor_did.as_ref() == context.request.requester_did
         && context.context.actor_device_id == context.request.requester_device_id
@@ -6417,28 +6551,37 @@ async fn prepare_client_terminal_context(
     .fetch_optional(&mut **transaction)
     .await?
     .ok_or(RecoveryRepositoryError::RecoveryMissing)?;
-    let aggregate =
-        hydrate_locked_conversation_state(transaction, conversation_id, trusted_instant).await?;
+    let aggregate = crate::chat_protocol::box_fut(|| {
+        hydrate_locked_conversation_state(transaction, conversation_id, trusted_instant)
+    })
+    .await?;
     let mut terminal_packages = Vec::new();
     for request in aggregate.state().recovery_requests() {
         if request.status() == super::super::state_machine::RecoveryRequestStatus::Open
             && Uuid::from_bytes(*request.request_id()) != request_id
         {
+            let other_request_id = Uuid::from_bytes(*request.request_id());
             terminal_packages.push(
-                hydrate_locked_reserved_recovery_package(
-                    transaction,
-                    aggregate.head(),
-                    Uuid::from_bytes(*request.request_id()),
-                )
+                crate::chat_protocol::box_fut(|| {
+                    hydrate_locked_reserved_recovery_package(
+                        transaction,
+                        aggregate.head(),
+                        other_request_id,
+                    )
+                })
                 .await?,
             );
         }
     }
-    let head = lock_head_graph(transaction, conversation_id, &actor_did, actor_device_id).await?;
+    let head = crate::chat_protocol::box_fut(|| {
+        lock_head_graph(transaction, conversation_id, &actor_did, actor_device_id)
+    })
+    .await?;
     let (request_row, reservation_row, package) =
-        lock_terminal_rows(transaction, request_id).await?;
+        crate::chat_protocol::box_fut(|| lock_terminal_rows(transaction, request_id)).await?;
     let requester_signing_public_key =
-        reverify_scoped_request(transaction, scope, &request_row).await?;
+        crate::chat_protocol::box_fut(|| reverify_scoped_request(transaction, scope, &request_row))
+            .await?;
     let classification = validate_locked_triple(
         &head,
         &request_row,
@@ -6448,16 +6591,23 @@ async fn prepare_client_terminal_context(
         &requester_signing_public_key,
     )?;
     validate_scope_contains_requester(scope, &request_row, classification)?;
-    validate_historical_package_mapping(transaction, classification, &request_row, &package)
-        .await?;
-    validate_terminal_linkage(transaction, &request_row, &reservation_row).await?;
+    crate::chat_protocol::box_fut(|| {
+        validate_historical_package_mapping(transaction, classification, &request_row, &package)
+    })
+    .await?;
+    crate::chat_protocol::box_fut(|| {
+        validate_terminal_linkage(transaction, &request_row, &reservation_row)
+    })
+    .await?;
     let execution_package = if matches!(
         classification,
         RecoveryTerminalClassification::OpenLive | RecoveryTerminalClassification::OpenDue
     ) {
         Some(
-            hydrate_locked_reserved_recovery_package(transaction, aggregate.head(), request_id)
-                .await?,
+            crate::chat_protocol::box_fut(|| {
+                hydrate_locked_reserved_recovery_package(transaction, aggregate.head(), request_id)
+            })
+            .await?,
         )
     } else {
         None
@@ -7700,7 +7850,7 @@ fn new_request_from_row(
         ("replace", Some(replaced_leaf_period_id), None) => LeafRecoveryKind::Replace {
             replaced_leaf_period_id,
         },
-        ("joinAdd", None, Some(invite_link_id)) => LeafRecoveryKind::JoinAdd {
+        ("joinAdd", None, invite_link_id) => LeafRecoveryKind::JoinAdd {
             invite_link_id,
             join_request_id: row.join_request_id,
         },

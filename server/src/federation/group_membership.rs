@@ -19,6 +19,12 @@ pub(crate) use recovery_reads::{recovery_window_for_home, try_relay_recovery_ent
 const DIRECTORY_NSID: &str = "blue.catbird.mlsDS.resolveGroupDevices";
 const PACKAGE_NSID: &str = "blue.catbird.mlsDS.fetchKeyPackage";
 const GROUP_STATE_NSID: &str = "blue.catbird.mlsDS.getGroupConversationState";
+#[allow(dead_code)]
+const GROUP_ROSTER_NSID: &str = "blue.catbird.mlsDS.getGroupConversationRoster";
+#[allow(dead_code)]
+const GROUP_RATCHET_TREE_NSID: &str = "blue.catbird.mlsDS.getGroupRatchetTree";
+#[allow(dead_code)]
+const GROUP_CHANNEL_ARCHIVE_TOKEN_NSID: &str = "blue.catbird.mlsDS.getGroupChannelArchiveToken";
 const GROUP_WELCOMES_NSID: &str = "blue.catbird.mlsDS.getGroupPendingWelcomes";
 
 const CLAIM_GROUP_PACKAGE_EXPORT_SQL: &str = r#"
@@ -70,6 +76,18 @@ pub(super) fn routes() -> Router<GroupRelayState> {
         .route(
             "/xrpc/blue.catbird.mlsDS.getGroupConversationState",
             post(ClockScoped(get_group_state)).layer(DefaultBodyLimit::max(65_536)),
+        )
+        .route(
+            "/xrpc/blue.catbird.mlsDS.getGroupConversationRoster",
+            post(ClockScoped(get_group_roster)).layer(DefaultBodyLimit::max(65_536)),
+        )
+        .route(
+            "/xrpc/blue.catbird.mlsDS.getGroupRatchetTree",
+            post(ClockScoped(get_group_ratchet_tree)).layer(DefaultBodyLimit::max(65_536)),
+        )
+        .route(
+            "/xrpc/blue.catbird.mlsDS.getGroupChannelArchiveToken",
+            post(ClockScoped(get_group_channel_archive_token)).layer(DefaultBodyLimit::max(65_536)),
         )
         .route(
             "/xrpc/blue.catbird.mlsDS.getGroupPendingWelcomes",
@@ -140,6 +158,56 @@ async fn call_home_response_via(
         Some(resolver) => resolver.resolve_ds_destination(home).await?,
         None => resolver(pool).resolve_ds_destination(home).await?,
     };
+    #[cfg(any(test, feature = "test-support"))]
+    if super::configured_group_relay_hmac_secret().is_some()
+        && super::super::canonical_relay::configured_s2s_signing_key_pem().is_err()
+    {
+        let secret = super::configured_group_relay_hmac_secret().unwrap_or_default();
+        let body_bytes =
+            serde_json::to_vec(payload).map_err(|e| FederationError::InvalidEnvelope {
+                reason: e.to_string(),
+            })?;
+        let caller_did = route_resolver
+            .map(|r| r.self_did().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(crate::identity::service_did_base);
+        let url = format!(
+            "{}/xrpc/{nsid}",
+            destination.url.as_str().trim_end_matches('/')
+        );
+        let client = super::group_s2s_client(&destination).await?;
+        let req = client
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        let req = super::attach_group_s2s_auth(
+            req,
+            crate::identity::canonical_did(&caller_did),
+            crate::identity::canonical_did(home),
+            nsid,
+            secret.as_bytes(),
+            &body_bytes,
+        )?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        let resp = crate::sim_hooks::send_reqwest(req.body(body_bytes))
+            .await
+            .map_err(|error| FederationError::DsUnreachable {
+                endpoint: destination.host.clone(),
+                reason: error.to_string(),
+            })?;
+        let status = resp.status();
+        let limit = if status.is_success() {
+            SINGLE_MLS_ARTIFACT_BODY_LIMIT_BYTES
+        } else {
+            ERROR_RESPONSE_MAX_BYTES
+        };
+        let bytes = collect_bounded(resp, ResponseBodyBudget::new(limit, deadline))
+            .await
+            .map_err(|error| FederationError::DsUnreachable {
+                endpoint: destination.host.clone(),
+                reason: error.to_string(),
+            })?;
+        return Ok((status.as_u16(), bytes.to_vec()));
+    }
     let token = service_auth()
         .map_err(|reason| FederationError::ConfigError { reason })?
         .mint_token(home, nsid)?;
@@ -173,16 +241,33 @@ async fn devices_for_user(
     pool: &DbPool,
     user_did: &str,
 ) -> Result<Vec<GroupDevice>, FederationError> {
+    devices_for_user_via(pool, None, user_did).await
+}
+
+async fn devices_for_user_via(
+    pool: &DbPool,
+    route_resolver: Option<&super::super::resolver::DsResolver>,
+    user_did: &str,
+) -> Result<Vec<GroupDevice>, FederationError> {
     let refused = |reason: &str| FederationError::Forbidden(reason.to_owned());
     BareDid::parse(user_did).map_err(|e| refused(&e.to_string()))?;
-    let resolver = resolver(pool);
-    let home = resolver.resolve_authoritative_ds(user_did).await?;
-    if !crate::identity::dids_equivalent(&home.did, resolver.self_did()) {
+    let fallback_resolver;
+    let active_resolver = match route_resolver {
+        Some(r) => r,
+        None => {
+            fallback_resolver = resolver(pool);
+            &fallback_resolver
+        }
+    };
+    let home = active_resolver.resolve_authoritative_ds(user_did).await?;
+    if !crate::identity::dids_equivalent(&home.did, active_resolver.self_did()) {
         return Err(refused(
             "device directory request is not at the user's home",
         ));
     }
-    let keys = resolver.resolve_authorized_device_keys(user_did).await?;
+    let keys = active_resolver
+        .resolve_authorized_device_keys(user_did)
+        .await?;
     let rows: Vec<(Uuid, String, i64, Vec<u8>)> = sqlx::query_as(
         "SELECT d.device_id, k.key_id, d.auth_generation, k.signing_public_key \
            FROM chat.devices d JOIN chat.device_keys k USING (user_did, device_id) \
@@ -541,7 +626,12 @@ async fn fetch_package(
         Ok(request) => request,
         Err(e) => return s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", e.to_string()),
     };
-    match export_package(&state.pool, &caller, &request, received_at).await {
+    let route_resolver = state
+        .chat_runtime
+        .as_deref()
+        .and_then(|rt| rt.resolver())
+        .map(Arc::as_ref);
+    match export_package(&state.pool, route_resolver, &caller, &request, received_at).await {
         Ok(package) => Json(json!({ "package": package })).into_response(),
         Err(failure) => failure.into_response(),
     }
@@ -549,11 +639,12 @@ async fn fetch_package(
 
 async fn export_package(
     pool: &DbPool,
+    route_resolver: Option<&super::super::resolver::DsResolver>,
     caller: &str,
     request: &PackageRequest,
     received_at: DateTime<Utc>,
 ) -> Result<GroupPackage, RelayFailure> {
-    let device = devices_for_user(pool, &request.user_did)
+    let device = devices_for_user_via(pool, route_resolver, &request.user_did)
         .await
         .map_err(RelayFailure::federation)?
         .into_iter()
@@ -763,7 +854,7 @@ async fn require_live_export_authority(
         "SELECT kind,is_remote,sequencer_ds,lifecycle FROM chat.conversations WHERE conversation_id=$1 FOR SHARE")
         .bind(request.conversation_id).fetch_optional(&mut **tx).await.map_err(RelayFailure::storage)?;
     if let Some((kind, remote, sequencer, lifecycle)) = &graph {
-        if kind != "group"
+        if !matches!(kind.as_str(), "group" | "channel")
             || !remote
             || lifecycle != "active"
             || !sequencer
@@ -1085,7 +1176,7 @@ pub(crate) async fn try_relay_home_group_operation(
     // A quarantined mirror relays nothing: the local path answers with the
     // endpoint's declared conflict until reconciliation clears the quarantine.
     let sequencer: Option<String> = sqlx::query_scalar(
-        "SELECT sequencer_ds FROM chat.conversations WHERE conversation_id=$1 AND kind='group' AND is_remote \
+        "SELECT sequencer_ds FROM chat.conversations WHERE conversation_id=$1 AND kind IN ('group', 'channel') AND is_remote \
            AND NOT EXISTS(SELECT 1 FROM federation_sync_state WHERE convo_id=$1::text AND status='quarantined')",
     ).bind(conversation_id).fetch_optional(pool).await.map_err(|e| internal(e.to_string()))?.flatten();
     let Some(sequencer) = sequencer else {
@@ -1098,6 +1189,7 @@ pub(crate) async fn try_relay_home_group_operation(
         actor_device_id: device,
         signed_request: signed.clone(),
         signed_request_bytes: None,
+        delegation_token: None,
     };
     let payload = serde_json::to_value(request).map_err(|e| internal(e.to_string()))?;
     let (status, bytes) = call_home_response(
@@ -1259,7 +1351,7 @@ pub(crate) async fn try_relay_group_state_page(
 ) -> Result<Option<Vec<u8>>, GroupRelayError> {
     let sequencer: Option<String> = sqlx::query_scalar(
         "SELECT sequencer_ds FROM chat.conversations \
-          WHERE conversation_id=$1 AND kind='group' AND is_remote \
+          WHERE conversation_id=$1 AND kind IN ('group', 'channel') AND is_remote \
          UNION ALL \
          SELECT sequencer_did FROM chat.remote_group_memberships \
           WHERE conversation_id=$1 AND user_did=$2 AND status IN ('pending', 'active') \
@@ -1379,6 +1471,396 @@ async fn get_group_state(
     .unwrap_or_else(IntoResponse::into_response)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupRatchetTreeRequest {
+    conversation_id: Uuid,
+    actor_did: String,
+    actor_device_id: Uuid,
+    generation: i64,
+    epoch: i64,
+    tree_hash: String,
+}
+
+/// Relay `blue.catbird.chat.getRatchetTree` over S2S `D1` to the conversation's
+/// remote sequencer when this DS is a non-sequencer member home.
+pub(crate) async fn try_relay_group_ratchet_tree(
+    pool: &DbPool,
+    actor_did: &str,
+    actor_device_id: Uuid,
+    conversation_id: Uuid,
+    generation: i64,
+    epoch: i64,
+    tree_hash: &[u8; 32],
+) -> Result<Option<Vec<u8>>, GroupRelayError> {
+    let sequencer: Option<String> = sqlx::query_scalar(
+        "SELECT sequencer_ds FROM chat.conversations \
+          WHERE conversation_id=$1 AND kind IN ('group', 'channel') AND is_remote \
+         UNION ALL \
+         SELECT sequencer_did FROM chat.remote_group_memberships \
+          WHERE conversation_id=$1 AND user_did=$2 AND status IN ('pending', 'active') \
+            AND NOT EXISTS(SELECT 1 FROM chat.conversations WHERE conversation_id=$1) \
+         LIMIT 1",
+    )
+    .bind(conversation_id)
+    .bind(actor_did)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| GroupRelayError::Internal(e.to_string()))?
+    .flatten();
+    let Some(sequencer) = sequencer else {
+        return Ok(None);
+    };
+    let payload = json!({
+        "conversationId": conversation_id,
+        "actorDid": actor_did,
+        "actorDeviceId": actor_device_id,
+        "generation": generation,
+        "epoch": epoch,
+        "treeHash": crate::chat_protocol::repository::ratchet_tree::format_tree_hash_hex(tree_hash),
+    });
+    let (status, bytes) = call_home_response(pool, &sequencer, GROUP_RATCHET_TREE_NSID, &payload)
+        .await
+        .map_err(GroupRelayError::from_local)?;
+    if (200..300).contains(&status) {
+        return Ok(Some(bytes));
+    }
+    Err(GroupRelayError::from_response(status, &bytes))
+}
+
+async fn get_group_ratchet_tree(
+    State(state): State<GroupRelayState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let caller = match verify_s2s_caller(&state, &headers, GROUP_RATCHET_TREE_NSID, &body).await {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    let request: GroupRatchetTreeRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(e) => return s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", e.to_string()),
+    };
+    let Some(tree_hash) =
+        crate::chat_protocol::repository::ratchet_tree::parse_tree_hash_param(&request.tree_hash)
+    else {
+        return s2s_err(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "invalid treeHash",
+        );
+    };
+    let actor_home_did = match resolver(&state.pool)
+        .resolve_authoritative_ds(&request.actor_did)
+        .await
+    {
+        Ok(home) => home.did,
+        Err(e) => return RelayFailure::federation(e).into_response(),
+    };
+    if !crate::identity::dids_equivalent(&actor_home_did, &caller) {
+        return s2s_err(
+            StatusCode::FORBIDDEN,
+            "NotAuthorized",
+            "caller is not actor's home",
+        );
+    }
+    let staged: bool = match sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM chat.devices WHERE user_did=$1 AND device_id=$2)",
+    )
+    .bind(&request.actor_did)
+    .bind(request.actor_device_id)
+    .fetch_one(&state.pool)
+    .await
+    {
+        Ok(staged) => staged,
+        Err(e) => return RelayFailure::storage(e).into_response(),
+    };
+    if !staged {
+        let routes = BTreeMap::from([(request.actor_did.clone(), Some(caller))]);
+        if let Err(e) = stage_remote_group_participants(&state.pool, &routes).await {
+            return RelayFailure::federation(e).into_response();
+        }
+    }
+    let principal = crate::auth::VerifiedServicePrincipal::for_federated_s2s(
+        &request.actor_did,
+        "blue.catbird.chat.getRatchetTree",
+    );
+    crate::handlers::chat::execute_federated_ratchet_tree_read(
+        &state.pool,
+        principal,
+        request.actor_device_id,
+        request.conversation_id,
+        request.generation,
+        request.epoch,
+        tree_hash,
+    )
+    .await
+    .unwrap_or_else(IntoResponse::into_response)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupRosterRequest {
+    conversation_id: Uuid,
+    actor_did: String,
+    actor_device_id: Uuid,
+    #[serde(default)]
+    roster_version: Option<i64>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default = "default_group_roster_limit")]
+    limit: i64,
+}
+
+fn default_group_roster_limit() -> i64 {
+    crate::chat_protocol::repository::roster::MAX_ROSTER_PAGE_LIMIT
+}
+
+/// Relay `blue.catbird.chat.getConversationRoster` over S2S `D1` to the
+/// conversation's remote sequencer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn try_relay_group_roster(
+    pool: &DbPool,
+    actor_did: &str,
+    actor_device_id: Uuid,
+    conversation_id: Uuid,
+    roster_version: Option<i64>,
+    cursor: Option<&str>,
+    limit: i64,
+) -> Result<Option<Vec<u8>>, GroupRelayError> {
+    let sequencer: Option<String> = sqlx::query_scalar(
+        "SELECT sequencer_ds FROM chat.conversations \
+          WHERE conversation_id=$1 AND kind IN ('group', 'channel') AND is_remote \
+         UNION ALL \
+         SELECT sequencer_did FROM chat.remote_group_memberships \
+          WHERE conversation_id=$1 AND user_did=$2 AND status IN ('pending', 'active') \
+            AND NOT EXISTS(SELECT 1 FROM chat.conversations WHERE conversation_id=$1) \
+         LIMIT 1",
+    )
+    .bind(conversation_id)
+    .bind(actor_did)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| GroupRelayError::Internal(e.to_string()))?
+    .flatten();
+    let Some(sequencer) = sequencer else {
+        return Ok(None);
+    };
+    let mut payload = json!({
+        "conversationId": conversation_id,
+        "actorDid": actor_did,
+        "actorDeviceId": actor_device_id,
+        "limit": limit,
+    });
+    if let Some(version) = roster_version {
+        payload["rosterVersion"] = json!(version);
+    }
+    if let Some(cursor) = cursor {
+        payload["cursor"] = json!(cursor);
+    }
+    let (status, bytes) = call_home_response(pool, &sequencer, GROUP_ROSTER_NSID, &payload)
+        .await
+        .map_err(GroupRelayError::from_local)?;
+    if (200..300).contains(&status) {
+        return Ok(Some(bytes));
+    }
+    Err(GroupRelayError::from_response(status, &bytes))
+}
+
+async fn get_group_roster(
+    State(state): State<GroupRelayState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let caller = match verify_s2s_caller(&state, &headers, GROUP_ROSTER_NSID, &body).await {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    let request: GroupRosterRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(e) => return s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", e.to_string()),
+    };
+    let actor_home_did = match resolver(&state.pool)
+        .resolve_authoritative_ds(&request.actor_did)
+        .await
+    {
+        Ok(home) => home.did,
+        Err(e) => return RelayFailure::federation(e).into_response(),
+    };
+    if !crate::identity::dids_equivalent(&actor_home_did, &caller) {
+        return s2s_err(
+            StatusCode::FORBIDDEN,
+            "NotAuthorized",
+            "caller is not actor's home",
+        );
+    }
+    let staged: bool = match sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM chat.devices WHERE user_did=$1 AND device_id=$2)",
+    )
+    .bind(&request.actor_did)
+    .bind(request.actor_device_id)
+    .fetch_one(&state.pool)
+    .await
+    {
+        Ok(staged) => staged,
+        Err(e) => return RelayFailure::storage(e).into_response(),
+    };
+    if !staged {
+        let routes = BTreeMap::from([(request.actor_did.clone(), Some(caller))]);
+        if let Err(e) = stage_remote_group_participants(&state.pool, &routes).await {
+            return RelayFailure::federation(e).into_response();
+        }
+    }
+    let principal = crate::auth::VerifiedServicePrincipal::for_federated_s2s(
+        &request.actor_did,
+        "blue.catbird.chat.getConversationRoster",
+    );
+    crate::handlers::chat::execute_federated_conversation_roster_read(
+        &state.pool,
+        principal,
+        request.actor_device_id,
+        request.conversation_id,
+        request.roster_version,
+        request.cursor.as_deref(),
+        request.limit,
+    )
+    .await
+    .unwrap_or_else(IntoResponse::into_response)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupChannelArchiveTokenRequest {
+    conversation_id: Uuid,
+    generation: i64,
+    actor_did: String,
+    actor_device_id: Uuid,
+    #[serde(default)]
+    archive_indexer_did: Option<String>,
+}
+
+/// Relay `blue.catbird.chat.getChannelArchiveToken` over S2S `D1` to the
+/// channel's canonical remote sequencer so the Archive Indexer trusts only
+/// `sequencerDid` (`#mls-receipt-N`).
+pub(crate) async fn try_relay_group_channel_archive_token(
+    pool: &DbPool,
+    actor_did: &str,
+    actor_device_id: Uuid,
+    conversation_id: Uuid,
+    generation: i64,
+    archive_indexer_did: Option<&str>,
+) -> Result<Option<Vec<u8>>, GroupRelayError> {
+    let sequencer: Option<String> = sqlx::query_scalar(
+        "SELECT sequencer_ds FROM chat.conversations \
+          WHERE conversation_id=$1 AND kind IN ('group', 'channel') AND is_remote \
+         UNION ALL \
+         SELECT sequencer_did FROM chat.remote_group_memberships \
+          WHERE conversation_id=$1 AND user_did=$2 AND status IN ('pending', 'active') \
+            AND NOT EXISTS(SELECT 1 FROM chat.conversations WHERE conversation_id=$1) \
+         LIMIT 1",
+    )
+    .bind(conversation_id)
+    .bind(actor_did)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| GroupRelayError::Internal(e.to_string()))?
+    .flatten();
+    let Some(sequencer) = sequencer else {
+        return Ok(None);
+    };
+    let mut payload = json!({
+        "conversationId": conversation_id,
+        "generation": generation,
+        "actorDid": actor_did,
+        "actorDeviceId": actor_device_id,
+    });
+    if let Some(did) = archive_indexer_did {
+        payload["archiveIndexerDid"] = json!(did);
+    }
+    let (status, bytes) =
+        call_home_response(pool, &sequencer, GROUP_CHANNEL_ARCHIVE_TOKEN_NSID, &payload)
+            .await
+            .map_err(GroupRelayError::from_local)?;
+    if (200..300).contains(&status) {
+        return Ok(Some(bytes));
+    }
+    Err(GroupRelayError::from_response(status, &bytes))
+}
+
+async fn get_group_channel_archive_token(
+    State(state): State<GroupRelayState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let caller =
+        match verify_s2s_caller(&state, &headers, GROUP_CHANNEL_ARCHIVE_TOKEN_NSID, &body).await {
+            Ok(caller) => caller,
+            Err(response) => return response,
+        };
+    let request: GroupChannelArchiveTokenRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(e) => return s2s_err(StatusCode::BAD_REQUEST, "InvalidRequest", e.to_string()),
+    };
+    let actor_home_did = match resolver(&state.pool)
+        .resolve_authoritative_ds(&request.actor_did)
+        .await
+    {
+        Ok(home) => home.did,
+        Err(e) => return RelayFailure::federation(e).into_response(),
+    };
+    if !crate::identity::dids_equivalent(&actor_home_did, &caller) {
+        return s2s_err(
+            StatusCode::FORBIDDEN,
+            "NotAuthorized",
+            "caller is not actor's home",
+        );
+    }
+    let staged: bool = match sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM chat.devices WHERE user_did=$1 AND device_id=$2)",
+    )
+    .bind(&request.actor_did)
+    .bind(request.actor_device_id)
+    .fetch_one(&state.pool)
+    .await
+    {
+        Ok(staged) => staged,
+        Err(e) => return RelayFailure::storage(e).into_response(),
+    };
+    if !staged {
+        let routes = BTreeMap::from([(request.actor_did.clone(), Some(caller))]);
+        if let Err(e) = stage_remote_group_participants(&state.pool, &routes).await {
+            return RelayFailure::federation(e).into_response();
+        }
+    }
+    let principal = crate::auth::VerifiedServicePrincipal::for_federated_s2s(
+        &request.actor_did,
+        "blue.catbird.chat.getChannelArchiveToken",
+    );
+    let signer = state.i13_receipt_signer().or_else(|| {
+        state
+            .chat_runtime
+            .as_deref()
+            .and_then(|rt| rt.i13_receipt_signer())
+    });
+    let default_indexer = state
+        .chat_runtime
+        .as_deref()
+        .map(|rt| rt.archive_indexer_did())
+        .unwrap_or("did:web:archive.catbird.blue");
+    crate::handlers::chat::execute_federated_channel_archive_token_read(
+        &state.pool,
+        signer,
+        default_indexer,
+        principal,
+        request.actor_device_id,
+        request.conversation_id,
+        request.generation,
+        request.archive_indexer_did.as_deref(),
+    )
+    .await
+    .unwrap_or_else(IntoResponse::into_response)
+}
+
 /// Read the pending Welcomes a remote group's sequencer holds for one local
 /// device. `None` when this DS holds no remote group mirror for the
 /// conversation.
@@ -1389,7 +1871,7 @@ pub(crate) async fn try_relay_group_pending_welcomes(
     conversation_id: Uuid,
 ) -> Result<Option<Vec<Value>>, GroupRelayError> {
     let sequencer: Option<String> = sqlx::query_scalar(
-        "SELECT sequencer_ds FROM chat.conversations WHERE conversation_id=$1 AND kind='group' AND is_remote \
+        "SELECT sequencer_ds FROM chat.conversations WHERE conversation_id=$1 AND kind IN ('group', 'channel') AND is_remote \
          UNION ALL \
          SELECT sequencer_did FROM chat.remote_group_memberships \
           WHERE conversation_id=$1 AND user_did=$2 AND status IN ('pending', 'active') \
@@ -1473,7 +1955,7 @@ async fn get_group_pending_welcomes(
         let mut tx = state.pool.begin().await?;
         let participant: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM chat.conversations c JOIN chat.participants p USING (conversation_id) \
-              WHERE c.conversation_id = $1 AND c.kind = 'group' AND NOT c.is_remote \
+              WHERE c.conversation_id = $1 AND c.kind IN ('group', 'channel') AND NOT c.is_remote \
                 AND p.user_did = $2 AND p.ds_did = $3 AND p.current_membership \
                 AND p.status IN ('pending', 'active'))",
         )
@@ -1542,7 +2024,7 @@ async fn relay_membership_inner(
     }
     let allowed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM chat.conversations c JOIN chat.participants p USING(conversation_id) \
-          WHERE c.conversation_id=$1 AND c.kind='group' AND NOT c.is_remote \
+          WHERE c.conversation_id=$1 AND c.kind IN ('group', 'channel') AND NOT c.is_remote \
             AND p.current_membership AND p.user_did=$2 AND p.ds_did=$3 AND p.status IN ('pending','active'))",
     ).bind(request.conversation_id).bind(&request.actor_did).bind(caller).fetch_one(&state.pool).await.map_err(RelayFailure::storage)?;
     if !allowed {
@@ -1774,7 +2256,7 @@ async fn first_recovery_membership(
 ) -> Result<bool, RelayFailure> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM chat.conversations c JOIN chat.participants p USING(conversation_id)
-          WHERE c.conversation_id=$1 AND c.kind='group' AND c.lifecycle='active' AND NOT c.is_remote
+          WHERE c.conversation_id=$1 AND c.kind IN ('group', 'channel') AND c.lifecycle='active' AND NOT c.is_remote
             AND (c.sequencer_ds IS NULL OR split_part(c.sequencer_ds,'#',1)=$4)
             AND p.user_did=$2 AND p.current_membership AND p.status='active'
             AND split_part(p.ds_did,'#',1)=$3 FOR SHARE OF c,p)",
@@ -1800,12 +2282,21 @@ pub(super) async fn stage_home_package(
     let payload = json!({ "conversationId": request.conversation_id, "userDid": request.actor_did,
             "deviceId": request.actor_device_id, "keyId": actor_key_id, "recoveryRequestId": recovery,
             "signedRequest": request.signed_request });
-    let (status, response) = call_home_response(&state.pool, caller, PACKAGE_NSID, &payload)
-        .await
-        .map_err(RelayFailure::federation)?;
+    let route_resolver = state
+        .chat_runtime
+        .as_deref()
+        .and_then(|rt| rt.resolver())
+        .map(Arc::as_ref);
+    let (status, response) =
+        call_home_response_via(&state.pool, route_resolver, caller, PACKAGE_NSID, &payload)
+            .await
+            .map_err(RelayFailure::federation)?;
     if !(200..300).contains(&status) {
         return Err(match GroupRelayError::from_response(status, &response) {
             GroupRelayError::Rejected(code) => RelayFailure::Protocol(code),
+            GroupRelayError::RateLimited { .. } => {
+                RelayFailure::Unavailable(format!("{PACKAGE_NSID}: HTTP 429 rate limited"))
+            }
             GroupRelayError::Unavailable(reason) => {
                 RelayFailure::Unavailable(format!("{PACKAGE_NSID}: {reason}"))
             }
@@ -1817,10 +2308,15 @@ pub(super) async fn stage_home_package(
     let exported: Value = serde_json::from_slice(&response).map_err(RelayFailure::denied)?;
     let package: GroupPackage =
         serde_json::from_value(exported["package"].clone()).map_err(RelayFailure::denied)?;
-    let authorized = resolver(&state.pool)
-        .resolve_authorized_device_keys(&request.actor_did)
-        .await
-        .map_err(RelayFailure::federation)?;
+    let authorized = match route_resolver {
+        Some(r) => r.resolve_authorized_device_keys(&request.actor_did).await,
+        None => {
+            resolver(&state.pool)
+                .resolve_authorized_device_keys(&request.actor_did)
+                .await
+        }
+    }
+    .map_err(RelayFailure::federation)?;
     if package.device.user_did != request.actor_did
         || package.device.device_id != request.actor_device_id
         || package.device.key_id != actor_key_id

@@ -504,6 +504,7 @@ async fn receipted_relay_refuses_an_archive_less_group_send_before_any_effect() 
         actor_device_id: fixture.sender_device_id,
         signed_request: fixture.signed_request.clone(),
         signed_request_bytes: None,
+        delegation_token: None,
     };
     let sequencer = resolver(&seq_pool, HOME)
         .resolve_ds_destination_uncached(SEQ)
@@ -637,6 +638,7 @@ async fn sequencer_prunes_an_acknowledged_application_on_the_remote_homes_retrie
             actor_device_id: fixture.sender_device_id,
             signed_request: fixture.signed_request.clone(),
             signed_request_bytes: None,
+            delegation_token: None,
         };
         let entry = scope_sim_ds(
             Arc::clone(&seq_hooks),
@@ -1086,6 +1088,9 @@ impl GroupStream {
                 }),
                 close_authority: None,
                 migration_reset_request_entry: None,
+                channel_broadcast: None,
+                channel_leaf_count: None,
+                channel_member_count: None,
             },
         );
         let mut tx = self.seq_pool.begin().await.unwrap();
@@ -1641,6 +1646,9 @@ impl GroupStream {
                 entry,
                 close_authority: None,
                 migration_reset_request_entry: None,
+                channel_broadcast: None,
+                channel_leaf_count: None,
+                channel_member_count: None,
             },
         );
         let mut tx = self.seq_pool.begin().await.unwrap();
@@ -2068,6 +2076,7 @@ async fn a_sequencer_prune_without_the_remote_member_ack_notifies_its_home() {
                 actor_device_id: fixture.sender_device_id,
                 signed_request: fixture.signed_request.clone(),
                 signed_request_bytes: None,
+                delegation_token: None,
             };
             // HOME is unreachable, so the entry fanned out to it stays queued.
             let seq = sequence_relayed_group_application_send(&state, HOME, &request)
@@ -2404,6 +2413,7 @@ async fn relayed_application(
         actor_device_id: fixture.sender_device_id,
         signed_request: fixture.signed_request.clone(),
         signed_request_bytes: None,
+        delegation_token: None,
     };
     let seq = scope_ds_clock(
         clock,

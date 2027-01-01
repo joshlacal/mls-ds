@@ -274,6 +274,7 @@ pub fn generated_request(body: &Value, signature: &[u8]) -> Vec<u8> {
                         actor_did: did(&body["actorDid"]),
                         auth_generation: integer(&body["authGeneration"]),
                         commit: commit(&body["commit"]),
+                        era_roll: body.get("eraRoll").and_then(Value::as_bool),
                         idempotency_key: text(&body["idempotencyKey"]),
                         key_id: text(&body["keyId"]),
                         manifest: manifest(&body["manifest"]),
@@ -351,6 +352,7 @@ pub fn generated_request(body: &Value, signature: &[u8]) -> Vec<u8> {
                             actor_did: did(&body["actorDid"]),
                             auth_generation: integer(&body["authGeneration"]),
                             commit: commit(&body["commit"]),
+                            era_roll: body.get("eraRoll").and_then(Value::as_bool),
                             idempotency_key: text(&body["idempotencyKey"]),
                             key_id: text(&body["keyId"]),
                             manifest: manifest(&body["manifest"]),
@@ -379,6 +381,7 @@ pub fn generated_request(body: &Value, signature: &[u8]) -> Vec<u8> {
                             actor_did: did(&body["actorDid"]),
                             auth_generation: integer(&body["authGeneration"]),
                             commit: commit(&body["commit"]),
+                            era_roll: body.get("eraRoll").and_then(Value::as_bool),
                             idempotency_key: text(&body["idempotencyKey"]),
                             key_id: text(&body["keyId"]),
                             leave_request_id: text(&body["leaveRequestId"]),
@@ -399,7 +402,10 @@ pub fn generated_request(body: &Value, signature: &[u8]) -> Vec<u8> {
         }
         other => panic!("unsupported generated transition fixture {other}"),
     };
-    let input = dto::submit_transition::Input { signed_request };
+    let input = dto::submit_transition::Input {
+        delegation_token: None,
+        signed_request,
+    };
     catbird_server::atproto_conv::wire_json_bytes(&input).expect("signed chat JSON")
 }
 

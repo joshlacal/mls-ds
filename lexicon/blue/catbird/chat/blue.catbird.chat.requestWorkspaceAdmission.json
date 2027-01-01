@@ -1,0 +1,93 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.chat.requestWorkspaceAdmission",
+  "description": "Requests a short-lived FOUNDER_ISSUERS admission JWT (for org.atgrp.internal.redeemAdmission on groups.catbird.blue or another configured group-host) after verifying account standing and per-DID workspace creation quota (Option 5A). Accepts dual authentication: either a Nest gateway session or a standard PDS ServiceJWT.",
+  "defs": {
+    "main": {
+      "type": "procedure",
+      "input": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "groupHostDid": {
+              "type": "string",
+              "format": "did",
+              "description": "Optional target group-host DID (e.g. did:web:groups.catbird.blue). Defaults to the server's configured primary group host when omitted."
+            }
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "token",
+            "expiresAt",
+            "groupHostDid",
+            "issuerDid"
+          ],
+          "properties": {
+            "token": {
+              "type": "string",
+              "maxLength": 4096,
+              "description": "Short-lived compact founder admission JWT shaped as ATProto service auth (iss=issuerDid, sub=callerDid, aud=groupHostDid#atgrp, lxm=org.atgrp.internal.redeemAdmission)."
+            },
+            "expiresAt": {
+              "type": "string",
+              "format": "datetime",
+              "description": "UTC expiration timestamp of the issued admission JWT."
+            },
+            "groupHostDid": {
+              "type": "string",
+              "format": "did",
+              "description": "Target group-host DID for which this admission JWT was minted."
+            },
+            "issuerDid": {
+              "type": "string",
+              "format": "did",
+              "description": "DID of the Catbird issuer listed in the target group-host's FOUNDER_ISSUERS."
+            },
+            "remainingQuota": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10000,
+              "description": "Optional remaining workspace creation quota for the authenticated caller DID."
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "AccountTooNew",
+          "description": "Caller account does not yet meet the minimum account age for automatic workspace admission."
+        },
+        {
+          "name": "WorkspaceQuotaExceeded",
+          "description": "Caller DID has reached its configured workspace creation quota."
+        },
+        {
+          "name": "UnsupportedGroupHost",
+          "description": "Requested groupHostDid is not configured for founder admission issuance."
+        },
+        {
+          "name": "AdmissionUnavailable",
+          "description": "Founder admission signing is not configured or temporarily unavailable."
+        },
+        {
+          "name": "InvalidRequest"
+        },
+        {
+          "name": "NotAuthorized"
+        },
+        {
+          "name": "AccountSessionExpired"
+        },
+        {
+          "name": "RateLimited"
+        }
+      ]
+    }
+  }
+}

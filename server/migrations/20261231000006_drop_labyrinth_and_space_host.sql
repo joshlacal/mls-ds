@@ -81,6 +81,13 @@ BEGIN
     END IF;
     DELETE FROM chat.chat_invite_links WHERE conversation_id = target_conversation;
 
+    -- O7 atomic wipe of channel operational event/cursor/push/workspace-binding rows.
+    DELETE FROM chat.channel_workspace_bindings WHERE conversation_id = target_conversation;
+    DELETE FROM chat.channel_events WHERE conversation_id = target_conversation;
+    DELETE FROM chat.channel_device_cursors WHERE conversation_id = target_conversation;
+    DELETE FROM chat.channel_push_subscriptions WHERE conversation_id = target_conversation;
+
+    DELETE FROM chat.epoch_ratchet_trees WHERE conversation_id = target_conversation;
     DELETE FROM chat.device_entry_acks WHERE conversation_id = target_conversation;
 
     DELETE FROM chat.inventory_welcome_items
@@ -124,6 +131,7 @@ BEGIN
          SELECT welcome_id FROM chat.welcome_bundles WHERE conversation_id = target_conversation
      );
     DELETE FROM chat.welcome_bundles WHERE conversation_id = target_conversation;
+    DELETE FROM chat.welcome_shared_group_info WHERE conversation_id = target_conversation;
     DELETE FROM chat.leaf_recovery_requests WHERE conversation_id = target_conversation;
     DELETE FROM chat.key_package_reservations WHERE conversation_id = target_conversation;
     DELETE FROM chat.leave_requests WHERE conversation_id = target_conversation;
@@ -135,6 +143,7 @@ BEGIN
     DELETE FROM chat.metadata_snapshots WHERE conversation_id = target_conversation;
     DELETE FROM chat.member_devices WHERE conversation_id = target_conversation;
     DELETE FROM chat.participants WHERE conversation_id = target_conversation;
+    DELETE FROM chat.conversation_roster_versions WHERE conversation_id = target_conversation;
 
     IF req_ids IS NOT NULL THEN
         SELECT COALESCE(sum(charge.charged_bytes), 0)

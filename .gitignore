@@ -1,6 +1,7 @@
 # Catbird MLS
 
 /target
+archive-indexer/target/
 *.db
 *.db-shm
 *.db-wal

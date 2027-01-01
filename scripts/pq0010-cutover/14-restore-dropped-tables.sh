@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Undo step 13 without losing messages sent since: restore only the objects that
-# 20261231000001_drop_labyrinth_and_space_host.sql removed, with their rows, from the
+# Undo step 14 without losing messages sent since: restore only the objects that
+# 20261231000006_drop_labyrinth_and_space_host.sql removed, with their rows, from the
 # dump taken just before it, and take the migration back out of the sqlx ledger.
 #
-# Usage: 13-restore-dropped-tables.sh DUMP DATABASE [--commit]
+# Usage: 14-restore-dropped-tables.sh DUMP DATABASE [--commit]
 # Without --commit it only lists what it would restore. Run as the database
 # administrator with the mls-ds service stopped. Connection settings come from the
 # usual PG* environment variables.
@@ -39,8 +39,8 @@ pg_restore --use-list="$work/selected" --file="$work/restore.sql" "$dump"
   cat <<'SQL'
 DO $guard$
 BEGIN
-  ASSERT (SELECT max(version) FROM public._sqlx_migrations) = 20261231000001,
-    'Step 13 is not the newest migration in this database; do not run this restore';
+  ASSERT (SELECT max(version) FROM public._sqlx_migrations) = 20261231000006,
+    'Step 14 is not the newest migration in this database; do not run this restore';
   ASSERT to_regnamespace('partridge') IS NULL,
     'The partridge schema is still present; there is nothing to restore';
 END
@@ -49,7 +49,7 @@ DROP FUNCTION chat.wipe_closed_conversation_operational_rows(UUID);
 SQL
   cat "$work/restore.sql"
   cat <<'SQL'
-DELETE FROM public._sqlx_migrations WHERE version = 20261231000001;
+DELETE FROM public._sqlx_migrations WHERE version = 20261231000006;
 SQL
 } > "$work/rollback.sql"
 psql -X -v ON_ERROR_STOP=1 --single-transaction --quiet -d "$database" -f "$work/rollback.sql" > /dev/null

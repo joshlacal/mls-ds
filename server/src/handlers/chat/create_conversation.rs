@@ -31,7 +31,7 @@ pub(super) async fn handle(
     body: Bytes,
 ) -> Response {
     let endpoint = ChatEndpoint::CreateConversation;
-    handle_inner(&pool, &runtime, endpoint, &headers, &body)
+    crate::chat_protocol::box_fut(|| handle_inner(&pool, &runtime, endpoint, &headers, &body))
         .await
         .unwrap_or_else(IntoResponse::into_response)
 }
@@ -42,8 +42,12 @@ async fn handle_inner(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response, ChatFailure> {
-    let mut admission =
-        Some(context::admit_signed_operation_only(pool, runtime, endpoint, headers, body).await?);
+    let mut admission = Some(
+        crate::chat_protocol::box_fut(|| {
+            context::admit_signed_operation_only(pool, runtime, endpoint, headers, body)
+        })
+        .await?,
+    );
     let completed_preflight = crate::chat_protocol::repository::auth::preflight_completed_response(
         pool,
         admission.as_ref().expect("initial admission"),
@@ -62,26 +66,29 @@ async fn handle_inner(
             .expect("initial admission")
             .creation_participant_dids()
             .map_err(|e| context::auth_repository_failure(endpoint, e))?;
-        let routes =
+        let routes = crate::chat_protocol::box_fut(|| {
             crate::chat_protocol::federation_routing::resolve_participant_routing_authoritative(
                 pool,
                 runtime.resolver().map(|resolver| resolver.as_ref()),
                 &principals,
             )
-            .await
-            .map_err(|err| {
-                tracing::warn!(
-                    ?err,
-                    "createConversation participant routing resolution failed"
-                );
-                context::routing_failure(endpoint, &err)
-            })?;
-        crate::federation::group_relay::stage_remote_group_participants(pool, &routes)
-            .await
-            .map_err(|err| {
-                tracing::warn!(?err, "createConversation remote participant staging failed");
-                context::remote_member_failure(endpoint, &err)
-            })?;
+        })
+        .await
+        .map_err(|err| {
+            tracing::warn!(
+                ?err,
+                "createConversation participant routing resolution failed"
+            );
+            context::routing_failure(endpoint, &err)
+        })?;
+        crate::chat_protocol::box_fut(|| {
+            crate::federation::group_relay::stage_remote_group_participants(pool, &routes)
+        })
+        .await
+        .map_err(|err| {
+            tracing::warn!(?err, "createConversation remote participant staging failed");
+            context::remote_member_failure(endpoint, &err)
+        })?;
         (
             Some(principals),
             Some(
@@ -98,6 +105,30 @@ async fn handle_inner(
         .creation_conversation_kind()
         .ok()
         .map(creation_admission_operation);
+
+    // Pre-tx OD-1C workspace-binding validation & unauthenticated `publicRead: false`
+    // probe (invariant `O3`: zero network I/O inside PostgreSQL write transactions).
+    if !completed_preflight {
+        let initial_adm = admission.as_ref().expect("initial admission");
+        let parsed_binding = initial_adm
+            .workspace_binding()
+            .map_err(|_| ChatFailure::protocol(endpoint, ChatProtocolErrorCode::InvalidRequest))?;
+        if let Some(binding) = parsed_binding {
+            if initial_adm.creation_conversation_kind().ok() != Some("channel") {
+                return Err(ChatFailure::protocol(
+                    endpoint,
+                    ChatProtocolErrorCode::InvalidRequest,
+                ));
+            }
+            crate::chat_protocol::box_fut(|| {
+                runtime
+                    .channel_authorizer()
+                    .verify_workspace_binding(&binding)
+            })
+            .await
+            .map_err(|err| ChatFailure::channel_auth(endpoint, err))?;
+        }
+    }
 
     for attempt in 0..2 {
         let current_admission = if attempt == 0 {
@@ -119,12 +150,14 @@ async fn handle_inner(
                 build_creation_admission_scope(current_admission.subject(), principals, operation)
             });
         let relationship_prefetch = if let Some(scope) = scope {
-            crate::chat_protocol::repository::relationship::prefetch_relationship_projection(
-                pool,
-                crate::chat_protocol::relationship_policy::ProjectionOperationScope::Creation,
-                scope,
-                runtime.relationship_authority().as_ref(),
-            )
+            crate::chat_protocol::box_fut(|| {
+                crate::chat_protocol::repository::relationship::prefetch_relationship_projection(
+                    pool,
+                    crate::chat_protocol::relationship_policy::ProjectionOperationScope::Creation,
+                    scope,
+                    runtime.relationship_authority().as_ref(),
+                )
+            })
             .await
         } else {
             Ok(())
@@ -134,20 +167,24 @@ async fn handle_inner(
             .begin()
             .await
             .map_err(|_| ChatFailure::storage(endpoint))?;
-        let prepared = crate::chat_protocol::repository::prelude::prepare_signed_operation(
-            &mut transaction,
-            current_admission,
-        )
+        let prepared = crate::chat_protocol::box_fut(|| {
+            crate::chat_protocol::repository::prelude::prepare_signed_operation(
+                &mut transaction,
+                current_admission,
+            )
+        })
         .await
         .map_err(|e| context::operation_prelude_failure(endpoint, e))?;
-        let outcome = match creation::execute_prepared_creation(
-            &mut transaction,
-            prepared,
-            runtime.relationship_authority().as_ref(),
-            runtime.i13_receipt_signer(),
-            routing_intent.clone(),
-            relationship_prefetch,
-        )
+        let outcome = match crate::chat_protocol::box_fut(|| {
+            creation::execute_prepared_creation(
+                &mut transaction,
+                prepared,
+                runtime.relationship_authority().as_ref(),
+                runtime.i13_receipt_signer(),
+                routing_intent.clone(),
+                relationship_prefetch,
+            )
+        })
         .await
         {
             Ok(outcome) => outcome,
@@ -166,14 +203,18 @@ async fn handle_inner(
         )?;
         let value = serde_json::from_slice(outcome.response_bytes())
             .map_err(|_| ChatFailure::invariant(endpoint))?;
-        let fanout =
+        let fanout = crate::chat_protocol::box_fut(|| {
             crate::federation::group_fanout::prepare_group_entry_fanout(&mut transaction, &value)
-                .await
-                .map_err(|_| ChatFailure::storage(endpoint))?;
-        transaction
-            .commit()
-            .await
-            .map_err(|_| ChatFailure::storage(endpoint))?;
+        })
+        .await
+        .map_err(|error| {
+            tracing::error!(?error, "createConversation fanout preparation failed");
+            ChatFailure::storage(endpoint)
+        })?;
+        transaction.commit().await.map_err(|error| {
+            tracing::error!(?error, "createConversation transaction commit failed");
+            ChatFailure::storage(endpoint)
+        })?;
         // Committed with its queued fan-out; the queue retries a failed send.
         if let Some(fanout) = fanout {
             let _ = fanout.deliver(pool, None).await;
@@ -231,7 +272,14 @@ fn creation_failure(endpoint: ChatEndpoint, error: CreationFacadeError) -> ChatF
     use StateMachineError as S;
 
     match error {
-        E::Database(_) | E::Delivery(_) => ChatFailure::storage(endpoint),
+        E::Database(ref db_err) => {
+            tracing::error!(?db_err, "createConversation database error");
+            ChatFailure::storage(endpoint)
+        }
+        E::Delivery(ref del_err) => {
+            tracing::error!(?del_err, "createConversation delivery error");
+            ChatFailure::storage(endpoint)
+        }
         E::Prelude(PreludeError::Authorization(error)) => {
             context::auth_repository_failure(endpoint, error)
         }

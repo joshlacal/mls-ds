@@ -1792,6 +1792,110 @@ async fn preview_expiry_cancels_pending_join_request_and_releases_key_package() 
     assert_eq!(package_status, "available");
 }
 
+#[tokio::test]
+async fn sweeper_cancels_join_requests_left_on_links_that_already_ended() {
+    let (_db, pool, router, runtime, fixture, admin, _) =
+        seed_group_env("chat_invite_links_").await;
+    let mut links = Vec::new();
+    for _ in 0..3 {
+        let link = create_invite_link_ok(
+            &pool,
+            &router,
+            &admin,
+            fixture.conversation_id,
+            DEFAULT_DS_DID,
+            "approvalRequired",
+            Some(5),
+            None,
+            None,
+        )
+        .await;
+        let requester = Identity::enroll(&pool, "active").await;
+        let package = requester.mint_key_package(Utc::now(), 24);
+        let (status, response) = redeem_invite_link_via_http(
+            &router,
+            &requester,
+            fixture.conversation_id,
+            link.invite_link_id,
+            &link.invite_secret,
+            DEFAULT_DS_DID,
+            &package,
+            true,
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["outcome"], "joinRequested");
+        links.push(link.invite_link_id);
+    }
+    let [rotated, exhausted, active] = links[..] else {
+        unreachable!()
+    };
+
+    // The state automatic rotation and a final use leave behind: link ended, request pending.
+    sqlx::query(
+        "UPDATE chat.chat_invite_links \
+            SET status = 'revoked', revoked_at = clock_timestamp(), \
+                terminal_at = clock_timestamp(), revoked_by_did = $2, \
+                revoked_seq = created_seq + 1, encrypted_preview = NULL, preview_nonce = NULL \
+          WHERE invite_link_id = $1",
+    )
+    .bind(rotated)
+    .bind(&admin.device.did)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE chat.chat_invite_links \
+            SET status = 'exhausted', use_count = max_uses, terminal_at = clock_timestamp(), \
+                encrypted_preview = NULL, preview_nonce = NULL \
+          WHERE invite_link_id = $1",
+    )
+    .bind(exhausted)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let sweeper = tokio::spawn(catbird_server::handlers::chat::run_chat_expiry_sweeper(
+        pool.clone(),
+        runtime,
+    ));
+    let request_state = |link_id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (String, bool, String)>(
+                "SELECT r.status, r.key_package_reserved, p.status \
+                   FROM chat.chat_join_requests r \
+                   JOIN chat.key_packages p ON p.key_package_ref = r.key_package_ref \
+                  WHERE r.invite_link_id = $1",
+            )
+            .bind(link_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while request_state(rotated).await.0 == "pending"
+            || request_state(exhausted).await.0 == "pending"
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("sweeper cancels both requests");
+    sweeper.abort();
+
+    for link_id in [rotated, exhausted] {
+        assert_eq!(
+            request_state(link_id).await,
+            ("linkRevoked".to_owned(), false, "available".to_owned())
+        );
+    }
+    let (status, reserved, _) = request_state(active).await;
+    assert_eq!((status.as_str(), reserved), ("pending", true));
+}
+
 // ============================================================================
 // TEST 4: Kicked-member guard (admin kick vs voluntary leave), allowlist,
 //         max 10 active links + replaceInviteLinkId, preview IP rate limit,

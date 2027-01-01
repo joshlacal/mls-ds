@@ -723,7 +723,6 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use chat_protocol::public_state::encode_public_tree_summary;
 use chat_protocol::repository::core::{
     hydrate_locked_conversation_head, hydrate_locked_creation_head,
     hydrate_locked_direct_conversation_lookup, hydrate_locked_invitation_quota,
@@ -734,6 +733,20 @@ use chat_protocol::repository::core::{
 use chat_protocol::snapshot::{
     PublicGroupSnapshotLeaf, PublicGroupSnapshotLifecycle, PublicGroupSnapshotTreeSummary,
 };
+
+/// Encodes a tree summary the way the server stores it for the direct and group
+/// conversations these suites seed. Only channels store hashed encryption keys.
+fn encode_group_tree_summary(
+    summary: &PublicGroupSnapshotTreeSummary,
+) -> Result<
+    chat_protocol::public_state::EncodedPublicTreeSummary,
+    chat_protocol::public_state::PublicStateError,
+> {
+    chat_protocol::public_state::encode_public_tree_summary_for_kind(
+        chat_protocol::state_machine::ConversationKind::Group,
+        summary,
+    )
+}
 
 // ---------------------------------------------------------------------------
 // Harness (seeders adapted verbatim from tests/chat_protocol_concurrency.rs so a
@@ -1193,7 +1206,7 @@ fn canonical_tree_summary() -> (Vec<u8>, [u8; 32]) {
             vec![0x46_u8; 1216],
         )],
     );
-    let (bytes, sha) = encode_public_tree_summary(&summary)
+    let (bytes, sha) = encode_group_tree_summary(&summary)
         .expect("canonical tree summary encodes")
         .into_parts();
     (bytes, sha)
@@ -3762,11 +3775,12 @@ mod historical_control_loader {
     use sqlx::PgPool;
     use uuid::Uuid;
 
+    use super::encode_group_tree_summary;
     use super::historical_control_path::{
         build_real_close_entry, build_real_corpus_creation_entry, build_real_creation_entry,
         RealCreationEntry,
     };
-    use crate::chat_protocol::public_state::{encode_public_tree_summary, ActivePublicState};
+    use crate::chat_protocol::public_state::ActivePublicState;
     use crate::chat_protocol::repository::core::{
         canonicalize_terminal_proof_hydration_rows, certify_no_terminal_proofs,
         derive_retained_metadata_provenance, hydrate_locked_conversation_head,
@@ -4621,7 +4635,7 @@ mod historical_control_loader {
                 vec![0xA9; 1_216],
             )],
         );
-        let (tree_bytes, tree_sha) = encode_public_tree_summary(&tree)
+        let (tree_bytes, tree_sha) = encode_group_tree_summary(&tree)
             .expect("terminal fixture tree is canonical")
             .into_parts();
 
@@ -5497,7 +5511,7 @@ mod historical_control_loader {
                     )
                 }
             };
-        let (tree_summary, tree_summary_sha) = encode_public_tree_summary(&tree)
+        let (tree_summary, tree_summary_sha) = encode_group_tree_summary(&tree)
             .expect("genesis tree summary is canonical")
             .into_parts();
         // Every authority-bearing entry/transition column is derived from the
@@ -6560,7 +6574,7 @@ mod historical_control_loader {
         use super::super::historical_control_path::{
             build_real_corpus_creation_entry, build_real_creation_entry, RealCreationEntry,
         };
-        use super::super::random_plc_did;
+        use super::super::{encode_group_tree_summary, random_plc_did};
         use super::reset_leave_leg::{
             build_real_commit_with_signed_at,
             build_real_control_request_entry_with_id_at_and_signed_at, build_real_reset_activation,
@@ -6571,9 +6585,9 @@ mod historical_control_loader {
             seed_real_creation_graph, seed_real_creation_graph_with_public_state_and_group_info,
         };
         use crate::chat_protocol::public_state::{
-            decode_public_tree_summary, encode_public_tree_summary, load_persisted_active_snapshot,
-            process_commit, rebind_active_snapshot, verify_genesis_group_info,
-            verify_recovery_welcome, ActivePublicState, GenesisGroupInfoExpectations,
+            decode_public_tree_summary, load_persisted_active_snapshot, process_commit,
+            rebind_active_snapshot, verify_genesis_group_info, verify_recovery_welcome,
+            ActivePublicState, GenesisGroupInfoExpectations,
         };
         use crate::chat_protocol::relationship_policy::{
             fixed_production_relationship_policy_config, AdmissionOperation, AdmissionRequest,
@@ -11838,6 +11852,7 @@ mod historical_control_loader {
                 };
                 let role = match participant.role {
                     ParticipantRole::Member => "member",
+                    ParticipantRole::Moderator => "moderator",
                     ParticipantRole::Admin => "admin",
                 };
                 let invited = participant.invitation.is_some();
@@ -15591,7 +15606,7 @@ mod historical_control_loader {
                 .expect("force lifecycle Acceptance constraints");
 
             let (acceptance_tree_summary, acceptance_tree_summary_sha256) =
-                encode_public_tree_summary(acceptance_state.binding().tree_summary())
+                encode_group_tree_summary(acceptance_state.binding().tree_summary())
                     .expect("encode independently verified Acceptance tree summary")
                     .into_parts();
             assert!(
@@ -16037,9 +16052,9 @@ mod historical_control_loader {
                         &target_registration,
                         candidate_package,
                         Vec::new(),
-                        &fulfillment_relationship,
+                        Some(&fulfillment_relationship),
                         &fulfillment_relationship_authority,
-                        &fulfillment_decision,
+                        Some(&fulfillment_decision),
                         &acceptance_trusted,
                     )
                     .expect_err("semantic mutation must fail the production fulfillment planner");
@@ -16084,9 +16099,9 @@ mod historical_control_loader {
                     &fulfillment_actor_registration,
                     wrong_target_package,
                     Vec::new(),
-                    &fulfillment_relationship,
+                    Some(&fulfillment_relationship),
                     &fulfillment_relationship_authority,
-                    &fulfillment_decision,
+                    Some(&fulfillment_decision),
                     &acceptance_trusted,
                 )
                 .expect_err("actor registration cannot substitute for recovery target");
@@ -16118,9 +16133,9 @@ mod historical_control_loader {
                     &target_registration,
                     reserved_package,
                     Vec::new(),
-                    &fulfillment_relationship,
+                    Some(&fulfillment_relationship),
                     &fulfillment_relationship_authority,
-                    &fulfillment_decision,
+                    Some(&fulfillment_decision),
                     &acceptance_trusted,
                 )
                 .expect("plan genuine lifecycle Fulfillment");
@@ -16225,7 +16240,7 @@ mod historical_control_loader {
                 .expect("force lifecycle Fulfillment constraints");
 
             let (fulfillment_tree_summary, fulfillment_tree_summary_sha256) =
-                encode_public_tree_summary(committed.binding().tree_summary())
+                encode_group_tree_summary(committed.binding().tree_summary())
                     .expect("encode independently verified Fulfillment tree summary")
                     .into_parts();
             assert!(
@@ -19092,9 +19107,9 @@ mod historical_control_loader {
                         recovery_request_mutation,
                         recovery_request_registration,
                         recovery_request_reservation,
-                        &recovery_relationship,
+                        Some(&recovery_relationship),
                         &recovery_request_relationship_authority,
-                        &recovery_decision,
+                        Some(&recovery_decision),
                         &prior_bound_recovery_trusted,
                     )
                     .expect("plan genuine prior-bound recovery request")
@@ -20268,7 +20283,9 @@ mod historical_control_loader {
                     reset_spines[1].4,
                     reset_activation.successor_public_state.snapshot()
                 );
-                let expected_successor_tree = encode_public_tree_summary(
+                let expected_successor_tree =
+                    crate::chat_protocol::public_state::encode_public_tree_summary_for_kind(
+                    crate::chat_protocol::state_machine::ConversationKind::Group,
                     reset_activation
                         .successor_public_state
                         .binding()
@@ -25254,7 +25271,7 @@ mod historical_control_loader {
                     vec![0x64; 1_216],
                 )],
             );
-            encode_public_tree_summary(&tree)
+            encode_group_tree_summary(&tree)
                 .expect("fixture tree summary is canonical")
                 .into_parts()
         }
@@ -29231,6 +29248,7 @@ mod historical_control_loader {
         use sqlx::{PgPool, Postgres, Transaction};
         use uuid::Uuid;
 
+        use super::super::encode_group_tree_summary;
         use super::super::historical_control_path::{build_real_creation_entry, RealCreationEntry};
         use super::recovery_leg::{
             commit_genuine_policy_acceptance_fulfillment_at, coordinate_json,
@@ -29238,7 +29256,7 @@ mod historical_control_loader {
         };
         use super::seed_real_creation_graph;
         use crate::chat_protocol::public_state::{
-            encode_public_tree_summary, verify_reset_successor_group_info, ActivePublicState,
+            verify_reset_successor_group_info, ActivePublicState,
             ResetSuccessorGroupInfoExpectations,
         };
         use crate::chat_protocol::repository::core::{
@@ -30436,7 +30454,7 @@ mod historical_control_loader {
                     vec![0x64_u8; 1_216],
                 )],
             );
-            let (tree_summary, tree_summary_sha256) = encode_public_tree_summary(&tree)
+            let (tree_summary, tree_summary_sha256) = encode_group_tree_summary(&tree)
                 .expect("staling tree summary canonical")
                 .into_parts();
 
@@ -34412,10 +34430,10 @@ mod leaf_hydration_leg {
     use sqlx::PgPool;
     use uuid::Uuid;
 
+    use super::encode_group_tree_summary;
     use super::{
         canonical_snapshot, clock_now_millis, commit_coherent_group_creation, seed_actor, seed_base,
     };
-    use crate::chat_protocol::public_state::encode_public_tree_summary;
     use crate::chat_protocol::repository::core::{
         hydrate_locked_public_state, load_leaf_hydration_rows, LeafHydrationError,
     };
@@ -34455,7 +34473,7 @@ mod leaf_hydration_leg {
                 encryption_key.clone(),
             )],
         );
-        let (tree_summary_bytes, tree_summary_sha256) = encode_public_tree_summary(&summary)
+        let (tree_summary_bytes, tree_summary_sha256) = encode_group_tree_summary(&summary)
             .expect("coherent tree summary encodes")
             .into_parts();
         let conversation_id = commit_coherent_group_creation(
@@ -34605,10 +34623,8 @@ mod real_tree_genesis_seed {
     use sqlx::PgPool;
     use uuid::Uuid;
 
-    use super::{clock_now, clock_now_millis, random_plc_did};
-    use crate::chat_protocol::public_state::{
-        encode_public_tree_summary, load_persisted_active_snapshot,
-    };
+    use super::{clock_now, clock_now_millis, encode_group_tree_summary, random_plc_did};
+    use crate::chat_protocol::public_state::load_persisted_active_snapshot;
     use crate::chat_protocol::repository::core::{
         hydrate_locked_public_state, load_leaf_hydration_rows, LeafHydrationError,
     };
@@ -34782,7 +34798,7 @@ mod real_tree_genesis_seed {
         let snapshot = corpus_file("genesis-public-state.bin");
         let snapshot_sha256 = Sha256::digest(&snapshot).to_vec();
         let tree_summary = structural_genesis_tree_summary(&snapshot);
-        let (tree_summary_bytes, tree_summary_sha256) = encode_public_tree_summary(&tree_summary)
+        let (tree_summary_bytes, tree_summary_sha256) = encode_group_tree_summary(&tree_summary)
             .expect("structural tree summary encodes")
             .into_parts();
         let coordinate = genesis_coordinate();

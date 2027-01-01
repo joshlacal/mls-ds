@@ -91,6 +91,7 @@ impl ParticipantStatus {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ParticipantRole {
     Member,
+    Moderator,
     Admin,
 }
 
@@ -98,6 +99,7 @@ impl ParticipantRole {
     fn as_str(self) -> &'static str {
         match self {
             Self::Member => "member",
+            Self::Moderator => "moderator",
             Self::Admin => "admin",
         }
     }
@@ -1071,7 +1073,7 @@ pub(crate) enum LeafRecoveryKind {
         replaced_leaf_period_id: Uuid,
     },
     JoinAdd {
-        invite_link_id: Uuid,
+        invite_link_id: Option<Uuid>,
         join_request_id: Option<Uuid>,
     },
 }
@@ -1100,7 +1102,7 @@ impl LeafRecoveryKind {
 
     fn invite_link_id(&self) -> Option<Uuid> {
         match self {
-            Self::JoinAdd { invite_link_id, .. } => Some(*invite_link_id),
+            Self::JoinAdd { invite_link_id, .. } => *invite_link_id,
             Self::Add | Self::Replace { .. } => None,
         }
     }
@@ -1711,13 +1713,6 @@ impl PackageStatus {
 #[derive(Clone, Debug)]
 pub(crate) enum PackageSuccessor {
     Reserve,
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "transition enum variant exercised by unit or test-support suites"
-        )
-    )]
     Reactivate,
     Consume {
         terminal_transition_id: Uuid,
@@ -2721,6 +2716,7 @@ pub(crate) enum GenerationStateKind {
     InviteLinkRevoked,
     InviteLinkRedemption,
     JoinRequestApproved,
+    SetWorkspaceBinding,
 }
 
 impl GenerationStateKind {
@@ -2739,6 +2735,7 @@ impl GenerationStateKind {
             Self::InviteLinkRevoked => "inviteLinkRevoke",
             Self::InviteLinkRedemption => "inviteLinkRedeem",
             Self::JoinRequestApproved => "joinRequestApprove",
+            Self::SetWorkspaceBinding => "setWorkspaceBinding",
         }
     }
 }
@@ -2812,6 +2809,7 @@ pub(crate) enum TransitionKind {
     AcceptConversation,
     Metadata,
     LeafRecovery,
+    BatchMembershipFulfillment,
     LeaveCommit,
     LeavePolicy,
     CloseConversation,
@@ -2820,6 +2818,7 @@ pub(crate) enum TransitionKind {
     InviteLinkRevoked,
     InviteLinkRedemption,
     JoinRequestApproved,
+    SetWorkspaceBinding,
 }
 
 impl TransitionKind {
@@ -2831,6 +2830,7 @@ impl TransitionKind {
             Self::AcceptConversation => "acceptConversation",
             Self::Metadata => "metadata",
             Self::LeafRecovery => "leafRecovery",
+            Self::BatchMembershipFulfillment => "batchMembershipFulfillment",
             Self::LeaveCommit => "leaveCommit",
             Self::LeavePolicy => "leavePolicy",
             Self::CloseConversation => "closeConversation",
@@ -2839,6 +2839,7 @@ impl TransitionKind {
             Self::InviteLinkRevoked => "inviteLinkRevoke",
             Self::InviteLinkRedemption => "inviteLinkRedeem",
             Self::JoinRequestApproved => "joinRequestApprove",
+            Self::SetWorkspaceBinding => "setWorkspaceBinding",
         }
     }
 }
@@ -2848,6 +2849,7 @@ impl TransitionKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TransitionActorRole {
     Member,
+    Moderator,
     Admin,
 }
 
@@ -2855,6 +2857,7 @@ impl TransitionActorRole {
     fn as_str(self) -> &'static str {
         match self {
             Self::Member => "member",
+            Self::Moderator => "moderator",
             Self::Admin => "admin",
         }
     }
@@ -2990,6 +2993,7 @@ pub(crate) enum ConversationHeadKind {
         direct_did_high: String,
     },
     Group,
+    Channel,
 }
 
 impl ConversationHeadKind {
@@ -2997,6 +3001,7 @@ impl ConversationHeadKind {
         match self {
             Self::Direct { .. } => "direct",
             Self::Group => "group",
+            Self::Channel => "channel",
         }
     }
 
@@ -3006,7 +3011,7 @@ impl ConversationHeadKind {
                 direct_did_low,
                 direct_did_high,
             } => (Some(direct_did_low), Some(direct_did_high)),
-            Self::Group => (None, None),
+            Self::Group | Self::Channel => (None, None),
         }
     }
 }

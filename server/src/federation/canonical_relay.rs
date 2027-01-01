@@ -4491,7 +4491,10 @@ pub async fn coordinator_handle_message(
         FederationError::Forbidden("actor is not a participant in this conversation".into())
     })?;
 
-    if !current_membership || status != "active" || (role != "member" && role != "admin") {
+    if !current_membership
+        || status != "active"
+        || !matches!(role.as_str(), "member" | "moderator" | "admin")
+    {
         return Err(FederationError::Forbidden(
             "actor is not an active member in this conversation".into(),
         ));

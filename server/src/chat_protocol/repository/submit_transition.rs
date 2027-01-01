@@ -129,7 +129,9 @@ pub(crate) struct SubmitTransitionCanonicalResponse {
 }
 
 impl SubmitTransitionCanonicalResponse {
-    fn new(bytes: Vec<u8>) -> Result<Self, SubmitTransitionFacadeError> {
+    pub(in crate::chat_protocol::repository) fn new(
+        bytes: Vec<u8>,
+    ) -> Result<Self, SubmitTransitionFacadeError> {
         if bytes.is_empty() {
             return Err(SubmitTransitionFacadeError::InvalidCanonicalMaterial);
         }
@@ -302,7 +304,10 @@ impl SubmitTransitionTransactionOutcome {
         self.event_position
     }
 
-    fn first(response: SubmitTransitionCanonicalResponse, event_position: Option<i64>) -> Self {
+    pub(in crate::chat_protocol::repository) fn first(
+        response: SubmitTransitionCanonicalResponse,
+        event_position: Option<i64>,
+    ) -> Self {
         Self {
             status: COMPLETED_STATUS,
             response_bytes: response.bytes,
@@ -310,7 +315,9 @@ impl SubmitTransitionTransactionOutcome {
         }
     }
 
-    fn replay(response: CompletedIdempotentResponse) -> Self {
+    pub(in crate::chat_protocol::repository) fn replay(
+        response: CompletedIdempotentResponse,
+    ) -> Self {
         Self {
             status: response.status(),
             response_bytes: response.response_bytes().to_vec().into_boxed_slice(),
@@ -477,28 +484,37 @@ pub(crate) async fn execute_prepared_submit_transition<T: PublicTransport>(
             authority,
             reservation,
         } => {
-            execute_first_submit_transition(
-                transaction,
-                authority,
-                reservation,
-                relationship_authority,
-                i13_signer,
-                routing,
-                remote_commit,
-                prefetched,
-            )
+            crate::chat_protocol::box_fut(|| {
+                execute_first_submit_transition(
+                    transaction,
+                    authority,
+                    reservation,
+                    relationship_authority,
+                    i13_signer,
+                    routing,
+                    remote_commit,
+                    prefetched,
+                )
+            })
             .await
         }
         PreparedSignedOperationState::Replay { authority, replay } => {
-            let locked =
-                lock_signed_operation_replay_authority(transaction, authority, replay).await?;
-            let (proof, expected_response) =
-                lock_submit_transition_replay_post_state(transaction, &locked).await?;
+            let locked = crate::chat_protocol::box_fut(|| {
+                lock_signed_operation_replay_authority(transaction, authority, replay)
+            })
+            .await?;
+            let (proof, expected_response) = crate::chat_protocol::box_fut(|| {
+                lock_submit_transition_replay_post_state(transaction, &locked)
+            })
+            .await?;
             let expected_sha256 = *proof.expected_response_sha256();
             let expected_status = proof.expected_status();
             let wrapped =
                 super::prelude::SignedOperationReplayPostStateProof::SubmitTransition(proof);
-            let completed = release_signed_operation_replay(transaction, locked, wrapped).await?;
+            let completed = crate::chat_protocol::box_fut(|| {
+                release_signed_operation_replay(transaction, locked, wrapped)
+            })
+            .await?;
             if completed.status() != expected_status
                 || completed.response_sha256() != &expected_sha256
                 || <[u8; 32]>::from(Sha256::digest(completed.response_bytes())) != expected_sha256
@@ -532,11 +548,14 @@ async fn execute_first_submit_transition<T: PublicTransport>(
                 .map_err(|_| SubmitTransitionFacadeError::InvalidCanonicalMaterial)?;
         }
     }
-    let scope =
+    let scope = crate::chat_protocol::box_fut(|| {
         discover_submit_transition_identity_scope(transaction, &authority, admitted, &parsed)
-            .await?;
-    let prelude =
-        prepare_identity_scope_prelude(transaction, &authority, reservation, scope).await?;
+    })
+    .await?;
+    let prelude = crate::chat_protocol::box_fut(|| {
+        prepare_identity_scope_prelude(transaction, &authority, reservation, scope)
+    })
+    .await?;
     let mutation = {
         let scope_authority = prelude.scope_authority();
         validate_locked_scope(transaction, scope_authority, admitted, &parsed).await?;
@@ -566,11 +585,13 @@ async fn execute_first_submit_transition<T: PublicTransport>(
         authority.trusted_instant().clone()
     };
 
-    let aggregate = hydrate_locked_conversation_state(
-        transaction,
-        Uuid::from_bytes(*parsed.prior.conversation_id()),
-        effective_instant.datetime(),
-    )
+    let aggregate = crate::chat_protocol::box_fut(|| {
+        hydrate_locked_conversation_state(
+            transaction,
+            Uuid::from_bytes(*parsed.prior.conversation_id()),
+            effective_instant.datetime(),
+        )
+    })
     .await?;
     if aggregate.head().transaction_id() != scope_authority.transaction_id()
         || aggregate.head().prior_coordinate() != Some(&parsed.prior)
@@ -840,6 +861,10 @@ pub(in crate::chat_protocol::repository) fn control_kind(
         SignedMutationKind::PolicyTransition => Ok(ControlEntryKind::Policy),
         SignedMutationKind::MetadataTransition => Ok(ControlEntryKind::Metadata),
         SignedMutationKind::LeaveCommitFulfillment => Ok(ControlEntryKind::LeaveCommitFulfillment),
+        SignedMutationKind::BatchMembershipFulfillment => {
+            Ok(ControlEntryKind::BatchMembershipFulfillment)
+        }
+        SignedMutationKind::SetWorkspaceBinding => Ok(ControlEntryKind::SetWorkspaceBinding),
         _ => Err(SubmitTransitionFacadeError::UnsupportedMutation),
     }
 }
@@ -939,6 +964,16 @@ pub(crate) fn parse_submit_transition(
             value.prior(),
             Vec::new(),
         ),
+        VerifiedMutationProjection::BatchMembershipFulfillment(value) => (
+            Uuid::from_bytes(*value.transition_id().as_bytes()),
+            value.prior(),
+            Vec::new(),
+        ),
+        VerifiedMutationProjection::SetWorkspaceBinding(value) => (
+            Uuid::from_bytes(*value.transition_id().as_bytes()),
+            value.prior(),
+            Vec::new(),
+        ),
         _ => return Err(SubmitTransitionFacadeError::UnsupportedMutation),
     };
     let idempotency_key = match mutation.projection() {
@@ -946,6 +981,8 @@ pub(crate) fn parse_submit_transition(
         VerifiedMutationProjection::PolicyTransition(value) => value.body(),
         VerifiedMutationProjection::MetadataTransition(value) => value.body(),
         VerifiedMutationProjection::LeaveCommitFulfillment(value) => value.body(),
+        VerifiedMutationProjection::BatchMembershipFulfillment(value) => value.body(),
+        VerifiedMutationProjection::SetWorkspaceBinding(value) => value.body(),
         _ => return Err(SubmitTransitionFacadeError::UnsupportedMutation),
     };
     let idempotency_key = match idempotency_key.get("idempotencyKey") {
@@ -968,7 +1005,7 @@ pub(crate) fn parse_submit_transition(
     })
 }
 
-fn parse_coordinate(
+pub(super) fn parse_coordinate(
     value: &ClosedObjectRef<'_>,
 ) -> Result<PublicGroupSnapshotCoordinate, SubmitTransitionFacadeError> {
     let conversation_id = match value.get("conversationId") {
@@ -1035,6 +1072,28 @@ async fn discover_submit_transition_identity_scope_for_actor(
     actor_device_id: Uuid,
     add_principals: &[String],
 ) -> Result<CanonicalLockScope, SubmitTransitionFacadeError> {
+    let conversation_kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM chat.conversations WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    if conversation_kind.as_deref() == Some("channel") {
+        let mut principals = vec![actor_did.to_owned()];
+        principals.extend(add_principals.iter().cloned());
+        let seed = CanonicalLockScope::new(
+            principals,
+            vec![CanonicalDeviceIdentity::new(actor_did, actor_device_id)],
+        )?;
+        return discover_conversation_event_lock_scope(
+            transaction,
+            conversation_id,
+            &seed,
+            add_principals,
+            false,
+        )
+        .await
+        .map_err(SubmitTransitionFacadeError::from);
+    }
     let principals: Vec<String> = sqlx::query_scalar(
         r#"
         SELECT user_did
@@ -1407,8 +1466,13 @@ struct ReplayWelcomeRow {
     epoch: i64,
     group_context_hash: Vec<u8>,
     confirmation_tag: Vec<u8>,
-    wrapper_bytes: Vec<u8>,
+    wrapper_bytes: Option<Vec<u8>>,
     wrapper_sha256: Vec<u8>,
+    encrypted_group_secrets_bytes: Option<Vec<u8>>,
+    encrypted_group_secrets_sha256: Option<Vec<u8>>,
+    shared_encrypted_group_info_sha256: Option<Vec<u8>>,
+    shared_ciphersuite: Option<i32>,
+    shared_encrypted_group_info_bytes: Option<Vec<u8>>,
     created_at: DateTime<Utc>,
     recipient_did: String,
     recipient_device_id: Uuid,
@@ -1419,7 +1483,7 @@ struct ReplayWelcomeRow {
     terminal_at: Option<DateTime<Utc>>,
 }
 
-async fn lock_submit_transition_replay_post_state(
+pub(in crate::chat_protocol::repository) async fn lock_submit_transition_replay_post_state(
     transaction: &mut Transaction<'_, Postgres>,
     locked: &LockedSignedOperationReplayAuthority,
 ) -> Result<
@@ -1508,11 +1572,18 @@ async fn lock_submit_transition_replay_post_state(
         SELECT wb.welcome_id,wb.conversation_id,wb.transition_id,wb.entry_seq,
                wb.generation,wb.state_version,wb.group_id,wb.epoch,
                wb.group_context_hash,wb.confirmation_tag,wb.wrapper_bytes,
-               wb.wrapper_sha256,wb.created_at,wd.recipient_did,
+               wb.wrapper_sha256,wb.encrypted_group_secrets_bytes,
+               wb.encrypted_group_secrets_sha256,
+               wb.shared_encrypted_group_info_sha256,
+               sgi.ciphersuite::INTEGER AS shared_ciphersuite,
+               sgi.encrypted_group_info_bytes AS shared_encrypted_group_info_bytes,
+               wb.created_at,wd.recipient_did,
                wd.recipient_device_id,wd.recovery_request_id,wd.key_package_ref,
                wd.expires_at,wd.status,wd.terminal_at
           FROM chat.welcome_bundles wb
           JOIN chat.welcome_deliveries wd ON wd.welcome_id=wb.welcome_id
+          LEFT JOIN chat.welcome_shared_group_info sgi
+            ON sgi.bundle_welcome_id=wb.shared_group_info_id
          WHERE wb.transition_id=$1
          ORDER BY wd.recipient_did,uuid_send(wd.recipient_device_id),
                   wd.key_package_ref,uuid_send(wb.welcome_id)
@@ -1595,11 +1666,12 @@ fn validate_replay_transition(
         decode_and_verify_signed_mutation(&transition.signed_request_bytes, signing_public_key)?;
     let expected_kind = persisted_transition_kind(mutation.kind())?;
     let expected_state_kind = match mutation.kind() {
-        SignedMutationKind::CommitTransition | SignedMutationKind::LeaveCommitFulfillment => {
-            "commit"
-        }
+        SignedMutationKind::CommitTransition
+        | SignedMutationKind::LeaveCommitFulfillment
+        | SignedMutationKind::BatchMembershipFulfillment => "commit",
         SignedMutationKind::PolicyTransition => "policy",
         SignedMutationKind::MetadataTransition => "metadata",
+        SignedMutationKind::SetWorkspaceBinding => "setWorkspaceBinding",
         _ => return Err(SubmitTransitionFacadeError::UnsupportedMutation),
     };
     let prior_generation = i64::try_from(parsed.prior.generation())
@@ -1614,7 +1686,10 @@ fn validate_replay_transition(
         || transition.actor_key_id != mutation.key_id().as_str()
         || u64::try_from(transition.actor_auth_generation).ok() != Some(mutation.auth_generation())
         || transition.actor_device_status != "active"
-        || !matches!(transition.actor_role.as_str(), "admin" | "member")
+        || !matches!(
+            transition.actor_role.as_str(),
+            "admin" | "moderator" | "member"
+        )
         || transition.signed_request_bytes
             != mutation
                 .accepted_wrapper_bytes()
@@ -1702,6 +1777,8 @@ fn persisted_transition_kind(
         SignedMutationKind::PolicyTransition => Ok("policy"),
         SignedMutationKind::MetadataTransition => Ok("metadata"),
         SignedMutationKind::LeaveCommitFulfillment => Ok("leaveCommit"),
+        SignedMutationKind::BatchMembershipFulfillment => Ok("batchMembershipFulfillment"),
+        SignedMutationKind::SetWorkspaceBinding => Ok("setWorkspaceBinding"),
         _ => Err(SubmitTransitionFacadeError::UnsupportedMutation),
     }
 }
@@ -1717,11 +1794,11 @@ fn replay_successor_coordinate(
         || !matches!(row.lifecycle.as_str(), "active" | "superseded")
         || !matches!(
             row.state_kind.as_str(),
-            "commit" | "policy" | "metadata" | "leavePolicy"
+            "commit" | "policy" | "metadata" | "leavePolicy" | "setWorkspaceBinding"
         )
         || row.snapshot_sha256.len() != 32
         || row.tree_summary_sha256.len() != 32
-        || !(1..=100).contains(&row.leaf_count)
+        || !(1..=2_000).contains(&row.leaf_count)
         || !row
             .created_at
             .timestamp_subsec_nanos()
@@ -1777,6 +1854,13 @@ fn replay_welcome_json(
             }
             _ => false,
         };
+        let resolved_wrapper_bytes = super::inventory::resolve_welcome_wrapper_bytes(
+            row.wrapper_bytes.clone(),
+            row.shared_ciphersuite,
+            row.encrypted_group_secrets_bytes.as_deref(),
+            row.shared_encrypted_group_info_bytes.as_deref(),
+        )
+        .map_err(|_| SubmitTransitionFacadeError::InvalidCanonicalMaterial)?;
         if row.welcome_id.get_version_num() != 4
             || row.conversation_id != transition.conversation_id
             || row.transition_id != transition.transition_id
@@ -1787,8 +1871,8 @@ fn replay_welcome_json(
             || protocol_u64(row.epoch)? != successor.epoch()
             || row.group_context_hash.as_slice() != successor.group_context_hash()
             || row.confirmation_tag.as_slice() != successor.confirmation_tag()
-            || row.wrapper_bytes.is_empty()
-            || Sha256::digest(&row.wrapper_bytes).as_slice() != row.wrapper_sha256
+            || resolved_wrapper_bytes.is_empty()
+            || Sha256::digest(&resolved_wrapper_bytes).as_slice() != row.wrapper_sha256
             || row.created_at != transition.accepted_at
             || row.recipient_device_id.get_version_num() != 4
             || row.recovery_request_id.get_version_num() != 4
@@ -1798,13 +1882,13 @@ fn replay_welcome_json(
         {
             return Err(SubmitTransitionFacadeError::InvalidCanonicalMaterial);
         }
-        output.push(json!({
+        let mut view = json!({
             "welcomeId": row.welcome_id.hyphenated().to_string(),
             "conversationId": row.conversation_id.hyphenated().to_string(),
             "transitionSeq": row.entry_seq,
             "coordinates": coordinate_json(successor)?,
             "status": "pending",
-            "opaqueWelcome": {"$bytes": STANDARD.encode(&row.wrapper_bytes)},
+            "opaqueWelcome": {"$bytes": STANDARD.encode(&resolved_wrapper_bytes)},
             "sha256": {"$bytes": STANDARD.encode(&row.wrapper_sha256)},
             "recipientDid": row.recipient_did,
             "recipientDeviceId": row.recipient_device_id.hyphenated().to_string(),
@@ -1813,7 +1897,23 @@ fn replay_welcome_json(
                 "keyPackageRef": {"$bytes": STANDARD.encode(&row.key_package_ref)},
             },
             "expiresAt": canonical_datetime(row.expires_at),
-        }));
+        });
+        if let (Some(shared_hash), Some(egs_hash)) = (
+            row.shared_encrypted_group_info_sha256.as_deref(),
+            row.encrypted_group_secrets_sha256.as_deref(),
+        ) {
+            if let Some(obj) = view.as_object_mut() {
+                obj.insert(
+                    "sharedEncryptedGroupInfoSha256".to_owned(),
+                    json!({"$bytes": STANDARD.encode(shared_hash)}),
+                );
+                obj.insert(
+                    "encryptedGroupSecretsSha256".to_owned(),
+                    json!({"$bytes": STANDARD.encode(egs_hash)}),
+                );
+            }
+        }
+        output.push(view);
     }
     Ok(output)
 }
@@ -1931,15 +2031,21 @@ fn submit_replay_post_state_digest(
         digest.update(row.epoch.to_be_bytes());
         digest.update(row.created_at.timestamp_millis().to_be_bytes());
         for bytes in [
-            &row.group_id,
-            &row.group_context_hash,
-            &row.confirmation_tag,
-            &row.wrapper_bytes,
-            &row.wrapper_sha256,
+            &row.group_id[..],
+            &row.group_context_hash[..],
+            &row.confirmation_tag[..],
+            row.wrapper_bytes
+                .as_deref()
+                .or(row.encrypted_group_secrets_bytes.as_deref())
+                .unwrap_or(&[]),
+            row.shared_encrypted_group_info_sha256
+                .as_deref()
+                .unwrap_or(&[]),
+            &row.wrapper_sha256[..],
             row.recipient_did.as_bytes(),
             row.recipient_device_id.as_bytes(),
             row.recovery_request_id.as_bytes(),
-            &row.key_package_ref,
+            &row.key_package_ref[..],
             row.status.as_bytes(),
         ] {
             bind_bytes(&mut digest, bytes);

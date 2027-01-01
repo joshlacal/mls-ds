@@ -285,6 +285,23 @@ use uuid::Uuid;
 /// method in the DID document so archived receipts remain verifiable.
 pub const RECEIPT_VERIFICATION_METHOD: &str = "did:web:chat.catbird.blue#mls-receipt-1";
 
+/// JWT `typ` header for sequencer-signed Partridge v2 Channel Archive Indexer
+/// membership tokens (`blue.catbird.chat.getChannelArchiveToken`, Spec §7.2).
+pub const CHANNEL_ARCHIVE_TOKEN_JWT_TYP: &str = "catbird-channel-archive-token+jwt";
+
+/// Fixed lifetime (300 seconds) for sequencer-signed channel archive tokens.
+pub const CHANNEL_ARCHIVE_TOKEN_TTL_SECS: i64 = 300;
+
+/// Minted short-lived channel archive token signed by `sequencerDid#mls-receipt-N`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MintedChannelArchiveToken {
+    pub token: String,
+    pub sequencer_did: String,
+    pub kid: String,
+    pub audience: String,
+    pub expires_at: DateTime<Utc>,
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ReceiptConfigError {
     #[error("RECEIPT_ISSUANCE_MODE must be disabled or issue")]
@@ -1041,10 +1058,12 @@ fn terminal_close_mutation(
         || prior_conversation != Some(conversation_id)
         || entry.get("$type").and_then(Value::as_str)
             != Some("blue.catbird.chat.defs#conversationCloseEntry")
-        || entry
-            .pointer("/signedRequest/body/conversationKind")
-            .and_then(Value::as_str)
-            != Some("group")
+        || !matches!(
+            entry
+                .pointer("/signedRequest/body/conversationKind")
+                .and_then(Value::as_str),
+            Some("group" | "channel")
+        )
     {
         return Err("terminal close authority requires the exact group close entry".to_string());
     }
@@ -1131,6 +1150,8 @@ pub(crate) fn control_receipt_coordinate<'a>(
         | K::Creation
         | K::ParticipantAcceptance
         | K::LeafRecoveryFulfillment
+        | K::BatchMembershipFulfillment
+        | K::SetWorkspaceBinding
         | K::ZeroLeafLeave
         | K::LeaveCommitFulfillment
         | K::InviteLinkCreate
@@ -1509,6 +1530,74 @@ impl I13ReceiptSigner {
             return Err("control entry already carries a sequencer receipt".into());
         }
         serde_json::to_vec(&entry).map_err(|error| error.to_string())
+    }
+
+    /// Mint a short-lived (300 s) channel-membership JWT for `archive-indexer`
+    /// (`blue.catbird.chat.getChannelArchiveToken`, Spec §7.2 / Dec 28 §5.1).
+    ///
+    /// Always signed with this sequencer's dedicated `#mls-receipt-N` low-S
+    /// ES256 key (`typ = "catbird-channel-archive-token+jwt"`).
+    pub fn sign_channel_archive_token(
+        &self,
+        conversation_id: Uuid,
+        generation: u64,
+        member_did: &str,
+        actor_device_id: Uuid,
+        archive_indexer_did: &str,
+        issued_at: DateTime<Utc>,
+    ) -> Result<MintedChannelArchiveToken, String> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+        let (_, fragment) = self
+            .key_id
+            .split_once('#')
+            .ok_or_else(|| "receipt key_id missing #fragment".to_owned())?;
+        let header_kid = format!("#{fragment}");
+        let iat = issued_at.timestamp();
+        let exp = iat
+            .checked_add(CHANNEL_ARCHIVE_TOKEN_TTL_SECS)
+            .ok_or_else(|| "archive token expiry timestamp overflow".to_owned())?;
+        let expires_at = DateTime::<Utc>::from_timestamp(exp, 0)
+            .ok_or_else(|| "archive token expires_at out of range".to_owned())?;
+
+        let header = serde_json::json!({
+            "alg": "ES256",
+            "typ": CHANNEL_ARCHIVE_TOKEN_JWT_TYP,
+            "kid": header_kid,
+        });
+        let claims = serde_json::json!({
+            "iss": self.sequencer_did,
+            "aud": archive_indexer_did,
+            "sub": conversation_id.hyphenated().to_string(),
+            "gen": generation,
+            "did": member_did,
+            "deviceId": actor_device_id.hyphenated().to_string(),
+            "iat": iat,
+            "exp": exp,
+            "jti": Uuid::new_v4().hyphenated().to_string(),
+        });
+        let header_bytes = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
+        let claims_bytes = serde_json::to_vec(&claims).map_err(|e| e.to_string())?;
+        let signing_input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header_bytes),
+            URL_SAFE_NO_PAD.encode(claims_bytes)
+        );
+        let raw_sig: Signature =
+            p256::ecdsa::signature::Signer::sign(&self.signing_key, signing_input.as_bytes());
+        let low_s = raw_sig.normalize_s();
+        let token = format!(
+            "{signing_input}.{}",
+            URL_SAFE_NO_PAD.encode(low_s.to_bytes())
+        );
+
+        Ok(MintedChannelArchiveToken {
+            token,
+            sequencer_did: self.sequencer_did.clone(),
+            kid: self.key_id.clone(),
+            audience: archive_indexer_did.to_owned(),
+            expires_at,
+        })
     }
 
     /// Project a `SignedSequencerReceipt` + `generation` into the canonical `blue.catbird.chat.defs#sequencerReceipt` JSON object (bare base64 for internal storage; `present_endpoint_output` / `encode_canonical_generated_chat_json_v1` wrap `$bytes` on wire).
@@ -3142,6 +3231,65 @@ mod tests {
         ] {
             assert!(AccountDeletion::from_entry(&changed).is_err(), "{changed}");
         }
+    }
+    #[test]
+    fn channel_archive_token_jwt_is_low_s_es256_300s_and_verifies() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let sk = SigningKey::from_bytes((&[0x53_u8; 32]).into()).unwrap();
+        let vk = *sk.verifying_key();
+        let signer = I13ReceiptSigner::new_with_key_id(
+            sk,
+            "did:web:chat.catbird.blue".to_owned(),
+            "did:web:chat.catbird.blue#mls-receipt-2".to_owned(),
+        )
+        .unwrap();
+        let convo = Uuid::new_v4();
+        let dev = Uuid::new_v4();
+        let issued_at = DateTime::parse_from_rfc3339("2026-12-29T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let minted = signer
+            .sign_channel_archive_token(
+                convo,
+                3,
+                "did:plc:alice1234567890abcdefghi",
+                dev,
+                "did:web:archive.catbird.blue",
+                issued_at,
+            )
+            .unwrap();
+        assert_eq!(minted.sequencer_did, "did:web:chat.catbird.blue");
+        assert_eq!(minted.kid, "did:web:chat.catbird.blue#mls-receipt-2");
+        assert_eq!(minted.audience, "did:web:archive.catbird.blue");
+        assert_eq!(
+            minted.expires_at.timestamp(),
+            issued_at.timestamp() + CHANNEL_ARCHIVE_TOKEN_TTL_SECS
+        );
+
+        let parts: Vec<&str> = minted.token.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let hdr: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
+        let claims: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+        let sig_bytes = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+        let sig = Signature::from_slice(&sig_bytes).unwrap();
+        assert_eq!(sig.normalize_s(), sig, "must be canonical low-S");
+        vk.verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig)
+            .unwrap();
+        assert_eq!(hdr["alg"], "ES256");
+        assert_eq!(hdr["typ"], CHANNEL_ARCHIVE_TOKEN_JWT_TYP);
+        assert_eq!(hdr["kid"], "#mls-receipt-2");
+        assert_eq!(claims["iss"], "did:web:chat.catbird.blue");
+        assert_eq!(claims["aud"], "did:web:archive.catbird.blue");
+        assert_eq!(claims["sub"], convo.hyphenated().to_string());
+        assert_eq!(claims["gen"], 3);
+        assert_eq!(claims["did"], "did:plc:alice1234567890abcdefghi");
+        assert_eq!(claims["deviceId"], dev.hyphenated().to_string());
+        assert_eq!(
+            claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+            300
+        );
     }
 }
 

@@ -18,7 +18,7 @@ use crate::federation::receipt::{control_receipt_input, verify_control_receipt};
 pub(crate) struct RelayedRedemption<'a> {
     pub(crate) sequencer_did: &'a str,
     pub(crate) conversation_id: Uuid,
-    pub(crate) invite_link_id: Uuid,
+    pub(crate) invite_link_id: Option<Uuid>,
     /// The exact signed request bytes the member submitted.
     pub(crate) signed_request: &'a [u8],
     /// The member's device key that signed them.
@@ -132,7 +132,7 @@ fn verify_join_requested(
         .and_then(Value::as_str)
         .and_then(|encoded| STANDARD.decode(encoded).ok());
     if uuid_at(reply, "/joinRequest/conversationId") != Some(redemption.conversation_id)
-        || uuid_at(reply, "/joinRequest/inviteLinkId") != Some(redemption.invite_link_id)
+        || uuid_at(reply, "/joinRequest/inviteLinkId") != redemption.invite_link_id
         || digest.as_deref() != Some(relayed_digest(redemption)?.as_slice())
     {
         return Err(unproven("the join request is not for this redemption"));

@@ -1,0 +1,105 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.chat.getRatchetTree",
+  "description": "Fetches the immutable raw TLS-serialized RFC 9420 RatchetTree bytes for a channel epoch referenced by an unexpired Welcome (at most 24 h Welcome TTL on channel). Relayed S2S per D1 when sequencerDid differs from the caller's home delivery service. Clients MUST verify SHA-256 tree_hash(fetched_tree) == GroupContext.tree_hash from the decrypted Welcome before installing the group (O8).",
+  "defs": {
+    "main": {
+      "type": "query",
+      "parameters": {
+        "type": "params",
+        "required": [
+          "actorDeviceId",
+          "conversationId",
+          "generation",
+          "epoch",
+          "treeHash"
+        ],
+        "properties": {
+          "actorDeviceId": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 36,
+            "description": "Canonical lowercase hyphenated RFC 4122-variant UUIDv4 device ID."
+          },
+          "conversationId": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 36,
+            "description": "Canonical lowercase hyphenated RFC 4122-variant UUIDv4 conversation ID."
+          },
+          "generation": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "epoch": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "treeHash": {
+            "type": "string",
+            "minLength": 43,
+            "maxLength": 64,
+            "description": "Encoded 32-byte GroupContext.tree_hash identifying the exact epoch ratchet tree (64-char lowercase hex or 43-char base64url-without-padding)."
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/octet-stream",
+        "description": "Immutable raw TLS-serialized RFC 9420 RatchetTree bytes."
+      },
+      "errors": [
+        {
+          "name": "AccessOutsideMembershipInterval"
+        },
+        {
+          "name": "ConversationNotFound"
+        },
+        {
+          "name": "RatchetTreeNotFound"
+        },
+        {
+          "name": "RatchetTreeExpired"
+        },
+        {
+          "name": "CutoverRequired"
+        },
+        {
+          "name": "DeviceNotRegistered"
+        },
+        {
+          "name": "DeviceRevoked"
+        },
+        {
+          "name": "FederationRelayUnavailable"
+        },
+        {
+          "name": "InvalidRequest"
+        },
+        {
+          "name": "NotEntitled"
+        },
+        {
+          "name": "AccountSessionExpired"
+        },
+        {
+          "name": "NotAuthorized"
+        },
+        {
+          "name": "AccountTakedown",
+          "description": "The operator has taken this account down. Only deleting the account's own data is still allowed."
+        },
+        {
+          "name": "DeviceBindingMismatch"
+        },
+        {
+          "name": "ProtocolUpgradeRequired"
+        },
+        {
+          "name": "RateLimited"
+        }
+      ]
+    }
+  }
+}

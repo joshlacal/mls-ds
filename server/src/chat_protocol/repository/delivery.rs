@@ -1120,9 +1120,157 @@ pub(super) async fn lock_event_recipients(
         .collect())
 }
 
+/// Register one channel-scoped event in `chat.channel_events` (O(1) write,
+/// zero `chat.event_recipients` rows).
+pub(crate) async fn insert_channel_event(
+    transaction: &mut Transaction<'_, Postgres>,
+    conversation_id: Uuid,
+    event_position: i64,
+    generation: i64,
+    entry_seq: Option<i64>,
+    created_at: DateTime<Utc>,
+) -> Result<(), DeliveryRepositoryError> {
+    sqlx::query(
+        r#"
+        INSERT INTO chat.channel_events (
+            conversation_id, event_position, generation, entry_seq, created_at
+        )
+        VALUES ($1, $2, $3, $4, $5)
+        "#,
+    )
+    .bind(conversation_id)
+    .bind(event_position)
+    .bind(generation)
+    .bind(entry_seq)
+    .bind(created_at)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+/// Batch-upsert per-(device, channel) stream cursors into
+/// `chat.channel_device_cursors` using monotonic `GREATEST` advancement.
+pub(crate) async fn upsert_channel_device_cursors(
+    transaction: &mut Transaction<'_, Postgres>,
+    user_did: &str,
+    device_id: Uuid,
+    cursors: &[(Uuid, i64, Option<i64>)],
+    updated_at: DateTime<Utc>,
+) -> Result<(), DeliveryRepositoryError> {
+    if cursors.is_empty() {
+        return Ok(());
+    }
+    let conversation_ids: Vec<Uuid> = cursors.iter().map(|(cid, _, _)| *cid).collect();
+    let event_positions: Vec<i64> = cursors.iter().map(|(_, pos, _)| *pos).collect();
+    let entry_seqs: Vec<Option<i64>> = cursors.iter().map(|(_, _, seq)| *seq).collect();
+    sqlx::query(
+        r#"
+        INSERT INTO chat.channel_device_cursors (
+            user_did, device_id, conversation_id, last_event_position, last_entry_seq, updated_at
+        )
+        SELECT $1, $2, u.conversation_id, u.last_event_position, u.last_entry_seq, $6
+          FROM unnest($3::uuid[], $4::bigint[], $5::bigint[])
+            AS u(conversation_id, last_event_position, last_entry_seq)
+          JOIN chat.conversations c
+            ON c.conversation_id = u.conversation_id
+           AND c.kind = 'channel'
+        ON CONFLICT (user_did, device_id, conversation_id) DO UPDATE
+           SET last_event_position = GREATEST(
+                   chat.channel_device_cursors.last_event_position,
+                   EXCLUDED.last_event_position
+               ),
+               last_entry_seq = CASE
+                   WHEN chat.channel_device_cursors.last_entry_seq IS NULL THEN EXCLUDED.last_entry_seq
+                   WHEN EXCLUDED.last_entry_seq IS NULL THEN chat.channel_device_cursors.last_entry_seq
+                   ELSE GREATEST(chat.channel_device_cursors.last_entry_seq, EXCLUDED.last_entry_seq)
+               END,
+               updated_at = GREATEST(chat.channel_device_cursors.updated_at, EXCLUDED.updated_at)
+        "#,
+    )
+    .bind(user_did)
+    .bind(device_id)
+    .bind(&conversation_ids)
+    .bind(&event_positions)
+    .bind(&entry_seqs)
+    .bind(updated_at)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+const CHANNEL_EVENT_ORDER_LOCK_KEY: i64 = 0x4342_4348_4556_5431;
+
+/// Serialize `chat.channel_events` sequence allocation with commit order without
+/// taking audience device locks, so no lower-positioned channel event can commit
+/// after a higher-positioned channel event has already become visible.
+pub(crate) async fn acquire_channel_event_order_lock(
+    transaction: &mut Transaction<'_, Postgres>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(CHANNEL_EVENT_ORDER_LOCK_KEY)
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
+
+/// Append one channel-scoped `messageAvailable` event (1 `chat.events` +
+/// 1 `chat.channel_events` + 1 `chat.outbox`, zero `chat.event_recipients`,
+/// zero audience device locks).
+pub(crate) async fn append_channel_message_available_event(
+    transaction: &mut Transaction<'_, Postgres>,
+    conversation_id: Uuid,
+    generation: i64,
+    seq: u64,
+    created_at: DateTime<Utc>,
+) -> Result<i64, DeliveryRepositoryError> {
+    let seq = i64::try_from(seq).map_err(|_| DeliveryRepositoryError::SequenceOverflow)?;
+    let protocol_instance_id: Uuid = sqlx::query_scalar(
+        "SELECT protocol_instance_id FROM chat.protocol_instances WHERE singleton FOR SHARE",
+    )
+    .fetch_one(&mut **transaction)
+    .await?;
+    let payload_bytes = format!(
+        r#"{{"$type":"blue.catbird.chat.defs#messageAvailableEvent","conversationId":"{}","seq":{seq}}}"#,
+        conversation_id.hyphenated(),
+    )
+    .into_bytes();
+    acquire_channel_event_order_lock(transaction).await?;
+    let event_position = append_event(
+        transaction,
+        &NewEvent {
+            event_id: Uuid::new_v4(),
+            event_kind: EventKind::MessageAvailable,
+            payload_bytes,
+            created_at,
+            protocol_instance_id,
+        },
+    )
+    .await?;
+    insert_channel_event(
+        transaction,
+        conversation_id,
+        event_position,
+        generation,
+        Some(seq),
+        created_at,
+    )
+    .await?;
+    enqueue_outbox(
+        transaction,
+        Uuid::new_v4(),
+        event_position,
+        OutboxWorkKind::Stream,
+        created_at,
+    )
+    .await?;
+    Ok(event_position)
+}
+
 /// Append the durable `messageAvailable` event for one accepted application
-/// entry. Its frozen audience is exactly the leaf application intervals that
-/// span `seq`; device-row locks serialize each device-global predecessor chain.
+/// entry. For `direct`/`group`, its frozen audience is exactly the leaf
+/// application intervals that span `seq`; device-row locks serialize each
+/// device-global predecessor chain. For `channel`, writes one row to
+/// `chat.channel_events` with zero per-recipient rows or audience device locks.
 pub(crate) async fn append_message_available_event(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -1130,6 +1278,21 @@ pub(crate) async fn append_message_available_event(
     seq: u64,
     created_at: DateTime<Utc>,
 ) -> Result<i64, DeliveryRepositoryError> {
+    let conversation_kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM chat.conversations WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    if conversation_kind.as_deref() == Some("channel") {
+        return append_channel_message_available_event(
+            transaction,
+            conversation_id,
+            generation,
+            seq,
+            created_at,
+        )
+        .await;
+    }
     let seq = i64::try_from(seq).map_err(|_| DeliveryRepositoryError::SequenceOverflow)?;
     let protocol_instance_id: Uuid = sqlx::query_scalar(
         "SELECT protocol_instance_id FROM chat.protocol_instances WHERE singleton FOR SHARE",
@@ -1618,6 +1781,103 @@ pub(crate) async fn insert_welcome_bundle(
     Ok(())
 }
 
+/// Shared `encrypted_group_info` row written ONCE per `signedBatchMembershipFulfillment`.
+#[derive(Clone, Debug)]
+pub(crate) struct NewWelcomeSharedGroupInfo {
+    pub(crate) shared_group_info_id: Uuid,
+    pub(crate) conversation_id: Uuid,
+    pub(crate) transition_id: Uuid,
+    pub(crate) ciphersuite: i32,
+    pub(crate) encrypted_group_info_bytes: Vec<u8>,
+    pub(crate) encrypted_group_info_sha256: Vec<u8>,
+    pub(crate) created_at: DateTime<Utc>,
+}
+
+pub(crate) async fn insert_welcome_shared_group_info(
+    transaction: &mut Transaction<'_, Postgres>,
+    shared: &NewWelcomeSharedGroupInfo,
+) -> Result<(), DeliveryRepositoryError> {
+    sqlx::query(
+        r#"
+        INSERT INTO chat.welcome_shared_group_info(
+            bundle_welcome_id, conversation_id, transition_id,
+            ciphersuite, encrypted_group_info_bytes,
+            encrypted_group_info_sha256, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+        "#,
+    )
+    .bind(shared.shared_group_info_id)
+    .bind(shared.conversation_id)
+    .bind(shared.transition_id)
+    .bind(shared.ciphersuite)
+    .bind(&shared.encrypted_group_info_bytes)
+    .bind(&shared.encrypted_group_info_sha256)
+    .bind(shared.created_at)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+/// Per-recipient Welcome bundle row referencing a shared `encrypted_group_info`
+/// row (`wrapper_bytes = NULL`, `shared_group_info_id IS NOT NULL`).
+#[derive(Clone, Debug)]
+pub(crate) struct NewBatchWelcomeBundle {
+    pub(crate) welcome_id: Uuid,
+    pub(crate) conversation_id: Uuid,
+    pub(crate) transition_id: Uuid,
+    pub(crate) entry_seq: i64,
+    pub(crate) generation: i64,
+    pub(crate) state_version: i64,
+    pub(crate) group_id: Vec<u8>,
+    pub(crate) epoch: i64,
+    pub(crate) group_context_hash: Vec<u8>,
+    pub(crate) confirmation_tag: Vec<u8>,
+    pub(crate) wrapper_sha256: Vec<u8>,
+    pub(crate) shared_group_info_id: Uuid,
+    pub(crate) encrypted_group_secrets_bytes: Vec<u8>,
+    pub(crate) encrypted_group_secrets_sha256: Vec<u8>,
+    pub(crate) shared_encrypted_group_info_sha256: Vec<u8>,
+    pub(crate) created_at: DateTime<Utc>,
+}
+
+pub(crate) async fn insert_batch_welcome_bundle(
+    transaction: &mut Transaction<'_, Postgres>,
+    bundle: &NewBatchWelcomeBundle,
+) -> Result<(), DeliveryRepositoryError> {
+    sqlx::query(
+        r#"
+        INSERT INTO chat.welcome_bundles(
+            welcome_id, conversation_id, transition_id, entry_seq, generation,
+            state_version, group_id, epoch, group_context_hash, confirmation_tag,
+            wrapper_bytes, wrapper_sha256, shared_group_info_id,
+            encrypted_group_secrets_bytes, encrypted_group_secrets_sha256,
+            shared_encrypted_group_info_sha256, created_at
+        ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, $11, $12, $13, $14, $15, $16
+        )
+        "#,
+    )
+    .bind(bundle.welcome_id)
+    .bind(bundle.conversation_id)
+    .bind(bundle.transition_id)
+    .bind(bundle.entry_seq)
+    .bind(bundle.generation)
+    .bind(bundle.state_version)
+    .bind(&bundle.group_id)
+    .bind(bundle.epoch)
+    .bind(&bundle.group_context_hash)
+    .bind(&bundle.confirmation_tag)
+    .bind(&bundle.wrapper_sha256)
+    .bind(bundle.shared_group_info_id)
+    .bind(&bundle.encrypted_group_secrets_bytes)
+    .bind(&bundle.encrypted_group_secrets_sha256)
+    .bind(&bundle.shared_encrypted_group_info_sha256)
+    .bind(bundle.created_at)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Family D — chat.welcome_deliveries (the single pending recipient tuple per
 // Welcome, keyed by welcome_id).
@@ -1869,8 +2129,11 @@ struct PendingWelcomeTerminalPreflightRow {
     epoch: i64,
     group_context_hash: Vec<u8>,
     confirmation_tag: Vec<u8>,
-    wrapper_bytes: Vec<u8>,
+    wrapper_bytes: Option<Vec<u8>>,
     wrapper_sha256: Vec<u8>,
+    encrypted_group_secrets_bytes: Option<Vec<u8>>,
+    shared_ciphersuite: Option<i32>,
+    shared_encrypted_group_info_bytes: Option<Vec<u8>>,
     recipient_did: String,
     recipient_device_id: Uuid,
     recovery_request_id: Uuid,
@@ -1942,6 +2205,9 @@ pub(crate) async fn preflight_pending_welcome_terminal_cas(
             bundle.confirmation_tag,
             bundle.wrapper_bytes,
             bundle.wrapper_sha256,
+            bundle.encrypted_group_secrets_bytes,
+            sgi.ciphersuite::INTEGER AS shared_ciphersuite,
+            sgi.encrypted_group_info_bytes AS shared_encrypted_group_info_bytes,
             delivery.recipient_did,
             delivery.recipient_device_id,
             delivery.recovery_request_id,
@@ -1950,6 +2216,8 @@ pub(crate) async fn preflight_pending_welcome_terminal_cas(
             delivery.status
           FROM chat.welcome_bundles AS bundle
           JOIN chat.welcome_deliveries AS delivery USING(welcome_id)
+          LEFT JOIN chat.welcome_shared_group_info AS sgi
+            ON sgi.bundle_welcome_id = bundle.shared_group_info_id
          WHERE bundle.welcome_id=$1
          FOR UPDATE OF delivery
         "#,
@@ -1963,6 +2231,13 @@ pub(crate) async fn preflight_pending_welcome_terminal_cas(
     if row.status != "pending" {
         return Err(DeliveryRepositoryError::CompareAndSetConflict);
     }
+    let resolved_wrapper_bytes = super::inventory::resolve_welcome_wrapper_bytes(
+        row.wrapper_bytes,
+        row.shared_ciphersuite,
+        row.encrypted_group_secrets_bytes.as_deref(),
+        row.shared_encrypted_group_info_bytes.as_deref(),
+    )
+    .map_err(|_| DeliveryRepositoryError::InvalidTerminalAuthority)?;
     if row.welcome_id != welcome_id
         || row.conversation_id != Uuid::from_bytes(*binding.conversation_id())
         || row.entry_seq != transition_seq
@@ -1973,7 +2248,8 @@ pub(crate) async fn preflight_pending_welcome_terminal_cas(
         || row.group_context_hash != binding.coordinate().group_context_hash()
         || row.confirmation_tag != binding.coordinate().confirmation_tag()
         || row.wrapper_sha256 != binding.opaque_welcome_sha256()
-        || <[u8; 32]>::from(Sha256::digest(&row.wrapper_bytes)) != *binding.opaque_welcome_sha256()
+        || <[u8; 32]>::from(Sha256::digest(&resolved_wrapper_bytes))
+            != *binding.opaque_welcome_sha256()
         || row.recipient_did != recipient_did
         || row.recipient_device_id != Uuid::from_bytes(*binding.recipient().device_id())
         || row.recovery_request_id != Uuid::from_bytes(*binding.recovery_request_id())
@@ -2839,17 +3115,21 @@ pub enum TransportEntryInsert {
 }
 
 /// Which evidence columns this schema has: application evidence
-/// (20261103000001) and direct-request opening evidence (20261103000010).
+/// (20261103000001), direct-request opening evidence (20261103000010), and
+/// channel broadcast marker (20261231000002).
 async fn transport_evidence_columns(
     connection: &mut sqlx::PgConnection,
-) -> Result<(bool, bool), sqlx::Error> {
+) -> Result<(bool, bool, bool), sqlx::Error> {
     sqlx::query_as(
         "SELECT EXISTS(SELECT 1 FROM pg_attribute \
           WHERE attrelid = to_regclass('chat.direct_request_transport_entries') \
             AND attname = 'pruned_entry_bytes' AND NOT attisdropped), \
                 EXISTS(SELECT 1 FROM pg_attribute \
           WHERE attrelid = to_regclass('chat.direct_request_transport_entries') \
-            AND attname = 'opening_request_id' AND NOT attisdropped)",
+            AND attname = 'opening_request_id' AND NOT attisdropped), \
+                EXISTS(SELECT 1 FROM pg_attribute \
+          WHERE attrelid = to_regclass('chat.direct_request_transport_entries') \
+            AND attname = 'channel_broadcast' AND NOT attisdropped)",
     )
     .fetch_one(connection)
     .await
@@ -2890,41 +3170,86 @@ pub async fn insert_transport_entry(
     entry_bytes: &[u8],
     created_at: DateTime<Utc>,
 ) -> Result<TransportEntryInsert, sqlx::Error> {
+    insert_transport_entry_with_broadcast(
+        connection,
+        conversation_id,
+        seq,
+        entry_id,
+        entry_bytes,
+        created_at,
+        false,
+    )
+    .await
+}
+
+/// Like [`insert_transport_entry`], optionally flagging `channel_broadcast = TRUE`
+/// for `D1` channel-scoped federation relays (zero per-recipient grant rows).
+pub async fn insert_transport_entry_with_broadcast(
+    connection: &mut sqlx::PgConnection,
+    conversation_id: Uuid,
+    seq: i64,
+    entry_id: Uuid,
+    entry_bytes: &[u8],
+    created_at: DateTime<Utc>,
+    channel_broadcast: bool,
+) -> Result<TransportEntryInsert, sqlx::Error> {
     let (evidence, opening) = transport_pruning_evidence(entry_bytes)?;
     // Older acceptance manifests predate the evidence columns.
-    let (has_evidence, has_opening) = transport_evidence_columns(&mut *connection).await?;
+    let (has_evidence, has_opening, has_channel_broadcast) =
+        transport_evidence_columns(&mut *connection).await?;
     let opening = opening.filter(|_| has_opening);
+    let include_broadcast = channel_broadcast && has_channel_broadcast;
     let inserted = if has_evidence {
-        let query = sqlx::query(if has_opening {
-            "INSERT INTO chat.direct_request_transport_entries \
-                 (conversation_id, seq, entry_id, entry_bytes, created_at, application_message_id, \
-                  application_request_sha256, application_metadata_bytes, application_generation, \
-                  pruned_entry_bytes, opening_request_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
-             ON CONFLICT (conversation_id, seq) DO NOTHING"
-        } else {
-            "INSERT INTO chat.direct_request_transport_entries \
-                 (conversation_id, seq, entry_id, entry_bytes, created_at, application_message_id, \
-                  application_request_sha256, application_metadata_bytes, application_generation, \
-                  pruned_entry_bytes) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-             ON CONFLICT (conversation_id, seq) DO NOTHING"
-        })
-        .bind(conversation_id)
-        .bind(seq)
-        .bind(entry_id)
-        .bind(entry_bytes)
-        .bind(created_at)
-        .bind(evidence.as_ref().map(|e| e.message_id))
-        .bind(evidence.as_ref().map(|e| e.request_sha256.as_slice()))
-        .bind(evidence.as_ref().map(|e| e.metadata_bytes.as_slice()))
-        .bind(evidence.as_ref().map(|e| e.generation))
-        .bind(
-            evidence
-                .as_ref()
-                .map(|e| e.pruned_entry_bytes.as_slice())
-                .or(opening.as_ref().map(|(_, pruned)| pruned.as_slice())),
-        );
+        let sql = match (has_opening, include_broadcast) {
+            (true, true) => {
+                "INSERT INTO chat.direct_request_transport_entries \
+                     (conversation_id, seq, entry_id, entry_bytes, created_at, application_message_id, \
+                      application_request_sha256, application_metadata_bytes, application_generation, \
+                      pruned_entry_bytes, opening_request_id, channel_broadcast) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, TRUE) \
+                 ON CONFLICT (conversation_id, seq) DO NOTHING"
+            }
+            (true, false) => {
+                "INSERT INTO chat.direct_request_transport_entries \
+                     (conversation_id, seq, entry_id, entry_bytes, created_at, application_message_id, \
+                      application_request_sha256, application_metadata_bytes, application_generation, \
+                      pruned_entry_bytes, opening_request_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+                 ON CONFLICT (conversation_id, seq) DO NOTHING"
+            }
+            (false, true) => {
+                "INSERT INTO chat.direct_request_transport_entries \
+                     (conversation_id, seq, entry_id, entry_bytes, created_at, application_message_id, \
+                      application_request_sha256, application_metadata_bytes, application_generation, \
+                      pruned_entry_bytes, channel_broadcast) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, TRUE) \
+                 ON CONFLICT (conversation_id, seq) DO NOTHING"
+            }
+            (false, false) => {
+                "INSERT INTO chat.direct_request_transport_entries \
+                     (conversation_id, seq, entry_id, entry_bytes, created_at, application_message_id, \
+                      application_request_sha256, application_metadata_bytes, application_generation, \
+                      pruned_entry_bytes) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+                 ON CONFLICT (conversation_id, seq) DO NOTHING"
+            }
+        };
+        let query = sqlx::query(sql)
+            .bind(conversation_id)
+            .bind(seq)
+            .bind(entry_id)
+            .bind(entry_bytes)
+            .bind(created_at)
+            .bind(evidence.as_ref().map(|e| e.message_id))
+            .bind(evidence.as_ref().map(|e| e.request_sha256.as_slice()))
+            .bind(evidence.as_ref().map(|e| e.metadata_bytes.as_slice()))
+            .bind(evidence.as_ref().map(|e| e.generation))
+            .bind(
+                evidence
+                    .as_ref()
+                    .map(|e| e.pruned_entry_bytes.as_slice())
+                    .or(opening.as_ref().map(|(_, pruned)| pruned.as_slice())),
+            );
         let query = if has_opening {
             query.bind(opening.as_ref().map(|(request_id, _)| *request_id))
         } else {
@@ -2932,12 +3257,17 @@ pub async fn insert_transport_entry(
         };
         query.execute(&mut *connection).await?
     } else {
-        sqlx::query(
+        sqlx::query(if include_broadcast {
+            "INSERT INTO chat.direct_request_transport_entries \
+                 (conversation_id, seq, entry_id, entry_bytes, created_at, channel_broadcast) \
+             VALUES ($1, $2, $3, $4, $5, TRUE) \
+             ON CONFLICT (conversation_id, seq) DO NOTHING"
+        } else {
             "INSERT INTO chat.direct_request_transport_entries \
                  (conversation_id, seq, entry_id, entry_bytes, created_at) \
              VALUES ($1, $2, $3, $4, $5) \
-             ON CONFLICT (conversation_id, seq) DO NOTHING",
-        )
+             ON CONFLICT (conversation_id, seq) DO NOTHING"
+        })
         .bind(conversation_id)
         .bind(seq)
         .bind(entry_id)
@@ -3076,6 +3406,16 @@ pub(crate) async fn prune_acknowledged_application_payloads(
         )
         .await
         .map_err(Into::into);
+    }
+    // Channels use rolling time-based transport TTL (`Y-7`, 7 or 14 days) rather
+    // than waiting for every participant to acknowledge an entry.
+    let conversation_kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM chat.conversations WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    if conversation_kind.as_deref() == Some("channel") {
+        return Ok(Vec::new());
     }
     // Historical intervals remain authoritative for the sequence they covered.
     // A reset closes the old generation's intervals, but must not turn its
@@ -3758,13 +4098,51 @@ pub(crate) async fn get_entries_with_terminal_control_interval(
                  OR
                  (
                    entry.entry_kind <> $5
-                   AND EXISTS (
-                     SELECT 1
-                       FROM chat.entry_recipients AS recipient
-                      WHERE recipient.conversation_id = entry.conversation_id
-                        AND recipient.seq = entry.seq
-                        AND recipient.user_did = $3
-                        AND recipient.device_id = $4
+                   AND (
+                     EXISTS (
+                       SELECT 1
+                         FROM chat.entry_recipients AS recipient
+                        WHERE recipient.conversation_id = entry.conversation_id
+                          AND recipient.seq = entry.seq
+                          AND recipient.user_did = $3
+                          AND recipient.device_id = $4
+                     )
+                     OR (
+                       EXISTS (
+                         SELECT 1
+                           FROM chat.conversations AS conv
+                          WHERE conv.conversation_id = entry.conversation_id
+                            AND conv.kind = 'channel'
+                       )
+                       AND (
+                         EXISTS (
+                           SELECT 1
+                             FROM chat.application_intervals AS interval
+                            WHERE interval.conversation_id = entry.conversation_id
+                              AND interval.recipient_did = $3
+                              AND interval.recipient_device_id = $4
+                              AND entry.seq >= interval.start_seq
+                              AND (interval.terminal_seq IS NULL
+                                   OR entry.seq <= interval.terminal_seq)
+                         )
+                         OR EXISTS (
+                           SELECT 1
+                             FROM chat.application_schedule_terminal_proofs AS proof
+                            WHERE proof.conversation_id = entry.conversation_id
+                              AND proof.recipient_did = $3
+                              AND proof.recipient_device_id = $4
+                              AND entry.seq <= proof.terminal_seq
+                         )
+                         OR EXISTS (
+                           SELECT 1
+                             FROM chat.participants AS p
+                            WHERE p.conversation_id = entry.conversation_id
+                              AND p.user_did = $3
+                              AND p.current_membership
+                              AND entry.received_at >= p.created_at
+                         )
+                       )
+                     )
                    )
                  )
                )
@@ -3819,13 +4197,51 @@ pub(crate) async fn get_entries_with_terminal_control_interval(
                  OR
                  (
                    entry.entry_kind <> $5
-                   AND EXISTS (
-                     SELECT 1
-                       FROM chat.entry_recipients AS recipient
-                      WHERE recipient.conversation_id = entry.conversation_id
-                        AND recipient.seq = entry.seq
-                        AND recipient.user_did = $3
-                        AND recipient.device_id = $4
+                   AND (
+                     EXISTS (
+                       SELECT 1
+                         FROM chat.entry_recipients AS recipient
+                        WHERE recipient.conversation_id = entry.conversation_id
+                          AND recipient.seq = entry.seq
+                          AND recipient.user_did = $3
+                          AND recipient.device_id = $4
+                     )
+                     OR (
+                       EXISTS (
+                         SELECT 1
+                           FROM chat.conversations AS conv
+                          WHERE conv.conversation_id = entry.conversation_id
+                            AND conv.kind = 'channel'
+                       )
+                       AND (
+                         EXISTS (
+                           SELECT 1
+                             FROM chat.application_intervals AS interval
+                            WHERE interval.conversation_id = entry.conversation_id
+                              AND interval.recipient_did = $3
+                              AND interval.recipient_device_id = $4
+                              AND entry.seq >= interval.start_seq
+                              AND (interval.terminal_seq IS NULL
+                                   OR entry.seq <= interval.terminal_seq)
+                         )
+                         OR EXISTS (
+                           SELECT 1
+                             FROM chat.application_schedule_terminal_proofs AS proof
+                            WHERE proof.conversation_id = entry.conversation_id
+                              AND proof.recipient_did = $3
+                              AND proof.recipient_device_id = $4
+                              AND entry.seq <= proof.terminal_seq
+                         )
+                         OR EXISTS (
+                           SELECT 1
+                             FROM chat.participants AS p
+                            WHERE p.conversation_id = entry.conversation_id
+                              AND p.user_did = $3
+                              AND p.current_membership
+                              AND entry.received_at >= p.created_at
+                         )
+                       )
+                     )
                    )
                  )
                )
@@ -4130,13 +4546,51 @@ pub(crate) async fn fetch_control_entry_for_device(
          WHERE entry.conversation_id = $1
            AND entry.seq = $2
            AND entry.entry_kind <> $5
-           AND EXISTS (
-             SELECT 1
-               FROM chat.entry_recipients AS recipient
-              WHERE recipient.conversation_id = entry.conversation_id
-                AND recipient.seq = entry.seq
-                AND recipient.user_did = $3
-                AND recipient.device_id = $4
+           AND (
+             EXISTS (
+               SELECT 1
+                 FROM chat.entry_recipients AS recipient
+                WHERE recipient.conversation_id = entry.conversation_id
+                  AND recipient.seq = entry.seq
+                  AND recipient.user_did = $3
+                  AND recipient.device_id = $4
+             )
+             OR (
+               EXISTS (
+                 SELECT 1
+                   FROM chat.conversations AS conv
+                  WHERE conv.conversation_id = entry.conversation_id
+                    AND conv.kind = 'channel'
+               )
+               AND (
+                 EXISTS (
+                   SELECT 1
+                     FROM chat.application_intervals AS interval
+                    WHERE interval.conversation_id = entry.conversation_id
+                      AND interval.recipient_did = $3
+                      AND interval.recipient_device_id = $4
+                      AND entry.seq >= interval.start_seq
+                      AND (interval.terminal_seq IS NULL
+                           OR entry.seq <= interval.terminal_seq)
+                 )
+                 OR EXISTS (
+                   SELECT 1
+                     FROM chat.application_schedule_terminal_proofs AS proof
+                    WHERE proof.conversation_id = entry.conversation_id
+                      AND proof.recipient_did = $3
+                      AND proof.recipient_device_id = $4
+                      AND entry.seq <= proof.terminal_seq
+                 )
+                 OR EXISTS (
+                   SELECT 1
+                     FROM chat.participants AS p
+                    WHERE p.conversation_id = entry.conversation_id
+                      AND p.user_did = $3
+                      AND p.current_membership
+                      AND entry.received_at >= p.created_at
+                 )
+               )
+             )
            )
         "#,
     )

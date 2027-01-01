@@ -210,9 +210,17 @@ async fn purge_new_account_operation(
     evidence: Option<&AccountDeletionEvidence>,
 ) -> Result<usize, AccountDeletionError> {
     let mut tx = conn.begin().await?;
-    let sequenced =
-        sequence_account_deleted_entries(&mut tx, did, at, receipt_signer, c33_peers, evidence)
-            .await?;
+    lock_account_conversations(&mut tx, did).await?;
+    let sequenced = sequence_account_deleted_entries(
+        &mut tx,
+        did,
+        at,
+        receipt_signer,
+        c33_peers,
+        evidence,
+        DeletionPhase::DirectAndGroups,
+    )
+    .await?;
     crate::federation::group_relay::enqueue_account_deletion_relays(&mut tx, did, at, evidence)
         .await
         .map_err(relay_failure)?;
@@ -236,7 +244,20 @@ async fn purge_new_account_operation(
         .bind(did)
         .execute(&mut *conn)
         .await?;
-    Ok(sequenced)
+    // `chat.channel_workspace_bindings` keeps who bound a channel: that repeats the signed control
+    // entry every member already holds, like the actor on any other transition.
+    for statement in [
+        "DELETE FROM chat.channel_push_subscriptions WHERE user_did = $1",
+        "DELETE FROM chat.channel_device_cursors WHERE user_did = $1",
+        "DELETE FROM chat.channel_close_memberships WHERE user_did = $1",
+    ] {
+        sqlx::query(statement).bind(did).execute(&mut *conn).await?;
+    }
+    // Channels come last: see `sequence_channel_account_deletions`.
+    let channels =
+        sequence_channel_account_deletions(conn, did, at, receipt_signer, c33_peers, evidence)
+            .await?;
+    Ok(sequenced + channels)
 }
 
 /// Pool-level helper that resolves `did`'s C33 peer homes, then atomically sequences
@@ -448,6 +469,63 @@ pub(crate) async fn prune_account_ciphertext_before(
     Ok(pruned_count)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DeletionPhase {
+    DirectAndGroups,
+    Channels,
+}
+
+/// Sequence the deletion in the account's channels, as the last step of the erasure.
+///
+/// The first channel entry takes the server-wide channel event order lock, and PostgreSQL holds it
+/// until the whole erasure commits. Every message in every channel waits for that lock, so nothing
+/// slow may run after this.
+async fn sequence_channel_account_deletions(
+    conn: &mut PgConnection,
+    did: &str,
+    at: DateTime<Utc>,
+    receipt_signer: Option<&I13ReceiptSigner>,
+    c33_peers: &C33PeerHomes,
+    evidence: Option<&AccountDeletionEvidence>,
+) -> Result<usize, AccountDeletionError> {
+    let mut tx = conn.begin().await?;
+    let sequenced = sequence_account_deleted_entries(
+        &mut tx,
+        did,
+        at,
+        receipt_signer,
+        c33_peers,
+        evidence,
+        DeletionPhase::Channels,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(sequenced)
+}
+
+/// Lock every conversation row the erasure needs, channels included, in one order.
+///
+/// A sender locks its conversation row before the channel event order lock, so the erasure must
+/// hold these rows before it takes that lock.
+async fn lock_account_conversations(
+    tx: &mut Transaction<'_, Postgres>,
+    did: &str,
+) -> Result<(), AccountDeletionError> {
+    sqlx::query(
+        "SELECT 1 FROM chat.conversations \
+          WHERE conversation_id IN \
+                (SELECT conversation_id FROM chat.participants WHERE user_did = $1) \
+          ORDER BY conversation_id \
+          FOR UPDATE",
+    )
+    .bind(did)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Direct and group entries lock audience devices, which must not happen while the channel event
+/// order lock is held, so channels are a phase of their own and come last.
 async fn sequence_account_deleted_entries(
     tx: &mut Transaction<'_, Postgres>,
     did: &str,
@@ -455,18 +533,22 @@ async fn sequence_account_deleted_entries(
     receipt_signer: Option<&I13ReceiptSigner>,
     c33_peers: &C33PeerHomes,
     evidence: Option<&AccountDeletionEvidence>,
+    phase: DeletionPhase,
 ) -> Result<usize, AccountDeletionError> {
     let active_convos: Vec<(Uuid, bool)> = sqlx::query_as(
-        "SELECT DISTINCT p.conversation_id, c.kind = 'direct' AND NOT c.is_remote \
-           FROM chat.participants p \
-           JOIN chat.conversations c ON c.conversation_id = p.conversation_id \
-          WHERE p.user_did = $1 \
-            AND p.current_membership \
-            AND p.status = 'active' \
-            AND c.lifecycle = 'active' \
-          ORDER BY p.conversation_id ASC",
+        "SELECT c.conversation_id, c.kind = 'direct' AND NOT c.is_remote \
+           FROM chat.conversations c \
+          WHERE c.lifecycle = 'active' \
+            AND (c.kind = 'channel') = $2 \
+            AND EXISTS (SELECT 1 FROM chat.participants p \
+                         WHERE p.conversation_id = c.conversation_id \
+                           AND p.user_did = $1 \
+                           AND p.current_membership \
+                           AND p.status = 'active') \
+          ORDER BY c.conversation_id",
     )
     .bind(did)
+    .bind(phase == DeletionPhase::Channels)
     .fetch_all(&mut **tx)
     .await?;
 
@@ -517,8 +599,8 @@ pub async fn sequence_account_deleted_entry(
     receipt_signer: Option<&I13ReceiptSigner>,
     evidence: Option<&AccountDeletionEvidence>,
 ) -> Result<Option<Value>, AccountDeletionError> {
-    let head: Option<(i64, i64, i64)> = sqlx::query_as(
-        "SELECT current_generation, current_state_version, next_entry_seq \
+    let head: Option<(i64, i64, i64, String)> = sqlx::query_as(
+        "SELECT current_generation, current_state_version, next_entry_seq, kind \
            FROM chat.conversations \
           WHERE conversation_id = $1 AND lifecycle = 'active' AND NOT is_remote \
           FOR UPDATE",
@@ -526,7 +608,7 @@ pub async fn sequence_account_deleted_entry(
     .bind(conversation_id)
     .fetch_optional(&mut **tx)
     .await?;
-    let Some((generation, state_version, seq)) = head else {
+    let Some((generation, state_version, seq, conversation_kind)) = head else {
         return Ok(None);
     };
     let legacy_id = account_deleted_entry_id(conversation_id, did, deleted_at);
@@ -551,7 +633,7 @@ pub async fn sequence_account_deleted_entry(
                         WHERE conversation_id = $1 AND user_did = $2 \
                           AND current_membership AND status = 'active'), \
                 EXISTS(SELECT 1 FROM chat.entries \
-                        WHERE entry_id = $3),
+                        WHERE entry_id = $3), \
                 (SELECT server_fields_bytes FROM chat.entries WHERE entry_id = $4 AND entry_id <> $3)",
     )
     .bind(conversation_id)
@@ -713,18 +795,67 @@ pub async fn sequence_account_deleted_entry(
     .execute(&mut **tx)
     .await?;
 
-    sqlx::query(
-        "INSERT INTO chat.entry_recipients (conversation_id, seq, user_did, device_id, entitlement_kind) \
-         SELECT DISTINCT m.conversation_id, $2, m.user_did, m.device_id, 'control' \
-           FROM chat.member_devices m \
-          WHERE m.conversation_id = $1 AND m.generation = $3 AND m.active \
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(conversation_id)
-    .bind(seq)
-    .bind(generation)
-    .execute(&mut **tx)
-    .await?;
+    if conversation_kind == "channel" {
+        // Channel retention/account-deletion control events write zero per-recipient
+        // `chat.entry_recipients` / `chat.event_recipients` rows and append one
+        // `chat.channel_events` row instead (Spec §6.6 item 3).
+        let protocol_instance_id: Uuid = sqlx::query_scalar(
+            "SELECT protocol_instance_id FROM chat.protocol_instances WHERE singleton FOR SHARE",
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        let payload_bytes = format!(
+            r#"{{"$type":"blue.catbird.chat.defs#conversationChangedEvent","conversationId":"{}"}}"#,
+            conversation_id.hyphenated()
+        )
+        .into_bytes();
+        crate::chat_protocol::repository::delivery::acquire_channel_event_order_lock(tx).await?;
+        let event_position = crate::chat_protocol::repository::delivery::append_event(
+            tx,
+            &crate::chat_protocol::repository::delivery::NewEvent {
+                event_id: Uuid::new_v4(),
+                event_kind:
+                    crate::chat_protocol::repository::delivery::EventKind::ConversationChanged,
+                payload_bytes,
+                created_at: at,
+                protocol_instance_id,
+            },
+        )
+        .await
+        .map_err(|_| AccountDeletionError::internal())?;
+        crate::chat_protocol::repository::delivery::insert_channel_event(
+            tx,
+            conversation_id,
+            event_position,
+            generation,
+            Some(seq),
+            at,
+        )
+        .await
+        .map_err(|_| AccountDeletionError::internal())?;
+        crate::chat_protocol::repository::delivery::enqueue_outbox(
+            tx,
+            Uuid::new_v4(),
+            event_position,
+            crate::chat_protocol::repository::delivery::OutboxWorkKind::Stream,
+            at,
+        )
+        .await
+        .map_err(|_| AccountDeletionError::internal())?;
+    } else {
+        sqlx::query(
+            "INSERT INTO chat.entry_recipients (conversation_id, seq, user_did, device_id, entitlement_kind) \
+             SELECT DISTINCT m.conversation_id, $2, m.user_did, m.device_id, 'control' \
+               FROM chat.member_devices m \
+              WHERE m.conversation_id = $1 AND m.generation = $3 AND m.active \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(conversation_id)
+        .bind(seq)
+        .bind(generation)
+        .execute(&mut **tx)
+        .await?;
+    }
 
     crate::federation::group_fanout::prepare_group_entry_fanout(tx, &entry)
         .await

@@ -348,6 +348,7 @@ async fn d1_cross_server_group_relay_sequences_on_authority_and_fans_out_with_i1
             actor_device_id: fixture.sender_device_id,
             signed_request: fixture.signed_request.clone(),
             signed_request_bytes: None,
+            delegation_token: None,
         },
     )
     .await
@@ -367,6 +368,9 @@ async fn d1_cross_server_group_relay_sequences_on_authority_and_fans_out_with_i1
         entry: relay_out.entry.clone(),
         close_authority: None,
         migration_reset_request_entry: None,
+        channel_broadcast: None,
+        channel_leaf_count: None,
+        channel_member_count: None,
     };
     let gap = deliver_group_entry_to_remote_home(
         &home_b_destination,
@@ -799,6 +803,7 @@ async fn a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_hom
                 actor_device_id: fixture.sender_device_id,
                 signed_request: signed.clone(),
                 signed_request_bytes: None,
+                delegation_token: None,
             },
         ),
     )

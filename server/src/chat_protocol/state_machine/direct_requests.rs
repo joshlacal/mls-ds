@@ -1,6 +1,21 @@
 #![allow(unused_imports)]
 use super::*;
 
+pub(in crate::chat_protocol::state_machine) fn channel_recovery_policy_exempt_digest(
+    conversation_id: &[u8; 16],
+    scope: ProjectionOperationScope,
+) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"CATBIRD-CHAT-CHANNEL-RECOVERY-POLICY-EXEMPT\0");
+    digest.update(conversation_id);
+    digest.update([match scope {
+        ProjectionOperationScope::RecoveryReservation => 1,
+        ProjectionOperationScope::RecoveryFulfillment => 2,
+        _ => 3,
+    }]);
+    digest.finalize().into()
+}
+
 impl HydrationAuthority {
     pub(crate) fn plan_leave_cancellation_entry(
         &self,
@@ -145,9 +160,9 @@ impl HydrationAuthority {
         mutation: VerifiedSignedMutation,
         registration: LockedRegistrationProjection,
         reservation: LockedRecoveryReservationProjection,
-        relationship: &RelationshipProjection,
+        relationship: Option<&RelationshipProjection>,
         relationship_authority: &RelationshipAuthority<T>,
-        relationship_decision: &LockedRelationshipDecisionGuard,
+        relationship_decision: Option<&LockedRelationshipDecisionGuard>,
         trusted_now: &TrustedRequestInstant,
     ) -> Result<PlannedTransition, StateMachineError> {
         self.require_same_locked_conversation(locked)?;
@@ -172,30 +187,43 @@ impl HydrationAuthority {
         let key_package_ref = *reservation.key_package_ref();
         let package_not_after = reservation.package_not_after();
         let package_cas = reservation.available_package_cas();
-        let relationship_evidence_digest = relationship.evidence_digest();
         let transaction_id = registration.transaction_id().to_owned();
         let trusted_read_at = registration.trusted_read_at();
         let authority = evidence.clone();
-        // Opening recovery work cannot change the logical roster; this is the
-        // exact roster the deterministic request planner carries forward.
-        let roster = prior
-            .participants
-            .iter()
-            .map(|participant| {
-                String::from_utf8(participant.principal.as_bytes().to_vec())
-                    .map_err(|_| StateMachineError::InvalidPolicyAuthority)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        consume_locked_recovery_projection(
-            relationship,
-            relationship_decision,
-            locked,
-            &registration,
-            ProjectionOperationScope::RecoveryReservation,
-            &roster,
-            relationship_authority,
-        )
-        .map_err(relationship_consumption_error)?;
+        let relationship_evidence_digest = if prior.kind == ConversationKind::Channel {
+            // Channels (§6.1) skip pairwise Bluesky block checks on self-initiated join/recovery.
+            channel_recovery_policy_exempt_digest(
+                prior.coordinate.conversation_id(),
+                ProjectionOperationScope::RecoveryReservation,
+            )
+        } else {
+            let (Some(relationship), Some(relationship_decision)) =
+                (relationship, relationship_decision)
+            else {
+                return Err(StateMachineError::InvalidPolicyAuthority);
+            };
+            // Opening recovery work cannot change the logical roster; this is the
+            // exact roster the deterministic request planner carries forward.
+            let roster = prior
+                .participants
+                .iter()
+                .map(|participant| {
+                    String::from_utf8(participant.principal.as_bytes().to_vec())
+                        .map_err(|_| StateMachineError::InvalidPolicyAuthority)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            consume_locked_recovery_projection(
+                relationship,
+                relationship_decision,
+                locked,
+                &registration,
+                ProjectionOperationScope::RecoveryReservation,
+                &roster,
+                relationship_authority,
+            )
+            .map_err(relationship_consumption_error)?;
+            relationship.evidence_digest()
+        };
         let mut plan = plan_leaf_recovery_request_inner(
             prior,
             LeafRecoveryRequestCommand {
@@ -308,9 +336,9 @@ impl HydrationAuthority {
             parts.mutation,
             registration,
             reservation,
-            &parts.relationship,
+            parts.relationship.as_ref(),
             relationship_authority,
-            &parts.relationship_decision,
+            parts.relationship_decision.as_ref(),
             &parts.trusted_request_instant,
         )?;
         let (scope_authority, completion, prewrite) = parts.prelude.into_recovery_execution_parts();

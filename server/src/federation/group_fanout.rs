@@ -239,10 +239,143 @@ async fn prepare_fanout(
             .pointer("/signedRequest/body/newSequencerDid")
             .and_then(Value::as_str)
             .is_some();
-    if kind != "group" && !is_close && !is_reset_activation_migration {
+    if !matches!(kind.as_str(), "group" | "channel") && !is_close && !is_reset_activation_migration
+    {
         return Ok(None);
     }
     let (c33_peer, c33_home) = c33.filter(|_| kind == "direct" && is_close).unzip();
+
+    if kind == "channel" {
+        // D1 channel broadcast: select distinct remote home DS DIDs from
+        // `chat.participants` (zero `chat.entry_recipients` dependency, 1 relay
+        // per distinct remote home DS regardless of remote member count).
+        // Include participants removed or whose application interval closed at
+        // `seq` so the sole remote member's home DS receives the removal commit
+        // (`removeParticipant` / `leaveCommit` / `zeroLeafLeave`) and marks its
+        // `remote_group_memberships` row removed.
+        let remote_homes: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT p.ds_did \
+               FROM chat.participants p \
+              WHERE p.conversation_id = $1 \
+                AND p.ds_did IS NOT NULL \
+                AND ( \
+                    $2 \
+                    OR p.current_membership \
+                    OR p.removing_seq = $3 \
+                    OR EXISTS ( \
+                        SELECT 1 \
+                          FROM chat.application_intervals ai \
+                         WHERE ai.conversation_id = p.conversation_id \
+                           AND ai.recipient_did = p.user_did \
+                           AND ai.terminal_seq = $3 \
+                    ) \
+                ) \
+              ORDER BY p.ds_did ASC",
+        )
+        .bind(convo_id)
+        .bind(is_close)
+        .bind(seq)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|e| format!("channel fanout remote homes query failed: {e}"))?;
+        let distinct_homes: BTreeSet<String> = remote_homes
+            .into_iter()
+            .map(|raw| canonical_did(&raw).to_string())
+            .filter(|norm| !norm.is_empty() && !dids_equivalent(norm, &sequencer_did))
+            .collect();
+        if distinct_homes.is_empty() {
+            return Ok(None);
+        }
+        let channel_member_count: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM chat.participants \
+              WHERE conversation_id = $1 AND current_membership AND status = 'active'",
+        )
+        .bind(convo_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| format!("channel fanout member count query failed: {e}"))?;
+        let channel_leaf_count: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM chat.member_devices \
+              WHERE conversation_id = $1 AND generation = $2 AND active",
+        )
+        .bind(convo_id)
+        .bind(generation)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| format!("channel fanout leaf count query failed: {e}"))?;
+
+        let migration_reset_request_entry: Option<Value> = if is_reset_activation_migration {
+            if let Some(reset_request_id) = entry
+                .pointer("/signedRequest/body/resetRequestId")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+            {
+                let req_bytes: Option<Vec<u8>> = sqlx::query_scalar(
+                    "SELECT e.accepted_payload_bytes \
+                       FROM chat.reset_requests r \
+                       JOIN chat.entries e \
+                         ON e.conversation_id = r.conversation_id \
+                        AND e.entry_kind = 'blue.catbird.chat.defs#resetRequestEntry' \
+                        AND e.request_digest = r.request_digest \
+                      WHERE r.reset_request_id = $1 AND r.conversation_id = $2 \
+                      ORDER BY e.seq DESC LIMIT 1",
+                )
+                .bind(reset_request_id)
+                .bind(convo_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(|e| format!("migration reset request lookup failed: {e}"))?;
+                req_bytes.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let targets = distinct_homes
+            .into_iter()
+            .map(|remote_home_did| RemoteHomeTarget {
+                remote_home_did,
+                request: DeliverGroupEntryRequest {
+                    conversation_id: convo_id,
+                    generation,
+                    recipient_dids: Vec::new(),
+                    recipient_devices: Vec::new(),
+                    entry: entry.clone(),
+                    close_authority: None,
+                    migration_reset_request_entry: migration_reset_request_entry.clone(),
+                    channel_broadcast: Some(true),
+                    channel_leaf_count: Some(channel_leaf_count),
+                    channel_member_count: Some(channel_member_count),
+                },
+            })
+            .collect();
+        let mut fanout = PreparedGroupEntryFanout {
+            sequencer_did,
+            targets,
+            not_before: BTreeMap::new(),
+        };
+        if !is_close {
+            fanout.enqueue(tx).await?;
+            return Ok(Some(fanout));
+        }
+        let queued: Vec<(String, String, Option<DateTime<Utc>>)> = sqlx::query_as(
+            "SELECT target_ds_did, status, claim_expires_at FROM outbound_queue \
+              WHERE convo_id = $1 FOR UPDATE",
+        )
+        .bind(convo_id.to_string())
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|e| format!("channel close queue lock failed: {e}"))?;
+        for (home, status, lease) in queued {
+            if let (true, Some(lease)) = (status == "in_flight", lease) {
+                let due = fanout.not_before.entry(home).or_insert(lease);
+                *due = (*due).max(lease);
+            }
+        }
+        return Ok(Some(fanout));
+    }
 
     let rows: Vec<(String, Uuid, String)> = if is_application {
         sqlx::query_as(
@@ -404,6 +537,9 @@ async fn prepare_fanout(
                 entry: entry.clone(),
                 close_authority: None,
                 migration_reset_request_entry: migration_reset_request_entry.clone(),
+                channel_broadcast: None,
+                channel_leaf_count: None,
+                channel_member_count: None,
             },
         })
         .collect();
@@ -494,9 +630,9 @@ pub async fn attach_close_authority(
 
     // Local heads deliberately store sequencer_ds=NULL. Their identity is the
     // runtime service DID frozen by prepare_group_entry_fanout, not a caller DID.
-    let applied: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM chat.conversations \
-          WHERE conversation_id = $1 AND kind = 'group' AND NOT is_remote \
+    let applied_kind: Option<String> = sqlx::query_scalar(
+        "SELECT kind FROM chat.conversations \
+          WHERE conversation_id = $1 AND kind IN ('group', 'channel') AND NOT is_remote \
             AND sequencer_ds IS NULL AND lifecycle = 'superseded' \
             AND close_transition_id = $2 AND close_seq = $3 \
             AND close_generation = $4 AND close_state_version = $5 AND closed_at = $6 \
@@ -511,9 +647,9 @@ pub async fn attach_close_authority(
     .fetch_optional(&mut **tx)
     .await
     .map_err(|error| format!("terminal close applied-head lookup failed: {error}"))?;
-    if applied.is_none() {
+    let Some(closed_kind) = applied_kind else {
         return Err("terminal close has not been applied by this sequencer".to_string());
-    }
+    };
     let roster: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT user_did, status, role FROM chat.participants \
           WHERE conversation_id = $1 AND current_membership \
@@ -523,10 +659,17 @@ pub async fn attach_close_authority(
     .fetch_all(&mut **tx)
     .await
     .map_err(|error| format!("terminal close final-roster lookup failed: {error}"))?;
-    if !matches!(roster.as_slice(), [(did, status, role)]
-        if did == actor_did && status == "active" && role == "admin")
-    {
-        return Err("terminal group close requires its sole active administrator".to_string());
+    let close_authorized = if closed_kind == "channel" {
+        // Channel multi-member close (§6.4 #3): any active administrator may close.
+        roster
+            .iter()
+            .any(|(did, status, role)| did == actor_did && status == "active" && role == "admin")
+    } else {
+        matches!(roster.as_slice(), [(did, status, role)]
+            if did == actor_did && status == "active" && role == "admin")
+    };
+    if !close_authorized {
+        return Err("terminal close requires an authorized active administrator".to_string());
     }
     let signing_key: Option<Vec<u8>> = sqlx::query_scalar(
         "SELECT k.signing_public_key \
@@ -704,6 +847,76 @@ impl PreparedGroupEntryFanout {
     }
 }
 
+/// `D1` S2S federation relay version negotiation (Spec §6.6 item 8):
+/// when the remote home DS advertises `channel-events-v1`, deliver the compact
+/// `channelBroadcast = true` payload (empty per-recipient lists). When the peer
+/// is a legacy DS (capabilities absent or lacking `channel-events-v1`), expand
+/// the per-recipient device list for that home DS and clear `channelBroadcast`
+/// so legacy receivers process the entry normally.
+pub async fn adapt_channel_relay_for_peer_capabilities(
+    pool: &DbPool,
+    home: &str,
+    peer_capabilities: Option<&[String]>,
+    mut request: DeliverGroupEntryRequest,
+) -> Result<DeliverGroupEntryRequest, sqlx::Error> {
+    if request.channel_broadcast != Some(true) {
+        return Ok(request);
+    }
+    // Only keep the compact broadcast payload when the remote DS explicitly
+    // advertises `channel-events-v1`. If peer capabilities are absent (`None`)
+    // or lack `channel-events-v1` (legacy peer), fail closed to legacy
+    // per-recipient expansion consistent with `target_supports_channel_events_v1`.
+    if super::target_supports_channel_events_v1(peer_capabilities, None) {
+        return Ok(request);
+    }
+    let seq = request
+        .entry
+        .get("seq")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let rows: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT DISTINCT ai.recipient_did, ai.recipient_device_id \
+           FROM chat.application_intervals ai \
+           JOIN chat.participants p \
+             ON p.conversation_id = ai.conversation_id AND p.user_did = ai.recipient_did \
+          WHERE ai.conversation_id = $1 AND ai.generation = $2 \
+            AND ai.start_seq <= $3 AND (ai.terminal_seq IS NULL OR $3 <= ai.terminal_seq) \
+            AND p.ds_did = $4 \
+         UNION \
+         SELECT DISTINCT m.user_did, m.device_id \
+           FROM chat.member_devices m \
+           JOIN chat.participants p \
+             ON p.conversation_id = m.conversation_id AND p.user_did = m.user_did \
+          WHERE m.conversation_id = $1 AND m.generation = $2 \
+            AND (p.current_membership OR p.removing_seq = $3) \
+            AND p.ds_did = $4 \
+         UNION \
+         SELECT DISTINCT p.user_did, d.device_id \
+           FROM chat.participants p \
+           JOIN chat.devices d ON d.user_did = p.user_did \
+          WHERE p.conversation_id = $1 \
+            AND (p.current_membership OR p.removing_seq = $3) \
+            AND p.ds_did = $4 AND d.status = 'active' AND d.revoked_at IS NULL \
+          ORDER BY 1, 2",
+    )
+    .bind(request.conversation_id)
+    .bind(request.generation)
+    .bind(seq)
+    .bind(home)
+    .fetch_all(pool)
+    .await?;
+    if !rows.is_empty() {
+        let mut dids = BTreeSet::new();
+        for (did, _) in &rows {
+            dids.insert(did.clone());
+        }
+        request.recipient_dids = dids.into_iter().collect();
+        request.recipient_devices = rows;
+        request.channel_broadcast = None;
+    }
+    Ok(request)
+}
+
 /// Send `stream`'s due head, then each successor, until the stream is empty,
 /// its head is in flight elsewhere or not yet due, or a send fails.
 async fn drain_stream(
@@ -727,32 +940,62 @@ async fn drain_stream(
         .pop()
     {
         let sent = match serde_json::from_slice::<DeliverGroupEntryRequest>(&item.payload) {
-            Ok(request) => match resolver.resolve_ds_destination(home).await {
-                Ok(dest) => {
-                    let result = deliver_group_entry_to_remote_home(
-                        &dest,
-                        sequencer_did,
+            Ok(mut request) => {
+                let adapted = if request.channel_broadcast == Some(true) {
+                    let peer_caps = resolver
+                        .resolve_ds_did(home)
+                        .await
+                        .ok()
+                        .and_then(|ep| ep.federation_capabilities);
+                    adapt_channel_relay_for_peer_capabilities(
+                        pool,
                         home,
-                        secret.as_bytes(),
-                        &request,
+                        peer_caps.as_deref(),
+                        request,
                     )
-                    .await;
-                    if let Err(ref err) = result {
-                        if matches!(
-                            err,
-                            OutboundError::ConnectionFailed { .. }
-                                | OutboundError::RequestFailed { .. }
-                                | OutboundError::Timeout { .. }
-                        ) {
-                            resolver.invalidate_ds_destination(home).await;
+                    .await
+                    .map_err(|db_err| OutboundError::ConnectionFailed {
+                        endpoint: home.to_owned(),
+                        reason: format!(
+                            "failed to expand legacy channel relay recipients: {db_err}"
+                        ),
+                    })
+                } else {
+                    Ok(request)
+                };
+                match adapted {
+                    Ok(req) => {
+                        request = req;
+                        match resolver.resolve_ds_destination(home).await {
+                            Ok(dest) => {
+                                let result = deliver_group_entry_to_remote_home(
+                                    &dest,
+                                    sequencer_did,
+                                    home,
+                                    secret.as_bytes(),
+                                    &request,
+                                )
+                                .await;
+                                if let Err(ref err) = result {
+                                    if matches!(
+                                        err,
+                                        OutboundError::ConnectionFailed { .. }
+                                            | OutboundError::RequestFailed { .. }
+                                            | OutboundError::Timeout { .. }
+                                    ) {
+                                        resolver.invalidate_ds_destination(home).await;
+                                    }
+                                }
+                                result
+                            }
+                            Err(err) => Err(OutboundQueue::outbound_error_from_federation_error(
+                                &err, home,
+                            )),
                         }
                     }
-                    result
+                    Err(err) => Err(err),
                 }
-                Err(err) => Err(OutboundQueue::outbound_error_from_federation_error(
-                    &err, home,
-                )),
-            },
+            }
             Err(err) => Err(OutboundError::InvalidResponse {
                 reason: format!("invalid queued group entry: {err}"),
             }),
@@ -842,5 +1085,48 @@ mod sim_failure_tests {
             );
         });
         assert_eq!(take_sim_inline_fanout_failures(&hooks), vec!["settlement"]);
+    }
+
+    #[tokio::test]
+    async fn adapt_channel_relay_surfaces_db_errors_for_legacy_peers() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_millis(100))
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .expect("lazy pool");
+        pool.close().await;
+
+        let req = DeliverGroupEntryRequest {
+            conversation_id: Uuid::new_v4(),
+            generation: 0,
+            recipient_dids: vec![],
+            recipient_devices: vec![],
+            entry: serde_json::json!({ "seq": 1 }),
+            close_authority: None,
+            migration_reset_request_entry: None,
+            channel_broadcast: Some(true),
+            channel_leaf_count: None,
+            channel_member_count: None,
+        };
+        let err = adapt_channel_relay_for_peer_capabilities(
+            &pool,
+            "did:web:legacy.example",
+            None,
+            req.clone(),
+        )
+        .await
+        .expect_err("closed DB pool must propagate error instead of returning empty recipients");
+        assert!(matches!(err, sqlx::Error::PoolClosed));
+
+        let cap = vec!["channel-events-v1".to_owned()];
+        let adapted = adapt_channel_relay_for_peer_capabilities(
+            &pool,
+            "did:web:modern.example",
+            Some(&cap),
+            req,
+        )
+        .await
+        .expect("modern peer skips DB expansion");
+        assert_eq!(adapted.channel_broadcast, Some(true));
     }
 }

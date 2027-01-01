@@ -234,7 +234,7 @@ pub async fn enqueue_entries_pruned_notices(
         "SELECT split_part(p.ds_did, '#', 1), array_agg(DISTINCT s.seq ORDER BY s.seq) \
            FROM unnest($2::bigint[]) AS s(seq) \
            JOIN chat.conversations c \
-             ON c.conversation_id = $1 AND c.kind = 'group' AND NOT c.is_remote \
+             ON c.conversation_id = $1 AND c.kind IN ('group', 'channel') AND NOT c.is_remote \
            JOIN chat.application_intervals ai \
              ON ai.conversation_id = $1 AND ai.generation = $3 \
             AND ai.start_seq <= s.seq AND (ai.terminal_seq IS NULL OR s.seq <= ai.terminal_seq) \
@@ -632,7 +632,8 @@ pub(super) async fn accept_entries_pruned_notice(
     .map_err(storage)?;
     match mirror {
         Some((kind, true, Some(sequencer)))
-            if kind == "group" && crate::identity::canonical_did(&sequencer) == caller => {}
+            if matches!(kind.as_str(), "group" | "channel")
+                && crate::identity::canonical_did(&sequencer) == caller => {}
         Some(_) => return Err(denied("conversation is not this sequencer's group mirror")),
         None => return Err(missing("conversation is not mirrored here")),
     }

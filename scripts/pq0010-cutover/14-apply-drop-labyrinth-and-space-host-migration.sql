@@ -1,13 +1,13 @@
 -- =============================================================================
--- 13-apply-drop-labyrinth-and-space-host-migration.sql
+-- 14-apply-drop-labyrinth-and-space-host-migration.sql
 --
 -- Applies the migration that decouples mls-ds from Labyrinth and Space-host
 -- responsibilities (CB-44..CB-48):
---   server/migrations/20261231000001_drop_labyrinth_and_space_host.sql
+--   server/migrations/20261231000006_drop_labyrinth_and_space_host.sql
 -- and records its exact sqlx SHA-384 checksum in public._sqlx_migrations.
 --
--- ORDER: run this only AFTER 12-apply-space-write-grant-locks-migration.sql has
--- committed (171 migrations / 20261229000001) and AFTER Labyrinth epoch heads,
+-- ORDER: run this only AFTER 13-apply-channel-migrations.sql has
+-- committed (176 migrations / 20261231000005) and AFTER Labyrinth epoch heads,
 -- conversation Spaces, and recovery shares have been migrated to their
 -- standalone services (labyrinth-witness, atproto-spacesd, labyrinth-recovery).
 --
@@ -15,7 +15,7 @@
 -- and prove that it restores before committing. An mls-ds image built before the
 -- decoupling needs these tables, so rolling the server back after this step also
 -- needs the dump. It is deliberately not part of the runner, for the same reason
--- as steps 05..12.
+-- as steps 05..13.
 --
 -- SAFETY DEFAULT: Defaults to pq0010_commit=0 (READ ONLY preflight
 -- check + ROLLBACK; never acquires DDL locks on live production).
@@ -54,15 +54,15 @@ SELECT set_config('pq0010.data_moved', :'pq0010_data_moved', true);
 DO $decouple_mig_pre$
 DECLARE
   v_expected_db TEXT := current_setting('pq0010.expected_db');
-  v_prev_sha384 CONSTANT TEXT := '75562e1cad8d31b0d409bf2e4a35c1ef53d082739907f4bf57b98756ad194d195c231a46e55c33487d103a4c2d4b04ad';
-  v_decouple_sha384 CONSTANT TEXT := 'd7f5190fc68b46ad44c9f0e29fbfc108a0eb957b884ca9b30c5fc8a11af7b74b3c2083774c1f23ff055560b8402c5f1a';
+  v_prev_sha384 CONSTANT TEXT := 'da1f9b96308628b68a4c83a74fece87abc5d060820ebe6c13528177bed0d2128ac62ff0b810a66491cea47a5f61e1f5b';
+  v_decouple_sha384 CONSTANT TEXT := 'ba9dc3ce3b08727d73f7e1551ae43a9a133f012bef7c8005448042d84c163a0cbf2eb3acce24f0f96ac68e3099b4a72b';
   v_dirty_count BIGINT;
   v_mig_count BIGINT;
   v_max_version BIGINT;
   v_checksum BYTEA;
 BEGIN
   ASSERT current_database() = v_expected_db,
-    format('Refusing to run 13-apply-drop-labyrinth-and-space-host-migration.sql on database %I (expected %I)', current_database(), v_expected_db);
+    format('Refusing to run 14-apply-drop-labyrinth-and-space-host-migration.sql on database %I (expected %I)', current_database(), v_expected_db);
   ASSERT to_regnamespace('chat') IS NOT NULL,
     'Expected chat schema in catbird_mls database';
   ASSERT to_regclass('public._sqlx_migrations') IS NOT NULL,
@@ -80,28 +80,28 @@ BEGIN
 
   SELECT checksum INTO v_checksum
     FROM public._sqlx_migrations
-   WHERE version = 20261229000001;
+   WHERE version = 20261231000005;
   ASSERT v_checksum IS NOT NULL,
-    'Migration 20261229000001 is not recorded; run 12-apply-space-write-grant-locks-migration.sql before this step';
+    'Migration 20261231000005 is not recorded; run 13-apply-channel-migrations.sql before this step';
   ASSERT v_checksum = decode(v_prev_sha384, 'hex'),
-    'Recorded checksum for 20261229000001 does not match expected sqlx SHA-384';
+    'Recorded checksum for 20261231000005 does not match expected sqlx SHA-384';
 
   SELECT count(*), max(version)
     INTO v_mig_count, v_max_version
     FROM public._sqlx_migrations;
 
-  IF v_mig_count = 172 AND v_max_version = 20261231000001 THEN
+  IF v_mig_count = 177 AND v_max_version = 20261231000006 THEN
     SELECT checksum INTO STRICT v_checksum
       FROM public._sqlx_migrations
-     WHERE version = 20261231000001;
+     WHERE version = 20261231000006;
     ASSERT v_checksum = decode(v_decouple_sha384, 'hex'),
-      format('Existing migration 20261231000001 checksum mismatch: got %s, expected %s',
+      format('Existing migration 20261231000006 checksum mismatch: got %s, expected %s',
              encode(v_checksum, 'hex'), v_decouple_sha384);
-  ELSIF v_mig_count = 171 AND v_max_version = 20261229000001 THEN
+  ELSIF v_mig_count = 176 AND v_max_version = 20261231000005 THEN
     NULL;
   ELSE
     RAISE EXCEPTION
-      'Unexpected _sqlx_migrations state before decoupling migration: count=%, max_version=% (expected 171/20261229000001 or 172/20261231000001)',
+      'Unexpected _sqlx_migrations state before decoupling migration: count=%, max_version=% (expected 176/20261231000005 or 177/20261231000006)',
       v_mig_count, v_max_version;
   END IF;
 END
@@ -126,7 +126,7 @@ BEGIN
      ORDER BY 1
   LOOP
     EXECUTE 'SELECT count(*) FROM ' || v_table INTO v_rows;
-    RAISE NOTICE 'step 13 would delete % row(s) from %', v_rows, v_table;
+    RAISE NOTICE 'step 14 would delete % row(s) from %', v_rows, v_table;
     v_total := v_total + v_rows;
   END LOOP;
   ASSERT v_total = 0
@@ -138,15 +138,15 @@ $decouple_mig_rows$;
 
 \if :pq0010_commit
 SELECT NOT EXISTS (
-  SELECT 1 FROM public._sqlx_migrations WHERE version = 20261231000001
+  SELECT 1 FROM public._sqlx_migrations WHERE version = 20261231000006
 ) AS decouple_migration_pending \gset
 \if :decouple_migration_pending
-\ir ../../server/migrations/20261231000001_drop_labyrinth_and_space_host.sql
+\ir ../../server/migrations/20261231000006_drop_labyrinth_and_space_host.sql
 \endif
 
 DO $decouple_mig_post$
 DECLARE
-  v_decouple_sha384 CONSTANT TEXT := 'd7f5190fc68b46ad44c9f0e29fbfc108a0eb957b884ca9b30c5fc8a11af7b74b3c2083774c1f23ff055560b8402c5f1a';
+  v_decouple_sha384 CONSTANT TEXT := 'ba9dc3ce3b08727d73f7e1551ae43a9a133f012bef7c8005448042d84c163a0cbf2eb3acce24f0f96ac68e3099b4a72b';
   v_mig_count BIGINT;
   v_max_version BIGINT;
   v_checksum BYTEA;
@@ -161,7 +161,7 @@ BEGIN
   )
   VALUES
     (
-      20261231000001,
+      20261231000006,
       'drop labyrinth and space host',
       clock_timestamp(),
       TRUE,
@@ -174,15 +174,15 @@ BEGIN
     INTO v_mig_count, v_max_version
     FROM public._sqlx_migrations
    WHERE success = TRUE;
-  ASSERT v_mig_count = 172 AND v_max_version = 20261231000001,
-    format('Expected 172 successful migrations at max 20261231000001, found count=%s max=%s',
+  ASSERT v_mig_count = 177 AND v_max_version = 20261231000006,
+    format('Expected 177 successful migrations at max 20261231000006, found count=%s max=%s',
            v_mig_count, v_max_version);
 
   SELECT checksum INTO STRICT v_checksum
     FROM public._sqlx_migrations
-   WHERE version = 20261231000001;
+   WHERE version = 20261231000006;
   ASSERT v_checksum = decode(v_decouple_sha384, 'hex'),
-    'Recorded checksum for 20261231000001 does not match expected sqlx SHA-384';
+    'Recorded checksum for 20261231000006 does not match expected sqlx SHA-384';
 
   ASSERT to_regnamespace('partridge') IS NULL
      AND to_regnamespace('labyrinth') IS NULL

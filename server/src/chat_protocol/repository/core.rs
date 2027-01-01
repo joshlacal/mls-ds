@@ -31,9 +31,9 @@ use super::super::{
         acceptance_recovery_package_artifact_matches, classify_acceptance, classify_invitation,
         classify_role_producer, hydrate_conversation_state,
         join_request_approval_recovery_origin_matches_durable, metadata_binding_of_transition,
-        recovery_cancellation_terminal_matches, recovery_fulfillment_terminal_matches,
-        recovery_origin_requester_binding, recovery_supersession_terminal_matches_kind, CloseKind,
-        ConversationKind, ConversationState, ConversationStateHydration, DeviceIdentity,
+        recovery_cancellation_terminal_matches, recovery_fulfillment_terminal_matches_for_kind,
+        recovery_origin_requester_binding, recovery_supersession_terminal_matches_for_kind,
+        CloseKind, ConversationKind, ConversationState, ConversationStateHydration, DeviceIdentity,
         HistoricalRehydrationAuthority, HydrationAuthority, IntervalEndHydrationRow,
         IntervalHydrationRow, LeafHydrationRow, LeafRecoveryKind, LeaveRequestHydrationRow,
         LeaveRequestStatus, MetadataSnapshotBinding, OpeningKind, ParticipantHydrationRow,
@@ -5804,20 +5804,22 @@ async fn hydrate_participant_row_prefetched(
     };
     let role = match row.role.as_str() {
         "member" => ParticipantRole::Member,
+        "moderator" => ParticipantRole::Moderator,
         "admin" => ParticipantRole::Admin,
         _ => return Err(ParticipantHydrationError::OutOfDomain),
     };
 
-    let role_evidence = prefetched
-        .verify(
+    let role_evidence = crate::chat_protocol::box_fut(|| {
+        prefetched.verify(
             transaction,
             authority,
             conversation_id,
             row.role_transition_id,
         )
-        .await?
-        .into_transition()
-        .map_err(|_| ParticipantHydrationError::InvalidProvenance)?;
+    })
+    .await?
+    .into_transition()
+    .map_err(|_| ParticipantHydrationError::InvalidProvenance)?;
     let role_producer = classify_role_producer(role_evidence, &principal, role)
         .map_err(|_| ParticipantHydrationError::InvalidProvenance)?;
 
@@ -5829,16 +5831,17 @@ async fn hydrate_participant_row_prefetched(
             let inviter =
                 DeviceIdentity::new(inviter_principal, *row.created_by_device_id.as_bytes())
                     .map_err(|_| ParticipantHydrationError::OutOfDomain)?;
-            let evidence = prefetched
-                .verify(
+            let evidence = crate::chat_protocol::box_fut(|| {
+                prefetched.verify(
                     transaction,
                     authority,
                     conversation_id,
                     invitation_transition_id,
                 )
-                .await?
-                .into_transition()
-                .map_err(|_| ParticipantHydrationError::InvalidProvenance)?;
+            })
+            .await?
+            .into_transition()
+            .map_err(|_| ParticipantHydrationError::InvalidProvenance)?;
             Some(
                 classify_invitation(evidence, &principal, inviter)
                     .map_err(|_| ParticipantHydrationError::InvalidProvenance)?,
@@ -5849,16 +5852,17 @@ async fn hydrate_participant_row_prefetched(
     let acceptance = match row.acceptance_transition_id {
         None => None,
         Some(acceptance_transition_id) => {
-            let evidence = prefetched
-                .verify(
+            let evidence = crate::chat_protocol::box_fut(|| {
+                prefetched.verify(
                     transaction,
                     authority,
                     conversation_id,
                     acceptance_transition_id,
                 )
-                .await?
-                .into_transition()
-                .map_err(|_| ParticipantHydrationError::InvalidProvenance)?;
+            })
+            .await?
+            .into_transition()
+            .map_err(|_| ParticipantHydrationError::InvalidProvenance)?;
             Some(
                 classify_acceptance(evidence, &principal)
                     .map_err(|_| ParticipantHydrationError::InvalidProvenance)?,
@@ -6422,6 +6426,8 @@ pub(crate) fn retained_metadata_head_from_current_evidence<'a>(
         SignedMutationKind::MetadataTransition => "metadata",
         SignedMutationKind::ResetActivation => "resetActivation",
         SignedMutationKind::LeafRecoveryFulfillment => "leafRecovery",
+        SignedMutationKind::BatchMembershipFulfillment => "batchMembershipFulfillment",
+        SignedMutationKind::SetWorkspaceBinding => "setWorkspaceBinding",
         SignedMutationKind::ConversationClose => "closeConversation",
         SignedMutationKind::ZeroLeafLeave => "leavePolicy",
         SignedMutationKind::LeaveCommitFulfillment => "leaveCommit",
@@ -6439,6 +6445,7 @@ pub(crate) fn retained_metadata_head_from_current_evidence<'a>(
             | SignedMutationKind::MetadataTransition
             | SignedMutationKind::ResetActivation
             | SignedMutationKind::LeafRecoveryFulfillment
+            | SignedMutationKind::BatchMembershipFulfillment
             | SignedMutationKind::LeaveCommitFulfillment
     ) && metadata_binding_of_transition(&current).is_none()
     {
@@ -6533,6 +6540,7 @@ pub(crate) fn select_retained_metadata_producer(
         | "commit"
         | "metadata"
         | "leafRecovery"
+        | "batchMembershipFulfillment"
         | "leaveCommit"
         | "resetActivation" => {
             if candidate.transition_id != head.current_transition_id
@@ -6549,7 +6557,8 @@ pub(crate) fn select_retained_metadata_producer(
         | "inviteLinkCreate"
         | "inviteLinkRevoke"
         | "inviteLinkRedeem"
-        | "joinRequestApprove" => {
+        | "joinRequestApprove"
+        | "setWorkspaceBinding" => {
             if candidate.transition_id == head.current_transition_id
                 || candidate.seq >= head.current_seq
             {
@@ -6835,7 +6844,10 @@ pub(crate) fn select_fulfilled_recovery_terminal(
         || columns.package_terminal_transition_id != Some(transition_id)
         || columns.package_terminal_revocation_id.is_some()
         || columns.package_terminal_at != Some(terminal_at)
-        || columns.durable_transition_kind != Some("leafRecovery")
+        || !matches!(
+            columns.durable_transition_kind,
+            Some("leafRecovery" | "batchMembershipFulfillment")
+        )
         || columns.durable_transition_accepted_at != Some(terminal_at)
     {
         return Err(RecoveryHydrationError::TerminalMismatch);
@@ -7287,6 +7299,17 @@ pub(crate) async fn load_recovery_work_hydration_rows(
     RecoveryHydrationError,
 > {
     let conversation_bytes = *conversation_id.as_bytes();
+    let conversation_kind_str: String =
+        sqlx::query_scalar("SELECT kind FROM chat.conversations WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_one(&mut **transaction)
+            .await?;
+    let conversation_kind = match conversation_kind_str.as_str() {
+        "direct" => ConversationKind::Direct,
+        "group" => ConversationKind::Group,
+        "channel" => ConversationKind::Channel,
+        _ => return Err(RecoveryHydrationError::OutOfDomain),
+    };
 
     // Reservations, with the bound key package's `not_after` (the reservation row
     // carries no origin evidence; `package_not_after` is the KP lifetime).
@@ -7704,7 +7727,8 @@ pub(crate) async fn load_recovery_work_hydration_rows(
                     return Err(RecoveryHydrationError::InvalidTerminal);
                 };
                 if evidence.transition_id() != transition_id.as_bytes()
-                    || !recovery_fulfillment_terminal_matches(
+                    || !recovery_fulfillment_terminal_matches_for_kind(
+                        conversation_kind,
                         evidence,
                         &request_id,
                         &target,
@@ -7861,7 +7885,8 @@ pub(crate) async fn load_recovery_work_hydration_rows(
                     let WorkTerminalHydrationRow::Transition(ref evidence) = terminal else {
                         return Err(RecoveryHydrationError::InvalidTerminal);
                     };
-                    if !recovery_supersession_terminal_matches_kind(
+                    if !recovery_supersession_terminal_matches_for_kind(
+                        conversation_kind,
                         evidence,
                         kind,
                         &bound_coordinate,
@@ -8492,8 +8517,11 @@ struct DurableWelcomeHydrationRow {
     epoch: i64,
     group_context_hash: Vec<u8>,
     confirmation_tag: Vec<u8>,
-    wrapper_bytes: Vec<u8>,
+    wrapper_bytes: Option<Vec<u8>>,
     wrapper_sha256: Vec<u8>,
+    encrypted_group_secrets_bytes: Option<Vec<u8>>,
+    shared_ciphersuite: Option<i32>,
+    shared_encrypted_group_info_bytes: Option<Vec<u8>>,
     recipient_did: String,
     recipient_device_id: Uuid,
     recovery_request_id: Uuid,
@@ -8525,8 +8553,11 @@ struct LockedWelcomeTerminalRow {
     epoch: i64,
     group_context_hash: Vec<u8>,
     confirmation_tag: Vec<u8>,
-    wrapper_bytes: Vec<u8>,
+    wrapper_bytes: Option<Vec<u8>>,
     wrapper_sha256: Vec<u8>,
+    encrypted_group_secrets_bytes: Option<Vec<u8>>,
+    shared_ciphersuite: Option<i32>,
+    shared_encrypted_group_info_bytes: Option<Vec<u8>>,
     recipient_did: String,
     recipient_device_id: Uuid,
     recovery_request_id: Uuid,
@@ -8590,6 +8621,9 @@ pub(crate) async fn lock_welcome_terminal(
             bundle.confirmation_tag,
             bundle.wrapper_bytes,
             bundle.wrapper_sha256,
+            bundle.encrypted_group_secrets_bytes,
+            sgi.ciphersuite::INTEGER AS shared_ciphersuite,
+            sgi.encrypted_group_info_bytes AS shared_encrypted_group_info_bytes,
             delivery.recipient_did,
             delivery.recipient_device_id,
             delivery.recovery_request_id,
@@ -8635,6 +8669,8 @@ pub(crate) async fn lock_welcome_terminal(
         FROM chat.welcome_bundles bundle
         JOIN chat.welcome_deliveries delivery
           ON delivery.welcome_id=bundle.welcome_id
+        LEFT JOIN chat.welcome_shared_group_info sgi
+          ON sgi.bundle_welcome_id=bundle.shared_group_info_id
         LEFT JOIN chat.welcome_dispositions disposition
           ON disposition.welcome_id=delivery.welcome_id
         LEFT JOIN chat.events event
@@ -8649,6 +8685,13 @@ pub(crate) async fn lock_welcome_terminal(
     .await?
     .ok_or(WelcomeLockError::Missing)?;
 
+    let resolved_wrapper_bytes = super::inventory::resolve_welcome_wrapper_bytes(
+        row.wrapper_bytes,
+        row.shared_ciphersuite,
+        row.encrypted_group_secrets_bytes.as_deref(),
+        row.shared_encrypted_group_info_bytes.as_deref(),
+    )
+    .map_err(|_| WelcomeLockError::ReadSetMismatch)?;
     let transition_seq = welcome_positive_u64(row.entry_seq)?;
     let coordinate = welcome_coordinate(
         *conversation_id.as_bytes(),
@@ -8669,9 +8712,9 @@ pub(crate) async fn lock_welcome_terminal(
         || coordinate != *expected.coordinate()
         || row.recovery_request_id.as_bytes() != expected.recovery_request_id()
         || &key_package_ref != expected.key_package_ref()
-        || row.wrapper_bytes != expected.opaque_welcome()
+        || resolved_wrapper_bytes != expected.opaque_welcome()
         || wrapper_sha256 != *expected.sha256()
-        || <[u8; 32]>::from(Sha256::digest(&row.wrapper_bytes)) != wrapper_sha256
+        || <[u8; 32]>::from(Sha256::digest(&resolved_wrapper_bytes)) != wrapper_sha256
         || welcome_timestamp(row.expires_at)? != expected.expires_at()
     {
         return Err(WelcomeLockError::ReadSetMismatch);
@@ -8771,7 +8814,7 @@ pub(crate) async fn lock_welcome_terminal(
                 &coordinate,
                 row.recovery_request_id,
                 &key_package_ref,
-                &row.wrapper_bytes,
+                &resolved_wrapper_bytes,
                 &wrapper_sha256,
                 row.expires_at,
                 locked_at,
@@ -8786,7 +8829,7 @@ pub(crate) async fn lock_welcome_terminal(
                 coordinate,
                 row.recovery_request_id,
                 key_package_ref,
-                row.wrapper_bytes,
+                resolved_wrapper_bytes,
                 wrapper_sha256,
                 row.expires_at,
                 locked_at,
@@ -8892,6 +8935,9 @@ pub(crate) async fn load_welcome_hydration_rows(
             bundle.confirmation_tag,
             bundle.wrapper_bytes,
             bundle.wrapper_sha256,
+            bundle.encrypted_group_secrets_bytes,
+            sgi.ciphersuite::INTEGER AS shared_ciphersuite,
+            sgi.encrypted_group_info_bytes AS shared_encrypted_group_info_bytes,
             delivery.recipient_did,
             delivery.recipient_device_id,
             delivery.recovery_request_id,
@@ -8913,6 +8959,8 @@ pub(crate) async fn load_welcome_hydration_rows(
         FROM chat.welcome_bundles bundle
         JOIN chat.welcome_deliveries delivery
           ON delivery.welcome_id = bundle.welcome_id
+        LEFT JOIN chat.welcome_shared_group_info sgi
+          ON sgi.bundle_welcome_id = bundle.shared_group_info_id
         LEFT JOIN chat.welcome_dispositions disposition
           ON disposition.welcome_id = delivery.welcome_id
         WHERE bundle.conversation_id = $1
@@ -8924,10 +8972,17 @@ pub(crate) async fn load_welcome_hydration_rows(
 
     let mut welcomes = Vec::with_capacity(rows.len());
     for row in rows {
+        let resolved_wrapper_bytes = super::inventory::resolve_welcome_wrapper_bytes(
+            row.wrapper_bytes,
+            row.shared_ciphersuite,
+            row.encrypted_group_secrets_bytes.as_deref(),
+            row.shared_encrypted_group_info_bytes.as_deref(),
+        )
+        .map_err(|_| WelcomeHydrationError::OutOfDomain)?;
         if row.conversation_id != conversation_id
             || !uuid_is_canonical_v4(row.welcome_id)
             || !uuid_is_canonical_v4(row.recovery_request_id)
-            || row.wrapper_bytes.is_empty()
+            || resolved_wrapper_bytes.is_empty()
         {
             return Err(WelcomeHydrationError::OutOfDomain);
         }
@@ -8942,7 +8997,7 @@ pub(crate) async fn load_welcome_hydration_rows(
             row.confirmation_tag,
         )?;
         let sha256 = welcome_bytes32(row.wrapper_sha256)?;
-        if <[u8; 32]>::from(Sha256::digest(&row.wrapper_bytes)) != sha256 {
+        if <[u8; 32]>::from(Sha256::digest(&resolved_wrapper_bytes)) != sha256 {
             return Err(WelcomeHydrationError::OutOfDomain);
         }
         let recipient = welcome_device(row.recipient_did, row.recipient_device_id)?;
@@ -9125,7 +9180,7 @@ pub(crate) async fn load_welcome_hydration_rows(
             coordinate,
             recovery_request_id,
             key_package_ref,
-            opaque_welcome: row.wrapper_bytes,
+            opaque_welcome: resolved_wrapper_bytes,
             sha256,
             expires_at,
             status,
@@ -11095,6 +11150,7 @@ fn graph_digest_participant(digest: &mut Sha256, value: &ParticipantHydrationRow
     digest.update([match value.role {
         ParticipantRole::Member => 1,
         ParticipantRole::Admin => 2,
+        ParticipantRole::Moderator => 3,
     }]);
     graph_digest_option(
         digest,
@@ -11317,6 +11373,7 @@ fn conversation_graph_digest(
     digest.update([match rows.kind {
         ConversationKind::Direct => 1,
         ConversationKind::Group => 2,
+        ConversationKind::Channel => 3,
     }]);
     graph_digest_coordinate(&mut digest, &rows.coordinate);
     graph_digest_transition(&mut digest, &rows.producer);
@@ -11401,6 +11458,7 @@ pub(crate) fn resolve_conversation_hydration_kind(
     let kind = match stored_kind {
         "direct" => ConversationKind::Direct,
         "group" => ConversationKind::Group,
+        "channel" => ConversationKind::Channel,
         _ => return Err(ConversationStateHydrationError::ConversationDomain),
     };
     Ok((kind, lifecycle))
@@ -11498,9 +11556,11 @@ pub(crate) async fn hydrate_locked_conversation_state(
     conversation_id: Uuid,
     locked_at: DateTime<Utc>,
 ) -> Result<LockedConversationStateGuard, ConversationStateHydrationError> {
-    let head = hydrate_locked_conversation_head(transaction, conversation_id, locked_at)
-        .await
-        .map_err(ConversationStateHydrationError::Head)?;
+    let head = crate::chat_protocol::box_fut(|| {
+        hydrate_locked_conversation_head(transaction, conversation_id, locked_at)
+    })
+    .await
+    .map_err(ConversationStateHydrationError::Head)?;
 
     if is_conversation_quarantined(transaction, conversation_id).await? {
         return Err(ConversationStateHydrationError::ReadSetMismatch);
@@ -11520,9 +11580,11 @@ pub(crate) async fn hydrate_locked_conversation_state(
 
     let (public_state, snapshot_digest) = match aggregate_lifecycle {
         ConversationHydrationLifecycle::Active => {
-            let public_guard = hydrate_public_state_under_locked_head(transaction, &head)
-                .await
-                .map_err(ConversationStateHydrationError::PublicState)?;
+            let public_guard = crate::chat_protocol::box_fut(|| {
+                hydrate_public_state_under_locked_head(transaction, &head)
+            })
+            .await
+            .map_err(ConversationStateHydrationError::PublicState)?;
             let (
                 public_transaction_id,
                 public_conversation_id,
@@ -11566,22 +11628,27 @@ pub(crate) async fn hydrate_locked_conversation_state(
         .map_err(ConversationStateHydrationError::Authority)?;
     let hydration = hydration_authority_for_locked_head(&head)
         .map_err(ConversationStateHydrationError::Authority)?;
-    let producer = load_producer_transition_evidence(transaction, &historical, conversation_id)
-        .await
-        .map_err(ConversationStateHydrationError::Producer)?;
-    let (metadata, metadata_producer) =
+    let producer = crate::chat_protocol::box_fut(|| {
+        load_producer_transition_evidence(transaction, &historical, conversation_id)
+    })
+    .await
+    .map_err(ConversationStateHydrationError::Producer)?;
+    let (metadata, metadata_producer) = crate::chat_protocol::box_fut(|| {
         load_metadata_provenance(transaction, &historical, conversation_id)
-            .await
-            .map_err(ConversationStateHydrationError::Metadata)?;
-    let participants = load_participant_hydration_rows(transaction, &historical, conversation_id)
-        .await
-        .map_err(ConversationStateHydrationError::Participants)?;
+    })
+    .await
+    .map_err(ConversationStateHydrationError::Metadata)?;
+    let participants = crate::chat_protocol::box_fut(|| {
+        load_participant_hydration_rows(transaction, &historical, conversation_id)
+    })
+    .await
+    .map_err(ConversationStateHydrationError::Participants)?;
     let leaves = match public_state.as_ref() {
-        Some(public_state) => {
+        Some(public_state) => crate::chat_protocol::box_fut(|| {
             load_leaf_hydration_rows(transaction, conversation_id, public_state.binding())
-                .await
-                .map_err(ConversationStateHydrationError::Leaves)?
-        }
+        })
+        .await
+        .map_err(ConversationStateHydrationError::Leaves)?,
         None => {
             let active_leaf_count: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM chat.member_devices \
@@ -11596,24 +11663,31 @@ pub(crate) async fn hydrate_locked_conversation_state(
             Vec::new()
         }
     };
-    let intervals = load_interval_hydration_rows(transaction, &historical, conversation_id)
-        .await
-        .map_err(ConversationStateHydrationError::Intervals)?;
-    let (recovery_requests, recovery_reservations) =
+    let intervals = crate::chat_protocol::box_fut(|| {
+        load_interval_hydration_rows(transaction, &historical, conversation_id)
+    })
+    .await
+    .map_err(ConversationStateHydrationError::Intervals)?;
+    let (recovery_requests, recovery_reservations) = crate::chat_protocol::box_fut(|| {
         load_recovery_work_hydration_rows(transaction, &historical, conversation_id)
-            .await
-            .map_err(ConversationStateHydrationError::RecoveryWork)?;
-    let reset_requests =
+    })
+    .await
+    .map_err(ConversationStateHydrationError::RecoveryWork)?;
+    let reset_requests = crate::chat_protocol::box_fut(|| {
         load_reset_request_hydration_rows(transaction, &historical, conversation_id)
-            .await
-            .map_err(ConversationStateHydrationError::ResetWork)?;
-    let leave_requests =
+    })
+    .await
+    .map_err(ConversationStateHydrationError::ResetWork)?;
+    let leave_requests = crate::chat_protocol::box_fut(|| {
         load_leave_request_hydration_rows(transaction, &historical, conversation_id)
-            .await
-            .map_err(ConversationStateHydrationError::LeaveWork)?;
-    let welcomes = load_welcome_hydration_rows(transaction, &historical, conversation_id)
-        .await
-        .map_err(ConversationStateHydrationError::Welcomes)?;
+    })
+    .await
+    .map_err(ConversationStateHydrationError::LeaveWork)?;
+    let welcomes = crate::chat_protocol::box_fut(|| {
+        load_welcome_hydration_rows(transaction, &historical, conversation_id)
+    })
+    .await
+    .map_err(ConversationStateHydrationError::Welcomes)?;
 
     let terminal_proofs = match aggregate_lifecycle {
         ConversationHydrationLifecycle::Active => {
@@ -11626,11 +11700,11 @@ pub(crate) async fn hydrate_locked_conversation_state(
             .await?;
             certify_no_terminal_proofs(terminal_proof_count)?
         }
-        ConversationHydrationLifecycle::Terminal => {
+        ConversationHydrationLifecycle::Terminal => crate::chat_protocol::box_fut(|| {
             load_terminal_proof_hydration_rows(transaction, &historical, conversation_id)
-                .await
-                .map_err(ConversationStateHydrationError::TerminalProofs)?
-        }
+        })
+        .await
+        .map_err(ConversationStateHydrationError::TerminalProofs)?,
     };
 
     let rows = ConversationStateHydration {

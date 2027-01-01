@@ -1599,7 +1599,8 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
                 "11-apply-import-invitation-quota-migration.sql",
                 "11b-apply-account-deletion-records-migration.sql",
                 "12-apply-space-write-grant-locks-migration.sql",
-                "13-apply-drop-labyrinth-and-space-host-migration.sql",
+                "13-apply-channel-migrations.sql",
+                "14-apply-drop-labyrinth-and-space-host-migration.sql",
             ],
         )
         for sql_file in sql_files:
@@ -1711,6 +1712,7 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             + list(self.IMPORT_QUOTA_MIGRATIONS.values())
             + list(self.DELETION_RECORDS_MIGRATIONS.values())
             + list(self.SPACE_WRITE_GRANT_LOCKS_MIGRATIONS.values())
+            + list(self.CHANNEL_MIGRATIONS.values())
             + list(self.DECOUPLING_MIGRATIONS.values()),
         )
         # 04 pins 159 migrations, so the runner must finish before this step.
@@ -1929,25 +1931,59 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
             self.assertIn(f"'{description}'", step)
         self.assertIn("tgenabled = 'D'", step)
-        # Step 13 starts from the state this step leaves.
-        decoupling_step = (
-            self.cutover_dir / "13-apply-drop-labyrinth-and-space-host-migration.sql"
-        ).read_text()
-        newest_here = list(self.SPACE_WRITE_GRANT_LOCKS_MIGRATIONS.values())[-1]
-        checksum = hashlib.sha384((SERVER / "migrations" / newest_here).read_bytes()).hexdigest()
-        self.assertIn(checksum, decoupling_step)
         self.assertNotIn("12-apply-space-write-grant-locks", self.runner_py.read_text())
         self.assertNotIn("12-apply-space-write-grant-locks", self.runner_sh.read_text())
 
+    CHANNEL_MIGRATIONS = {
+        "20261231000001": "20261231000001_channel_kind_and_moderator_role.sql",
+        "20261231000002": "20261231000002_channel_events.sql",
+        "20261231000003": "20261231000003_channel_scaling_v4.sql",
+        "20261231000004": "20261231000004_channel_od1c_workspace_binding.sql",
+        "20261231000005": "20261231000005_channel_validate_constraints.sql",
+    }
+
+    def test_channel_migrations_step_pins_real_checksums_and_stays_out_of_the_runner(self):
+        name = "13-apply-channel-migrations.sql"
+        step = (self.cutover_dir / name).read_text()
+        self.assertIn("v_mig_count BETWEEN 171 AND 176", step)
+        self.assertIn("v_mig_count = 176 AND v_max_version = 20261231000005", step)
+        includes = []
+        for version, migration in self.CHANNEL_MIGRATIONS.items():
+            checksum = hashlib.sha384((SERVER / "migrations" / migration).read_bytes()).hexdigest()
+            # Once in the preflight and once where the ledger row is written.
+            self.assertEqual(step.count(checksum), 2, migration)
+            self.assertIn(version, step, migration)
+            description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
+            self.assertIn(f"'{description}'", step)
+            includes.append(step.index("\\ir ../../server/migrations/" + migration))
+        self.assertEqual(includes, sorted(includes))
+        # Each migration commits alone, so the last one can validate the
+        # constraints without holding the locks that added them.
+        self.assertEqual(step.count("\nBEGIN;\n"), len(self.CHANNEL_MIGRATIONS))
+        self.assertEqual(
+            step.count("\\ir handoff-migration-object-ownership.inc.psql\nCOMMIT;"),
+            len(self.CHANNEL_MIGRATIONS),
+        )
+        self.assertIn("tgenabled = 'D'", step)
+        # Step 14 starts from the state this step leaves.
+        decoupling_step = (
+            self.cutover_dir / "14-apply-drop-labyrinth-and-space-host-migration.sql"
+        ).read_text()
+        newest_here = list(self.CHANNEL_MIGRATIONS.values())[-1]
+        checksum = hashlib.sha384((SERVER / "migrations" / newest_here).read_bytes()).hexdigest()
+        self.assertIn(checksum, decoupling_step)
+        self.assertNotIn("13-apply-channel-migrations", self.runner_py.read_text())
+        self.assertNotIn("13-apply-channel-migrations", self.runner_sh.read_text())
+
     DECOUPLING_MIGRATIONS = {
-        "20261231000001": "20261231000001_drop_labyrinth_and_space_host.sql",
+        "20261231000006": "20261231000006_drop_labyrinth_and_space_host.sql",
     }
 
     def test_decoupling_migration_step_pins_real_checksums_and_stays_out_of_the_runner(self):
-        name = "13-apply-drop-labyrinth-and-space-host-migration.sql"
+        name = "14-apply-drop-labyrinth-and-space-host-migration.sql"
         step = (self.cutover_dir / name).read_text()
-        self.assertIn("171 AND v_max_version = 20261229000001", step)
-        self.assertIn("172 AND v_max_version = 20261231000001", step)
+        self.assertIn("176 AND v_max_version = 20261231000005", step)
+        self.assertIn("177 AND v_max_version = 20261231000006", step)
         for version, migration in self.DECOUPLING_MIGRATIONS.items():
             checksum = hashlib.sha384((SERVER / "migrations" / migration).read_bytes()).hexdigest()
             self.assertIn(checksum, step, migration)
@@ -1955,7 +1991,7 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             self.assertIn("\\ir ../../server/migrations/" + migration, step)
             description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
             self.assertIn(f"'{description}'", step)
-        rollback = self.cutover_dir / "13-restore-dropped-tables.sh"
+        rollback = self.cutover_dir / "14-restore-dropped-tables.sh"
         self.assertEqual(subprocess.run(["bash", "-n", str(rollback)]).returncode, 0)
         self.assertIn("--single-transaction", rollback.read_text())
         self.assertNotIn(rollback.name, self.runner_py.read_text())
@@ -1964,8 +2000,8 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
         self.assertLess(step.index("Refusing to delete"), step.index(r"\ir ../../server/migrations/"))
         newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
         self.assertEqual(newest, list(self.DECOUPLING_MIGRATIONS.values())[-1])
-        self.assertNotIn("13-apply-drop-labyrinth-and-space-host", self.runner_py.read_text())
-        self.assertNotIn("13-apply-drop-labyrinth-and-space-host", self.runner_sh.read_text())
+        self.assertNotIn("14-apply-drop-labyrinth-and-space-host", self.runner_py.read_text())
+        self.assertNotIn("14-apply-drop-labyrinth-and-space-host", self.runner_sh.read_text())
 
     def _run_cutover_with_stubs(
         self,

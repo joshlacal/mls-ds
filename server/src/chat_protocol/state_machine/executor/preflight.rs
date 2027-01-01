@@ -320,23 +320,36 @@ pub(in crate::chat_protocol::state_machine::executor) fn preflight_reset_activat
     // Validate entry/event shapes exhaustively. UUIDs and predecessors are
     // server-minted, but every security-relevant recipient, entitlement,
     // event kind, and outbox direction is fixed here before any write.
-    let entry_devices = ctx
-        .entry_recipients
-        .iter()
-        .map(|(device, entitlement)| {
-            if *entitlement != EntryEntitlementKind::IntervalClose {
-                return Err(ExecutorError::InconsistentPlan(
-                    "reset entry recipient has the wrong entitlement",
-                ));
-            }
-            Ok(device.clone())
-        })
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    if entry_devices != closed_devices || entry_devices.len() != ctx.entry_recipients.len() {
-        return Err(ExecutorError::InconsistentPlan(
-            "reset entry audience is not complete/bijective",
-        ));
-    }
+    // Channels write zero per-recipient `entry_recipients` and `event_recipients`
+    // rows (`chat.channel_events` instead).
+    let is_channel = hydration.kind == ConversationKind::Channel;
+    let entry_devices = if is_channel {
+        if !ctx.entry_recipients.is_empty() {
+            return Err(ExecutorError::InconsistentPlan(
+                "channel reset entry must have empty entry_recipients",
+            ));
+        }
+        BTreeSet::new()
+    } else {
+        let entry_devices = ctx
+            .entry_recipients
+            .iter()
+            .map(|(device, entitlement)| {
+                if *entitlement != EntryEntitlementKind::IntervalClose {
+                    return Err(ExecutorError::InconsistentPlan(
+                        "reset entry recipient has the wrong entitlement",
+                    ));
+                }
+                Ok(device.clone())
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        if entry_devices != closed_devices || entry_devices.len() != ctx.entry_recipients.len() {
+            return Err(ExecutorError::InconsistentPlan(
+                "reset entry audience is not complete/bijective",
+            ));
+        }
+        entry_devices
+    };
     let disposition_devices = ctx
         .welcome_dispositions
         .iter()
@@ -551,12 +564,20 @@ pub(in crate::chat_protocol::state_machine::executor) fn preflight_leaf_recovery
     let own_welcome = own_welcome.ok_or(ExecutorError::InconsistentPlan(
         "fulfillment carries no own pending welcome",
     ))?;
+    let expected_welcome_expiry = crate::chat_protocol::state_machine::expected_welcome_expires_at(
+        hydration.kind,
+        producer.received_at,
+        own_reservation.package_not_after,
+    )
+    .map_err(|_| {
+        ExecutorError::InconsistentPlan("fulfillment Welcome expiry calculation overflow")
+    })?;
     if own_welcome.recipient != own_request.target
         || own_welcome.recovery_request_id != own_request.request_id
         || own_welcome.key_package_ref != own_request.key_package_ref
         || own_welcome.coordinate != hydration.coordinate
         || i64::try_from(own_welcome.transition_seq).ok() != Some(seq_i64)
-        || own_welcome.expires_at != own_reservation.package_not_after
+        || own_welcome.expires_at != expected_welcome_expiry
         || own_welcome.sha256 != <[u8; 32]>::from(sha2::Sha256::digest(&own_welcome.opaque_welcome))
     {
         return Err(ExecutorError::InconsistentPlan(

@@ -21,6 +21,11 @@
               "type": "ref",
               "ref": "blue.catbird.chat.defs#keyPackageArtifact",
               "description": "Optional inline MLSMessage format 5 KeyPackage validated under all section 3 KeyPackage rules whose keyPackageRef MUST equal signedRequest.body.keyPackageRef. When omitted, the referenced available KeyPackage is selected from the device's uploaded inventory."
+            },
+            "delegationToken": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#delegationToken",
+              "description": "Optional single-use ATProto Space delegation JWT for OD-1C channel admission or approvalRequired knocks without an inviteLinkId."
             }
           }
         }
@@ -159,6 +164,15 @@
         },
         {
           "name": "RateLimited"
+        },
+        {
+          "name": "ChannelAuthorizationRequired"
+        },
+        {
+          "name": "DelegationTokenRejected"
+        },
+        {
+          "name": "ChannelAccessDenied"
         }
       ]
     }

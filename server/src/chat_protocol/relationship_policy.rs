@@ -769,12 +769,68 @@ pub(crate) enum ProductionRelationshipTransport {
     /// every public request.
     #[cfg(any(test, feature = "test-support"))]
     SimFault(SimSourceFault),
+    /// Deterministic test transport supporting explicit pairwise blocks,
+    /// per-DID `allowIncoming` overrides, and outbound call counters.
+    #[cfg(any(test, feature = "test-support"))]
+    SimRules(Arc<SimRelationshipRules>),
 }
 
 /// What a [`ProductionRelationshipTransport::SimFault`] source answers every
 /// public request while a test sets it: an unreachable source or a response.
 #[cfg(any(test, feature = "test-support"))]
 pub type SimSourceFault = Arc<Mutex<Option<Result<PublicResponse, TransportError>>>>;
+
+/// Test-only relationship source rules for exercising pairwise blocks,
+/// `allowIncoming` declarations, and asserting zero outbound relationship calls.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Default)]
+pub struct SimRelationshipRules {
+    pub blocked_pairs: Mutex<std::collections::BTreeSet<(String, String)>>,
+    pub allow_incoming: Mutex<std::collections::BTreeMap<String, String>>,
+    pub allow_group_invites: Mutex<std::collections::BTreeMap<String, String>>,
+    pub graph_calls: std::sync::atomic::AtomicUsize,
+    pub declaration_calls: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl SimRelationshipRules {
+    pub fn block_pair(&self, actor: &str, target: &str) {
+        self.blocked_pairs
+            .lock()
+            .unwrap()
+            .insert((actor.to_owned(), target.to_owned()));
+    }
+
+    pub fn set_allow_incoming(&self, did: &str, policy: &str) {
+        self.allow_incoming
+            .lock()
+            .unwrap()
+            .insert(did.to_owned(), policy.to_owned());
+    }
+
+    pub fn set_allow_group_invites(&self, did: &str, policy: &str) {
+        self.allow_group_invites
+            .lock()
+            .unwrap()
+            .insert(did.to_owned(), policy.to_owned());
+    }
+
+    pub fn graph_call_count(&self) -> usize {
+        self.graph_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn declaration_call_count(&self) -> usize {
+        self.declaration_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn reset_counts(&self) {
+        self.graph_calls
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.declaration_calls
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 #[async_trait]
 impl PublicTransport for ProductionRelationshipTransport {
@@ -792,6 +848,8 @@ impl PublicTransport for ProductionRelationshipTransport {
                 let answer = fault.lock().unwrap().clone();
                 answer.unwrap_or_else(|| federation_allow_all_response(&request))
             }
+            #[cfg(any(test, feature = "test-support"))]
+            Self::SimRules(rules) => sim_rules_response(&request, rules),
         }
     }
 }
@@ -3282,6 +3340,88 @@ fn federation_allow_all_response(request: &PublicGet) -> Result<PublicResponse, 
     Err(TransportError::InvalidRequest)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+fn sim_rules_response(
+    request: &PublicGet,
+    rules: &SimRelationshipRules,
+) -> Result<PublicResponse, TransportError> {
+    let path = request.url.path();
+    if path == GET_RECORD_PATH {
+        rules
+            .declaration_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let actor = request
+            .url
+            .query_pairs()
+            .find(|(name, _)| name == "repo")
+            .map(|(_, value)| value.into_owned())
+            .ok_or(TransportError::InvalidRequest)?;
+        let allow_incoming = rules
+            .allow_incoming
+            .lock()
+            .unwrap()
+            .get(&actor)
+            .cloned()
+            .unwrap_or_else(|| "all".to_owned());
+        let mut value = serde_json::json!({
+            "$type": DECLARATION_TYPE,
+            "allowIncoming": allow_incoming,
+            "deliveryService": "did:web:chat.catbird.blue",
+            "protocolVersion": "2",
+            "createdAt": "2026-08-29T00:00:00Z",
+        });
+        if let Some(group_policy) = rules.allow_group_invites.lock().unwrap().get(&actor) {
+            value["allowGroupInvites"] = serde_json::json!(group_policy);
+        }
+        return Ok(PublicResponse::json(
+            200,
+            serde_json::json!({
+                "uri": format!("at://{actor}/{DECLARATION_COLLECTION}/{DECLARATION_RKEY}"),
+                "cid": "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+                "value": value,
+            }),
+        ));
+    }
+    if path == GRAPH_PATH {
+        rules
+            .graph_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let actor = request
+            .url
+            .query_pairs()
+            .find(|(name, _)| name == "actor")
+            .map(|(_, value)| value.into_owned())
+            .ok_or(TransportError::InvalidRequest)?;
+        let blocked = rules.blocked_pairs.lock().unwrap();
+        let relationships = request
+            .url
+            .query_pairs()
+            .filter(|(name, _)| name == "others")
+            .map(|(_, did)| {
+                let mut rel = serde_json::json!({
+                    "$type": RELATIONSHIP_TYPE,
+                    "did": did,
+                    "following": format!("at://{actor}/app.bsky.graph.follow/federation-test"),
+                });
+                if blocked.contains(&(actor.clone(), did.to_string())) {
+                    rel["blocking"] =
+                        serde_json::json!(format!("at://{actor}/app.bsky.graph.block/sim-block"));
+                }
+                if blocked.contains(&(did.to_string(), actor.clone())) {
+                    rel["blockedBy"] =
+                        serde_json::json!(format!("at://{did}/app.bsky.graph.block/sim-block"));
+                }
+                rel
+            })
+            .collect::<Vec<_>>();
+        return Ok(PublicResponse::json(
+            200,
+            serde_json::json!({"actor": actor, "relationships": relationships}),
+        ));
+    }
+    federation_allow_all_response(request)
+}
+
 #[cfg(test)]
 pub type HttpRelationshipSource<T> = RelationshipAuthority<T>;
 
@@ -3576,6 +3716,18 @@ impl ProductionRelationshipAuthority {
         Ok(Self::from_parts(
             fixed_production_relationship_policy_config()?,
             ProductionRelationshipTransport::SimFault(fault),
+            b"catbird-sim-allow-all/v1",
+        ))
+    }
+
+    /// Deterministic offline authority backed by [`SimRelationshipRules`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn sim_rules(
+        rules: Arc<SimRelationshipRules>,
+    ) -> Result<Self, RelationshipPolicyConfigError> {
+        Ok(Self::from_parts(
+            fixed_production_relationship_policy_config()?,
+            ProductionRelationshipTransport::SimRules(rules),
             b"catbird-sim-allow-all/v1",
         ))
     }
