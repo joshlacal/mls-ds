@@ -810,4 +810,5 @@ pub(crate) struct TransitionEffects {
         Option<InvitationQuotaCasBinding>,
     pub(in crate::chat_protocol::state_machine) authority: Option<PlanAuthority>,
     pub(in crate::chat_protocol::state_machine) head_cas: Option<ConversationHeadCasBinding>,
+    pub(in crate::chat_protocol::state_machine) exported_ratchet_tree: Option<Vec<u8>>,
 }

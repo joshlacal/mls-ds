@@ -669,6 +669,7 @@ async fn a_sequencer_applies_its_homes_account_deletion_relay_exactly_once() {
                 actor_device_id: fixture.sender_device_id,
                 signed_request: fixture.next_sender_signed_request(),
                 signed_request_bytes: None,
+                delegation_token: None,
             };
             let next = sequence_relayed_group_application_send(&state, HOME, &followup)
                 .await

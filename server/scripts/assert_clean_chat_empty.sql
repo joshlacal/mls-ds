@@ -377,7 +377,7 @@ DECLARE
     ];
 
     -- BEGIN GENERATED CLEAN-SLATE SEAL
-    -- 87 migrations after 20260828000005 (171 total, max 20261229000001); chat tables: 107; chat views: 2.
+    -- 92 migrations after 20260828000005 (176 total, max 20261231000005); chat tables: 115; chat views: 2.
     v_clean_slate_versions BIGINT[] := ARRAY[
         20260905000001::BIGINT,
         20260907000001::BIGINT,
@@ -465,7 +465,12 @@ DECLARE
         20261215000002::BIGINT,
         20261224000001::BIGINT,
         20261225000001::BIGINT,
-        20261229000001::BIGINT
+        20261229000001::BIGINT,
+        20261231000001::BIGINT,
+        20261231000002::BIGINT,
+        20261231000003::BIGINT,
+        20261231000004::BIGINT,
+        20261231000005::BIGINT
     ];
     v_clean_slate_descriptions TEXT[] := ARRAY[
         'chat historical recovery package mapping',
@@ -554,7 +559,12 @@ DECLARE
         'reset request sequencer migration',
         'restore historical bootstrap invitation quota',
         'chat account deletion records',
-        'space write grant locks'
+        'space write grant locks',
+        'channel kind and moderator role',
+        'channel events',
+        'channel scaling v4',
+        'channel od1c workspace binding',
+        'channel validate constraints'
     ];
     v_clean_slate_checksums TEXT[] := ARRAY[
         'a66f9dc9bd5f8f1cb3da0f3ddfcb64c08fc068de39602891e584c86cdbaebd1de2d29b6bb46959155496639ad12f9c5d',
@@ -643,7 +653,12 @@ DECLARE
         'cdd829f6c5b7e6c60a25cab72a1c253b5360361bc67dc42f55094524ffc6db957b0c115296b4254621659382e0e00302',
         'a512e32e58d75c467cbbcf1d2e87db18fc3ffe7e341d38ee4fe7ab16f14f9c24a20e04056fcf98b131a3b8bc7dcab9c2',
         '218375d326eac1fb2b356a53af80b6037cce607bbfec67e2250b7ae92b05010ca758ad7fe344415905bf867c80e7704e',
-        '75562e1cad8d31b0d409bf2e4a35c1ef53d082739907f4bf57b98756ad194d195c231a46e55c33487d103a4c2d4b04ad'
+        '75562e1cad8d31b0d409bf2e4a35c1ef53d082739907f4bf57b98756ad194d195c231a46e55c33487d103a4c2d4b04ad',
+        'da5bee8cd1ab3c5f7a4a3575721c642d94e06ac9d2ed677c0d9d2d881c2349fa30c8ffc732833a88ecfe48e0b6ddaf1c',
+        'd041ac03dbfad11da575ada3282dfe5f35a5acf8cc2167325be1ebfc60394a660488ec4674be7bae32f34d246332cd40',
+        '5399622b30391fc7581f2e8e406f7da591b4b49e5fa3eda5d6d3a075097e34b4825d92cb93f2659e1073ba2d8731020a',
+        '22416582397078a75f233e59226a41b78bb93eb7fb2f5733b8112f93993195c6cbc90504e5a4f820bd9cca3b2cea216d',
+        'da1f9b96308628b68a4c83a74fece87abc5d060820ebe6c13528177bed0d2128ac62ff0b810a66491cea47a5f61e1f5b'
     ];
     v_clean_slate_tables TEXT[] := ARRAY[
         'account_deletion_operations',
@@ -652,9 +667,15 @@ DECLARE
         'application_intervals',
         'application_schedule_terminal_proofs',
         'application_send_order',
+        'channel_close_memberships',
+        'channel_device_cursors',
+        'channel_events',
+        'channel_push_subscriptions',
+        'channel_workspace_bindings',
         'chat_invite_links',
         'chat_join_requests',
         'conversation_close_terminal_entries',
+        'conversation_roster_versions',
         'conversation_space_records',
         'conversation_space_subscribers',
         'conversation_space_syncers',
@@ -702,6 +723,7 @@ DECLARE
         'dpop_replays',
         'entries',
         'entry_recipients',
+        'epoch_ratchet_trees',
         'event_cursor_receipts',
         'event_recipients',
         'event_retention',
@@ -752,7 +774,8 @@ DECLARE
         'transitions',
         'welcome_bundles',
         'welcome_deliveries',
-        'welcome_dispositions'
+        'welcome_dispositions',
+        'welcome_shared_group_info'
     ];
     v_clean_slate_views TEXT[] := ARRAY[
         'authorized_space_subscribers',

@@ -258,6 +258,7 @@ fn application_request(
             .unwrap(),
         signed_request,
         signed_request_bytes: None,
+        delegation_token: None,
     }
 }
 
@@ -603,6 +604,76 @@ async fn a_relayed_policy_add_across_a_block_is_the_local_refusal() {
     pool.close().await;
 }
 
+/// A peer may not sequence a channel transition for a member homed on this
+/// server, even one the member really signed: the workspace check runs only for
+/// the actor's verified home.
+#[tokio::test]
+async fn a_peer_cannot_relay_a_channel_transition_for_a_member_homed_here() {
+    crate::federation::open_federation_for_test();
+    let database = crate::common::fresh_db::fresh_fully_migrated_db("chat_fed_relay_").await;
+    let pool = database.connect(4).await;
+    crate::common::http_acceptance::ensure_fence(&pool).await;
+    let fixture = seed_clean_slate_application_fixture_unsealed(&pool, false, OTHER, None, None)
+        .await
+        .unwrap();
+    // The fixture seeds a group; only its kind selects the channel rules here.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE chat.conversations SET kind = 'channel' WHERE conversation_id = $1")
+        .bind(fixture.conversation_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let prior = fixture.signed_request["body"]["prior"].clone();
+    let mut next = prior.clone();
+    next["stateVersion"] = json!(prior["stateVersion"].as_u64().unwrap() + 1);
+    let transition_id = Uuid::new_v4();
+    let body = json!({
+        "$type": "blue.catbird.chat.defs#policyTransitionBody",
+        "signatureDomain": "CATBIRD-CHAT-POLICY\u{0000}",
+        "transitionId": transition_id,
+        "actorDid": fixture.sender_did,
+        "actorDeviceId": fixture.sender_device_id,
+        "keyId": fixture.sender_key_id,
+        "authGeneration": 1,
+        "prior": prior,
+        "next": next,
+        "participantChanges": [{
+            "$type": "blue.catbird.chat.defs#changeParticipantRole",
+            "userDid": fixture.recipient_did,
+            "role": "admin",
+        }],
+        "idempotencyKey": transition_id,
+        "signedAt": crate::sim_hooks::current_utc().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    });
+    let key = ed25519_dalek::SigningKey::from_bytes(&fixture.sender_ed25519_seed);
+    let request = RelayGroupMutationRequest {
+        conversation_id: fixture.conversation_id,
+        endpoint: "blue.catbird.chat.submitTransition".into(),
+        actor_did: fixture.sender_did.clone(),
+        actor_device_id: fixture.sender_device_id,
+        signed_request: sign_mutation_json_for_test(&body, &key).unwrap(),
+        signed_request_bytes: None,
+        delegation_token: None,
+    };
+    let state = GroupRelayState::for_test(pool.clone(), HOME.to_string(), SECRET, None);
+    let before = effects(&pool, fixture.conversation_id).await;
+    let refused = scope_sim_ds(
+        hooks(HashMap::new()),
+        sequence_relayed_group_submit_transition(&state, SOURCE, &request),
+    )
+    .await
+    .unwrap_err();
+    protocol_error(refused, StatusCode::FORBIDDEN, "NotAuthorized").await;
+    assert_eq!(effects(&pool, fixture.conversation_id).await, before);
+    pool.close().await;
+}
+
 async fn revoke_sender(
     pool: &DbPool,
     fixture: &CleanSlateApplicationFixture,
@@ -697,6 +768,9 @@ fn close_request(fixture: &CleanSlateApplicationFixture, entry: Value) -> Delive
         entry,
         close_authority: None,
         migration_reset_request_entry: None,
+        channel_broadcast: None,
+        channel_leaf_count: None,
+        channel_member_count: None,
     }
 }
 
@@ -909,6 +983,9 @@ async fn account_deletion_key_outage_stays_retryable() {
         entry: deletion.entry(&authority),
         close_authority: None,
         migration_reset_request_entry: None,
+        channel_broadcast: None,
+        channel_leaf_count: None,
+        channel_member_count: None,
     };
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://127.0.0.1/deletion_key_outage")

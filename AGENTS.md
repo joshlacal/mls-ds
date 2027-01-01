@@ -15,7 +15,7 @@
 | `server/` | `catbird-server` (workspace member) | Axum 0.8 MLS delivery service, per-group sequencer, `I13` (`#mls-receipt-1`) receipt issuer, S2S federation engine, and ephemeral `/rendezvous` relay. Imports generated types from `petrel-catbird` (`server/src/blue_catbird.rs`). |
 | `e2e-tests/` | `mls-e2e-tests` (excluded from workspace) | Multi-device, direct-request, reset/failover, and two-node Docker federation integration tests. |
 | `e2e-birdaemon/` | `e2e-birdaemon` (excluded from workspace) | Two-home full-cutover suite exercising `BIRDaemon` against `clean_slate_federation_fixture`. |
-| `scripts/pq0010-cutover/` | SQL & Python ops runners | Transactional `0x0010` clean-slate cutover scripts plus hand-run incremental migration steps `05`–`11b` (`159` -> `170` migrations). |
+| `scripts/pq0010-cutover/` | SQL & Python ops runners | Transactional `0x0010` clean-slate cutover scripts plus hand-run incremental migration steps `05`–`13` (`159` -> `176` migrations). |
 
 ## Architecture & Protocol Boundaries
 
@@ -27,7 +27,7 @@
    - Bounded `0xFF02` (`partridge_epoch_floor`) `LeafNode` capability floor extension (`6d157280e87a`, Workstream D §1a).
    - Leaf-per-device (`{did}#{device_uuid}`, up to 10 devices per account); automatic `External Commit` is forbidden (`I3`).
 3. **Client & Federation Surfaces:**
-   - **43 authenticated `blue.catbird.chat.*` HTTP XRPC endpoints** (`blue.catbird.chat.authFull` and `nest`'s `CHAT_ENDPOINTS` also name the retired `relaySpaceCredential` and `relaySpaceRead`), plus public unauthenticated `getInviteLinkPreview` and ticket-authenticated WebSocket `subscribeEvents` (45 mounted `blue.catbird.chat.*` routes total, pinned by `chat_protocol_route_inventory`).
+   - **47 authenticated `blue.catbird.chat.*` HTTP XRPC endpoints** (`blue.catbird.chat.authFull` and `nest`'s `CHAT_ENDPOINTS` also name the retired `relaySpaceCredential` and `relaySpaceRead`), plus public unauthenticated `getInviteLinkPreview` and ticket-authenticated WebSocket `subscribeEvents` (49 mounted `blue.catbird.chat.*` routes total, pinned by `chat_protocol_route_inventory`).
    - **Workstream C resilience (`#109`):** 1:1 Pair coordinator (lowest-sorting normalized `mls-ds` DID) and peer home DS are pinned immutably per generation (`20261215000001`); `activateReset` is rate-limited; `P2-5a` supports admin-signed `generation + 1` sequencer migration via `newSequencerDid` (`20261215000002`); `P2-6` records control-seq continuity markers across generation resets.
    - **Retention and dormancy (`I14`).** Preserve the 72-hour floor for acknowledgement-based pruning, the 30-day application ciphertext ceiling and the 60-day dormancy threshold plus one day for timestamp rounding. Pending device approval expires after seven days by default. Check `server/src/config.rs` and `server/src/chat_protocol/repository/{delivery,expiry_sweep}.rs` before changing these values.
 

@@ -16,6 +16,11 @@
             "signedRequest": {
               "type": "ref",
               "ref": "blue.catbird.chat.defs#signedTransition"
+            },
+            "delegationToken": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#delegationToken",
+              "description": "Optional single-use ATProto Space delegation JWT for OD-1C channel transition enforcement."
             }
           }
         }
@@ -45,7 +50,7 @@
                 "ref": "blue.catbird.chat.defs#welcomeView"
               },
               "minLength": 0,
-              "maxLength": 1
+              "maxLength": 64
             }
           }
         }
@@ -196,6 +201,26 @@
         },
         {
           "name": "RateLimited"
+        },
+        {
+          "name": "ChannelAuthorizationRequired"
+        },
+        {
+          "name": "DelegationTokenRejected"
+        },
+        {
+          "name": "ChannelAccessDenied"
+        },
+        {
+          "name": "PublicReadSpaceForbidden",
+          "description": "setWorkspaceBinding rejected because an unauthenticated authorizeSpaceSync probe confirmed the target channel Space has publicRead: true."
+        },
+        {
+          "name": "BatchMixedRecoveryKinds",
+          "description": "signedBatchMembershipFulfillment rejected because a batch containing joinAdd MUST NOT mix same-DID sibling add or replace requests (D-2/O13)."
+        },
+        {
+          "name": "ModeratorRequired"
         }
       ]
     }

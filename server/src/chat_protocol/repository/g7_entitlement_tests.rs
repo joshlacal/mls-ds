@@ -1982,7 +1982,7 @@ const PRODUCTION_HYDRATOR_SIGNATURE: &str = concat!(
 /// snapshot validate/reload, leaves/intervals/work hydration, nonzero sealed
 /// graph digest, and the repository-internal aggregate seal.
 const PRODUCTION_HYDRATOR_ORDERED_ANCHORS: &[&str] = &[
-    "let head = hydrate_locked_conversation_head(transaction, conversation_id, locked_at)",
+    "hydrate_locked_conversation_head(transaction, conversation_id, locked_at)",
     ".map_err(ConversationStateHydrationError::Head)?",
     "hydrate_public_state_under_locked_head(transaction, &head)",
     ".map_err(ConversationStateHydrationError::PublicState)?",

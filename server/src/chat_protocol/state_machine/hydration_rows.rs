@@ -634,6 +634,7 @@ pub(in crate::chat_protocol::state_machine) fn conversation_kind_code(
     match value {
         ConversationKind::Direct => 1,
         ConversationKind::Group => 2,
+        ConversationKind::Channel => 3,
     }
 }
 
@@ -770,6 +771,7 @@ pub(in crate::chat_protocol::state_machine) fn participant_role_code(value: Part
     match value {
         ParticipantRole::Member => 1,
         ParticipantRole::Admin => 2,
+        ParticipantRole::Moderator => 3,
     }
 }
 
@@ -830,6 +832,8 @@ pub(in crate::chat_protocol::state_machine) fn signed_mutation_kind_code(
         SignedMutationKind::JoinRequestApprove => 31,
         SignedMutationKind::JoinRequestReject => 32,
         SignedMutationKind::JoinRequestWithdraw => 33,
+        SignedMutationKind::BatchMembershipFulfillment => 34,
+        SignedMutationKind::SetWorkspaceBinding => 35,
     }
 }
 

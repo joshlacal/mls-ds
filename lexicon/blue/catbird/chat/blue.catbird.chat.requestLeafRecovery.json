@@ -16,6 +16,11 @@
             "signedRequest": {
               "type": "ref",
               "ref": "blue.catbird.chat.defs#signedLeafRecoveryRequest"
+            },
+            "delegationToken": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#delegationToken",
+              "description": "Optional single-use ATProto Space delegation JWT (atproto-space-delegation+jwt) required for channel joinAdd requests when OD-1C server-side enforcement is active."
             }
           }
         }
@@ -97,6 +102,18 @@
         {
           "name": "DeviceUnattested",
           "description": "Caller device is pending_approval or unattested and may not request add leaf recovery into existing conversations."
+        },
+        {
+          "name": "ChannelAuthorizationRequired",
+          "description": "OD-1C requires a fresh com.atproto.space.getDelegationToken for this channel's bound Space."
+        },
+        {
+          "name": "DelegationTokenRejected",
+          "description": "Submitted delegationToken failed validation or was already spent."
+        },
+        {
+          "name": "ChannelAccessDenied",
+          "description": "Workspace group-host denied Space read authorization for this caller."
         }
       ]
     }

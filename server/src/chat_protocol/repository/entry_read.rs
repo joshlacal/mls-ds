@@ -113,7 +113,7 @@ async fn remote_group_standing_indexed(
                    AND p.current_membership) \
            FROM chat.remote_group_memberships m \
            JOIN chat.conversations c \
-             ON c.conversation_id = m.conversation_id AND c.kind = 'group' AND c.is_remote \
+             ON c.conversation_id = m.conversation_id AND c.kind IN ('group', 'channel') AND c.is_remote \
             AND c.sequencer_ds = m.sequencer_did \
           WHERE m.conversation_id = $1 AND m.user_did = $2",
     )
@@ -251,17 +251,19 @@ async fn read_entries_in_transaction(
             tracing::error!("lock_read_device_authority_once failed: {:?}", e);
             map_authority_error(e)
         })?;
-    let convo_is_remote: Option<bool> =
-        sqlx::query_scalar("SELECT is_remote FROM chat.conversations WHERE conversation_id = $1")
+    let (convo_is_remote, convo_kind): (Option<bool>, Option<String>) =
+        sqlx::query_as("SELECT is_remote, kind FROM chat.conversations WHERE conversation_id = $1")
             .bind(conversation_id)
             .fetch_optional(&mut **transaction)
             .await
-            .map_err(|_| EntryReadFacadeError::Storage)?;
+            .map_err(|_| EntryReadFacadeError::Storage)?
+            .map_or((None, None), |(r, k)| (Some(r), Some(k)));
     let has_group_grants = schema_tables.group_transport_entry_recipients;
     let has_transport_inbox = schema_tables.direct_request_transport_inbox;
     let has_remote_memberships = schema_tables.remote_group_memberships;
     let is_local_convo = convo_is_remote.is_some();
     let is_remote_convo = convo_is_remote.unwrap_or(false);
+    let is_remote_channel = is_remote_convo && convo_kind.as_deref() == Some("channel");
     // A remote group member only the home's index knows reads exactly its
     // per-entry transport grants; a removed index member reads nothing.
     // Note `remote_group_standing` inner-joins `chat.conversations` on `c.is_remote`,
@@ -339,7 +341,30 @@ async fn read_entries_in_transaction(
                 return Err(EntryReadFacadeError::ConversationNotFound);
             }
         } else {
-            let has_replicated_group = if has_group_grants {
+            let has_replicated_group = if is_remote_channel && index_only {
+                sqlx::query_scalar(
+                    "SELECT EXISTS( \
+                         SELECT 1 FROM chat.group_transport_entry_recipients \
+                          WHERE conversation_id = $1 AND user_did = $2 AND device_id = $3 \
+                     ) OR EXISTS( \
+                         SELECT 1 \
+                           FROM chat.direct_request_transport_entries te \
+                           JOIN chat.remote_group_memberships rm \
+                             ON rm.conversation_id = te.conversation_id \
+                          WHERE te.conversation_id = $1 \
+                            AND te.channel_broadcast \
+                            AND rm.user_did = $2 \
+                            AND rm.status = 'active' \
+                            AND te.seq >= rm.evidence_seq \
+                     )",
+                )
+                .bind(conversation_id)
+                .bind(&actor_did)
+                .bind(actor_device_uuid)
+                .fetch_one(&mut **transaction)
+                .await
+                .map_err(|_| EntryReadFacadeError::Storage)?
+            } else if has_group_grants {
                 sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM chat.group_transport_entry_recipients \
                       WHERE conversation_id = $1 AND user_did = $2 AND device_id = $3)",
@@ -393,6 +418,21 @@ async fn read_entries_in_transaction(
         let sql = if is_transport_inbox {
             "SELECT entry_bytes FROM chat.direct_request_transport_entries \
              WHERE conversation_id = $1 AND seq > $2 ORDER BY seq ASC LIMIT $3"
+        } else if is_remote_channel && index_only {
+            "SELECT e.entry_bytes FROM chat.direct_request_transport_entries e \
+             WHERE e.conversation_id = $1 AND e.seq > $2 \
+               AND ( \
+                 EXISTS(SELECT 1 FROM chat.group_transport_entry_recipients r \
+                         WHERE r.conversation_id = e.conversation_id AND r.seq = e.seq \
+                           AND r.user_did = $4 AND r.device_id = $5) \
+                 OR (e.channel_broadcast \
+                     AND EXISTS(SELECT 1 FROM chat.remote_group_memberships rm \
+                                 WHERE rm.conversation_id = e.conversation_id \
+                                   AND rm.user_did = $4 \
+                                   AND rm.status = 'active' \
+                                   AND e.seq >= rm.evidence_seq)) \
+               ) \
+             ORDER BY e.seq ASC LIMIT $3"
         } else {
             "SELECT e.entry_bytes FROM chat.direct_request_transport_entries e \
               JOIN chat.group_transport_entry_recipients r \
@@ -556,22 +596,45 @@ async fn read_entries_in_transaction(
     let mut has_more = page.has_more;
 
     if is_remote_convo && has_group_grants {
-        let replicated_rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+        let replicated_sql = if is_remote_channel {
+            "SELECT e.seq, e.entry_bytes FROM chat.direct_request_transport_entries e \
+             WHERE e.conversation_id = $1 AND e.seq > $2 \
+               AND ( \
+                 EXISTS(SELECT 1 FROM chat.group_transport_entry_recipients r \
+                         WHERE r.conversation_id = e.conversation_id AND r.seq = e.seq \
+                           AND r.user_did = $4 AND r.device_id = $5) \
+                 OR (e.channel_broadcast \
+                     AND ( \
+                       EXISTS(SELECT 1 FROM chat.application_intervals ai \
+                               WHERE ai.conversation_id = e.conversation_id \
+                                 AND ai.recipient_did = $4 \
+                                 AND ai.recipient_device_id = $5 \
+                                 AND ai.start_seq <= e.seq \
+                                 AND (ai.terminal_seq IS NULL OR e.seq <= ai.terminal_seq)) \
+                       OR (e.application_message_id IS NULL \
+                           AND EXISTS(SELECT 1 FROM chat.participants p \
+                                       WHERE p.conversation_id = e.conversation_id \
+                                         AND p.user_did = $4 AND p.current_membership)) \
+                     )) \
+               ) \
+             ORDER BY e.seq ASC LIMIT $3"
+        } else {
             "SELECT e.seq, e.entry_bytes FROM chat.direct_request_transport_entries e \
               JOIN chat.group_transport_entry_recipients r \
                 ON r.conversation_id = e.conversation_id AND r.seq = e.seq \
              WHERE e.conversation_id = $1 AND e.seq > $2 \
                AND r.user_did = $4 AND r.device_id = $5 \
-             ORDER BY e.seq ASC LIMIT $3",
-        )
-        .bind(conversation_id)
-        .bind(after_seq as i64)
-        .bind(limit + 1)
-        .bind(authority.conversation().user_did())
-        .bind(authority.conversation().device_id())
-        .fetch_all(&mut **transaction)
-        .await
-        .map_err(|_| EntryReadFacadeError::Storage)?;
+             ORDER BY e.seq ASC LIMIT $3"
+        };
+        let replicated_rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(replicated_sql)
+            .bind(conversation_id)
+            .bind(after_seq as i64)
+            .bind(limit + 1)
+            .bind(authority.conversation().user_did())
+            .bind(authority.conversation().device_id())
+            .fetch_all(&mut **transaction)
+            .await
+            .map_err(|_| EntryReadFacadeError::Storage)?;
         if !replicated_rows.is_empty() {
             let mut by_seq = std::collections::BTreeMap::<u64, Value>::new();
             for item in entries {
@@ -610,6 +673,12 @@ async fn read_entries_in_transaction(
                         }
                         Some("blue.catbird.chat.defs#leafRecoveryFulfillmentBody") => {
                             Some("blue.catbird.chat.defs#leafRecoveryFulfillmentEntry")
+                        }
+                        Some("blue.catbird.chat.defs#batchMembershipFulfillmentBody") => {
+                            Some("blue.catbird.chat.defs#batchMembershipFulfillmentEntry")
+                        }
+                        Some("blue.catbird.chat.defs#setWorkspaceBindingBody") => {
+                            Some("blue.catbird.chat.defs#setWorkspaceBindingEntry")
                         }
                         Some("blue.catbird.chat.defs#leaveCommitFulfillmentBody") => {
                             Some("blue.catbird.chat.defs#leaveCommitFulfillmentEntry")
@@ -720,6 +789,12 @@ fn present_transport_entry(bytes: &[u8]) -> Result<Value, EntryReadFacadeError> 
             Some("blue.catbird.chat.defs#leafRecoveryFulfillmentBody") => {
                 Some("blue.catbird.chat.defs#leafRecoveryFulfillmentEntry")
             }
+            Some("blue.catbird.chat.defs#batchMembershipFulfillmentBody") => {
+                Some("blue.catbird.chat.defs#batchMembershipFulfillmentEntry")
+            }
+            Some("blue.catbird.chat.defs#setWorkspaceBindingBody") => {
+                Some("blue.catbird.chat.defs#setWorkspaceBindingEntry")
+            }
             Some("blue.catbird.chat.defs#leaveCommitFulfillmentBody") => {
                 Some("blue.catbird.chat.defs#leaveCommitFulfillmentEntry")
             }
@@ -772,13 +847,16 @@ async fn pending_recovery_fulfillment_page(
         .ok_or(EntryReadFacadeError::InvalidRequest)?;
     let (bytes, welcome): (Vec<u8>, Uuid) = sqlx::query_as(
         "SELECT e.entry_bytes,w.welcome_id FROM chat.remote_group_pending_welcomes w \
-         JOIN chat.group_transport_entry_recipients r \
-           ON (r.conversation_id,r.seq,r.user_did,r.device_id)=(w.conversation_id,w.evidence_seq,w.user_did,w.device_id) \
-         JOIN chat.direct_request_transport_entries e ON (e.conversation_id,e.seq)=(r.conversation_id,r.seq) \
+         JOIN chat.direct_request_transport_entries e ON (e.conversation_id,e.seq)=(w.conversation_id,w.evidence_seq) \
          JOIN chat.remote_group_memberships m ON (m.conversation_id,m.user_did)=(w.conversation_id,w.user_did) \
          JOIN chat.conversations c ON c.conversation_id=w.conversation_id AND c.sequencer_ds=m.sequencer_did \
          WHERE w.conversation_id=$1 AND w.user_did=$2 AND w.device_id=$3 AND w.evidence_seq=$4 \
-           AND m.status='active' AND c.is_remote AND c.kind='group' AND c.lifecycle='active' \
+           AND m.status='active' AND c.is_remote AND c.kind IN ('group', 'channel') AND c.lifecycle='active' \
+           AND ( \
+             EXISTS(SELECT 1 FROM chat.group_transport_entry_recipients r \
+                     WHERE (r.conversation_id,r.seq,r.user_did,r.device_id)=(w.conversation_id,w.evidence_seq,w.user_did,w.device_id)) \
+             OR (c.kind = 'channel' AND e.channel_broadcast) \
+           ) \
            AND NOT EXISTS(SELECT 1 FROM federation_sync_state WHERE convo_id=$1::text AND status='quarantined')",
     ).bind(conversation_id).bind(did).bind(device).bind(seq)
         .fetch_optional(&mut **tx).await.map_err(|_| EntryReadFacadeError::Storage)?
@@ -786,11 +864,19 @@ async fn pending_recovery_fulfillment_page(
     let mut entry: Value =
         serde_json::from_slice(&bytes).map_err(|_| EntryReadFacadeError::Invariant)?;
     let body = &entry["signedRequest"]["body"];
-    if entry["$type"] != "blue.catbird.chat.defs#leafRecoveryFulfillmentEntry"
-        || body["$type"] != "blue.catbird.chat.defs#leafRecoveryFulfillmentBody"
-        || body["manifest"]["welcomeBundle"]["welcomeId"] != welcome.to_string()
-        || entry["seq"].as_i64() != Some(seq)
-    {
+    let is_single = entry["$type"] == "blue.catbird.chat.defs#leafRecoveryFulfillmentEntry"
+        && body["$type"] == "blue.catbird.chat.defs#leafRecoveryFulfillmentBody"
+        && body["manifest"]["welcomeBundle"]["welcomeId"] == welcome.to_string();
+    let is_batch = entry["$type"] == "blue.catbird.chat.defs#batchMembershipFulfillmentEntry"
+        && body["$type"] == "blue.catbird.chat.defs#batchMembershipFulfillmentBody"
+        && body["manifest"]["welcomeBundle"]["deliveries"]
+            .as_array()
+            .is_some_and(|rows| {
+                rows.iter().any(|d| {
+                    d["recipientDid"] == did && d["recipientDeviceId"] == device.to_string()
+                })
+            });
+    if (!is_single && !is_batch) || entry["seq"].as_i64() != Some(seq) {
         return Err(EntryReadFacadeError::NotEntitled);
     }
     crate::chat_protocol::direct_request_transcript::present_read_presentation(
@@ -1596,7 +1682,7 @@ pub(crate) async fn acknowledged_recovery_read_window(
          JOIN chat.welcome_deliveries d ON d.welcome_id=w.welcome_id AND d.recipient_did=i.recipient_did AND d.recipient_device_id=i.recipient_device_id \
          JOIN chat.leaf_recovery_requests q ON q.recovery_request_id=d.recovery_request_id AND q.fulfilling_transition_id=w.transition_id \
          JOIN chat.participants p ON p.conversation_id=c.conversation_id AND p.user_did=i.recipient_did AND p.current_membership \
-         WHERE c.conversation_id=$1 AND c.kind='group' AND c.lifecycle='active' AND NOT c.is_remote AND (c.sequencer_ds IS NULL OR c.sequencer_ds=$4) \
+         WHERE c.conversation_id=$1 AND c.kind IN ('group', 'channel') AND c.lifecycle='active' AND NOT c.is_remote AND (c.sequencer_ds IS NULL OR c.sequencer_ds=$4) \
            AND i.recipient_did=$2 AND i.recipient_device_id=$3 AND i.terminal_seq IS NULL AND p.status='active' \
            AND d.status='acknowledged' AND q.status='fulfilled' AND q.requester_did=$2 AND q.requester_device_id=$3 \
            AND q.source='requestLeafRecovery' AND q.requester_key_id=$5 AND q.requester_auth_generation=$6",
@@ -1750,7 +1836,7 @@ async fn validate_recovery_opening(
           JOIN chat.device_keys k ON (k.user_did,k.device_id)=(d.user_did,d.device_id) \
           JOIN chat.group_transport_entry_recipients r ON (r.conversation_id,r.user_did,r.device_id)=(c.conversation_id,d.user_did,d.device_id) \
           JOIN chat.direct_request_transport_entries e ON (e.conversation_id,e.seq)=(r.conversation_id,r.seq) \
-         WHERE c.conversation_id=$1 AND c.kind='group' AND c.is_remote AND c.sequencer_ds=$2 AND c.lifecycle='active' AND c.current_generation=$8 \
+         WHERE c.conversation_id=$1 AND c.kind IN ('group', 'channel') AND c.is_remote AND c.sequencer_ds=$2 AND c.lifecycle='active' AND c.current_generation=$8 \
            AND (m.status='active' OR ($9 AND m.user_did IS NULL AND EXISTS(SELECT 1 FROM chat.participants p \
              WHERE p.conversation_id=c.conversation_id AND p.user_did=$3 AND p.current_membership AND p.status='active'))) AND d.device_id=$4 AND d.auth_generation=$5 AND d.status='active' AND d.revoked_at IS NULL \
            AND k.key_id=$6 AND k.enrollment_auth_generation<=d.auth_generation AND k.revoked_at IS NULL AND r.seq=$7 \
@@ -1774,12 +1860,16 @@ async fn validate_recovery_opening(
     let entry: Value =
         serde_json::from_slice(&opening).map_err(|_| EntryReadFacadeError::Invariant)?;
     let bundle = &entry["signedRequest"]["body"]["manifest"]["welcomeBundle"];
-    if entry["$type"] != "blue.catbird.chat.defs#leafRecoveryFulfillmentEntry"
+    let is_single = entry["$type"] == "blue.catbird.chat.defs#leafRecoveryFulfillmentEntry"
+        && entry["signedRequest"]["body"]["$type"]
+            == "blue.catbird.chat.defs#leafRecoveryFulfillmentBody"
+        && bundle["welcomeId"] == window.welcome.to_string();
+    let is_batch = entry["$type"] == "blue.catbird.chat.defs#batchMembershipFulfillmentEntry"
+        && entry["signedRequest"]["body"]["$type"]
+            == "blue.catbird.chat.defs#batchMembershipFulfillmentBody";
+    if (!is_single && !is_batch)
         || entry["conversationId"] != conversation.to_string()
         || entry["seq"].as_i64() != Some(window.first_seq)
-        || entry["signedRequest"]["body"]["$type"]
-            != "blue.catbird.chat.defs#leafRecoveryFulfillmentBody"
-        || bundle["welcomeId"] != window.welcome.to_string()
         || !bundle["deliveries"].as_array().is_some_and(|rows| {
             rows.iter()
                 .any(|d| d["recipientDid"] == did && d["recipientDeviceId"] == device.to_string())

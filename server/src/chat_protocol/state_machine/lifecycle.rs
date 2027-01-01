@@ -559,6 +559,18 @@ pub(in crate::chat_protocol::state_machine) fn historical_transition_evidence(
                 metadata: parse_metadata_snapshot(&value.metadata_snapshot())?,
             },
         ),
+        VerifiedMutationProjection::BatchMembershipFulfillment(value) => (
+            *value.transition_id().as_bytes(),
+            TransitionBodyBinding::BatchMembershipFulfillment {
+                prior: closed_coordinate(&value.prior())?,
+                next: closed_coordinate(&value.next())?,
+                aad_digest: commit_aad_sha256(&value.aad()),
+                manifest: parse_batch_membership_fulfillment_manifest(&value.manifest())?,
+                commit_sha256: checked_artifact_sha256(&value.commit())?,
+                metadata: parse_metadata_snapshot(&value.metadata_snapshot())?,
+                era_roll: value.era_roll(),
+            },
+        ),
         VerifiedMutationProjection::ConversationClose(value) => (
             *value.transition_id().as_bytes(),
             TransitionBodyBinding::ConversationClose {
@@ -584,6 +596,13 @@ pub(in crate::chat_protocol::state_machine) fn historical_transition_evidence(
                 manifest: parse_transition_manifest(&value.manifest())?,
                 commit_sha256: checked_artifact_sha256(&value.commit())?,
                 metadata: parse_metadata_snapshot(&value.metadata_snapshot())?,
+            },
+        ),
+        VerifiedMutationProjection::SetWorkspaceBinding(value) => (
+            *value.transition_id().as_bytes(),
+            TransitionBodyBinding::SetWorkspaceBinding {
+                prior: closed_coordinate(&value.prior())?,
+                next: closed_coordinate(&value.next())?,
             },
         ),
         VerifiedMutationProjection::InviteLinkCreate(value) => (
@@ -612,11 +631,12 @@ pub(in crate::chat_protocol::state_machine) fn historical_transition_evidence(
                 .key_package_ref()
                 .try_into()
                 .map_err(|_| StateMachineError::InvalidHydrationAuthority)?;
+            let invite_link_id = value.invite_link_id().map(|id| *id.as_bytes());
             (
                 *value.transition_id().as_bytes(),
                 TransitionBodyBinding::InviteLinkRedemption {
                     next,
-                    invite_link_id: *value.invite_link_id().as_bytes(),
+                    invite_link_id,
                     recovery_request_id: *value.recovery_request_id().as_bytes(),
                     key_package_ref,
                     recovery,

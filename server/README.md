@@ -25,7 +25,7 @@ cargo run --locked --bin catbird-server
 |---|---|---|
 | `/health`, `/health/live`, `/health/ready` | always | Liveness and readiness probes |
 | `/metrics` | `ENABLE_METRICS` is truthy | `METRICS_TOKEN`, if set, is a required bearer token |
-| `blue.catbird.chat.*` | always | **43 authenticated HTTP XRPC endpoints**, plus public `getInviteLinkPreview` and WebSocket `subscribeEvents` (45 routes total). The [route inventory](tests/chat_protocol_route_inventory.rs) records each endpoint’s response with chat disabled. |
+| `blue.catbird.chat.*` | always | **47 authenticated HTTP XRPC endpoints**, plus public `getInviteLinkPreview` and WebSocket `subscribeEvents` (49 routes total). The [route inventory](tests/chat_protocol_route_inventory.rs) records each endpoint’s response with chat disabled. |
 | `blue.catbird.mlsDS.*` | always | S2S federation transport, group invite-link / join-request relays, and peer administration |
 | `/rendezvous`, `/rendezvous/{id}` | always | Unauthenticated, identity-free ephemeral pairing relay (`POST`, `GET`, `PUT` with strong `If-Match`, `DELETE`; ≤ 16 KiB opaque bytes, 180 s TTL, `ETag` `1..=3`, per-IP rate-limited) |
 | `did:web` document path | `RECEIPT_ISSUANCE_MODE=issue` | Serves `RECEIPT_DID_DOCUMENT_JSON` (`/.well-known/did.json` or `/<path>/did.json`) |
@@ -42,7 +42,7 @@ A signer-enabled server rejects an application send without `archiveCommitment` 
 
 | Method (body limit) | Endpoints |
 |---|---|
-| GET | `getDirectRequestOutcome`, `getDeviceKey`, `getDevices`, `getOwnDevices`, `getConversationState`, `getEntries`, `getConversations`, `getPendingWelcomes`, `getLeafRecoveryInbox`, `listInviteLinks`, `listJoinRequests`, `listOwnJoinRequests`, plus public `getInviteLinkPreview` (unauthenticated, also `OPTIONS`) and `subscribeEvents` (WebSocket) |
+| GET | `getDirectRequestOutcome`, `getDeviceKey`, `getDevices`, `getOwnDevices`, `getConversationState`, `getEntries`, `getConversations`, `getPendingWelcomes`, `getLeafRecoveryInbox`, `getRatchetTree`, `getConversationRoster`, `getChannelArchiveToken`, `listInviteLinks`, `listJoinRequests`, `listOwnJoinRequests`, plus public `getInviteLinkPreview` (unauthenticated, also `OPTIONS`) and `subscribeEvents` (WebSocket) |
 | POST (16 MiB) | `publishDirectRequestKeys`, `publishDirectRequest` |
 | POST (15 MiB) | `createConversation`, `submitTransition`, `sendMessage` |
 | POST (12 MiB) | `enrollDevice`, `replenishKeyPackages` |
@@ -50,7 +50,7 @@ A signer-enabled server rejects an application send without `archiveCommitment` 
 | POST (64 KiB) | `revokeInviteLink`, `resolveJoinRequest`, `withdrawJoinRequest`, `prepareDirectRequest`, `cancelDirectRequestPreparation`, `registerPushGateway`, `acknowledgeEntries`, `deleteAccountData` |
 | POST (4 MiB) | `approveDevice`, `requestReset`, `activateReset`, `revokeDevice`, `acknowledgeWelcome`, `rejectWelcome`, `requestLeafRecovery`, `cancelLeafRecovery`, `requestLeave`, `cancelLeave`, `closeConversation`, `publishTyping`, `acceptConversation`, `getSubscriptionTicket` |
 
-The 12 authenticated GET queries + 31 POST procedures = **43 authenticated HTTP XRPC endpoints** (`blue.catbird.chat.authFull` and `nest`'s `CHAT_ENDPOINTS` allowlist also name the retired `relaySpaceCredential` and `relaySpaceRead`), pinned alongside `getInviteLinkPreview` and `subscribeEvents` by `chat_protocol_route_inventory`. Pre-clean-slate `blue.catbird.mlsChat.*` and `blue.catbird.mls.*` routes return `404`.
+The 15 authenticated GET queries + 32 POST procedures = **47 authenticated HTTP XRPC endpoints** (`blue.catbird.chat.authFull` and `nest`'s `CHAT_ENDPOINTS` allowlist also name the retired `relaySpaceCredential` and `relaySpaceRead`), pinned alongside `getInviteLinkPreview` and `subscribeEvents` by `chat_protocol_route_inventory`. `requestWorkspaceAdmission` is mounted but has no handler here yet. Pre-clean-slate `blue.catbird.mlsChat.*` and `blue.catbird.mls.*` routes return `404`.
 
 Workstream C (`#109`) adds per-generation 1:1 Pair coordinator pinning (`20261215000001`), dedicated `activateReset` rate-limit enforcement, admin-signed `generation + 1` sequencer migration via optional immutable `newSequencerDid` on `requestReset` / `activateReset` (`P2-5a`, `20261215000002`), and `P2-6` control-seq continuity markers across generation transitions. Workstream D (`#110`) admits bounded `0xFF02` (`partridge_epoch_floor`) `LeafNode` extensions on device enrollment, KeyPackage replenishment, and transitions.
 

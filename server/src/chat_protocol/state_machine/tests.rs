@@ -3,9 +3,10 @@ use super::state_machine::*;
 use crate::chat_protocol;
 use crate::chat_protocol::{
     public_state::{
-        decode_public_tree_summary, encode_public_tree_summary, rebind_active_snapshot,
-        verify_genesis_group_info, verify_recovery_welcome, verify_reset_successor_group_info,
-        GenesisGroupInfoExpectations, PublicStateError, ResetSuccessorGroupInfoExpectations,
+        decode_public_tree_summary, encode_public_tree_summary,
+        encode_public_tree_summary_for_kind, rebind_active_snapshot, verify_genesis_group_info,
+        verify_recovery_welcome, verify_reset_successor_group_info, GenesisGroupInfoExpectations,
+        PublicStateError, ResetSuccessorGroupInfoExpectations,
     },
     snapshot::{
         PublicGroupSnapshotCoordinate, PublicGroupSnapshotLifecycle, PublicGroupSnapshotTreeSummary,
@@ -716,7 +717,7 @@ fn canonical_tree_summary_codec_is_digest_first_closed_and_round_trips() {
     );
 
     let mut unknown_schema = encoded.bytes().to_vec();
-    unknown_schema[8..10].copy_from_slice(&2u16.to_be_bytes());
+    unknown_schema[8..10].copy_from_slice(&3u16.to_be_bytes());
     let unknown_digest: [u8; 32] = Sha256::digest(&unknown_schema).into();
     assert_eq!(
         decode_public_tree_summary(&unknown_schema, &unknown_digest),
@@ -739,7 +740,7 @@ fn canonical_tree_summary_codec_is_digest_first_closed_and_round_trips() {
         Err(PublicStateError::InvalidTreeSummary)
     );
 
-    let oversized = vec![0u8; 256 * 1024 + 1];
+    let oversized = vec![0u8; 2 * 1024 * 1024 + 1];
     let oversized_digest: [u8; 32] = Sha256::digest(&oversized).into();
     assert_eq!(
         decode_public_tree_summary(&oversized, &oversized_digest),
@@ -748,6 +749,40 @@ fn canonical_tree_summary_codec_is_digest_first_closed_and_round_trips() {
     assert_eq!(
         decode_public_tree_summary(&oversized, &[0xAA; 32]),
         Err(PublicStateError::InvalidTreeSummary)
+    );
+}
+
+/// Earlier server releases read schema 1 only, so a direct or group row written
+/// here must stay readable by them; only channels move to schema 2.
+#[test]
+fn persisted_tree_summary_schema_follows_conversation_kind() {
+    let state = verified_genesis();
+    let summary = state.binding().tree_summary();
+    let schema =
+        |bytes: &[u8]| u16::from_be_bytes(bytes[8..10].try_into().expect("two schema bytes"));
+
+    for kind in [ConversationKind::Direct, ConversationKind::Group] {
+        let encoded = encode_public_tree_summary_for_kind(kind, summary).unwrap();
+        assert_eq!(schema(encoded.bytes()), 1, "{kind:?}");
+        let decoded = decode_public_tree_summary(encoded.bytes(), encoded.sha256()).unwrap();
+        assert_eq!(&decoded, summary);
+        // A coordinate-only edge re-encodes the loaded summary and must reproduce
+        // the prior row's bytes exactly.
+        assert_eq!(
+            encode_public_tree_summary_for_kind(kind, &decoded).unwrap(),
+            encoded
+        );
+    }
+
+    let channel = encode_public_tree_summary_for_kind(ConversationKind::Channel, summary).unwrap();
+    assert_eq!(schema(channel.bytes()), 2);
+    assert_eq!(channel, encode_public_tree_summary(summary).unwrap());
+
+    // Keys already reduced to digests cannot be written as schema 1 again.
+    let hashed = decode_public_tree_summary(channel.bytes(), channel.sha256()).unwrap();
+    assert_eq!(
+        encode_public_tree_summary_for_kind(ConversationKind::Group, &hashed).unwrap(),
+        channel
     );
 }
 

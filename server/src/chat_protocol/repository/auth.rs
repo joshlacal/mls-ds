@@ -494,6 +494,16 @@ impl SignedOperationAdmission {
             .map_err(AuthRepositoryError::from)
     }
 
+    pub(crate) fn workspace_binding(
+        &self,
+    ) -> Result<Option<crate::chat_protocol::channel_auth::ChannelWorkspaceBinding>, &'static str>
+    {
+        match self.canonical.workspace_binding_object() {
+            Some(obj) => super::workspace_binding::parse_workspace_binding_object(&obj).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// Replicate this already-replay-consumed admission solely when retrying
     /// after a rolled-back transaction (for example, on `StaleOrMissingProjection`)
     /// so handlers never re-invoke `admit_signed_operation_only` and double-consume
@@ -4139,6 +4149,8 @@ fn endpoint_accepts_kind(endpoint: &str, kind: SignedMutationKind) -> bool {
                 | SignedMutationKind::PolicyTransition
                 | SignedMutationKind::MetadataTransition
                 | SignedMutationKind::LeafRecoveryFulfillment
+                | SignedMutationKind::BatchMembershipFulfillment
+                | SignedMutationKind::SetWorkspaceBinding
                 | SignedMutationKind::LeaveCommitFulfillment
         ),
         "blue.catbird.chat.acceptConversation" => kind == SignedMutationKind::ParticipantAcceptance,

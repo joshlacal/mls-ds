@@ -1599,6 +1599,7 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
                 "11-apply-import-invitation-quota-migration.sql",
                 "11b-apply-account-deletion-records-migration.sql",
                 "12-apply-space-write-grant-locks-migration.sql",
+                "13-apply-channel-migrations.sql",
             ],
         )
         for sql_file in sql_files:
@@ -1709,7 +1710,8 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             + list(self.RESET_MIGRATION_MIGRATIONS.values())
             + list(self.IMPORT_QUOTA_MIGRATIONS.values())
             + list(self.DELETION_RECORDS_MIGRATIONS.values())
-            + list(self.SPACE_WRITE_GRANT_LOCKS_MIGRATIONS.values()),
+            + list(self.SPACE_WRITE_GRANT_LOCKS_MIGRATIONS.values())
+            + list(self.CHANNEL_MIGRATIONS.values()),
         )
         # 04 pins 159 migrations, so the runner must finish before this step.
         self.assertNotIn("05-apply-invite-link-migrations", self.runner_py.read_text())
@@ -1927,10 +1929,44 @@ class Pq0010CutoverSafetyTests(unittest.TestCase):
             description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
             self.assertIn(f"'{description}'", step)
         self.assertIn("tgenabled = 'D'", step)
-        newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
-        self.assertEqual(newest, list(self.SPACE_WRITE_GRANT_LOCKS_MIGRATIONS.values())[-1])
         self.assertNotIn("12-apply-space-write-grant-locks", self.runner_py.read_text())
         self.assertNotIn("12-apply-space-write-grant-locks", self.runner_sh.read_text())
+
+    CHANNEL_MIGRATIONS = {
+        "20261231000001": "20261231000001_channel_kind_and_moderator_role.sql",
+        "20261231000002": "20261231000002_channel_events.sql",
+        "20261231000003": "20261231000003_channel_scaling_v4.sql",
+        "20261231000004": "20261231000004_channel_od1c_workspace_binding.sql",
+        "20261231000005": "20261231000005_channel_validate_constraints.sql",
+    }
+
+    def test_channel_migrations_step_pins_real_checksums_and_stays_out_of_the_runner(self):
+        name = "13-apply-channel-migrations.sql"
+        step = (self.cutover_dir / name).read_text()
+        self.assertIn("v_mig_count BETWEEN 171 AND 176", step)
+        self.assertIn("v_mig_count = 176 AND v_max_version = 20261231000005", step)
+        includes = []
+        for version, migration in self.CHANNEL_MIGRATIONS.items():
+            checksum = hashlib.sha384((SERVER / "migrations" / migration).read_bytes()).hexdigest()
+            # Once in the preflight and once where the ledger row is written.
+            self.assertEqual(step.count(checksum), 2, migration)
+            self.assertIn(version, step, migration)
+            description = migration.split("_", 1)[1].removesuffix(".sql").replace("_", " ")
+            self.assertIn(f"'{description}'", step)
+            includes.append(step.index("\\ir ../../server/migrations/" + migration))
+        self.assertEqual(includes, sorted(includes))
+        # Each migration commits alone, so the last one can validate the
+        # constraints without holding the locks that added them.
+        self.assertEqual(step.count("\nBEGIN;\n"), len(self.CHANNEL_MIGRATIONS))
+        self.assertEqual(
+            step.count("\\ir handoff-migration-object-ownership.inc.psql\nCOMMIT;"),
+            len(self.CHANNEL_MIGRATIONS),
+        )
+        self.assertIn("tgenabled = 'D'", step)
+        newest = max(path.name for path in (SERVER / "migrations").glob("*.sql"))
+        self.assertEqual(newest, list(self.CHANNEL_MIGRATIONS.values())[-1])
+        self.assertNotIn("13-apply-channel-migrations", self.runner_py.read_text())
+        self.assertNotIn("13-apply-channel-migrations", self.runner_sh.read_text())
 
     def _run_cutover_with_stubs(
         self,

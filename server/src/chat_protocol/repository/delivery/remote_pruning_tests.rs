@@ -731,7 +731,7 @@ async fn remote_group_transport_waits_for_local_acks_as_home() {
     use crate::federation::resolver::ValidatedRemoteDestination;
     let secret = b"remote-pruning-delivery-regression";
     let state = GroupRelayState::for_test(pool.clone(), home.clone(), secret, None);
-    let mut delivery = DeliverGroupEntryRequest {
+    let delivery = DeliverGroupEntryRequest {
         conversation_id: fixture.conversation_id,
         generation: 0,
         recipient_dids: audience.iter().map(|(did, _)| did.clone()).collect(),
@@ -739,6 +739,9 @@ async fn remote_group_transport_waits_for_local_acks_as_home() {
         entry: entry.clone(),
         close_authority: None,
         migration_reset_request_entry: None,
+        channel_broadcast: None,
+        channel_leaf_count: None,
+        channel_member_count: None,
     };
     // Every S2S call passes the home's inbound peer policy.
     sqlx::query(

@@ -125,6 +125,7 @@ skip = [
     { crate = "dashmap@5.5", reason = "pulled transitively by governor 0.6 / moka 0.12 vs dashmap 6.1" },
     { crate = "hashbrown@0.14", reason = "pulled transitively by dashmap 6.1 / sqlx 0.8.6" },
     { crate = "hashbrown@0.15", reason = "pulled transitively by hashlink 0.10 (sqlx 0.8.6)" },
+    { crate = "hashbrown@0.16", reason = "pulled transitively by hashlink 0.11 (sqlx 0.9.1, archive-indexer)" },
     { crate = "hax-lib@0.3", reason = "pulled transitively by libcrux crates in openmls" },
     { crate = "hax-lib-macros@0.3", reason = "pulled transitively by hax-lib 0.3" },
     { crate = "hax-lib-macros-types@0.3", reason = "pulled transitively by hax-lib 0.3" },

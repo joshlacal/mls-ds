@@ -5,7 +5,8 @@ use super::*;
 /// not merely find one valid edge inside a larger malformed family. The
 /// executor repeats the deeper identity/bijection checks before its first
 /// writer; this pure fence keeps the sealed fingerprint contract closed too.
-pub(in crate::chat_protocol::state_machine) fn fulfillment_fingerprint_families_are_closed(
+pub(in crate::chat_protocol::state_machine) fn fulfillment_fingerprint_families_are_closed_for_kind(
+    conversation_kind: ConversationKind,
     effects: &TransitionEffects,
     producer: &TransitionEvidence,
 ) -> bool {
@@ -34,7 +35,12 @@ pub(in crate::chat_protocol::state_machine) fn fulfillment_fingerprint_families_
             || before.kind != after.kind
             || before.source != after.source
             || before.bound_coordinate != after.bound_coordinate
-            || !recovery_coordinate_matches_prior(before.kind, &before.bound_coordinate, &prior)
+            || !recovery_coordinate_matches_prior_for_kind(
+                conversation_kind,
+                before.kind,
+                &before.bound_coordinate,
+                &prior,
+            )
             || before.key_package_ref != after.key_package_ref
             || before.received_at != after.received_at
             || before.expires_at != after.expires_at
@@ -87,7 +93,12 @@ pub(in crate::chat_protocol::state_machine) fn fulfillment_fingerprint_families_
         if before.request_id != after.request_id
             || before.target != after.target
             || before.bound_coordinate != after.bound_coordinate
-            || !recovery_coordinate_matches_prior(recovery_kind, &before.bound_coordinate, &prior)
+            || !recovery_coordinate_matches_prior_for_kind(
+                conversation_kind,
+                recovery_kind,
+                &before.bound_coordinate,
+                &prior,
+            )
             || before.key_package_ref != after.key_package_ref
             || before.received_at != after.received_at
             || before.expires_at != after.expires_at
@@ -534,6 +545,74 @@ impl RecoveryPlanEncoder {
                 self.bytes(commit_sha256);
                 self.metadata(metadata);
             }
+            TransitionBodyBinding::BatchMembershipFulfillment {
+                prior,
+                next,
+                aad_digest,
+                manifest,
+                commit_sha256,
+                metadata,
+                era_roll,
+            } => {
+                self.u8(16);
+                self.coordinate(prior);
+                self.coordinate(next);
+                self.bytes(aad_digest);
+                self.slice(
+                    &manifest.participant_changes,
+                    |encoder, change| match change {
+                        ManifestParticipantChange::Add(principal) => {
+                            encoder.u8(1);
+                            encoder.bytes(principal.as_bytes());
+                        }
+                        ManifestParticipantChange::Remove(principal) => {
+                            encoder.u8(2);
+                            encoder.bytes(principal.as_bytes());
+                        }
+                        ManifestParticipantChange::ChangeRole(principal, role) => {
+                            encoder.u8(3);
+                            encoder.bytes(principal.as_bytes());
+                            encoder.u8(participant_role_code(*role));
+                        }
+                    },
+                );
+                self.slice(&manifest.leaf_changes, |encoder, change| match change {
+                    ManifestLeafChange::Add {
+                        device,
+                        recovery_request_id,
+                        key_package_ref,
+                    } => {
+                        encoder.u8(1);
+                        encoder.device(device);
+                        encoder.bytes(recovery_request_id);
+                        encoder.bytes(key_package_ref);
+                    }
+                    ManifestLeafChange::Remove(device) => {
+                        encoder.u8(2);
+                        encoder.device(device);
+                    }
+                });
+                self.slice(&manifest.recovery_request_ids, |encoder, id| {
+                    encoder.bytes(id);
+                });
+                self.slice(&manifest.leave_request_ids, |encoder, id| {
+                    encoder.bytes(id);
+                });
+                self.option(manifest.welcome_bundle.as_ref(), |encoder, bundle| {
+                    encoder.bytes(&bundle.welcome_id);
+                    encoder.bytes(&bundle.opaque_welcome);
+                    encoder.bytes(&bundle.shared_encrypted_group_info_sha256);
+                    encoder.slice(&bundle.deliveries, |encoder, delivery| {
+                        encoder.device(&delivery.recipient);
+                        encoder.bytes(&delivery.recovery_request_id);
+                        encoder.bytes(&delivery.key_package_ref);
+                        encoder.bytes(&delivery.encrypted_group_secrets_sha256);
+                    });
+                });
+                self.bytes(commit_sha256);
+                self.metadata(metadata);
+                self.bool(*era_roll);
+            }
             TransitionBodyBinding::ConversationClose {
                 kind,
                 prior,
@@ -596,7 +675,7 @@ impl RecoveryPlanEncoder {
             } => {
                 self.u8(15);
                 self.coordinate(next);
-                self.bytes(invite_link_id);
+                self.option(invite_link_id.as_ref(), |encoder, id| encoder.bytes(id));
                 self.bytes(recovery_request_id);
                 self.bytes(key_package_ref);
                 self.acceptance_recovery(recovery);
@@ -619,13 +698,18 @@ impl RecoveryPlanEncoder {
                 self.coordinate(next);
                 self.bytes(join_request_id);
                 self.bytes(join_request_digest);
-                self.bytes(invite_link_id);
+                self.option(invite_link_id.as_ref(), |encoder, id| encoder.bytes(id));
                 self.device(requester);
                 self.bytes(requester_key_id);
                 self.u64(*requester_auth_generation);
                 self.bytes(recovery_request_id);
                 self.bytes(key_package_ref);
                 self.option(recovery.as_ref(), Self::acceptance_recovery);
+            }
+            TransitionBodyBinding::SetWorkspaceBinding { prior, next } => {
+                self.u8(18);
+                self.coordinate(prior);
+                self.coordinate(next);
             }
         }
     }

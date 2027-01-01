@@ -1,0 +1,48 @@
+[workspace]
+
+[package]
+name = "archive-indexer"
+version = "0.1.0"
+edition = "2021"
+authors = ["Catbird Team"]
+license = "MIT"
+description = "Standalone Partridge v2 ciphertext-only Channel Archive Indexer sidecar (archive.catbird.blue)"
+
+[lib]
+name = "archive_indexer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "archive-indexer"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["macros", "ws"] }
+base64 = "0.23"
+chrono = { version = "0.4", features = ["serde"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
+hex = "0.4.3"
+http = "1.0"
+labyrinth-protocol = { path = "../../labyrinth/labyrinth-protocol" }
+moka = { version = "0.12", features = ["future", "sync"] }
+multibase = "0.9"
+p256 = { version = "0.14", features = ["ecdsa", "pem"] }
+petrel-catbird = { path = "../../PetrelCatbird/rust/petrel-catbird" }
+petrel-core = { path = "../../Petrel/rust/petrel-core", features = ["chrono"] }
+reqwest = { version = "0.13", features = ["json", "query"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "chrono"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }
+tower = { version = "0.5", features = ["util"] }

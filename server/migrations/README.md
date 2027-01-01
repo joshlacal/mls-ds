@@ -4,7 +4,7 @@ SQL migrations for `catbird-server`, applied in version order by SQLx (`sqlx::mi
 
 ## Status
 
-The [database preflight](../scripts/assert_clean_chat_empty.sql) accepts the full 171-migration catalog through `20261229000001_space_write_grant_locks.sql` and two frozen historical catalogs of 75 and 84 migrations. It checks the installed migration versions, descriptions and checksums, the exact chat tables and views, and the required empty state.
+The [database preflight](../scripts/assert_clean_chat_empty.sql) accepts the full 176-migration catalog through `20261231000005_channel_validate_constraints.sql` and two frozen historical catalogs of 75 and 84 migrations. It checks the installed migration versions, descriptions and checksums, the exact chat tables and views, and the required empty state.
 
 After adding a migration, follow the [PostgreSQL 16 reseal instructions](../README.md#tests) to regenerate the catalog against a disposable database. CI runs the full `clean_chat_empty_preflight` suite, including the generator in check mode. It fails if the migration files and the checked-in catalog differ.
 

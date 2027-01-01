@@ -1,0 +1,131 @@
+{
+  "lexicon": 1,
+  "id": "blue.catbird.chat.getChannelArchiveToken",
+  "description": "Mints a short-lived (300 s) channel-membership JWT signed by the channel's canonical sequencerDid using its #mls-receipt-N ES256 key (claims: aud=archiveIndexerDid, sub=conversationId, gen=generation, did=memberDid, exp=+300s) for authenticating blue.catbird.partridge.putChannelArchiveBatch and blue.catbird.partridge.getChannelArchivePage against the Channel Archive Indexer sidecar. Relayed S2S through each remote member's home DS under D1 so the Archive Indexer trusts only sequencerDid.",
+  "defs": {
+    "main": {
+      "type": "query",
+      "parameters": {
+        "type": "params",
+        "required": [
+          "actorDeviceId",
+          "conversationId",
+          "generation"
+        ],
+        "properties": {
+          "actorDeviceId": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 36,
+            "description": "Canonical lowercase hyphenated RFC 4122-variant UUIDv4 device ID."
+          },
+          "conversationId": {
+            "type": "string",
+            "minLength": 36,
+            "maxLength": 36,
+            "description": "Canonical lowercase hyphenated RFC 4122-variant UUIDv4 channel conversation ID."
+          },
+          "generation": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "archiveIndexerDid": {
+            "type": "string",
+            "format": "did",
+            "description": "Optional Archive Indexer DID placed in the JWT aud claim. Defaults to the sequencer's configured Archive Indexer DID when omitted."
+          }
+        }
+      },
+      "output": {
+        "encoding": "application/json",
+        "schema": {
+          "type": "object",
+          "required": [
+            "token",
+            "sequencerDid",
+            "kid",
+            "audience",
+            "expiresAt"
+          ],
+          "properties": {
+            "token": {
+              "type": "string",
+              "maxLength": 4096,
+              "description": "Compact ES256 JWT signed by sequencerDid#mls-receipt-N (300 s TTL)."
+            },
+            "sequencerDid": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#bareDid"
+            },
+            "kid": {
+              "type": "string",
+              "maxLength": 320,
+              "description": "Verification method key ID of the signing sequencer key (e.g. did:web:chat.catbird.blue#mls-receipt-1)."
+            },
+            "audience": {
+              "type": "string",
+              "format": "did",
+              "description": "Archive Indexer DID bound in the JWT aud claim."
+            },
+            "expiresAt": {
+              "type": "ref",
+              "ref": "blue.catbird.chat.defs#canonicalDatetime"
+            }
+          }
+        }
+      },
+      "errors": [
+        {
+          "name": "AccessOutsideMembershipInterval"
+        },
+        {
+          "name": "ConversationNotFound"
+        },
+        {
+          "name": "NotMember"
+        },
+        {
+          "name": "UnsupportedConversationKind"
+        },
+        {
+          "name": "CutoverRequired"
+        },
+        {
+          "name": "DeviceNotRegistered"
+        },
+        {
+          "name": "DeviceRevoked"
+        },
+        {
+          "name": "FederationRelayUnavailable"
+        },
+        {
+          "name": "InvalidRequest"
+        },
+        {
+          "name": "NotEntitled"
+        },
+        {
+          "name": "AccountSessionExpired"
+        },
+        {
+          "name": "NotAuthorized"
+        },
+        {
+          "name": "AccountTakedown",
+          "description": "The operator has taken this account down. Only deleting the account's own data is still allowed."
+        },
+        {
+          "name": "DeviceBindingMismatch"
+        },
+        {
+          "name": "ProtocolUpgradeRequired"
+        },
+        {
+          "name": "RateLimited"
+        }
+      ]
+    }
+  }
+}

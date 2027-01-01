@@ -6,6 +6,8 @@
 // full-coordinate CAS and apply the returned state/effects atomically. No
 // function in this module writes storage or calls a legacy MLS handler.
 
+#[path = "state_machine/batch_fulfillment.rs"]
+pub(crate) mod batch_fulfillment;
 #[path = "state_machine/direct_request.rs"]
 pub(crate) mod direct_request;
 
@@ -51,10 +53,10 @@ use super::repository::relationship::{
 
 use super::{
     public_state::{
-        process_commit, rebind_active_snapshot, verify_genesis_group_info, verify_recovery_welcome,
-        verify_reset_successor_group_info, ActivePublicState, GenesisGroupInfoExpectations,
-        PublicStateError, ResetSuccessorGroupInfoExpectations, VerifiedCommitPublicState,
-        VerifiedRecoveryWelcome,
+        process_channel_commit, process_commit, rebind_active_snapshot, verify_genesis_group_info,
+        verify_recovery_welcome, verify_reset_successor_group_info, ActivePublicState,
+        GenesisGroupInfoExpectations, PublicStateError, ResetSuccessorGroupInfoExpectations,
+        VerifiedCommitPublicState, VerifiedRecoveryWelcome,
     },
     snapshot::{PublicGroupSnapshotCoordinate, PublicGroupSnapshotLifecycle, MAX_PROTOCOL_INTEGER},
     transcript::{
@@ -76,20 +78,29 @@ use super::{
 
 #[path = "state_machine/creation.rs"]
 mod creation;
+pub(crate) use self::batch_fulfillment::{
+    derive_batch_delivery_welcome_id, enforce_batch_recovery_composition,
+    parse_batch_membership_fulfillment_manifest, MAX_BATCH_LEAF_CHANGES, MAX_BATCH_LEAVE_REQUESTS,
+    MAX_BATCH_PARTICIPANT_CHANGES, MAX_BATCH_RECOVERY_REQUESTS,
+};
+pub(crate) use self::creation::{
+    channel_max_leaves_per_did, AuthenticatedEntryEvidence,
+    BatchMembershipFulfillmentManifestBinding, BatchWelcomeBundleBinding,
+    BatchWelcomeDeliveryBinding, CloseKind, ConversationKind, DeviceIdentity,
+    DeviceRevocationEvidence, InvitationProvenance, LeafRecord, ManifestLeafChange,
+    ManifestParticipantChange, MetadataAvatarDescriptorBinding, MetadataSnapshotBinding,
+    OpeningKind, ParticipantRecord, ParticipantRole, ParticipantStatus, PrincipalId,
+    RequestEntryKind, RequestEvidence, ServerTimestamp, StateMachineError, TransitionEvidence,
+    DEFAULT_CHANNEL_MAX_LEAVES_PER_DID,
+};
 use self::creation::{
-    is_uuid_v4, relationship_consumption_error, AcceptanceRecoveryBinding, InvitationBinding,
-    ManifestLeafChange, ManifestParticipantChange, ManifestWelcomeBinding,
+    expected_welcome_expires_at, is_uuid_v4, max_leaves_for_kind,
+    max_leaves_per_principal_for_kind, max_participants_for_kind, relationship_consumption_error,
+    AcceptanceRecoveryBinding, InvitationBinding, ManifestWelcomeBinding,
     MetadataAuthorProofBinding, MetadataCryptoCoordinate, RequestBodyBinding,
     RosterManifestBinding, RosterParticipantBinding, TransitionBodyBinding,
     TransitionManifestBinding, COMMIT_AAD_DOMAIN, CONSENT_TTL_MILLIS, JOIN_ADD_RECOVERY_TTL_MILLIS,
     MAX_LEAVES, MAX_LEAVES_PER_PRINCIPAL, MAX_PARTICIPANTS, RECOVERY_RESERVATION_TTL_MILLIS,
-};
-pub(crate) use self::creation::{
-    AuthenticatedEntryEvidence, CloseKind, ConversationKind, DeviceIdentity,
-    DeviceRevocationEvidence, InvitationProvenance, LeafRecord, MetadataAvatarDescriptorBinding,
-    MetadataSnapshotBinding, OpeningKind, ParticipantRecord, ParticipantRole, ParticipantStatus,
-    PrincipalId, RequestEntryKind, RequestEvidence, ServerTimestamp, StateMachineError,
-    TransitionEvidence,
 };
 #[path = "state_machine/transitions.rs"]
 mod transitions;
@@ -134,18 +145,18 @@ use self::types::registration_row_digest_fields;
 #[cfg(test)]
 pub(crate) use self::types::PersistedRegistrationRow;
 pub(crate) use self::types::{
-    checked_artifact_bytes, closed_coordinate, commit_aad_bytes, PersistedRegistrationStatus,
+    checked_artifact_bytes, closed_coordinate, commit_aad_bytes, metadata_coordinate_matches,
+    parse_metadata_snapshot, PersistedRegistrationStatus,
 };
 use self::types::{
     checked_artifact_sha256, checked_metadata_snapshot_digest, closed_coordinate_conversation_id,
     closed_coordinate_from_field, closed_device, closed_fixed_bytes, commit_aad_sha256,
     device_revocation_row_digest, durable_signed_request_row_digest, manifest_change_principal,
-    metadata_coordinate_matches, parse_acceptance_recovery, parse_conversation_kind,
-    parse_invitation, parse_join_request_approved_redemption, parse_metadata_snapshot,
-    parse_participant_changes, parse_participant_role, parse_participant_status,
-    parse_roster_manifest, parse_transition_manifest, sealed_object_digest,
-    transition_binding_is_route_bound, transition_body_prior, validate_device_revocation_evidence,
-    validate_special_server_fields,
+    parse_acceptance_recovery, parse_conversation_kind, parse_invitation,
+    parse_join_request_approved_redemption, parse_participant_changes, parse_participant_role,
+    parse_participant_status, parse_roster_manifest, parse_transition_manifest,
+    sealed_object_digest, transition_binding_is_route_bound, transition_body_prior,
+    validate_device_revocation_evidence, validate_special_server_fields,
 };
 #[path = "state_machine/evidence.rs"]
 mod evidence;
@@ -218,7 +229,7 @@ pub(crate) use self::registration::{
 mod state_graph;
 use self::state_graph::{
     exact_recovery_request_edge, exact_reservation_edge,
-    fulfillment_fingerprint_families_are_closed, RecoveryPlanEncoder,
+    fulfillment_fingerprint_families_are_closed_for_kind, RecoveryPlanEncoder,
 };
 #[path = "state_machine/hydration_rows.rs"]
 mod hydration_rows;
@@ -343,15 +354,18 @@ mod membership_rules;
 use self::membership_rules::{
     acceptance_origin_matches_recovery, commit_coordinate_edge, coordinate_after_opening,
     coordinate_is_in_lineage, end_matches_interval, exact_expiry, join_add_origin_matches_recovery,
-    leave_fulfillment_matches_request, opening_matches_interval, recovery_coordinate_matches_prior,
-    recovery_fulfillment_binding_matches, recovery_fulfillment_matches_request,
+    leave_coordinate_matches_prior_for_kind, leave_fulfillment_matches_request,
+    opening_matches_interval, recovery_coordinate_matches_prior_for_kind,
+    recovery_fulfillment_binding_matches_for_kind, recovery_fulfillment_matches_request_for_kind,
     reset_activation_matches_request, reset_successor_edge, transition_consumes_coordinate,
-    transition_consumes_recovery_coordinate, transition_follows_origin, validate_terminal_proofs,
-    validate_work,
+    transition_consumes_coordinate_for_kind, transition_consumes_recovery_coordinate_for_kind,
+    transition_follows_origin, validate_terminal_proofs, validate_work,
+    welcome_coordinate_matches_prior_for_kind,
 };
 pub(crate) use self::membership_rules::{
     recovery_cancellation_terminal_matches, recovery_fulfillment_terminal_matches,
-    recovery_supersession_terminal_matches, recovery_supersession_terminal_matches_kind,
+    recovery_fulfillment_terminal_matches_for_kind, recovery_supersession_terminal_matches,
+    recovery_supersession_terminal_matches_for_kind,
 };
 #[path = "state_machine/work_validation.rs"]
 mod work_validation;
@@ -541,9 +555,9 @@ impl HydrationAuthority {
             &target_registration,
             parts.execution_package,
             parts.terminal_packages,
-            &parts.relationship,
+            parts.relationship.as_ref(),
             relationship_authority,
-            &parts.relationship_decision,
+            parts.relationship_decision.as_ref(),
             &parts.trusted_request_instant,
         )?;
         let (scope_authority, completion, prewrite) = parts.prelude.into_recovery_execution_parts();

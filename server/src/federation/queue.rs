@@ -1329,6 +1329,7 @@ impl OutboundQueue {
                 let retry = matches!(
                     &error,
                     GroupRelayError::Unavailable(_)
+                        | GroupRelayError::RateLimited { .. }
                         | GroupRelayError::Internal(_)
                         | GroupRelayError::Rejected(ChatProtocolErrorCode::JoinRequestNotFound)
                 );

@@ -2508,6 +2508,9 @@ async fn p2_5a_security_negatives_reject_non_admin_half_pair_mismatch_stale_and_
             entry,
             close_authority: None,
             migration_reset_request_entry: None,
+            channel_broadcast: None,
+            channel_leaf_count: None,
+            channel_member_count: None,
         }
     };
 

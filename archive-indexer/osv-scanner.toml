@@ -1,0 +1,11 @@
+# OSV-Scanner configuration for archive-indexer.
+# This crate builds and runs SQLite, so never ignore a SQLite advisory here:
+# move libsqlite3-sys in Cargo.lock to a fixed release instead.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "chrono is marked unmaintained upstream; no fixed release exists."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0387"
+reason = "crypto-bigint 0.5.5 is pulled transitively by elliptic-curve 0.13 / p256 0.13; no fixed 0.5.x release exists."

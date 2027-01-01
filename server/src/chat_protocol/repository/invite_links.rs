@@ -66,7 +66,19 @@ const REPLAY_SEAL_DOMAIN: &[u8] = b"CATBIRD-CHAT-INVITE-LINK-REPLAY-SEAL\0";
 const MAX_PROTOCOL_INTEGER: u64 = 9_007_199_254_740_991;
 const STATUS_OK: i32 = 200;
 const MAX_PARTICIPANTS: i64 = 100;
+const MAX_CHANNEL_PARTICIPANTS: i64 = 2_000;
+/// Auto-rotate/revoke active channel invite links once distinct admin/moderator
+/// removal denials since `link.created_seq` reach 100 (Spec §6.3 / W2-2).
+pub(crate) const CHANNEL_INVITE_LINK_DENIAL_CAP: i64 = 100;
 const RESOLVED_OWN_JOIN_REQUEST_RETENTION_DAYS: i64 = 7;
+
+fn max_participants_for_kind(kind: &str) -> i64 {
+    if kind == "channel" {
+        MAX_CHANNEL_PARTICIPANTS
+    } else {
+        MAX_PARTICIPANTS
+    }
+}
 
 #[derive(Debug)]
 pub(crate) enum InviteLinkRepositoryError {
@@ -102,10 +114,6 @@ pub(crate) enum InviteLinkRepositoryError {
     ReceiptSignerUnavailable,
     InvalidCanonicalMaterial,
     Prelude(PreludeError),
-    #[expect(
-        dead_code,
-        reason = "invite_links schema or domain field preserved for deserialization and protocol invariants"
-    )]
     Database(sqlx::Error),
     #[expect(
         dead_code,
@@ -180,7 +188,7 @@ pub(crate) struct JoinRequestEventNotification {
     pub(crate) kind: JoinRequestEventKind,
     pub(crate) conversation_id: Uuid,
     pub(crate) sequencer_did: String,
-    pub(crate) invite_link_id: Uuid,
+    pub(crate) invite_link_id: Option<Uuid>,
     pub(crate) join_request_id: Uuid,
     pub(crate) requester_did: String,
     pub(crate) recipient_home_ds_did: Option<String>,
@@ -506,7 +514,7 @@ async fn lock_active_group_head(
     if head.lifecycle != "active" {
         return Err(InviteLinkRepositoryError::ConversationNotFound);
     }
-    if head.kind != "group" {
+    if !matches!(head.kind.as_str(), "group" | "channel") {
         return Err(InviteLinkRepositoryError::DirectParticipantMutationForbidden);
     }
     Ok(head)
@@ -609,8 +617,44 @@ async fn require_active_group_admin(
     Ok(())
 }
 
-/// Kicked-member guard (Spec §5.3): blocks ONLY admin removals (`t.kind = 'policy'`),
-/// never voluntary leaves (`leavePolicy` / `leaveCommit`), iff `last_removed_seq >= link.created_seq`.
+/// Active `admin` on `group` or `channel`, OR active `moderator` on `channel` (§5.5, OQ-4B).
+async fn require_invite_link_manager(
+    transaction: &mut Transaction<'_, Postgres>,
+    conversation_id: Uuid,
+    conversation_kind: &str,
+    actor_did: &str,
+) -> Result<TransitionActorRole, InviteLinkRepositoryError> {
+    let participant: Option<(String, String)> = sqlx::query_as(
+        r#"
+        SELECT status, role
+          FROM chat.participants
+         WHERE conversation_id = $1
+           AND user_did = $2
+           AND current_membership
+         FOR SHARE
+        "#,
+    )
+    .bind(conversation_id)
+    .bind(actor_did)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    let Some((status, role)) = participant else {
+        return Err(InviteLinkRepositoryError::NotMember);
+    };
+    if status != "active" {
+        return Err(InviteLinkRepositoryError::NotMember);
+    }
+    match role.as_str() {
+        "admin" => Ok(TransitionActorRole::Admin),
+        "moderator" if conversation_kind == "channel" => Ok(TransitionActorRole::Moderator),
+        _ => Err(InviteLinkRepositoryError::AdminRequired),
+    }
+}
+
+/// Kicked-member guard (Spec §5.3): blocks ONLY admin/moderator removals
+/// (`t.kind = 'policy'`, or `t.kind = 'batchMembershipFulfillment'` NOT backed
+/// by a fulfilled voluntary `leave_requests` row), never voluntary leaves, iff
+/// `last_removed_seq >= link.created_seq`.
 async fn check_kicked_member_guard(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
@@ -626,7 +670,20 @@ async fn check_kicked_member_guard(
          WHERE p.conversation_id = $1
            AND p.user_did = $2
            AND NOT p.current_membership
-           AND t.kind = 'policy'
+           AND (
+               t.kind = 'policy'
+               OR (
+                   t.kind = 'batchMembershipFulfillment'
+                   AND NOT EXISTS (
+                       SELECT 1
+                         FROM chat.leave_requests lr
+                        WHERE lr.conversation_id = p.conversation_id
+                          AND lr.requester_did = p.user_did
+                          AND lr.terminal_transition_id = p.removing_transition_id
+                          AND lr.status = 'fulfilled'
+                   )
+               )
+           )
         "#,
     )
     .bind(conversation_id)
@@ -637,6 +694,130 @@ async fn check_kicked_member_guard(
         return Err(InviteLinkRepositoryError::RemovedFromConversation);
     }
     Ok(())
+}
+
+/// Kicked-member guard for linkless OD-1C admission. There is no link whose
+/// `created_seq` could postdate the removal, so workspace membership alone must
+/// not undo an admin's decision: a person whose most recent participation ended
+/// in an admin/moderator removal stays out until an admin invites them again
+/// (which leaves a current participant row) or gives them a newer link.
+/// Voluntary leaves never block.
+async fn check_linkless_kicked_member_guard(
+    transaction: &mut Transaction<'_, Postgres>,
+    conversation_id: Uuid,
+    user_did: &str,
+) -> Result<(), InviteLinkRepositoryError> {
+    let removed: bool = sqlx::query_scalar(
+        r#"
+        SELECT NOT EXISTS (
+                   SELECT 1
+                     FROM chat.participants current_period
+                    WHERE current_period.conversation_id = $1
+                      AND current_period.user_did = $2
+                      AND current_period.current_membership
+               )
+           AND COALESCE((
+                   SELECT t.kind = 'policy'
+                          OR (
+                              t.kind = 'batchMembershipFulfillment'
+                              AND NOT EXISTS (
+                                  SELECT 1
+                                    FROM chat.leave_requests lr
+                                   WHERE lr.conversation_id = p.conversation_id
+                                     AND lr.requester_did = p.user_did
+                                     AND lr.terminal_transition_id = p.removing_transition_id
+                                     AND lr.status = 'fulfilled'
+                              )
+                          )
+                     FROM chat.participants p
+                     JOIN chat.transitions t
+                       ON t.transition_id = p.removing_transition_id
+                    WHERE p.conversation_id = $1
+                      AND p.user_did = $2
+                      AND NOT p.current_membership
+                    ORDER BY p.removing_seq DESC
+                    LIMIT 1
+               ), FALSE)
+        "#,
+    )
+    .bind(conversation_id)
+    .bind(user_did)
+    .fetch_one(&mut **transaction)
+    .await?;
+    if removed {
+        return Err(InviteLinkRepositoryError::RemovedFromConversation);
+    }
+    Ok(())
+}
+
+/// Auto-rotate (revoke and atomically purge O7/I14 preview ciphertext) any
+/// active invite links on a `channel` conversation whose distinct admin/mod
+/// removal denial count since `link.created_seq` has reached
+/// [`CHANNEL_INVITE_LINK_DENIAL_CAP`] (100).
+pub(crate) async fn auto_rotate_channel_invite_links_at_denial_cap(
+    transaction: &mut Transaction<'_, Postgres>,
+    conversation_id: Uuid,
+    actor_did: &str,
+    now: DateTime<Utc>,
+) -> Result<usize, sqlx::Error> {
+    let head: Option<(String, i64)> = sqlx::query_as(
+        "SELECT kind, next_entry_seq - 1 FROM chat.conversations WHERE conversation_id = $1",
+    )
+    .bind(conversation_id)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    let Some((kind, current_seq)) = head else {
+        return Ok(0);
+    };
+    if kind != "channel" || current_seq < 1 {
+        return Ok(0);
+    }
+    let result = sqlx::query(
+        r#"
+        UPDATE chat.chat_invite_links AS link
+           SET status = 'revoked',
+               revoked_at = GREATEST($2, link.created_at),
+               terminal_at = GREATEST($2, link.created_at),
+               revoked_by_did = $3,
+               revoked_seq = $4,
+               encrypted_preview = NULL,
+               preview_nonce = NULL
+         WHERE link.conversation_id = $1
+           AND link.status = 'active'
+           AND link.created_seq < $4
+           AND (
+               SELECT count(DISTINCT p.user_did)
+                 FROM chat.participants p
+                 JOIN chat.transitions t
+                   ON t.transition_id = p.removing_transition_id
+                WHERE p.conversation_id = link.conversation_id
+                  AND NOT p.current_membership
+                  AND p.removing_seq >= link.created_seq
+                  AND (
+                      t.kind = 'policy'
+                      OR (
+                          t.kind = 'batchMembershipFulfillment'
+                          AND NOT EXISTS (
+                              SELECT 1
+                                FROM chat.leave_requests lr
+                               WHERE lr.conversation_id = p.conversation_id
+                                 AND lr.requester_did = p.user_did
+                                 AND lr.terminal_transition_id = p.removing_transition_id
+                                 AND lr.status = 'fulfilled'
+                          )
+                      )
+                  )
+           ) >= $5
+        "#,
+    )
+    .bind(conversation_id)
+    .bind(now)
+    .bind(actor_did)
+    .bind(current_seq)
+    .bind(CHANNEL_INVITE_LINK_DENIAL_CAP)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(result.rows_affected() as usize)
 }
 
 /// Release a reserved KeyPackage back to `available` (or `expired` if `not_after <= now`).
@@ -858,20 +1039,34 @@ pub(crate) fn canonical_join_request_event_payload(
     kind: JoinRequestEventKind,
     conversation_id: Uuid,
     sequencer_did: &str,
-    invite_link_id: Uuid,
+    invite_link_id: Option<Uuid>,
     join_request_id: Uuid,
     requester_did: &str,
 ) -> Result<Vec<u8>, InviteLinkRepositoryError> {
-    serde_json::to_vec(&json!({
-        "$type": "blue.catbird.chat.defs#joinRequestEvent",
-        "kind": kind.as_str(),
-        "conversationId": conversation_id.hyphenated().to_string(),
-        "sequencerDid": sequencer_did,
-        "inviteLinkId": invite_link_id.hyphenated().to_string(),
-        "joinRequestId": join_request_id.hyphenated().to_string(),
-        "requesterDid": requester_did,
-    }))
-    .map_err(|_| InviteLinkRepositoryError::InvalidCanonicalMaterial)
+    let mut map = Map::new();
+    map.insert(
+        "$type".into(),
+        json!("blue.catbird.chat.defs#joinRequestEvent"),
+    );
+    map.insert("kind".into(), json!(kind.as_str()));
+    map.insert(
+        "conversationId".into(),
+        json!(conversation_id.hyphenated().to_string()),
+    );
+    map.insert("sequencerDid".into(), json!(sequencer_did));
+    if let Some(link_id) = invite_link_id {
+        map.insert(
+            "inviteLinkId".into(),
+            json!(link_id.hyphenated().to_string()),
+        );
+    }
+    map.insert(
+        "joinRequestId".into(),
+        json!(join_request_id.hyphenated().to_string()),
+    );
+    map.insert("requesterDid".into(), json!(requester_did));
+    serde_json::to_vec(&Value::Object(map))
+        .map_err(|_| InviteLinkRepositoryError::InvalidCanonicalMaterial)
 }
 
 /// Emit a `#joinRequestEvent` to the supplied local devices.
@@ -881,7 +1076,7 @@ pub(crate) async fn emit_join_request_event_to_devices(
     kind: JoinRequestEventKind,
     conversation_id: Uuid,
     sequencer_did: &str,
-    invite_link_id: Uuid,
+    invite_link_id: Option<Uuid>,
     join_request_id: Uuid,
     requester_did: &str,
     devices: Vec<(String, Uuid)>,
@@ -906,18 +1101,67 @@ pub(crate) async fn emit_join_request_event_to_devices(
     .await
 }
 
-/// Emit `conversationChanged` event to all active devices of all current participants.
+/// Emit `conversationChanged` event to all active devices of all current
+/// participants, or as a single channel-scoped event row for `channel`
+/// conversations (zero `chat.event_recipients`, zero audience device locks).
 async fn emit_conversation_changed(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
     created_at: DateTime<Utc>,
 ) -> Result<Option<i64>, InviteLinkRepositoryError> {
-    let devices = current_participant_active_devices(transaction, conversation_id).await?;
     let payload = format!(
         r#"{{"$type":"blue.catbird.chat.defs#conversationChangedEvent","conversationId":"{}"}}"#,
         conversation_id.hyphenated()
     )
     .into_bytes();
+    let channel_head: Option<(String, i64)> = sqlx::query_as(
+        "SELECT kind, current_generation FROM chat.conversations WHERE conversation_id = $1",
+    )
+    .bind(conversation_id)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    if let Some((kind, generation)) = channel_head {
+        if kind == "channel" {
+            let protocol_instance_id: Uuid = sqlx::query_scalar(
+                "SELECT protocol_instance_id FROM chat.protocol_instances WHERE singleton FOR SHARE",
+            )
+            .fetch_one(&mut **transaction)
+            .await?;
+            delivery::acquire_channel_event_order_lock(transaction).await?;
+            let event_position = delivery::append_event(
+                transaction,
+                &NewEvent {
+                    event_id: Uuid::new_v4(),
+                    event_kind: EventKind::ConversationChanged,
+                    payload_bytes: payload,
+                    created_at,
+                    protocol_instance_id,
+                },
+            )
+            .await?;
+            // Entryless (`entry_seq = None`) so only currently active members
+            // receive this event; removed devices with closed intervals never match.
+            delivery::insert_channel_event(
+                transaction,
+                conversation_id,
+                event_position,
+                generation,
+                None,
+                created_at,
+            )
+            .await?;
+            delivery::enqueue_outbox(
+                transaction,
+                Uuid::new_v4(),
+                event_position,
+                OutboxWorkKind::Stream,
+                created_at,
+            )
+            .await?;
+            return Ok(Some(event_position));
+        }
+    }
+    let devices = current_participant_active_devices(transaction, conversation_id).await?;
     emit_event_to_devices(
         transaction,
         EventKind::ConversationChanged,
@@ -932,7 +1176,7 @@ async fn emit_conversation_changed(
 /// Supersede prior-coordinate non-`joinAdd` work (and any past-due `joinAdd`s)
 /// bound to `(conversation_id, generation, prior_state_version)` while
 /// **preserving** all live same-generation `joinAdd` leaf-recovery requests.
-async fn supersede_prior_coordinate_work_preserving_join_add(
+pub(super) async fn supersede_prior_coordinate_work_preserving_join_add(
     transaction: &mut Transaction<'_, Postgres>,
     conversation_id: Uuid,
     generation: i64,
@@ -941,9 +1185,19 @@ async fn supersede_prior_coordinate_work_preserving_join_add(
     staling_request_digest: &[u8],
     applied_at: DateTime<Utc>,
 ) -> Result<(), InviteLinkRepositoryError> {
+    let is_channel: bool = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT kind = 'channel' FROM chat.conversations WHERE conversation_id = $1), FALSE)",
+    )
+    .bind(conversation_id)
+    .fetch_one(&mut **transaction)
+    .await?;
+
     // 1. Open leaf-recovery requests in this generation:
-    //    - non-`joinAdd` at `prior_state_version`: expire if `applied_at >= expires_at`, else supersede.
-    //    - `joinAdd`: NEVER superseded by same-generation `stateVersion` advance; ONLY expire if `applied_at >= expires_at`.
+    //    - On `channel`, ALL recovery kinds (`joinAdd`, `add`, `replace`) are
+    //      generation-scoped and survive same-generation `stateVersion` advances;
+    //      ONLY expire if `applied_at >= expires_at`.
+    //    - On `direct`/`group`, non-`joinAdd` at `prior_state_version` supersede
+    //      while `joinAdd` only expires on `expires_at <= applied_at`.
     type RowTuple961 = (Uuid, String, Vec<u8>, DateTime<Utc>, DateTime<Utc>);
     let open_recoveries: Vec<RowTuple961> = sqlx::query_as(
         r#"
@@ -961,8 +1215,8 @@ async fn supersede_prior_coordinate_work_preserving_join_add(
                AND r.generation = $2
                AND r.status = 'open'
                AND (
-                    (r.recovery_kind <> 'joinAdd' AND r.bound_state_version = $3)
-                    OR (r.recovery_kind = 'joinAdd' AND r.expires_at <= $4)
+                    (NOT $5 AND r.recovery_kind <> 'joinAdd' AND r.bound_state_version = $3)
+                    OR (($5 OR r.recovery_kind = 'joinAdd') AND r.expires_at <= $4)
                )
              ORDER BY r.recovery_request_id
              FOR UPDATE OF r, kr, kp
@@ -972,6 +1226,7 @@ async fn supersede_prior_coordinate_work_preserving_join_add(
     .bind(generation)
     .bind(prior_state_version)
     .bind(applied_at)
+    .bind(is_channel)
     .fetch_all(&mut **transaction)
     .await?;
 
@@ -1059,15 +1314,19 @@ async fn supersede_prior_coordinate_work_preserving_join_add(
         transition::terminalize_reset_request(transaction, reset_id, &term).await?;
     }
 
-    // 3. Pending leave requests bound to `prior_state_version`.
+    // 3. Pending leave requests: on `channel`, generation-scoped (only expire when due);
+    //    on `direct`/`group`, stale any bound to `prior_state_version`.
     let pending_leaves: Vec<(Uuid, DateTime<Utc>)> = sqlx::query_as(
         r#"
         SELECT leave_request_id, expires_at
           FROM chat.leave_requests
          WHERE conversation_id = $1
            AND prior_generation = $2
-           AND prior_state_version = $3
            AND status = 'pending'
+           AND (
+                (NOT $5 AND prior_state_version = $3)
+                OR ($5 AND expires_at <= $4)
+           )
          ORDER BY leave_request_id
          FOR UPDATE
         "#,
@@ -1075,6 +1334,8 @@ async fn supersede_prior_coordinate_work_preserving_join_add(
     .bind(conversation_id)
     .bind(generation)
     .bind(prior_state_version)
+    .bind(applied_at)
+    .bind(is_channel)
     .fetch_all(&mut **transaction)
     .await?;
     for (leave_id, expires_at) in pending_leaves {
@@ -1092,7 +1353,8 @@ async fn supersede_prior_coordinate_work_preserving_join_add(
         transition::terminalize_leave_request(transaction, leave_id, &term).await?;
     }
 
-    // 4. Pending welcome deliveries bound to `prior_state_version`.
+    // 4. Pending welcome deliveries: on `channel`, survive same-generation state advances
+    //    (only expire when due); on `direct`/`group`, supersede bound to `prior_state_version`.
     let pending_welcomes: Vec<(Uuid, String, Uuid, DateTime<Utc>)> = sqlx::query_as(
         r#"
         SELECT wd.welcome_id, wd.recipient_did, wd.recipient_device_id, wd.expires_at
@@ -1101,8 +1363,11 @@ async fn supersede_prior_coordinate_work_preserving_join_add(
             ON wb.welcome_id = wd.welcome_id
          WHERE wb.conversation_id = $1
            AND wb.generation = $2
-           AND wb.state_version = $3
            AND wd.status = 'pending'
+           AND (
+                (NOT $5 AND wb.state_version = $3)
+                OR ($5 AND wd.expires_at <= $4)
+           )
          ORDER BY wd.welcome_id
          FOR UPDATE OF wd
         "#,
@@ -1110,6 +1375,8 @@ async fn supersede_prior_coordinate_work_preserving_join_add(
     .bind(conversation_id)
     .bind(generation)
     .bind(prior_state_version)
+    .bind(applied_at)
+    .bind(is_channel)
     .fetch_all(&mut **transaction)
     .await?;
     for (welcome_id, recipient_did, recipient_device_id, expires_at) in pending_welcomes {
@@ -1242,7 +1509,7 @@ async fn cancel_pending_join_requests_for_link(
             JoinRequestEventKind::LinkRevoked,
             conversation_id,
             sequencer_did,
-            invite_link_id,
+            Some(invite_link_id),
             join_request_id,
             &requester_did,
             local_devices,
@@ -1253,7 +1520,7 @@ async fn cancel_pending_join_requests_for_link(
             kind: JoinRequestEventKind::LinkRevoked,
             conversation_id,
             sequencer_did: sequencer_did.to_owned(),
-            invite_link_id,
+            invite_link_id: Some(invite_link_id),
             join_request_id,
             requester_did,
             recipient_home_ds_did: requester_home_ds_did,
@@ -1413,7 +1680,7 @@ fn invite_link_view_json(row: &InviteLinkRow, effective_status: Option<&str>) ->
 struct JoinRequestRow {
     join_request_id: Uuid,
     conversation_id: Uuid,
-    invite_link_id: Uuid,
+    invite_link_id: Option<Uuid>,
     requester_did: String,
     requester_device_id: Uuid,
     requester_key_id: String,
@@ -1445,10 +1712,12 @@ fn join_request_view_json(row: &JoinRequestRow) -> Result<Value, InviteLinkRepos
         "conversationId".into(),
         json!(row.conversation_id.hyphenated().to_string()),
     );
-    map.insert(
-        "inviteLinkId".into(),
-        json!(row.invite_link_id.hyphenated().to_string()),
-    );
+    if let Some(link_id) = row.invite_link_id {
+        map.insert(
+            "inviteLinkId".into(),
+            json!(link_id.hyphenated().to_string()),
+        );
+    }
     map.insert("requesterDid".into(), json!(row.requester_did));
     map.insert(
         "requesterDeviceId".into(),
@@ -1489,7 +1758,7 @@ fn own_join_request_view_json(
     join_request_id: Uuid,
     conversation_id: Uuid,
     sequencer_did: &str,
-    invite_link_id: Uuid,
+    invite_link_id: Option<Uuid>,
     status: &str,
     requested_at: DateTime<Utc>,
     resolved_at: Option<DateTime<Utc>>,
@@ -1504,10 +1773,12 @@ fn own_join_request_view_json(
         json!(conversation_id.hyphenated().to_string()),
     );
     map.insert("sequencerDid".into(), json!(sequencer_did));
-    map.insert(
-        "inviteLinkId".into(),
-        json!(invite_link_id.hyphenated().to_string()),
-    );
+    if let Some(link_id) = invite_link_id {
+        map.insert(
+            "inviteLinkId".into(),
+            json!(link_id.hyphenated().to_string()),
+        );
+    }
     map.insert("status".into(), json!(status));
     map.insert(
         "requestedAt".into(),
@@ -1533,7 +1804,7 @@ fn build_join_add_recovery_view_bare_json(
     wrapper_sha256: &[u8],
     requested_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
-    invite_link_id: Uuid,
+    invite_link_id: Option<Uuid>,
     join_request_id: Option<Uuid>,
 ) -> Result<Value, InviteLinkRepositoryError> {
     let coord_json = canonical_active_coordinate_json(bound_coordinate)
@@ -1591,10 +1862,12 @@ fn build_join_add_recovery_view_bare_json(
         "boundGeneration".into(),
         json!(bound_coordinate.generation()),
     );
-    map.insert(
-        "inviteLinkId".into(),
-        json!(invite_link_id.hyphenated().to_string()),
-    );
+    if let Some(link_id) = invite_link_id {
+        map.insert(
+            "inviteLinkId".into(),
+            json!(link_id.hyphenated().to_string()),
+        );
+    }
     if let Some(jr_id) = join_request_id {
         map.insert(
             "joinRequestId".into(),
@@ -1777,6 +2050,16 @@ async fn insert_control_entry_recipients_for_participants(
     conversation_id: Uuid,
     seq: u64,
 ) -> Result<(), InviteLinkRepositoryError> {
+    let conversation_kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM chat.conversations WHERE conversation_id = $1")
+            .bind(conversation_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    if conversation_kind.as_deref() == Some("channel") {
+        // Channels write zero per-recipient `chat.entry_recipients` rows;
+        // control visibility is authorized via membership intervals/participants.
+        return Ok(());
+    }
     let devices = current_participant_active_devices(transaction, conversation_id).await?;
     let recipients: Vec<EntryRecipient> = devices
         .into_iter()
@@ -2070,7 +2353,19 @@ async fn execute_first_create_invite_link(
     )?;
 
     let head = lock_active_group_head(transaction, conversation_id).await?;
-    require_active_group_admin(transaction, conversation_id, authority.subject().as_str()).await?;
+    let actor_role = require_invite_link_manager(
+        transaction,
+        conversation_id,
+        &head.kind,
+        authority.subject().as_str(),
+    )
+    .await?;
+    let max_allowed_uses = if head.kind == "channel" { 2000 } else { 100 };
+    if let Some(m) = max_uses {
+        if !(1..=max_allowed_uses).contains(&m) {
+            return Err(InviteLinkRepositoryError::InvalidRequest);
+        }
+    }
     let (next_coordinate, next_sv_i64, allocated_seq) =
         validate_prior_and_next_coordinates(&head, &proj.prior(), &proj.next())?;
 
@@ -2157,7 +2452,7 @@ async fn execute_first_create_invite_link(
         transition_id,
         TransitionKind::InviteLinkCreated,
         GenerationStateKind::InviteLinkCreated,
-        TransitionActorRole::Admin,
+        actor_role,
         entry.mutation(),
         ControlEntryKind::InviteLinkCreated,
         &server_fields_bytes,
@@ -2405,7 +2700,13 @@ async fn execute_first_revoke_invite_link(
     )?;
 
     let head = lock_active_group_head(transaction, conversation_id).await?;
-    require_active_group_admin(transaction, conversation_id, authority.subject().as_str()).await?;
+    let actor_role = require_invite_link_manager(
+        transaction,
+        conversation_id,
+        &head.kind,
+        authority.subject().as_str(),
+    )
+    .await?;
     let (next_coordinate, next_sv_i64, allocated_seq) =
         validate_prior_and_next_coordinates(&head, &proj.prior(), &proj.next())?;
 
@@ -2473,7 +2774,7 @@ async fn execute_first_revoke_invite_link(
         transition_id,
         TransitionKind::InviteLinkRevoked,
         GenerationStateKind::InviteLinkRevoked,
-        TransitionActorRole::Admin,
+        actor_role,
         entry.mutation(),
         ControlEntryKind::InviteLinkRevoked,
         &server_fields_bytes,
@@ -2668,7 +2969,16 @@ pub(crate) async fn query_invite_link_preview(
                     "previewNonce".into(),
                     json!({ "$bytes": STANDARD.encode(&nonce) }),
                 );
-                map.insert("memberCount".into(), json!(member_count.clamp(1, 100)));
+                let convo_kind: String = sqlx::query_scalar(
+                    "SELECT kind FROM chat.conversations WHERE conversation_id = $1",
+                )
+                .bind(row.conversation_id)
+                .fetch_one(pool)
+                .await?;
+                map.insert(
+                    "memberCount".into(),
+                    json!(member_count.clamp(1, max_participants_for_kind(&convo_kind))),
+                );
                 if let Some(exp) = row.expires_at {
                     map.insert("expiresAt".into(), json!(format_canonical_ts(exp)));
                 }
@@ -2720,10 +3030,10 @@ pub(crate) async fn query_list_invite_links(
     if lifecycle != "active" {
         return Err(InviteLinkRepositoryError::ConversationNotFound);
     }
-    if kind != "group" {
+    if !matches!(kind.as_str(), "group" | "channel") {
         return Err(InviteLinkRepositoryError::DirectParticipantMutationForbidden);
     }
-    require_active_group_admin(&mut tx, conversation_id, actor_did).await?;
+    require_invite_link_manager(&mut tx, conversation_id, &kind, actor_did).await?;
 
     let rows: Vec<InviteLinkRow> = sqlx::query_as(
         r#"
@@ -2778,6 +3088,8 @@ pub(crate) async fn execute_redeem_invite_link<T: PublicTransport>(
     min_block_projection_revision: i64,
     relationship_authority: &RelationshipAuthority<T>,
     i13_signer: Option<&I13ReceiptSigner>,
+    od1c_enforced: bool,
+    approval_required_hint: bool,
 ) -> Result<InviteLinkMutationOutcome, InviteLinkRepositoryError> {
     match prepared.into_state() {
         PreparedSignedOperationState::Replay { authority, replay } => {
@@ -2797,6 +3109,8 @@ pub(crate) async fn execute_redeem_invite_link<T: PublicTransport>(
                 min_block_projection_revision,
                 relationship_authority,
                 i13_signer,
+                od1c_enforced,
+                approval_required_hint,
             )
             .await
         }
@@ -2814,6 +3128,8 @@ async fn execute_first_redeem_invite_link<T: PublicTransport>(
     min_block_projection_revision: i64,
     relationship_authority: &RelationshipAuthority<T>,
     i13_signer: Option<&I13ReceiptSigner>,
+    od1c_enforced: bool,
+    approval_required_hint: bool,
 ) -> Result<InviteLinkMutationOutcome, InviteLinkRepositoryError> {
     let mutation = authority
         .mutation()
@@ -2823,13 +3139,21 @@ async fn execute_first_redeem_invite_link<T: PublicTransport>(
     };
     let transition_id = Uuid::from_bytes(*proj.transition_id().as_bytes());
     let conversation_id = Uuid::from_bytes(*proj.conversation_id().as_bytes());
-    let invite_link_id = Uuid::from_bytes(*proj.invite_link_id().as_bytes());
+    let invite_link_id = proj
+        .invite_link_id()
+        .map(|id| Uuid::from_bytes(*id.as_bytes()));
     let recovery_request_id = Uuid::from_bytes(*proj.recovery_request_id().as_bytes());
     let signed_kp_ref = bytes32(proj.key_package_ref())?;
-    let link_proof_sig: [u8; 64] = proj
-        .link_proof_signature()
-        .try_into()
-        .map_err(|_| InviteLinkRepositoryError::InvalidLinkProof)?;
+    let link_proof_sig: Option<[u8; 64]> = match (invite_link_id, proj.link_proof_signature()) {
+        (Some(_), Some(raw)) => Some(
+            raw.try_into()
+                .map_err(|_| InviteLinkRepositoryError::InvalidLinkProof)?,
+        ),
+        (None, None) => None,
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(InviteLinkRepositoryError::InvalidLinkProof);
+        }
+    };
     if proj.sequencer_did().as_str() != sequencer_did {
         return Err(InviteLinkRepositoryError::InvalidRequest);
     }
@@ -2870,69 +3194,106 @@ async fn execute_first_redeem_invite_link<T: PublicTransport>(
     )?;
 
     let head = lock_active_group_head(transaction, conversation_id).await?;
-    let link: Option<InviteLinkRow> = sqlx::query_as(
-        r#"
-        SELECT invite_link_id, conversation_id, generation, created_seq,
-               created_transition_id, created_entry_id, created_by_did, created_by_device_id,
-               invite_public_key, invite_key_id, mode, allowed_dids, max_uses, use_count,
-               expires_at, status, preview_sha256, created_at,
-               revoked_at, revoked_by_did, revoked_seq, replaced_by_invite_link_id
-          FROM chat.chat_invite_links
-         WHERE invite_link_id = $1
-           AND conversation_id = $2
-         FOR UPDATE
-        "#,
-    )
-    .bind(invite_link_id)
-    .bind(conversation_id)
-    .fetch_optional(&mut **transaction)
-    .await?;
-    let link = link.ok_or(InviteLinkRepositoryError::InviteLinkNotFound)?;
+    let (link_opt, linkless_approval_required) = match invite_link_id {
+        Some(link_id) => {
+            let link: Option<InviteLinkRow> = sqlx::query_as(
+                r#"
+                SELECT invite_link_id, conversation_id, generation, created_seq,
+                       created_transition_id, created_entry_id, created_by_did, created_by_device_id,
+                       invite_public_key, invite_key_id, mode, allowed_dids, max_uses, use_count,
+                       expires_at, status, preview_sha256, created_at,
+                       revoked_at, revoked_by_did, revoked_seq, replaced_by_invite_link_id
+                  FROM chat.chat_invite_links
+                 WHERE invite_link_id = $1
+                   AND conversation_id = $2
+                 FOR UPDATE
+                "#,
+            )
+            .bind(link_id)
+            .bind(conversation_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+            let link = link.ok_or(InviteLinkRepositoryError::InviteLinkNotFound)?;
 
-    match link.status.as_str() {
-        "active" => {
-            if link.expires_at.is_some_and(|exp| exp <= now) {
-                return Err(InviteLinkRepositoryError::InviteLinkExpired);
+            match link.status.as_str() {
+                "active" => {
+                    if link.expires_at.is_some_and(|exp| exp <= now) {
+                        return Err(InviteLinkRepositoryError::InviteLinkExpired);
+                    }
+                    if link.max_uses.is_some_and(|m| link.use_count >= m) {
+                        return Err(InviteLinkRepositoryError::InviteLinkExhausted);
+                    }
+                }
+                "revoked" | "supersededByReset" | "closed" => {
+                    return Err(InviteLinkRepositoryError::InviteLinkRevoked);
+                }
+                "expired" => return Err(InviteLinkRepositoryError::InviteLinkExpired),
+                "exhausted" => return Err(InviteLinkRepositoryError::InviteLinkExhausted),
+                _ => return Err(InviteLinkRepositoryError::InviteLinkNotFound),
             }
-            if link.max_uses.is_some_and(|m| link.use_count >= m) {
-                return Err(InviteLinkRepositoryError::InviteLinkExhausted);
+
+            // Verify `sk_inv` proof of possession under stored `pk_inv`.
+            let pk_inv = bytes32(&link.invite_public_key)?;
+            let sig = link_proof_sig.ok_or(InviteLinkRepositoryError::InvalidLinkProof)?;
+            verify_link_proof(
+                &pk_inv,
+                &LinkProofInput {
+                    actor_device_id,
+                    actor_did: actor_did.clone(),
+                    conversation_id,
+                    invite_link_id: link_id,
+                    key_package_ref: signed_kp_ref,
+                    recovery_request_id,
+                    sequencer_did: sequencer_did.to_owned(),
+                    transition_id,
+                },
+                &sig,
+            )
+            .map_err(|_| InviteLinkRepositoryError::InvalidLinkProof)?;
+
+            // Allowlist check.
+            if let Some(allowed) = &link.allowed_dids {
+                if !allowed.iter().any(|d| d == &actor_did) {
+                    return Err(InviteLinkRepositoryError::NotAllowedByInviteLink);
+                }
             }
-        }
-        "revoked" | "supersededByReset" | "closed" => {
-            return Err(InviteLinkRepositoryError::InviteLinkRevoked);
-        }
-        "expired" => return Err(InviteLinkRepositoryError::InviteLinkExpired),
-        "exhausted" => return Err(InviteLinkRepositoryError::InviteLinkExhausted),
-        _ => return Err(InviteLinkRepositoryError::InviteLinkNotFound),
-    }
 
-    // Verify `sk_inv` proof of possession under stored `pk_inv`.
-    let pk_inv = bytes32(&link.invite_public_key)?;
-    verify_link_proof(
-        &pk_inv,
-        &LinkProofInput {
-            actor_device_id,
-            actor_did: actor_did.clone(),
-            conversation_id,
-            invite_link_id,
-            key_package_ref: signed_kp_ref,
-            recovery_request_id,
-            sequencer_did: sequencer_did.to_owned(),
-            transition_id,
-        },
-        &link_proof_sig,
-    )
-    .map_err(|_| InviteLinkRepositoryError::InvalidLinkProof)?;
-
-    // Allowlist check.
-    if let Some(allowed) = &link.allowed_dids {
-        if !allowed.iter().any(|d| d == &actor_did) {
-            return Err(InviteLinkRepositoryError::NotAllowedByInviteLink);
+            // Kicked-member guard: admin removals ONLY (`t.kind = 'policy'`).
+            check_kicked_member_guard(transaction, conversation_id, &actor_did, link.created_seq)
+                .await?;
+            (Some(link), false)
         }
-    }
-
-    // Kicked-member guard: admin removals ONLY (`t.kind = 'policy'`).
-    check_kicked_member_guard(transaction, conversation_id, &actor_did, link.created_seq).await?;
+        None => {
+            // Linkless OD-1C channel admission / `approvalRequired` knock: strictly
+            // refused unless OD-1C workspace enforcement is active and this channel
+            // has a registered `chat.channel_workspace_bindings` row.
+            if !od1c_enforced || head.kind != "channel" {
+                return Err(InviteLinkRepositoryError::InvalidRequest);
+            }
+            let binding = super::workspace_binding::load_channel_workspace_binding(
+                &mut **transaction,
+                conversation_id,
+            )
+            .await?
+            .ok_or(InviteLinkRepositoryError::InvalidRequest)?;
+            check_linkless_kicked_member_guard(transaction, conversation_id, &actor_did).await?;
+            let requires_approval = if !binding.is_default_channel_space() || approval_required_hint
+            {
+                true
+            } else {
+                let active_modes: Vec<String> = sqlx::query_scalar(
+                    "SELECT DISTINCT mode FROM chat.chat_invite_links \
+                      WHERE conversation_id = $1 AND status = 'active'",
+                )
+                .bind(conversation_id)
+                .fetch_all(&mut **transaction)
+                .await?;
+                active_modes.iter().any(|m| m == "approvalRequired")
+                    && !active_modes.iter().any(|m| m == "open")
+            };
+            (None, requires_approval)
+        }
+    };
 
     // Check current participation.
     let existing_participant: Option<(Uuid, String)> = sqlx::query_as(
@@ -2992,37 +3353,43 @@ async fn execute_first_redeem_invite_link<T: PublicTransport>(
     .fetch_all(&mut **transaction)
     .await?;
     let current_participant_count = roster.len() as i64;
-    if existing_pending_period.is_none() && current_participant_count >= MAX_PARTICIPANTS {
+    if existing_pending_period.is_none()
+        && current_participant_count >= max_participants_for_kind(&head.kind)
+    {
         return Err(InviteLinkRepositoryError::GroupFull);
     }
-    roster.push(actor_did.clone());
-    let mut read_set_hasher = Sha256::new();
-    read_set_hasher.update(conversation_id.as_bytes());
-    read_set_hasher.update(invite_link_id.as_bytes());
-    read_set_hasher.update(head.current_state_version.to_be_bytes());
-    let read_set_digest: [u8; 32] = read_set_hasher.finalize().into();
-    let allowed_by_blocks = verify_invite_link_block_policy(
-        transaction,
-        roster,
-        *verified.request_digest(),
-        read_set_digest,
-        min_block_projection_revision,
-        relationship_authority,
-    )
-    .await
-    .map_err(|err| match err {
-        RelationshipRepositoryError::Database(db) => InviteLinkRepositoryError::Database(db),
-        RelationshipRepositoryError::Blocked => InviteLinkRepositoryError::BlockedRelationship,
-        RelationshipRepositoryError::StaleOrMissingProjection => {
-            InviteLinkRepositoryError::StaleRelationshipProjection
+    if head.kind != "channel" {
+        roster.push(actor_did.clone());
+        let mut read_set_hasher = Sha256::new();
+        read_set_hasher.update(conversation_id.as_bytes());
+        if let Some(link_id) = invite_link_id {
+            read_set_hasher.update(link_id.as_bytes());
         }
-        RelationshipRepositoryError::Unavailable => {
-            InviteLinkRepositoryError::RelationshipPolicyUnavailable
+        read_set_hasher.update(head.current_state_version.to_be_bytes());
+        let read_set_digest: [u8; 32] = read_set_hasher.finalize().into();
+        let allowed_by_blocks = verify_invite_link_block_policy(
+            transaction,
+            roster,
+            *verified.request_digest(),
+            read_set_digest,
+            min_block_projection_revision,
+            relationship_authority,
+        )
+        .await
+        .map_err(|err| match err {
+            RelationshipRepositoryError::Database(db) => InviteLinkRepositoryError::Database(db),
+            RelationshipRepositoryError::Blocked => InviteLinkRepositoryError::BlockedRelationship,
+            RelationshipRepositoryError::StaleOrMissingProjection => {
+                InviteLinkRepositoryError::StaleRelationshipProjection
+            }
+            RelationshipRepositoryError::Unavailable => {
+                InviteLinkRepositoryError::RelationshipPolicyUnavailable
+            }
+            _ => InviteLinkRepositoryError::RelationshipPolicyUnavailable,
+        })?;
+        if !allowed_by_blocks {
+            return Err(InviteLinkRepositoryError::BlockedRelationship);
         }
-        _ => InviteLinkRepositoryError::RelationshipPolicyUnavailable,
-    })?;
-    if !allowed_by_blocks {
-        return Err(InviteLinkRepositoryError::BlockedRelationship);
     }
 
     // Validate inline KeyPackage (if provided) and lock the referenced available KeyPackage.
@@ -3047,12 +3414,13 @@ async fn execute_first_redeem_invite_link<T: PublicTransport>(
         return Err(InviteLinkRepositoryError::KeyPackageUnavailable);
     }
 
-    let direct_admit = link.mode == "open" || existing_pending_period.is_some();
+    let direct_admit = match &link_opt {
+        Some(link) => link.mode == "open" || existing_pending_period.is_some(),
+        None => !linkless_approval_required || existing_pending_period.is_some(),
+    };
     if direct_admit {
         let i13_signer = i13_signer.ok_or(InviteLinkRepositoryError::ReceiptSignerUnavailable)?;
         let (next_coordinate, next_sv_i64, allocated_seq) = head.next_coordinate_only()?;
-        let new_use_count = link.use_count + 1;
-        let exhausted = link.max_uses.is_some_and(|m| new_use_count >= m);
 
         let recovery_bare_json = build_join_add_recovery_view_bare_json(
             recovery_request_id,
@@ -3143,32 +3511,36 @@ async fn execute_first_redeem_invite_link<T: PublicTransport>(
         .await?;
 
         // Update link use_count (and atomic O7 purge if max_uses exhausted).
-        if exhausted {
-            sqlx::query(
-                r#"
-                UPDATE chat.chat_invite_links
-                   SET use_count = $2,
-                       status = 'exhausted',
-                       encrypted_preview = NULL,
-                       preview_nonce = NULL,
-                       terminal_at = $3
-                 WHERE invite_link_id = $1
-                   AND status = 'active'
-                "#,
-            )
-            .bind(invite_link_id)
-            .bind(new_use_count)
-            .bind(now)
-            .execute(&mut **transaction)
-            .await?;
-        } else {
-            sqlx::query(
-                "UPDATE chat.chat_invite_links SET use_count = $2 WHERE invite_link_id = $1 AND status = 'active'",
-            )
-            .bind(invite_link_id)
-            .bind(new_use_count)
-            .execute(&mut **transaction)
-            .await?;
+        if let Some(link) = &link_opt {
+            let new_use_count = link.use_count + 1;
+            let exhausted = link.max_uses.is_some_and(|m| new_use_count >= m);
+            if exhausted {
+                sqlx::query(
+                    r#"
+                    UPDATE chat.chat_invite_links
+                       SET use_count = $2,
+                           status = 'exhausted',
+                           encrypted_preview = NULL,
+                           preview_nonce = NULL,
+                           terminal_at = $3
+                     WHERE invite_link_id = $1
+                       AND status = 'active'
+                    "#,
+                )
+                .bind(link.invite_link_id)
+                .bind(new_use_count)
+                .bind(now)
+                .execute(&mut **transaction)
+                .await?;
+            } else {
+                sqlx::query(
+                    "UPDATE chat.chat_invite_links SET use_count = $2 WHERE invite_link_id = $1 AND status = 'active'",
+                )
+                .bind(link.invite_link_id)
+                .bind(new_use_count)
+                .execute(&mut **transaction)
+                .await?;
+            }
         }
 
         // Admit participant (or promote existing pending participant).
@@ -3188,6 +3560,26 @@ async fn execute_first_redeem_invite_link<T: PublicTransport>(
             )
             .await?;
         } else {
+            let (created_by_did, created_by_device_id, invitation) = match &link_opt {
+                Some(link) => (
+                    link.created_by_did.clone(),
+                    link.created_by_device_id,
+                    ParticipantInvitation {
+                        invitation_transition_id: link.created_transition_id,
+                        invitation_entry_id: link.created_entry_id,
+                        invited_at: link.created_at,
+                    },
+                ),
+                None => (
+                    actor_did.clone(),
+                    actor_device_id,
+                    ParticipantInvitation {
+                        invitation_transition_id: transition_id,
+                        invitation_entry_id: transition_id,
+                        invited_at: now,
+                    },
+                ),
+            };
             transition::insert_participant_period(
                 transaction,
                 &NewParticipantPeriod {
@@ -3198,13 +3590,9 @@ async fn execute_first_redeem_invite_link<T: PublicTransport>(
                     role: ParticipantRole::Member,
                     role_transition_id: transition_id,
                     role_changed_at: now,
-                    created_by_did: link.created_by_did.clone(),
-                    created_by_device_id: link.created_by_device_id,
-                    invitation: Some(ParticipantInvitation {
-                        invitation_transition_id: link.created_transition_id,
-                        invitation_entry_id: link.created_entry_id,
-                        invited_at: link.created_at,
-                    }),
+                    created_by_did,
+                    created_by_device_id,
+                    invitation: Some(invitation),
                     acceptance: Some(ParticipantAcceptance {
                         acceptance_transition_id: transition_id,
                         acceptance_entry_id: transition_id,
@@ -3900,47 +4288,77 @@ async fn execute_first_resolve_join_request<T: PublicTransport>(
                 return Err(InviteLinkRepositoryError::InvalidRequest);
             }
 
-            // Lock link and re-verify liveness, expiry, maxUses.
-            let link: Option<InviteLinkRow> = sqlx::query_as(
-                r#"
-                SELECT invite_link_id, conversation_id, generation, created_seq,
-                       created_transition_id, created_entry_id, created_by_did, created_by_device_id,
-                       invite_public_key, invite_key_id, mode, allowed_dids, max_uses, use_count,
-                       expires_at, status, preview_sha256, created_at,
-                       revoked_at, revoked_by_did, revoked_seq, replaced_by_invite_link_id
-                  FROM chat.chat_invite_links
-                 WHERE invite_link_id = $1
-                   AND conversation_id = $2
-                 FOR UPDATE
-                "#,
-            )
-            .bind(jr.invite_link_id)
-            .bind(conversation_id)
-            .fetch_optional(&mut **transaction)
-            .await?;
-            let link = link.ok_or(InviteLinkRepositoryError::InviteLinkRevoked)?;
-            match link.status.as_str() {
-                "active" => {
-                    if link.expires_at.is_some_and(|exp| exp <= now) {
-                        return Err(InviteLinkRepositoryError::InviteLinkExpired);
+            // Lock link and re-verify liveness, expiry, maxUses (if request originated
+            // from an invite link; linkless OD-1C channel knocks verify workspace binding).
+            let link_opt: Option<InviteLinkRow> = match jr.invite_link_id {
+                Some(link_id) => {
+                    let link: Option<InviteLinkRow> = sqlx::query_as(
+                        r#"
+                        SELECT invite_link_id, conversation_id, generation, created_seq,
+                               created_transition_id, created_entry_id, created_by_did, created_by_device_id,
+                               invite_public_key, invite_key_id, mode, allowed_dids, max_uses, use_count,
+                               expires_at, status, preview_sha256, created_at,
+                               revoked_at, revoked_by_did, revoked_seq, replaced_by_invite_link_id
+                          FROM chat.chat_invite_links
+                         WHERE invite_link_id = $1
+                           AND conversation_id = $2
+                         FOR UPDATE
+                        "#,
+                    )
+                    .bind(link_id)
+                    .bind(conversation_id)
+                    .fetch_optional(&mut **transaction)
+                    .await?;
+                    let link = link.ok_or(InviteLinkRepositoryError::InviteLinkRevoked)?;
+                    match link.status.as_str() {
+                        "active" => {
+                            if link.expires_at.is_some_and(|exp| exp <= now) {
+                                return Err(InviteLinkRepositoryError::InviteLinkExpired);
+                            }
+                            if link.max_uses.is_some_and(|m| link.use_count >= m) {
+                                return Err(InviteLinkRepositoryError::InviteLinkExhausted);
+                            }
+                        }
+                        "expired" => return Err(InviteLinkRepositoryError::InviteLinkExpired),
+                        "exhausted" => return Err(InviteLinkRepositoryError::InviteLinkExhausted),
+                        _ => return Err(InviteLinkRepositoryError::InviteLinkRevoked),
                     }
-                    if link.max_uses.is_some_and(|m| link.use_count >= m) {
-                        return Err(InviteLinkRepositoryError::InviteLinkExhausted);
-                    }
-                }
-                "expired" => return Err(InviteLinkRepositoryError::InviteLinkExpired),
-                "exhausted" => return Err(InviteLinkRepositoryError::InviteLinkExhausted),
-                _ => return Err(InviteLinkRepositoryError::InviteLinkRevoked),
-            }
 
-            // Re-check kicked-member guard & every-pair block policy & roster cap.
-            check_kicked_member_guard(
-                transaction,
-                conversation_id,
-                &jr.requester_did,
-                link.created_seq,
-            )
-            .await?;
+                    // Re-check kicked-member guard for link-originated knocks.
+                    check_kicked_member_guard(
+                        transaction,
+                        conversation_id,
+                        &jr.requester_did,
+                        link.created_seq,
+                    )
+                    .await?;
+                    Some(link)
+                }
+                None => {
+                    if head.kind != "channel" {
+                        return Err(InviteLinkRepositoryError::InvalidRequest);
+                    }
+                    let has_binding = super::workspace_binding::load_channel_workspace_binding(
+                        &mut **transaction,
+                        conversation_id,
+                    )
+                    .await?
+                    .is_some();
+                    if !has_binding {
+                        return Err(InviteLinkRepositoryError::InvalidRequest);
+                    }
+                    // The requester may have been removed since they asked. Live
+                    // workspace membership needs the requester's own delegation
+                    // token, so it is enforced when their device joins, not here.
+                    check_linkless_kicked_member_guard(
+                        transaction,
+                        conversation_id,
+                        &jr.requester_did,
+                    )
+                    .await?;
+                    None
+                }
+            };
 
             let existing_participant: Option<(Uuid, String)> = sqlx::query_as(
                 r#"
@@ -3970,41 +4388,45 @@ async fn execute_first_resolve_join_request<T: PublicTransport>(
             .bind(conversation_id)
             .fetch_all(&mut **transaction)
             .await?;
-            if existing_pending_period.is_none() && (roster.len() as i64) >= MAX_PARTICIPANTS {
+            if existing_pending_period.is_none()
+                && (roster.len() as i64) >= max_participants_for_kind(&head.kind)
+            {
                 return Err(InviteLinkRepositoryError::GroupFull);
             }
-            roster.push(jr.requester_did.clone());
-            let mut read_set_hasher = Sha256::new();
-            read_set_hasher.update(conversation_id.as_bytes());
-            read_set_hasher.update(join_request_id.as_bytes());
-            read_set_hasher.update(head.current_state_version.to_be_bytes());
-            let read_set_digest: [u8; 32] = read_set_hasher.finalize().into();
-            let allowed_by_blocks = verify_invite_link_block_policy(
-                transaction,
-                roster,
-                *verified.request_digest(),
-                read_set_digest,
-                min_block_projection_revision,
-                relationship_authority,
-            )
-            .await
-            .map_err(|err| match err {
-                RelationshipRepositoryError::Database(db) => {
-                    InviteLinkRepositoryError::Database(db)
+            if head.kind != "channel" {
+                roster.push(jr.requester_did.clone());
+                let mut read_set_hasher = Sha256::new();
+                read_set_hasher.update(conversation_id.as_bytes());
+                read_set_hasher.update(join_request_id.as_bytes());
+                read_set_hasher.update(head.current_state_version.to_be_bytes());
+                let read_set_digest: [u8; 32] = read_set_hasher.finalize().into();
+                let allowed_by_blocks = verify_invite_link_block_policy(
+                    transaction,
+                    roster,
+                    *verified.request_digest(),
+                    read_set_digest,
+                    min_block_projection_revision,
+                    relationship_authority,
+                )
+                .await
+                .map_err(|err| match err {
+                    RelationshipRepositoryError::Database(db) => {
+                        InviteLinkRepositoryError::Database(db)
+                    }
+                    RelationshipRepositoryError::Blocked => {
+                        InviteLinkRepositoryError::BlockedRelationship
+                    }
+                    RelationshipRepositoryError::StaleOrMissingProjection => {
+                        InviteLinkRepositoryError::StaleRelationshipProjection
+                    }
+                    RelationshipRepositoryError::Unavailable => {
+                        InviteLinkRepositoryError::RelationshipPolicyUnavailable
+                    }
+                    _ => InviteLinkRepositoryError::RelationshipPolicyUnavailable,
+                })?;
+                if !allowed_by_blocks {
+                    return Err(InviteLinkRepositoryError::BlockedRelationship);
                 }
-                RelationshipRepositoryError::Blocked => {
-                    InviteLinkRepositoryError::BlockedRelationship
-                }
-                RelationshipRepositoryError::StaleOrMissingProjection => {
-                    InviteLinkRepositoryError::StaleRelationshipProjection
-                }
-                RelationshipRepositoryError::Unavailable => {
-                    InviteLinkRepositoryError::RelationshipPolicyUnavailable
-                }
-                _ => InviteLinkRepositoryError::RelationshipPolicyUnavailable,
-            })?;
-            if !allowed_by_blocks {
-                return Err(InviteLinkRepositoryError::BlockedRelationship);
             }
 
             // Check whether requester's device+key and reserved KeyPackage are still valid
@@ -4109,35 +4531,37 @@ async fn execute_first_resolve_join_request<T: PublicTransport>(
             )
             .await?;
 
-            // Increment link use_count (and O7 purge if max_uses hit).
-            let new_use_count = link.use_count + 1;
-            let exhausted = link.max_uses.is_some_and(|m| new_use_count >= m);
-            if exhausted {
-                sqlx::query(
-                    r#"
-                    UPDATE chat.chat_invite_links
-                       SET use_count = $2,
-                           status = 'exhausted',
-                           encrypted_preview = NULL,
-                           preview_nonce = NULL,
-                           terminal_at = $3
-                     WHERE invite_link_id = $1
-                       AND status = 'active'
-                    "#,
-                )
-                .bind(link.invite_link_id)
-                .bind(new_use_count)
-                .bind(now)
-                .execute(&mut **transaction)
-                .await?;
-            } else {
-                sqlx::query(
-                    "UPDATE chat.chat_invite_links SET use_count = $2 WHERE invite_link_id = $1 AND status = 'active'",
-                )
-                .bind(link.invite_link_id)
-                .bind(new_use_count)
-                .execute(&mut **transaction)
-                .await?;
+            // Increment link use_count (and O7 purge if max_uses hit) when link-originated.
+            if let Some(link) = &link_opt {
+                let new_use_count = link.use_count + 1;
+                let exhausted = link.max_uses.is_some_and(|m| new_use_count >= m);
+                if exhausted {
+                    sqlx::query(
+                        r#"
+                        UPDATE chat.chat_invite_links
+                           SET use_count = $2,
+                               status = 'exhausted',
+                               encrypted_preview = NULL,
+                               preview_nonce = NULL,
+                               terminal_at = $3
+                         WHERE invite_link_id = $1
+                           AND status = 'active'
+                        "#,
+                    )
+                    .bind(link.invite_link_id)
+                    .bind(new_use_count)
+                    .bind(now)
+                    .execute(&mut **transaction)
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE chat.chat_invite_links SET use_count = $2 WHERE invite_link_id = $1 AND status = 'active'",
+                    )
+                    .bind(link.invite_link_id)
+                    .bind(new_use_count)
+                    .execute(&mut **transaction)
+                    .await?;
+                }
             }
 
             // Transition join request to `approved` (releasing KP ownership from `chat_join_requests`).
@@ -4177,6 +4601,26 @@ async fn execute_first_resolve_join_request<T: PublicTransport>(
                 )
                 .await?;
             } else {
+                let (created_by_did, created_by_device_id, invitation) = match &link_opt {
+                    Some(link) => (
+                        link.created_by_did.clone(),
+                        link.created_by_device_id,
+                        ParticipantInvitation {
+                            invitation_transition_id: link.created_transition_id,
+                            invitation_entry_id: link.created_entry_id,
+                            invited_at: link.created_at,
+                        },
+                    ),
+                    None => (
+                        authority.subject().as_str().to_owned(),
+                        actor_device_id,
+                        ParticipantInvitation {
+                            invitation_transition_id: transition_id,
+                            invitation_entry_id: transition_id,
+                            invited_at: now,
+                        },
+                    ),
+                };
                 transition::insert_participant_period(
                     transaction,
                     &NewParticipantPeriod {
@@ -4187,13 +4631,9 @@ async fn execute_first_resolve_join_request<T: PublicTransport>(
                         role: ParticipantRole::Member,
                         role_transition_id: transition_id,
                         role_changed_at: now,
-                        created_by_did: link.created_by_did.clone(),
-                        created_by_device_id: link.created_by_device_id,
-                        invitation: Some(ParticipantInvitation {
-                            invitation_transition_id: link.created_transition_id,
-                            invitation_entry_id: link.created_entry_id,
-                            invited_at: link.created_at,
-                        }),
+                        created_by_did,
+                        created_by_device_id,
+                        invitation: Some(invitation),
                         acceptance: Some(ParticipantAcceptance {
                             acceptance_transition_id: transition_id,
                             acceptance_entry_id: transition_id,
@@ -4283,10 +4723,9 @@ async fn execute_first_resolve_join_request<T: PublicTransport>(
                 now,
             )
             .await?;
-            let event_position =
-                emit_conversation_changed(transaction, conversation_id, now).await?;
-
             // Emit `#joinRequestEvent(approved)` to requester's active devices.
+            // Device rows are locked here, so this precedes the channel event
+            // order lock taken by `emit_conversation_changed`.
             let requester_devices = active_devices_for_did(transaction, &jr.requester_did).await?;
             let _ = emit_join_request_event_to_devices(
                 transaction,
@@ -4300,6 +4739,8 @@ async fn execute_first_resolve_join_request<T: PublicTransport>(
                 now,
             )
             .await?;
+            let event_position =
+                emit_conversation_changed(transaction, conversation_id, now).await?;
 
             // If exhausting the link also left other pending join requests on that link,
             // leave or cancel them? Spec O7: exhausted link cannot approve further requests
@@ -4656,7 +5097,7 @@ pub(crate) async fn query_list_join_requests(
     if lifecycle != "active" {
         return Err(InviteLinkRepositoryError::ConversationNotFound);
     }
-    if kind != "group" {
+    if !matches!(kind.as_str(), "group" | "channel") {
         return Err(InviteLinkRepositoryError::DirectParticipantMutationForbidden);
     }
     require_active_group_admin(&mut tx, conversation_id, actor_did).await?;
@@ -4702,7 +5143,7 @@ struct OwnJoinRequestRow {
     join_request_id: Uuid,
     conversation_id: Uuid,
     sequencer_did: String,
-    invite_link_id: Uuid,
+    invite_link_id: Option<Uuid>,
     status: String,
     requested_at: DateTime<Utc>,
     resolved_at: Option<DateTime<Utc>>,
@@ -4817,7 +5258,7 @@ pub(crate) async fn upsert_remote_join_request<'e>(
     join_request_id: Uuid,
     conversation_id: Uuid,
     sequencer_did: &str,
-    invite_link_id: Uuid,
+    invite_link_id: Option<Uuid>,
     requester_did: &str,
     requester_device_id: Uuid,
     requested_at: DateTime<Utc>,
@@ -5048,9 +5489,15 @@ pub(crate) async fn expire_due_invite_links(
     let mut expired = 0usize;
     let mut all_notifications = Vec::new();
     for link_id in targets {
-        if let Some(cancelled) = expire_due_invite_link(pool, link_id, sequencer_did, now).await? {
-            expired += 1;
-            all_notifications.extend(cancelled);
+        // One link that fails, for example on a deadlock with an admin's own change, must not
+        // drop the notifications of links already committed. The next sweep retries it.
+        match expire_due_invite_link(pool, link_id, sequencer_did, now).await {
+            Ok(Some(cancelled)) => {
+                expired += 1;
+                all_notifications.extend(cancelled);
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(?error, "one invite link did not expire; will retry"),
         }
     }
     Ok((expired, all_notifications))
@@ -5107,6 +5554,88 @@ async fn expire_due_invite_link(
     enqueue_join_request_events(&mut tx, sequencer_did, &cancelled, None, now).await?;
     tx.commit().await?;
     Ok(Some(cancelled))
+}
+
+/// Cancel pending join requests whose invite link ended without cancelling them.
+///
+/// Automatic rotation at the denial cap and a link reaching `max_uses` both end the link inside
+/// another member's commit. An admin can no longer approve the requests left on it, so release
+/// their KeyPackages and tell each requester instead of holding both until the request expires.
+pub(crate) async fn cancel_join_requests_on_ended_links(
+    pool: &PgPool,
+    sequencer_did: &str,
+    now: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<JoinRequestEventNotification>, InviteLinkRepositoryError> {
+    let targets: Vec<Uuid> = sqlx::query_scalar(
+        r#"
+        SELECT link.invite_link_id
+          FROM chat.chat_invite_links link
+         WHERE link.status IN ('revoked', 'exhausted')
+           AND EXISTS (
+               SELECT 1
+                 FROM chat.chat_join_requests request
+                WHERE request.invite_link_id = link.invite_link_id
+                  AND request.status = 'pending'
+           )
+         ORDER BY link.terminal_at ASC, link.invite_link_id ASC
+         LIMIT $1
+        "#,
+    )
+    .bind(limit.clamp(1, 256))
+    .fetch_all(pool)
+    .await?;
+
+    let mut all_notifications = Vec::new();
+    for link_id in targets {
+        match cancel_join_requests_on_ended_link(pool, link_id, sequencer_did, now).await {
+            Ok(cancelled) => all_notifications.extend(cancelled),
+            Err(error) => {
+                tracing::warn!(
+                    ?error,
+                    "one ended invite link kept its requests; will retry"
+                );
+            }
+        }
+    }
+    Ok(all_notifications)
+}
+
+async fn cancel_join_requests_on_ended_link(
+    pool: &PgPool,
+    link_id: Uuid,
+    sequencer_did: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<JoinRequestEventNotification>, InviteLinkRepositoryError> {
+    let mut tx = pool.begin().await?;
+    let conversation_id: Option<Uuid> = sqlx::query_scalar(
+        r#"
+        SELECT conversation_id
+          FROM chat.chat_invite_links
+         WHERE invite_link_id = $1
+           AND status IN ('revoked', 'exhausted')
+         FOR UPDATE SKIP LOCKED
+        "#,
+    )
+    .bind(link_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(conversation_id) = conversation_id else {
+        tx.rollback().await?;
+        return Ok(Vec::new());
+    };
+    let cancelled = cancel_pending_join_requests_for_link(
+        &mut tx,
+        conversation_id,
+        link_id,
+        sequencer_did,
+        None,
+        now,
+    )
+    .await?;
+    enqueue_join_request_events(&mut tx, sequencer_did, &cancelled, None, now).await?;
+    tx.commit().await?;
+    Ok(cancelled)
 }
 
 /// Background expiry sweeper for pending `approvalRequired` join requests past

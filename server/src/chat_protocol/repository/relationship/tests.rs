@@ -2284,7 +2284,7 @@ fn no_transactional_function_in_relationship_repository_performs_live_http_colle
     //    business transaction so rolled-back transitions leave zero projection rows.
     let group_relay_src = include_str!("../../../federation/group_relay.rs");
     assert!(
-        group_relay_src.contains("should_prefetch_relayed_group_application_send"),
+        group_relay_src.contains("preflight_relayed_group_application_send"),
         "group_relay.rs must precheck auth/replay before traffic prefetch"
     );
     assert!(
