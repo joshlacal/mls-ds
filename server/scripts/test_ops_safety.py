@@ -3151,6 +3151,24 @@ class WorkflowRolloutSafetyTests(unittest.TestCase):
             )
         self.assertIn("mls-deploy.yml", push_workflows)
 
+    def test_claude_review_is_optional_and_skips_bot_events_and_authors(self):
+        review = (self.workflows_dir / "claude-code-review.yml").read_text()
+        jobs = self._extract_top_level_block(review, "jobs")
+        job = re.search(r"(?ms)^  claude-review:\n(.*?)(?=^  \S|\Z)", jobs)
+        self.assertIsNotNone(job)
+        settings = job.group(1).split("    steps:", 1)[0]
+        self.assertRegex(settings, r"(?m)^    continue-on-error: true$")
+        self.assertIn(
+            "    if: github.event.sender.type != 'Bot' && github.event.pull_request.user.type != 'Bot'\n",
+            settings,
+        )
+        permissions = re.search(r"(?m)^    permissions:\n((?:      .+\n)+)", settings)
+        self.assertIsNotNone(permissions)
+        self.assertCountEqual(
+            [line.strip() for line in permissions.group(1).splitlines()],
+            ["contents: read", "pull-requests: read", "issues: read", "id-token: write"],
+        )
+
     def test_workflow_audit_remains_enabled_without_new_exceptions(self):
         lint_wf = (self.workflows_dir / "workflow-lint.yml").read_text()
         self.assertIn("zizmorcore/zizmor-action@", lint_wf)
