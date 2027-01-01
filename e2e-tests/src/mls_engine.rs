@@ -856,7 +856,8 @@ impl MlsEngine {
         self.db
             .write_tx(|tx| {
                 let provider = tx.openmls_provider();
-                let msg_in = MlsMessageIn::tls_deserialize(&mut welcome_bytes.as_ref())
+                let mut reader = welcome_bytes;
+                let msg_in = MlsMessageIn::tls_deserialize(&mut reader)
                     .map_err(|e| catbird_mls::MLSError::Internal(format!("parse welcome: {e}")))?;
                 let welcome = match msg_in.extract() {
                     MlsMessageBodyIn::Welcome(w) => w,
@@ -953,7 +954,8 @@ impl MlsEngine {
                     .ok_or_else(|| catbird_mls::MLSError::GroupNotFound {
                         message: hex::encode(group_id),
                     })?;
-                let msg_in = MlsMessageIn::tls_deserialize(&mut ciphertext.as_ref())
+                let mut reader = ciphertext;
+                let msg_in = MlsMessageIn::tls_deserialize(&mut reader)
                     .map_err(|e| catbird_mls::MLSError::Internal(format!("parse msg: {e}")))?;
                 let proto: ProtocolMessage = msg_in
                     .try_into_protocol_message()
@@ -1079,7 +1081,8 @@ impl MlsEngine {
                     .ok_or_else(|| catbird_mls::MLSError::GroupNotFound {
                         message: hex::encode(group_id),
                     })?;
-                let msg_in = MlsMessageIn::tls_deserialize(&mut message_data.as_ref())
+                let mut reader = message_data;
+                let msg_in = MlsMessageIn::tls_deserialize(&mut reader)
                     .map_err(|e| catbird_mls::MLSError::Internal(format!("parse msg: {e}")))?;
                 let proto: ProtocolMessage = msg_in
                     .try_into_protocol_message()
