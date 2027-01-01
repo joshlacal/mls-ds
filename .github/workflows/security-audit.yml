@@ -48,6 +48,9 @@ jobs:
       - name: Run cargo-deny policy check (root workspace)
         run: cargo-deny check
 
+      - name: Run cargo-deny policy check (archive-indexer)
+        run: cargo-deny --manifest-path archive-indexer/Cargo.toml check --config "${GITHUB_WORKSPACE}/deny.toml"
+
       - name: Install verified osv-scanner
         run: |
           set -euo pipefail
@@ -60,6 +63,9 @@ jobs:
 
       - name: Run OSV-Scanner on Cargo.lock
         run: osv-scanner scan source --lockfile=Cargo.lock --config=osv-scanner.toml
+
+      - name: Run OSV-Scanner on archive-indexer/Cargo.lock
+        run: osv-scanner scan source --lockfile=archive-indexer/Cargo.lock --config=archive-indexer/osv-scanner.toml
 
       - name: Run OSV-Scanner on e2e-tests/Cargo.lock
         run: osv-scanner scan source --lockfile=e2e-tests/Cargo.lock --config=e2e-tests/osv-scanner.toml

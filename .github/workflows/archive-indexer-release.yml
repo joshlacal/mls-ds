@@ -13,8 +13,6 @@ on:
   pull_request:
     paths:
       - 'archive-indexer/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
       - 'rust-toolchain.toml'
       - '.github/sibling-pins.json'
       - '.github/scripts/checkout-siblings.sh'
@@ -23,8 +21,6 @@ on:
     branches: [main]
     paths:
       - 'archive-indexer/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
       - 'rust-toolchain.toml'
       - '.github/sibling-pins.json'
       - '.github/scripts/checkout-siblings.sh'
@@ -74,20 +70,20 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: mls-ds
+          workspaces: mls-ds/archive-indexer
           key: archive-indexer-test
 
       - name: Check formatting
-        working-directory: mls-ds
-        run: cargo fmt -p archive-indexer -- --check
+        working-directory: mls-ds/archive-indexer
+        run: cargo fmt -- --check
 
       - name: Clippy
-        working-directory: mls-ds
-        run: cargo clippy --locked -p archive-indexer --all-targets -- -D warnings
+        working-directory: mls-ds/archive-indexer
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run archive-indexer tests
-        working-directory: mls-ds
-        run: cargo test --locked -p archive-indexer
+        working-directory: mls-ds/archive-indexer
+        run: cargo test --locked
 
   build:
     name: Build archive-indexer
@@ -96,6 +92,10 @@ jobs:
     # Debian bookworm (glibc 2.36, OpenSSL 3.0) matches nest's carrier build
     # environment and runs cleanly on Debian 13 production hosts.
     container: rust:1.97.1-bookworm
+    # Container jobs default to sh, which has no pipefail.
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Install tools
         run: |
@@ -115,12 +115,12 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: mls-ds
+          workspaces: mls-ds/archive-indexer
           key: archive-indexer-release
 
       - name: Build release binary
-        working-directory: mls-ds
-        run: cargo build --release --locked -p archive-indexer --bin archive-indexer
+        working-directory: mls-ds/archive-indexer
+        run: cargo build --release --locked --bin archive-indexer
 
       - name: Write release manifest
         env:
@@ -131,7 +131,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out
-          cp mls-ds/target/release/archive-indexer out/archive-indexer
+          cp mls-ds/archive-indexer/target/release/archive-indexer out/archive-indexer
           sha=$(sha256sum out/archive-indexer | cut -d' ' -f1)
           glibc=$(ldd --version | head -n1 | awk '{print $NF}')
           rustc_ver=$(rustc --version)

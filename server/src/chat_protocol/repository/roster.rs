@@ -409,7 +409,7 @@ async fn read_roster_in_tx(
                    leaf.leaf_key_id,
                    device.status AS device_status,
                    (device.dormant_at IS NOT NULL
-                    OR device.last_active_at <= clock_timestamp() - INTERVAL '60 days') AS is_dormant,
+                    OR device.last_active_at <= clock_timestamp() - make_interval(days => $3)) AS is_dormant,
                    leaf.join_key_package_ref
               FROM chat.member_devices AS leaf
               JOIN chat.devices AS device
@@ -423,6 +423,9 @@ async fn read_roster_in_tx(
         )
         .bind(conversation_id)
         .bind(&page_dids)
+        // `last_active_at` is rounded down to the day, so allow one more day, as
+        // `mark_inactive_devices` does.
+        .bind((crate::config::DEVICE_DORMANCY_DAYS + 1) as i32)
         .fetch_all(&mut **tx)
         .await
         .map_err(|_| RosterReadError::Storage)?

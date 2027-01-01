@@ -2524,6 +2524,44 @@ async fn test_get_conversation_roster_pagination_hash_snapshot_changed_dormant_a
         .expect("alice leaf in roster");
     assert_eq!(alice_leaf["deviceStatus"], "active");
 
+    // `last_active_at` is rounded down to the day, so a device that the sweep has
+    // not marked yet counts as dormant only once a full extra day has passed.
+    for (idle_hours, expected) in [(60 * 24 + 12, "active"), (61 * 24 + 1, "dormant")] {
+        sqlx::query(
+            "UPDATE chat.devices \
+                SET last_active_at = NOW() - make_interval(hours => $3), \
+                    dormant_at = NULL \
+              WHERE user_did = $1 AND device_id = $2",
+        )
+        .bind(&dave.device.did)
+        .bind(dave.device.device_id)
+        .bind(idle_hours)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (status, roster) = send_signed_get(
+            &router,
+            &alice,
+            "blue.catbird.chat.getConversationRoster",
+            &format!(
+                "actorDeviceId={}&conversationId={}&limit=10",
+                alice.device.device_id, channel_id
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "roster={roster}");
+        let leaf = roster["leaves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["userDid"] == dave.device.did)
+            .expect("dave leaf in roster");
+        assert_eq!(
+            leaf["deviceStatus"], expected,
+            "idle for {idle_hours} hours"
+        );
+    }
+
     let hash_inputs: Vec<RosterHashParticipant<'_>> = all_participants
         .iter()
         .map(|p| RosterHashParticipant {
