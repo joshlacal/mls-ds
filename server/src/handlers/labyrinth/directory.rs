@@ -269,12 +269,14 @@ async fn epoch_response_with_pending(
         .await?
         .ok_or_else(|| LabyrinthError::not_found("EpochNotFound"))?;
     read.finish_read().await?;
-    to_bytes(&json!({
-        "epoch": lookup.epoch,
-        "chain": lookup.chain,
-        "floorSeq": lookup.floor_seq,
-        "receivedAt": datetime(lookup.received_at),
-    }))
+    // The proof is already JSON. Move its values into the response rather
+    // than serializing up to 1,024 headers into a second Value tree.
+    to_bytes(&serde_json::Map::from_iter([
+        ("epoch".into(), lookup.epoch),
+        ("chain".into(), serde_json::Value::Array(lookup.chain)),
+        ("floorSeq".into(), lookup.floor_seq.into()),
+        ("receivedAt".into(), datetime(lookup.received_at).into()),
+    ]))
 }
 
 async fn keys_response(
