@@ -28,9 +28,33 @@ impl MetricsRecorder {
         );
         metrics::describe_gauge!(
             "database_connections_active",
-            "Number of active database connections"
+            "Number of active in-use database connections"
+        );
+        metrics::describe_gauge!(
+            "database_connections_idle",
+            "Number of idle database connections in the pool"
+        );
+        metrics::describe_gauge!(
+            "database_connections_total",
+            "Total number of open database connections in the pool"
+        );
+        metrics::describe_gauge!(
+            "database_connections_max",
+            "Configured maximum number of database connections in the pool"
         );
         metrics::describe_counter!("database_queries_total", "Total number of database queries");
+        metrics::describe_gauge!(
+            "chat_active_websocket_connections",
+            "Number of active subscribeEvents WebSocket connections"
+        );
+        metrics::describe_counter!(
+            "chat_websocket_closes_total",
+            "Total subscribeEvents WebSocket disconnections by closed low-cardinality reason"
+        );
+        metrics::describe_counter!(
+            "chat_websocket_slot_rejections_total",
+            "Total subscribeEvents WebSocket slot rejections by closed limit scope (global | did | device)"
+        );
         metrics::describe_counter!(
             "mls_messages_sent_total",
             "Total number of MLS messages sent"
@@ -302,7 +326,39 @@ fn append_key_package_metric_baselines(mut rendered: String) -> String {
         "Total getKeyPackages calls flagged by the per-caller unique-target-DID cardinality detector (N26 detection half)",
         "key_package_enumeration_suspected_total",
     );
+    append_gauge_sample_if_missing(
+        &mut rendered,
+        "chat_active_websocket_connections",
+        "Number of active subscribeEvents WebSocket connections",
+        "chat_active_websocket_connections",
+    );
     rendered
+}
+
+fn append_gauge_sample_if_missing(
+    rendered: &mut String,
+    metric_name: &str,
+    help: &str,
+    sample_prefix: &str,
+) {
+    if rendered.lines().any(|line| {
+        !line.starts_with('#')
+            && line
+                .strip_prefix(sample_prefix)
+                .is_some_and(|suffix| suffix.starts_with(' '))
+    }) {
+        return;
+    }
+
+    if !rendered.ends_with('\n') && !rendered.is_empty() {
+        rendered.push('\n');
+    }
+    if !rendered.contains(&format!("# TYPE {metric_name} gauge")) {
+        rendered.push_str(&format!("# HELP {metric_name} {help}\n"));
+        rendered.push_str(&format!("# TYPE {metric_name} gauge\n"));
+    }
+    rendered.push_str(sample_prefix);
+    rendered.push_str(" 0\n");
 }
 
 fn append_counter_sample_if_missing(
@@ -331,22 +387,185 @@ fn append_counter_sample_if_missing(
     rendered.push_str(" 0\n");
 }
 
-/// Middleware to track HTTP request metrics
+/// Classify an HTTP method into a closed, low-cardinality label set.
+pub fn classify_http_method(method: &axum::http::Method) -> &'static str {
+    match *method {
+        axum::http::Method::GET => "GET",
+        axum::http::Method::POST => "POST",
+        axum::http::Method::PUT => "PUT",
+        axum::http::Method::DELETE => "DELETE",
+        axum::http::Method::OPTIONS => "OPTIONS",
+        axum::http::Method::HEAD => "HEAD",
+        axum::http::Method::PATCH => "PATCH",
+        _ => "OTHER",
+    }
+}
+
+/// Classify an HTTP status code into a closed, allocation-free label set.
+pub fn classify_http_status(status: StatusCode) -> &'static str {
+    match status.as_u16() {
+        101 => "101",
+        200 => "200",
+        201 => "201",
+        202 => "202",
+        204 => "204",
+        301 => "301",
+        302 => "302",
+        304 => "304",
+        307 => "307",
+        308 => "308",
+        400 => "400",
+        401 => "401",
+        403 => "403",
+        404 => "404",
+        405 => "405",
+        408 => "408",
+        409 => "409",
+        410 => "410",
+        413 => "413",
+        415 => "415",
+        422 => "422",
+        429 => "429",
+        500 => "500",
+        501 => "501",
+        502 => "502",
+        503 => "503",
+        504 => "504",
+        c if (100..=199).contains(&c) => "1xx",
+        c if (200..=299).contains(&c) => "2xx",
+        c if (300..=399).contains(&c) => "3xx",
+        c if (400..=499).contains(&c) => "4xx",
+        c if (500..=599).contains(&c) => "5xx",
+        _ => "other",
+    }
+}
+
+/// Normalize an HTTP request route into a bounded, low-cardinality label.
+///
+/// Uses Axum's router-assigned `MatchedPath` template whenever available (redacting
+/// dynamic `/rendezvous/*` and wildcard debug proxy templates), and collapses
+/// all unmatched arbitrary URI paths into `"/xrpc/unmatched"` or `"unmatched"`
+/// so attacker-controlled paths never create unbounded Prometheus time series.
+pub fn classify_http_route(matched_path: Option<&str>, raw_path: &str) -> String {
+    if raw_path == "/rendezvous"
+        || raw_path.starts_with("/rendezvous/")
+        || matched_path.is_some_and(|mp| mp == "/rendezvous" || mp.starts_with("/rendezvous/"))
+    {
+        return "/rendezvous".to_owned();
+    }
+    if raw_path == "/.well-known"
+        || raw_path.starts_with("/.well-known/")
+        || matched_path.is_some_and(|mp| mp == "/.well-known" || mp.starts_with("/.well-known/"))
+    {
+        return "/.well-known".to_owned();
+    }
+    if let Some(mp) = matched_path {
+        if mp == "/xrpc/*rest" {
+            return "/xrpc/debug_proxy".to_owned();
+        }
+        if !mp.is_empty()
+            && mp.len() <= 128
+            && !mp.contains('?')
+            && !mp.chars().any(char::is_control)
+        {
+            return mp.to_owned();
+        }
+    }
+    match raw_path {
+        "/health" | "/health/live" | "/health/ready" | "/metrics" => raw_path.to_owned(),
+        p if p.starts_with("/xrpc/") => "/xrpc/unmatched".to_owned(),
+        _ => "unmatched".to_owned(),
+    }
+}
+
+/// Classify a raw request path into a closed rate-limit surface family.
+pub fn classify_rate_limit_surface(path: &str) -> &'static str {
+    if path.starts_with("/xrpc/blue.catbird.chat.") {
+        "clean_chat"
+    } else if path.starts_with("/xrpc/blue.catbird.mlsDS.") {
+        "federation_ds"
+    } else if path.starts_with("/xrpc/blue.catbird.partridge.")
+        || path.starts_with("/xrpc/blue.catbird.labyrinth.")
+    {
+        "partridge"
+    } else if path.starts_with("/xrpc/com.atproto.space.") {
+        "space_host"
+    } else if path == "/rendezvous" || path.starts_with("/rendezvous/") {
+        "rendezvous"
+    } else if path == "/health" || path.starts_with("/health/") || path == "/metrics" {
+        "health_metrics"
+    } else {
+        "other"
+    }
+}
+
+/// Middleware to track low-cardinality HTTP request counts and latency histograms.
 pub async fn track_request_metrics(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> impl IntoResponse {
+    let method = classify_http_method(req.method());
+    let matched_path = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(axum::extract::MatchedPath::as_str);
+    let route = classify_http_route(matched_path, req.uri().path());
     let start = std::time::Instant::now();
 
     let response = next.run(req).await;
 
     let duration = start.elapsed();
+    let status = classify_http_status(response.status());
 
-    // Record basic metrics
-    metrics::counter!("http_requests_total").increment(1);
-    metrics::histogram!("http_request_duration_seconds").record(duration.as_secs_f64());
+    metrics::counter!(
+        "http_requests_total",
+        "method" => method,
+        "route" => route.clone(),
+        "status" => status
+    )
+    .increment(1);
+    metrics::histogram!(
+        "http_request_duration_seconds",
+        "method" => method,
+        "route" => route
+    )
+    .record(duration.as_secs_f64());
 
     response
+}
+
+/// Record SQLx PostgreSQL connection pool occupancy gauges.
+pub fn record_db_pool_stats(pool: &sqlx::PgPool) {
+    record_db_pool_counts(
+        pool.size(),
+        pool.num_idle(),
+        pool.options().get_max_connections(),
+    );
+}
+
+/// Record connection pool occupancy gauges from raw pool counts.
+pub fn record_db_pool_counts(total: u32, idle: usize, max: u32) {
+    let idle_u32 = u32::try_from(idle).unwrap_or(u32::MAX);
+    let active = total.saturating_sub(idle_u32);
+    metrics::gauge!("database_connections_active").set(f64::from(active));
+    metrics::gauge!("database_connections_idle").set(f64::from(idle_u32));
+    metrics::gauge!("database_connections_total").set(f64::from(total));
+    metrics::gauge!("database_connections_max").set(f64::from(max));
+}
+
+/// Update the process-wide active `subscribeEvents` WebSocket connection gauge.
+pub fn record_active_ws_connections(active: usize) {
+    metrics::gauge!("chat_active_websocket_connections").set(active as f64);
+}
+
+/// Record a `subscribeEvents` WebSocket disconnection by closed reason label.
+pub fn record_ws_close(reason: &'static str) {
+    metrics::counter!("chat_websocket_closes_total", "reason" => reason).increment(1);
+}
+
+/// Record a `subscribeEvents` WebSocket slot exhaustion rejection by closed limit scope.
+pub fn record_ws_slot_rejection(scope: &'static str) {
+    metrics::counter!("chat_websocket_slot_rejections_total", "scope" => scope).increment(1);
 }
 
 /// Record database query metrics
@@ -390,7 +609,8 @@ pub fn record_cursor_operation(operation: &str, success: bool) {
 }
 
 pub fn record_rate_limit_drop(endpoint: &str) {
-    metrics::counter!("rate_limit_drops_total", "endpoint" => endpoint.to_string()).increment(1);
+    let surface = classify_rate_limit_surface(endpoint);
+    metrics::counter!("rate_limit_drops_total", "surface" => surface).increment(1);
 }
 
 pub fn record_federation_auto_quarantine(trigger: &str) {
@@ -720,6 +940,183 @@ mod tests {
             )
             .status(),
             StatusCode::OK
+        );
+    }
+
+    #[test]
+    fn route_and_rate_limit_classifiers_bound_cardinality_and_redact_dynamic_paths() {
+        assert_eq!(
+            super::classify_http_route(
+                Some("/xrpc/blue.catbird.chat.sendMessage"),
+                "/xrpc/blue.catbird.chat.sendMessage"
+            ),
+            "/xrpc/blue.catbird.chat.sendMessage"
+        );
+        // Unmatched probe paths must collapse rather than echoing attacker input.
+        assert_eq!(
+            super::classify_http_route(None, "/xrpc/blue.catbird.chat.attacker_99999"),
+            "/xrpc/unmatched"
+        );
+        assert_eq!(
+            super::classify_http_route(None, "/random/did:plc:alice/convo-123"),
+            "unmatched"
+        );
+        // Rendezvous channel capabilities must never appear in metric labels.
+        assert_eq!(
+            super::classify_http_route(Some("/rendezvous/{channel_id}"), "/rendezvous/secret-chan"),
+            "/rendezvous"
+        );
+        assert_eq!(
+            super::classify_http_route(Some("/xrpc/*rest"), "/xrpc/com.atproto.repo.getRecord"),
+            "/xrpc/debug_proxy"
+        );
+        assert_eq!(
+            super::classify_rate_limit_surface("/xrpc/blue.catbird.chat.getEntries"),
+            "clean_chat"
+        );
+        assert_eq!(
+            super::classify_rate_limit_surface("/rendezvous/secret-chan"),
+            "rendezvous"
+        );
+        assert_eq!(
+            super::classify_rate_limit_surface("/arbitrary/probe-12345"),
+            "other"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_middleware_db_pool_and_ws_metrics_reach_prometheus_without_high_cardinality() {
+        use axum::{body::Body, http::Request, middleware, routing::get, Router};
+        use tower::ServiceExt as _;
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+
+        let app = Router::new()
+            .route(
+                "/xrpc/blue.catbird.chat.getConversations",
+                get(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/rendezvous/{channel_id}",
+                get(|| async { StatusCode::NO_CONTENT }),
+            )
+            .layer(middleware::from_fn(super::track_request_metrics));
+
+        let ok_req = Request::builder()
+            .method("GET")
+            .uri("/xrpc/blue.catbird.chat.getConversations?actorDeviceId=11111111-1111-4111-8111-111111111111")
+            .body(Body::empty())
+            .unwrap();
+        let rdv_req = Request::builder()
+            .method("GET")
+            .uri("/rendezvous/secret-capability-token")
+            .body(Body::empty())
+            .unwrap();
+        let miss_req = Request::builder()
+            .method("POST")
+            .uri("/xrpc/blue.catbird.chat.unknownMethod_did:plc:secret")
+            .body(Body::empty())
+            .unwrap();
+
+        LazyLock::force(&TEST_RECORDER);
+        let ok_resp = app.clone().oneshot(ok_req).await.unwrap();
+        let rdv_resp = app.clone().oneshot(rdv_req).await.unwrap();
+        let miss_resp = app.oneshot(miss_req).await.unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(rdv_resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(miss_resp.status(), StatusCode::NOT_FOUND);
+
+        metrics::with_local_recorder(&recorder, || {
+            super::record_db_pool_counts(12, 7, 90);
+            super::record_active_ws_connections(3);
+            super::record_ws_close("cursor_expired");
+            super::record_ws_slot_rejection("device");
+            super::record_rate_limit_drop("/xrpc/blue.catbird.chat.getConversations");
+        });
+
+        let rendered = super::render_prometheus_metrics(&handle);
+        assert!(
+            rendered.contains("database_connections_active 5"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("database_connections_idle 7"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("database_connections_total 12"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("database_connections_max 90"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("chat_active_websocket_connections 3"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("chat_websocket_closes_total{reason=\"cursor_expired\"} 1"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("chat_websocket_slot_rejections_total{scope=\"device\"} 1"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("rate_limit_drops_total{surface=\"clean_chat\"} 1"),
+            "{rendered}"
+        );
+
+        let global_app = Router::new()
+            .route("/health/live", get(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn(super::track_request_metrics));
+        let resp = global_app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/health/live")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let global_rendered = super::render_prometheus_metrics(TEST_RECORDER.handle());
+        assert!(
+            global_rendered.contains(
+                "http_requests_total{method=\"GET\",route=\"/health/live\",status=\"200\"}"
+            ),
+            "HTTP middleware counter should reach global Prometheus recorder:\n{global_rendered}"
+        );
+        assert!(
+            global_rendered.contains(
+                "http_requests_total{method=\"GET\",route=\"/rendezvous\",status=\"204\"}"
+            ),
+            "rendezvous path must collapse to low-cardinality /rendezvous:\n{global_rendered}"
+        );
+        assert!(
+            global_rendered.contains(
+                "http_requests_total{method=\"POST\",route=\"/xrpc/unmatched\",status=\"404\"}"
+            ),
+            "unmatched XRPC path must collapse to /xrpc/unmatched:\n{global_rendered}"
+        );
+        assert!(
+            global_rendered.contains("http_request_duration_seconds"),
+            "HTTP middleware histogram should reach global Prometheus recorder:\n{global_rendered}"
+        );
+        assert!(
+            !global_rendered.contains("secret-capability-token"),
+            "{global_rendered}"
+        );
+        assert!(
+            !global_rendered.contains("did:plc:secret"),
+            "{global_rendered}"
+        );
+        assert!(
+            !global_rendered.contains("11111111-1111-4111-8111-111111111111"),
+            "{global_rendered}"
         );
     }
 }

@@ -682,6 +682,7 @@ fn merge_application_routers_with_cors(
         .layer(axum::middleware::from_fn(
             middleware::logging::log_headers_middleware,
         ))
+        .layer(axum::middleware::from_fn(metrics::track_request_metrics))
         .layer(axum::middleware::from_fn_with_state(
             cors_config.layer(),
             cors_middleware,
@@ -858,6 +859,17 @@ async fn main() -> anyhow::Result<()> {
 
     // Initialize database
     let db_pool = db::init_db_default().await?;
+    metrics::record_db_pool_stats(&db_pool);
+    {
+        let pool_for_metrics = db_pool.clone();
+        tokio::spawn(async move {
+            let mut ticker = interval(Duration::from_secs(10));
+            loop {
+                ticker.tick().await;
+                metrics::record_db_pool_stats(&pool_for_metrics);
+            }
+        });
+    }
     tracing::info!("Database initialized");
 
     #[cfg(feature = "compat-servers")]
