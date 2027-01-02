@@ -211,6 +211,20 @@ impl HydrationAuthority {
         self.require_same_locked_conversation(locked)?;
         let prior = locked.state();
         let head = locked.head();
+        // Invitees accept from their own reads, so another invitee's acceptance
+        // can move the conversation first. Tell that invitee to read again;
+        // `transition_from_control` refuses a stale prior as a broken authority.
+        if let VerifiedMutationProjection::ParticipantAcceptance(value) =
+            entry.mutation().projection()
+        {
+            if closed_coordinate(&value.prior())? != prior.coordinate
+                && prior
+                    .participant(registration.actor().principal())
+                    .is_some_and(|participant| participant.status == ParticipantStatus::Pending)
+            {
+                return Err(StateMachineError::StaleCoordinates);
+            }
+        }
         let transition = self.transition_from_control(&entry)?;
         if !registration.authorizes_transition(&transition)
             || !reservation.authorizes_acceptance(&transition)

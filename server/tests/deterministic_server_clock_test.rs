@@ -520,6 +520,20 @@ struct PreparedScenario {
 }
 
 fn build_deterministic_scenario(t0: DateTime<Utc>) -> PreparedScenario {
+    build_scenario(t0, None)
+}
+
+fn carol_device() -> SimActorDevice {
+    SimActorDevice::new(
+        "did:plc:hhhhhhhhiiiiiiiijjjjjjjj",
+        deterministic_p256(b"carol-atproto"),
+        b"carol-dev-1",
+    )
+}
+
+/// `second_invitee` is enrolled before the group is created and listed in its
+/// creation manifest as a second pending member.
+fn build_scenario(t0: DateTime<Utc>, second_invitee: Option<&SimActorDevice>) -> PreparedScenario {
     let alice_service_key = deterministic_p256(b"alice-atproto");
     let bob_service_key = deterministic_p256(b"bob-atproto");
     let alice = SimActorDevice::new(
@@ -674,6 +688,29 @@ fn build_deterministic_scenario(t0: DateTime<Utc>) -> PreparedScenario {
         b"enroll-bob2-jti",
     );
 
+    let enroll_second = second_invitee.map(|actor| {
+        let provider = openmls_libcrux_crypto::Provider::new().expect("carol OpenMLS provider");
+        let signer = SignatureKeyPair::from_raw(
+            XWING_CIPHERSUITE.signature_algorithm(),
+            actor.device_signing.to_bytes().to_vec(),
+            actor.device_signing.verifying_key().to_bytes().to_vec(),
+        );
+        signer
+            .store(provider.storage())
+            .expect("store carol signer");
+        build_enroll_step(
+            "enroll_carol",
+            actor,
+            &provider,
+            &signer,
+            2,
+            15,
+            b"enroll-carol-idem",
+            b"enroll-carol-jti",
+        )
+        .0
+    });
+
     // Step 4: Alice creates a group conversation inviting Bob (`status = "pending", role = "member"`).
     let conversation_id = deterministic_uuid_v4(b"sim-conversation-1");
     let create_transition_id = deterministic_uuid_v4(b"sim-create-transition-1");
@@ -736,7 +773,7 @@ fn build_deterministic_scenario(t0: DateTime<Utc>) -> PreparedScenario {
     );
     let metadata_nonce = [0x51_u8; 12];
     let metadata_ciphertext = [0x52_u8; 16];
-    let create_body = json!({
+    let mut create_body = json!({
         "$type": "blue.catbird.chat.defs#creationBody",
         "signatureDomain": "CATBIRD-CHAT-CREATE\u{0}",
         "conversationId": conversation_id.hyphenated().to_string(),
@@ -808,6 +845,14 @@ fn build_deterministic_scenario(t0: DateTime<Utc>) -> PreparedScenario {
         "idempotencyKey": create_transition_id.hyphenated().to_string(),
         "signedAt": create_time.to_rfc3339_opts(SecondsFormat::Millis, true),
     });
+    if let Some(actor) = second_invitee {
+        let participants = create_body["manifest"]["participants"]
+            .as_array_mut()
+            .expect("creation participants");
+        let mut invited = participants[1].clone();
+        invited["userDid"] = json!(actor.did);
+        participants.push(invited);
+    }
     let signed_create =
         sign_sim_chat_body(create_body, &alice.device_signing).expect("sign createConversation");
     let create_wrapper: Value = serde_json::from_slice(&signed_create).expect("create wrapper");
@@ -1155,7 +1200,7 @@ fn build_deterministic_scenario(t0: DateTime<Utc>) -> PreparedScenario {
             .expect("encode revokeDevice envelope"),
     };
 
-    PreparedScenario {
+    let mut scenario = PreparedScenario {
         alice,
         bob_primary,
         bob_secondary,
@@ -1171,7 +1216,9 @@ fn build_deterministic_scenario(t0: DateTime<Utc>) -> PreparedScenario {
             send_step,
             revoke_step,
         ],
-    }
+    };
+    scenario.steps.extend(enroll_second);
+    scenario
 }
 
 async fn execute_request(router: &Router, label: &str, request: Request<Body>) -> Vec<u8> {
@@ -2585,4 +2632,255 @@ async fn inventory_repeatable_read_subsecond_batched_and_serialization_retry() {
 
     pool.close().await;
     sim_db.cleanup().await.expect("cleanup disposable sim pool");
+}
+
+/// A group with two pending invitees, Bob and Carol, on an in-process router.
+struct TwoInvitees {
+    _database: catbird_server::sim_hooks::DisposableSimPool,
+    pool: DbPool,
+    router: Router,
+    clock: Arc<ManualDsClock>,
+    t0: DateTime<Utc>,
+    scenario: PreparedScenario,
+    carol: SimActorDevice,
+}
+
+impl TwoInvitees {
+    async fn new() -> Self {
+        ensure_chat_runtime_env();
+        let database = open_disposable_sim_pool(None)
+            .await
+            .expect("open disposable two-invitee database");
+        let pool = database.pool().clone();
+        let t0 = DateTime::from_timestamp_millis(Utc::now().timestamp_millis())
+            .expect("construct two-invitee clock");
+        let clock = Arc::new(ManualDsClock::new(t0));
+        let runtime = Arc::new(
+            ChatRuntime::from_env(Arc::new(SseState::new(8)))
+                .expect("build two-invitee runtime")
+                .with_clock(Arc::clone(&clock) as Arc<dyn DsClock>)
+                .with_spawner(Arc::new(QueuedTaskSpawner::new()) as _)
+                .with_i13_receipt_signer(I13ReceiptSigner::new(
+                    deterministic_p256(b"two-invitee-receipt"),
+                    SERVICE_DID.to_owned(),
+                ))
+                .with_space_host_config(SpaceHostConfig::new(
+                    SERVICE_DID.to_owned(),
+                    deterministic_p256(b"two-invitee-space"),
+                ))
+                .with_sim_allow_all_relationships()
+                .expect("configure two-invitee relationships"),
+        );
+        let router = chat_router::<SimAppState>().with_state(SimAppState {
+            pool: pool.clone(),
+            runtime,
+        });
+        let carol = carol_device();
+        let scenario = build_scenario(t0, Some(&carol));
+        scope_ds_clock(clock.clone(), async {
+            seed_sim_did_document(scenario.alice.did_document()).await;
+            seed_sim_did_document(scenario.bob_primary.did_document()).await;
+            seed_sim_did_document(carol.did_document()).await;
+        })
+        .await;
+        let fixture = Self {
+            _database: database,
+            pool,
+            router,
+            clock,
+            t0,
+            scenario,
+            carol,
+        };
+        for label in [
+            "enroll_alice",
+            "enroll_bob_primary",
+            "enroll_carol",
+            "create_conversation",
+        ] {
+            fixture.run(label).await;
+        }
+        fixture
+    }
+
+    fn step(&self, label: &str) -> &PreparedStep {
+        self.scenario
+            .steps
+            .iter()
+            .find(|step| step.label == label)
+            .expect("scenario step")
+    }
+
+    async fn run(&self, label: &'static str) -> Value {
+        let step = self.step(label);
+        self.clock
+            .set_utc(self.t0 + TimeDelta::milliseconds(step.clock_offset_ms));
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/xrpc/{}", step.nsid))
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", step.bearer_jwt))
+            .body(Body::from(step.body_bytes.clone()))
+            .expect("build XRPC request");
+        serde_json::from_slice(&execute_request(&self.router, step.label, request).await)
+            .expect("parse XRPC response")
+    }
+
+    /// Carol's acceptance signed over the `prior` coordinate she last read.
+    async fn accept_as_carol(
+        &self,
+        prior: &Value,
+        label: &[u8],
+        offset_ms: i64,
+    ) -> (StatusCode, Value) {
+        let now = self.t0 + TimeDelta::milliseconds(offset_ms);
+        let transition_id = deterministic_uuid_v4(&[label, b"-transition"].concat());
+        let created: Value = serde_json::from_slice(&self.step("create_conversation").body_bytes)
+            .expect("parse creation request");
+        let create_transition_id = created["signedRequest"]["body"]["transitionId"].clone();
+        let mut next = prior.clone();
+        next["stateVersion"] = json!(prior["stateVersion"].as_u64().expect("stateVersion") + 1);
+        let body = json!({
+            "$type": "blue.catbird.chat.defs#participantAcceptanceBody",
+            "signatureDomain": "CATBIRD-CHAT-ACCEPT\u{0}",
+            "transitionId": transition_id.hyphenated().to_string(),
+            "recoveryRequestId": deterministic_uuid_v4(&[label, b"-recovery"].concat())
+                .hyphenated()
+                .to_string(),
+            "actorDid": self.carol.did,
+            "actorDeviceId": self.carol.device_id.hyphenated().to_string(),
+            "keyId": self.carol.key_id,
+            "authGeneration": 1,
+            "prior": prior,
+            "next": next,
+            "invitationProvenance": {
+                "invitationTransitionId": create_transition_id,
+                "invitedByDid": self.scenario.alice.did,
+                "invitedByDeviceId": self.scenario.alice.device_id.hyphenated().to_string(),
+            },
+            "idempotencyKey": transition_id.hyphenated().to_string(),
+            "signedAt": now.to_rfc3339_opts(SecondsFormat::Millis, true),
+        });
+        let signed =
+            sign_sim_chat_body(body, &self.carol.device_signing).expect("sign Carol's acceptance");
+        let wrapper: Value = serde_json::from_slice(&signed).expect("acceptance wrapper");
+        let nsid = "blue.catbird.chat.acceptConversation";
+        self.clock.set_utc(now);
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/xrpc/{nsid}"))
+            .header("content-type", "application/json")
+            .header(
+                "authorization",
+                format!(
+                    "Bearer {}",
+                    self.carol.service_jwt(
+                        nsid,
+                        now.timestamp(),
+                        deterministic_uuid_v4(&[label, b"-jti"].concat()),
+                    )
+                ),
+            )
+            .body(Body::from(
+                serde_json::to_vec(&json!({ "signedRequest": wrapper }))
+                    .expect("encode Carol's acceptance"),
+            ))
+            .expect("build Carol's acceptance");
+        let response = self
+            .router
+            .clone()
+            .oneshot(request)
+            .await
+            .expect("dispatch Carol's acceptance");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read Carol's acceptance response");
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// The `next` coordinate of the request body sent by step `label`.
+    fn signed_next(&self, label: &str) -> Value {
+        let request: Value =
+            serde_json::from_slice(&self.step(label).body_bytes).expect("parse signed request");
+        request["signedRequest"]["body"]["next"].clone()
+    }
+
+    async fn entry_count(&self) -> i64 {
+        drive_sim_io(
+            sqlx::query_scalar("SELECT count(*) FROM chat.entries WHERE conversation_id=$1")
+                .bind(self.scenario.conversation_id)
+                .fetch_one(&self.pool),
+        )
+        .await
+        .expect("count entries")
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn second_invitee_accepting_from_a_stale_read_gets_stale_coordinates() {
+    let fixture = TwoInvitees::new().await;
+    // Carol reads the group before Bob's acceptance moves it.
+    let read_by_carol = fixture.signed_next("create_conversation");
+    fixture.run("accept_conversation").await;
+    let before = fixture.entry_count().await;
+
+    let (status, body) = fixture
+        .accept_as_carol(&read_by_carol, b"carol-stale", 40)
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("StaleCoordinates")),
+        "{body}"
+    );
+    assert_eq!(fixture.entry_count().await, before);
+
+    let current = fixture.signed_next("accept_conversation");
+    let (status, body) = fixture.accept_as_carol(&current, b"carol-fresh", 50).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fixture.entry_count().await, before + 1);
+}
+
+/// CHAT_PROTOCOL: every coordinate change supersedes open `add` requests, so
+/// Carol's acceptance ends Bob's. Bob holds no leaf, and control events go to
+/// leaves only, so nothing tells his device to sign a new request.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[ignore = "open protocol question: should a superseded requester's device receive an event?"]
+async fn invitee_whose_add_request_is_superseded_is_sent_an_event() {
+    let fixture = TwoInvitees::new().await;
+    fixture.run("accept_conversation").await;
+    let current = fixture.signed_next("accept_conversation");
+    let (status, body) = fixture.accept_as_carol(&current, b"carol-second", 40).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let bob = &fixture.scenario.bob_primary;
+    let bob_request: String = drive_sim_io(
+        sqlx::query_scalar(
+            "SELECT status FROM chat.leaf_recovery_requests \
+             WHERE conversation_id=$1 AND requester_did=$2",
+        )
+        .bind(fixture.scenario.conversation_id)
+        .bind(&bob.did)
+        .fetch_one(&fixture.pool),
+    )
+    .await
+    .expect("Bob's recovery request");
+    assert_eq!(bob_request, "superseded");
+
+    let told: i64 = drive_sim_io(
+        sqlx::query_scalar(
+            "SELECT count(*) FROM chat.event_recipients \
+             WHERE user_did=$1 AND device_id=$2 \
+               AND event_position=(SELECT max(event_position) FROM chat.events)",
+        )
+        .bind(&bob.did)
+        .bind(bob.device_id)
+        .fetch_one(&fixture.pool),
+    )
+    .await
+    .expect("events addressed to Bob");
+    assert_eq!(told, 1, "Carol's acceptance sent Bob's device nothing");
 }
