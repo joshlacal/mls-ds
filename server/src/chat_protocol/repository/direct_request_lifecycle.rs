@@ -132,8 +132,8 @@ pub(crate) async fn load_request_projection(
 > {
     use super::inventory::InventoryRepositoryError as E;
     use crate::chat_protocol::direct_request_transcript::{
-        verify_received_direct_request_acceptance_proof_with_i13, verify_signed_request,
-        DirectRequestKind,
+        verify_received_direct_request_acceptance_proof_with_i13_for_authority,
+        verify_signed_request, DirectRequestKind,
     };
     use serde_json::{json, Value};
     use sqlx::Row;
@@ -190,8 +190,8 @@ pub(crate) async fn load_request_projection(
                 .ok_or(E::InvalidMaterialization)?;
             let recipient_key: Vec<u8> = sqlx::query_scalar("SELECT signing_public_key FROM chat.device_keys WHERE user_did=$1 AND device_id=$2 AND key_id=$3")
                 .bind(&recipient).bind(device).bind(key_id).fetch_one(&mut **tx).await?;
-            let authority_key: Vec<u8> = sqlx::query_scalar(
-                "SELECT public_key FROM chat.direct_request_receipt_keys WHERE key_id=$1",
+            let (authority_did, authority_key): (String, Vec<u8>) = sqlx::query_as(
+                "SELECT authority_did, public_key FROM chat.direct_request_receipt_keys WHERE key_id=$1",
             )
             .bind(
                 proof["receipt"]["body"]["keyId"]
@@ -200,7 +200,8 @@ pub(crate) async fn load_request_projection(
             )
             .fetch_one(&mut **tx)
             .await?;
-            let verified = verify_received_direct_request_acceptance_proof_with_i13(
+            let verified = verify_received_direct_request_acceptance_proof_with_i13_for_authority(
+                &authority_did,
                 &bytes,
                 &authority_key,
                 &recipient_key,
@@ -259,8 +260,8 @@ pub(crate) async fn load_request_projections_batch(
 > {
     use super::inventory::InventoryRepositoryError as E;
     use crate::chat_protocol::direct_request_transcript::{
-        verify_received_direct_request_acceptance_proof_with_i13, verify_signed_request,
-        DirectRequestKind,
+        verify_received_direct_request_acceptance_proof_with_i13_for_authority,
+        verify_signed_request, DirectRequestKind,
     };
     use serde_json::{json, Value};
     use sqlx::Row;
@@ -393,18 +394,18 @@ pub(crate) async fn load_request_projections_batch(
         }
     }
 
-    let mut authority_keys: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut authority_keys: HashMap<String, (String, Vec<u8>)> = HashMap::new();
     if !authority_key_ids.is_empty() {
-        let auth_rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
-            "SELECT key_id, public_key \
+        let auth_rows: Vec<(String, String, Vec<u8>)> = sqlx::query_as(
+            "SELECT key_id, authority_did, public_key \
                FROM chat.direct_request_receipt_keys \
               WHERE key_id = ANY($1)",
         )
         .bind(&authority_key_ids)
         .fetch_all(&mut **tx)
         .await?;
-        for (key_id, public_key) in auth_rows {
-            authority_keys.insert(key_id, public_key);
+        for (key_id, authority_did, public_key) in auth_rows {
+            authority_keys.insert(key_id, (authority_did, public_key));
         }
     }
 
@@ -415,15 +416,17 @@ pub(crate) async fn load_request_projections_batch(
                 let recipient_key = recipient_keys
                     .get(&(item.recipient.clone(), device, key_id))
                     .ok_or(E::Database(sqlx::Error::RowNotFound))?;
-                let authority_key = authority_keys
+                let (authority_did, authority_key) = authority_keys
                     .get(&authority_key_id)
                     .ok_or(E::Database(sqlx::Error::RowNotFound))?;
-                let verified = verify_received_direct_request_acceptance_proof_with_i13(
-                    &bytes,
-                    authority_key,
-                    recipient_key,
-                )
-                .map_err(|_| E::InvalidMaterialization)?;
+                let verified =
+                    verify_received_direct_request_acceptance_proof_with_i13_for_authority(
+                        authority_did,
+                        &bytes,
+                        authority_key,
+                        recipient_key,
+                    )
+                    .map_err(|_| E::InvalidMaterialization)?;
                 if verified["entry"]["signedRequest"]["body"]["actorDid"] != item.recipient
                     || verified["receipt"]["body"]["requestId"] != item.body["requestId"]
                 {

@@ -317,7 +317,7 @@ jobs:
           target: federation-test
           build-contexts: |
             petrel=${{ steps.job_workspace.outputs.parent_rel }}/Petrel/rust
-            petrel-catbird=${{ steps.job_workspace.outputs.parent_rel }}/PetrelCatbird/rust/petrel-catbird
+            petrel-catbird=${{ steps.job_workspace.outputs.parent_rel }}/PetrelCatbird
           tags: mls-ds-federation-test:ci
           push: false
           load: true
@@ -884,7 +884,7 @@ jobs:
           file: ./server/Dockerfile
           build-contexts: |
             petrel=../Petrel/rust
-            petrel-catbird=../PetrelCatbird/rust/petrel-catbird
+            petrel-catbird=../PetrelCatbird
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

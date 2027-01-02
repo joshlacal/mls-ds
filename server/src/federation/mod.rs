@@ -9,6 +9,7 @@ pub mod canonical_relay;
 pub mod commit_submitter;
 pub mod declaration_client;
 pub mod device_repo_proof;
+pub mod did_multikey;
 pub mod envelope;
 pub mod errors;
 pub mod group_fanout;
