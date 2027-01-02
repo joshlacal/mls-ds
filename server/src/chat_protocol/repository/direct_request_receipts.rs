@@ -4,8 +4,7 @@
 use super::super::direct_request_transcript::direct_request_receipt_key_id;
 use super::super::direct_request_transcript::{
     direct_request_preparation_signing_bytes, direct_request_receipt_key_id_for_authority,
-    direct_request_signing_bytes, resolve_direct_request_receipt_key_for_authority,
-    DirectRequestKind,
+    direct_request_signing_bytes, DirectRequestKind,
 };
 use p256::{
     ecdsa::{signature::Signer, Signature, SigningKey, VerifyingKey},
