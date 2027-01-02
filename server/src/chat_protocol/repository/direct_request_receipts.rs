@@ -62,31 +62,16 @@ impl DirectRequestReceiptSigner {
         let key_id =
             direct_request_receipt_key_id_for_authority(&authority_did, public_key.as_bytes())
                 .map_err(|e| e.to_string())?;
-        let methods = document["verificationMethod"]
-            .as_array()
-            .ok_or("missing receipt verification methods")?;
         let expected_prefix = format!("{}#chat-request-receipt-", authority_did);
+        let extracted = labyrinth_protocol::did_multikey::extract_p256_multikeys_by_prefix(
+            &document,
+            &authority_did,
+            &expected_prefix,
+            true,
+        )
+        .map_err(|e| e.to_string())?;
         let mut published_keys = BTreeMap::new();
-        for method in methods {
-            let id = method["id"].as_str().ok_or("method missing ID")?;
-            if !id.starts_with(&expected_prefix) {
-                continue;
-            }
-            if method["controller"].as_str() != Some(&authority_did)
-                || method["type"].as_str() != Some("Multikey")
-            {
-                return Err("invalid request receipt method controller/type".into());
-            }
-            let (_, key) = multibase::decode(
-                method["publicKeyMultibase"]
-                    .as_str()
-                    .ok_or("missing method public key")?,
-            )
-            .map_err(|_| "invalid method multibase")?;
-            if key.len() != 35 || key[..2] != [0x80, 0x24] {
-                return Err("request receipt method must be compressed P256 Multikey".into());
-            }
-            let key = key[2..].to_vec();
+        for (id, key) in extracted {
             let verified = VerifyingKey::from_sec1_bytes(&key)
                 .map_err(|_| "invalid request receipt P256 public key")?;
             if &verified == service_key.verifying_key() {
@@ -98,7 +83,7 @@ impl DirectRequestReceiptSigner {
             {
                 return Err("request receipt method fingerprint mismatch".into());
             }
-            if published_keys.insert(id.to_owned(), key).is_some() {
+            if published_keys.insert(id, key.to_vec()).is_some() {
                 return Err("duplicate receipt method".into());
             }
         }

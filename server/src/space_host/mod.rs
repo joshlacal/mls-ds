@@ -1705,42 +1705,25 @@ fn extract_atproto_verifying_key(
     doc: &Value,
     bare_did: &str,
 ) -> Result<SpaceVerifyingKey, SpaceError> {
-    let methods = doc
-        .get("verificationMethod")
-        .and_then(Value::as_array)
-        .ok_or_else(|| SpaceError::DidResolutionFailed("missing verificationMethod".into()))?;
-    let full_id = format!("{bare_did}#atproto");
-    let method = methods
-        .iter()
-        .find(|m| {
-            matches!(
-                m.get("id").and_then(Value::as_str),
-                Some("#atproto") | Some(_) if m.get("id").and_then(Value::as_str) == Some("#atproto")
-                    || m.get("id").and_then(Value::as_str) == Some(full_id.as_str())
-            )
-        })
-        .ok_or_else(|| {
-            SpaceError::DidResolutionFailed("missing #atproto verificationMethod".into())
-        })?;
-    let multibase_str = method
-        .get("publicKeyMultibase")
-        .and_then(Value::as_str)
-        .ok_or_else(|| SpaceError::DidResolutionFailed("missing publicKeyMultibase".into()))?;
-    let (_, raw) = multibase::decode(multibase_str)
-        .map_err(|e| SpaceError::DidResolutionFailed(e.to_string()))?;
-    if raw.starts_with(&[0x80, 0x24]) && raw.len() == 35 {
-        let vk = P256VerifyingKey::from_sec1_bytes(&raw[2..])
-            .map_err(|e| SpaceError::DidResolutionFailed(e.to_string()))?;
-        Ok(p256_verification_key(&vk))
-    } else if raw.starts_with(&[0xe7, 0x01]) && raw.len() == 35 {
-        let vk = k256::ecdsa::VerifyingKey::from_sec1_bytes(&raw[2..])
-            .map_err(|e| SpaceError::DidResolutionFailed(e.to_string()))?;
-        SpaceVerifyingKey::from_secp256k1_public_key(vk.to_encoded_point(true).as_bytes())
-            .map_err(|e| SpaceError::DidResolutionFailed(e.to_string()))
-    } else {
-        Err(SpaceError::DidResolutionFailed(
-            "unsupported #atproto multicodec".into(),
-        ))
+    let decoded = labyrinth_protocol::did_multikey::extract_multikey(
+        doc,
+        bare_did,
+        labyrinth_protocol::did_multikey::MethodSelector::Fragment("#atproto"),
+    )
+    .map_err(|e| SpaceError::DidResolutionFailed(e.to_string()))?;
+    match decoded {
+        labyrinth_protocol::did_multikey::DecodedMultikey::P256(bytes) => {
+            let vk = P256VerifyingKey::from_sec1_bytes(&bytes)
+                .map_err(|e| SpaceError::DidResolutionFailed(e.to_string()))?;
+            Ok(p256_verification_key(&vk))
+        }
+        labyrinth_protocol::did_multikey::DecodedMultikey::Secp256k1(bytes) => {
+            SpaceVerifyingKey::from_secp256k1_public_key(&bytes)
+                .map_err(|e| SpaceError::DidResolutionFailed(e.to_string()))
+        }
+        labyrinth_protocol::did_multikey::DecodedMultikey::Ed25519(_) => Err(
+            SpaceError::DidResolutionFailed("unsupported #atproto multicodec".into()),
+        ),
     }
 }
 
@@ -2948,5 +2931,66 @@ mod tests {
             1,
             "DID, client metadata, and JWKS calls to the same canonical (host, addrs) must share one pooled client"
         );
+    }
+
+    #[test]
+    fn extract_atproto_verifying_key_enforces_strict_multikey_checks() {
+        let did = "did:web:user.example";
+        let p256_sk = P256SigningKey::from_slice(&[17; 32]).unwrap();
+        let p256_bytes = p256_sk.verifying_key().to_sec1_point(true);
+        let p256_mb = multibase::encode(
+            multibase::Base::Base58Btc,
+            [&[0x80u8, 0x24][..], p256_bytes.as_bytes()].concat(),
+        );
+        let p256_doc = serde_json::json!({
+            "id": did,
+            "verificationMethod": [{
+                "id": format!("{did}#atproto"),
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": p256_mb,
+            }],
+        });
+        assert!(extract_atproto_verifying_key(&p256_doc, did).is_ok());
+
+        let k256_sk = k256::ecdsa::SigningKey::from_slice(&[19; 32]).unwrap();
+        let k256_bytes = k256_sk.verifying_key().to_encoded_point(true);
+        let k256_mb = multibase::encode(
+            multibase::Base::Base58Btc,
+            [&[0xe7u8, 0x01][..], k256_bytes.as_bytes()].concat(),
+        );
+        let k256_doc = serde_json::json!({
+            "id": did,
+            "verificationMethod": [{
+                "id": "#atproto",
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": k256_mb,
+            }],
+        });
+        assert!(extract_atproto_verifying_key(&k256_doc, did).is_ok());
+
+        // Document ID mismatch rejected.
+        assert!(extract_atproto_verifying_key(&p256_doc, "did:web:other.example").is_err());
+
+        // Controller mismatch rejected.
+        let mut bad_ctrl = p256_doc.clone();
+        bad_ctrl["verificationMethod"][0]["controller"] =
+            serde_json::json!("did:web:attacker.example");
+        assert!(extract_atproto_verifying_key(&bad_ctrl, did).is_err());
+
+        // Wrong type rejected.
+        let mut bad_type = p256_doc.clone();
+        bad_type["verificationMethod"][0]["type"] = serde_json::json!("LegacyKey");
+        assert!(extract_atproto_verifying_key(&bad_type, did).is_err());
+
+        // Non-Base58Btc rejected.
+        let mut non_b58 = p256_doc;
+        non_b58["verificationMethod"][0]["publicKeyMultibase"] =
+            serde_json::json!(multibase::encode(
+                multibase::Base::Base64Url,
+                [&[0x80u8, 0x24][..], p256_bytes.as_bytes()].concat(),
+            ));
+        assert!(extract_atproto_verifying_key(&non_b58, did).is_err());
     }
 }
