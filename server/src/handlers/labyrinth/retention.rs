@@ -11,7 +11,7 @@ use super::respond;
 use crate::account_erasure::delete_account_data_as;
 use crate::federation::receipt::DELETE_ACCOUNT_DATA_NSID;
 use crate::handlers::chat::ChatRuntime;
-use crate::labyrinth::repo::retention as repo;
+use crate::labyrinth::repo::{directory, retention as repo};
 use crate::labyrinth::wire::io::{body, to_bytes};
 use crate::storage::DbPool;
 
@@ -37,6 +37,18 @@ pub async fn purge_mailbox(
             let EmptyIn {} = body(&bytes)?;
             let mut w = begin_write_allowing_pending!(&pool, adm);
             let caller = w.caller.clone();
+            // A pending device has proved no recovery secret, so "Start fresh" waits out the
+            // same hold as its genesis head. Clients delete the mailbox Space only after this
+            // call succeeds, so refusing here keeps the whole backup.
+            if caller.status == "pending_approval" {
+                directory::require_pending_start_fresh_hold(
+                    &mut w.tx,
+                    &caller.did,
+                    caller.device_id,
+                    w.instant,
+                )
+                .await?;
+            }
             let restart_epoch_number = repo::purge_mailbox(&mut w.tx, &caller.did).await?;
             w.finish_write(to_bytes(&json!({
                 "restartEpochNumber": restart_epoch_number,
