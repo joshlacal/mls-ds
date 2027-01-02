@@ -28,7 +28,7 @@ moka = { version = "0.12", features = ["future", "sync"] }
 multibase = "0.9"
 p256 = { version = "0.14", features = ["ecdsa", "pem"] }
 petrel-catbird = { path = "../../PetrelCatbird/rust/petrel-catbird" }
-petrel-core = { path = "../../Petrel/rust/petrel-core", features = ["chrono"] }
+petrel-core = { path = "../../Petrel/rust/petrel-core" }
 reqwest = { version = "0.13", features = ["json", "query"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
