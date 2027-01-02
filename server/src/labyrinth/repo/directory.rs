@@ -106,6 +106,23 @@ async fn require_pending_notice_hold(
     Ok(())
 }
 
+/// Gate a `pending_approval` caller's `purgeMailbox` ("Start fresh") on the same
+/// hold as the unproven genesis head that follows it, whether or not the account
+/// currently has a chain.
+///
+/// Takes the epoch-head advisory lock before the principal and sibling rows, the
+/// order `record_head` and [`promote_pending_device`] use.
+pub(crate) async fn require_pending_start_fresh_hold(
+    conn: &mut PgConnection,
+    did: &str,
+    device_id: Uuid,
+    at: DateTime<Utc>,
+) -> LabyrinthResult<()> {
+    super::advisory_lock(conn, &format!("partridge.epoch_heads:{did}")).await?;
+    let has_active_non_dormant_sibling = lock_principal_and_siblings(conn, did, device_id).await?;
+    require_pending_notice_hold(conn, did, device_id, at, has_active_non_dormant_sibling).await
+}
+
 /// Promote a pending device whose fresh `publishEpochHead` just succeeded.
 ///
 /// `chained_proof` is true when the head extends an existing chain with a

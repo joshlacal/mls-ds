@@ -3516,11 +3516,8 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
 
     // 5. Foreign-DID Labyrinth reads AND privileged writes (`deleteAccountData`,
     //    `getConversations`, `getDevices`) MUST all fail closed (`401 NotAuthorized`)!
-    //    `purgeMailbox` is deliberately absent: Start fresh from a pending device
-    //    wipes at once (anyone who can write the account's PDS can already delete
-    //    the backup Space), and only the new genesis head waits out the deny
-    //    window. `labyrinth_retention` covers that path; calling it here would
-    //    reset the chain the steps below build on.
+    //    `purgeMailbox` ("Start fresh") is refused too while the pending device's
+    //    hold runs; `labyrinth_retention` covers the hold itself.
     for (label, req) in [
         (
             "foreign getEpochHead",
@@ -3540,6 +3537,10 @@ async fn r2_pending_approval_get_own_devices_labyrinth_self_reads_and_epoch_self
         (
             "deleteAccountData",
             alice_d2.labyrinth_post_request("deleteAccountData", &json!({})),
+        ),
+        (
+            "purgeMailbox",
+            alice_d2.labyrinth_post_request("purgeMailbox", &json!({})),
         ),
         (
             "chat getConversations",

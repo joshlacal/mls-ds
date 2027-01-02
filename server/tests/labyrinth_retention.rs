@@ -4,8 +4,9 @@
 //! - `partridge.operations` idempotency records survive `deleteAccountData` so replays answer
 //!   from cached response bytes without recreating purged rows, then expire after 7 days via `run_gc`;
 //! - `partridge.open_retention_scope()` guards all rows against ordinary SQL `DELETE`/`UPDATE`;
-//! - unproven genesis ("Start fresh") enforces the 24-hour active-sibling deny window vs
-//!   1-hour dormant-sibling deny window and promotes to `verification_tier = 'unattested'`;
+//! - "Start fresh" from a pending device enforces the 24-hour active-sibling deny window vs
+//!   1-hour dormant-sibling deny window on `purgeMailbox` itself, deleting nothing on refusal,
+//!   and on the unproven genesis head, which promotes to `verification_tier = 'unattested'`;
 //! - all retired server-batch, MEK, redaction, attachment-ref, ORF, and virtual-device endpoints
 //!   return `404 Not Found`.
 
@@ -175,6 +176,57 @@ async fn device_status_and_tier(env: &Env, device: &Device) -> (String, String) 
     .unwrap()
 }
 
+/// Everything `purgeMailbox` can change for one account.
+#[derive(Debug, PartialEq, Eq)]
+struct BackupState {
+    heads: Vec<(i64, String)>,
+    floor: Option<i64>,
+    purges: i64,
+}
+
+async fn backup_state(env: &Env, did: &str) -> BackupState {
+    let heads = sqlx::query_as(
+        "SELECT epoch_number, md5(h::text) FROM partridge.epoch_heads h \
+          WHERE did = $1 ORDER BY epoch_number",
+    )
+    .bind(did)
+    .fetch_all(&env.pool)
+    .await
+    .unwrap();
+    let floor = sqlx::query_scalar(
+        "SELECT max_epoch_number FROM partridge.epoch_head_floors WHERE did = $1",
+    )
+    .bind(did)
+    .fetch_optional(&env.pool)
+    .await
+    .unwrap();
+    let purges = sqlx::query_scalar(
+        "SELECT count(*) FROM partridge.operations \
+          WHERE owner_did = $1 AND endpoint_nsid = 'blue.catbird.partridge.purgeMailbox'",
+    )
+    .bind(did)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    BackupState {
+        heads,
+        floor,
+        purges,
+    }
+}
+
+async fn assert_start_fresh_refused_intact(env: &Env, device: &Device, before: &BackupState) {
+    device
+        .call("purgeMailbox", &json!({}))
+        .await
+        .fails(401, "NotAuthorized");
+    assert_eq!(&backup_state(env, &device.did).await, before);
+    assert_eq!(
+        device_status_and_tier(env, device).await,
+        ("pending_approval".into(), "unattested".into())
+    );
+}
+
 #[tokio::test]
 async fn pending_device_start_fresh_enforces_24h_active_sibling_hold_and_unattested_tier() {
     let env = Env::new().await;
@@ -197,8 +249,23 @@ async fn pending_device_start_fresh_enforces_24h_active_sibling_hold_and_unattes
     // The replacement phone holds no recovery secret, so it enrolls pending.
     let fresh = env.pending_device_for(&lost.did, random_seed()).await;
 
-    // Start fresh discards the chain at once, while the other device is still awake:
-    // anyone who can sign in to the PDS could delete the mailbox anyway.
+    // Start fresh waits out the same deny window as the head it makes room for: while the
+    // other device is active and awake, nothing is deleted at 0m, 61m, or 23h59m.
+    let before = backup_state(&env, &lost.did).await;
+    assert_eq!(before.heads.len(), 2);
+    assert_start_fresh_refused_intact(&env, &fresh, &before).await;
+    age_pending_notice(&env, &fresh, 61).await;
+    assert_start_fresh_refused_intact(&env, &fresh, &before).await;
+    age_pending_notice(&env, &fresh, 24 * 60 - 1).await;
+    assert_start_fresh_refused_intact(&env, &fresh, &before).await;
+
+    // The account's own devices still use the untouched chain.
+    lost.query("getEpochHead", &[("did", lost.did.clone())])
+        .await
+        .ok();
+
+    // After the 24-hour window the same request is allowed.
+    age_pending_notice(&env, &fresh, 24 * 60 + 1).await;
     let purged = fresh.call("purgeMailbox", &json!({})).await;
     assert_eq!(purged.ok()["restartEpochNumber"], json!(2));
     assert_eq!(count(&env, "epoch_heads", "did", &lost.did).await, 0);
@@ -207,22 +274,13 @@ async fn pending_device_start_fresh_enforces_24h_active_sibling_hold_and_unattes
         ("pending_approval".into(), "unattested".into())
     );
 
-    // Its new unchained head cannot promote at 0m, 61m, or 23h59m while an active
-    // non-dormant local sibling exists (S2a 24-hour deny window).
+    // On an emptied chain the new unchained head keeps its own hold, and a repeated
+    // purge inside it is refused too.
     let (restart, restart_link) = chain::epoch_public(&fresh, 2, [0x51; 32], None, None);
     let restart_req = chain::publish_input(&fresh, &restart, &restart_link, None);
-    fresh
-        .call("publishEpochHead", &restart_req)
-        .await
-        .fails(401, "NotAuthorized");
-
-    age_pending_notice(&env, &fresh, 61).await;
-    fresh
-        .call("publishEpochHead", &restart_req)
-        .await
-        .fails(401, "NotAuthorized");
-
     age_pending_notice(&env, &fresh, 24 * 60 - 1).await;
+    let emptied = backup_state(&env, &lost.did).await;
+    assert_start_fresh_refused_intact(&env, &fresh, &emptied).await;
     fresh
         .call("publishEpochHead", &restart_req)
         .await
@@ -233,7 +291,7 @@ async fn pending_device_start_fresh_enforces_24h_active_sibling_hold_and_unattes
         ("pending_approval".into(), "unattested".into())
     );
 
-    // After the 24-hour window, unproven genesis promotes to `active` + `unattested`.
+    // After the 24-hour window, the same head promotes to `active` + `unattested`.
     age_pending_notice(&env, &fresh, 24 * 60 + 1).await;
     fresh.call("publishEpochHead", &restart_req).await.ok();
     assert_eq!(
@@ -267,18 +325,19 @@ async fn pending_device_start_fresh_with_all_siblings_dormant_joins_after_one_ho
     .await
     .unwrap();
 
-    fresh.call("purgeMailbox", &json!({})).await.ok();
+    // Refused inside 1 hour with nothing deleted.
+    let before = backup_state(&env, &lost.did).await;
+    assert_eq!(before.heads.len(), 1);
+    assert_start_fresh_refused_intact(&env, &fresh, &before).await;
+    age_pending_notice(&env, &fresh, 59).await;
+    assert_start_fresh_refused_intact(&env, &fresh, &before).await;
+
+    // Allowed after 61 minutes, then promoted with `verification_tier = 'unattested'`.
+    age_pending_notice(&env, &fresh, 61).await;
+    let purged = fresh.call("purgeMailbox", &json!({})).await;
+    assert_eq!(purged.ok()["restartEpochNumber"], json!(1));
     let (restart, restart_link) = chain::epoch_public(&fresh, 1, [0x52; 32], None, None);
     let restart_req = chain::publish_input(&fresh, &restart, &restart_link, None);
-
-    // Still rejected inside 1 hour.
-    fresh
-        .call("publishEpochHead", &restart_req)
-        .await
-        .fails(401, "NotAuthorized");
-
-    // Promoted after 61 minutes with `verification_tier = 'unattested'`.
-    age_pending_notice(&env, &fresh, 61).await;
     fresh.call("publishEpochHead", &restart_req).await.ok();
     assert_eq!(
         device_status_and_tier(&env, &fresh).await,
@@ -287,10 +346,17 @@ async fn pending_device_start_fresh_with_all_siblings_dormant_joins_after_one_ho
 }
 
 #[tokio::test]
-async fn pending_device_start_fresh_on_an_account_without_a_chain_works_at_once() {
+async fn pending_device_start_fresh_on_an_account_without_a_chain_waits_too() {
     let env = Env::new().await;
     let old = env.account().await;
     let fresh = env.pending_device_for(&old.did, random_seed()).await;
+
+    // The mailbox Space can hold a backup this server has no head for, and clients delete
+    // that Space once this call succeeds.
+    let before = backup_state(&env, &old.did).await;
+    assert_start_fresh_refused_intact(&env, &fresh, &before).await;
+
+    age_pending_notice(&env, &fresh, 24 * 60 + 1).await;
     let reply = fresh.call("purgeMailbox", &json!({})).await;
     assert_eq!(reply.ok()["restartEpochNumber"], json!(0));
     assert_eq!(
