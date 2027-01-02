@@ -209,6 +209,7 @@ impl Drop for WsSlotGuard {
     fn drop(&mut self) {
         let mut guard = self.hub.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.total = guard.total.saturating_sub(1);
+        let remaining_total = guard.total;
         if let Some(count) = guard.per_did.get_mut(&self.did) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -222,6 +223,8 @@ impl Drop for WsSlotGuard {
                 guard.per_device.remove(&key);
             }
         }
+        drop(guard);
+        crate::metrics::record_active_ws_connections(remaining_total);
     }
 }
 
@@ -254,13 +257,23 @@ impl DeviceDispatchHub {
         let did_count = guard.per_did.get(did).copied().unwrap_or(0);
         let key = (did.to_owned(), device_id);
         let dev_count = guard.per_device.get(&key).map(Vec::len).unwrap_or(0);
-        if guard.total >= MAX_WS_GLOBAL
-            || did_count >= MAX_WS_PER_DID
-            || dev_count >= MAX_WS_PER_DEVICE
-        {
+        if guard.total >= MAX_WS_GLOBAL {
+            drop(guard);
+            crate::metrics::record_ws_slot_rejection("global");
+            return Err(());
+        }
+        if did_count >= MAX_WS_PER_DID {
+            drop(guard);
+            crate::metrics::record_ws_slot_rejection("did");
+            return Err(());
+        }
+        if dev_count >= MAX_WS_PER_DEVICE {
+            drop(guard);
+            crate::metrics::record_ws_slot_rejection("device");
             return Err(());
         }
         guard.total += 1;
+        let active_total = guard.total;
         *guard.per_did.entry(did.to_owned()).or_insert(0) += 1;
         guard.next_conn_id += 1;
         let conn_id = guard.next_conn_id;
@@ -284,6 +297,8 @@ impl DeviceDispatchHub {
                 stream_bound: Arc::clone(&stream_bound),
                 fence_binding: Arc::clone(&fence_binding),
             });
+        drop(guard);
+        crate::metrics::record_active_ws_connections(active_total);
         Ok(WsSlotGuard {
             hub: Arc::clone(self),
             did: did.to_owned(),

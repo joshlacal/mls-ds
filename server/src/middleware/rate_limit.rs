@@ -551,6 +551,7 @@ fn is_clean_chat_route(path: &str) -> bool {
 }
 
 fn rate_limited_response(path: &str, retry_after: u64) -> Response {
+    crate::metrics::record_rate_limit_drop(path);
     let retry_after = retry_after.max(1);
     let error_code = if is_clean_chat_route(path) {
         "RateLimited"
