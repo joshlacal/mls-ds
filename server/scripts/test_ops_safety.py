@@ -579,7 +579,7 @@ class SiblingBuildInputTests(unittest.TestCase):
         def expected_layout(prefix: str) -> dict[str, str]:
             return {
                 "petrel": f"{prefix}/Petrel/rust",
-                "petrel-catbird": f"{prefix}/PetrelCatbird/rust/petrel-catbird",
+                "petrel-catbird": f"{prefix}/PetrelCatbird",
             }
 
         builds: list[tuple[str, dict[str, str]]] = []

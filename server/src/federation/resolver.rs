@@ -1768,42 +1768,23 @@ impl DsResolver {
         key_id: &str,
     ) -> Result<Vec<u8>, FederationError> {
         let doc = self.fetch_did_document(authority_did).await?;
-        let methods = doc["verificationMethod"]
-            .as_array()
-            .ok_or(FederationError::InvalidProof)?;
-
-        for method in methods {
-            if method["id"].as_str().unwrap_or_default() != key_id {
-                continue;
-            }
-            if method["controller"].as_str() != Some(authority_did)
-                || method["type"].as_str() != Some("Multikey")
-            {
-                return Err(FederationError::InvalidProof);
-            }
-            let key_multibase = method["publicKeyMultibase"]
-                .as_str()
-                .ok_or(FederationError::InvalidProof)?;
-            let (_, key) =
-                multibase::decode(key_multibase).map_err(|_| FederationError::InvalidProof)?;
-            if key.len() != 35 || key[..2] != [0x80, 0x24] {
-                return Err(FederationError::InvalidProof);
-            }
-            let p256_key = key[2..].to_vec();
-            let calculated_id = crate::chat_protocol::direct_request_transcript::direct_request_receipt_key_id_for_authority(
-                authority_did,
-                &p256_key,
-            )
-            .map_err(|_| FederationError::InvalidProof)?;
-            if calculated_id != key_id {
-                return Err(FederationError::InvalidProof);
-            }
-            return Ok(p256_key);
+        let key = super::did_multikey::extract_p256_multikey(&doc, authority_did, key_id).map_err(
+            |err| match err {
+                super::did_multikey::DidMultikeyError::MethodNotFound => FederationError::NotFound(
+                    format!("receipt key {key_id} not found in DID doc for {authority_did}"),
+                ),
+                _ => FederationError::InvalidProof,
+            },
+        )?;
+        let calculated_id = crate::chat_protocol::direct_request_transcript::direct_request_receipt_key_id_for_authority(
+            authority_did,
+            &key,
+        )
+        .map_err(|_| FederationError::InvalidProof)?;
+        if calculated_id != key_id {
+            return Err(FederationError::InvalidProof);
         }
-
-        Err(FederationError::NotFound(format!(
-            "receipt key {key_id} not found in DID doc for {authority_did}"
-        )))
+        Ok(key.to_vec())
     }
 
     /// Resolve the sequencer's I13 receipt method that `key_id`, the `kid` of the

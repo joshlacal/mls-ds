@@ -13,7 +13,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 FROM chef AS planner
 
 COPY --from=petrel --exclude=target / /Petrel/rust
-COPY --from=petrel-catbird --exclude=target / /PetrelCatbird/rust/petrel-catbird
+COPY --from=petrel-catbird --exclude=target /rust/petrel-catbird /PetrelCatbird/rust/petrel-catbird
+COPY --from=petrel-catbird --exclude=target /rust/catbird-chat-protocol /PetrelCatbird/rust/catbird-chat-protocol
+COPY --from=petrel-catbird /lexicons/blue/catbird/chat/blue.catbird.chat.defs.json /PetrelCatbird/lexicons/blue/catbird/chat/blue.catbird.chat.defs.json
 
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo .cargo
@@ -25,7 +27,9 @@ RUN cargo chef prepare --recipe-path recipe.json
 FROM chef AS cacher
 
 COPY --from=petrel --exclude=target / /Petrel/rust
-COPY --from=petrel-catbird --exclude=target / /PetrelCatbird/rust/petrel-catbird
+COPY --from=petrel-catbird --exclude=target /rust/petrel-catbird /PetrelCatbird/rust/petrel-catbird
+COPY --from=petrel-catbird --exclude=target /rust/catbird-chat-protocol /PetrelCatbird/rust/catbird-chat-protocol
+COPY --from=petrel-catbird /lexicons/blue/catbird/chat/blue.catbird.chat.defs.json /PetrelCatbird/lexicons/blue/catbird/chat/blue.catbird.chat.defs.json
 
 COPY --from=planner /build/recipe.json recipe.json
 COPY .cargo .cargo

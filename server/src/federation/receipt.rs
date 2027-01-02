@@ -423,37 +423,28 @@ fn receipt_key_history(
     method_owner: &str,
     service_auth_key: Option<&VerifyingKey>,
 ) -> Result<std::collections::BTreeMap<u64, VerifyingKey>, ReceiptDidDocumentError> {
-    if document.get("id").and_then(serde_json::Value::as_str) != Some(method_owner) {
-        return Err(ReceiptDidDocumentError::DocumentOwnerMismatch);
-    }
-    let methods = document
-        .get("verificationMethod")
-        .and_then(serde_json::Value::as_array)
-        .ok_or(ReceiptDidDocumentError::MissingReceiptMethod)?;
+    use super::did_multikey::{extract_p256_multikeys_where, DidMultikeyError};
+
+    let extracted = extract_p256_multikeys_where(document, method_owner, |method_id| {
+        receipt_key_generation(method_owner, method_id).is_ok()
+    })
+    .map_err(|err| match err {
+        DidMultikeyError::MissingDocumentId | DidMultikeyError::DocumentOwnerMismatch => {
+            ReceiptDidDocumentError::DocumentOwnerMismatch
+        }
+        DidMultikeyError::MissingVerificationMethods => {
+            ReceiptDidDocumentError::MissingReceiptMethod
+        }
+        DidMultikeyError::ControllerMismatch => ReceiptDidDocumentError::ControllerMismatch,
+        DidMultikeyError::AmbiguousMethod => ReceiptDidDocumentError::AmbiguousReceiptMethod,
+        _ => ReceiptDidDocumentError::UnsupportedReceiptKey,
+    })?;
+
     let mut receipt_methods = std::collections::BTreeMap::new();
-    for method in methods {
-        let Some(method_id) = method.get("id").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let Ok(generation) = receipt_key_generation(method_owner, method_id) else {
-            continue;
-        };
-        if method.get("controller").and_then(serde_json::Value::as_str) != Some(method_owner) {
-            return Err(ReceiptDidDocumentError::ControllerMismatch);
-        }
-        if method.get("type").and_then(serde_json::Value::as_str) != Some("Multikey") {
-            return Err(ReceiptDidDocumentError::UnsupportedReceiptKey);
-        }
-        let encoded = method
-            .get("publicKeyMultibase")
-            .and_then(serde_json::Value::as_str)
-            .ok_or(ReceiptDidDocumentError::UnsupportedReceiptKey)?;
-        let (_, decoded) = multibase::decode(encoded)
-            .map_err(|_| ReceiptDidDocumentError::UnsupportedReceiptKey)?;
-        if !decoded.starts_with(&[0x80, 0x24]) || decoded.len() != 2 + 33 {
-            return Err(ReceiptDidDocumentError::UnsupportedReceiptKey);
-        }
-        let published_key = VerifyingKey::from_sec1_bytes(&decoded[2..])
+    for (method_id, key_bytes) in extracted {
+        let generation = receipt_key_generation(method_owner, &method_id)
+            .map_err(|_| ReceiptDidDocumentError::DocumentOwnerMismatch)?;
+        let published_key = VerifyingKey::from_sec1_bytes(&key_bytes)
             .map_err(|_| ReceiptDidDocumentError::UnsupportedReceiptKey)?;
         if service_auth_key == Some(&published_key) {
             return Err(ReceiptDidDocumentError::ServiceAuthKeyReuse);

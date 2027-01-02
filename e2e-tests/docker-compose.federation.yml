@@ -92,7 +92,7 @@ services:
       target: federation-test
       additional_contexts:
         petrel: ../../Petrel/rust
-        petrel-catbird: ../../PetrelCatbird/rust/petrel-catbird
+        petrel-catbird: ../../PetrelCatbird
     command: *ds-command
     depends_on:
       ds1-postgres:
@@ -190,7 +190,7 @@ services:
       target: federation-test
       additional_contexts:
         petrel: ../../Petrel/rust
-        petrel-catbird: ../../PetrelCatbird/rust/petrel-catbird
+        petrel-catbird: ../../PetrelCatbird
     command: *ds-command
     depends_on:
       ds2-postgres:

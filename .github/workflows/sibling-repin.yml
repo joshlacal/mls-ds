@@ -149,7 +149,7 @@ jobs:
             CARGO_LOCKED=${{ env.SERVER_LOCKED }}
           build-contexts: |
             petrel=../Petrel/rust
-            petrel-catbird=../PetrelCatbird/rust/petrel-catbird
+            petrel-catbird=../PetrelCatbird
           tags: mls-ds-federation-test:ci
           push: false
           load: true
