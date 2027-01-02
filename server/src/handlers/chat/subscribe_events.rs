@@ -55,13 +55,79 @@ const WS_SLOT_RETRY_AFTER_SECS: NonZeroU64 = match NonZeroU64::new(5) {
 /// RFC 6455 close code for cursor/ticket expiry during an active stream.
 const CLOSE_CODE_CURSOR_EXPIRED: u16 = 4003;
 
-/// Internal reason a `stream()` / `send_through()` step terminated.
+/// Closed, low-cardinality outcome describing why a `subscribeEvents`
+/// WebSocket stream terminated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StreamCloseError {
-    /// Transport already closed or errored; no close frame can be delivered.
+enum WsStreamExitReason {
+    /// Client sent an explicit RFC 6455 Close frame.
+    ClientClose,
+    /// Underlying WebSocket transport closed or failed during read/write.
     TransportClosed,
-    /// Explicit server-initiated RFC 6455 close frame `(code, reason)`.
-    CloseFrame(u16, &'static str),
+    /// Failed to deliver a periodic server Ping or Pong response.
+    HeartbeatSendFailed,
+    /// Ticket, event cursor, or protocol retention floor expired (`4003`).
+    CursorExpired,
+    /// Device was revoked or device binding mismatched (`4001`).
+    DeviceRevoked,
+    /// Pending device expired without approval (`4002`).
+    DeviceExpired,
+    /// PostgreSQL pool or transaction error (`1011`).
+    StorageError,
+    /// Durable cursor/receipt invariant failure (`1011`).
+    CursorError,
+    /// Outbound DAG-CBOR subscription frame encoding failure (`1011`).
+    EncodingError,
+    /// Client exceeded `MAX_INBOUND_FRAMES_PER_SECOND` (`1008`).
+    InboundRateExceeded,
+    /// Server runtime missing cursor sealer (`1011`).
+    InternalError,
+}
+
+impl WsStreamExitReason {
+    const fn metric_label(self) -> &'static str {
+        match self {
+            Self::ClientClose => "client_close",
+            Self::TransportClosed => "transport_closed",
+            Self::HeartbeatSendFailed => "heartbeat_send_failed",
+            Self::CursorExpired => "cursor_expired",
+            Self::DeviceRevoked => "device_revoked",
+            Self::DeviceExpired => "device_expired",
+            Self::StorageError => "storage_error",
+            Self::CursorError => "cursor_error",
+            Self::EncodingError => "encoding_error",
+            Self::InboundRateExceeded => "inbound_rate_exceeded",
+            Self::InternalError => "internal_error",
+        }
+    }
+
+    const fn close_frame(self) -> Option<(u16, &'static str)> {
+        match self {
+            Self::ClientClose | Self::TransportClosed | Self::HeartbeatSendFailed => None,
+            Self::CursorExpired => Some((CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired")),
+            Self::DeviceRevoked => Some((4001, "DeviceRevoked")),
+            Self::DeviceExpired => Some((4002, "DeviceExpired")),
+            Self::StorageError => Some((close_code::ERROR, "StorageError")),
+            Self::CursorError => Some((close_code::ERROR, "CursorError")),
+            Self::EncodingError => Some((close_code::ERROR, "EncodingError")),
+            Self::InboundRateExceeded => Some((close_code::POLICY, "InboundFrameRateExceeded")),
+            Self::InternalError => Some((close_code::ERROR, "InternalError")),
+        }
+    }
+
+    const fn is_server_error(self) -> bool {
+        matches!(
+            self,
+            Self::StorageError | Self::CursorError | Self::EncodingError | Self::InternalError
+        )
+    }
+
+    const fn from_ws_close_reason(reason: super::runtime::WsCloseReason) -> Self {
+        match reason {
+            super::runtime::WsCloseReason::DeviceRevoked => Self::DeviceRevoked,
+            super::runtime::WsCloseReason::DeviceExpired => Self::DeviceExpired,
+            super::runtime::WsCloseReason::CursorExpired => Self::CursorExpired,
+        }
+    }
 }
 
 async fn send_close_frame(socket: &mut WebSocket, code: u16, reason: &'static str) {
@@ -73,17 +139,22 @@ async fn send_close_frame(socket: &mut WebSocket, code: u16, reason: &'static st
         .await;
 }
 
-fn ticket_error_close_code_and_reason(error: &TicketRepositoryError) -> (u16, &'static str) {
+fn ticket_error_exit_reason(error: &TicketRepositoryError) -> WsStreamExitReason {
     match error {
         TicketRepositoryError::CursorExpired | TicketRepositoryError::TicketExpired => {
-            (CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired")
+            WsStreamExitReason::CursorExpired
         }
-        TicketRepositoryError::DeviceBindingMismatch => {
-            super::runtime::WsCloseReason::DeviceRevoked.close_code_and_reason()
-        }
-        TicketRepositoryError::Database(_) => (close_code::ERROR, "StorageError"),
-        _ => (close_code::ERROR, "CursorError"),
+        TicketRepositoryError::DeviceBindingMismatch => WsStreamExitReason::DeviceRevoked,
+        TicketRepositoryError::Database(_) => WsStreamExitReason::StorageError,
+        _ => WsStreamExitReason::CursorError,
     }
+}
+
+#[cfg(test)]
+fn ticket_error_close_code_and_reason(error: &TicketRepositoryError) -> (u16, &'static str) {
+    ticket_error_exit_reason(error)
+        .close_frame()
+        .expect("ticket repository errors map to explicit RFC 6455 close frames")
 }
 
 fn resolve_safety_reconcile_interval(env_override: Option<&str>) -> Duration {
@@ -314,10 +385,13 @@ async fn stream(
     replay_through: DeviceReplayHighWater,
     mut ws_guard: super::runtime::WsSlotGuard,
 ) {
+    let connected_at = std::time::Instant::now();
+    let mut direct_scan_position = ticket.event_position;
+    let mut channel_scan_position = ticket.event_position;
     let mut pending_channel_cursors: HashMap<uuid::Uuid, (i64, Option<i64>)> = HashMap::new();
     let mut pending_channel_event_count: usize = 0;
 
-    stream_inner(
+    let exit_reason = stream_inner(
         &mut socket,
         &pool,
         &runtime,
@@ -325,15 +399,44 @@ async fn stream(
         initial_cursor,
         replay_through,
         &mut ws_guard,
+        &mut direct_scan_position,
+        &mut channel_scan_position,
         &mut pending_channel_cursors,
         &mut pending_channel_event_count,
     )
     .await;
 
+    if let Some((code, reason)) = exit_reason.close_frame() {
+        send_close_frame(&mut socket, code, reason).await;
+    }
+
     // Flush any remaining in-memory channel cursor progress on every exit path
     // (normal close, disconnect, error, or revocation).
     if !pending_channel_cursors.is_empty() {
         let _ = flush_channel_device_cursors(&pool, &ticket, &mut pending_channel_cursors).await;
+    }
+
+    crate::metrics::record_ws_close(exit_reason.metric_label());
+    let close_code = exit_reason.close_frame().map(|(code, _)| code);
+    let duration_ms = u64::try_from(connected_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if exit_reason.is_server_error() {
+        tracing::warn!(
+            close_reason = exit_reason.metric_label(),
+            close_code = ?close_code,
+            duration_ms,
+            direct_pos = direct_scan_position,
+            channel_pos = channel_scan_position,
+            "subscribeEvents stream closed with server error"
+        );
+    } else {
+        tracing::info!(
+            close_reason = exit_reason.metric_label(),
+            close_code = ?close_code,
+            duration_ms,
+            direct_pos = direct_scan_position,
+            channel_pos = channel_scan_position,
+            "subscribeEvents stream closed"
+        );
     }
 }
 
@@ -346,15 +449,16 @@ async fn stream_inner(
     initial_cursor: String,
     replay_through: DeviceReplayHighWater,
     ws_guard: &mut super::runtime::WsSlotGuard,
+    direct_scan_position: &mut i64,
+    channel_scan_position: &mut i64,
     pending_channel_cursors: &mut HashMap<uuid::Uuid, (i64, Option<i64>)>,
     pending_channel_event_count: &mut usize,
-) {
+) -> WsStreamExitReason {
     let Some(sealer) = runtime.cursor_sealer() else {
-        send_close_frame(socket, close_code::ERROR, "InternalError").await;
-        return;
+        return WsStreamExitReason::InternalError;
     };
-    let mut direct_scan_position = ticket.event_position;
-    let mut channel_scan_position = ticket.event_position;
+    *direct_scan_position = ticket.event_position;
+    *channel_scan_position = ticket.event_position;
     let mut previous_cursor = initial_cursor.clone();
     // Track the durable `chat.event_cursor_receipts` predecessor cursor & hash
     // separately from the wire `previous_cursor`: channel events advance
@@ -366,7 +470,7 @@ async fn stream_inner(
     let mut last_receipt_cursor_hash = ticket.event_cursor_hash;
 
     ws_guard.bind_stream(
-        direct_scan_position,
+        *direct_scan_position,
         ticket.protocol_instance_id,
         ticket.cursor_key_id.clone(),
     );
@@ -374,15 +478,15 @@ async fn stream_inner(
     // Replay to the transaction-frozen high-waters first. New commits can race
     // this phase safely: they are strictly above `replay_through` and are read
     // by the immediate post-replay reconciliation pass below.
-    if let Err(err) = send_through(
+    if let Err(exit_reason) = send_through(
         socket,
         pool,
         runtime,
         ticket,
         sealer,
         ws_guard,
-        &mut direct_scan_position,
-        &mut channel_scan_position,
+        direct_scan_position,
+        channel_scan_position,
         &mut previous_cursor,
         &mut last_receipt_cursor,
         &mut last_receipt_cursor_hash,
@@ -393,53 +497,41 @@ async fn stream_inner(
     )
     .await
     {
-        if let StreamCloseError::CloseFrame(code, reason) = err {
-            send_close_frame(socket, code, reason).await;
-        }
-        return;
+        return exit_reason;
     }
 
     // Reconcile the window between authorize() and acquire_ws_slot() once
     // before entering the idle event-driven wait loop.
     {
-        let mut transaction = match pool.begin().await {
-            Ok(transaction) => transaction,
-            Err(_) => {
-                send_close_frame(socket, close_code::ERROR, "StorageError").await;
-                return;
-            }
+        let Ok(mut transaction) = pool.begin().await else {
+            return WsStreamExitReason::StorageError;
         };
         let cached_fence = runtime.cached_protocol_fence();
         let through = match device_replay_high_water(
             &mut transaction,
             ticket,
-            direct_scan_position,
-            channel_scan_position,
+            *direct_scan_position,
+            *channel_scan_position,
             cached_fence.as_ref(),
         )
         .await
         {
             Ok(value) => value,
-            Err(error) => {
-                let (code, reason) = ticket_error_close_code_and_reason(&error);
-                send_close_frame(socket, code, reason).await;
-                return;
-            }
+            Err(error) => return ticket_error_exit_reason(&error),
         };
         if transaction.commit().await.is_err() {
-            send_close_frame(socket, close_code::ERROR, "StorageError").await;
-            return;
+            return WsStreamExitReason::StorageError;
         }
-        if through.direct > direct_scan_position || through.channel > channel_scan_position {
-            if let Err(err) = send_through(
+        if through.direct > *direct_scan_position || through.channel > *channel_scan_position {
+            if let Err(exit_reason) = send_through(
                 socket,
                 pool,
                 runtime,
                 ticket,
                 sealer,
                 ws_guard,
-                &mut direct_scan_position,
-                &mut channel_scan_position,
+                direct_scan_position,
+                channel_scan_position,
                 &mut previous_cursor,
                 &mut last_receipt_cursor,
                 &mut last_receipt_cursor_hash,
@@ -450,10 +542,7 @@ async fn stream_inner(
             )
             .await
             {
-                if let StreamCloseError::CloseFrame(code, reason) = err {
-                    send_close_frame(socket, code, reason).await;
-                }
-                return;
+                return exit_reason;
             }
         }
     }
@@ -463,8 +552,7 @@ async fn stream_inner(
         .await
         .is_err()
     {
-        send_close_frame(socket, close_code::ERROR, "StorageError").await;
-        return;
+        return WsStreamExitReason::StorageError;
     }
     let mut last_typing_version = ws_guard.current_wake_state().typing_version;
 
@@ -494,8 +582,7 @@ async fn stream_inner(
 
     let now = crate::sim_hooks::current_utc();
     if now >= ticket.expires_at {
-        send_close_frame(socket, CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired").await;
-        return;
+        return WsStreamExitReason::CursorExpired;
     }
     let until_expiry = (ticket.expires_at - now).to_std().unwrap_or(Duration::ZERO);
     let ticket_expiry = tokio::time::sleep(until_expiry);
@@ -503,8 +590,7 @@ async fn stream_inner(
 
     loop {
         if crate::sim_hooks::current_utc() >= ticket.expires_at {
-            send_close_frame(socket, CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired").await;
-            return;
+            return WsStreamExitReason::CursorExpired;
         }
 
         tokio::select! {
@@ -512,27 +598,25 @@ async fn stream_inner(
             signal = ws_guard.next_signal() => {
                 match signal {
                     super::dispatch::WsSignal::Cancelled(reason) => {
-                        let (code, reason_text) = reason.close_code_and_reason();
-                        send_close_frame(socket, code, reason_text).await;
-                        return;
+                        return WsStreamExitReason::from_ws_close_reason(reason);
                     }
                     super::dispatch::WsSignal::Wakeup(wake) => {
                         let through = DeviceReplayHighWater {
-                            direct: wake.target_position.max(direct_scan_position),
-                            channel: wake.channel_target_position.max(channel_scan_position),
+                            direct: wake.target_position.max(*direct_scan_position),
+                            channel: wake.channel_target_position.max(*channel_scan_position),
                         };
-                        if through.direct > direct_scan_position
-                            || through.channel > channel_scan_position
+                        if through.direct > *direct_scan_position
+                            || through.channel > *channel_scan_position
                         {
-                            if let Err(err) = send_through(
+                            if let Err(exit_reason) = send_through(
                                 socket,
                                 pool,
                                 runtime,
                                 ticket,
                                 sealer,
                                 ws_guard,
-                                &mut direct_scan_position,
-                                &mut channel_scan_position,
+                                direct_scan_position,
+                                channel_scan_position,
                                 &mut previous_cursor,
                                 &mut last_receipt_cursor,
                                 &mut last_receipt_cursor_hash,
@@ -543,10 +627,7 @@ async fn stream_inner(
                             )
                             .await
                             {
-                                if let StreamCloseError::CloseFrame(code, reason) = err {
-                                    send_close_frame(socket, code, reason).await;
-                                }
-                                return;
+                                return exit_reason;
                             }
                         }
                         if wake.typing_version != last_typing_version {
@@ -555,16 +636,14 @@ async fn stream_inner(
                                 .await
                                 .is_err()
                             {
-                                send_close_frame(socket, close_code::ERROR, "StorageError").await;
-                                return;
+                                return WsStreamExitReason::StorageError;
                             }
                         }
                     }
                 }
             }
             _ = &mut ticket_expiry => {
-                send_close_frame(socket, CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired").await;
-                return;
+                return WsStreamExitReason::CursorExpired;
             }
             _ = safety_reconcile.tick() => {
                 // Coarse safety-net reconciliation: verify device, ticket, and
@@ -573,13 +652,14 @@ async fn stream_inner(
                 // of `typing_version` wakeups.
                 let reconcile_result = run_safety_reconcile_pass(
                     DeviceReplayHighWater {
-                        direct: direct_scan_position,
-                        channel: channel_scan_position,
+                        direct: *direct_scan_position,
+                        channel: *channel_scan_position,
                     },
                     |current: DeviceReplayHighWater| async move {
-                        let mut transaction = pool.begin().await.map_err(|_| {
-                            StreamCloseError::CloseFrame(close_code::ERROR, "StorageError")
-                        })?;
+                        let mut transaction = pool
+                            .begin()
+                            .await
+                            .map_err(|_| WsStreamExitReason::StorageError)?;
                         let through = device_replay_high_water(
                             &mut transaction,
                             ticket,
@@ -588,13 +668,11 @@ async fn stream_inner(
                             None,
                         )
                         .await
-                        .map_err(|error| {
-                            let (code, reason) = ticket_error_close_code_and_reason(&error);
-                            StreamCloseError::CloseFrame(code, reason)
-                        })?;
-                        transaction.commit().await.map_err(|_| {
-                            StreamCloseError::CloseFrame(close_code::ERROR, "StorageError")
-                        })?;
+                        .map_err(|error| ticket_error_exit_reason(&error))?;
+                        transaction
+                            .commit()
+                            .await
+                            .map_err(|_| WsStreamExitReason::StorageError)?;
                         Ok(through)
                     },
                     |through| {
@@ -605,8 +683,8 @@ async fn stream_inner(
                             ticket,
                             sealer,
                             ws_guard,
-                            &mut direct_scan_position,
-                            &mut channel_scan_position,
+                            direct_scan_position,
+                            channel_scan_position,
                             &mut previous_cursor,
                             &mut last_receipt_cursor,
                             &mut last_receipt_cursor_hash,
@@ -619,17 +697,12 @@ async fn stream_inner(
                     || async {
                         refresh_typing_receivers(pool, runtime, ticket, &mut typing_streams)
                             .await
-                            .map_err(|_| {
-                                StreamCloseError::CloseFrame(close_code::ERROR, "StorageError")
-                            })
+                            .map_err(|_| WsStreamExitReason::StorageError)
                     },
                 )
                 .await;
-                if let Err(err) = reconcile_result {
-                    if let StreamCloseError::CloseFrame(code, reason) = err {
-                        send_close_frame(socket, code, reason).await;
-                    }
-                    return;
+                if let Err(exit_reason) = reconcile_result {
+                    return exit_reason;
                 }
             }
             Some((conversation_id, item)) = typing_streams.next(), if !typing_streams.is_empty() => {
@@ -645,22 +718,19 @@ async fn stream_inner(
                     }
                 };
                 if crate::sim_hooks::current_utc() >= ticket.expires_at {
-                    send_close_frame(socket, CLOSE_CODE_CURSOR_EXPIRED, "CursorExpired").await;
-                    return;
+                    return WsStreamExitReason::CursorExpired;
                 }
                 match event {
                     event @ StreamEvent::CleanTypingEvent { .. } => {
                         let Some(typing) = event.clean_typing_payload() else {
-                            send_close_frame(socket, close_code::ERROR, "EncodingError").await;
-                            return;
+                            return WsStreamExitReason::EncodingError;
                         };
                         let message = SubscriptionMessage::TypingEvent(Box::new(typing));
                         let Ok(frame) = encode_subscription_frame(&message) else {
-                            send_close_frame(socket, close_code::ERROR, "EncodingError").await;
-                            return;
+                            return WsStreamExitReason::EncodingError;
                         };
                         if socket.send(Message::Binary(frame.into())).await.is_err() {
-                            return;
+                            return WsStreamExitReason::TransportClosed;
                         }
                     }
                 }
@@ -673,19 +743,22 @@ async fn stream_inner(
             }
             _ = heartbeat.tick() => {
                 if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
-                    return;
+                    return WsStreamExitReason::HeartbeatSendFailed;
                 }
             }
             incoming = socket.next() => {
-                let Some(Ok(frame)) = incoming else { return };
+                let Some(Ok(frame)) = incoming else {
+                    return WsStreamExitReason::TransportClosed;
+                };
                 if !admit_inbound_frame(&mut frame_window, &mut frames_in_window, tokio::time::Instant::now()) {
-                    send_close_frame(socket, close_code::POLICY, "InboundFrameRateExceeded").await;
-                    return;
+                    return WsStreamExitReason::InboundRateExceeded;
                 }
                 match frame {
-                    Message::Close(_) => return,
+                    Message::Close(_) => return WsStreamExitReason::ClientClose,
                     Message::Ping(payload) => {
-                        if socket.send(Message::Pong(payload)).await.is_err() { return; }
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            return WsStreamExitReason::HeartbeatSendFailed;
+                        }
                     }
                     _ => {}
                 }
@@ -806,12 +879,12 @@ async fn send_through(
     pending_channel_event_count: &mut usize,
     through: DeviceReplayHighWater,
     use_cached_fence: bool,
-) -> Result<(), StreamCloseError> {
+) -> Result<(), WsStreamExitReason> {
     while *direct_scan_position < through.direct || *channel_scan_position < through.channel {
         let mut transaction = pool
             .begin()
             .await
-            .map_err(|_| StreamCloseError::CloseFrame(close_code::ERROR, "StorageError"))?;
+            .map_err(|_| WsStreamExitReason::StorageError)?;
         let cached_fence = if use_cached_fence {
             runtime.cached_protocol_fence()
         } else {
@@ -828,15 +901,12 @@ async fn send_through(
             cached_fence.as_ref(),
         )
         .await
-        .map_err(|error| {
-            let (code, reason) = ticket_error_close_code_and_reason(&error);
-            StreamCloseError::CloseFrame(code, reason)
-        })?;
+        .map_err(|error| ticket_error_exit_reason(&error))?;
         if events.is_empty() {
             transaction
                 .commit()
                 .await
-                .map_err(|_| StreamCloseError::CloseFrame(close_code::ERROR, "StorageError"))?;
+                .map_err(|_| WsStreamExitReason::StorageError)?;
             // Direct recipient rows are serialized per device, so advancing
             // `direct_scan_position` on an empty batch is safe. Never blindly
             // advance `channel_scan_position` to `through.channel` so an
@@ -879,15 +949,10 @@ async fn send_through(
                     let ev_pos = event.event_position;
                     let ev_seq = event.channel_entry_seq;
                     let (message, cursor) =
-                        materialize_channel_envelope(ticket, event, &next_cursor).map_err(
-                            |error| {
-                                let (code, reason) = ticket_error_close_code_and_reason(&error);
-                                StreamCloseError::CloseFrame(code, reason)
-                            },
-                        )?;
-                    let frame = encode_subscription_frame(&message).map_err(|()| {
-                        StreamCloseError::CloseFrame(close_code::ERROR, "EncodingError")
-                    })?;
+                        materialize_channel_envelope(ticket, event, &next_cursor)
+                            .map_err(|error| ticket_error_exit_reason(&error))?;
+                    let frame = encode_subscription_frame(&message)
+                        .map_err(|()| WsStreamExitReason::EncodingError)?;
                     next_cursor = cursor;
                     if let Some(cid) = channel_conv {
                         batch_channel_updates.push((cid, ev_pos, ev_seq));
@@ -909,14 +974,10 @@ async fn send_through(
                     sealer,
                 )
                 .await
-                .map_err(|error| {
-                    let (code, reason) = ticket_error_close_code_and_reason(&error);
-                    StreamCloseError::CloseFrame(code, reason)
-                })?;
+                .map_err(|error| ticket_error_exit_reason(&error))?;
                 for (message, cursor, cursor_hash) in materialized {
-                    let frame = encode_subscription_frame(&message).map_err(|()| {
-                        StreamCloseError::CloseFrame(close_code::ERROR, "EncodingError")
-                    })?;
+                    let frame = encode_subscription_frame(&message)
+                        .map_err(|()| WsStreamExitReason::EncodingError)?;
                     next_cursor = cursor.clone();
                     next_receipt_cursor = cursor;
                     next_receipt_hash = cursor_hash;
@@ -927,7 +988,7 @@ async fn send_through(
         transaction
             .commit()
             .await
-            .map_err(|_| StreamCloseError::CloseFrame(close_code::ERROR, "StorageError"))?;
+            .map_err(|_| WsStreamExitReason::StorageError)?;
         if let Some(pos) = batch_last_direct {
             *direct_scan_position = (*direct_scan_position).max(pos);
         }
@@ -942,7 +1003,7 @@ async fn send_through(
         // the sealed receipt; the client never observes an uncommitted cursor.
         for frame in frames {
             if socket.send(Message::Binary(frame.into())).await.is_err() {
-                return Err(StreamCloseError::TransportClosed);
+                return Err(WsStreamExitReason::TransportClosed);
             }
         }
         for (cid, ev_pos, ev_seq) in batch_channel_updates {
@@ -1243,6 +1304,79 @@ mod frame_tests {
         let next = map.next().await.expect("convo-b should still be active");
         assert_eq!(next.0, "convo-b");
         assert_eq!(next.1, Ok(99));
+    }
+
+    #[test]
+    fn ws_stream_exit_reasons_have_closed_low_cardinality_labels_and_active_gauge_lifecycle() {
+        let all_reasons = [
+            WsStreamExitReason::ClientClose,
+            WsStreamExitReason::TransportClosed,
+            WsStreamExitReason::HeartbeatSendFailed,
+            WsStreamExitReason::CursorExpired,
+            WsStreamExitReason::DeviceRevoked,
+            WsStreamExitReason::DeviceExpired,
+            WsStreamExitReason::StorageError,
+            WsStreamExitReason::CursorError,
+            WsStreamExitReason::EncodingError,
+            WsStreamExitReason::InboundRateExceeded,
+            WsStreamExitReason::InternalError,
+        ];
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let hub = Arc::new(super::super::dispatch::DeviceDispatchHub::new());
+        let dev_id = uuid::Uuid::new_v4();
+
+        metrics::with_local_recorder(&recorder, || {
+            for reason in all_reasons {
+                let label = reason.metric_label();
+                assert!(!label.is_empty());
+                assert!(label.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
+                crate::metrics::record_ws_close(label);
+            }
+            let g1 = hub.acquire_ws_slot("did:plc:alice", dev_id).unwrap();
+            let g2 = hub.acquire_ws_slot("did:plc:alice", dev_id).unwrap();
+            assert_eq!(
+                WsStreamExitReason::from_ws_close_reason(
+                    crate::handlers::chat::WsCloseReason::DeviceRevoked
+                ),
+                WsStreamExitReason::DeviceRevoked
+            );
+            assert_eq!(
+                WsStreamExitReason::from_ws_close_reason(
+                    crate::handlers::chat::WsCloseReason::DeviceExpired
+                ),
+                WsStreamExitReason::DeviceExpired
+            );
+            assert_eq!(
+                WsStreamExitReason::from_ws_close_reason(
+                    crate::handlers::chat::WsCloseReason::CursorExpired
+                ),
+                WsStreamExitReason::CursorExpired
+            );
+            drop(g1);
+            let mid_render = recorder.handle().render();
+            assert!(
+                mid_render.contains("chat_active_websocket_connections 1"),
+                "active WS gauge must reflect remaining live guard:\n{mid_render}"
+            );
+            drop(g2);
+        });
+
+        let rendered = recorder.handle().render();
+        assert!(
+            rendered.contains("chat_active_websocket_connections 0"),
+            "active WS gauge must return to 0 on final guard drop:\n{rendered}"
+        );
+        for reason in all_reasons {
+            let expected = format!(
+                "chat_websocket_closes_total{{reason=\"{}\"}} 1",
+                reason.metric_label()
+            );
+            assert!(
+                rendered.contains(&expected),
+                "missing {expected} in:\n{rendered}"
+            );
+        }
+        assert!(!rendered.contains("did:plc:alice"), "{rendered}");
     }
 }
 

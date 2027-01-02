@@ -60,7 +60,8 @@ pub fn chrono_to_canonical_datetime(dt: DateTime<Utc>) -> Datetime {
 
 /// Convert `Datetime` to `chrono::DateTime<Utc>`.
 pub fn datetime_to_chrono(dt: &Datetime) -> DateTime<Utc> {
-    DateTime::<Utc>::try_from(dt.clone()).expect("AT Protocol datetime is within chrono's range")
+    DateTime::from_timestamp(dt.unix_seconds(), dt.subsec_nanos())
+        .expect("AT Protocol datetime is within chrono's range")
 }
 
 pub fn chrono_opt_to_datetime(dt: Option<DateTime<Utc>>) -> Option<Datetime> {
@@ -187,6 +188,14 @@ mod tests {
         let back = datetime_to_chrono(&jdt);
         // Datetimes round to microseconds, so compare at second precision.
         assert_eq!(now.timestamp(), back.timestamp());
+    }
+
+    #[test]
+    fn test_datetime_to_chrono_preserves_offset_and_subsec() {
+        let dt = Datetime::parse("2026-11-27T14:34:56.123456+02:00").unwrap();
+        let utc = datetime_to_chrono(&dt);
+        assert_eq!(utc.to_rfc3339(), "2026-11-27T12:34:56.123456+00:00");
+        assert_eq!(utc.timestamp_subsec_nanos(), 123_456_000);
     }
 
     #[test]

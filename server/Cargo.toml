@@ -64,7 +64,7 @@ jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 
 # Petrel Rust (ATProto types, lexicon runtime, Spaces). Sibling path deps:
 # CI checks out joshlacal/Petrel and joshlacal/PetrelCatbird next to this repo.
-petrel-core = { path = "../../Petrel/rust/petrel-core", features = ["chrono"] }
+petrel-core = { path = "../../Petrel/rust/petrel-core" }
 petrel-crypto = { path = "../../Petrel/rust/petrel-crypto" }
 petrel-lexicon = { path = "../../Petrel/rust/petrel-lexicon" }
 petrel-spaces = { path = "../../Petrel/rust/petrel-spaces" }
