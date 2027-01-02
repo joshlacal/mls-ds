@@ -2390,7 +2390,8 @@ pub async fn ingest_remote_direct_request_delivery(
         .await?;
 
     let verified_receipt =
-        crate::chat_protocol::direct_request_transcript::verify_received_signed_request(
+        crate::chat_protocol::direct_request_transcript::verify_received_signed_request_for_authority(
+            canonical_did(&coordinator_did),
             crate::chat_protocol::direct_request_transcript::DirectRequestKind::Outcome,
             &receipt_bytes,
             &receipt_public_key,
@@ -2802,8 +2803,8 @@ pub(crate) async fn verify_remote_acceptance_evidence(
     actor_public_key: &[u8],
 ) -> Result<Value, FederationError> {
     use crate::chat_protocol::direct_request_transcript::{
-        direct_request_signing_bytes, verify_received_direct_request_acceptance_proof,
-        DirectRequestKind,
+        direct_request_signing_bytes,
+        verify_received_direct_request_acceptance_proof_for_authority, DirectRequestKind,
     };
 
     let receipt = entry
@@ -2859,7 +2860,8 @@ pub(crate) async fn verify_remote_acceptance_evidence(
     let legacy_key = resolver
         .resolve_coordinator_receipt_key(pool, expected_sequencer, legacy_key_id)
         .await?;
-    let verified = verify_received_direct_request_acceptance_proof(
+    let verified = verify_received_direct_request_acceptance_proof_for_authority(
+        crate::identity::canonical_did(expected_sequencer),
         &serde_json::to_vec(&legacy_proof).map_err(FederationError::Json)?,
         &legacy_key,
         actor_public_key,

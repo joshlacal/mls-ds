@@ -4,7 +4,8 @@
 use super::super::direct_request_transcript::direct_request_receipt_key_id;
 use super::super::direct_request_transcript::{
     direct_request_preparation_signing_bytes, direct_request_receipt_key_id_for_authority,
-    direct_request_signing_bytes, DirectRequestKind,
+    direct_request_signing_bytes, resolve_direct_request_receipt_key_for_authority,
+    DirectRequestKind,
 };
 use p256::{
     ecdsa::{signature::Signer, Signature, SigningKey, VerifyingKey},
@@ -53,8 +54,11 @@ impl DirectRequestReceiptSigner {
             return Err("request receipt key must differ from service-auth key".into());
         }
         let public_key = signing_key.verifying_key().to_sec1_point(true);
+        let raw_document = document.as_bytes();
+        catbird_chat_protocol::strict_json::decode_strict_json(raw_document)
+            .map_err(|_| "invalid receipt DID document")?;
         let document: Value =
-            serde_json::from_str(document).map_err(|_| "invalid receipt DID document")?;
+            serde_json::from_slice(raw_document).map_err(|_| "invalid receipt DID document")?;
         let doc_id = document["id"]
             .as_str()
             .ok_or("missing receipt authority DID in document")?;
@@ -281,7 +285,9 @@ mod tests {
 
     #[test]
     fn variable_configured_authority_signer_signs_and_verifies_own_authority() {
-        use super::super::super::direct_request_transcript::verify_signed_request;
+        use super::super::super::direct_request_transcript::{
+            verify_signed_request, verify_signed_request_for_authority,
+        };
         let receipt = key(21);
         let service = key(22);
         let pem = receipt.to_pkcs8_pem(LineEnding::LF).unwrap();
@@ -334,14 +340,30 @@ mod tests {
         });
         let sealed = signer.seal_outcome(body.clone()).unwrap();
 
-        // Verify passes with matching public key
-        let verified = verify_signed_request(
+        // Verify passes with explicit configured authority and matching public key
+        let verified = verify_signed_request_for_authority(
+            authority,
             DirectRequestKind::Outcome,
             sealed.bytes(),
             public_key.as_bytes(),
         )
         .unwrap();
         assert_eq!(verified.body()["authorityDid"], authority);
+
+        // Canonical default and mismatched explicit authority both reject
+        assert!(verify_signed_request(
+            DirectRequestKind::Outcome,
+            sealed.bytes(),
+            public_key.as_bytes(),
+        )
+        .is_err());
+        assert!(verify_signed_request_for_authority(
+            "did:web:other.example.com",
+            DirectRequestKind::Outcome,
+            sealed.bytes(),
+            public_key.as_bytes(),
+        )
+        .is_err());
 
         // Mismatched authority in body is rejected during signing
         let mut bad_body = body.clone();
@@ -352,5 +374,42 @@ mod tests {
         let mut bad_key_id = body.clone();
         bad_key_id["keyId"] = serde_json::json!("did:web:other#key-1");
         assert!(signer.seal_outcome(bad_key_id).is_err());
+    }
+
+    #[test]
+    fn configured_rejects_duplicate_json_keys_in_did_document() {
+        use p256::pkcs8::{EncodePrivateKey, LineEnding};
+
+        let authority = REQUEST_RECEIPT_AUTHORITY;
+        let receipt_key = SigningKey::from_slice(&[0x31; 32]).unwrap();
+        let service_key = SigningKey::from_slice(&[0x32; 32]).unwrap();
+        let pem = receipt_key.to_pkcs8_pem(LineEnding::LF).unwrap();
+        let service_pem = service_key.to_pkcs8_pem(LineEnding::LF).unwrap();
+        let public_key = receipt_key.verifying_key().to_sec1_point(true);
+        let mut multikey = vec![0x80, 0x24];
+        multikey.extend_from_slice(public_key.as_bytes());
+        let multibase_key = multibase::encode(multibase::Base::Base58Btc, multikey);
+        let key_id =
+            direct_request_receipt_key_id_for_authority(authority, public_key.as_bytes()).unwrap();
+
+        let duplicate_top_level = format!(
+            r#"{{"id":"did:web:spoofed.example","id":"{authority}","verificationMethod":[{{"id":"{key_id}","controller":"{authority}","type":"Multikey","publicKeyMultibase":"{multibase_key}"}}]}}"#
+        );
+        assert!(DirectRequestReceiptSigner::configured(
+            pem.as_str(),
+            service_pem.as_str(),
+            &duplicate_top_level,
+        )
+        .is_err());
+
+        let duplicate_in_method = format!(
+            r#"{{"id":"{authority}","verificationMethod":[{{"id":"{key_id}","controller":"did:web:spoofed.example","controller":"{authority}","type":"Multikey","publicKeyMultibase":"{multibase_key}"}}]}}"#
+        );
+        assert!(DirectRequestReceiptSigner::configured(
+            pem.as_str(),
+            service_pem.as_str(),
+            &duplicate_in_method,
+        )
+        .is_err());
     }
 }
