@@ -957,8 +957,7 @@ impl AuthMiddleware {
     }
 
     /// Verify JWT token against an allowlist of expected audiences and an optional local DID
-    /// document resolver hook (used by `SpaceHostRuntime` for its own authority key and test
-    /// overrides).
+    /// document resolver hook (used by test overrides).
     pub(crate) async fn verify_jwt_for_audiences_with_key_resolver(
         &self,
         token: &str,
@@ -2439,29 +2438,6 @@ pub(crate) async fn verify_mls_service_principal(
 
 /// Optional local DID document resolver hook for self-authority keys and test overrides.
 pub(crate) type LocalDidKeyResolver<'a> = &'a (dyn Fn(&str) -> Option<DidDocument> + Sync + 'a);
-
-/// Verify a service-auth JWT against an explicit allowlist of expected audiences
-/// (such as a `SpaceHostRuntime::authority_did` `#atproto_pds` / `#atproto_mls` /
-/// `#atproto_space_host` service reference) with an optional local DID document
-/// resolver hook for self-authority keys and test overrides.
-#[cfg(any(test, feature = "compat-servers"))]
-pub(crate) async fn verify_service_principal_with_audiences(
-    headers: &axum::http::HeaderMap,
-    pool: &crate::storage::DbPool,
-    endpoint_nsid: &str,
-    expected_service_refs: &[&str],
-    key_resolver: Option<LocalDidKeyResolver<'_>>,
-) -> Result<VerifiedServicePrincipal, AuthError> {
-    verify_mls_service_principal_inner(
-        headers,
-        pool,
-        endpoint_nsid,
-        true,
-        expected_service_refs,
-        key_resolver,
-    )
-    .await
-}
 
 /// Authenticate a deletion without consuming its service nonce yet. The
 /// device-signed intent is checked and bound to that nonce by the caller.

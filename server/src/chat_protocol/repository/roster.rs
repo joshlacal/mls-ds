@@ -2,12 +2,10 @@
 //! (`blue.catbird.chat.getConversationRoster`, Spec §6.2 / §6.4) and canonical
 //! 32-byte `rosterHash` computation matching Welcome extension `0xFF01`.
 
-use std::collections::BTreeMap;
-
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use petrel_catbird::generated::blue::catbird::chat::defs::{
     DeviceLeafView, DeviceStatus, InvitationProvenance, LeafOrigin, MemberRole, ParticipantStatus,
-    ParticipantView, PartridgeHead,
+    ParticipantView,
 };
 use petrel_core::{Bytes as PetrelBytes, Did};
 use serde::{Deserialize, Serialize};
@@ -358,10 +356,6 @@ async fn read_roster_in_tx(
     };
 
     let page_dids: Vec<String> = page_rows.iter().map(|row| row.user_did.clone()).collect();
-    let partridge_heads = load_partridge_heads(tx, &page_dids)
-        .await
-        .map_err(|_| RosterReadError::Storage)?;
-
     let mut participants = Vec::with_capacity(page_rows.len());
     for (offset, row) in page_rows.iter().enumerate() {
         let idx = start_idx + offset;
@@ -393,7 +387,8 @@ async fn read_roster_in_tx(
             status,
             invitation_provenance,
             leaf_count: row.leaf_count,
-            partridge_head: partridge_heads.get(&row.user_did).cloned().map(Box::new),
+            // Epoch heads live in the epoch witness (CB-47), not in this service.
+            partridge_head: None,
             extra_data: None,
         });
     }
@@ -570,43 +565,6 @@ async fn authorize_roster_reader(
     } else {
         Err(RosterReadError::NotEntitled)
     }
-}
-
-async fn load_partridge_heads(
-    tx: &mut Transaction<'_, Postgres>,
-    dids: &[String],
-) -> Result<BTreeMap<String, PartridgeHead>, sqlx::Error> {
-    if dids.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let installed: bool =
-        sqlx::query_scalar("SELECT to_regclass('partridge.epoch_heads') IS NOT NULL")
-            .fetch_one(&mut **tx)
-            .await?;
-    if !installed {
-        return Ok(BTreeMap::new());
-    }
-    let rows: Vec<(String, i64, Vec<u8>, String)> = sqlx::query_as(
-        "SELECT DISTINCT ON (did) did, epoch_number, epoch_head, attestation_key_id \
-           FROM partridge.epoch_heads WHERE did = ANY($1) \
-          ORDER BY did, epoch_number DESC",
-    )
-    .bind(dids)
-    .fetch_all(&mut **tx)
-    .await?;
-    let mut map = BTreeMap::new();
-    for (did, epoch_number, head, key_id) in rows {
-        map.insert(
-            did,
-            PartridgeHead {
-                attestation_key_id: key_id,
-                epoch_head: PetrelBytes(head),
-                epoch_number,
-                extra_data: None,
-            },
-        );
-    }
-    Ok(map)
 }
 
 fn map_authority_error(error: ReadAuthorityError) -> RosterReadError {

@@ -8,7 +8,6 @@ use catbird_server::{
         outbound::OutboundClient, receipt::I13ReceiptSigner, DsResolver, ServiceAuthClient,
     },
     handlers::chat::{chat_router, install_test_https_relationship_resolver, ChatRuntime},
-    handlers::labyrinth::labyrinth_router,
     realtime::SseState,
     storage::DbPool,
 };
@@ -338,36 +337,15 @@ async fn run() -> Result<()> {
         });
     }
 
-    // The shipping server merges the Labyrinth router only when
-    // `LABYRINTH_ENABLED` is set (`main.rs`); the fixture mirrors that gate.
-    let labyrinth_enabled = truthy_env_var("LABYRINTH_ENABLED");
-    // Only the Labyrinth router reads the resolver. Without it the fixture
-    // must not touch the fail-loudly SERVICE_DID accessor, so callers that
-    // set no SERVICE_DID (the C34 compatible reader) start as before.
-    let (service_did, self_endpoint) = if labyrinth_enabled {
-        (
-            catbird_server::identity::service_did(),
-            catbird_server::identity::self_endpoint(),
-        )
-    } else {
-        (
-            "did:web:labyrinth-disabled.invalid".to_owned(),
-            "https://labyrinth-disabled.invalid".to_owned(),
-        )
-    };
     let resolver = Arc::new(DsResolver::with_default_endpoint(
         pool.clone(),
         catbird_server::federation::resolver::build_resolver_http_client(),
-        service_did,
-        self_endpoint,
+        "did:web:fixture.invalid".to_owned(),
+        "https://fixture.invalid".to_owned(),
         None,
         3600,
     ));
-    let router = if labyrinth_enabled {
-        chat_router::<FixtureState>().merge(labyrinth_router::<FixtureState>())
-    } else {
-        chat_router::<FixtureState>()
-    };
+    let router = chat_router::<FixtureState>();
     let router = router.route(
         "/_test/request-fixture/register-push-override",
         axum::routing::post(register_push_override),

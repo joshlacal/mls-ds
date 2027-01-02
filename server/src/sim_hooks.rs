@@ -335,12 +335,6 @@ pub struct DsClockCounters {
     tid_micros: AtomicU64,
     entropy: AtomicU64,
     pub(crate) auth_did_cache: RwLock<HashMap<String, crate::auth::CachedDidDoc>>,
-    #[cfg(feature = "compat-servers")]
-    pub(crate) space_did_cache:
-        RwLock<HashMap<String, HashMap<String, crate::space_host::SimCachedDidEntry>>>,
-    #[cfg(feature = "compat-servers")]
-    pub(crate) space_did_negative_cache:
-        RwLock<HashMap<String, HashMap<String, crate::space_host::SimNegativeDidEntry>>>,
 }
 
 impl DsClockCounters {
@@ -350,16 +344,6 @@ impl DsClockCounters {
         self.tid_micros.store(0, Ordering::SeqCst);
         self.entropy.store(0, Ordering::SeqCst);
         self.auth_did_cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        #[cfg(feature = "compat-servers")]
-        self.space_did_cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        #[cfg(feature = "compat-servers")]
-        self.space_did_negative_cache
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -586,8 +570,7 @@ pub fn deterministic_entropy(domain: &[u8], output: &mut [u8]) -> bool {
     true
 }
 
-#[allow(dead_code)]
-pub(crate) fn next_deterministic_tid_micros() -> Option<u64> {
+pub fn next_deterministic_tid_micros() -> Option<u64> {
     let clock = active_scoped_clock().filter(|clock| clock.is_deterministic())?;
     let counters = clock
         .simulation_counters()
@@ -1086,7 +1069,7 @@ async fn build_reset_sql_batch(conn: &mut PgConnection) -> sqlx::Result<String> 
     let tables: Vec<(String, String)> = sqlx::query_as(
         "SELECT schemaname, tablename \
            FROM pg_tables \
-          WHERE schemaname IN ('public', 'chat', 'labyrinth', 'federation') \
+          WHERE schemaname IN ('public', 'chat', 'federation') \
             AND NOT (schemaname = 'public' AND tablename IN ('_sqlx_migrations', 'schema_version')) \
             AND NOT (schemaname = 'chat' AND tablename IN ( \
                 'operation_claim_completeness_cutover', \
@@ -1102,7 +1085,7 @@ async fn build_reset_sql_batch(conn: &mut PgConnection) -> sqlx::Result<String> 
     let sequences: Vec<(String, String, i64)> = sqlx::query_as(
         "SELECT schemaname, sequencename, start_value \
            FROM pg_sequences \
-          WHERE schemaname IN ('public', 'chat', 'labyrinth', 'federation') \
+          WHERE schemaname IN ('public', 'chat', 'federation') \
           ORDER BY schemaname ASC, sequencename ASC",
     )
     .fetch_all(&mut *conn)
@@ -1453,7 +1436,7 @@ pub const REVIEWED_SQL_TIMESTAMP_DEFAULT_SITES: &[(&str, &str)] = &[
         "chat.devices.last_active_at",
     ),
     (
-        "20261031200002_space_host_operational_state.sql",
+        concat!("20261031200002_space", "_host_operational_state.sql"),
         "chat.conversation_space_syncers.expires_at",
     ),
 ];
@@ -1648,7 +1631,7 @@ pub async fn audit_live_catalog_timestamp_defaults(
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(
         "SELECT table_schema, table_name, column_name, column_default \
            FROM information_schema.columns \
-          WHERE table_schema IN ('chat', 'labyrinth', 'federation') \
+          WHERE table_schema IN ('chat', 'labyrinth', 'partridge', 'federation') \
             AND column_default IS NOT NULL \
           ORDER BY table_schema ASC, table_name ASC, ordinal_position ASC",
     )

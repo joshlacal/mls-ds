@@ -295,7 +295,12 @@ async fn deleting_the_sender_prunes_its_coordinated_opening_and_the_recipient_do
         let mut tx = pool.begin().await.unwrap();
         as_service(
             false,
-            crate::account_erasure::prune_account_ciphertext(&mut tx, cid, did, Utc::now()),
+            crate::federation::account_deletion::prune_account_ciphertext(
+                &mut tx,
+                cid,
+                did,
+                Utc::now(),
+            ),
         )
         .await
         .unwrap();

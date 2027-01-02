@@ -726,14 +726,6 @@ pub(crate) async fn execute_publication_with_pair_routing<T: PublicTransport>(
         .bind(pinned_routing.as_ref().map(|p| p.direct_low_home_ds.as_str()))
         .bind(pinned_routing.as_ref().map(|p| p.direct_high_home_ds.as_str()))
         .execute(&mut **tx).await?;
-    super::transition::register_conversation_space_if_migrated(
-        tx,
-        convo,
-        generation,
-        now,
-        crate::identity::service_did_base_opt().as_deref(),
-    )
-    .await?;
     sqlx::query("INSERT INTO chat.generation_states(conversation_id,generation,state_version,group_id,epoch,group_context_hash,confirmation_tag,lifecycle,state_kind,producing_transition_id,public_snapshot_bytes,snapshot_sha256,tree_summary_bytes,tree_summary_sha256,leaf_count,created_at) VALUES($1,$2,1,$3,1,$4,$5,'active','directRequestPublication',$6,$7,$8,$9,$10,$11,$12)")
         .bind(convo).bind(generation).bind(next.group_id().as_slice()).bind(next.group_context_hash().as_slice()).bind(next.confirmation_tag().as_slice()).bind(request).bind(final_state.snapshot()).bind(final_state.snapshot_sha256().as_slice()).bind(tree.bytes()).bind(tree.sha256().as_slice()).bind(final_state.binding().tree_summary().leaves().len() as i64).bind(now).execute(&mut **tx).await?;
     let metadata_id = Uuid::new_v4();

@@ -1,18 +1,18 @@
 # Conversation Spaces, close, and account deletion
 
-Encrypted history archive records (`blue.catbird.partridge.batch`, `.mek`, `.authorRedaction`, and `.attachmentManifest`, cut over from `blue.catbird.labyrinth.*` in `#108`) live in each member's own repository inside the conversation's AT Protocol Space (`#atproto_spaces` PDS or `atproto-spacesd`). In that configuration, the delivery role forwards requests without storing the archive. A deployment may also run the built-in Space host. Check its storage separately.
+Encrypted history archive records (`blue.catbird.partridge.batch`, `.mek`, `.authorRedaction`, and `.attachmentManifest`, cut over from `blue.catbird.labyrinth.*` in `#108`) live in each member's own repository inside the conversation's AT Protocol Space (`#atproto_spaces` PDS or `atproto-spacesd`). The delivery server neither stores nor forwards them.
 
-**Separate service roles (`CB-44`–`CB-48`).** The delivery role sequences live messages per group and issues signed receipts. The following responsibilities can run on separate hosts.
+**Separate service roles (`CB-44`–`CB-48`).** The delivery role sequences live messages per group and issues signed receipts. The following responsibilities run on separate hosts.
 - Encrypted archive hosting and capability enforcement live on member `#atproto_spaces` PDSes (with fallback hosting on `atproto-spacesd`).
 - The account’s personal data server publishes `mailboxKeys`. The independent `labyrinth-witness` service provides the second source for checking the directory.
 - v3 hybrid post-quantum recovery-share custody lives in `labyrinth-recovery`.
-- Earlier pre-clean-slate DS-retained batch tables (`thread_storage`, `batches`) were dropped in `20261031200001_clean_slate_spaces_only.sql` (historical notes remain in [SPACE_CONVERSATION_STORAGE_VERIFICATION.md](SPACE_CONVERSATION_STORAGE_VERIFICATION.md)), and transitional `partridge` / `space_host` compatibility mounts remaining on `mls-ds` `main` from `#108` are still used by compatible clients.
+- Earlier pre-clean-slate DS-retained batch tables (`thread_storage`, `batches`) were dropped in `20261031200001_clean_slate_spaces_only.sql` (historical notes remain in [SPACE_CONVERSATION_STORAGE_VERIFICATION.md](SPACE_CONVERSATION_STORAGE_VERIFICATION.md)). The remaining `partridge` tables and Space host tables are still in the database but unused. A later migration drops them, after their data has moved.
 
 ## Conversation Spaces & Home Relays
 
 - **Space URI format.** Conversation Spaces use canonical `at:space/{authority_did}/blue.catbird.partridge.conversation/{conversation_id}-{generation}` URIs (the older `at://.../space/...` alpha syntax and `blue.catbird.labyrinth.*` namespace are rejected).
 - **Writes & reads.** Members write archive batches directly to their own repository in the Space on their `#atproto_spaces` PDS (or `atproto-spacesd`). Readers authenticate with short-lived, read-only `atproto-space-credential+jwt` tokens bound via `cnf.kid` (P-256 `did:key`) and RFC 9421 proof-of-possession signatures, verifying STAR v0.2 (`application/vnd.dasl.star`) commits, LtHash16 commitments, and HPKE `0xFFFF` Export MACs (`Atproto-Space-Commit` / `Atproto-Space-Record`).
-- **Stateless client Space relays on `mls-ds`.** When an active enrolled device reaches a remote Space authority through its home `mls-ds`, `blue.catbird.chat.relaySpaceCredential` and `blue.catbird.chat.relaySpaceRead` (64 KiB request cap, DNS-pinned HTTPS, no redirects) forward the single-use `atproto-space-delegation+jwt` exchange and bounded GET reads (`listWriters`, `getSpace`, `listRecords`, `getRecord`, `listRepoOps`, `getLatestCommit`, `getRepo`, `getBlob`), preserving `Atproto-Space-Commit`, `Atproto-Space-Record`, `Signature-Input`, `Signature`, `Vary`, and `Atproto-Space-Mac` headers byte-for-byte while writing zero Space or conversation rows on `mls-ds`.
+- **No Space relays on `mls-ds`.** `blue.catbird.chat.relaySpaceCredential` and `relaySpaceRead` are retired. Clients exchange credentials and read directly at the Space host.
 
 ## Conversation close and operational wipe
 

@@ -38,7 +38,7 @@ fn assert_proof_i13_receipt(
     expected_sender_device_id: &str,
     signer: catbird_server::federation::receipt::I13ReceiptSigner,
 ) {
-    use labyrinth_protocol::receipt::{
+    use catbird_server::federation::receipt::{
         verify_sequencer_receipt, SequencerReceiptPayload, SignedSequencerReceipt,
     };
 

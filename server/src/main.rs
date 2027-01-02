@@ -22,10 +22,6 @@ use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 // Import from library crate instead of re-declaring modules
-#[cfg(feature = "compat-servers")]
-use catbird_server::labyrinth::{
-    recovery_crypto::RecoveryCrypto, recovery_tombstones::RecoveryTombstones,
-};
 use catbird_server::{
     auth, config, db, federation, handlers, health, metrics, middleware, realtime,
     request_body_limit, workers, CHAT_DIRECT_REQUEST_BODY_LIMIT_BYTES,
@@ -80,94 +76,10 @@ where
     )
 }
 
-#[cfg(feature = "compat-servers")]
-fn mount_space_host_router_with_runtime(
-    base_router: Router,
-    space_rt: Option<Arc<catbird_server::space_host::SpaceHostRuntime>>,
-) -> Router {
-    if let Some(space_rt) = space_rt {
-        base_router.merge(catbird_server::space_host::space_host_router(space_rt))
-    } else {
-        base_router
-    }
-}
-
-#[cfg(all(test, feature = "compat-servers"))]
-fn mount_space_host_router(
-    base_router: Router,
-    db_pool: PgPool,
-    space_cfg: Option<catbird_server::space_host::SpaceHostConfig>,
-) -> Router {
-    let space_rt = space_cfg.map(|space_cfg| {
-        tracing::info!(
-            authority_did = %space_cfg.authority_did,
-            "Option A Conversation SpaceHost enabled (com.atproto.space.*)"
-        );
-        Arc::new(catbird_server::space_host::SpaceHostRuntime::new(
-            db_pool, space_cfg,
-        ))
-    });
-    mount_space_host_router_with_runtime(base_router, space_rt)
-}
-
-#[cfg(feature = "compat-servers")]
-fn mount_partridge_router<S>(base_router: Router, app_state: S, partridge_enabled: bool) -> Router
-where
-    S: Clone + Send + Sync + 'static,
-    catbird_server::storage::DbPool: FromRef<S>,
-    Arc<catbird_server::handlers::chat::ChatRuntime>: FromRef<S>,
-{
-    if partridge_enabled {
-        base_router.merge(
-            catbird_server::handlers::labyrinth::labyrinth_router::<S>().with_state(app_state),
-        )
-    } else {
-        base_router
-    }
-}
-
 fn truthy_env_var(name: &str) -> bool {
     std::env::var(name)
         .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
         .unwrap_or(false)
-}
-
-/// Validate the mounted KEK, verify the external deletion journal and replay
-/// it against a potentially restored PostgreSQL backup before any worker or
-/// listener can expose a share.
-#[cfg(feature = "compat-servers")]
-async fn prepare_recovery_shares(
-    pool: &PgPool,
-    required: bool,
-) -> anyhow::Result<Option<(Arc<RecoveryCrypto>, Arc<RecoveryTombstones>)>> {
-    let crypto = RecoveryCrypto::from_env().map_err(anyhow::Error::msg)?;
-    let Some(crypto) = crypto else {
-        anyhow::ensure!(
-            !required,
-            "CHAT_CUTOVER_ENABLED requires a recovery-share KEK mount"
-        );
-        return Ok(None);
-    };
-    let path = std::env::var("LABYRINTH_RECOVERY_SHARE_TOMBSTONE_FILE").map_err(|_| {
-        anyhow::anyhow!("recovery-share tombstone journal path is required with a KEK")
-    })?;
-    let tombstones = RecoveryTombstones::open_existing(path, crypto.journal_key())
-        .map_err(anyhow::Error::msg)?;
-    let key_ids: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT kek_key_id FROM partridge.recovery_shares \
-         WHERE deleted_at IS NULL AND kek_key_id IS NOT NULL",
-    )
-    .fetch_all(pool)
-    .await?;
-    anyhow::ensure!(
-        key_ids.iter().all(|id| id == crypto.key_id()),
-        "recovery-share KEK ID does not match stored live shares; rewrap before rotation"
-    );
-    tombstones
-        .replay(pool)
-        .await
-        .map_err(|error| anyhow::anyhow!("recovery-share tombstone replay failed: {error}"))?;
-    Ok(Some((Arc::new(crypto), Arc::new(tombstones))))
 }
 
 fn validate_receipt_startup(
@@ -872,10 +784,6 @@ async fn main() -> anyhow::Result<()> {
     }
     tracing::info!("Database initialized");
 
-    #[cfg(feature = "compat-servers")]
-    let recovery_shares =
-        prepare_recovery_shares(&db_pool, truthy_env_var("CHAT_CUTOVER_ENABLED")).await?;
-
     // Initialize SSE state for realtime events
     let sse_buffer_size = std::env::var("SSE_BUFFER_SIZE")
         .unwrap_or_else(|_| "128".to_string())
@@ -1087,39 +995,18 @@ async fn main() -> anyhow::Result<()> {
 
     let shutdown_token = tokio_util::sync::CancellationToken::new();
 
-    #[cfg(feature = "compat-servers")]
-    let shared_space_runtime =
-        catbird_server::space_host::SpaceHostConfig::from_env().map(|space_cfg| {
-            tracing::info!(
-                authority_did = %space_cfg.authority_did,
-                "Option A Conversation SpaceHost enabled (com.atproto.space.*)"
-            );
-            Arc::new(catbird_server::space_host::SpaceHostRuntime::new(
-                db_pool.clone(),
-                space_cfg,
-            ))
-        });
-
-    #[cfg_attr(not(feature = "compat-servers"), allow(unused_mut))]
-    let mut chat_runtime = catbird_server::handlers::chat::ChatRuntime::from_env_with_federation(
-        sse_state.clone(),
-        resolver.clone(),
-        commit_submitter,
-        receipt_signer.clone(),
-    )
-    .unwrap_or_else(|error| {
-        tracing::error!("clean-chat runtime configuration rejected: {error}");
-        std::process::exit(1);
-    });
-    #[cfg(feature = "compat-servers")]
-    if let Some(space_rt) = shared_space_runtime.as_ref() {
-        chat_runtime = chat_runtime.with_space_host_runtime(Arc::clone(space_rt));
-    }
-    #[cfg(feature = "compat-servers")]
-    if let Some((crypto, tombstones)) = recovery_shares {
-        chat_runtime = chat_runtime.with_recovery_shares(crypto, tombstones);
-    }
-    let chat_runtime = Arc::new(chat_runtime);
+    let chat_runtime = Arc::new(
+        catbird_server::handlers::chat::ChatRuntime::from_env_with_federation(
+            sse_state.clone(),
+            resolver.clone(),
+            commit_submitter,
+            receipt_signer.clone(),
+        )
+        .unwrap_or_else(|error| {
+            tracing::error!("clean-chat runtime configuration rejected: {error}");
+            std::process::exit(1);
+        }),
+    );
 
     #[cfg(feature = "test-support")]
     if truthy_env_var("FEDERATION_TEST_INITIALIZE_CHAT_FENCE") {
@@ -1366,25 +1253,10 @@ async fn main() -> anyhow::Result<()> {
     let chat_router =
         catbird_server::handlers::chat::chat_router::<AppState>().with_state(app_state.clone());
     let base_router = base_router.merge(chat_router);
-
-    #[cfg(feature = "compat-servers")]
-    let base_router = mount_space_host_router_with_runtime(base_router, shared_space_runtime);
-
-    #[cfg(feature = "compat-servers")]
-    let partridge_enabled =
-        truthy_env_var("PARTRIDGE_ENABLED") || truthy_env_var("LABYRINTH_ENABLED");
-    #[cfg(feature = "compat-servers")]
-    if partridge_enabled {
-        tracing::info!(
-            "Partridge recovery/epoch-head directory enabled (blue.catbird.partridge.*)"
-        );
-        tokio::spawn(catbird_server::labyrinth::repo::retention::gc_worker(
-            db_pool.clone(),
-            std::time::Duration::from_secs(3600),
-        ));
-    }
-    #[cfg(feature = "compat-servers")]
-    let base_router = mount_partridge_router(base_router, app_state.clone(), partridge_enabled);
+    tokio::spawn(catbird_server::federation::account_deletion::gc_worker(
+        db_pool.clone(),
+        std::time::Duration::from_secs(3600),
+    ));
 
     let rendezvous_base_url = std::env::var("RENDEZVOUS_PUBLIC_URL")
         .ok()
@@ -2409,56 +2281,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lf10_labyrinth_routes_enforce_tightened_ingress_body_limits() {
-        assert_eq!(
-            request_body_limit("/xrpc/blue.catbird.partridge.publishEpochHead"),
-            1_572_864
-        );
-        assert_eq!(
-            request_body_limit("/xrpc/blue.catbird.partridge.purgeMailbox"),
-            1_572_864
-        );
+    async fn rendezvous_route_enforces_its_own_ingress_body_limit() {
         assert_eq!(
             request_body_limit("/rendezvous"),
             catbird_server::rendezvous::MAX_PAYLOAD_BYTES
         );
-
-        let base_router = Router::new()
-            .route(
-                "/xrpc/blue.catbird.partridge.publishEpochHead",
-                post(consume_body),
-            )
-            .route(
-                "/xrpc/blue.catbird.partridge.purgeMailbox",
-                post(consume_body),
-            );
-        let app = merge_application_routers(
-            base_router,
-            Router::new(),
-            lazy_test_pool(),
-            test_ingress_policy(),
+        assert_eq!(
+            request_body_limit("/rendezvous/session"),
+            catbird_server::rendezvous::MAX_PAYLOAD_BYTES
         );
-
-        let within_limit = app
-            .clone()
-            .oneshot(
-                Request::post("/xrpc/blue.catbird.partridge.publishEpochHead")
-                    .body(Body::from(vec![b'x'; 1_572_864]))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        assert_eq!(within_limit.status(), StatusCode::NO_CONTENT);
-
-        let too_large_labyrinth = app
-            .oneshot(
-                Request::post("/xrpc/blue.catbird.partridge.purgeMailbox")
-                    .body(Body::from(vec![b'x'; 1_572_864 + 1]))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        assert_eq!(too_large_labyrinth.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
     #[tokio::test]
     async fn federated_cors_preflight_and_responses_allow_browser_xrpc_without_credentials() {
@@ -2476,12 +2307,12 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method(axum::http::Method::OPTIONS)
-                    .uri("/xrpc/blue.catbird.partridge.getEpochHead")
+                    .uri("/xrpc/blue.catbird.chat.getEntries")
                     .header("origin", "https://thirdparty-client.example")
                     .header("access-control-request-method", "GET")
                     .header(
                         "access-control-request-headers",
-                        "authorization, catbird-chat-read, catbird-chat-read-signature, catbird-partridge-read, catbird-partridge-read-signature",
+                        "authorization, catbird-chat-read, catbird-chat-read-signature",
                     )
                     .body(Body::empty())
                     .expect("preflight"),
@@ -2513,12 +2344,6 @@ mod tests {
             "if-none-match",
             "catbird-chat-read",
             "catbird-chat-read-signature",
-            "catbird-partridge-read",
-            "catbird-partridge-read-signature",
-            "catbird-partridge-write",
-            "catbird-partridge-write-signature",
-            "catbird-partridge-key-proof",
-            "catbird-partridge-revocation-proof",
         ] {
             assert!(
                 allow_headers.split(',').any(|h| h.trim() == required),
@@ -2557,10 +2382,6 @@ mod tests {
             "location",
             "dpop-nonce",
             "x-rendezvous-expires-in",
-            "atproto-space-commit",
-            "atproto-space-record",
-            "signature-input",
-            "signature",
         ] {
             assert!(expose_headers.split(',').any(|h| h.trim() == required));
         }
@@ -2653,198 +2474,5 @@ mod tests {
         // Any release build with ENABLE_DIRECT_XRPC_PROXY set MUST refuse to start.
         assert!(validate_direct_xrpc_proxy_startup(false, true, true).is_err());
         assert!(validate_direct_xrpc_proxy_startup(true, true, true).is_err());
-    }
-
-    #[cfg(feature = "compat-servers")]
-    #[tokio::test]
-    async fn default_build_registers_space_host_routes_only_when_runtime_configured() {
-        const SPACE_ROUTES: &[(&str, Method)] = &[
-            ("/xrpc/com.atproto.space.authorizeSpaceSync", Method::POST),
-            ("/xrpc/com.atproto.space.listWriters", Method::GET),
-            ("/xrpc/com.atproto.space.getSpace", Method::GET),
-            ("/xrpc/com.atproto.space.notifyRepoUpdate", Method::POST),
-            ("/xrpc/com.atproto.space.removeWriter", Method::POST),
-            ("/xrpc/com.atproto.space.putRecord", Method::POST),
-            ("/xrpc/com.atproto.space.getRecord", Method::GET),
-            ("/xrpc/com.atproto.space.getRepo", Method::GET),
-            ("/xrpc/com.atproto.memberspace.putMembers", Method::POST),
-            ("/xrpc/com.atproto.memberspace.removeMembers", Method::POST),
-            ("/xrpc/com.atproto.memberspace.listMembers", Method::GET),
-            ("/xrpc/com.atproto.managedspace.checkAccess", Method::GET),
-        ];
-
-        let disabled = mount_space_host_router(Router::new(), lazy_test_pool(), None);
-        for (path, method) in SPACE_ROUTES {
-            let response = disabled
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(method.clone())
-                        .uri(*path)
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            assert_eq!(
-                response.status(),
-                StatusCode::NOT_FOUND,
-                "{path} must stay unmounted when SpaceHostConfig is absent"
-            );
-        }
-
-        let signing_key =
-            p256::ecdsa::SigningKey::from_bytes((&[0x42_u8; 32]).into()).expect("test signing key");
-        let space_cfg = catbird_server::space_host::SpaceHostConfig::for_test(
-            "did:web:space.example.test".to_owned(),
-            signing_key,
-        );
-        let enabled = mount_space_host_router(Router::new(), lazy_test_pool(), Some(space_cfg));
-
-        for (path, method) in SPACE_ROUTES {
-            let wrong_method = if *method == Method::GET {
-                Method::POST
-            } else {
-                Method::GET
-            };
-            let wrong_response = enabled
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(wrong_method)
-                        .uri(*path)
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            assert_eq!(
-                wrong_response.status(),
-                StatusCode::METHOD_NOT_ALLOWED,
-                "{path} must be registered for {method} when SpaceHostConfig is configured"
-            );
-
-            let declared_response = enabled
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(method.clone())
-                        .uri(*path)
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            assert_ne!(
-                declared_response.status(),
-                StatusCode::NOT_FOUND,
-                "{path} must not return 404 when SpaceHostConfig is configured"
-            );
-            assert_ne!(
-                declared_response.status(),
-                StatusCode::METHOD_NOT_ALLOWED,
-                "{path} must accept {method} when SpaceHostConfig is configured"
-            );
-        }
-    }
-
-    #[cfg(feature = "compat-servers")]
-    #[tokio::test]
-    async fn default_build_registers_partridge_routes_only_when_runtime_opted_in() {
-        #[derive(Clone, FromRef)]
-        struct PartridgeRouteTestState {
-            db_pool: PgPool,
-            chat_runtime: Arc<catbird_server::handlers::chat::ChatRuntime>,
-        }
-
-        let chat_runtime = Arc::new(
-            catbird_server::handlers::chat::ChatRuntime::from_env(Arc::new(
-                realtime::SseState::new(16),
-            ))
-            .expect("default chat runtime"),
-        );
-        let state = PartridgeRouteTestState {
-            db_pool: lazy_test_pool(),
-            chat_runtime,
-        };
-
-        let disabled = mount_partridge_router(Router::new(), state.clone(), false);
-        let enabled = mount_partridge_router(Router::new(), state, true);
-
-        let procedures = catbird_server::handlers::labyrinth::PROCEDURES
-            .iter()
-            .map(|(name, _)| (*name, Method::POST));
-        let queries = catbird_server::handlers::labyrinth::QUERIES
-            .iter()
-            .map(|name| (*name, Method::GET));
-
-        for (name, method) in procedures.chain(queries) {
-            let path = format!(
-                "/xrpc/{}{}",
-                catbird_server::handlers::labyrinth::NSID_PREFIX,
-                name
-            );
-
-            let disabled_response = disabled
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(method.clone())
-                        .uri(&path)
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            assert_eq!(
-                disabled_response.status(),
-                StatusCode::NOT_FOUND,
-                "{path} must stay unmounted when Partridge opt-in is disabled"
-            );
-
-            let wrong_method = if method == Method::GET {
-                Method::POST
-            } else {
-                Method::GET
-            };
-            let wrong_response = enabled
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(wrong_method)
-                        .uri(&path)
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            assert_eq!(
-                wrong_response.status(),
-                StatusCode::METHOD_NOT_ALLOWED,
-                "{path} must be registered for {method} when Partridge opt-in is enabled"
-            );
-
-            let declared_response = enabled
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(method.clone())
-                        .uri(&path)
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            assert_ne!(
-                declared_response.status(),
-                StatusCode::NOT_FOUND,
-                "{path} must not return 404 when Partridge opt-in is enabled"
-            );
-            assert_ne!(
-                declared_response.status(),
-                StatusCode::METHOD_NOT_ALLOWED,
-                "{path} must accept {method} when Partridge opt-in is enabled"
-            );
-        }
     }
 }

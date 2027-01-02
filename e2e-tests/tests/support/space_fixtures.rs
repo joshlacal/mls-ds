@@ -1,4 +1,4 @@
-//! Wire fixtures for the delivery service's Space token and response contracts.
+//! Wire fixtures for Space token and response contracts.
 #![allow(dead_code)]
 
 use anyhow::{ensure, Context, Result};

@@ -18,8 +18,7 @@ extern crate self as catbird_server;
 #[path = "common_tests.rs"]
 pub mod common;
 
-pub mod account_erasure;
-pub use labyrinth_protocol::atproto_bytes;
+pub mod atproto_bytes;
 pub mod auth;
 pub mod chat_protocol;
 pub mod config;
@@ -30,8 +29,6 @@ pub mod federation;
 pub mod handlers;
 pub mod health;
 pub mod identity;
-#[cfg(feature = "compat-servers")]
-pub mod labyrinth;
 pub mod metrics;
 pub mod middleware;
 pub mod moderation;
@@ -40,9 +37,6 @@ pub mod push_gateway;
 pub mod realtime;
 pub mod rendezvous;
 pub mod sim_hooks;
-#[cfg(feature = "compat-servers")]
-pub mod space_host;
-pub mod space_primitives;
 pub mod storage;
 pub mod util;
 pub mod workers;
@@ -87,7 +81,6 @@ pub fn request_body_limit(path: &str) -> usize {
         | "/xrpc/blue.catbird.mlsDS.deliverTransportControlEntry" => {
             SINGLE_MLS_ARTIFACT_BODY_LIMIT_BYTES
         }
-        p if p.starts_with("/xrpc/blue.catbird.partridge.") => 1_572_864,
         p if p == "/rendezvous" || p.starts_with("/rendezvous/") => rendezvous::MAX_PAYLOAD_BYTES,
         _ => DEFAULT_REQUEST_BODY_LIMIT_BYTES,
     }

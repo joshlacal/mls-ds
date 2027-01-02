@@ -731,13 +731,9 @@ async fn remote_group_transport_waits_for_local_acks_as_home() {
     use crate::federation::resolver::ValidatedRemoteDestination;
     let secret = b"remote-pruning-delivery-regression";
     let state = GroupRelayState::for_test(pool.clone(), home.clone(), secret, None);
-    let mut delivery = DeliverGroupEntryRequest {
+    let delivery = DeliverGroupEntryRequest {
         conversation_id: fixture.conversation_id,
         generation: 0,
-        space_uri: format!(
-            "at:space/did:web:pruning-sequencer.example.com/blue.catbird.partridge.conversation/{}-0",
-            fixture.conversation_id
-        ),
         recipient_dids: audience.iter().map(|(did, _)| did.clone()).collect(),
         recipient_devices: audience,
         entry: entry.clone(),

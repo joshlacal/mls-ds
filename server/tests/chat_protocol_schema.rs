@@ -2611,9 +2611,9 @@ async fn fixed_target_helper_uses_one_closed_exact13_migrator_and_unchanged_api(
             );
         }
     }
-    // 178 setup calls: 63 under tests/ and 115 in-crate. Four occurrences in
+    // 175 setup calls: 63 under tests/ and 112 in-crate. Four occurrences in
     // this schema and three in the G7 schema are the authorized Amendment-3
-    // calls, leaving 171 other fixed-target calls. This inventory catches
+    // calls, leaving 168 other fixed-target calls. This inventory catches
     // unreviewed drift in which tests depend on the shared database. 210 → 184
     // (Main ruling 2026-11-04): suites that read later-migration DDL left the
     // shared target for private fully migrated databases — device_directory (3),
@@ -2624,15 +2624,18 @@ async fn fixed_target_helper_uses_one_closed_exact13_migrator_and_unchanged_api(
     // 182 → 178 (2026-12-25): four transition writer cases use the reset
     // `new_sequencer_did` and recovery `admission_proof` columns, which the
     // fixed target predates, and moved to private fully migrated databases.
+    // 178 → 175 (2026-12-27): four relationship-projection cases (8 calls) moved
+    // to private clean-protocol databases, and five batched transition cases
+    // (5 calls) joined the fixed target.
     assert_eq!(
-        caller_occurrences, 178,
+        caller_occurrences, 175,
         "fixed-target setup caller inventory changed"
     );
     assert_eq!(
         caller_occurrences
             .checked_sub(schema_amendment_3_occurrences.len() + 3)
             .expect("Amendment-3 setup delta cannot exceed the closed inventory"),
-        171,
+        168,
         "the seven authorized Amendment-3 occurrences must be the only inventory delta"
     );
     let expected_targets: BTreeSet<String> = [

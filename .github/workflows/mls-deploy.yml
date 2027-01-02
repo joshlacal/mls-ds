@@ -152,7 +152,7 @@ jobs:
           df -h /
 
       - name: Clone pinned sibling repos
-        # server/ needs Petrel, PetrelCatbird, and labyrinth; e2e-tests/ also needs
+        # server/ needs Petrel and PetrelCatbird; e2e-tests/ also needs labyrinth,
         # catbird-mls and its atproto-spaces sibling. Only e2e-birdaemon/ needs
         # ../BIRDaemon, and CI does not build it. Check out into the fresh
         # job-owned parent directory so pre-existing siblings outside the
@@ -318,7 +318,6 @@ jobs:
           build-contexts: |
             petrel=${{ steps.job_workspace.outputs.parent_rel }}/Petrel/rust
             petrel-catbird=${{ steps.job_workspace.outputs.parent_rel }}/PetrelCatbird
-            labyrinth=${{ steps.job_workspace.outputs.parent_rel }}/labyrinth
           tags: mls-ds-federation-test:ci
           push: false
           load: true
@@ -409,8 +408,8 @@ jobs:
               ;;
           esac
 
-  # N33: the `#[ignore]`-gated DB regressions in `db_tests` and the handler,
-  # Labyrinth and clock-determinism suites below only execute with a live Postgres. Without
+  # N33: the `#[ignore]`-gated DB regressions in `db_tests` and the handler
+  # and clock-determinism suites below only execute with a live Postgres. Without
   # this job they never run in CI and the regressions they pin can silently
   # return. Keep this job in the required-for-merge status checks for
   # `main`/`staging` (GitHub branch protection lists it as
@@ -562,7 +561,7 @@ jobs:
         # superuser selected by PGUSER. Serialize each binary's tests because
         # they deliberately vary process-wide service identity settings.
         run: |
-          cargo test --locked --features sim,test-support,compat-servers \
+          cargo test --locked --features sim,test-support \
             --test w2d_multidevice_pruning_and_spaces_nov12 \
             --test entry_payload_pruning_and_contiguity \
             -- --test-threads=1
@@ -644,7 +643,7 @@ jobs:
         run: |
           cargo test --locked --features sim,test-support --test chat_protocol_dispatch_hub -- --test-threads=1
 
-      - name: Run Labyrinth integration tests
+      - name: Run account deletion tests
         if: matrix.suite == 'catalog'
         working-directory: ${{ steps.job_workspace.outputs.repo_rel }}/server
         env:
@@ -656,7 +655,7 @@ jobs:
         # Each case mints and drops its own disposable database from the
         # reviewed TEST_DATABASE_URL, so it needs this job's trust-auth
         # service. The suites seed chat fixtures under
-        # `session_replication_role = replica` (tests/common/labyrinth_harness.rs),
+        # `session_replication_role = replica`,
         # so they need a role allowed to set that parameter: a superuser, or a
         # role granted `SET ON PARAMETER session_replication_role`. The
         # reviewed URL names no user, so this step alone connects as the
@@ -668,7 +667,7 @@ jobs:
         # their own. Serialize tests because the harness varies process-wide
         # cutover configuration while constructing runtimes.
         run: |
-          cargo test --locked --features sim,test-support,compat-servers --test labyrinth_directory --test labyrinth_retention --test labyrinth_recovery_shares --test labyrinth_account_deletion -- --test-threads=1
+          cargo test --locked --features sim,test-support --test account_deletion -- --test-threads=1
 
       - name: Run deterministic clock and federated send regressions
         if: matrix.suite == 'delivery'
@@ -685,8 +684,8 @@ jobs:
         # not a speed budget. Its disposable database takes the superuser reset
         # path, as in the local gate.
         run: |
-          cargo test --locked --features sim,test-support,compat-servers --test deterministic_server_clock_test
-          cargo test --locked --features sim,test-support,compat-servers --test federation_group_and_space_relay \
+          cargo test --locked --features sim,test-support --test deterministic_server_clock_test
+          cargo test --locked --features sim,test-support --test federation_group_and_space_relay \
             a_relayed_group_send_runs_the_sequencers_traffic_check_across_three_homes \
             -- --exact --test-threads=1 2>&1 | tee "$RUNNER_TEMP/federated-send-ack.log"
           grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/federated-send-ack.log"
@@ -886,7 +885,6 @@ jobs:
           build-contexts: |
             petrel=../Petrel/rust
             petrel-catbird=../PetrelCatbird
-            labyrinth=../labyrinth
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

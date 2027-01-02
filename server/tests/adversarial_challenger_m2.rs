@@ -122,6 +122,8 @@ const LEGACY_ENDPOINTS: &[&str] = &[
     "blue.catbird.chat.deleteBlob",
     "blue.catbird.chat.getBlob",
     "blue.catbird.chat.getBlobUsage",
+    "blue.catbird.chat.relaySpaceCredential",
+    "blue.catbird.chat.relaySpaceRead",
 ];
 
 #[tokio::test]

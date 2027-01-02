@@ -31,6 +31,12 @@ fn frozen_lexicon_contracts() -> BTreeMap<String, BTreeSet<String>> {
             .and_then(serde_json::Value::as_str)
             .expect("lexicon NSID")
             .to_owned();
+        if matches!(
+            nsid.as_str(),
+            "blue.catbird.chat.relaySpaceCredential" | "blue.catbird.chat.relaySpaceRead"
+        ) {
+            continue;
+        }
         let mut errors = BTreeSet::new();
         for endpoint_error in endpoint_errors {
             errors.insert(

@@ -67,11 +67,12 @@ async fn deletion_cut(
             if marker.key_proof.is_none() || marker.revocation_proof.is_none() {
                 return Err(Failure::NotEntitled);
             }
-            let proof: crate::account_erasure::WriteBodyWire =
+            let proof: catbird_server::federation::receipt::WriteBodyWire =
                 serde_json::from_slice(&wire.write_body.0).map_err(|_| Failure::NotEntitled)?;
-            if !crate::federation::receipt::is_delete_account_data_nsid(&proof.endpoint_nsid)
-                || Uuid::parse_str(&proof.actor_device_id).map_err(|_| Failure::NotEntitled)?
-                    == device
+            if !catbird_server::federation::receipt::is_delete_account_data_nsid(
+                &proof.endpoint_nsid,
+            ) || Uuid::parse_str(&proof.actor_device_id).map_err(|_| Failure::NotEntitled)?
+                == device
             {
                 return Err(Failure::NotEntitled);
             }
@@ -319,11 +320,11 @@ impl Page {
 #[cfg(all(test, feature = "sim", feature = "test-support"))]
 mod tests {
     use super::*;
-    use crate::account_erasure::sequence_account_deleted_entry;
     use crate::chat_protocol::test_support::seed_clean_slate_application_fixture;
     use crate::common::{fresh_db::fresh_fully_migrated_db, http_acceptance as http};
     use crate::federation::{
-        receipt::I13ReceiptSigner, space_read_relay::test_car_builder::deletion_evidence,
+        account_deletion::sequence_account_deleted_entry,
+        device_repo_proof::test_car_builder::deletion_evidence, receipt::I13ReceiptSigner,
     };
 
     #[tokio::test]

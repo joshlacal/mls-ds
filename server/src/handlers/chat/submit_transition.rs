@@ -335,7 +335,7 @@ async fn execute_admitted_inner(
         .mutation_kind()
         .ok_or_else(|| ChatFailure::invariant(ENDPOINT))?;
 
-    let (response, post_commit_bytes, group_fanout, local_push) = match mutation_kind {
+    let (response, group_fanout, local_push) = match mutation_kind {
         SignedMutationKind::LeafRecoveryFulfillment => {
             let (resp, bytes) = crate::chat_protocol::box_fut(|| {
                 recovery::execute_prepared(
@@ -367,7 +367,7 @@ async fn execute_admitted_inner(
                 prepare_post_commit_work(&mut transaction, runtime, &bytes)
             })
             .await?;
-            (resp, None, fanout, local_push)
+            (resp, fanout, local_push)
         }
         SignedMutationKind::BatchMembershipFulfillment => {
             let outcome = crate::chat_protocol::box_fut(|| {
@@ -403,12 +403,7 @@ async fn execute_admitted_inner(
                         "submitTransition batch fulfillment response construction failed"
                     );
                 })?;
-            (
-                resp,
-                Some(outcome.response_bytes().to_vec()),
-                fanout,
-                local_push,
-            )
+            (resp, fanout, local_push)
         }
         SignedMutationKind::SetWorkspaceBinding => {
             let outcome = crate::chat_protocol::box_fut(|| {
@@ -433,7 +428,7 @@ async fn execute_admitted_inner(
                         "submitTransition setWorkspaceBinding response construction failed"
                     );
                 })?;
-            (resp, None, fanout, local_push)
+            (resp, fanout, local_push)
         }
         SignedMutationKind::CommitTransition
         | SignedMutationKind::PolicyTransition
@@ -486,13 +481,6 @@ async fn execute_admitted_inner(
                 prepare_post_commit_work(&mut transaction, runtime, &bytes)
             })
             .await?;
-            let post_commit = matches!(
-                mutation_kind,
-                SignedMutationKind::CommitTransition
-                    | SignedMutationKind::PolicyTransition
-                    | SignedMutationKind::LeaveCommitFulfillment
-            )
-            .then(|| bytes.clone());
             let resp = context::canonical_json_response(ENDPOINT, outcome.status(), bytes)
                 .inspect_err(|error| {
                     tracing::error!(
@@ -500,7 +488,7 @@ async fn execute_admitted_inner(
                         "submitTransition canonical response construction failed"
                     );
                 })?;
-            (resp, post_commit, fanout, local_push)
+            (resp, fanout, local_push)
         }
         _ => return Err(SubmitExecError::Failure(ChatFailure::invariant(ENDPOINT))),
     };
@@ -514,9 +502,6 @@ async fn execute_admitted_inner(
     }
     if let Some(wake) = local_push {
         runtime.spawn_post_commit_local_push(pool, wake);
-    }
-    if let Some(bytes) = post_commit_bytes {
-        runtime.spawn_post_commit_membership_transition(pool, &bytes);
     }
     runtime.notify_events();
     Ok(response)

@@ -162,13 +162,10 @@ pub(super) async fn read_local_conversation_state_with_authority(
     )
     .await
     .map_err(map_inventory_error)?;
-    let mut state = conversation_state_view(&source).map_err(|error| {
+    let state = conversation_state_view(&source).map_err(|error| {
         tracing::error!(class = ?error.kind(), "conversation state projection failed");
         ConversationStateReadError::Invariant
     })?;
-    attach_partridge_heads(transaction, &mut state.participants)
-        .await
-        .map_err(|_| ConversationStateReadError::Storage)?;
     let established = includes_pending_requests(authority.relationship());
     let (pending_leave_requests, pending_reset_requests) = if established {
         load_pending_requests(transaction, conversation_id).await?
@@ -274,15 +271,10 @@ pub(super) async fn read_transport_home_conversation_state_in_tx(
     .await
     .map_err(map_inventory_error)?;
 
-    let mut state = conversation_state_view(&source).map_err(|error| {
+    let state = conversation_state_view(&source).map_err(|error| {
         tracing::error!(class = ?error.kind(), "remote conversation state projection failed");
         ConversationStateReadError::Invariant
     })?;
-    // The heads come from this DS's own directory, as on the local path and
-    // in getEpochHead, whichever DS sequences the conversation.
-    attach_partridge_heads(transaction, &mut state.participants)
-        .await
-        .map_err(|_| ConversationStateReadError::Storage)?;
 
     let (account_deletions, deletions_cursor) = if member {
         load_account_deletion_page(transaction, conversation_id, deletions_after).await?
@@ -822,57 +814,6 @@ fn leave_view(
     })
 }
 
-/// `participantView.partridgeHead` (partridge design §1a, Y5): each
-/// participant's latest head in the mls-ds Partridge directory
-/// (`partridge.epoch_heads`, migration 20261214000001). A database without
-/// the `partridge` schema (the frozen clean-chat test ledger, or a
-/// deployment without the Partridge migrations) projects no heads instead of
-/// failing the chat read. Kept here, not in `crate::labyrinth`, because the
-/// test harnesses `include!` this file into their own crates.
-async fn attach_partridge_heads(
-    transaction: &mut Transaction<'_, Postgres>,
-    participants: &mut [catbird_server::blue_catbird::chat::ParticipantView],
-) -> Result<(), sqlx::Error> {
-    if participants.is_empty() {
-        return Ok(());
-    }
-    let installed: bool =
-        sqlx::query_scalar("SELECT to_regclass('partridge.epoch_heads') IS NOT NULL")
-            .fetch_one(&mut **transaction)
-            .await?;
-    if !installed {
-        return Ok(());
-    }
-    let dids: Vec<String> = participants
-        .iter()
-        .map(|participant| participant.user_did.as_str().to_owned())
-        .collect();
-    let heads: Vec<(String, i64, Vec<u8>, String)> = sqlx::query_as(
-        "SELECT DISTINCT ON (did) did, epoch_number, epoch_head, attestation_key_id \
-           FROM partridge.epoch_heads WHERE did = ANY($1) \
-          ORDER BY did, epoch_number DESC",
-    )
-    .bind(&dids)
-    .fetch_all(&mut **transaction)
-    .await?;
-    for participant in participants.iter_mut() {
-        if let Some((_, epoch_number, head, key_id)) = heads
-            .iter()
-            .find(|(did, ..)| did == participant.user_did.as_str())
-        {
-            participant.partridge_head = Some(Box::new(
-                catbird_server::blue_catbird::chat::PartridgeHead {
-                    attestation_key_id: String::from(key_id.as_str()),
-                    epoch_head: petrel_core::Bytes(<[u8]>::to_vec(head)),
-                    epoch_number: *epoch_number,
-                    extra_data: None,
-                },
-            ));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     mod fresh_db {
@@ -1016,49 +957,5 @@ mod tests {
                 .len(),
             2
         );
-    }
-
-    #[test]
-    fn conversation_state_response_carries_participant_partridge_head() {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/chat_protocol_g7_canonical_json_v1.json"
-        ))
-        .expect("parse fixture");
-        let mut state: catbird_server::blue_catbird::chat::ConversationState =
-            catbird_server::chat_protocol::retained_json::decode_definition(
-                "conversationState",
-                fixture["vectors"][0]["value"].clone(),
-            )
-            .expect("decode fixture state");
-        let without: serde_json::Value = serde_json::from_slice(
-            &canonical_conversation_state_response(&[], &state, &[], &[], &[])
-                .expect("encode without head"),
-        )
-        .expect("decode");
-        assert!(without
-            .pointer("/state/participants/0/partridgeHead")
-            .is_none());
-        state.participants[0].partridge_head = Some(Box::new(
-            catbird_server::blue_catbird::chat::PartridgeHead {
-                attestation_key_id: String::from("key-id"),
-                epoch_head: petrel_core::Bytes(<[u8]>::to_vec(&[7; 32])),
-                epoch_number: 3,
-                extra_data: None,
-            },
-        ));
-        let with: serde_json::Value = serde_json::from_slice(
-            &canonical_conversation_state_response(&[], &state, &[], &[], &[])
-                .expect("encode with head"),
-        )
-        .expect("decode");
-        let head = with
-            .pointer("/state/participants/0/partridgeHead")
-            .expect("partridgeHead projected");
-        assert_eq!(head["epochNumber"], 3);
-        assert_eq!(head["attestationKeyId"], "key-id");
-        assert!(head
-            .pointer("/epochHead/$bytes")
-            .and_then(serde_json::Value::as_str)
-            .is_some());
     }
 }

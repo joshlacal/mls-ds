@@ -3313,17 +3313,24 @@ pub(crate) async fn derive_migrated_direct_pair_routing(
     .await?
     .flatten();
 
-    let prior_space_authority: Option<String> = sqlx::query_scalar(
-        "SELECT authority_did FROM chat.conversation_spaces \
-          WHERE conversation_id = $1 AND generation = $2 \
-          LIMIT 1",
+    // The delivery service that sequenced the prior generation: its pinned
+    // coordinator, then the recorded remote sequencer, else this service.
+    let prior_sequencer: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(g.pair_coordinator_did, \
+                         CASE WHEN c.is_remote THEN c.sequencer_ds END) \
+           FROM chat.generations g \
+           JOIN chat.conversations c ON c.conversation_id = g.conversation_id \
+          WHERE g.conversation_id = $1 AND g.generation = $2",
     )
     .bind(conversation_id)
     .bind(prior_generation)
     .fetch_optional(&mut **transaction)
-    .await?;
+    .await?
+    .flatten();
 
-    let prior_authority = lookup_participant_home(prior_space_authority);
+    let prior_authority = lookup_participant_home(
+        prior_sequencer.or_else(catbird_server::identity::service_did_base_opt),
+    );
     let mut low_home = prior_pinned
         .as_ref()
         .and_then(|(low, _)| lookup_participant_home(low.clone()))
@@ -3383,12 +3390,9 @@ pub(crate) struct NewGeneration {
     pub(crate) pair_routing: Option<catbird_server::federation::canonical_relay::PinnedPairRouting>,
 }
 
-/// `local_authority_did` is this DS's base DID, the Space authority of a local
-/// conversation; a remote mirror's Space belongs to its sequencer.
 pub(crate) async fn insert_generation(
     transaction: &mut Transaction<'_, Postgres>,
     generation: &NewGeneration,
-    local_authority_did: Option<&str>,
 ) -> Result<(), TransitionRepositoryError> {
     // When inserting a successor generation (e.g. `activateReset`), carry
     // forward the prior generation's immutably pinned 1:1 pair routing unless
@@ -3453,81 +3457,6 @@ pub(crate) async fn insert_generation(
             .map(|p| p.direct_high_home_ds.as_str()),
     )
     .execute(&mut **transaction)
-    .await?;
-    register_conversation_space_if_migrated(
-        transaction,
-        generation.conversation_id,
-        generation.generation,
-        generation.activated_at,
-        local_authority_did,
-    )
-    .await?;
-    Ok(())
-}
-
-/// Register the Option A conversation Space (`at:space/{authorityDid}/blue.catbird.partridge.conversation/{conversationId}-{generation}`)
-/// in `chat.conversation_spaces` when the clean-slate migration is present.
-/// A local conversation's authority is `local_authority_did` (this DS); a
-/// remote mirror's is its sequencer.
-pub(crate) async fn register_conversation_space_if_migrated(
-    conn: &mut sqlx::PgConnection,
-    conversation_id: Uuid,
-    generation: i64,
-    created_at: DateTime<Utc>,
-    local_authority_did: Option<&str>,
-) -> Result<(), sqlx::Error> {
-    let table_exists: bool =
-        sqlx::query_scalar("SELECT to_regclass('chat.conversation_spaces') IS NOT NULL")
-            .fetch_one(&mut *conn)
-            .await?;
-    if !table_exists {
-        return Ok(());
-    }
-    let row: Option<(bool, Option<String>)> = sqlx::query_as(
-        "SELECT is_remote, sequencer_ds FROM chat.conversations WHERE conversation_id = $1",
-    )
-    .bind(conversation_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some((is_remote, sequencer_ds)) = row else {
-        return Ok(());
-    };
-    let canonicalize_did = |raw: &str| -> String {
-        raw.split('#')
-            .next()
-            .unwrap_or(raw)
-            .trim_end_matches('/')
-            .to_owned()
-    };
-    let authority_did = if is_remote {
-        let Some(ds) = sequencer_ds else {
-            return Ok(());
-        };
-        canonicalize_did(&ds)
-    } else {
-        local_authority_did
-            .map(canonicalize_did)
-            .filter(|did| !did.is_empty())
-            .unwrap_or_else(|| "did:web:localhost".to_owned())
-    };
-    let space_uri = catbird_server::space_primitives::conversation_space_ref(
-        &authority_did,
-        &format!("{conversation_id}-{generation}"),
-    )
-    .map_err(|e| sqlx::Error::Protocol(format!("invalid conversation Space URI: {e}")))?
-    .to_string();
-    sqlx::query(
-        "INSERT INTO chat.conversation_spaces \
-            (conversation_id, generation, space_uri, authority_did, created_at) \
-         VALUES ($1, $2, $3, $4, $5) \
-         ON CONFLICT (conversation_id, generation) DO NOTHING",
-    )
-    .bind(conversation_id)
-    .bind(generation)
-    .bind(&space_uri)
-    .bind(&authority_did)
-    .bind(created_at)
-    .execute(&mut *conn)
     .await?;
     Ok(())
 }

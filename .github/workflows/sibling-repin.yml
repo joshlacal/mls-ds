@@ -150,7 +150,6 @@ jobs:
           build-contexts: |
             petrel=../Petrel/rust
             petrel-catbird=../PetrelCatbird
-            labyrinth=../labyrinth
           tags: mls-ds-federation-test:ci
           push: false
           load: true

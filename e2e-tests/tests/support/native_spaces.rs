@@ -20,7 +20,7 @@
 // The PDS handlers' `Err` is the XRPC error response itself.
 #![allow(clippy::result_large_err)]
 
-#[path = "../../../server/tests/common/space_fixtures.rs"]
+#[path = "space_fixtures.rs"]
 mod space_fixtures;
 pub use space_fixtures::delegation;
 

@@ -93,8 +93,8 @@ pub fn verify_direct_request_opening_receipt(
             .as_u64()
             .ok_or_else(|| error("receipt integer"))
     };
-    let signed = labyrinth_protocol::receipt::SignedSequencerReceipt {
-        payload: labyrinth_protocol::receipt::SequencerReceiptPayload {
+    let signed = catbird_server::federation::receipt::SignedSequencerReceipt {
+        payload: catbird_server::federation::receipt::SequencerReceiptPayload {
             sequencer_did: text("sequencerDid")?.to_owned(),
             conversation_id: text("conversationId")?.to_owned(),
             group_id: binary("groupId")?,
@@ -113,7 +113,7 @@ pub fn verify_direct_request_opening_receipt(
             .map_err(|_| error("receipt signature length"))?,
     };
     let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(receipt_public_key).map_err(error)?;
-    labyrinth_protocol::receipt::verify_sequencer_receipt(&key, sequencer_did, &signed)
+    catbird_server::federation::receipt::verify_sequencer_receipt(&key, sequencer_did, &signed)
         .map_err(error)
 }
 
@@ -139,10 +139,10 @@ pub(crate) fn signed_opening_entry_for_test(
         .unwrap()
         .try_into()
         .unwrap();
-    let signed = labyrinth_protocol::receipt::sign_sequencer_receipt(
+    let signed = catbird_server::federation::receipt::sign_sequencer_receipt(
         &i13_key,
-        &labyrinth_protocol::receipt::expected_receipt_key_id(authority),
-        &labyrinth_protocol::receipt::SequencerReceiptPayload {
+        &catbird_server::federation::receipt::expected_receipt_key_id(authority),
+        &catbird_server::federation::receipt::SequencerReceiptPayload {
             sequencer_did: authority.into(),
             conversation_id: body["conversationId"].as_str().unwrap().into(),
             group_id: group,
@@ -244,8 +244,6 @@ pub(super) fn endpoint_output_schema(nsid: &str) -> Option<&'static Value> {
                 "redeemInviteLink",
                 "registerPushGateway",
                 "rejectWelcome",
-                "relaySpaceCredential",
-                "relaySpaceRead",
                 "replenishKeyPackages",
                 "requestLeafRecovery",
                 "requestLeave",
@@ -523,7 +521,7 @@ mod server_direct_request_tests {
         assert_eq!(opening.canonical_payload_bytes, expected_frame);
         assert_eq!(
             opening.archive_commitment,
-            labyrinth_protocol::receipt::compute_archive_commitment(&nonce, expected_frame)
+            catbird_server::federation::receipt::compute_archive_commitment(&nonce, expected_frame)
         );
         assert_eq!(decode_direct_request_opening(&plaintext).unwrap(), opening);
 
@@ -906,7 +904,7 @@ mod introduction_cbor_tests {
         );
         assert_eq!(
             opening.archive_commitment,
-            labyrinth_protocol::receipt::compute_archive_commitment(
+            catbird_server::federation::receipt::compute_archive_commitment(
                 &nonce,
                 &opening.canonical_payload_bytes,
             )

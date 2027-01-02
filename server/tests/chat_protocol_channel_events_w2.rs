@@ -1196,7 +1196,7 @@ async fn send_app_message(
     let original_sender_signature = sender
         .ed25519
         .sign(
-            &labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+            &catbird_server::federation::receipt::original_sender_archive_transcript_v2(
                 &sender.device.did,
                 &sender.device.device_id.to_string(),
                 &sender_pubkey,
@@ -2073,14 +2073,15 @@ async fn account_deletion_is_sequenced_in_channels_and_clears_the_accounts_chann
     let alice_rows = rows(alice.device.did.clone()).await;
     assert_eq!(rows(bob.device.did.clone()).await, (1, 1, 1));
 
-    let sequenced = catbird_server::account_erasure::delete_account_data_with_conversations(
-        &pool,
-        &bob.device.did,
-        Utc::now(),
-        Some(&common::proof_i13_signer()),
-    )
-    .await
-    .unwrap();
+    let sequenced =
+        catbird_server::federation::account_deletion::delete_account_data_with_conversations(
+            &pool,
+            &bob.device.did,
+            Utc::now(),
+            Some(&common::proof_i13_signer()),
+        )
+        .await
+        .unwrap();
     assert_eq!(sequenced, 1, "only the open channel is told");
 
     let deletions: Vec<(Uuid, i64)> = sqlx::query_as(

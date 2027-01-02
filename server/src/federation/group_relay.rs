@@ -50,8 +50,6 @@ pub(crate) use membership::{
     try_relay_group_ratchet_tree, try_relay_group_roster, try_relay_group_state_page,
     try_relay_home_group_operation, try_relay_index_only_welcome, try_relay_recovery_entries,
 };
-#[cfg(feature = "compat-servers")]
-pub(crate) use membership::{try_relay_labyrinth_directory, try_relay_labyrinth_member_devices};
 
 #[path = "remote_group_index.rs"]
 mod remote_group_index;
@@ -283,7 +281,6 @@ pub struct RelayGroupMutationOutput {
 pub struct DeliverGroupEntryRequest {
     pub conversation_id: Uuid,
     pub generation: i64,
-    pub space_uri: String,
     pub recipient_dids: Vec<String>,
     pub recipient_devices: Vec<(String, Uuid)>,
     pub entry: Value,

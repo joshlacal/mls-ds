@@ -255,8 +255,7 @@ class TestGateTests(unittest.TestCase):
         for target in {
             "w2d_multidevice_pruning_and_spaces_nov12",
             "entry_payload_pruning_and_contiguity",
-            "labyrinth_recovery_shares",
-            "labyrinth_account_deletion",
+            "account_deletion",
         }:
             matches = [command for command in commands if target in command[2]]
             with self.subTest(target=target):
@@ -575,13 +574,12 @@ class SiblingBuildInputTests(unittest.TestCase):
     def test_every_image_build_supplies_each_named_context_the_dockerfile_copies(self):
         stages = set(re.findall(r"^FROM \S+ AS (\S+)", self.dockerfile, re.M))
         contexts = set(re.findall(r"^COPY --from=(\S+) ", self.dockerfile, re.M)) - stages
-        self.assertIn("labyrinth", contexts)
+        self.assertNotIn("labyrinth", contexts)
 
         def expected_layout(prefix: str) -> dict[str, str]:
             return {
                 "petrel": f"{prefix}/Petrel/rust",
-                "petrel-catbird": f"{prefix}/PetrelCatbird/rust/petrel-catbird",
-                "labyrinth": f"{prefix}/labyrinth",
+                "petrel-catbird": f"{prefix}/PetrelCatbird",
             }
 
         builds: list[tuple[str, dict[str, str]]] = []
@@ -615,18 +613,13 @@ class SiblingBuildInputTests(unittest.TestCase):
         ]
         self.assertEqual(len(builds), 7, builds)
         for (name, supplied), (expected_name, expected_paths) in zip(builds, expected_builds, strict=True):
-            with self.subTest(build=name, expected_labyrinth=expected_paths["labyrinth"]):
+            with self.subTest(build=name):
                 self.assertEqual(name, expected_name)
                 self.assertEqual(set(supplied.keys()), contexts, name)
                 self.assertEqual(supplied, expected_paths, name)
 
-    def test_dockerfile_labyrinth_copy_excludes_artifacts_and_parameterizes_cargo_locked(self):
-        labyrinth_copies = re.findall(r"^COPY --from=labyrinth .*$", self.dockerfile, re.M)
-        self.assertEqual(len(labyrinth_copies), 2, labyrinth_copies)
-        for line in labyrinth_copies:
-            self.assertIn("--exclude=target", line)
-            self.assertIn("--exclude=.git", line)
-            self.assertTrue(line.endswith(" / /labyrinth"), line)
+    def test_dockerfile_copies_no_labyrinth_and_parameterizes_cargo_locked(self):
+        self.assertNotIn("labyrinth", self.dockerfile)
 
         stages = {}
         current = None
@@ -638,22 +631,18 @@ class SiblingBuildInputTests(unittest.TestCase):
             elif current is not None:
                 stages[current].append(line)
 
-        for stage in ("cacher", "builder", "minimal-builder", "federation-builder"):
+        for stage in ("cacher", "builder", "federation-builder"):
             body = "\n".join(stages[stage])
             with self.subTest(stage=stage):
                 self.assertIn("ARG CARGO_LOCKED=--locked", body)
                 self.assertIn("${CARGO_LOCKED}", body)
                 self.assertNotIn(" --locked ", body)
 
-        expected_labyrinth_contexts = {
-            SIBLING_HEADS_WORKFLOW: "labyrinth=${{ steps.job_workspace.outputs.parent_rel }}/labyrinth\n",
-            SIBLING_REPIN_WORKFLOW: "labyrinth=../labyrinth\n",
-        }
-        for workflow, expected_context in expected_labyrinth_contexts.items():
+        for workflow in (SIBLING_HEADS_WORKFLOW, SIBLING_REPIN_WORKFLOW):
             with self.subTest(workflow=workflow.name):
                 text = workflow.read_text()
                 self.assertIn("CARGO_LOCKED=${{ env.SERVER_LOCKED }}", text)
-                self.assertIn(expected_context, text)
+                self.assertNotRegex(text, r"(?m)^ +labyrinth=")
         self.assertNotIn("CARGO_LOCKED", self.workflow)
 
     def test_every_ci_job_that_builds_the_server_clones_its_path_dependencies(self):
@@ -665,7 +654,6 @@ class SiblingBuildInputTests(unittest.TestCase):
         )
         self.assertIn("Petrel", repos)
         self.assertIn("PetrelCatbird", repos)
-        self.assertIn("labyrinth", repos)
         jobs = re.split(r"^  (?=[\w-]+:\n)", self.workflow.split("\njobs:\n", 1)[1], flags=re.M)
         builders = [
             job
@@ -1164,8 +1152,8 @@ sys.exit(2)
                 self.assertIn("path: ${{ steps.job_workspace.outputs.repo_rel }}", text)
                 self.assertIn('--dest "$JOB_PARENT_DIR"', text)
                 self.assertIn('"${GITHUB_WORKSPACE%/}/.ci-jobs/"?*)', text)
-                # Preserve locked Labyrinth workspace build contexts and live reset/recovery E2E steps.
-                self.assertIn("labyrinth=${{ steps.job_workspace.outputs.parent_rel }}/labyrinth", text)
+                # The server image needs no Labyrinth build context; keep the live reset/recovery E2E steps.
+                self.assertNotIn("labyrinth=${{ steps.job_workspace.outputs.parent_rel }}/labyrinth", text)
                 self.assertIn("--features labyrinth --test leaf_recovery_reset_live", text)
 
         self.assertIn('./.github/scripts/job-postgres.sh start --state-file "$PG_STATE_FILE"', self.mls_deploy)

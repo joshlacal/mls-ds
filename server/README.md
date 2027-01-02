@@ -6,19 +6,13 @@ The Rust/Axum delivery service and per-group RFC 9420 MLS sequencer behind `blue
 
 ## Build and run
 
-Place the pinned `Petrel` and `PetrelCatbird` checkouts (plus `labyrinth` for the current `labyrinth-protocol` dependency under `CB-44`–`CB-48`) beside this repository. Before running the binary, configure a development PostgreSQL 16 database and [service identity](../SELF_HOSTING.md#2-identity-and-keys). See the [developer quickstart](../DEVELOPER_QUICKSTART.md).
+Place the pinned `Petrel` and `PetrelCatbird` checkouts beside this repository. Before running the binary, configure a development PostgreSQL 16 database and [service identity](../SELF_HOSTING.md#2-identity-and-keys). See the [developer quickstart](../DEVELOPER_QUICKSTART.md).
 
-From `server/` (default features `namespace-bluecatbird`, `server-bin`, and `compat-servers`):
+From `server/` (default features `namespace-bluecatbird` and `server-bin`):
 
 ```sh
 cargo build --locked --bin catbird-server
 cargo run --locked --bin catbird-server
-```
-
-To build the optional smaller binary without the built-in Partridge/Space compatibility servers (or the matching `--target runtime-minimal` Docker stage), disable default features and enable only `namespace-bluecatbird,server-bin`:
-
-```sh
-cargo build --locked --no-default-features --features namespace-bluecatbird,server-bin --bin catbird-server
 ```
 
 `CMAKE_POLICY_VERSION_MINIMUM=3.5` is set in `.cargo/config.toml`. For the reproducible release toolchain (`1.97.1`) and sibling revisions, see [../.github/workflows/mls-deploy.yml](../.github/workflows/mls-deploy.yml).
@@ -31,34 +25,32 @@ cargo build --locked --no-default-features --features namespace-bluecatbird,serv
 |---|---|---|
 | `/health`, `/health/live`, `/health/ready` | always | Liveness and readiness probes |
 | `/metrics` | `ENABLE_METRICS` is truthy | `METRICS_TOKEN`, if set, is a required bearer token |
-| `blue.catbird.chat.*` | always | **45 authenticated HTTP XRPC endpoints** (matching `blue.catbird.chat.authFull`), plus public `getInviteLinkPreview` and WebSocket `subscribeEvents` (47 routes total). The [route inventory](tests/chat_protocol_route_inventory.rs) records each endpoint’s response with chat disabled. |
+| `blue.catbird.chat.*` | always | **47 authenticated HTTP XRPC endpoints**, plus public `getInviteLinkPreview` and WebSocket `subscribeEvents` (49 routes total). The [route inventory](tests/chat_protocol_route_inventory.rs) records each endpoint’s response with chat disabled. |
 | `blue.catbird.mlsDS.*` | always | S2S federation transport, group invite-link / join-request relays, and peer administration |
-| `blue.catbird.partridge.*` | `PARTRIDGE_ENABLED` or `LABYRINTH_ENABLED` is truthy | [Six procedures and seven queries](src/handlers/labyrinth/mod.rs) for epoch heads, the device directory, account cleanup and recovery shares |
-| `com.atproto.space.*`, `com.atproto.memberspace.*`, `com.atproto.managedspace.*` | [Space host configuration](src/space_host/mod.rs) loads a service DID and a P-256 PKCS#8 key from `SPACE_HOST_SIGNING_KEY_PEM` or, if absent, `SIGNING_KEY_PEM` | [Built-in Space host](src/space_host/handlers.rs), separate from the two client relay procedures |
 | `/rendezvous`, `/rendezvous/{id}` | always | Unauthenticated, identity-free ephemeral pairing relay (`POST`, `GET`, `PUT` with strong `If-Match`, `DELETE`; ≤ 16 KiB opaque bytes, 180 s TTL, `ETag` `1..=3`, per-IP rate-limited) |
 | `did:web` document path | `RECEIPT_ISSUANCE_MODE=issue` | Serves `RECEIPT_DID_DOCUMENT_JSON` (`/.well-known/did.json` or `/<path>/did.json`) |
 
-> **Service boundaries (`CB-44`–`CB-48`).** The standalone services can host Spaces, witness epoch heads and store recovery shares. This server still mounts [Partridge routes](src/handlers/labyrinth/mod.rs) and [Space relays](src/handlers/chat/mod.rs) and depends on `labyrinth-protocol`. Verify client discovery, fallback and migration order before retiring any of these paths.
+> **Service boundaries (`CB-44`–`CB-48`).** `atproto-spacesd`, `labyrinth-witness` and `labyrinth-recovery` host Spaces, witness epoch heads and store recovery shares. This server serves none of those routes.
 
 ### Client: `blue.catbird.chat.*`
 
 Clients call only their home DS. Calls authenticate with an ATProto service-auth JWT for `{SERVICE_DID}#atproto_mls`: at most 60 s lifetime, exact `lxm`, unique `jti`. The public `getInviteLinkPreview` query accepts unauthenticated requests (and `OPTIONS`). The `subscribeEvents` WebSocket presents a one-use ticket from `getSubscriptionTicket`. Mutations carry the device's Ed25519 signed request; `approveDevice` enforces verified actor identity (`7515ec335989`). Device-scoped chat GETs also require the enrolled device's Ed25519 signature over the endpoint, canonical query, account DID, device ID and issuance time.
 
-Enabling chat cutover **or federation** requires separate service and receipt signing keys. Set `SIGNING_KEY_PEM` for the [service identity](../SELF_HOSTING.md#2-identity-and-keys) and configure `RECEIPT_ISSUANCE_MODE=issue` with valid `RECEIPT_SIGNING_KEY_PEM`, `RECEIPT_VERIFICATION_METHOD` and `RECEIPT_DID_DOCUMENT_JSON`. Chat cutover also requires the [recovery key and deletion journal](docs/recovery-shares.md#required-mounts), even if the Partridge routes are disabled.
+Enabling chat cutover **or federation** requires separate service and receipt signing keys. Set `SIGNING_KEY_PEM` for the [service identity](../SELF_HOSTING.md#2-identity-and-keys) and configure `RECEIPT_ISSUANCE_MODE=issue` with valid `RECEIPT_SIGNING_KEY_PEM`, `RECEIPT_VERIFICATION_METHOD` and `RECEIPT_DID_DOCUMENT_JSON`.
 
 A signer-enabled server rejects an application send without `archiveCommitment` before sequencing it, so every accepted application entry receives an `I13` receipt.
 
 | Method (body limit) | Endpoints |
 |---|---|
-| GET | `getDirectRequestOutcome`, `getDeviceKey`, `getDevices`, `getOwnDevices`, `getConversationState`, `getEntries`, `getConversations`, `getPendingWelcomes`, `getLeafRecoveryInbox`, `listInviteLinks`, `listJoinRequests`, `listOwnJoinRequests`, plus public `getInviteLinkPreview` (unauthenticated, also `OPTIONS`) and `subscribeEvents` (WebSocket) |
+| GET | `getDirectRequestOutcome`, `getDeviceKey`, `getDevices`, `getOwnDevices`, `getConversationState`, `getEntries`, `getConversations`, `getPendingWelcomes`, `getLeafRecoveryInbox`, `getRatchetTree`, `getConversationRoster`, `getChannelArchiveToken`, `listInviteLinks`, `listJoinRequests`, `listOwnJoinRequests`, plus public `getInviteLinkPreview` (unauthenticated, also `OPTIONS`) and `subscribeEvents` (WebSocket) |
 | POST (16 MiB) | `publishDirectRequestKeys`, `publishDirectRequest` |
 | POST (15 MiB) | `createConversation`, `submitTransition`, `sendMessage` |
 | POST (12 MiB) | `enrollDevice`, `replenishKeyPackages` |
 | POST (256 KiB) | `createInviteLink`, `redeemInviteLink` |
-| POST (64 KiB) | `revokeInviteLink`, `resolveJoinRequest`, `withdrawJoinRequest`, `prepareDirectRequest`, `cancelDirectRequestPreparation`, `registerPushGateway`, `relaySpaceCredential`, `relaySpaceRead`, `acknowledgeEntries` |
+| POST (64 KiB) | `revokeInviteLink`, `resolveJoinRequest`, `withdrawJoinRequest`, `prepareDirectRequest`, `cancelDirectRequestPreparation`, `registerPushGateway`, `acknowledgeEntries`, `deleteAccountData` |
 | POST (4 MiB) | `approveDevice`, `requestReset`, `activateReset`, `revokeDevice`, `acknowledgeWelcome`, `rejectWelcome`, `requestLeafRecovery`, `cancelLeafRecovery`, `requestLeave`, `cancelLeave`, `closeConversation`, `publishTyping`, `acceptConversation`, `getSubscriptionTicket` |
 
-The 12 authenticated GET queries + 33 POST procedures = **45 authenticated HTTP XRPC endpoints** (matching `blue.catbird.chat.authFull`; `nest`'s `CHAT_ENDPOINTS` allowlist does not carry `deleteAccountData` yet), pinned alongside `getInviteLinkPreview` and `subscribeEvents` by `chat_protocol_route_inventory`. Pre-clean-slate `blue.catbird.mlsChat.*` and `blue.catbird.mls.*` routes return `404`.
+The 15 authenticated GET queries + 32 POST procedures = **47 authenticated HTTP XRPC endpoints** (`blue.catbird.chat.authFull` and `nest`'s `CHAT_ENDPOINTS` allowlist also name the retired `relaySpaceCredential` and `relaySpaceRead`), pinned alongside `getInviteLinkPreview` and `subscribeEvents` by `chat_protocol_route_inventory`. `requestWorkspaceAdmission` is mounted but has no handler here yet. Pre-clean-slate `blue.catbird.mlsChat.*` and `blue.catbird.mls.*` routes return `404`.
 
 Workstream C (`#109`) adds per-generation 1:1 Pair coordinator pinning (`20261215000001`), dedicated `activateReset` rate-limit enforcement, admin-signed `generation + 1` sequencer migration via optional immutable `newSequencerDid` on `requestReset` / `activateReset` (`P2-5a`, `20261215000002`), and `P2-6` control-seq continuity markers across generation transitions. Workstream D (`#110`) admits bounded `0xFF02` (`partridge_epoch_floor`) `LeafNode` extensions on device enrollment, KeyPackage replenishment, and transitions.
 
@@ -80,7 +72,6 @@ Workstream C (`#109`) adds per-generation 1:1 Pair coordinator pinning (`2026121
 |---|---|
 | Federation outbox handoff | always |
 | Outbound S2S queue and reconciliation | federation enabled with service authentication configured |
-| Partridge retention sweep | `PARTRIDGE_ENABLED` or `LABYRINTH_ENABLED` is truthy |
 | Expiry sweeper (active-device receipt cleanup, 72-hour acknowledgement floor, **30-day** application ciphertext ceiling, request expiry, 7-day abandoned `pending_approval` device expiry, one-use service-auth records an hour after the token expires, expired inventory sessions) and 60-day device dormancy plus one day for timestamp rounding | `CHAT_CUTOVER_ENABLED` |
 | Direct-request push wakes | `CHAT_REQUEST_PUSH_ENABLED` |
 | Rate-limiter, rendezvous TTL, and JTI-replay cleanup | always, periodic in-process sweep |

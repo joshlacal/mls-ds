@@ -21,13 +21,13 @@
 
 1. **Decoupled MLS Sequencing Plane (`CB-44`–`CB-48`):**
    - `mls-ds` is a live RFC 9420 sequencing relay (`I2` gap-free `seq`) and `I13` (`#mls-receipt-1`) receipt issuer. It holds zero MLS group secrets, zero message plaintext, and zero media blobs.
-   - Encrypted archives live in AT Protocol Spaces. The dedicated `labyrinth-witness`, `labyrinth-recovery` and `atproto-spacesd` services handle epoch witnessing, recovery shares and fallback Space hosting. [Built-in Partridge and Space routes](server/README.md#routes) still serve compatible clients. Preserve those paths during migration and direct new backup features to the dedicated services.
+   - Encrypted archives live in AT Protocol Spaces. The dedicated `labyrinth-witness`, `labyrinth-recovery` and `atproto-spacesd` services handle epoch witnessing, recovery shares and fallback Space hosting. This server serves none of those routes; put new backup features in the dedicated services.
 2. **Cryptographic Profile (`#108`, `#110`):**
    - OpenMLS `=0.10.0-rc.1` (`openmls_libcrux_crypto =0.5.0-rc.1`, `libcrux-kem =0.0.11`) with hybrid PQ ciphersuite `0x0010` (`MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`).
    - Bounded `0xFF02` (`partridge_epoch_floor`) `LeafNode` capability floor extension (`6d157280e87a`, Workstream D §1a).
    - Leaf-per-device (`{did}#{device_uuid}`, up to 10 devices per account); automatic `External Commit` is forbidden (`I3`).
 3. **Client & Federation Surfaces:**
-   - **45 authenticated `blue.catbird.chat.*` HTTP XRPC endpoints** (matching `blue.catbird.chat.authFull`; `nest`'s `CHAT_ENDPOINTS` allowlist does not carry `deleteAccountData` yet), plus public unauthenticated `getInviteLinkPreview` and ticket-authenticated WebSocket `subscribeEvents` (47 mounted `blue.catbird.chat.*` routes total, pinned by `chat_protocol_route_inventory`).
+   - **47 authenticated `blue.catbird.chat.*` HTTP XRPC endpoints** (`blue.catbird.chat.authFull` and `nest`'s `CHAT_ENDPOINTS` also name the retired `relaySpaceCredential` and `relaySpaceRead`), plus public unauthenticated `getInviteLinkPreview` and ticket-authenticated WebSocket `subscribeEvents` (49 mounted `blue.catbird.chat.*` routes total, pinned by `chat_protocol_route_inventory`).
    - **Workstream C resilience (`#109`):** 1:1 Pair coordinator (lowest-sorting normalized `mls-ds` DID) and peer home DS are pinned immutably per generation (`20261215000001`); `activateReset` is rate-limited; `P2-5a` supports admin-signed `generation + 1` sequencer migration via `newSequencerDid` (`20261215000002`); `P2-6` records control-seq continuity markers across generation resets.
    - **Retention and dormancy (`I14`).** Preserve the 72-hour floor for acknowledgement-based pruning, the 30-day application ciphertext ceiling and the 60-day dormancy threshold plus one day for timestamp rounding. Pending device approval expires after seven days by default. Check `server/src/config.rs` and `server/src/chat_protocol/repository/{delivery,expiry_sweep}.rs` before changing these values.
 
@@ -44,7 +44,7 @@ brew install lefthook
 make setup-hooks   # or: lefthook install
 ```
 
-Check out pinned sibling repositories (`Petrel`, `PetrelCatbird`, and—while the server depends on `labyrinth-protocol` from `server/Cargo.toml`—`labyrinth`; plus `catbird-mls` and `catbird-atproto` for `e2e-tests/`) at the commits listed in `.github/workflows/mls-deploy.yml`:
+Check out pinned sibling repositories (`Petrel` and `PetrelCatbird`; plus `labyrinth`, `catbird-mls` and `catbird-atproto` for `e2e-tests/`) at the commits listed in `.github/workflows/mls-deploy.yml`:
 
 ```bash
 # Build server binary and verify route inventory (no PostgreSQL needed)

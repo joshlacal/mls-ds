@@ -38,15 +38,11 @@
 mod common;
 
 pub use catbird_server::{
-    account_erasure, atproto_bytes, atproto_conv, auth, config, crypto, handlers, identity,
-    sim_hooks, util,
+    atproto_bytes, atproto_conv, auth, config, crypto, handlers, identity, sim_hooks, util,
 };
 
 #[path = "common/chat_protocol_federation.rs"]
 pub mod federation;
-
-#[path = "common/chat_protocol_labyrinth.rs"]
-pub mod labyrinth;
 
 #[path = "common/chat_protocol_harness.rs"]
 mod chat_protocol;

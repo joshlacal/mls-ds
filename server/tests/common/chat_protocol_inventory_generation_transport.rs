@@ -550,7 +550,7 @@ fn bind_application_archive_attestation(
     archive_commitment: &[u8; 32],
 ) {
     let transport_pubkey = signing_key.verifying_key().to_bytes();
-    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+    let transcript = catbird_server::federation::receipt::original_sender_archive_transcript_v2(
         sender_did,
         &sender_device_id.to_string(),
         &transport_pubkey,

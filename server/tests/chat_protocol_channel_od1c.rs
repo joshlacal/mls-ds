@@ -1291,7 +1291,7 @@ async fn send_channel_message(
     let original_sender_signature = sender
         .ed25519
         .sign(
-            &labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+            &catbird_server::federation::receipt::original_sender_archive_transcript_v2(
                 &sender.device.did,
                 &sender.device.device_id.to_string(),
                 &sender_pubkey,
@@ -4596,7 +4596,7 @@ fn test_od1c_live_tcp_2mib_tokio_worker_stack_submit_transition_does_not_overflo
         let orig_sig = bob
             .ed25519
             .sign(
-                &labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+                &catbird_server::federation::receipt::original_sender_archive_transcript_v2(
                     &bob.device.did,
                     &bob.device.device_id.to_string(),
                     &bob_pubkey,

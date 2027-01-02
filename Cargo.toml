@@ -20,7 +20,6 @@ base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 cid = { version = "0.11", features = ["serde"] }
-curve25519-dalek = "5"
 ed25519-dalek = { version = "3", features = ["rand_core"] }
 futures = "0.3"
 getrandom = "0.4"

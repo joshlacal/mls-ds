@@ -49,6 +49,7 @@ use catbird_server::{
     },
     federation::{receipt::I13ReceiptSigner, service_auth::ServiceAuthClient},
     handlers::chat::{chat_router, ChatRuntime},
+    push_gateway::client::PushGatewayClient,
     realtime::{SseState, StreamEvent},
     sim_hooks::{
         audit_live_catalog_timestamp_defaults, audit_sql_timestamp_defaults,
@@ -56,7 +57,6 @@ use catbird_server::{
         open_disposable_sim_pool, reset_sim_postgres_schema, scope_ds_clock, seed_sim_did_document,
         sign_sim_chat_body, DsClock, ManualDsClock, QueuedTaskSpawner, PROTECTED_DATABASE_NAMES,
     },
-    space_host::SpaceHostConfig,
     storage::DbPool,
 };
 
@@ -1038,7 +1038,7 @@ fn build_deterministic_scenario(t0: DateTime<Utc>) -> PreparedScenario {
     let original_sender_signature = alice
         .device_signing
         .sign(
-            &labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+            &catbird_server::federation::receipt::original_sender_archive_transcript_v2(
                 &alice.did,
                 &alice.device_id.to_string(),
                 alice.device_signing.verifying_key().as_bytes(),
@@ -1494,10 +1494,10 @@ async fn accept_conversation_with_i13_receipt_replays_verbatim_and_sequences_onc
             .with_clock(Arc::clone(&clock) as Arc<dyn DsClock>)
             .with_spawner(Arc::clone(&spawner) as _)
             .with_i13_receipt_signer(receipt_signer)
-            .with_space_host_config(SpaceHostConfig::new(
+            .with_push_gateway_client(Arc::new(PushGatewayClient::new_es256(
                 SERVICE_DID.to_owned(),
-                deterministic_p256(b"accept-replay-space"),
-            ))
+                deterministic_p256(b"accept-replay-push"),
+            )))
             .with_sim_allow_all_relationships()
             .expect("configure acceptance replay relationships"),
     );
@@ -1577,8 +1577,8 @@ async fn accept_conversation_with_i13_receipt_replays_verbatim_and_sequences_onc
         .try_into()
         .expect("32-byte acceptance archive commitment");
     assert_eq!(archive_commitment, request_digest);
-    let signed_receipt = labyrinth_protocol::receipt::SignedSequencerReceipt {
-        payload: labyrinth_protocol::receipt::SequencerReceiptPayload {
+    let signed_receipt = catbird_server::federation::receipt::SignedSequencerReceipt {
+        payload: catbird_server::federation::receipt::SequencerReceiptPayload {
             sequencer_did: receipt["sequencerDid"].as_str().unwrap().to_owned(),
             conversation_id: receipt["conversationId"].as_str().unwrap().to_owned(),
             group_id: decode_bytes(&receipt["groupId"]),
@@ -1597,7 +1597,7 @@ async fn accept_conversation_with_i13_receipt_replays_verbatim_and_sequences_onc
             .try_into()
             .expect("64-byte acceptance receipt signature"),
     };
-    labyrinth_protocol::receipt::verify_sequencer_receipt(
+    catbird_server::federation::receipt::verify_sequencer_receipt(
         &receipt_verifying_key,
         SERVICE_DID,
         &signed_receipt,
@@ -1672,7 +1672,7 @@ async fn identical_clock_and_queued_spawner_produce_identical_sequencer_receipts
     let receipt_signer = I13ReceiptSigner::new(receipt_key, SERVICE_DID.to_owned());
     let receipt_verifying_key = receipt_signer.verifying_key();
 
-    let space_key = deterministic_p256(b"space-host-es256");
+    let push_key = deterministic_p256(b"push-gateway-es256");
     let sse_state = Arc::new(SseState::new(16));
     let runtime = Arc::new(
         ChatRuntime::from_env(Arc::clone(&sse_state))
@@ -1680,7 +1680,10 @@ async fn identical_clock_and_queued_spawner_produce_identical_sequencer_receipts
             .with_clock(Arc::clone(&clock) as Arc<dyn DsClock>)
             .with_spawner(Arc::clone(&spawner) as _)
             .with_i13_receipt_signer(receipt_signer)
-            .with_space_host_config(SpaceHostConfig::new(SERVICE_DID.to_owned(), space_key))
+            .with_push_gateway_client(Arc::new(PushGatewayClient::new_es256(
+                SERVICE_DID.to_owned(),
+                push_key,
+            )))
             .with_sim_allow_all_relationships()
             .expect("configure deterministic sim relationship authority"),
     );
@@ -1699,13 +1702,6 @@ async fn identical_clock_and_queued_spawner_produce_identical_sequencer_receipts
 
     // --- Run 1 ---
     let run1 = execute_scenario_run(&router, &clock, t0, &scenario).await;
-
-    // Post-commit device revocation work must be queued in `QueuedTaskSpawner`, NOT spawned onto Tokio.
-    assert_eq!(spawner.pending_len(), 1);
-    assert_eq!(spawner.labels(), vec!["chat.post_commit.device_revoked"]);
-    let before = tokio::time::Instant::now();
-    assert_eq!(spawner.drain_all().await, 1);
-    assert_eq!(tokio::time::Instant::now(), before);
     assert_eq!(spawner.pending_len(), 0);
 
     // Enqueueing an SSE event must also capture onto `QueuedTaskSpawner` until explicitly drained.
@@ -1742,10 +1738,7 @@ async fn identical_clock_and_queued_spawner_produce_identical_sequencer_receipts
     assert_reset_without_virtual_time_advance(sim_db.pool(), "steady-state run 1 -> run 2").await;
     // --- Run 2 (exact same clock schedule, JTIs, idempotency keys, and signed bytes) ---
     let run2 = execute_scenario_run(&router, &clock, t0, &scenario).await;
-    assert_eq!(spawner.labels(), vec!["chat.post_commit.device_revoked"]);
-    let before = tokio::time::Instant::now();
-    assert_eq!(spawner.drain_all().await, 1);
-    assert_eq!(tokio::time::Instant::now(), before);
+    assert_eq!(spawner.pending_len(), 0);
 
     assert_eq!(run1.len(), run2.len());
     assert_eq!(
@@ -1828,8 +1821,8 @@ async fn identical_clock_and_queued_spawner_produce_identical_sequencer_receipts
         .expect("32-byte archiveCommitment");
     assert_eq!(commitment_bytes, scenario.archive_commitment);
 
-    let signed_receipt = labyrinth_protocol::receipt::SignedSequencerReceipt {
-        payload: labyrinth_protocol::receipt::SequencerReceiptPayload {
+    let signed_receipt = catbird_server::federation::receipt::SignedSequencerReceipt {
+        payload: catbird_server::federation::receipt::SequencerReceiptPayload {
             sequencer_did: receipt_1["sequencerDid"].as_str().unwrap().to_owned(),
             conversation_id: receipt_1["conversationId"].as_str().unwrap().to_owned(),
             group_id: group_id_bytes,
@@ -1843,7 +1836,7 @@ async fn identical_clock_and_queued_spawner_produce_identical_sequencer_receipts
         key_id: receipt_1["kid"].as_str().unwrap().to_owned(),
         signature: sig_1,
     };
-    labyrinth_protocol::receipt::verify_sequencer_receipt(
+    catbird_server::federation::receipt::verify_sequencer_receipt(
         &receipt_verifying_key,
         SERVICE_DID,
         &signed_receipt,
@@ -1871,8 +1864,8 @@ async fn identical_clock_and_queued_spawner_produce_identical_sequencer_receipts
     let recovery_commitment: [u8; 32] = extract_b64(&recovery_receipt["archiveCommitment"])
         .try_into()
         .expect("32-byte recovery request digest");
-    let signed_recovery_receipt = labyrinth_protocol::receipt::SignedSequencerReceipt {
-        payload: labyrinth_protocol::receipt::SequencerReceiptPayload {
+    let signed_recovery_receipt = catbird_server::federation::receipt::SignedSequencerReceipt {
+        payload: catbird_server::federation::receipt::SequencerReceiptPayload {
             sequencer_did: recovery_receipt["sequencerDid"]
                 .as_str()
                 .unwrap()
@@ -1892,7 +1885,7 @@ async fn identical_clock_and_queued_spawner_produce_identical_sequencer_receipts
         key_id: recovery_receipt["kid"].as_str().unwrap().to_owned(),
         signature: recovery_signature,
     };
-    labyrinth_protocol::receipt::verify_sequencer_receipt(
+    catbird_server::federation::receipt::verify_sequencer_receipt(
         &receipt_verifying_key,
         SERVICE_DID,
         &signed_recovery_receipt,
@@ -2118,7 +2111,11 @@ async fn parallel_manual_clocks_keep_jti_and_tid_sequences_and_resets_isolated()
         let mut values = Vec::with_capacity(count);
         for _ in 0..count {
             values.push((
-                catbird_server::labyrinth::tid::next_tid(),
+                format!(
+                    "{:020}",
+                    catbird_server::sim_hooks::next_deterministic_tid_micros()
+                        .expect("deterministic tid micros")
+                ),
                 client
                     .sign_request(
                         "did:web:peer.catbird.blue",
@@ -2260,7 +2257,7 @@ async fn inventory_repeatable_read_subsecond_batched_and_serialization_retry() {
 
     let receipt_key = deterministic_p256(b"inv-rr-receipt-es256");
     let receipt_signer = I13ReceiptSigner::new(receipt_key, SERVICE_DID.to_owned());
-    let space_key = deterministic_p256(b"inv-rr-space-es256");
+    let push_key = deterministic_p256(b"inv-rr-push-es256");
     let sse_state = Arc::new(SseState::new(16));
     let runtime = Arc::new(
         ChatRuntime::from_env(Arc::clone(&sse_state))
@@ -2268,7 +2265,10 @@ async fn inventory_repeatable_read_subsecond_batched_and_serialization_retry() {
             .with_clock(Arc::clone(&clock) as Arc<dyn DsClock>)
             .with_spawner(Arc::clone(&spawner) as _)
             .with_i13_receipt_signer(receipt_signer)
-            .with_space_host_config(SpaceHostConfig::new(SERVICE_DID.to_owned(), space_key))
+            .with_push_gateway_client(Arc::new(PushGatewayClient::new_es256(
+                SERVICE_DID.to_owned(),
+                push_key,
+            )))
             .with_sim_allow_all_relationships()
             .expect("configure deterministic sim relationship authority"),
     );

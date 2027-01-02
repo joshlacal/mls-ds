@@ -1,10 +1,6 @@
-//! `deleteAccountData` on the sequencer prunes the deleted account's application
-//! ciphertext, so a member that has not fetched one of its messages can never decrypt,
-//! show or witness-archive it. The `seq` skeleton, digests and I13 receipt stay, and each
-//! home the messages were fanned out to is queued the same signed entries-pruned notice
-//! as an ACK prune. Its `accountDeletedEntry` is the sequencer's signed evidence, served
-//! to every device of a current member DID, so even a fresh device can hide the deleted
-//! account's restored history.
+//! Account deletion on the MLS sequencer prunes the deleted account's application
+//! ciphertext and sequences `accountDeletedEntry` signed evidence with I13 authority,
+//! serving it to every device of a current member DID and paging past 100 entries.
 #![cfg(feature = "test-support")]
 
 mod common;
@@ -15,9 +11,11 @@ use catbird_server::{
         seed_clean_slate_application_fixture, seed_remote_clean_slate_application_fixture,
         CleanSlateApplicationFixture,
     },
-    federation::receipt::{AccountDeletion, I13ReceiptSigner},
-    federation::space_read_relay::test_car_builder::build_signed_repo_car,
-    labyrinth::repo::retention::delete_account_data_with_conversations,
+    federation::account_deletion::{
+        delete_account_data_with_conversations, delete_account_data_with_evidence,
+    },
+    federation::device_repo_proof::test_car_builder::build_signed_repo_car,
+    federation::receipt::{AccountDeletion, AccountDeletionEvidence, I13ReceiptSigner},
 };
 use chrono::{DateTime, Utc};
 use common::http_acceptance as http;
@@ -29,7 +27,6 @@ const ACCOUNT_DELETED: &str = "blue.catbird.chat.defs#accountDeletedEntry";
 const SELF_DID: &str = "did:web:ds-deletion.selfhost.example.com";
 const SELF_ENDPOINT: &str = "https://ds-deletion.selfhost.example.com";
 
-/// Every test sets the process-wide `SERVICE_DID` the acceptance router reads.
 static ENV_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -51,7 +48,7 @@ struct Sequencer {
 async fn sequencer() -> Sequencer {
     std::env::set_var("SERVICE_DID", SELF_DID);
     std::env::set_var("SELF_ENDPOINT", SELF_ENDPOINT);
-    let db = common::fresh_db::fresh_fully_migrated_db("labyrinth_srv_").await;
+    let db = common::fresh_db::fresh_fully_migrated_db("chat_acct_del_").await;
     let pool = db.connect(6).await;
     http::ensure_fence(&pool).await;
     let signer = common::proof_i13_signer();
@@ -91,7 +88,6 @@ async fn device(did: &str, device_id: Uuid) -> http::Device {
     device
 }
 
-/// The `seq` of the fixture's application, sequenced through the real `sendMessage` route.
 async fn send(s: &Sequencer, fixture: &CleanSlateApplicationFixture) -> i64 {
     let sender = device(&fixture.sender_did, fixture.sender_device_id).await;
     let body = serde_json::to_vec(&json!({ "signedRequest": fixture.signed_request })).unwrap();
@@ -128,7 +124,6 @@ async fn now(pool: &sqlx::PgPool) -> DateTime<Utc> {
         .unwrap()
 }
 
-/// `reader`'s authenticated GET of `nsid` for conversation `cid`.
 async fn read(
     s: &Sequencer,
     reader: &http::ReadDevice,
@@ -143,7 +138,6 @@ async fn read(
     http::send(s.router.clone(), reader.get(nsid, &query)).await
 }
 
-/// A fresh chat device of `did`: enrolled, but in no MLS group and entitled to no entry.
 async fn fresh_device(pool: &sqlx::PgPool, did: &str) -> http::ReadDevice {
     let fresh = device(did, Uuid::new_v4()).await;
     let read_key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
@@ -183,14 +177,12 @@ async fn fresh_device(pool: &sqlx::PgPool, did: &str) -> http::ReadDevice {
     }
 }
 
-/// The `getConversationState` ref form of a `getEntries` union entry: no `$type`.
 fn evidence(entry: &Value) -> Value {
     let mut evidence = entry.clone();
     evidence.as_object_mut().unwrap().remove("$type");
     evidence
 }
 
-/// The `accountDeletions` every reader of `cid` gets, asserting each is a member's.
 async fn account_deletions(s: &Sequencer, readers: &[&http::ReadDevice], cid: Uuid) -> Value {
     let mut served = Vec::new();
     for reader in readers {
@@ -234,7 +226,6 @@ async fn deleting_an_account_prunes_only_its_application_ciphertext() {
     );
     assert_eq!(held(&s.pool, kept.conversation_id, kept_seq).await, HELD);
 
-    // The member that never fetched the message gets its skeleton, then the deletion.
     let recipient = http::ReadDevice {
         account: device(&deleted.recipient_did, deleted.recipient_device_id).await,
         key: ed25519_dalek::SigningKey::from_bytes(&deleted.recipient_ed25519_seed),
@@ -264,7 +255,6 @@ async fn deleting_an_account_prunes_only_its_application_ciphertext() {
             && entry["deletedDid"] == deleted.sender_did.as_str()
     }));
 
-    // A retry prunes nothing more and keeps the first prune's evidence.
     delete_account_data_with_conversations(
         &s.pool,
         &deleted.sender_did,
@@ -319,7 +309,6 @@ async fn a_federated_audience_is_told_of_the_prune_and_nothing_is_pruned_without
 
     let _env = ENV_LOCK.lock().await;
     let s = sequencer().await;
-    // The recipient is homed at HOME, so the message was fanned out to HOME.
     let fixture = seed_clean_slate_application_fixture(&s.pool, false, HOME, Some([0x43; 32]))
         .await
         .unwrap();
@@ -337,12 +326,10 @@ async fn a_federated_audience_is_told_of_the_prune_and_nothing_is_pruned_without
         )
     };
 
-    // Without its S2S signer the sequencer prunes nothing it would have to tell HOME.
     std::env::remove_var("SIGNING_KEY_PEM");
     delete(None, now(&s.pool).await).await.unwrap();
     assert_eq!(held(&s.pool, cid, seq).await, HELD);
     assert!(notices(&s.pool, cid).await.is_empty());
-    // HOME is still queued the deletion entry itself, in seq order after the message.
     let fanned_out: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT payload FROM outbound_queue \
           WHERE convo_id = $1 AND target_ds_did = $2 \
@@ -364,7 +351,6 @@ async fn a_federated_audience_is_told_of_the_prune_and_nothing_is_pruned_without
     assert_eq!(deletions[0]["deletedDid"], fixture.sender_did.as_str());
     assert!(deletions[0]["seq"].as_i64() > Some(seq));
 
-    // With it, the prune and HOME's signed notice commit together.
     let pem = http::random_p256()
         .to_pkcs8_pem(LineEnding::LF)
         .unwrap()
@@ -383,7 +369,6 @@ async fn a_federated_audience_is_told_of_the_prune_and_nothing_is_pruned_without
         (&json!(SELF_DID), &json!(HOME), &json!([seq]))
     );
 
-    // A retry prunes and notifies nothing more.
     delete(Some(pem), now(&s.pool).await).await.unwrap();
     assert_eq!(held(&s.pool, cid, seq).await, pruned(at));
     assert_eq!(notices(&s.pool, cid).await.len(), 1);
@@ -409,7 +394,6 @@ async fn an_account_deletion_is_signed_evidence_every_member_device_reads_and_no
         .unwrap()
     };
 
-    // Without its #mls-receipt-1 signer the sequencer refuses the deletion whole.
     let refused =
         delete_account_data_with_conversations(&s.pool, deleted, now(&s.pool).await, None)
             .await
@@ -428,7 +412,6 @@ async fn an_account_deletion_is_signed_evidence_every_member_device_reads_and_no
         1
     );
 
-    // The member's leaf device reads the signed entry in getEntries.
     let member = http::ReadDevice {
         account: device(&fixture.recipient_did, fixture.recipient_device_id).await,
         key: ed25519_dalek::SigningKey::from_bytes(&fixture.recipient_ed25519_seed),
@@ -457,8 +440,6 @@ async fn an_account_deletion_is_signed_evidence_every_member_device_reads_and_no
     );
     assert_eq!(authority.key_id, format!("{SELF_DID}#mls-receipt-1"));
 
-    // The same evidence reaches the leaf device and a fresh device of the member
-    // DID through getConversationState, though the fresh device reads no entry.
     let fresh = fresh_device(&s.pool, &fixture.recipient_did).await;
     assert_eq!(
         account_deletions(&s, &[&member, &fresh], cid).await,
@@ -467,7 +448,6 @@ async fn an_account_deletion_is_signed_evidence_every_member_device_reads_and_no
     let (status, page) = read(&s, &fresh, "blue.catbird.chat.getEntries", cid).await;
     assert_ne!(status, StatusCode::OK, "{page}");
 
-    // A DID that is no member of the conversation reads nothing.
     let stranger = http::seed_read_device(&s.pool).await;
     let (status, body) = read(&s, &stranger, "blue.catbird.chat.getConversationState", cid).await;
     assert_ne!(status, StatusCode::OK, "{body}");
@@ -479,7 +459,6 @@ async fn a_group_mirror_serves_its_stored_deletion_evidence_to_every_member_devi
     const SEQ: &str = "did:web:ds-deletion-sequencer.example.com";
     let _env = ENV_LOCK.lock().await;
     let s = sequencer().await;
-    // This DS mirrors SEQ's group for its local member.
     let mirror = seed_remote_clean_slate_application_fixture(&s.pool, SELF_DID, SEQ, None)
         .await
         .unwrap();
@@ -490,7 +469,6 @@ async fn a_group_mirror_serves_its_stored_deletion_evidence_to_every_member_devi
     };
     assert_eq!(account_deletions(&s, &[&member], cid).await, json!([]));
 
-    // The entry SEQ signed, stored verbatim once deliverGroupEntry verified it.
     let signer = I13ReceiptSigner::new(http::random_p256(), SEQ.to_owned());
     let deletion = AccountDeletion {
         sequencer_did: SEQ.to_owned(),
@@ -525,9 +503,9 @@ async fn a_group_mirror_serves_its_stored_deletion_evidence_to_every_member_devi
     assert_eq!(verified, deletion);
 }
 
-const DELETE_ACCOUNT_DATA: &str = "blue.catbird.partridge.deleteAccountData";
-/// The name that replaces [`DELETE_ACCOUNT_DATA`]. Both run the same deletion.
-const CHAT_DELETE_ACCOUNT_DATA: &str = "blue.catbird.chat.deleteAccountData";
+const DELETE_ACCOUNT_DATA: &str = "blue.catbird.chat.deleteAccountData";
+/// The endpoint that ran this deletion before. This server no longer serves it.
+const FORMER_DELETE_ACCOUNT_DATA: &str = "blue.catbird.partridge.deleteAccountData";
 
 /// A service-auth token `device`'s DID signs for `nsid`, issued at `iat` and
 /// valid for `lifetime` seconds.
@@ -551,7 +529,7 @@ fn service_token(device: &http::Device, nsid: &str, iat: i64, lifetime: i64) -> 
     format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
 }
 
-/// One signed `deleteAccountData`: the device's `labyrinthWriteBody` and signature,
+/// One signed `deleteAccountData`: the device's write body and signature,
 /// plus optional base64url key and revocation proofs. Each request carries a fresh service-auth token.
 struct SignedDeletion {
     endpoint: &'static str,
@@ -658,8 +636,8 @@ impl SignedDeletion {
     }
 }
 
-/// The real Labyrinth and chat routers over `s`'s database, with the sequencer's receipt signer.
-async fn labyrinth(s: &Sequencer) -> Router {
+/// The real chat router over `s`'s database, with the sequencer's receipt signer.
+async fn app(s: &Sequencer) -> Router {
     let resolver = std::sync::Arc::new(catbird_server::federation::DsResolver::new(
         s.pool.clone(),
         reqwest::Client::new(),
@@ -668,10 +646,10 @@ async fn labyrinth(s: &Sequencer) -> Router {
         None,
         300,
     ));
-    labyrinth_with_resolver(s, resolver).await
+    app_with_resolver(s, resolver).await
 }
 
-async fn labyrinth_with_resolver(
+async fn app_with_resolver(
     s: &Sequencer,
     resolver: std::sync::Arc<catbird_server::federation::DsResolver>,
 ) -> Router {
@@ -680,12 +658,10 @@ async fn labyrinth_with_resolver(
         move |runtime| runtime.with_resolver(resolver),
     )
     .await;
-    catbird_server::handlers::labyrinth::labyrinth_router::<http::TestState>()
-        .merge(catbird_server::handlers::chat::chat_router::<http::TestState>())
-        .with_state(http::TestState {
-            pool: s.pool.clone(),
-            runtime,
-        })
+    catbird_server::handlers::chat::chat_router::<http::TestState>().with_state(http::TestState {
+        pool: s.pool.clone(),
+        runtime,
+    })
 }
 
 fn signed_device_record_car(
@@ -783,15 +759,6 @@ async fn deletion_rows(pool: &sqlx::PgPool, cid: Uuid) -> i64 {
 
 #[tokio::test]
 async fn a_signed_deletion_carries_the_devices_exact_write_and_key_proof_and_replays_once() {
-    assert_deletion_carries_exact_evidence_and_replays_once(DELETE_ACCOUNT_DATA).await;
-}
-
-#[tokio::test]
-async fn a_chat_named_deletion_carries_the_devices_exact_write_and_replays_once() {
-    assert_deletion_carries_exact_evidence_and_replays_once(CHAT_DELETE_ACCOUNT_DATA).await;
-}
-
-async fn assert_deletion_carries_exact_evidence_and_replays_once(endpoint: &'static str) {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     let _env = ENV_LOCK.lock().await;
     let s = sequencer().await;
@@ -799,7 +766,7 @@ async fn assert_deletion_carries_exact_evidence_and_replays_once(endpoint: &'sta
         .await
         .unwrap();
     let cid = fixture.conversation_id;
-    let lab = labyrinth(&s).await;
+    let router = app(&s).await;
     let sender = device(&fixture.sender_did, fixture.sender_device_id).await;
     let chat_key = ed25519_dalek::SigningKey::from_bytes(&fixture.sender_ed25519_seed);
     let key_proof = signed_device_record_car(&sender, &chat_key);
@@ -811,28 +778,28 @@ async fn assert_deletion_carries_exact_evidence_and_replays_once(endpoint: &'sta
         URL_SAFE_NO_PAD.encode(vec![0_u8; 16_385]),
     ] {
         let refused = SignedDeletion::new_for(
-            endpoint,
+            DELETE_ACCOUNT_DATA,
             &sender,
             &chat_key,
             [0xB0; 16],
             Some(bad.clone()),
             None,
         );
-        let (status, body) = http::send(lab.clone(), refused.request(&sender)).await;
+        let (status, body) = http::send(router.clone(), refused.request(&sender)).await;
         assert_eq!(
             (status, body["error"].as_str()),
             (StatusCode::BAD_REQUEST, Some("InvalidRequest")),
             "{body}"
         );
         let refused_rev = SignedDeletion::new_for(
-            endpoint,
+            DELETE_ACCOUNT_DATA,
             &sender,
             &chat_key,
             [0xB1; 16],
             Some(URL_SAFE_NO_PAD.encode(&key_proof)),
             Some(bad),
         );
-        let (status, body) = http::send(lab.clone(), refused_rev.request(&sender)).await;
+        let (status, body) = http::send(router.clone(), refused_rev.request(&sender)).await;
         assert_eq!(
             (status, body["error"].as_str()),
             (StatusCode::BAD_REQUEST, Some("InvalidRequest")),
@@ -843,7 +810,7 @@ async fn assert_deletion_carries_exact_evidence_and_replays_once(endpoint: &'sta
 
     let op_id = [0xDA; 16];
     let mut signed = SignedDeletion::new_for(
-        endpoint,
+        DELETE_ACCOUNT_DATA,
         &sender,
         &chat_key,
         op_id,
@@ -858,7 +825,7 @@ async fn assert_deletion_carries_exact_evidence_and_replays_once(endpoint: &'sta
         signed.signed_at,
     );
     signed.revocation_proof = Some(URL_SAFE_NO_PAD.encode(&revocation_proof));
-    let (status, body) = http::send(lab.clone(), signed.request(&sender)).await;
+    let (status, body) = http::send(router.clone(), signed.request(&sender)).await;
     assert_eq!((status, &body), (StatusCode::OK, &json!({})));
     assert_eq!(deletion_rows(&s.pool, cid).await, 1);
 
@@ -891,7 +858,7 @@ async fn assert_deletion_carries_exact_evidence_and_replays_once(endpoint: &'sta
     );
 
     // The identical request replays its recorded answer and sequences nothing more.
-    let (status, body) = http::send(lab.clone(), signed.request(&sender)).await;
+    let (status, body) = http::send(router.clone(), signed.request(&sender)).await;
     assert_eq!((status, &body), (StatusCode::OK, &json!({})));
     assert_eq!(deletion_rows(&s.pool, cid).await, 1);
     let (_, again) = read(&s, &member, "blue.catbird.chat.getEntries", cid).await;
@@ -908,15 +875,6 @@ async fn assert_deletion_carries_exact_evidence_and_replays_once(endpoint: &'sta
 
 #[tokio::test]
 async fn hosted_deletion_keeps_the_pds_when_peer_jobs_are_pending_failed_or_gone() {
-    assert_hosted_deletion_waits_for_peers(DELETE_ACCOUNT_DATA).await;
-}
-
-#[tokio::test]
-async fn hosted_chat_named_deletion_keeps_the_pds_until_peers_are_done() {
-    assert_hosted_deletion_waits_for_peers(CHAT_DELETE_ACCOUNT_DATA).await;
-}
-
-async fn assert_hosted_deletion_waits_for_peers(endpoint: &'static str) {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use p256::pkcs8::{EncodePrivateKey, LineEnding};
 
@@ -925,12 +883,12 @@ async fn assert_hosted_deletion_waits_for_peers(endpoint: &'static str) {
     let f = seed_clean_slate_application_fixture(&s.pool, false, SELF_DID, Some([0x45; 32]))
         .await
         .unwrap();
-    let lab = labyrinth(&s).await;
+    let router = app(&s).await;
     let sender = device(&f.sender_did, f.sender_device_id).await;
     let key = ed25519_dalek::SigningKey::from_bytes(&f.sender_ed25519_seed);
     let op = [0x38; 16];
     let mut signed = SignedDeletion::new_for(
-        endpoint,
+        DELETE_ACCOUNT_DATA,
         &sender,
         &key,
         op,
@@ -973,7 +931,7 @@ async fn assert_hosted_deletion_waits_for_peers(endpoint: &'static str) {
             .unwrap()
             .as_str(),
     );
-    let (status, reply) = http::send(lab.clone(), hosted()).await;
+    let (status, reply) = http::send(router.clone(), hosted()).await;
     if let Some(previous) = previous {
         std::env::set_var("SIGNING_KEY_PEM", previous);
     } else {
@@ -985,9 +943,9 @@ async fn assert_hosted_deletion_waits_for_peers(endpoint: &'static str) {
 
     // The locally completed standalone contract remains idempotent; its cached reply
     // must never be replayed as permission for the stronger hosted operation.
-    let (status, reply) = http::send(lab.clone(), signed.request(&sender)).await;
+    let (status, reply) = http::send(router.clone(), signed.request(&sender)).await;
     assert_eq!((status, reply), (StatusCode::OK, json!({})));
-    let (status, reply) = http::send(lab.clone(), hosted()).await;
+    let (status, reply) = http::send(router.clone(), hosted()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(reply["error"], "PeerErasurePending");
     let id = format!(
@@ -1002,7 +960,7 @@ async fn assert_hosted_deletion_waits_for_peers(endpoint: &'static str) {
         .unwrap()
         .rows_affected();
     assert_eq!(count, 1);
-    let (_, reply) = http::send(lab.clone(), hosted()).await;
+    let (_, reply) = http::send(router.clone(), hosted()).await;
     assert_eq!(reply["error"], "PeerErasureUnverified", "{reply}");
     // Even a first-hop success would not prove that its downstream mirrors erased data.
     sqlx::query("UPDATE public.outbound_queue SET status='delivered' WHERE id=$1")
@@ -1010,24 +968,23 @@ async fn assert_hosted_deletion_waits_for_peers(endpoint: &'static str) {
         .execute(&s.pool)
         .await
         .unwrap();
-    let (_, reply) = http::send(lab.clone(), hosted()).await;
+    let (_, reply) = http::send(router.clone(), hosted()).await;
     assert_eq!(reply["error"], "PeerErasureUnverified", "{reply}");
     sqlx::query("DELETE FROM public.outbound_queue WHERE id=$1")
         .bind(&id)
         .execute(&s.pool)
         .await
         .unwrap();
-    let (status, reply) = http::send(lab, hosted()).await;
+    let (status, reply) = http::send(router, hosted()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(reply["error"], "PeerErasureUnverified", "{reply}");
     assert_eq!(deletion_rows(&s.pool, f.conversation_id).await, 1);
 }
 
-/// A request counts only for the name it signs and its token carries, an `operationId`
-/// spent under one name is spent under both, and a finished deletion never runs again,
-/// even after its stored answer expired.
+/// A request counts only for the name it signs and its token carries, and a finished
+/// deletion never runs again, even after its stored answer expired.
 #[tokio::test]
-async fn the_two_deletion_names_never_stand_in_for_each_other() {
+async fn a_deletion_counts_only_for_its_own_name_and_never_runs_twice() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     let _env = ENV_LOCK.lock().await;
     let s = sequencer().await;
@@ -1035,7 +992,7 @@ async fn the_two_deletion_names_never_stand_in_for_each_other() {
         .await
         .unwrap();
     let cid = fixture.conversation_id;
-    let app = labyrinth(&s).await;
+    let router = app(&s).await;
     let sender = device(&fixture.sender_did, fixture.sender_device_id).await;
     let chat_key = ed25519_dalek::SigningKey::from_bytes(&fixture.sender_ed25519_seed);
     let key_proof = URL_SAFE_NO_PAD.encode(signed_device_record_car(&sender, &chat_key));
@@ -1060,74 +1017,65 @@ async fn the_two_deletion_names_never_stand_in_for_each_other() {
     };
     let minted_for = |endpoint| service_token(&sender, endpoint, Utc::now().timestamp(), 60);
 
-    for (called, other) in [
-        (CHAT_DELETE_ACCOUNT_DATA, DELETE_ACCOUNT_DATA),
-        (DELETE_ACCOUNT_DATA, CHAT_DELETE_ACCOUNT_DATA),
-    ] {
-        // The signature names the other endpoint.
-        let mut foreign_signature = signed_for(other);
-        foreign_signature.endpoint = called;
-        let request = foreign_signature.request_with(&minted_for(called));
-        let (status, body) = http::send(app.clone(), request).await;
-        assert!(status.is_client_error(), "{called}: {status} {body}");
-        // The service token names the other endpoint.
-        let request = signed_for(called).request_with(&minted_for(other));
-        let (status, body) = http::send(app.clone(), request).await;
-        assert!(status.is_client_error(), "{called}: {status} {body}");
-        assert_eq!(deletion_rows(&s.pool, cid).await, 0);
-    }
+    // The signature names the endpoint that ran this deletion before.
+    let mut foreign_signature = signed_for(FORMER_DELETE_ACCOUNT_DATA);
+    foreign_signature.endpoint = DELETE_ACCOUNT_DATA;
+    let request = foreign_signature.request_with(&minted_for(DELETE_ACCOUNT_DATA));
+    let (status, body) = http::send(router.clone(), request).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("InvalidRequest")),
+        "{body}"
+    );
+    // The service token names it.
+    let request =
+        signed_for(DELETE_ACCOUNT_DATA).request_with(&minted_for(FORMER_DELETE_ACCOUNT_DATA));
+    let (status, body) = http::send(router.clone(), request).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("NotAuthorized")),
+        "{body}"
+    );
+    assert_eq!(deletion_rows(&s.pool, cid).await, 0);
 
-    let chat_named = signed_for(CHAT_DELETE_ACCOUNT_DATA);
-    let (status, body) = http::send(app.clone(), chat_named.request(&sender)).await;
+    let signed = signed_for(DELETE_ACCOUNT_DATA);
+    let (status, body) = http::send(router.clone(), signed.request(&sender)).await;
     assert_eq!((status, &body), (StatusCode::OK, &json!({})));
     assert_eq!(deletion_rows(&s.pool, cid).await, 1);
     let records = || async {
-        sqlx::query_as::<_, (i64, i64)>(
-            "SELECT (SELECT count(*) FROM chat.account_deletion_receipts WHERE owner_did = $1),
-                    (SELECT count(*) FROM partridge.operations WHERE owner_did = $1)",
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM chat.account_deletion_receipts WHERE owner_did = $1",
         )
         .bind(&sender.did)
         .fetch_one(&s.pool)
         .await
         .unwrap()
     };
-    assert_eq!(
-        records().await,
-        (1, 0),
-        "the chat name keeps its own records"
-    );
+    assert_eq!(records().await, 1);
 
+    // The same operation under a new signature replays the stored answer.
     let request = signed_for(DELETE_ACCOUNT_DATA).request(&sender);
-    let (status, body) = http::send(app.clone(), request).await;
-    assert_eq!(
-        (status, body["error"].as_str()),
-        (StatusCode::CONFLICT, Some("IdempotencyConflict")),
-        "{body}"
-    );
+    let (status, body) = http::send(router.clone(), request).await;
+    assert_eq!((status, &body), (StatusCode::OK, &json!({})));
+    assert_eq!(deletion_rows(&s.pool, cid).await, 1);
 
     // The stored answer lasts 7 days.
-    let run_gc = catbird_server::labyrinth::repo::retention::run_gc;
+    let run_gc = catbird_server::federation::account_deletion::run_gc;
     let now = now(&s.pool).await;
     run_gc(&s.pool, now + chrono::Duration::days(6), 500)
         .await
         .unwrap();
-    assert_eq!(records().await, (1, 0));
+    assert_eq!(records().await, 1);
     let swept = run_gc(&s.pool, now + chrono::Duration::days(8), 500)
         .await
         .unwrap();
     assert!(swept.account_deletion_receipts >= 1, "{swept:?}");
-    assert_eq!(records().await, (0, 0));
+    assert_eq!(records().await, 0);
 
-    // Without it, the claim still stops the same operation under either name.
-    for endpoint in [DELETE_ACCOUNT_DATA, CHAT_DELETE_ACCOUNT_DATA] {
-        let request = signed_for(endpoint).request(&sender);
-        let (status, body) = http::send(app.clone(), request).await;
-        assert_eq!((status, &body), (StatusCode::OK, &json!({})), "{endpoint}");
-        assert_eq!(deletion_rows(&s.pool, cid).await, 1, "{endpoint}");
-        run_gc(&s.pool, now + chrono::Duration::days(8), 500)
-            .await
-            .unwrap();
-    }
+    // Without it, the claim still stops the same operation.
+    let (status, body) = http::send(router, signed_for(DELETE_ACCOUNT_DATA).request(&sender)).await;
+    assert_eq!((status, &body), (StatusCode::OK, &json!({})));
+    assert_eq!(deletion_rows(&s.pool, cid).await, 1);
 }
 
 #[tokio::test]
@@ -1238,8 +1186,8 @@ async fn deletion_fetches_a_missing_device_proof_before_purge_and_replays_withou
             }))
         })),
     );
-    let lab = labyrinth_with_resolver(&s, resolver).await;
-    let (status, body) = http::send(lab.clone(), signed.request(&sender)).await;
+    let router = app_with_resolver(&s, resolver).await;
+    let (status, body) = http::send(router.clone(), signed.request(&sender)).await;
     assert_eq!((status, &body), (StatusCode::OK, &json!({})));
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     let member = http::ReadDevice {
@@ -1265,7 +1213,7 @@ async fn deletion_fetches_a_missing_device_proof_before_purge_and_replays_withou
     assert_eq!(ev.key_proof, Some(car));
     assert_eq!(ev.revocation_proof, Some(rev_car));
 
-    let (status, body) = http::send(lab, signed.request(&sender)).await;
+    let (status, body) = http::send(router, signed.request(&sender)).await;
     assert_eq!((status, &body), (StatusCode::OK, &json!({})));
     assert_eq!(
         hits.load(Ordering::SeqCst),
@@ -1278,7 +1226,7 @@ async fn deletion_fetches_a_missing_device_proof_before_purge_and_replays_withou
 async fn a_never_enrolled_account_deletion_fails_closed_without_spending_the_nonce() {
     let _env = ENV_LOCK.lock().await;
     let s = sequencer().await;
-    let lab = labyrinth(&s).await;
+    let router = app(&s).await;
     // A DID whose DID document resolves but that never enrolled a chat device.
     let never = device(&http::random_did(), Uuid::new_v4()).await;
     let bare = |token: String| {
@@ -1290,7 +1238,7 @@ async fn a_never_enrolled_account_deletion_fails_closed_without_spending_the_non
     };
     for _ in 0..2 {
         let token = service_token(&never, DELETE_ACCOUNT_DATA, Utc::now().timestamp(), 60);
-        let (status, body) = http::send(lab.clone(), bare(token)).await;
+        let (status, body) = http::send(router.clone(), bare(token)).await;
         assert_eq!(
             (status, body["error"].as_str()),
             (StatusCode::UNAUTHORIZED, Some("NotAuthorized")),
@@ -1300,14 +1248,14 @@ async fn a_never_enrolled_account_deletion_fails_closed_without_spending_the_non
     // A client that believes it enrolled signs with a key this DS never saw.
     let unknown_key = ed25519_dalek::SigningKey::from_bytes(&[0x7E; 32]);
     let signed = SignedDeletion::new(&never, &unknown_key, [0x7E; 16], None);
-    let (status, body) = http::send(lab.clone(), signed.request(&never)).await;
+    let (status, body) = http::send(router.clone(), signed.request(&never)).await;
     assert_eq!(
         (status, body["error"].as_str()),
         (StatusCode::UNAUTHORIZED, Some("NotAuthorized")),
         "{body}"
     );
     // Without a valid service-auth token nothing is admitted.
-    let (status, _) = http::send(lab.clone(), bare("not-a-token".to_owned())).await;
+    let (status, _) = http::send(router.clone(), bare("not-a-token".to_owned())).await;
     assert_ne!(status, StatusCode::OK);
     let principal_rows: i64 =
         sqlx::query_scalar("SELECT count(*) FROM chat.principals WHERE user_did = $1")
@@ -1330,7 +1278,7 @@ async fn a_never_enrolled_account_deletion_fails_closed_without_spending_the_non
         .unwrap();
     let sender = device(&fixture.sender_did, fixture.sender_device_id).await;
     let token = service_token(&sender, DELETE_ACCOUNT_DATA, Utc::now().timestamp(), 60);
-    let (status, body) = http::send(lab.clone(), bare(token)).await;
+    let (status, body) = http::send(router.clone(), bare(token)).await;
     assert_eq!(
         (status, body["error"].as_str()),
         (StatusCode::BAD_REQUEST, Some("InvalidRequest")),
@@ -1385,7 +1333,7 @@ async fn a_principal_without_a_device_cannot_claim_empty_account_deletion() {
         .header("authorization", format!("Bearer {token}"))
         .body(axum::body::Body::from("{}"))
         .unwrap();
-    let (status, body) = http::send(labyrinth(&s).await, request).await;
+    let (status, body) = http::send(app(&s).await, request).await;
     assert_eq!(
         (status, body["error"].as_str()),
         (StatusCode::UNAUTHORIZED, Some("NotAuthorized")),
@@ -1425,7 +1373,7 @@ async fn a_device_less_remote_group_member_cannot_emit_unsigned_deletion_relay()
         .header("authorization", format!("Bearer {token}"))
         .body(axum::body::Body::from("{}"))
         .unwrap();
-    let (status, body) = http::send(labyrinth(&s).await, request).await;
+    let (status, body) = http::send(app(&s).await, request).await;
     assert_eq!(
         (status, body["error"].as_str()),
         (StatusCode::UNAUTHORIZED, Some("NotAuthorized")),
@@ -1448,7 +1396,7 @@ async fn service_auth_admits_a_pre_minted_token_after_the_pds_repo_is_deleted() 
     use base64::Engine as _;
     let _env = ENV_LOCK.lock().await;
     let s = sequencer().await;
-    let lab = labyrinth(&s).await;
+    let router = app(&s).await;
     let fixture = seed_clean_slate_application_fixture(&s.pool, false, SELF_DID, Some([0x47; 32]))
         .await
         .unwrap();
@@ -1480,7 +1428,7 @@ async fn service_auth_admits_a_pre_minted_token_after_the_pds_repo_is_deleted() 
         Utc::now().timestamp() - 30,
         60,
     );
-    let (status, body) = http::send(lab.clone(), without_proof.request_with(&pre_minted)).await;
+    let (status, body) = http::send(router.clone(), without_proof.request_with(&pre_minted)).await;
     assert_eq!(
         (status, body["error"].as_str()),
         (StatusCode::SERVICE_UNAVAILABLE, Some("ServiceUnavailable")),
@@ -1507,7 +1455,7 @@ async fn service_auth_admits_a_pre_minted_token_after_the_pds_repo_is_deleted() 
         Some(proof_header.clone()),
         Some(rev_header.clone()),
     );
-    let (status, body) = http::send(lab.clone(), changed_intent.request_with(&pre_minted)).await;
+    let (status, body) = http::send(router.clone(), changed_intent.request_with(&pre_minted)).await;
     assert_eq!(
         (status, body["error"].as_str()),
         (StatusCode::UNAUTHORIZED, Some("NotAuthorized")),
@@ -1522,10 +1470,10 @@ async fn service_auth_admits_a_pre_minted_token_after_the_pds_repo_is_deleted() 
         key_proof: Some(proof_header),
         revocation_proof: Some(rev_header),
     };
-    let (status, body) = http::send(lab.clone(), signed.request_with(&pre_minted)).await;
+    let (status, body) = http::send(router.clone(), signed.request_with(&pre_minted)).await;
     assert_eq!((status, &body), (StatusCode::OK, &json!({})));
     assert_eq!(deletion_rows(&s.pool, fixture.conversation_id).await, 1);
-    let (status, body) = http::send(lab, signed.request_with(&pre_minted)).await;
+    let (status, body) = http::send(router, signed.request_with(&pre_minted)).await;
     assert_eq!((status, &body), (StatusCode::OK, &json!({})));
     assert_eq!(deletion_rows(&s.pool, fixture.conversation_id).await, 1);
 }
@@ -1605,14 +1553,14 @@ async fn deletion_missing_device_revocation_fails_retryably_without_purge() {
             }))
         })),
     );
-    let lab = labyrinth_with_resolver(&s, resolver).await;
+    let router = app_with_resolver(&s, resolver).await;
     let signed = SignedDeletion::new(
         &sender,
         &chat_key,
         [0x88; 16],
         Some(URL_SAFE_NO_PAD.encode(&key_proof)),
     );
-    let (status, body) = http::send(lab, signed.request(&sender)).await;
+    let (status, body) = http::send(router, signed.request(&sender)).await;
     assert_eq!(
         (status, body["error"].as_str()),
         (StatusCode::SERVICE_UNAVAILABLE, Some("ServiceUnavailable")),
@@ -1719,8 +1667,8 @@ async fn deletion_rejects_sibling_revoked_device_non_retryably_without_purge() {
             }))
         })),
     );
-    let lab = labyrinth_with_resolver(&s, resolver).await;
-    let (status, body) = http::send(lab, signed.request(&sender)).await;
+    let router = app_with_resolver(&s, resolver).await;
+    let (status, body) = http::send(router, signed.request(&sender)).await;
     assert_eq!(
         (status, body["error"].as_str()),
         (StatusCode::UNAUTHORIZED, Some("DeviceRevoked")),
@@ -1735,7 +1683,7 @@ async fn supplied_malformed_proofs_return_400_and_retry_past_300s_with_prior_cre
 
     let _env = ENV_LOCK.lock().await;
     let s = sequencer().await;
-    let lab = labyrinth(&s).await;
+    let router = app(&s).await;
     let fixture = seed_clean_slate_application_fixture(&s.pool, false, SELF_DID, Some([0x51; 32]))
         .await
         .unwrap();
@@ -1761,7 +1709,7 @@ async fn supplied_malformed_proofs_return_400_and_retry_past_300s_with_prior_cre
         Some(URL_SAFE_NO_PAD.encode(b"not-a-car-archive")),
         None,
     );
-    let (status, body) = http::send(lab.clone(), bad_key.request(&sender)).await;
+    let (status, body) = http::send(router.clone(), bad_key.request(&sender)).await;
     assert_eq!(
         (status, body["error"].as_str()),
         (StatusCode::BAD_REQUEST, Some("InvalidRequest")),
@@ -1774,7 +1722,7 @@ async fn supplied_malformed_proofs_return_400_and_retry_past_300s_with_prior_cre
         Some(URL_SAFE_NO_PAD.encode(&key_proof)),
         Some(URL_SAFE_NO_PAD.encode(b"not-a-car-archive")),
     );
-    let (status, body) = http::send(lab.clone(), bad_rev.request(&sender)).await;
+    let (status, body) = http::send(router.clone(), bad_rev.request(&sender)).await;
     assert_eq!(
         (status, body["error"].as_str()),
         (StatusCode::BAD_REQUEST, Some("InvalidRequest")),
@@ -1797,7 +1745,7 @@ async fn supplied_malformed_proofs_return_400_and_retry_past_300s_with_prior_cre
         Some(URL_SAFE_NO_PAD.encode(&key_proof)),
         Some(URL_SAFE_NO_PAD.encode(&future_rev_car)),
     );
-    let (status, body) = http::send(lab.clone(), future_rev.request(&sender)).await;
+    let (status, body) = http::send(router.clone(), future_rev.request(&sender)).await;
     assert_eq!(
         (status, body["error"].as_str()),
         (StatusCode::UNAUTHORIZED, Some("DeviceRevoked")),
@@ -1813,7 +1761,7 @@ async fn supplied_malformed_proofs_return_400_and_retry_past_300s_with_prior_cre
         Some(URL_SAFE_NO_PAD.encode(&key_proof)),
         Some(URL_SAFE_NO_PAD.encode(&rev_proof)),
     );
-    let (status, body) = http::send(lab, retried.request(&sender)).await;
+    let (status, body) = http::send(router, retried.request(&sender)).await;
     assert_eq!((status, &body), (StatusCode::OK, &json!({})));
     assert_eq!(deletion_rows(&s.pool, fixture.conversation_id).await, 1);
 }
@@ -1824,7 +1772,7 @@ async fn second_device_with_a_distinct_deletion_sequences_a_new_cutoff() {
 
     let _env = ENV_LOCK.lock().await;
     let s = sequencer().await;
-    let lab = labyrinth(&s).await;
+    let router = app(&s).await;
     let fixture = seed_clean_slate_application_fixture(&s.pool, false, SELF_DID, Some([0x53; 32]))
         .await
         .unwrap();
@@ -1910,11 +1858,11 @@ async fn second_device_with_a_distinct_deletion_sequences_a_new_cutoff() {
     );
     del2.revocation_proof = Some(URL_SAFE_NO_PAD.encode(&rp2));
 
-    let (status, body) = http::send(lab.clone(), del1.request(&sender1)).await;
+    let (status, body) = http::send(router.clone(), del1.request(&sender1)).await;
     assert_eq!((status, &body), (StatusCode::OK, &json!({})));
     assert_eq!(deletion_rows(&s.pool, cid).await, 1);
 
-    let (status, body) = http::send(lab, del2.request(&sender2)).await;
+    let (status, body) = http::send(router, del2.request(&sender2)).await;
     assert_eq!((status, &body), (StatusCode::OK, &json!({})));
     assert_eq!(
         deletion_rows(&s.pool, cid).await,
@@ -1939,6 +1887,156 @@ async fn second_device_with_a_distinct_deletion_sequences_a_new_cutoff() {
     );
 }
 
+/// A backup and Space records that this server kept before those services moved out are
+/// erased with the account, and the recovery share leaves a tombstone. The erasure also
+/// works once those tables are gone.
+#[tokio::test]
+async fn a_deletion_erases_what_the_former_hosts_left_here() {
+    let _env = ENV_LOCK.lock().await;
+    let s = sequencer().await;
+    let fixture = seed_clean_slate_application_fixture(&s.pool, false, SELF_DID, Some([0x4A; 32]))
+        .await
+        .unwrap();
+    let (did, other) = (&fixture.sender_did, &fixture.recipient_did);
+    let space = "at:space/former-host/test";
+    // Only this account's rows matter here, not the Space around them.
+    let mut tx = s.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for (n, owner) in [(1_u8, did), (2, other)] {
+        sqlx::query(
+            "INSERT INTO partridge.recovery_shares \
+               (owner_did, vdevice_id, mechanism, encrypted_share, nonce, kek_key_id, \
+                fetch_verifier, created_by_device_id, created_at) \
+             VALUES ($1, $2, 'passkey', $3, $4, 'test-kek-1', $5, $6, now())",
+        )
+        .bind(owner)
+        .bind([n; 16].as_slice())
+        .bind([0x66_u8; 48].as_slice())
+        .bind([0x77_u8; 12].as_slice())
+        .bind([0x55_u8; 32].as_slice())
+        .bind(Uuid::new_v4())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO partridge.epoch_heads \
+               (did, epoch_number, epoch_head, previous_epoch_head, epoch_public, \
+                epoch_public_bytes, attestation_key_id, received_at) \
+             VALUES ($1, 0, $2, NULL, '{\"epochNumber\":0}'::jsonb, 17, 'test-key', now())",
+        )
+        .bind(owner)
+        .bind([n; 32].as_slice())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO chat.managed_space_members \
+               (space_uri, member_did, can_read, can_write, updated_at) \
+             VALUES ($1, $2, true, false, now())",
+        )
+        .bind(space)
+        .bind(owner)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO chat.conversation_space_writers \
+               (space_uri, writer_did, repo_rev, space_rev, data_cid, updated_at) \
+             VALUES ($1, $2, '3l2aaaaaaaaaa', $3, $4, now())",
+        )
+        .bind(space)
+        .bind(owner)
+        .bind(format!("3l2aaaaaaaaa{}", char::from(b'a' + n)))
+        .bind([n; 32].as_slice())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO chat.conversation_space_records \
+               (space_uri, writer_did, collection, rkey, cid, record_cbor, repo_rev, updated_at) \
+             VALUES ($1, $2, 'blue.catbird.partridge.batch', 'self', 'test-cid', $3, \
+                     '3l2aaaaaaaaaa', now())",
+        )
+        .bind(space)
+        .bind(owner)
+        .bind([0xA0_u8].as_slice())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO chat.space_credential_jtis \
+               (jti, space_uri, writer_did, expires_at, created_at) \
+             VALUES ($1, $2, $3, now() + interval '1 hour', now())",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(space)
+        .bind(owner)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    sqlx::query("SET LOCAL session_replication_role = 'origin'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let at = now(&s.pool).await;
+    delete_account_data_with_conversations(&s.pool, did, at, Some(&s.signer))
+        .await
+        .unwrap();
+    let left = |owner: String| {
+        let pool = s.pool.clone();
+        async move {
+            sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64)>(
+                "SELECT (SELECT count(*) FROM partridge.recovery_shares \
+                          WHERE owner_did = $1 AND encrypted_share IS NOT NULL), \
+                        (SELECT count(*) FROM partridge.epoch_heads WHERE did = $1), \
+                        (SELECT count(*) FROM chat.managed_space_members WHERE member_did = $1), \
+                        (SELECT count(*) FROM chat.conversation_space_writers \
+                          WHERE writer_did = $1 AND space_uri = 'at:space/former-host/test'), \
+                        (SELECT count(*) FROM chat.conversation_space_records WHERE writer_did = $1), \
+                        (SELECT count(*) FROM chat.space_credential_jtis \
+                          WHERE writer_did = $1 AND revoked_at IS NULL)",
+            )
+            .bind(owner)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(left(did.clone()).await, (0, 0, 0, 0, 0, 0));
+    assert_eq!(
+        left(other.clone()).await,
+        (1, 1, 1, 1, 1, 1),
+        "others keep theirs"
+    );
+    let tombstones: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM partridge.recovery_shares s \
+           JOIN partridge.recovery_share_events e USING (owner_did, vdevice_id) \
+          WHERE s.owner_did = $1 AND s.deleted_at IS NOT NULL AND e.kind = 'purge'",
+    )
+    .bind(did)
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+    assert_eq!(tombstones, 1);
+
+    for statement in [
+        "DROP SCHEMA partridge CASCADE",
+        "DROP TABLE chat.conversation_space_records, chat.managed_space_members, \
+                    chat.conversation_space_writers, chat.space_credential_jtis CASCADE",
+    ] {
+        sqlx::query(statement).execute(&s.pool).await.unwrap();
+    }
+    delete_account_data_with_conversations(&s.pool, other, at, Some(&s.signer))
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn deletion_inventory_pages_past_one_hundred_entries_without_omission() {
     let _env = ENV_LOCK.lock().await;
@@ -1950,16 +2048,15 @@ async fn deletion_inventory_pages_past_one_hundred_entries_without_omission() {
     let at = now(&s.pool).await;
     let key = ed25519_dalek::SigningKey::from_bytes(&fixture.sender_ed25519_seed);
     for n in 0..101_u128 {
-        let evidence =
-            catbird_server::federation::receipt::AccountDeletionEvidence::signed_for_test(
-                &key,
-                fixture.sender_device_id,
-                n.to_be_bytes(),
-                at,
-                0,
-                None,
-            );
-        catbird_server::labyrinth::repo::retention::delete_account_data_with_evidence(
+        let evidence = AccountDeletionEvidence::signed_for_test(
+            &key,
+            fixture.sender_device_id,
+            n.to_be_bytes(),
+            at,
+            0,
+            None,
+        );
+        delete_account_data_with_evidence(
             &s.pool,
             &fixture.sender_did,
             at,
@@ -2000,9 +2097,6 @@ async fn deletion_inventory_pages_past_one_hundred_entries_without_omission() {
     assert_eq!(seqs.len(), 101);
     assert!(seqs.windows(2).all(|s| s[0] < s[1]));
 
-    // WP-2 regression: `getEntries?includeState=true` WITHOUT `deletionsAfter` must default
-    // `deletionsAfter` to `0` rather than failing `getEntries` with HTTP 400 when >100
-    // `accountDeletions` exist, returning page 1 (100 items) + `deletionsCursor`.
     let wp2_query = format!(
         "actorDeviceId={}&conversationId={cid}&afterSeq=0&limit=50&includeState=true",
         reader.device_id

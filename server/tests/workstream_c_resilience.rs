@@ -1318,16 +1318,6 @@ async fn p2_5a_dead_sequencer_takeover_advances_generation_term_receipt_and_fano
     .unwrap();
     assert_eq!(head, (false, None, 1, 1, 0));
 
-    let space_authority: String = sqlx::query_scalar(
-        "SELECT authority_did FROM chat.conversation_spaces \
-          WHERE conversation_id = $1 AND generation = 1",
-    )
-    .bind(fixture.conversation_id)
-    .fetch_one(&beta_pool)
-    .await
-    .unwrap();
-    assert_eq!(space_authority, BETA_DS);
-
     // Verify beta.ds-signed I13 receipt cryptographically.
     assert_i13_receipt_verifies(
         &act_body["entry"],
@@ -2513,7 +2503,6 @@ async fn p2_5a_security_negatives_reject_non_admin_half_pair_mismatch_stale_and_
         DeliverGroupEntryRequest {
             conversation_id: fixture.conversation_id,
             generation: gen_num,
-            space_uri: good_delivery.space_uri.clone(),
             recipient_dids: good_delivery.recipient_dids.clone(),
             recipient_devices: good_delivery.recipient_devices.clone(),
             entry,

@@ -98,8 +98,6 @@ pub const DISPOSABLE_PREFIXES: &[&str] = &[
     "mlsds_dbtests_",
     // `tests/moderation_labels.rs`
     "moderation_labels_",
-    // `tests/labyrinth_*.rs` (via `tests/common/labyrinth_harness.rs`)
-    "labyrinth_srv_",
     // `tests/federation_hostile_peers.rs`
     "mlsds_fedpeers_",
     // `tests/get_key_packages_authz.rs`
@@ -130,7 +128,6 @@ pub const DISPOSABLE_PREFIXES: &[&str] = &[
     "chat_gate8_auth_",
     "chat_gate8_f03_",
     "chat_gate8_r4_",
-    "chat_space_host_",
     "chat_push_gw_",
     "chat_fed_relay_",
     // `src/handlers/chat/expiry_worker.rs`

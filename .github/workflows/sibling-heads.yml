@@ -239,7 +239,6 @@ jobs:
           build-contexts: |
             petrel=${{ steps.job_workspace.outputs.parent_rel }}/Petrel/rust
             petrel-catbird=${{ steps.job_workspace.outputs.parent_rel }}/PetrelCatbird
-            labyrinth=${{ steps.job_workspace.outputs.parent_rel }}/labyrinth
           tags: mls-ds-federation-test:ci
           push: false
           load: true

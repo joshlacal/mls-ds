@@ -36,7 +36,7 @@
 #
 # Limits: no PDS runs here (Swan has its own interop lab,
 # ../Swan/interop/compose.sh), so Space-host calls and device-record lookups
-# have nothing to reach. Builds need ../Petrel, ../PetrelCatbird and ../labyrinth beside
+# have nothing to reach. Builds need ../Petrel and ../PetrelCatbird beside
 # this checkout.
 
 x-ds-build: &ds-build
@@ -46,7 +46,6 @@ x-ds-build: &ds-build
   additional_contexts:
     petrel: ../Petrel/rust
     petrel-catbird: ../PetrelCatbird
-    labyrinth: ../labyrinth
 
 x-ds-environment: &ds-environment
   APP_ENV: test
@@ -57,7 +56,6 @@ x-ds-environment: &ds-environment
   CHAT_CUTOVER_ENABLED: "true"
   CHAT_CURSOR_KEY_ID: ERERERERERERERERERERERERERERERERERERERERERE
   CHAT_CURSOR_SEALING_SECRET: IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI
-  LABYRINTH_ENABLED: "true"
   FEDERATION_ENABLED: "true"
   FEDERATION_MODE: allowlist
   FEDERATION_ALLOW_INSECURE_HTTP: "true"

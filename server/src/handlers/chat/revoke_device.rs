@@ -88,7 +88,6 @@ async fn revoke(
             device_id,
             super::runtime::WsCloseReason::DeviceRevoked,
         );
-        runtime.spawn_post_commit_device_revoked(pool, &did);
         runtime.notify_events();
     }
     Ok(response)

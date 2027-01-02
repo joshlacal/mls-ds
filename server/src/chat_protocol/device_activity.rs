@@ -233,17 +233,14 @@ pub fn pending_device_expiry_hours() -> i64 {
         .max(floor)
 }
 
-/// A successfully device-signed Labyrinth request is activity even when the
-/// device uses no chat endpoint. Wake only a still-active device, and retain the
-/// same coarse UTC-day privacy bound as chat reads and ACKs. Callers must invoke
-/// this only AFTER verifying the device signature.
-pub async fn mark_authenticated_labyrinth_activity(
+/// Stamp the device that signed an admitted account deletion. The deletion may still fail
+/// on an outside lookup, and its retry needs the device awake.
+pub async fn mark_authenticated_deletion_activity(
     conn: &mut PgConnection,
     did: &str,
     device_id: Uuid,
     at: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
-    let day = coarse_activity_day(at);
     sqlx::query(
         "UPDATE chat.devices \
             SET last_active_at = GREATEST(last_active_at, $3), dormant_at = NULL \
@@ -253,7 +250,7 @@ pub async fn mark_authenticated_labyrinth_activity(
     )
     .bind(did)
     .bind(device_id)
-    .bind(day)
+    .bind(coarse_activity_day(at))
     .execute(conn)
     .await?;
     Ok(())

@@ -1164,7 +1164,7 @@ fn application_routing_original_sender_attestation(
     archive_commitment: &[u8; 32],
 ) -> ApplicationRoutingOriginalSenderAttestation {
     let transport_pubkey = requester.signing_public_key();
-    let transcript = labyrinth_protocol::transcripts::original_sender_archive_transcript_v2(
+    let transcript = crate::federation::receipt::original_sender_archive_transcript_v2(
         &requester.did,
         &requester.device_id.to_string(),
         &transport_pubkey,
@@ -2262,15 +2262,6 @@ pub(super) async fn seed_durable_recovery_fixture_with_pending(
     sqlx::query("INSERT INTO chat.generations(conversation_id,generation,group_id,lifecycle,genesis_group_info_bytes,genesis_group_info_sha256,current_state_version,activated_seq,activated_at) VALUES($1,0,$2,'active',$3,$4,0,1,$5)")
         .bind(conversation_id).bind(prior.group_id()).bind(&group_info).bind(Sha256::digest(&group_info).to_vec()).bind(at)
         .execute(&mut *transaction).await.map_err(|error| format!("insert durable fixture generation: {error}"))?;
-    crate::chat_protocol::repository::transition::register_conversation_space_if_migrated(
-        &mut transaction,
-        conversation_id,
-        0,
-        at,
-        crate::identity::service_did_base_opt().as_deref(),
-    )
-    .await
-    .map_err(|error| format!("register durable fixture space: {error}"))?;
     sqlx::query(r#"INSERT INTO chat.transitions(transition_id,conversation_id,kind,actor_did,actor_device_id,actor_key_id,actor_auth_generation,actor_role,actor_device_status,signed_request_bytes,unsigned_projection_bytes,signing_transcript_bytes,request_digest,signature,next_generation,next_state_version,metadata_snapshot_id,entry_seq,accepted_at) VALUES($1,$2,'creation',$3,$4,$5,1,'admin','active',$6,$7,$8,$9,$10,0,0,$11,1,$12)"#)
         .bind(creation.transition_id).bind(conversation_id).bind(&identity.did).bind(identity.device_id).bind(&identity.key_id)
         .bind(&creation.raw_wrapper).bind(verified.canonical_projection()).bind(verified.transcript_bytes()).bind(verified.request_digest().to_vec()).bind(verified.signature().to_vec()).bind(metadata_snapshot_id).bind(at)
@@ -2488,15 +2479,6 @@ pub(super) async fn seed_remote_home_leafless_group_fixture(
                 .execute(&mut *transaction)
                 .await
                 .map_err(|error| format!("insert sole-admin generation: {error}"))?;
-            crate::chat_protocol::repository::transition::register_conversation_space_if_migrated(
-                &mut transaction,
-                conversation_id,
-                0,
-                at,
-                crate::identity::service_did_base_opt().as_deref(),
-            )
-            .await
-            .map_err(|error| format!("register sole-admin space: {error}"))?;
             sqlx::query(r#"INSERT INTO chat.transitions(transition_id,conversation_id,kind,actor_did,actor_device_id,actor_key_id,actor_auth_generation,actor_role,actor_device_status,signed_request_bytes,unsigned_projection_bytes,signing_transcript_bytes,request_digest,signature,next_generation,next_state_version,metadata_snapshot_id,entry_seq,accepted_at) VALUES($1,$2,'creation',$3,$4,$5,1,'admin','active',$6,$7,$8,$9,$10,0,0,$11,1,$12)"#)
                 .bind(creation.transition_id)
                 .bind(conversation_id)
@@ -2775,15 +2757,6 @@ pub(super) async fn seed_remote_home_leafless_group_fixture(
                 .execute(&mut *transaction)
                 .await
                 .map_err(|error| format!("insert leafless generation: {error}"))?;
-            crate::chat_protocol::repository::transition::register_conversation_space_if_migrated(
-                &mut transaction,
-                conversation_id,
-                0,
-                at,
-                crate::identity::service_did_base_opt().as_deref(),
-            )
-            .await
-            .map_err(|error| format!("register leafless space: {error}"))?;
             sqlx::query(r#"INSERT INTO chat.transitions(transition_id,conversation_id,kind,actor_did,actor_device_id,actor_key_id,actor_auth_generation,actor_role,actor_device_status,signed_request_bytes,unsigned_projection_bytes,signing_transcript_bytes,request_digest,signature,next_generation,next_state_version,metadata_snapshot_id,entry_seq,accepted_at) VALUES($1,$2,'creation',$3,$4,$5,1,'admin','active',$6,$7,$8,$9,$10,0,0,$11,1,$12)"#)
                 .bind(creation.transition_id)
                 .bind(conversation_id)
@@ -3364,15 +3337,6 @@ async fn seed_two_member_fixture(
     sqlx::query("INSERT INTO chat.generations(conversation_id,generation,group_id,lifecycle,genesis_group_info_bytes,genesis_group_info_sha256,current_state_version,activated_seq,activated_at) VALUES($1,0,$2,'active',$3,$4,2,1,$5)")
         .bind(conversation_id).bind(products.genesis.coordinate().group_id()).bind(&products.genesis_group_info).bind(Sha256::digest(&products.genesis_group_info).to_vec()).bind(at)
         .execute(&mut *transaction).await.map_err(|error| format!("insert singleton Recovery generation: {error}"))?;
-    crate::chat_protocol::repository::transition::register_conversation_space_if_migrated(
-        &mut transaction,
-        conversation_id,
-        0,
-        at,
-        crate::identity::service_did_base_opt().as_deref(),
-    )
-    .await
-    .map_err(|error| format!("register two-member fixture space: {error}"))?;
     sqlx::query(r#"INSERT INTO chat.transitions(transition_id,conversation_id,kind,actor_did,actor_device_id,actor_key_id,actor_auth_generation,actor_role,actor_device_status,signed_request_bytes,unsigned_projection_bytes,signing_transcript_bytes,request_digest,signature,next_generation,next_state_version,metadata_snapshot_id,entry_seq,accepted_at) VALUES($1,$2,'creation',$3,$4,$5,1,'admin','active',$6,$7,$8,$9,$10,0,0,$11,1,$12)"#)
         .bind(creation.transition_id).bind(conversation_id).bind(&requester.did).bind(requester.device_id).bind(&requester.key_id)
         .bind(&creation.raw_wrapper).bind(creation_verified.canonical_projection()).bind(creation_verified.transcript_bytes()).bind(creation_verified.request_digest().to_vec()).bind(creation_verified.signature().to_vec()).bind(creation_metadata_snapshot_id).bind(at)

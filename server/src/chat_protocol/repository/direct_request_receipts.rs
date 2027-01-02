@@ -66,7 +66,7 @@ impl DirectRequestReceiptSigner {
             direct_request_receipt_key_id_for_authority(&authority_did, public_key.as_bytes())
                 .map_err(|e| e.to_string())?;
         let expected_prefix = format!("{}#chat-request-receipt-", authority_did);
-        let extracted = labyrinth_protocol::did_multikey::extract_p256_multikeys_by_prefix(
+        let extracted = catbird_server::federation::did_multikey::extract_p256_multikeys_by_prefix(
             &document,
             &authority_did,
             &expected_prefix,

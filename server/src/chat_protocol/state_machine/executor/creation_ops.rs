@@ -157,7 +157,6 @@ pub(in crate::chat_protocol::state_machine::executor) async fn apply_creation(
             activated_at: applied_at,
             pair_routing,
         },
-        local_authority.as_deref(),
     )
     .await?;
 

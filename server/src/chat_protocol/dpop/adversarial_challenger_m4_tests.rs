@@ -412,14 +412,27 @@ fn published_endpoint_methods() -> std::collections::BTreeMap<String, &'static s
         .collect()
 }
 
+/// Relays whose published schemas remain for released clients, although this
+/// service no longer serves them: conversation Space reads go to the Space host.
+const RETIRED_SPACE_RELAYS: [&str; 2] = [
+    "blue.catbird.chat.relaySpaceCredential",
+    "blue.catbird.chat.relaySpaceRead",
+];
+
 #[test]
 fn challenge_4_endpoint_inventory_matches_published_schemas() {
     let endpoints: std::collections::BTreeSet<String> = ChatEndpoint::ALL
         .iter()
         .map(|endpoint| endpoint.nsid().to_owned())
         .collect();
-    let published: std::collections::BTreeSet<String> =
+    let mut published: std::collections::BTreeSet<String> =
         published_endpoint_methods().into_keys().collect();
+    for retired in RETIRED_SPACE_RELAYS {
+        assert!(
+            published.remove(retired),
+            "{retired} no longer has a published schema; drop it from this list"
+        );
+    }
     assert_eq!(endpoints, published);
 }
 

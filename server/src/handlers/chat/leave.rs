@@ -154,8 +154,6 @@ pub(super) async fn execute_admitted(
     .map_err(|error| logged(endpoint, "transition", error, map_failure))?;
     let response =
         context::canonical_json_response(endpoint, outcome.status, outcome.response_bytes.clone())?;
-    #[cfg(feature = "compat-servers")]
-    let mut prepared_space = None;
     let mut prepared_group_fanout = None;
     let mut invite_link_cancellations = None;
     if let Some(completion) = outcome.completion {
@@ -205,12 +203,6 @@ pub(super) async fn execute_admitted(
                 .and_then(serde_json::Value::as_str)
                 .and_then(|s| uuid::Uuid::parse_str(s).ok())
                 .ok_or_else(|| ChatFailure::invariant(endpoint))?;
-            #[cfg(feature = "compat-servers")]
-            let gen = resp_val
-                .pointer("/result/entry/signedRequest/body/prior/generation")
-                .or_else(|| resp_val.pointer("/entry/generation"))
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(0);
             let first_event = outcome
                 .event_position
                 .ok_or_else(|| ChatFailure::invariant(endpoint))?;
@@ -256,18 +248,6 @@ pub(super) async fn execute_admitted(
                 tracing::error!(?error, conversation_id = %crate::crypto::redact_for_log(&cid.to_string()), "close terminal entry attach failed");
                 ChatFailure::storage(endpoint)
             })?;
-            #[cfg(feature = "compat-servers")]
-            {
-                prepared_space =
-                    crate::space_host::revocation_fanout::prepare_space_deleted_fanout_in_tx(
-                        &mut tx, cid, gen,
-                    )
-                    .await
-                    .map_err(|e| {
-                        tracing::error!(error = %e, "prepare_space_deleted_fanout_in_tx failed");
-                        ChatFailure::storage(endpoint)
-                    })?;
-            }
             // Fire the close's pending deferred graph checks while that graph
             // is complete; rows deleted by the wipe queue none (migration
             // 20261102000003), so it can then run with deferred foreign keys.
@@ -388,16 +368,6 @@ pub(super) async fn execute_admitted(
     if let Some(fanout) = prepared_group_fanout {
         runtime.spawn_post_commit_group_entry_fanout(pool, fanout);
     }
-    if endpoint == ChatEndpoint::RequestLeave {
-        runtime.spawn_post_commit_membership_transition(pool, &outcome.response_bytes);
-    }
-    #[cfg(feature = "compat-servers")]
-    runtime.spawn_post_commit_close_conversation(
-        pool,
-        endpoint,
-        &outcome.response_bytes,
-        prepared_space,
-    );
     runtime.notify_events();
     Ok(response)
 }

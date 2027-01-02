@@ -15,10 +15,6 @@ use crate::chat_protocol::channel_auth::{
 };
 use crate::chat_protocol::repository::relationship::load_fixed_relationship_authority_startup_guard;
 use crate::chat_protocol::{relationship_policy::ProductionRelationshipAuthority, CursorSealer};
-#[cfg(feature = "compat-servers")]
-use crate::labyrinth::recovery_crypto::RecoveryCrypto;
-#[cfg(feature = "compat-servers")]
-use crate::labyrinth::recovery_tombstones::RecoveryTombstones;
 
 #[cfg(feature = "test-support")]
 pub fn install_test_https_relationship_resolver(
@@ -85,17 +81,9 @@ pub struct ChatRuntime {
     channel_authorizer: Arc<dyn ChannelMembershipAuthorizer>,
     sse_state: Arc<SseState>,
     cursor_sealer: Option<CursorSealer>,
-    #[cfg(feature = "compat-servers")]
-    recovery_crypto: Option<Arc<RecoveryCrypto>>,
-    #[cfg(feature = "compat-servers")]
-    recovery_tombstones: Option<Arc<RecoveryTombstones>>,
     subscription_endpoint: Option<String>,
     resolver: Option<Arc<crate::federation::DsResolver>>,
     commit_submitter: Option<Arc<crate::federation::commit_submitter::RemoteCommitSubmitter>>,
-    #[cfg(feature = "compat-servers")]
-    space_host_config: Option<crate::space_host::SpaceHostConfig>,
-    #[cfg(feature = "compat-servers")]
-    space_host_runtime: std::sync::OnceLock<Arc<crate::space_host::SpaceHostRuntime>>,
     push_gateway_client: Option<Arc<crate::push_gateway::client::PushGatewayClient>>,
     clock: Arc<dyn crate::sim_hooks::DsClock>,
     spawner: Arc<dyn crate::sim_hooks::TaskSpawner>,
@@ -125,13 +113,7 @@ impl fmt::Debug for ChatRuntime {
             .field(
                 "commit_submitter_configured",
                 &self.commit_submitter.is_some(),
-            );
-        #[cfg(feature = "compat-servers")]
-        debug.field(
-            "space_host_configured",
-            &(self.space_host_config.is_some() || self.space_host_runtime.get().is_some()),
-        );
-        debug
+            )
             .field(
                 "push_gateway_client_configured",
                 &self.push_gateway_client.is_some(),
@@ -217,8 +199,6 @@ impl ChatRuntime {
         if request_push_enabled && !cutover_enabled {
             return Err("request push requires chat cutover".into());
         }
-        #[cfg(feature = "compat-servers")]
-        let space_host_config = crate::space_host::SpaceHostConfig::from_env();
         let push_gateway_client = {
             use p256::pkcs8::DecodePrivateKey as _;
             crate::identity::service_did_base_opt().and_then(|authority_did| {
@@ -279,17 +259,9 @@ impl ChatRuntime {
             channel_authorizer: build_channel_authorizer_from_env()?,
             sse_state,
             cursor_sealer,
-            #[cfg(feature = "compat-servers")]
-            recovery_crypto: None,
-            #[cfg(feature = "compat-servers")]
-            recovery_tombstones: None,
             subscription_endpoint,
             resolver: None,
             commit_submitter: None,
-            #[cfg(feature = "compat-servers")]
-            space_host_config,
-            #[cfg(feature = "compat-servers")]
-            space_host_runtime: std::sync::OnceLock::new(),
             push_gateway_client,
             clock: Arc::new(crate::sim_hooks::SystemDsClock),
             spawner: Arc::new(crate::sim_hooks::TokioTaskSpawner),
@@ -379,66 +351,6 @@ impl ChatRuntime {
         &self.spawner
     }
 
-    #[cfg(feature = "compat-servers")]
-    pub fn with_space_host_config(mut self, config: crate::space_host::SpaceHostConfig) -> Self {
-        self.push_gateway_client = Some(Arc::new(
-            crate::push_gateway::client::PushGatewayClient::new_es256(
-                config.authority_did.clone(),
-                config.signing_key.clone(),
-            ),
-        ));
-        self.space_host_config = Some(config);
-        self.space_host_runtime = std::sync::OnceLock::new();
-        self
-    }
-
-    /// Share an existing [`SpaceHostRuntime`] (including its warm `did_cache` and
-    /// bounded webhook dispatcher) across the SpaceHost router and post-commit chat hooks.
-    #[cfg(feature = "compat-servers")]
-    pub fn with_space_host_runtime(
-        mut self,
-        runtime: Arc<crate::space_host::SpaceHostRuntime>,
-    ) -> Self {
-        let cfg = runtime.config().clone();
-        if self.push_gateway_client.is_none() {
-            self.push_gateway_client = Some(Arc::new(
-                crate::push_gateway::client::PushGatewayClient::new_es256(
-                    cfg.authority_did.clone(),
-                    cfg.signing_key.clone(),
-                ),
-            ));
-        }
-        self.space_host_config = Some(cfg);
-        let cell = std::sync::OnceLock::new();
-        let _ = cell.set(runtime);
-        self.space_host_runtime = cell;
-        self
-    }
-
-    #[cfg(feature = "compat-servers")]
-    pub fn space_host_runtime(&self) -> Option<&Arc<crate::space_host::SpaceHostRuntime>> {
-        self.space_host_runtime.get()
-    }
-
-    #[cfg(feature = "compat-servers")]
-    fn resolve_space_host_runtime(
-        &self,
-        pool: &DbPool,
-    ) -> Option<Arc<crate::space_host::SpaceHostRuntime>> {
-        if let Some(rt) = self.space_host_runtime.get() {
-            return Some(Arc::clone(rt));
-        }
-        let cfg = self.space_host_config.clone()?;
-        let rt = self.space_host_runtime.get_or_init(|| {
-            Arc::new(
-                crate::space_host::SpaceHostRuntime::new(pool.clone(), cfg)
-                    .with_clock(Arc::clone(&self.clock))
-                    .with_spawner(Arc::clone(&self.spawner)),
-            )
-        });
-        Some(Arc::clone(rt))
-    }
-
     /// Configure an offline deterministic allow-all relationship authority for the
     /// simulation harness without modifying production `from_env` startup guards.
     /// Absent from production builds.
@@ -491,28 +403,6 @@ impl ChatRuntime {
     pub fn with_resolver(mut self, resolver: Arc<crate::federation::DsResolver>) -> Self {
         self.resolver = Some(resolver);
         self
-    }
-
-    /// Install the startup-validated KEK and replayed external erasure journal.
-    #[cfg(feature = "compat-servers")]
-    pub fn with_recovery_shares(
-        mut self,
-        crypto: Arc<RecoveryCrypto>,
-        tombstones: Arc<RecoveryTombstones>,
-    ) -> Self {
-        self.recovery_crypto = Some(crypto);
-        self.recovery_tombstones = Some(tombstones);
-        self
-    }
-
-    #[cfg(feature = "compat-servers")]
-    pub fn recovery_crypto(&self) -> Option<&Arc<RecoveryCrypto>> {
-        self.recovery_crypto.as_ref()
-    }
-
-    #[cfg(feature = "compat-servers")]
-    pub fn recovery_tombstones(&self) -> Option<&Arc<RecoveryTombstones>> {
-        self.recovery_tombstones.as_ref()
     }
 
     pub fn resolver(&self) -> Option<&Arc<crate::federation::DsResolver>> {
@@ -837,176 +727,6 @@ impl ChatRuntime {
     ) -> Option<&Arc<crate::push_gateway::client::PushGatewayClient>> {
         self.push_gateway_client.as_ref()
     }
-
-    /// Post-commit (`M-F04`) Space credential revocation + webhook fan-out across all active Spaces
-    /// for `did` when one of `did`'s devices is revoked (`revokeDevice`).
-    #[cfg(feature = "compat-servers")]
-    pub fn spawn_post_commit_device_revoked(&self, pool: &DbPool, did: &str) {
-        let Some(host) = self.resolve_space_host_runtime(pool) else {
-            return;
-        };
-        let did = did.to_owned();
-        let clock = Arc::clone(&self.clock);
-        #[cfg(feature = "sim")]
-        let sim_hooks = self.sim_hooks.clone();
-        self.spawner.spawn_box(
-            "chat.post_commit.device_revoked",
-            Box::pin(async move {
-                let fut = crate::sim_hooks::scope_ds_clock(clock, async move {
-                    let _ = crate::space_host::revocation_fanout::revoke_user_space_credentials_across_conversations(
-                        &host,
-                        &did,
-                    )
-                    .await;
-                });
-                #[cfg(feature = "sim")]
-                {
-                    crate::sim_hooks::scope_optional_sim_ds(sim_hooks, fut).await;
-                }
-                #[cfg(not(feature = "sim"))]
-                {
-                    fut.await;
-                }
-            }),
-        );
-    }
-
-    #[cfg(not(feature = "compat-servers"))]
-    pub fn spawn_post_commit_device_revoked(&self, _pool: &DbPool, _did: &str) {}
-
-    /// Post-commit (`M-F04`) Space deletion fan-out when `closeConversation` closes a generation.
-    #[cfg(feature = "compat-servers")]
-    pub fn spawn_post_commit_close_conversation(
-        &self,
-        pool: &DbPool,
-        endpoint: crate::chat_protocol::error::ChatEndpoint,
-        response_bytes: &[u8],
-        prepared_space: Option<crate::space_host::revocation_fanout::PreparedSpaceDeletedFanout>,
-    ) {
-        if endpoint != crate::chat_protocol::error::ChatEndpoint::CloseConversation {
-            return;
-        }
-        let Some(host) = self.resolve_space_host_runtime(pool) else {
-            return;
-        };
-        if let Some(prepared) = prepared_space {
-            let clock = Arc::clone(&self.clock);
-            #[cfg(feature = "sim")]
-            let sim_hooks = self.sim_hooks.clone();
-            self.spawner.spawn_box(
-                "chat.post_commit.close_conversation",
-                Box::pin(async move {
-                    let fut = crate::sim_hooks::scope_ds_clock(clock, async move {
-                        let _ =
-                            crate::space_host::revocation_fanout::deliver_prepared_space_deleted(
-                                &host, prepared,
-                            )
-                            .await;
-                    });
-                    #[cfg(feature = "sim")]
-                    {
-                        crate::sim_hooks::scope_optional_sim_ds(sim_hooks, fut).await;
-                    }
-                    #[cfg(not(feature = "sim"))]
-                    {
-                        fut.await;
-                    }
-                }),
-            );
-            return;
-        }
-        let Ok(val) = serde_json::from_slice::<Value>(response_bytes) else {
-            return;
-        };
-        let Some(cid) = val
-            .pointer("/result/entry/conversationId")
-            .or_else(|| val.pointer("/entry/conversationId"))
-            .and_then(Value::as_str)
-            .and_then(|s| uuid::Uuid::parse_str(s).ok())
-        else {
-            return;
-        };
-        let gen = val
-            .pointer("/result/entry/signedRequest/body/prior/generation")
-            .or_else(|| val.pointer("/entry/generation"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let clock = Arc::clone(&self.clock);
-        #[cfg(feature = "sim")]
-        let sim_hooks = self.sim_hooks.clone();
-        self.spawner.spawn_box(
-            "chat.post_commit.close_conversation",
-            Box::pin(async move {
-                let fut = crate::sim_hooks::scope_ds_clock(clock, async move {
-                    let _ =
-                        crate::space_host::revocation_fanout::fan_out_space_deleted_for_conversation(
-                            &host, cid, gen,
-                        )
-                        .await;
-                });
-                #[cfg(feature = "sim")]
-                {
-                    crate::sim_hooks::scope_optional_sim_ds(sim_hooks, fut).await;
-                }
-                #[cfg(not(feature = "sim"))]
-                {
-                    fut.await;
-                }
-            }),
-        );
-    }
-
-    /// Post-commit (`M-F04`) Space credential revocation + webhook fan-out when a membership transition
-    /// (`commit`, `policy`, `leaveCommit`, zero-leaf `leavePolicy`) removes or closes a participant period.
-    #[cfg(feature = "compat-servers")]
-    pub fn spawn_post_commit_membership_transition(&self, pool: &DbPool, response_bytes: &[u8]) {
-        let Some(host) = self.resolve_space_host_runtime(pool) else {
-            return;
-        };
-        let Ok(val) = serde_json::from_slice::<Value>(response_bytes) else {
-            return;
-        };
-        let Some(cid) = val
-            .pointer("/entry/conversationId")
-            .or_else(|| val.pointer("/conversationId"))
-            .and_then(Value::as_str)
-            .and_then(|s| uuid::Uuid::parse_str(s).ok())
-        else {
-            return;
-        };
-        let gen = val
-            .pointer("/entry/generation")
-            .or_else(|| val.pointer("/generation"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let clock = Arc::clone(&self.clock);
-        #[cfg(feature = "sim")]
-        let sim_hooks = self.sim_hooks.clone();
-        self.spawner.spawn_box(
-            "chat.post_commit.membership_transition",
-            Box::pin(async move {
-                let fut = crate::sim_hooks::scope_ds_clock(clock, async move {
-                    let _ = crate::space_host::revocation_fanout::revoke_inactive_space_credentials_for_conversation(
-                        &host,
-                        cid,
-                        gen,
-                    )
-                    .await;
-                });
-                #[cfg(feature = "sim")]
-                {
-                    crate::sim_hooks::scope_optional_sim_ds(sim_hooks, fut).await;
-                }
-                #[cfg(not(feature = "sim"))]
-                {
-                    fut.await;
-                }
-            }),
-        );
-    }
-
-    #[cfg(not(feature = "compat-servers"))]
-    pub fn spawn_post_commit_membership_transition(&self, _pool: &DbPool, _response_bytes: &[u8]) {}
 
     /// Post-commit S2S `deliverGroupEntry` fan-out to remote member home `mls-ds` nodes (`D1`, `I13`, `I14`).
     pub fn spawn_post_commit_group_entry_fanout(

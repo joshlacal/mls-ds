@@ -51,7 +51,6 @@ mod reset;
 mod revoke_device;
 mod runtime;
 mod send_message;
-mod space_relay;
 mod submit_transition;
 mod subscribe_events;
 mod subscription;
@@ -310,8 +309,6 @@ fn is_implemented(endpoint: ChatEndpoint) -> bool {
             | ChatEndpoint::GetDevices
             | ChatEndpoint::GetOwnDevices
             | ChatEndpoint::RegisterPushGateway
-            | ChatEndpoint::RelaySpaceCredential
-            | ChatEndpoint::RelaySpaceRead
             | ChatEndpoint::RequestLeave
             | ChatEndpoint::CancelLeave
             | ChatEndpoint::CloseConversation
@@ -411,14 +408,6 @@ where
         .route(
             "/xrpc/blue.catbird.chat.getConversationPushLevel",
             sget(channel_push::handle_get),
-        )
-        .route(
-            &xrpc_path(ChatEndpoint::RelaySpaceCredential),
-            spost(space_relay::handle_credential).layer(DefaultBodyLimit::max(65_536)),
-        )
-        .route(
-            &xrpc_path(ChatEndpoint::RelaySpaceRead),
-            spost(space_relay::handle_read).layer(DefaultBodyLimit::max(65_536)),
         )
         .route(
             &xrpc_path(ChatEndpoint::CreateConversation),

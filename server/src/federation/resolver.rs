@@ -1768,19 +1768,14 @@ impl DsResolver {
         key_id: &str,
     ) -> Result<Vec<u8>, FederationError> {
         let doc = self.fetch_did_document(authority_did).await?;
-        let key = labyrinth_protocol::did_multikey::extract_p256_multikey(
-            &doc,
-            authority_did,
-            labyrinth_protocol::did_multikey::MethodSelector::Exact(key_id),
-        )
-        .map_err(|err| match err {
-            labyrinth_protocol::did_multikey::DidMultikeyError::MethodNotFound => {
-                FederationError::NotFound(format!(
-                    "receipt key {key_id} not found in DID doc for {authority_did}"
-                ))
-            }
-            _ => FederationError::InvalidProof,
-        })?;
+        let key = super::did_multikey::extract_p256_multikey(&doc, authority_did, key_id).map_err(
+            |err| match err {
+                super::did_multikey::DidMultikeyError::MethodNotFound => FederationError::NotFound(
+                    format!("receipt key {key_id} not found in DID doc for {authority_did}"),
+                ),
+                _ => FederationError::InvalidProof,
+            },
+        )?;
         let calculated_id = crate::chat_protocol::direct_request_transcript::direct_request_receipt_key_id_for_authority(
             authority_did,
             &key,

@@ -615,7 +615,7 @@ fn origin_hostname_is_valid(host: &str) -> bool {
     })
 }
 
-const CHAT_ENDPOINTS: [&str; 51] = [
+const CHAT_ENDPOINTS: [&str; 49] = [
     "blue.catbird.chat.publishDirectRequestKeys",
     "blue.catbird.chat.prepareDirectRequest",
     "blue.catbird.chat.getDirectRequestOutcome",
@@ -651,8 +651,6 @@ const CHAT_ENDPOINTS: [&str; 51] = [
     "blue.catbird.chat.getSubscriptionTicket",
     "blue.catbird.chat.subscribeEvents",
     "blue.catbird.chat.registerPushGateway",
-    "blue.catbird.chat.relaySpaceCredential",
-    "blue.catbird.chat.relaySpaceRead",
     "blue.catbird.chat.createInviteLink",
     "blue.catbird.chat.revokeInviteLink",
     "blue.catbird.chat.getInviteLinkPreview",
