@@ -253,7 +253,6 @@ async fn purge_new_account_operation(
     ] {
         sqlx::query(statement).bind(did).execute(&mut *conn).await?;
     }
-    purge_former_host_rows(conn, did, at).await?;
     // Channels come last: see `sequence_channel_account_deletions`.
     let channels =
         sequence_channel_account_deletions(conn, did, at, receipt_signer, c33_peers, evidence)
@@ -926,80 +925,4 @@ pub async fn gc_worker(pool: DbPool, interval: std::time::Duration) {
             Err(error) => tracing::warn!(%error, "account deletion retention pass failed"),
         }
     }
-}
-
-/// Clear `did`'s rows in the tables this server filled while it hosted Partridge and the
-/// conversation Spaces. Nothing here writes to them any more, but until they are dropped
-/// they hold the account's encrypted backups. Tables that are already gone are skipped.
-///
-/// A recovery share row stays as a tombstone: the schema refuses to delete it and clears
-/// every secret-bearing column instead.
-async fn purge_former_host_rows(
-    conn: &mut PgConnection,
-    did: &str,
-    at: DateTime<Utc>,
-) -> Result<(), AccountDeletionError> {
-    let mut tx = conn.begin().await?;
-    for (table, statement) in [
-        (
-            "chat.conversation_space_records",
-            "DELETE FROM chat.conversation_space_records WHERE writer_did = $1",
-        ),
-        (
-            "chat.managed_space_members",
-            "DELETE FROM chat.managed_space_members WHERE member_did = $1",
-        ),
-        (
-            "chat.conversation_space_writers",
-            "DELETE FROM chat.conversation_space_writers WHERE writer_did = $1",
-        ),
-    ] {
-        if table_exists(&mut tx, table).await? {
-            sqlx::query(statement).bind(did).execute(&mut *tx).await?;
-        }
-    }
-    if table_exists(&mut tx, "chat.space_credential_jtis").await? {
-        sqlx::query(
-            "UPDATE chat.space_credential_jtis
-                SET revoked_at = COALESCE(revoked_at, $2)
-              WHERE writer_did = $1",
-        )
-        .bind(did)
-        .bind(at)
-        .execute(&mut *tx)
-        .await?;
-    }
-    if table_exists(&mut tx, "partridge.recovery_shares").await? {
-        sqlx::query(
-            "WITH erased AS (
-                UPDATE partridge.recovery_shares
-                   SET encrypted_share = NULL, nonce = NULL, kek_key_id = NULL,
-                       fetch_verifier = NULL,
-                       deleted_at = GREATEST($2, created_at, verified_at, last_fetched_at)
-                 WHERE owner_did = $1 AND deleted_at IS NULL
-                RETURNING owner_did, vdevice_id, deleted_at)
-             INSERT INTO partridge.recovery_share_events
-                 (owner_did, vdevice_id, kind, actor_device_id, at)
-             SELECT owner_did, vdevice_id, 'purge', NULL, deleted_at FROM erased",
-        )
-        .bind(did)
-        .bind(at)
-        .execute(&mut *tx)
-        .await?;
-    }
-    if table_exists(&mut tx, "partridge.epoch_heads").await? {
-        sqlx::query("SELECT partridge.purge_mailbox($1)")
-            .bind(did)
-            .execute(&mut *tx)
-            .await?;
-    }
-    tx.commit().await?;
-    Ok(())
-}
-
-async fn table_exists(conn: &mut PgConnection, table: &str) -> Result<bool, AccountDeletionError> {
-    Ok(sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-        .bind(table)
-        .fetch_one(&mut *conn)
-        .await?)
 }

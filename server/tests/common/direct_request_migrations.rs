@@ -46,7 +46,7 @@ pub fn reviewed_baseline() -> [BaselineMigration; 14] {
     ]
 }
 
-pub fn reviewed_request_migrations() -> [BaselineMigration; 90] {
+pub fn reviewed_request_migrations() -> [BaselineMigration; 91] {
     [
         baseline!(20260919000001, "direct request preparation", "20260919000001_direct_request_preparation.sql", "d4d3527aa77b8fe91d8d754f72290b682571cc6731866d72c059f10d4b2f7cf8ef629069737addeedaabd6f6eee682ca"),
         baseline!(20260919000002, "direct request publication", "20260919000002_direct_request_publication.sql", "7fda0b09fcdef20e4da2e1701f6a56c12f636f7881b46e2f6e249cb0d5fc2aa63c734dc07cbb543169398253e29cec9e"),
@@ -138,6 +138,7 @@ pub fn reviewed_request_migrations() -> [BaselineMigration; 90] {
         baseline!(20261231000003, "channel scaling v4", "20261231000003_channel_scaling_v4.sql", "5399622b30391fc7581f2e8e406f7da591b4b49e5fa3eda5d6d3a075097e34b4825d92cb93f2659e1073ba2d8731020a"),
         baseline!(20261231000004, "channel od1c workspace binding", "20261231000004_channel_od1c_workspace_binding.sql", "22416582397078a75f233e59226a41b78bb93eb7fb2f5733b8112f93993195c6cbc90504e5a4f820bd9cca3b2cea216d"),
         baseline!(20261231000005, "channel validate constraints", "20261231000005_channel_validate_constraints.sql", "da1f9b96308628b68a4c83a74fece87abc5d060820ebe6c13528177bed0d2128ac62ff0b810a66491cea47a5f61e1f5b"),
+        baseline!(20261231000006, "drop labyrinth and space host", "20261231000006_drop_labyrinth_and_space_host.sql", "ba9dc3ce3b08727d73f7e1551ae43a9a133f012bef7c8005448042d84c163a0cbf2eb3acce24f0f96ac68e3099b4a72b"),
     ]
 }
 pub fn reviewed_auth_replay_prerequisite() -> BaselineMigration {

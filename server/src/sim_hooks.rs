@@ -1445,7 +1445,6 @@ pub const REVIEWED_SQL_TIMESTAMP_DEFAULT_SITES: &[(&str, &str)] = &[
 pub const REVIEWED_LIVE_CATALOG_TIMESTAMP_DEFAULTS: &[(&str, &str, &str)] = &[
     ("chat", "protocol_instances", "created_at"),
     ("chat", "devices", "last_active_at"),
-    ("chat", "conversation_space_syncers", "expires_at"),
     ("chat", "direct_request_remote_leases", "leased_at"),
     ("chat", "direct_request_transport_inbox", "created_at"),
     ("chat", "direct_request_transport_inbox", "updated_at"),
