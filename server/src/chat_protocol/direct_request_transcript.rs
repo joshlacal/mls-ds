@@ -169,13 +169,9 @@ pub(crate) fn signed_opening_entry_for_test(
         )
         .unwrap(),
     );
-    let key_id = direct_request_receipt_key_id(
-        outcome_key
-            .verifying_key()
-            .to_sec1_point(true)
-            .as_bytes(),
-    )
-    .unwrap();
+    let key_id =
+        direct_request_receipt_key_id(outcome_key.verifying_key().to_sec1_point(true).as_bytes())
+            .unwrap();
     let outcome = json!({"$type":"blue.catbird.chat.defs#directRequestReceiptBody","signatureDomain":"CATBIRD-DIRECT-REQUEST-OUTCOME\u{0}","protocolVersion":"2","authorityDid":authority,"keyId":key_id,"receipt":{"$type":"blue.catbird.chat.defs#directRequestPublishedReceipt","requestId":body["requestId"],"requestDigest":STANDARD.encode(digest),"recordedAt":received_at,"conversationId":body["conversationId"],"firstMessageId":body["firstMessageId"],"coordinates":body["next"],"preparationRequestDigest":body["preparationRequestDigest"],"actorDid":body["actorDid"],"actorDeviceId":body["actorDeviceId"],"actorKeyId":body["keyId"],"authGeneration":body["authGeneration"],"requestKind":"publish","sequencerReceipt":receipt}});
     let bytes = direct_request_signing_bytes(
         DirectRequestKind::Outcome,
@@ -547,10 +543,7 @@ mod server_direct_request_tests {
         let outcome = verify_signed_request(
             DirectRequestKind::Outcome,
             &serde_json::to_vec(&entry["publicationReceipt"]).unwrap(),
-            outcome_key
-                .verifying_key()
-                .to_sec1_point(true)
-                .as_bytes(),
+            outcome_key.verifying_key().to_sec1_point(true).as_bytes(),
         )
         .unwrap();
         let authority = "did:web:chat.catbird.blue";
@@ -829,10 +822,7 @@ mod receipt_rotation_tests {
         // Explicit variable authority passes
         let resolved =
             resolve_direct_request_receipt_key_for_authority(auth_a, &raw_doc_a, id_a).unwrap();
-        assert_eq!(
-            resolved,
-            key.verifying_key().to_sec1_point(true).as_bytes()
-        );
+        assert_eq!(resolved, key.verifying_key().to_sec1_point(true).as_bytes());
 
         // Canonical default rejects non-canonical authority
         assert!(resolve_direct_request_receipt_key(&raw_doc_a, id_a).is_err());

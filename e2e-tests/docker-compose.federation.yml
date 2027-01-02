@@ -101,7 +101,7 @@ services:
       target: federation-test
       additional_contexts:
         petrel: ../../Petrel/rust
-        petrel-catbird: ../../PetrelCatbird/rust/petrel-catbird
+        petrel-catbird: ../../PetrelCatbird
         labyrinth: ../../labyrinth
     command: *ds-command
     depends_on:
@@ -203,7 +203,7 @@ services:
       target: federation-test
       additional_contexts:
         petrel: ../../Petrel/rust
-        petrel-catbird: ../../PetrelCatbird/rust/petrel-catbird
+        petrel-catbird: ../../PetrelCatbird
         labyrinth: ../../labyrinth
     command: *ds-command
     depends_on:

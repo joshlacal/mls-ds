@@ -45,7 +45,7 @@ x-ds-build: &ds-build
   target: federation-test
   additional_contexts:
     petrel: ../Petrel/rust
-    petrel-catbird: ../PetrelCatbird/rust/petrel-catbird
+    petrel-catbird: ../PetrelCatbird
     labyrinth: ../labyrinth
 
 x-ds-environment: &ds-environment
